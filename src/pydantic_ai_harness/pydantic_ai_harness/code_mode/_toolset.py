@@ -1446,8 +1446,8 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
             return None
         tool = tool_manager.tools.get(RUN_CODE_TOOL_NAME)
         if tool is None:
-            # A wrapper outside `CodeMode`, like a prefix, renamed `run_code`. The stream watchers only act on
-            # calls named `run_code`, so there's nothing for them to do.
+            # The agent has no `CodeMode`, or a wrapper outside it, like a prefix, renamed `run_code`. The stream
+            # watchers only act on calls named `run_code`, so there's nothing for them to do.
             return None
         return tool.toolset if isinstance(tool.toolset, cls) else None
 
