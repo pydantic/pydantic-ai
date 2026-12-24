@@ -480,9 +480,12 @@ prompt the keyboard does:
   through the session's model providers, without changing its selected model. Use this for an
   independent agent that needs the same credentials and chain rules. A standalone host without
   `resolve_model=` returns the name unchanged for core to resolve.
+- `await self.host.expand_model(NAME)` lists the models a chain or account pool runs on, in order,
+  each on one account; any other name is returned alone. It raises `UserError` for an unknown chain,
+  as `resolve_model` does. A standalone host without `expand_model=` returns the name alone.
 - `self.host.model_settings(NAME)` returns defaults and saved settings for that model or chain,
   excluding the parent's run overrides. A standalone host without `model_settings=` returns `None`.
-  A process-scoped host resolves both services in the session being handled.
+  A process-scoped host resolves these three services in the session being handled.
 - `self.host.interrupt()` cancels the running turn or command as Esc does, and returns
   `False` when nothing was running. A menu open over the cancelled turn or command closes with
   it, as it does for Ctrl+C; a headless `-p` run is not cancelled. As after Esc, automated
