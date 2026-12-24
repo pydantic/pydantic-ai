@@ -656,9 +656,9 @@ example by sourcing the `.env` in your shell's startup file.
 
 The trust decision, and where Pax keeps its settings and state, are read before the `.env` loads. A
 `.env` never moves Pax's own folders, picks its browser, sets its telemetry endpoint or picks the port and token
-of the web UI `/update` serves again: values it sets for
-`XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `HOME`, `USERPROFILE`, `HOMEDRIVE`, `HOMEPATH`, `CHROME_PATH`,
-`LOGFIRE_BASE_URL`, `PAX_RELAUNCH_WEB` and `CLAI_RELAUNCH_WEB` and every variable starting with `LOGFIRE_TOKEN` or `OTEL_EXPORTER_` (such as `LOGFIRE_TOKEN`
+of the web UI `/update` serves again: values it sets for `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `HOME`,
+`USERPROFILE`, `HOMEDRIVE`, `HOMEPATH`, `CHROME_PATH`, `LOGFIRE_BASE_URL`, `PAX_RELAUNCH_WEB`,
+`CLAI_RELAUNCH_WEB` and every variable starting with `LOGFIRE_TOKEN` or `OTEL_EXPORTER_` (such as `LOGFIRE_TOKEN`
 and `OTEL_EXPORTER_OTLP_ENDPOINT`) are ignored, with a notice on stderr. Set them in your environment instead. `PAX_NO_SPLASH` is read before the `.env` loads, too.
 
 Existing environment variables take precedence, including empty values, and
