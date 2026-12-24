@@ -147,6 +147,7 @@ from pydantic_ai_pax.runtime.project_identity import ProjectIdentity, git_checko
 from pydantic_ai_pax.runtime.project_instructions import ProjectInstructions
 from pydantic_ai_pax.runtime.repl_state import ReplStates
 from pydantic_ai_pax.runtime.search_index import SearchIndex
+from pydantic_ai_pax.runtime.session_notices import SessionNotices, with_marks
 from pydantic_ai_pax.runtime.sessions_db import is_lock_error
 from pydantic_ai_pax.runtime.task_prompts import TASK_PROMPT, TaskPrompt
 from pydantic_ai_pax.runtime.workspace_trust import (
@@ -1928,6 +1929,8 @@ class Session(Generic[DepsT, OutputT]):
     ) -> None:
         self.delegations: DelegationTasks | None = None
         self.model_cooldowns: ModelCooldowns | None = None
+        self.process_id = ''
+        """`PaxProcess.id` of the process this session runs in."""
         self.shell_jobs: ShellJobWatcher | None = None
         self.running_calls: Callable[[], RunningCalls | None] = lambda: None
         self.tool_reports: Callable[[], AbstractCapability[object]] = lambda: CombinedCapability([])
@@ -2440,6 +2443,7 @@ class Session(Generic[DepsT, OutputT]):
             return True
 
     async def _persist_messages(self, messages: Sequence[ModelMessage]) -> None:
+        messages = with_marks(messages, self._messages)
         if self.conversations is not None:
             summary = await self._with_checkout(replace(self.summary, outcome='ready', run_id=None, model=self.model))
             # Cancelled once the store committed, the session keeps that revision, so its next save, of the history
@@ -3389,15 +3393,21 @@ class Session(Generic[DepsT, OutputT]):
             self.peer_input.clear()
             logging.getLogger(__name__).warning('Dropped %d peer message(s) this run cannot read (#16708)', unread)
         if self.reads_peer_input:
-            self._append_prompt_capabilities(capabilities, before_workspace=before_workspace)
+            self._append_prompt_capabilities(capabilities, previous, before_workspace=before_workspace)
         return run_model, override_models or session_models, capabilities, workspace
 
-    def _append_prompt_capabilities(self, capabilities: list[AgentCapability[DepsT]], *, before_workspace: int) -> None:
+    def _append_prompt_capabilities(
+        self, capabilities: list[AgentCapability[DepsT]], previous: Sequence[ModelMessage], *, before_workspace: int
+    ) -> None:
         # Before the workspace, so a sandbox plugin listed earlier still supplies it.
         peers = Peers[DepsT](
             self.peer_input, address='session', tools=(), max_received_per_request=None, id='pax_peer_input'
         )
-        capabilities[before_workspace:before_workspace] = [peers, ClampOversizedParts[DepsT]()]
+        capabilities[before_workspace:before_workspace] = [
+            peers,
+            SessionNotices[DepsT](previous, self.model, self.process_id),
+            ClampOversizedParts[DepsT](),
+        ]
         if self.shell_jobs is not None:
             capabilities.append(self.shell_jobs.reports())
         if (calls := self.running_calls()) is not None:

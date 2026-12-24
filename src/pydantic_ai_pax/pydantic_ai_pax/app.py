@@ -642,6 +642,7 @@ def _reload_shell(
             launch_plugins=tuple(shell.process.plugins.launch),
             # A reload keeps the decision, also one held for the session only, as in your home folder.
             trust=shell.session.trust,
+            process_id=shell.process.id,
         )
         # The same saved conversation: keep the diffs its earlier writes recorded.
         rebuilt.session.track_write_diffs(shell.session.write_diff_entries())

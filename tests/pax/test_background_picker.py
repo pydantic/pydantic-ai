@@ -1585,7 +1585,7 @@ async def test_close_and_switch_persist_pending_and_finished_detached_tool_outco
                 for msg in messages
                 if isinstance(msg, ModelRequest)
                 for part in msg.parts
-                if isinstance(part, UserPromptPart)
+                if isinstance(part, UserPromptPart) and not str(part.content).startswith('<system>')
             ]
             last_prompt = user_texts[-1] if user_texts else ''
             seen_return_ids = {

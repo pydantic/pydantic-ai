@@ -29,6 +29,7 @@ from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import TurnStart
+from pydantic_ai_pax.runtime.session_notices import PROCESS
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from tests.pax.home import fake_home
 
@@ -80,6 +81,8 @@ class Requests:
             for message in dumped:
                 for key in VOLATILE:
                     message.pop(key, None)
+                if message.get('metadata'):
+                    message['metadata'].pop(PROCESS, None)
                 for part in message['parts']:
                     part.pop('timestamp', None)
             self.sent.append(json.dumps(dumped))

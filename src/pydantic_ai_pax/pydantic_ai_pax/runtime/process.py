@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Generic, Self
+from uuid import uuid4
 
 from anyio import Lock, to_thread
 
@@ -45,6 +46,8 @@ class PaxProcess(Generic[DepsT]):
     """Plugin declarations, changes, and process-scoped plugins; each session's `SessionPlugins` joins it."""
     live: LiveRuntimes
     """The live sessions, by ID and by conversation, which process-scoped plugins reach as `host.live`."""
+    id: str = field(default_factory=lambda: uuid4().hex)
+    """Names this process in saved history; not its PID, which `/update` keeps. `/reload` passes it on."""
     codex_providers: 'dict[str, OpenAICodexProvider]' = field(default_factory=dict[str, 'OpenAICodexProvider'])
     """The native Codex provider per account, shared by every session's `ModelResolver`, so each refreshes once."""
     _codex_hold: CodexProviderHold = field(init=False, repr=False, compare=False)
@@ -141,17 +144,19 @@ class PaxProcess(Generic[DepsT]):
         builtin_plugins: Sequence[PluginSettings] = (),
         only_plugins: Collection[str] | None = None,
         launch_plugins: Sequence[str] = (),
+        process_id: str | None = None,
     ) -> Self:
         """The process over `store`, by default the user's settings database, with `builtin_plugins` shipped.
 
         `only_plugins` limits this launch to those plugins, as `pax --minimal` does. `launch_plugins` are loaded at
-        the start of every session, enabled or not, without saving anything.
+        the start of every session, enabled or not, without saving anything. `process_id` is the `id` a `/reload` keeps.
         """
         store = store or SettingsStore()
         conversations = SqliteSessionStore(database=store.path.with_name('sessions.db'))
         plugins = ProcessPlugins[DepsT](store=store, builtin=builtin_plugins, only=only_plugins, launch=launch_plugins)
         plugins.live = live = LiveRuntimes(conversations=conversations)
         return cls(
+            id=process_id or uuid4().hex,
             store=store,
             conversations=conversations,
             tasks=TaskRouter(directory=Path(f'{conversations.database}.tasks'), step_store=step_store(conversations)),
