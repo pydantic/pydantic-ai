@@ -1292,7 +1292,11 @@ async def test_prompt_content_and_file_references(
 async def test_unstored_history_and_cross_api_signatures(
     mock_model: GoogleInteractionsModel, mock_google: MockGoogle, user_turn: bool, allow_model_requests: None
 ):
-    """Pin signature handling for synthetic partial histories; cassette matching ignores replay fields."""
+    """Pin signature handling for synthetic partial histories; cassette matching ignores replay fields.
+
+    Sent with `Model.request`, which doesn't prepare the history, so the adapter leaves out another provider's native
+    tool parts that `prepare_messages` would send as function tool calls.
+    """
     mock_model = GoogleInteractionsModel(
         mock_model.model_name,
         provider=GoogleProvider(client=mock_model.client),
@@ -1313,7 +1317,7 @@ async def test_unstored_history_and_cross_api_signatures(
         ],
         provider_name='google',
     )
-    await model_request(mock_model, [history, ModelRequest.user_text_prompt('continue')])
+    await mock_model.request([history, ModelRequest.user_text_prompt('continue')], None, ModelRequestParameters())
     assert mock_google.requests[-1]['input'] == (
         snapshot(
             [
