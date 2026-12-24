@@ -136,6 +136,10 @@ class Triage(BaseModel):
 
 
 async def test_default_backend_embeds_instructions_in_each_question(allow_model_requests: None):
+    """A backend without `native_instructions` still gets the instructions as each question's `background`.
+
+    Not a VCR test: `InMemoryDecisionModel` makes no provider request; the claim is about the questions it's handed.
+    """
     model = InMemoryDecisionModel()
 
     await Agent(model, output_type=Triage, instructions='You triage for Acme.').run('Cannot sign in.')
@@ -158,6 +162,10 @@ async def test_default_backend_embeds_instructions_in_each_question(allow_model_
 
 
 async def test_default_backend_sends_no_separate_instructions(allow_model_requests: None):
+    """A backend without `native_instructions` gets no `DecisionRequest.instructions`.
+
+    Not a VCR test: `InMemoryDecisionModel` makes no provider request; the claim is about the request it's handed.
+    """
     model = InMemoryDecisionModel()
 
     await Agent(model, output_type=Triage, instructions='You triage for Acme.').run('Cannot sign in.')
