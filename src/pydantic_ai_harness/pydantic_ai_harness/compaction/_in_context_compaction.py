@@ -8,7 +8,7 @@ from collections.abc import Iterator, Sequence
 from contextlib import suppress
 from dataclasses import KW_ONLY, dataclass, replace
 from itertools import islice
-from typing import Any, Literal, cast
+from typing import Literal, cast
 
 from pydantic_ai._capability_parts import effective_authority
 from pydantic_ai._genai_prices import best_effort_price
@@ -590,7 +590,7 @@ downloads, is still sent as a file and its URL isn't.
 """
 
 
-def _escaped(value: Any, depth: int = 0) -> Any:
+def _escaped(value: object, depth: int = 0) -> object:
     """*value* with the `<` of each tag the record is written in escaped, or *value* itself when it spells none.
 
     One pass, each node visited once. A value sent as JSON is escaped as its JSON data.
