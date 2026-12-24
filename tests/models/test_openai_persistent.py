@@ -34,6 +34,7 @@ from pydantic_ai.models._continuation import merge_responses
 
 from ..cassette_utils import request_json
 from ..conftest import RequestCapture, try_import
+from .conftest import json_objects
 from .mock_openai import MockOpenAIResponses, get_mock_responses_kwargs, response_message, response_stream
 
 with try_import() as imports_successful:
@@ -334,7 +335,7 @@ async def test_persistent_reasoning_restricted_tool_choice(
 
     body = request_capture.body('/v1/responses')
     assert body['tool_choice'] == {'type': 'function', 'name': 'final_result'}
-    assert {'type': 'clock'} in body['tools']
+    assert {'type': 'clock'} in json_objects(body['tools'])
     timing = _timing_items(result.all_messages())
     assert [item['type'] for item in timing] == ['reasoning_deadline', 'current_time_reminder']
     assert result.output.utc_time in str(timing[1]['current_time'])
@@ -344,16 +345,18 @@ async def test_persistent_reasoning_restricted_tool_choice(
 async def test_openai_rejects_clock_in_allowed_tools(
     allow_model_requests: None, openai_api_key: str, request_capture: RequestCapture
 ):
-    allowed = [{'type': 'function', 'name': 'final_result'}, {'type': 'clock'}]
+    tool_choice = {
+        'type': 'allowed_tools',
+        'mode': 'required',
+        'tools': [{'type': 'function', 'name': 'final_result'}, {'type': 'clock'}],
+    }
     with pytest.raises(ModelHTTPError, match="Invalid value: 'clock'") as exc_info:
         await _clock_agent(openai_api_key, request_capture).run(
             'start',
-            model_settings=OpenAIResponsesModelSettings(
-                extra_body={'tool_choice': {'type': 'allowed_tools', 'mode': 'required', 'tools': allowed}}
-            ),
+            model_settings=OpenAIResponsesModelSettings(extra_body={'tool_choice': tool_choice}),
         )
     assert exc_info.value.status_code == 400
-    assert request_capture.body('/v1/responses')['tool_choice']['tools'] == allowed
+    assert request_capture.body('/v1/responses')['tool_choice'] == tool_choice
 
 
 def _timing_items(messages: list[ModelMessage]) -> list[dict[str, object]]:
