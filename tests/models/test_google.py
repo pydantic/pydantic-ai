@@ -167,13 +167,15 @@ with try_import() as imports_successful:
     from pydantic_ai.providers.google import GoogleProvider
     from pydantic_ai.providers.google_cloud import GoogleCloudProvider
     from pydantic_ai.providers.openai import OpenAIProvider
-    from pydantic_ai_harness.spend_limits import Budget, InMemorySpendStore, SpendLimits, UnpricedModelError
 
 if not imports_successful():  # pragma: lax no cover
     # Define placeholder errors module so parametrize decorators can be parsed
     from types import SimpleNamespace
 
     errors = SimpleNamespace(ServerError=Exception, ClientError=Exception, APIError=Exception)
+
+with try_import() as spend_limits_imports_successful:
+    from pydantic_ai_harness.spend_limits import Budget, InMemorySpendStore, SpendLimits, UnpricedModelError
 
 pytestmark = [
     pytest.mark.skipif(not imports_successful(), reason='google-genai not installed'),
@@ -3674,8 +3676,8 @@ def test_map_usage():
         provider_url='',
     ) == RequestUsage(input_text_tokens=5, details={'text_prompt_tokens': 5})
 
-    # Each remaining count source on its own is also a reported count: dropping any one field from
-    # the gate would leave these responses priced at the measured $0-plus-cost of the other fields.
+    # Each remaining count source on its own is also a reported count: dropping any one field from the gate
+    # would discard its count and mark the response unmeasured.
     for metadata, expected in [
         (
             GenerateContentResponseUsageMetadata(cached_content_token_count=9100),
@@ -3789,11 +3791,12 @@ async def test_google_image_model_tokenless_usage_is_unmeasured(
     assert result.usage == RequestUsage(unmeasured_requests=1)
 
 
+@pytest.mark.skipif(not spend_limits_imports_successful(), reason='pydantic-ai-harness not installed')
 async def test_google_tokenless_usage_metadata_is_unpriced_under_spend_limits(
     allow_model_requests: None, google_provider: GoogleProvider, mocker: MockerFixture
 ):
     """End to end: metadata without token counts must not pass `SpendLimits(on_unpriced='raise')` as priced $0,
-    streamed or not (#20073). Mocked because the API sends split counts on demand; the wire shape is the SDK's."""
+    streamed or not (#20073). Mocked because the API can't be made to omit the split counts on demand."""
 
     def response_with(metadata: GenerateContentResponseUsageMetadata) -> GenerateContentResponse:
         return GenerateContentResponse(
