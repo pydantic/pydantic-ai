@@ -8238,22 +8238,14 @@ async def test_document_url_unsupported_format(bedrock_provider: BedrockProvider
     assert exc_info.value.model_name == 'us.amazon.nova-pro-v1:0'
 
 
-async def test_binary_content_unsupported_document_format(bedrock_provider: BedrockProvider):
+async def test_binary_content_unsupported_document_format(
+    allow_model_requests: None, bedrock_provider: BedrockProvider
+):
     """Binary document content with an unsupported format raises the feature error naming this model."""
     model = BedrockConverseModel('us.amazon.nova-pro-v1:0', provider=bedrock_provider)
 
-    req = [
-        ModelRequest(
-            parts=[
-                UserPromptPart(
-                    content=['Summarize this document', BinaryContent(b'{\\rtf1 hi}', media_type='application/rtf')]
-                )
-            ]
-        ),
-    ]
-
     with pytest.raises(ModelFeatureUnsupportedError, match='Unsupported document format: rtf') as exc_info:
-        await model._map_messages(req, ModelRequestParameters(), None)  # type: ignore[reportPrivateUsage]
+        await Agent(model).run(['Summarize this document', BinaryContent(b'{\\rtf1 hi}', media_type='application/rtf')])
     assert exc_info.value.feature == 'document_input'
     assert exc_info.value.model_name == 'us.amazon.nova-pro-v1:0'
 
