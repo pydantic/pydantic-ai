@@ -954,6 +954,27 @@ def _map_usage(usage: genai_types.UsageMetadata, *, provider_name: str, provider
     it's what genai-prices matches providers on, and it's the same URL a standard request would
     have reported, so Vertex and the Gemini API resolve exactly as they do off a realtime session.
     """
+    # https://ai.google.dev/api/live#UsageMetadata: Live's token counts are optional.
+    # A total alone cannot supply the input/output split,
+    # and modality entries without counts do not establish measured usage. Explicit zero does.
+    token_counts = (
+        usage.prompt_token_count,
+        usage.response_token_count,
+        usage.cached_content_token_count,
+        usage.thoughts_token_count,
+        usage.tool_use_prompt_token_count,
+    )
+    token_details = (
+        usage.prompt_tokens_details,
+        usage.cache_tokens_details,
+        usage.response_tokens_details,
+        usage.tool_use_prompt_tokens_details,
+    )
+    if not any(count is not None for count in token_counts) and not any(
+        item.token_count is not None for details in token_details for item in details or ()
+    ):
+        return RequestUsage(unmeasured_requests=1)
+
     extract_data = usage.model_dump(by_alias=True, exclude={'response_token_count', 'response_tokens_details'})
     extract_data['candidatesTokenCount'] = usage.response_token_count
     extract_data['candidatesTokensDetails'] = [
