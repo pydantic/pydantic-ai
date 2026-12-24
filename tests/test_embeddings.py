@@ -2940,7 +2940,10 @@ async def test_instrumentation_records_settings_without_extra_headers_and_extra_
 
 @pytest.mark.skipif(not logfire_imports_successful(), reason='logfire not installed')
 async def test_instrumentation_records_no_settings_without_include_content(capfire: CaptureLogfire):
-    """A provider setting can carry content, so `embedding_settings` is left off when content capture is off."""
+    """A provider setting can carry content, so `embedding_settings` is left off when content capture is off.
+
+    Not a VCR test: the in-memory `TestEmbeddingModel` makes no HTTP request, and the test reads the exported span.
+    """
     embedder = Embedder(TestEmbeddingModel(), instrument=InstrumentationSettings(include_content=False))
     await embedder.embed_query('Hello, world!', settings={'dimensions': 8})
 
@@ -2957,7 +2960,10 @@ async def test_instrumentation_records_no_settings_without_include_content(capfi
 async def test_instrumentation_records_operational_settings_with_or_without_content(
     capfire: CaptureLogfire, include_content: bool
 ):
-    """An operational setting, like `truncate`, carries no content, so it's on the span either way."""
+    """An operational setting, like `truncate`, carries no content, so it's on the span either way.
+
+    Not a VCR test: the in-memory `TestEmbeddingModel` makes no HTTP request, and the test reads the exported span.
+    """
     embedder = Embedder(TestEmbeddingModel(), instrument=InstrumentationSettings(include_content=include_content))
     await embedder.embed_query('Hello, world!', settings={'truncate': True})
 

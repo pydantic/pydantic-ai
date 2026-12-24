@@ -5178,7 +5178,10 @@ async def test_instrumentation_omits_empty_recorded_settings(capfire: CaptureLog
 @pytest.mark.skipif(not logfire_imports_successful(), reason='logfire not installed')
 @pytest.mark.skipif(not google_imports_successful(), reason='Google Gen AI SDK not installed')
 async def test_instrumentation_never_records_the_google_image_config(capfire: CaptureLogfire):
-    """`google_image_config` passes a raw dict through to the provider's request, so it's never recorded."""
+    """`google_image_config` passes a raw dict through to the provider's request, so it's never recorded.
+
+    Not a VCR test: the in-memory `TestImageGenerationModel` makes no request, and the test reads the exported span.
+    """
     generator = ImageGenerator(TestImageGenerationModel(), instrument=InstrumentationSettings(include_content=True))
     settings: GoogleImageGenerationSettings = {'google_image_config': {'aspect_ratio': '16:9'}}
     await generator.generate('tiny robot', settings=settings)
@@ -5198,6 +5201,8 @@ async def test_instrumentation_records_settings_only_with_include_content(
     """A provider setting can carry prompt text, so the settings dict is recorded only with `include_content`.
 
     Image generation also keeps its `include_model_request_parameters` gate, so the dict needs both flags.
+
+    Not a VCR test: the in-memory `TestImageGenerationModel` makes no request, and the test reads the exported span.
     """
     generator = ImageGenerator(
         TestImageGenerationModel(),
