@@ -2073,6 +2073,7 @@ async def test_a_process_plugin_follows_the_session_being_handled(
             host.interrupt()
             calls.append(f'{host.directory.name} {host.setting("theme")} {host.tasks} {host.idle}')
             assert await host.resolve_model('chosen') == f'{host.directory.name}:chosen'
+            assert await host.expand_model('chosen') == [f'{host.directory.name}:chosen']
             assert host.model_settings('chosen') == {'temperature': 0.1 if host.directory.name == 'a' else 0.2}
 
     Follows.__module__ = module.__name__
@@ -2084,6 +2085,9 @@ async def test_a_process_plugin_follows_the_session_being_handled(
     def session(name: str) -> PluginLoader[None]:
         async def resolve_model(model: str) -> str:
             return f'{name}:{model}'
+
+        async def expand_model(model: str) -> list[str]:
+            return [f'{name}:{model}']
 
         commands = Commands()
         commands.register(Command(name='help', description='Built in', handler=lambda _: ''))
@@ -2102,6 +2106,7 @@ async def test_a_process_plugin_follows_the_session_being_handled(
             idle=lambda: name == 'a',
             live_id=name,
             resolve_model=resolve_model,
+            expand_model=expand_model,
             model_settings=lambda model: ModelSettings(temperature=0.1 if name == 'a' else 0.2),
         )
 
@@ -2116,6 +2121,7 @@ async def test_a_process_plugin_follows_the_session_being_handled(
         assert live is not None and live.plugin.host.live is not None
         assert live.plugin.host.live.current() is a.live_session
         assert await live.plugin.host.resolve_model('chosen') == 'a:chosen'
+        assert await live.plugin.host.expand_model('chosen') == ['a:chosen']
         assert live.plugin.host.model_settings('chosen') == {'temperature': 0.1}
     other = process.live.get('b')
     assert (other.running, other.directory, other.tasks, other.sessions) == (True, tmp_path / 'b', None, None)

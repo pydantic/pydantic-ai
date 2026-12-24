@@ -312,6 +312,7 @@ class SessionPlugins(Generic[DepsT]):
         default_model: Callable[[], Awaitable[Model | str | None]] | None = None,
         default_model_name: Callable[[], Awaitable[str | None]] | None = None,
         resolve_model: Callable[[str], Awaitable[Model | str]] | None = None,
+        expand_model: Callable[[str], Awaitable[Sequence[str]]] | None = None,
         model_settings: Callable[[str], ModelSettings | None] | None = None,
         composer: ComposerAnswerer | None = None,
         settings_overrides: Mapping[str, Mapping[str, JsonValue]] | None = None,
@@ -369,6 +370,7 @@ class SessionPlugins(Generic[DepsT]):
         self._default_model = default_model
         self._default_model_name = default_model_name
         self._resolve_model = resolve_model
+        self._expand_model = expand_model
         self._model_settings = model_settings
         self._composer = composer
         self._settings_overrides: dict[str, dict[str, JsonValue]] = {
@@ -448,6 +450,7 @@ class SessionPlugins(Generic[DepsT]):
             default_model=default_model,
             default_model_name=default_model_name,
             resolve_model=resolve_model,
+            expand_model=expand_model,
             model_settings=model_settings,
             composer=composer,
             append_to_draft=append_to_draft,
@@ -1036,6 +1039,7 @@ class SessionPlugins(Generic[DepsT]):
             if process
             else self._default_model_name,
             resolve_model=(lambda name: here().resolve_model(name)) if process else self._resolve_model,
+            expand_model=(lambda name: here().expand_model(name)) if process else self._expand_model,
             model_settings=(lambda name: here().model_settings(name)) if process else self._model_settings,
             composer=ask_here if process else self._composer,
             append_to_draft=(lambda text: here().append_to_draft(text)) if process else self._append_to_draft,

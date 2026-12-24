@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 
 from pydantic_ai.exceptions import (
     ContentFilterError,
+    FallbackExceptionGroup,
     ModelAPIError,
     ModelAuthenticationError,
     ModelConnectionError,
@@ -168,16 +169,38 @@ def _classify_transient_error(exc: BaseException, *, target: str) -> ClassifiedE
     return None
 
 
+def _shared_failure(group: FallbackExceptionGroup, *, now: float) -> tuple[Exception, float | None] | None:
+    """One of `group`'s errors and the soonest retry when each reports one, if all of them are the same kind of failure."""
+    errors: tuple[Exception, ...] = group.exceptions
+    kinds = {
+        _classify_limit_error(exc, target='', retry_after=None, at=None)
+        or _classify_request_error(exc, target='')
+        or _classify_transient_error(exc, target='')
+        for exc in errors
+    }
+    if len(kinds) > 1 or None in kinds:
+        return None
+    waits = [wait for exc in errors if (wait := extract_retry_after(exc, now=now)) is not None]
+    return errors[0], min(waits) if len(waits) == len(errors) else None
+
+
 def classify_model_error(
     exc: BaseException, *, model_name: str | None = None, now: float | None = None, absolute: bool = False
 ) -> ClassifiedError | None:
     """Classify a model or provider exception into a human-readable summary and actionable guidance.
 
     `absolute` states reset times as UTC timestamps instead of durations, for text that is saved and read later.
+    A `FallbackExceptionGroup` is classified when all its models failed the same way.
     """
     target = _model_label(exc, model_name)
     now = time.time() if now is None else now
-    retry_after = extract_retry_after(exc, now=now)
+    if isinstance(exc, FallbackExceptionGroup):
+        if (shared := _shared_failure(exc, now=now)) is None:
+            return None
+        exc, retry_after = shared
+        target = f'{target} and its fallbacks'
+    else:
+        retry_after = extract_retry_after(exc, now=now)
     return (
         _classify_limit_error(exc, target=target, retry_after=retry_after, at=now if absolute else None)
         or _classify_request_error(exc, target=target)

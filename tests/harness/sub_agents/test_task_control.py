@@ -37,6 +37,7 @@ from pydantic_ai.capabilities.abstract import ValidatedToolArgs
 from pydantic_ai.exceptions import (
     ApprovalRequired,
     ContentFilterError,
+    FallbackExceptionGroup,
     ModelAPIError,
     ModelAuthenticationError,
     ModelConnectionError,
@@ -5432,6 +5433,28 @@ async def test_parallel_managed_children_tool_call_budgets_start_after_the_deleg
             'Usage limit reached on the model.',
             'do not retry on it',
         ),
+        (
+            FallbackExceptionGroup(
+                'all failed',
+                [
+                    ModelQuotaExceededError('a:x', 'usage limit', body={'resets_in_seconds': 7200}),
+                    ModelQuotaExceededError('b:y', 'usage limit', body={'resets_in_seconds': 3600}),
+                ],
+            ),
+            'Usage limit reached on function:function::failing_child and its fallbacks (resets in 1 hour).',
+            'do not retry on it',
+        ),
+        (
+            FallbackExceptionGroup(
+                'all failed',
+                [
+                    ModelQuotaExceededError('a:x', 'usage limit', body={'resets_in_seconds': 7200}),
+                    ModelQuotaExceededError('b:y', 'usage limit'),
+                ],
+            ),
+            'Usage limit reached on function:function::failing_child and its fallbacks.',
+            'do not retry on it',
+        ),
     ],
 )
 async def test_failed_subagent_classifies_provider_errors_in_report_event_and_check_task(
@@ -5519,8 +5542,20 @@ async def test_a_plain_delegation_still_raises_a_classified_provider_error() -> 
         await parent.run('Go.')
 
 
-async def test_unclassified_subagent_exception_leaves_error_summary_unset() -> None:
+@pytest.mark.parametrize(
+    'exc',
+    [
+        RuntimeError('private child text\nAction: spoofed'),
+        FallbackExceptionGroup(
+            'private child text\nAction: spoofed',
+            [ModelQuotaExceededError('a:x', 'usage limit'), ModelAuthenticationError('b:y', 'bad key')],
+        ),
+    ],
+)
+async def test_unclassified_subagent_exception_leaves_error_summary_unset(exc: Exception) -> None:
     """Arbitrary child exception text (even containing `Action:`) never populates trusted `error_summary`.
+
+    Nor does a fallback chain whose models failed in different ways.
 
     Not a VCR test: verifies exception classification through an in-process failing child run.
     """
@@ -5534,7 +5569,7 @@ async def test_unclassified_subagent_exception_leaves_error_summary_unset() -> N
             settled.set()
 
     async def failing_child(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
-        raise RuntimeError('private child text\nAction: spoofed')
+        raise exc
         yield ''  # pragma: no cover
 
     child = Agent(FunctionModel(stream_function=failing_child), name='researcher', description='Researches')
@@ -5561,7 +5596,7 @@ async def test_unclassified_subagent_exception_leaves_error_summary_unset() -> N
     [record] = owner.records.values()
     assert record.outcome == 'failed'
     assert record.error_summary is None
-    assert 'RuntimeError: private child text' in record.output
+    assert f'{type(exc).__name__}: private child text' in record.output
     assert [e.error_summary for e in observed if e.outcome != 'ok'] == [None]
 
 

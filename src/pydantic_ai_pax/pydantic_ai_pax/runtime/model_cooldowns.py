@@ -6,12 +6,18 @@ import logging
 import sqlite3
 import time
 import weakref
-from collections.abc import Callable
+from collections.abc import AsyncGenerator, Callable
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from pydantic_ai.exceptions import ModelQuotaExceededError
-from pydantic_ai.messages import ModelResponse
+from pydantic_ai.messages import ModelMessage, ModelResponse
+from pydantic_ai.models import Model, ModelRequestParameters, StreamedResponse
+from pydantic_ai.models.wrapper import WrapperModel
+from pydantic_ai.settings import ModelSettings
+from pydantic_ai.tools import RunContext
 from pydantic_ai_harness.sub_agents._errors import extract_retry_after, format_reset_duration, format_reset_time
 
 if TYPE_CHECKING:
@@ -100,29 +106,28 @@ class ModelCooldowns:
         except sqlite3.Error as exc:
             logging.getLogger(__name__).warning('Could not save the quota cooldown for %s: %s', model_id, exc)
 
-    def resets_at(self, model_id: str) -> float | None:
-        """When `model_id`'s quota cooldown ends, or `None` when it is not exhausted."""
-        resets_at = self._resets_at.get(model_id)
-        if resets_at is None or resets_at <= self._clock():
-            self._resets_at.pop(model_id, None)
+    def resets_at(self, *model_ids: str) -> float | None:
+        """When the first of `model_ids`' quota cooldowns ends, or `None` unless all of them are exhausted."""
+        active = self.active()
+        if not all(model_id in active for model_id in model_ids):
             return None
-        return resets_at
+        return min((self._resets_at[model_id] for model_id in model_ids), default=None)
 
-    def remaining(self, model_id: str) -> float | None:
-        """Seconds remaining in `model_id`'s quota cooldown."""
-        resets_at = self.resets_at(model_id)
+    def remaining(self, *model_ids: str) -> float | None:
+        """Seconds until the first of `model_ids` resets, or `None` unless all of them are exhausted."""
+        resets_at = self.resets_at(*model_ids)
         return None if resets_at is None else resets_at - self._clock()
 
-    def status_label(self, model_id: str) -> str | None:
+    def status_label(self, *model_ids: str) -> str | None:
         """Human-readable cooldown suffix for UI and prompts, or `None` when not exhausted."""
-        left = self.remaining(model_id)
+        left = self.remaining(*model_ids)
         if left is None:
             return None
         return f'quota exhausted, resets in {format_reset_duration(left)}'
 
-    def notice_label(self, model_id: str) -> str | None:
+    def notice_label(self, *model_ids: str) -> str | None:
         """Cooldown suffix naming the absolute reset time, stable for the whole cooldown, for model-facing text."""
-        resets_at = self.resets_at(model_id)
+        resets_at = self.resets_at(*model_ids)
         if resets_at is None:
             return None
         until = format_reset_time(resets_at)
@@ -133,3 +138,42 @@ class ModelCooldowns:
         now = self._clock()
         self._resets_at = {name: resets_at for name, resets_at in self._resets_at.items() if resets_at > now}
         return {name: resets_at - now for name, resets_at in self._resets_at.items()}
+
+
+@dataclass(init=False)
+class CooldownModel(WrapperModel):
+    """One model of a fallback chain, recording its quota cooldown as `name`: the chain's error can't tell accounts apart."""
+
+    def __init__(self, wrapped: Model | str, *, name: str, cooldowns: ModelCooldowns) -> None:
+        super().__init__(wrapped)
+        self._name = name
+        self._cooldowns = cooldowns
+
+    async def request(
+        self,
+        messages: list[ModelMessage],
+        model_settings: ModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+    ) -> ModelResponse:
+        try:
+            return await super().request(messages, model_settings, model_request_parameters)
+        except ModelQuotaExceededError as exc:
+            self._cooldowns.record_error(self._name, exc)
+            raise
+
+    @asynccontextmanager
+    async def request_stream(
+        self,
+        messages: list[ModelMessage],
+        model_settings: ModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+        run_context: RunContext[Any] | None = None,
+    ) -> AsyncGenerator[StreamedResponse]:
+        try:
+            async with super().request_stream(
+                messages, model_settings, model_request_parameters, run_context
+            ) as response:
+                yield response
+        except ModelQuotaExceededError as exc:
+            self._cooldowns.record_error(self._name, exc)
+            raise

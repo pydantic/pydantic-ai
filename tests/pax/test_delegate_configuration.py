@@ -44,7 +44,7 @@ from pydantic_ai_pax.models.connections import save_token_connection
 from pydantic_ai_pax.models.resolver import ModelResolver, model_has_credentials
 from pydantic_ai_pax.plugins import ModelProvider, NoSettings, Plugin, PluginHost, SessionStart
 from pydantic_ai_pax.plugins.loader import SessionPlugins
-from pydantic_ai_pax.runtime.model_cooldowns import ModelCooldowns
+from pydantic_ai_pax.runtime.model_cooldowns import CooldownModel, ModelCooldowns
 from pydantic_ai_pax.runtime.session import (
     ClampOversizedParts,
     InheritedSelectionFallback,
@@ -364,6 +364,7 @@ def test_settings_saved_under_the_old_names_still_load() -> None:
 async def test_plugin_host_model_defaults_without_session() -> None:
     host = PluginHost[object](name='standalone', console=Console(file=io.StringIO()), settings={})
     assert await host.resolve_model('test') == 'test'
+    assert await host.expand_model('test') == ('test',)
     assert host.model_settings('test') is None
 
 
@@ -1157,6 +1158,108 @@ async def test_quota_cooldown_marks_picker_rejects_exhausted_aliases_and_persist
         with owner.bind():
             await agent_quota.run('go once more', workspace=Workspace(LocalWorkspaceBackend(tmp_path)))
     assert reloaded_cooldowns.remaining('anthropic:claude-opus-5-5') == pytest.approx(600.0)
+
+
+@pytest.mark.filterwarnings("ignore:`Coder` can't read model-specific instructions from `FallbackModel`:UserWarning")
+async def test_a_chain_out_of_quota_is_refused_and_skips_its_exhausted_models(tmp_path: Path) -> None:
+    """A chain cools down model by model: refused while all are out of quota, else run on the others alone.
+
+    Not a VCR test: local `FunctionModel`s drive the quota failures and the delegations.
+    """
+    now = [1_000.0]
+    context, _ = make_context(tmp_path)
+    store = context.store
+    cooldowns = ModelCooldowns(store=store, clock=lambda: now[0])
+    context.cooldowns = cooldowns
+    chains = {'chain:review': ['a:x', 'b:y'], 'chain:spare': ['a:x', 'c:z']}
+    for name, members in chains.items():
+        store.save_chain(name=name.removeprefix('chain:'), models=members)
+    resets = {'a:x': 600, 'b:y': 1200}
+    resolved: list[str] = []
+
+    async def resolve(name: str) -> Model:
+        resolved.append(name)
+
+        def exhausted() -> ModelQuotaExceededError:
+            return ModelQuotaExceededError('x', 'usage limit', body={'resets_in_seconds': resets[name]})
+
+        def answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            raise exhausted()
+
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            if name in resets:
+                raise exhausted()
+            yield f'ran on {name}'
+
+        return FunctionModel(answer, stream_function=stream, model_name=name)
+
+    async def expand(name: str) -> list[str]:
+        if name == 'chain:gone':
+            raise UserError('No chain named gone.')
+        return chains.get(name, [name])
+
+    models = {'review': 'chain:review', 'spare': 'chain:spare', 'gone': 'chain:gone', 'only': 'b:y'}
+    host = PluginHost[object](
+        name='coder',
+        console=Console(file=io.StringIO()),
+        settings={
+            'repo_context': False,
+            'skill_folders': [],
+            'agent_folders': [],
+            'sub_agent_models': {key: {'model': model} for key, model in models.items()},
+        },
+        settings_database=store.path,
+        resolve_model=resolve,
+        expand_model=expand,
+    )
+    instructions: list[str] = []
+    outputs: list[str] = []
+
+    async def delegate(model: str) -> str:
+        def parent(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            instructions.append(info.instructions or '')
+            outputs.extend(str(part.content) for part in messages[-1].parts if isinstance(part, ToolReturnPart))
+            if len(messages) == 1:
+                args = {'agent_name': 'self', 'task': 'go', 'model': model}
+                return ModelResponse(parts=[ToolCallPart('delegate_task', args)])
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = await _stock_agent(host, FunctionModel(parent))
+        resolved.clear()
+        async with DelegationTasks().opened() as owner:
+            with owner.bind():
+                await agent.run('go', workspace=Workspace(LocalWorkspaceBackend(tmp_path)))
+        return outputs[-1]
+
+    assert 'Usage limit reached on chain:review and its fallbacks' in await delegate('review')
+    assert resolved == ['a:x', 'b:y']
+    assert cooldowns.active() == {'a:x': 600.0, 'b:y': 1200.0}
+    assert '`review`' not in instructions[0]
+
+    refusal = await delegate('review')
+    assert "Model 'chain:review' is unavailable (quota exhausted, resets in 10 minutes)" in refusal
+    assert 'Try one of: spare, gone.' in refusal
+    assert resolved == []
+    assert '- `review` (quota exhausted until ' in instructions[-1]
+    assert '- `only` (quota exhausted until ' in instructions[-1]
+    assert '- `spare` (' not in instructions[-1]
+    picker = build_model_picker(context, focus='chain:review')
+    assert picker.highlighted is not None and 'resets in 10 minutes' in picker.highlighted.label
+    assert 'Warning: quota exhausted' in ' '.join(preview(picker, picker.highlighted).split())
+
+    assert 'ran on c:z' in await delegate('spare')
+    assert resolved == ['c:z']
+
+    # Once `a:x` resets, the chain runs on it alone.
+    now[0] += 700
+    assert 'Usage limit reached' in await delegate('review')
+    assert resolved == ['a:x']
+    assert cooldowns.active() == {'a:x': 600.0, 'b:y': 500.0}
+
+    # A request that doesn't stream records its cooldown too.
+    with pytest.raises(ModelQuotaExceededError):
+        await Agent(CooldownModel(await resolve('b:y'), name='b:y', cooldowns=cooldowns)).run('go')
+    assert cooldowns.active() == {'a:x': 600.0, 'b:y': 1200.0}
 
 
 class _AcmeModelPlugin(Plugin[NoSettings, object]):
