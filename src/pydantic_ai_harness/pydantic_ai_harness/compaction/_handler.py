@@ -276,8 +276,16 @@ def left_out_note(count: int, tokens: int) -> str:
     return f'{count} earlier {messages} (~{tokens} tokens) {"was" if count == 1 else "were"} left out.'
 
 
-def cleared_note(count: int) -> str:
-    """The note in place of *count* cleared tool results."""
+CLEARED_NOTE = 'Earlier tool results were cleared to save context. Call the tool again if you need its result.'
+"""The note in place of cleared tool results.
+
+It opens the history, so it doesn't say how many: a count would change with every clear, and each change would miss
+the prompt cache from the top of the history on. The count is in the part's `CLEARED_NOTE_METADATA`.
+"""
+
+
+def _counted_cleared_note(count: int) -> str:
+    """The note histories saved before `CLEARED_NOTE` hold in place of *count* cleared tool results."""
     cleared = f'{count} earlier tool result was' if count == 1 else f'{count} earlier tool results were'
     return f'{cleared} cleared to save context. Call the tool again if you need its result.'
 
@@ -290,14 +298,14 @@ def split_note(part: CompactionPart) -> tuple[str, str]:
     if not isinstance(note, str):
         # A part written before its notes were recorded: a cleared note is the one that can be found, by its count.
         cleared = metadata.get(CLEARED_NOTE_METADATA)
-        note = cleared_note(cleared) if isinstance(cleared, int) else ''
+        note = _counted_cleared_note(cleared) if isinstance(cleared, int) else ''
     if not note or not text.endswith(note):
         return text, ''
     return text.removesuffix(note).removesuffix('\n\n'), note
 
 
 def with_cleared_note(messages: list[ModelMessage], cleared: int) -> tuple[list[ModelMessage], CompactionPart]:
-    """*messages*, whose tool results were cleared in place, with a note saying *cleared* of them were.
+    """*messages*, whose tool results were cleared in place, with a note saying so and *cleared* in its metadata.
 
     Every model is sent the history from the latest request-side `CompactionPart` on, so the note can't go after
     one, or what it marks would be left out: it takes the latest one's place, carrying its text, such as an earlier
@@ -308,9 +316,10 @@ def with_cleared_note(messages: list[ModelMessage], cleared: int) -> tuple[list[
     """
     latest = latest_compaction(messages)
     if latest is None:
-        note = cleared_note(cleared)
         part = CompactionPart(
-            content=note, kind='truncation', metadata={CLEARED_NOTE_METADATA: cleared, NOTE_METADATA: note}
+            content=CLEARED_NOTE,
+            kind='truncation',
+            metadata={CLEARED_NOTE_METADATA: cleared, NOTE_METADATA: CLEARED_NOTE},
         )
         standing, rest = split_standing_prompt(messages)
         return [with_part(standing, part), *rest], part
@@ -320,10 +329,9 @@ def with_cleared_note(messages: list[ModelMessage], cleared: int) -> tuple[list[
         earlier = metadata.get(CLEARED_NOTE_METADATA)
         text, notes = split_note(previous)
         if isinstance(earlier, int):
-            notes = notes.removesuffix(cleared_note(earlier)).removesuffix('\n\n')
+            notes = notes.removesuffix(CLEARED_NOTE).removesuffix(_counted_cleared_note(earlier)).removesuffix('\n\n')
             cleared += earlier
-        note = cleared_note(cleared)
-        notes = f'{notes}\n\n{note}' if notes else note
+        notes = f'{notes}\n\n{CLEARED_NOTE}' if notes else CLEARED_NOTE
         metadata[CLEARED_NOTE_METADATA] = cleared
         metadata[NOTE_METADATA] = notes
         part = CompactionPart(content=f'{text}\n\n{notes}' if text else notes, kind=previous.kind, metadata=metadata)

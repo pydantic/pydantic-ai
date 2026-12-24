@@ -316,7 +316,7 @@ class TestHandlers:
         assert record.part.content == snapshot("""\
 Earlier work.
 
-2 earlier tool results were cleared to save context. Call the tool again if you need its result.\
+Earlier tool results were cleared to save context. Call the tool again if you need its result.\
 """)
 
     async def test_reset_replaces_its_notice_and_needs_a_response_since_the_last(self) -> None:
@@ -678,15 +678,15 @@ class TestIncrementalSummary:
         assert record.part.content == snapshot("""\
 Summary 1.
 
-2 earlier tool results were cleared to save context. Call the tool again if you need its result.\
+Earlier tool results were cleared to save context. Call the tool again if you need its result.\
 """)
-        # A later clear replaces the note, still after the summary.
+        # A later clear keeps the note's text, so the prompt cache holds up to the oldest result it clears.
         again = await clear.compact_history([*cleared.all_messages(), _user('more'), *_reads(3, 5), _reply('done')])
         [record] = again.compactions
         assert record.part.content == snapshot("""\
 Summary 1.
 
-4 earlier tool results were cleared to save context. Call the tool again if you need its result.\
+Earlier tool results were cleared to save context. Call the tool again if you need its result.\
 """)
 
         updated = await summarize.compact_history([*again.all_messages(), _user('more'), _reply('ok ' * 300)])
@@ -695,6 +695,27 @@ Summary 1.
         assert 'cleared to save context' not in prompts[1]
         [record] = updated.compactions
         assert record.part.content == 'Summary 2.'
+
+    async def test_a_counted_note_from_an_earlier_version_is_replaced(self) -> None:
+        """A history saved when the note still held a count gets the fixed text in its place, not a second note."""
+        counted = '2 earlier tool results were cleared to save context. Call the tool again if you need its result.'
+        key = 'pydantic-ai-harness.compaction.'
+        saved = CompactionPart(
+            content=f'Summary 1.\n\n{counted}',
+            metadata={f'{key}cleared-results.v1': 2, f'{key}note.v1': counted},
+        )
+        clear = Agent(TestModel(), capabilities=[ClearToolResults(keep_pairs=1)])
+        cleared = await clear.compact_history(
+            [ModelRequest(parts=[saved]), _user('next'), *_reads(0, 3), _reply('done')]
+        )
+        [record] = cleared.compactions
+        assert record.part.content == snapshot("""\
+Summary 1.
+
+Earlier tool results were cleared to save context. Call the tool again if you need its result.\
+""")
+        assert record.part.metadata is not None
+        assert record.part.metadata[f'{key}cleared-results.v1'] == 4
 
     async def test_the_summary_prompt_asks_to_carry_the_original_request(self) -> None:
         prompts: list[str] = []
