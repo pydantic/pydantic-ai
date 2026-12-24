@@ -1336,6 +1336,19 @@ async def test_v2_a_failed_resume_keeps_the_session_and_its_running_turn(
     assert [(model.entered, model.open) for model in built] == [(1, 0)]
 
 
+def _signal_resumes(monkeypatch: pytest.MonkeyPatch) -> asyncio.Semaphore:
+    """A semaphore released each time the server starts handling a `session/resume`."""
+    received = asyncio.Semaphore(0)
+    resume_session = pax_acp.PaxACPv2Agent.resume_session
+
+    async def signalling_resume(self: pax_acp.PaxACPv2Agent, session_id: str, cwd: str, **kwargs: object) -> object:
+        received.release()
+        return await resume_session(self, session_id, cwd, **kwargs)  # pyright: ignore[reportArgumentType]
+
+    monkeypatch.setattr(pax_acp.PaxACPv2Agent, 'resume_session', signalling_resume)
+    return received
+
+
 async def test_v2_a_resume_commits_before_the_resources_it_replaces_have_closed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1369,9 +1382,9 @@ async def test_v2_a_resume_commits_before_the_resources_it_replaces_have_closed(
                 conn.resume_session(session_id=session.session_id, cwd=str(tmp_path)), timeout=READINESS_WAIT_TIMEOUT
             )
             assert events == ['load', 'load']
+            received = _signal_resumes(monkeypatch)
             resume = asyncio.create_task(conn.resume_session(session_id=session.session_id, cwd=str(tmp_path)))
-            # Answered after the resume was received, which is by then waiting.
-            await conn.list_sessions()
+            await asyncio.wait_for(received.acquire(), timeout=READINESS_WAIT_TIMEOUT)
             assert events == ['load', 'load']
             release.set()
             await resume
@@ -1412,39 +1425,56 @@ async def test_v2_overlapping_resumes_use_the_last_ones_folder_and_plugins(
 ) -> None:
     """Of two overlapping resumes, the last to finish supplies both the session's folder and its resources.
 
-    Not a VCR test: `TestModel` drives the run, and what is pinned is which resources it runs on.
+    Not a VCR test: what is pinned is which resources a turn runs on, with no provider request to record.
     """
-    folders = {name: tmp_path / name for name in ('first', 'second')}
-    for folder in folders.values():
-        folder.mkdir()
-    opened: list[str] = []
+    opened: dict[str, pax_acp._SessionResources] = {}  # pyright: ignore[reportPrivateUsage]
+    ran_on: list[str] = []
     building = asyncio.Event()
     release = asyncio.Event()
     open_session_agent = pax_acp._open_session_agent  # pyright: ignore[reportPrivateUsage]
 
     async def gated_open(session: ACPv2Session, **kwargs: object) -> object:
-        opened.append(Path(session.cwd).name)
         building.set()
         await release.wait()
-        return await open_session_agent(session, **kwargs)  # pyright: ignore[reportArgumentType]
+        result = await open_session_agent(session, **kwargs)  # pyright: ignore[reportArgumentType]
+        opened[Path(session.cwd).name] = result[1]
+        return result
 
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        ran_on.extend(name for name, resources in opened.items() if resources.in_use)
+        yield 'ok'
+
+    async def resolve(self: object, name: str) -> EnteredModel:
+        return EnteredModel(stream_function=stream, model_name=name)
+
+    monkeypatch.setattr(ModelResolver, 'resolve', resolve)
+    for name in ('first', 'second'):
+        (tmp_path / name).mkdir()
     store = SettingsStore(tmp_path / 'config.db')
-    async with open_acp_router(workspace=tmp_path, model='test', store=store, usage_limits=UsageLimits()) as router:
-        async with wire_router_v2(router) as (conn, _client):
+    async with open_acp_router(
+        workspace=tmp_path, model='acme:gpt-5.6', store=store, usage_limits=UsageLimits()
+    ) as router:
+        async with wire_router_v2(router) as (conn, client):
             await conn.initialize(protocol_version=2, info=v2_schema.Implementation(name='zed', version='1.0.0'))
             session = await conn.new_session(cwd=str(tmp_path))
             monkeypatch.setattr(pax_acp, '_open_session_agent', gated_open)
-            first = asyncio.create_task(conn.resume_session(session_id=session.session_id, cwd=str(folders['first'])))
+            first = asyncio.create_task(conn.resume_session(session_id=session.session_id, cwd=str(tmp_path / 'first')))
             await asyncio.wait_for(building.wait(), timeout=READINESS_WAIT_TIMEOUT)
-            second = asyncio.create_task(conn.resume_session(session_id=session.session_id, cwd=str(folders['second'])))
-            # Answered after the second resume was received.
-            await conn.list_sessions()
+            received = _signal_resumes(monkeypatch)
+            second = asyncio.create_task(
+                conn.resume_session(session_id=session.session_id, cwd=str(tmp_path / 'second'))
+            )
+            await asyncio.wait_for(received.acquire(), timeout=READINESS_WAIT_TIMEOUT)
             release.set()
             await first
             await second
-            assert opened == ['first', 'second']
+            assert list(opened) == ['first', 'second']
             [info] = (await conn.list_sessions()).sessions
-            assert info.cwd == str(folders['second'])
+            assert info.cwd == str(tmp_path / 'second')
+            await conn.prompt(session_id=session.session_id, prompt=[v2_schema.TextContentBlock(text='hi')])
+            # Each resume reported an idle session too.
+            await client.wait_for_idle(count=3)
+            assert ran_on == ['second']
 
 
 async def test_v2_a_close_during_a_resume_closes_the_rebuilt_resources(
