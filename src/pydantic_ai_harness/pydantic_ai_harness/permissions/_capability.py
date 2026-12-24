@@ -1523,6 +1523,13 @@ def _rule_spec(rule: PermissionRule[Any]) -> PermissionRuleSpec:
     return spec
 
 
+def has_managed_permissions(
+    ctx: RunContext[AgentDepsT], capabilities: Iterable[AbstractCapability[AgentDepsT]]
+) -> bool:
+    """Whether any `Permissions` among `capabilities` has a managed layer for `ctx`'s run."""
+    return any(_managed_layer(permissions, ctx) is not None for permissions in _permissions(capabilities))
+
+
 def inherited_managed_permissions(ctx: RunContext[AgentDepsT]) -> list[Permissions[AgentDepsT]]:
     """The managed layer of each `Permissions` on `ctx`'s run, for a `SubAgents` delegate to inherit.
 

@@ -103,6 +103,7 @@ from pydantic_ai_harness.permissions._capability import (
     CarriedLayer,
     carried_layers,
     carrying_managed_layer,
+    has_managed_permissions,
     inherited_managed_permissions,
     managed_layer_specs,
 )
@@ -1663,7 +1664,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         sub_agent: SubAgent[AgentDepsT] | None = None
         key: str | None = None
         if remote is not None:
-            _check_remote(ctx, agent_name, model)
+            _check_remote(ctx, agent_name, model, self._shared_capabilities)
             resumable, can_ask, task_authority = remote.resumable, remote.can_ask_questions, remote.task_authority
         else:
             sub_agent = self._resolve_agent(ctx, agent_name)
@@ -2838,9 +2839,17 @@ def _runs_child_workflows(agent: AbstractAgent[Any, Any]) -> bool:
     return durability is not None and durability.engine_spec.engine_name in ('Temporal', 'DBOS')
 
 
-def _check_remote(ctx: RunContext[Any], agent_name: str, model: str | None) -> None:
+def _check_remote(
+    ctx: RunContext[Any],
+    agent_name: str,
+    model: str | None,
+    shared_capabilities: Sequence[AgentCapability[Any]] = (),
+) -> None:
     """Refuse a delegation to a remote sub-agent that can't honor this run: see `_delegate_controlled`."""
-    if inherited_managed_permissions(ctx):
+    shared_instances: list[AbstractCapability[Any]] = [
+        cap for cap in shared_capabilities if isinstance(cap, AbstractCapability)
+    ]
+    if inherited_managed_permissions(ctx) or has_managed_permissions(ctx, shared_instances):
         # The worker runs its own agent in another process, where the parent can't hold it to the layer.
         raise UserError(
             f'Remote sub-agent {agent_name!r} would run without the `max_mode` and `managed_rules` of this '

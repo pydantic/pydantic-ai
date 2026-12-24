@@ -4612,6 +4612,33 @@ class TestRemoteDelegates:
         with pytest.raises(UserError, match="Remote sub-agent 'remote' would run without"):
             await agent.run('go')
 
+    async def test_a_remote_delegate_is_refused_under_shared_managed_permissions(self) -> None:
+        """Shared `Permissions` can't reach a remote worker either, so its managed layer must still refuse delegation."""
+
+        def delegate(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(parts=[ToolCallPart('delegate_task', {'agent_name': 'remote', 'task': 'write note'})])
+
+        agent = Agent[None, str](
+            FunctionModel(delegate),
+            deps_type=type(None),
+            capabilities=[
+                SubAgents[None](
+                    task_control=TaskControl(
+                        remote_agents=[RemoteSubAgent(name='remote')], transport=InMemoryTransport()
+                    ),
+                    shared_capabilities=[
+                        Permissions[None](
+                            'full',
+                            max_mode='read-only',
+                            managed_rules=[PermissionRule('deny', tools=['write_note'])],
+                        )
+                    ],
+                ),
+            ],
+        )
+        with pytest.raises(UserError, match="Remote sub-agent 'remote' would run without"):
+            await agent.run('go')
+
 
 class TestInheritedInDurableUnits:
     """A durable unit's context carries the agent but not the run's capabilities."""
