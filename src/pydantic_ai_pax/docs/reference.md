@@ -3303,8 +3303,8 @@ applies, but `pax config show` warns that it is not locked down. On Windows, whe
 
 Order, lowest to highest: Pax's defaults, `defaults`, your saved settings, the project file, launch flags, then the
 `locked` keys. These are refused with `Locked by your organization's managed settings (PATH).`, or, at launch, with
-a message that names the file: `/set` and `/config` of a locked key, `pax config set` and `reset` of one, `--request-limit` when that setting is locked, a project file that sets one, and `/permissions` wider than
-`max_permission_mode`. `pax config show` and `/config show` list what the file sets first, under
+a message that names the file: `/set` and `/config` of a locked key, `pax config set` and `reset` of one, `--request-limit` when that setting is locked, and `/permissions` wider than
+`max_permission_mode`. A project file that sets a locked key does not stop startup: Pax ignores that key and names it at startup and in `/project`. `pax config show` and `/config show` list what the file sets first, under
 `Managed by your organization (PATH)`.
 
 A file that cannot be read, is not valid JSON, has a key Pax does not know outside `defaults`, has a bad rule

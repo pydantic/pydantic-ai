@@ -4,6 +4,7 @@ Not VCR tests: reading the file, merging settings and deciding calls are local, 
 `FunctionModel` or `TestModel`, so there is no provider request to record.
 """
 
+import io
 import json
 import os
 import sys
@@ -22,6 +23,7 @@ from opentelemetry import baggage, propagate
 from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from pydantic import JsonValue
+from rich.console import Console
 
 from pydantic_ai import Agent, DeferredToolRequests, Tool
 from pydantic_ai.capabilities import AbstractCapability, Instrumentation, LocalWorkspace
@@ -36,6 +38,7 @@ from pydantic_ai_harness.sub_agents import SubAgents
 from pydantic_ai_pax.builtin_plugins.logfire_session import SessionTracing
 from pydantic_ai_pax.cli.acp import open_acp_router
 from pydantic_ai_pax.cli.command_context import CommandContext
+from pydantic_ai_pax.cli.headless import run_headless
 from pydantic_ai_pax.commands import config_command, refuse_locked
 from pydantic_ai_pax.config import Settings, managed as managed_module
 from pydantic_ai_pax.config.managed import (
@@ -67,6 +70,7 @@ from pydantic_ai_pax.runtime.permissions import (
     session_permissions,
 )
 from pydantic_ai_pax.ui.rendering.status import Status
+from pydantic_ai_pax.ui.rendering.welcome import print_welcome
 from tests.harness.experimental.acp._wire import wire_router_v1
 from tests.pax.cli_runner import CliRunner
 from tests.pax.test_acp import (  # noqa: F401 -- `served` and `models` are fixtures
@@ -78,6 +82,7 @@ from tests.pax.test_acp import (  # noqa: F401 -- `served` and `models` are fixt
 from tests.pax.test_permissions import COMMAND, RAN, Person, calling, removing_agent, run, run_command, runtime
 
 LOCKED_BY = "Locked by your organization's managed settings"
+IGNORED = "Ignoring project settings locked by your organization's managed settings: request_limit"
 
 PointAt = Callable[[Mapping[str, object] | str], Path]
 
@@ -507,17 +512,38 @@ def test_launch_settings_keep_the_agent_model_unset(store: SettingsStore) -> Non
     assert launch(ProjectSettings()).model is None
 
 
-def test_a_project_file_cannot_set_a_locked_key(tmp_path: Path, point_at: PointAt) -> None:
+def test_a_project_file_naming_a_locked_key_loads_without_it(
+    tmp_path: Path, store: SettingsStore, point_at: PointAt
+) -> None:
     point_at({'requirements': {'locked': ['run.request_limit']}, 'defaults': {'run.request_limit': 9}})
     project = tmp_path / 'repo'
     (project / '.pax').mkdir(parents=True)
     (project / '.git').mkdir()
     settings = project / '.pax' / 'settings.json'
-    settings.write_text('{"request_limit": 5}')
-    with pytest.raises(ValueError, match=r'request_limit` is locked by your organization.*managed-settings.json'):
-        load_project_settings(project)
-    settings.write_text('{"tool_retries": 5}')
-    assert load_project_settings(project).pending == {'run.tool_retries': 5}
+    settings.write_text('{"request_limit": 5, "tool_retries": 5}')
+    store.approve_project_settings(project, {'run.request_limit': 5})  # Approved before the key was locked.
+    declared = load_project_settings(project, store=store)
+    assert (declared.overrides, declared.pending) == ({}, {'run.tool_retries': 5})
+    launch = LaunchSettings(store=store, managed=load_managed_settings())
+    assert launch(declared).request_limit == 9
+
+    output = io.StringIO()
+    print_welcome(declared, Console(file=output, width=300))
+    assert IGNORED in output.getvalue()
+    shown = CommandContext(
+        settings=Settings(), store=store, apply_setting=lambda key, settings: None, project=declared
+    ).project_command([])
+    assert "request_limit (ignored, locked by your organization's managed settings)" in shown
+    assert 'approved earlier' not in shown
+
+
+async def test_a_headless_run_names_an_ignored_locked_key(
+    tmp_path: Path, store: SettingsStore, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    project = ProjectSettings(path=tmp_path / '.pax' / 'settings.json', locked=('run.request_limit',))
+    assert await run_headless(text='go', settings=Settings(model='test'), store=store, project=project) == 0
+    assert IGNORED in capsys.readouterr().err
 
 
 def test_a_project_file_loads_as_before_without_a_managed_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
