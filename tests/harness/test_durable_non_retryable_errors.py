@@ -23,7 +23,7 @@ from __future__ import annotations
 import json
 import re
 import uuid
-from collections.abc import AsyncIterable, Awaitable, Callable, Iterator
+from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Iterator
 from dataclasses import dataclass
 from datetime import timedelta
 
@@ -44,7 +44,7 @@ from pydantic_ai.messages import (
     ToolCallPart,
     UserPromptPart,
 )
-from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.workspaces import WorkspaceOutputLimitError, WorkspaceTimeoutError
 
@@ -182,8 +182,17 @@ def enqueue_then_raise_agent(
     ) -> str:
         return f'Recovered from {type(error).__name__}.'
 
+    async def stream_tool_then_text(
+        messages: list[ModelMessage], info: AgentInfo
+    ) -> AsyncIterator[str | DeltaToolCalls]:
+        # The event stream the run is observed through makes its model requests streamed.
+        if len(messages) == 1:
+            yield {0: DeltaToolCall(name='act', json_args='{}', tool_call_id='call-act')}
+            return
+        yield 'done'
+
     agent = Agent(
-        FunctionModel(tool_then_text),
+        FunctionModel(stream_function=stream_tool_then_text),
         name='enqueue_then_raise',
         deps_type=type(None),
         capabilities=[Hooks[None](tool_execute_error=recover), ProcessEventStream(observe), capability],
