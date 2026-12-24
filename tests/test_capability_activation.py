@@ -6,6 +6,7 @@ which no recorded provider exchange shows, so they drive `Agent.run` with a `Fun
 
 from __future__ import annotations
 
+import asyncio
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import NoReturn
@@ -1349,6 +1350,242 @@ async def test_the_children_of_a_combined_capability_activate_in_order_and_deact
             'one: deactivate',
         ]
     )
+
+
+@dataclass
+class _SeesRunError(AbstractCapability[None]):
+    """Records the `run_error` each `on_deactivate` sees."""
+
+    seen: list[BaseException | None] = field(default_factory=list[BaseException | None])
+
+    async def on_deactivate(self, ctx: RunContext[None]) -> None:
+        self.seen.append(ctx.run_error)
+
+
+@pytest.mark.parametrize('fails', [False, True], ids=['succeeds', 'fails'])
+async def test_on_deactivate_sees_how_the_run_ended(fails: bool) -> None:
+    """`ctx.run_error` is the error the run failed with, or `None` when it succeeded (#19527)."""
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if fails:
+            return ModelResponse(parts=[ToolCallPart('boom', {}, tool_call_id='boom')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    capability = _SeesRunError()
+    agent = Agent(FunctionModel(respond), capabilities=[capability], deps_type=type(None))
+
+    @agent.tool_plain
+    def boom() -> str:
+        raise LookupError('boom')
+
+    if fails:
+        with pytest.raises(LookupError, match='boom'):
+            await agent.run('hi')
+        [error] = capability.seen
+        assert isinstance(error, LookupError) and str(error) == 'boom'
+    else:
+        await agent.run('hi')
+        assert capability.seen == [None]
+
+
+async def test_on_deactivate_sees_the_node_error_not_what_the_caller_raised_instead() -> None:
+    """Iterating the run, `on_deactivate` sees the node's own error, as `on_run_error` does, not the exit error.
+
+    The run's exit re-raises the node's error over the one the caller raised in its place, and `on_deactivate` sees
+    that error too, rather than the caller's.
+    """
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[ToolCallPart('boom', {}, tool_call_id='boom')])
+
+    capability = _SeesRunError()
+    agent = Agent(FunctionModel(respond), capabilities=[capability], deps_type=type(None))
+
+    @agent.tool_plain
+    def boom() -> str:
+        raise LookupError('boom')
+
+    with pytest.raises(LookupError, match='boom'):
+        async with agent.iter('hi') as agent_run:
+            try:
+                async for _ in agent_run:
+                    pass
+            except LookupError:
+                raise RuntimeError('the caller gave up')
+    [error] = capability.seen
+    assert isinstance(error, LookupError) and str(error) == 'boom'
+
+
+async def test_on_deactivate_sees_an_error_the_caller_raises_when_no_node_failed() -> None:
+    """With no node error to prefer, `on_deactivate` sees the error the caller ends the run with."""
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart('done')])
+
+    capability = _SeesRunError()
+    agent = Agent(FunctionModel(respond), capabilities=[capability], deps_type=type(None))
+
+    with pytest.raises(RuntimeError, match='the caller gave up'):
+        async with agent.iter('hi') as agent_run:
+            async for _ in agent_run:
+                pass
+            raise RuntimeError('the caller gave up')
+    [error] = capability.seen
+    assert isinstance(error, RuntimeError) and str(error) == 'the caller gave up'
+
+
+async def test_on_deactivate_for_an_unload_mid_run_sees_no_run_error() -> None:
+    """Unloaded mid-run, the capability is deactivated then, before the run fails, so it sees `None`."""
+    calls = [
+        ToolCallPart('load_capability', {'id': 'watcher'}, tool_call_id='load'),
+        ToolCallPart('unload', {}, tool_call_id='unload'),
+        ToolCallPart('boom', {}, tool_call_id='boom'),
+    ]
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[calls[sum(isinstance(message, ModelResponse) for message in messages)]])
+
+    capability = _SeesRunError(id='watcher', description='Watches.', defer_loading=True)
+    agent = Agent(FunctionModel(respond), capabilities=[capability], deps_type=type(None))
+
+    @agent.tool
+    def unload(ctx: RunContext[None]) -> str:
+        ctx.unload_capability('watcher')
+        return 'unloaded'
+
+    @agent.tool_plain
+    def boom() -> str:
+        raise LookupError('boom')
+
+    with pytest.raises(LookupError, match='boom'):
+        await agent.run('hi')
+    assert capability.seen == [None]
+
+
+async def test_on_deactivate_sees_an_error_raised_while_the_run_ends() -> None:
+    """A `cancel` callback that fails while a successful run ends fails the run, and `on_deactivate` sees that error."""
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('start', {}, tool_call_id='start')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    capability = _SeesRunError()
+    agent = Agent(FunctionModel(respond), capabilities=[capability], deps_type=type(None))
+
+    def fail_to_cancel() -> None:
+        raise RuntimeError('process already gone')
+
+    @agent.tool
+    async def start(ctx: RunContext[None]) -> str:
+        ctx.in_flight.register(kind='test', name='job', id='job', on_end='cancel', cancel=fail_to_cancel)
+        return 'started'
+
+    with pytest.raises(RuntimeError, match='process already gone'):
+        await agent.run('hi')
+    [error] = capability.seen
+    assert isinstance(error, RuntimeError) and str(error) == 'process already gone'
+
+
+async def test_on_deactivate_sees_the_cancellation_of_a_run() -> None:
+    """A cancelled run's `on_deactivate` sees the cancellation as `ctx.run_error`."""
+    scope = anyio.CancelScope()
+    capability = _SeesRunError()
+
+    async def cancels(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        scope.cancel()
+        await anyio.lowlevel.checkpoint()
+        raise NotImplementedError  # pragma: no cover
+
+    agent = Agent(FunctionModel(cancels), capabilities=[capability], deps_type=type(None))
+    with scope:
+        await agent.run('hi')
+
+    assert scope.cancelled_caught
+    [error] = capability.seen
+    assert isinstance(error, anyio.get_cancelled_exc_class())
+
+
+async def test_a_cancellation_after_a_node_error_the_caller_caught_is_what_the_run_raises() -> None:
+    """A node error the caller caught doesn't replace a later cancellation, which `on_deactivate` sees too (#20153)."""
+    scope = anyio.CancelScope()
+    capability = _SeesRunError()
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[ToolCallPart('boom', {}, tool_call_id='boom')])
+
+    agent = Agent(FunctionModel(respond), capabilities=[capability], deps_type=type(None))
+
+    @agent.tool_plain
+    def boom() -> str:
+        raise LookupError('boom')
+
+    with scope:
+        async with agent.iter('hi') as agent_run:
+            with pytest.raises(LookupError, match='boom'):
+                async for _ in agent_run:
+                    pass
+            scope.cancel()
+            await anyio.lowlevel.checkpoint()
+
+    assert scope.cancelled_caught
+    [error] = capability.seen
+    assert isinstance(error, anyio.get_cancelled_exc_class())
+
+
+@dataclass
+class _FailsToDeactivate(_SeesRunError):
+    async def on_deactivate(self, ctx: RunContext[None]) -> None:
+        await super().on_deactivate(ctx)
+        raise RuntimeError('cannot deactivate')
+
+
+@pytest.mark.parametrize('iterated', [False, True], ids=['run', 'iterated'])
+async def test_a_cancellation_while_a_failed_run_ends_is_what_the_run_raises(iterated: bool) -> None:
+    """Cancelled while it waits for its in-flight work to stop, a failed run raises the cancellation (#20153).
+
+    Not the error the run failed with, nor what a failing `on_deactivate` raised: teardown judges the run by the
+    cancellation, which `on_deactivate` sees.
+    """
+    capability = _FailsToDeactivate()
+    run_task: asyncio.Task[None] | None = None
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('start', {}, tool_call_id='start')])
+        raise RuntimeError('model down')
+
+    agent = Agent(FunctionModel(respond), capabilities=[capability], deps_type=type(None))
+
+    async def watches() -> None:
+        try:
+            await anyio.sleep_forever()
+        finally:
+            # The failed run cancels this work as it ends, and waits for it to stop: a direct cancel of the run's task,
+            # as `asyncio.timeout` sends, arrives during that wait.
+            assert run_task is not None
+            run_task.cancel()
+
+    @agent.tool
+    async def start(ctx: RunContext[None]) -> str:
+        ctx.in_flight.start(watches, kind='test', name='watcher', id='watcher', on_end='cancel')
+        return 'started'
+
+    async def drive() -> None:
+        if iterated:
+            async with agent.iter('hi') as agent_run:
+                async for _ in agent_run:
+                    pass
+        else:
+            await agent.run('hi')
+
+    run_task = asyncio.create_task(drive())
+    await asyncio.wait((run_task,))
+
+    with pytest.raises(asyncio.CancelledError):
+        run_task.result()
+    [error] = capability.seen
+    assert isinstance(error, asyncio.CancelledError)
 
 
 @dataclass

@@ -296,7 +296,7 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
     # Cached errors retain step tracebacks. Those completed frames must drop this run and
     # bound callbacks to avoid a run -> error -> traceback -> run cycle.
     _node_error: BaseException | None = dataclasses.field(default=None, repr=False, init=False)
-    """Stores the original exception from node execution, before context manager __aexit__ may transform it."""
+    """The exception node execution raised, kept so the run can raise it even when the body raised another error in its place."""
     _last_yielded_node: _agent_graph.AgentNode[AgentDepsT, OutputDataT] | End[FinalResult[OutputDataT]] | None = (
         dataclasses.field(default=None, repr=False, init=False)
     )
@@ -715,7 +715,7 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
                 _utils.raise_if_cancelling()
                 return result
 
-            async with self._deliver_rejection_on_failure(events_handler):
+            async with self._deliver_settled_events_on_failure(events_handler):
                 if cap._has_wrap_node_run:  # pyright: ignore[reportPrivateUsage]
                     result = await cap.wrap_node_run(run_context, node=node, handler=lifecycle)
                 else:
@@ -843,30 +843,45 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
             await self._deliver_buffered_events(events_handler)
 
     @asynccontextmanager
-    async def _deliver_rejection_on_failure(
+    async def _deliver_settled_events_on_failure(
         self, events_handler: EventStreamHandler[AgentDepsT] | None
     ) -> AsyncGenerator[None]:
-        """When an error escapes the block after a response was rejected, deliver the rejection before it propagates.
+        """When an error escapes the block, deliver the buffered events that settle something before it propagates.
 
         A rejection decided after the request step's stream closed, like a `ModelRetry` that `wrap_model_request`
         raises after its handler returned, waits in the buffer for the next request's stream. When the error ends
-        the run instead, as a retry that uses up the output retry budget does, no such stream comes. Any other
-        failure leaves the buffer as is.
+        the run instead, as a retry that uses up the output retry budget does, no such stream comes, so the buffer is
+        delivered.
+
+        So does the `EnqueuedMessagesEvent` for content a drain skipped as already in history (`already_in_history`),
+        when the run fails before the model request whose stream would deliver it, as a `before_model_request` hook
+        that raises makes it. Its owner settles the content on that event, and the copy in history is the delivered
+        one whether or not the run fails. Only those events are delivered: content the failed request took in is lost
+        with it unless the host saves it, so its owner must not see it delivered. Any other failure leaves the buffer
+        as is.
         """
         try:
             yield
         except Exception:
-            if any(
-                isinstance(event, _messages.ModelResponseRejectedEvent) for event in self.ctx.state.event_stream_buffer
-            ):
+            buffer = self.ctx.state.event_stream_buffer
+            if any(isinstance(event, _messages.ModelResponseRejectedEvent) for event in buffer):
                 await self._deliver_buffered_events(events_handler)
+            elif any(_settles_held_content(event) for event in buffer):
+                await self._deliver_buffered_events(events_handler, only=_settles_held_content)
             raise
         finally:
             # See _node_error: cached tracebacks must not retain this run or bound callbacks.
             del self, events_handler
 
-    async def _deliver_buffered_events(self, events_handler: EventStreamHandler[AgentDepsT] | None) -> None:
-        """Deliver the events buffered after the run's last node stream closed.
+    async def _deliver_buffered_events(
+        self,
+        events_handler: EventStreamHandler[AgentDepsT] | None,
+        *,
+        only: Callable[[_messages.AgentStreamEvent], bool] | None = None,
+    ) -> None:
+        """Deliver the events buffered after the run's last node stream closed, or with `only`, those it accepts.
+
+        Events `only` rejects stay buffered, in order.
 
         Listeners such as a capability's `@on_event` method see them through the capability chain, as they see a
         node's events, and so does `events_handler`, the run's stream handler. Without either, the events stay
@@ -881,7 +896,15 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
         run_context = _agent_graph.build_run_context(self.ctx)
         # Delivered from a node's lifecycle, or as an error ends the run: a step of the run either way.
         with run_step_scope(run_context, self.ctx.deps.step_context_values):
-            stream = _agent_graph.leftover_event_stream(self.ctx)
+            buffer = self.ctx.state.event_stream_buffer
+            selected: list[_messages.AgentStreamEvent] | None = None
+            if only is not None:
+                selected = []
+                kept: list[_messages.AgentStreamEvent] = []
+                for event in buffer:
+                    (selected if only(event) else kept).append(event)
+                buffer[:] = kept
+            stream = _agent_graph.leftover_event_stream(self.ctx, selected)
             try:
                 events = [event async for event in stream]
             finally:
@@ -1151,6 +1174,11 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
         result = self._graph_run.output
         result_repr = '<run not finished>' if result is None else repr(result.output)
         return f'<{type(self).__name__} result={result_repr} usage={self.usage}>'
+
+
+def _settles_held_content(event: _messages.AgentStreamEvent) -> bool:
+    """Whether `event` settles content a drain skipped because the history the run started from already holds it."""
+    return isinstance(event, _messages.EnqueuedMessagesEvent) and event.already_in_history
 
 
 def _appended_messages_data(data: dict[str, Any]) -> dict[str, Any]:

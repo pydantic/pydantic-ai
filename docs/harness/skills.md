@@ -205,7 +205,9 @@ out of the catalog, the instructions and every tool definition, but:
   user's `SKILL.md`. A conversation lists a skill once, again when its listing
   changes, and again after a compaction drops it.
 - `load_skill` adds the skill's instructions to the conversation right after its
-  result, framed the same way, rather than returning them as tool output.
+  result, framed the same way, rather than returning them as tool output. A
+  compaction keeps the latest copy of each loaded skill's instructions, as it
+  keeps a skill loaded with `load_capability`.
 
 Realtime sessions don't call `before_model_request`, so they warn instead of
 adding these listings to the conversation. The model can still call `list_skills`.
@@ -521,6 +523,16 @@ Code's indexed `$0` or `$ARGUMENTS[0]`, are left unchanged, and do not count as
 gets when it loads the skill, including leaving the directory out for a skill
 read from `workspace=` (`in_run_workspace` is `False`).
 
+A prompt speaks as the user, so check that the skill may before sending it as one.
+`await skill_source(workspace, review.path)` returns the
+[`WorkspaceSource`][pydantic_ai.messages.WorkspaceSource] `Skills` gives the skill's file in a run, where
+`workspace` is the [`Workspace`][pydantic_ai.workspaces.Workspace] the skill was
+read from. When its `authority` is below `'operator'`, such as for a skill in a
+cloned repository, send the text with that source in a
+[capability part](../capabilities/custom.md#capability-parts) instead, so
+the model gets it as data. The source covers the file only: for a library you
+lowered with `with_authority('none')`, use `source.lowered('none')`.
+
 ## Use an agent spec
 
 `Skills` works with Pydantic AI's [YAML and JSON agent specs](../agent-spec.md):
@@ -613,3 +625,5 @@ With an `ArtifactScanner`, each flagged skill adds a zero-duration `artifact_sca
 ::: pydantic_ai_harness.skills.SkillCatalog
 
 ::: pydantic_ai_harness.skills.SkippedSkill
+
+::: pydantic_ai_harness.skills.skill_source

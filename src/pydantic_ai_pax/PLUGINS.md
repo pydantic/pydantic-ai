@@ -811,29 +811,32 @@ two is not caught, unless a list command sets `"pin": true`. Its program, or
 else the script written right after a shell, Python, Node, Ruby, Perl, PHP,
 PowerShell or Lua program, as in `["sh", "scripts/guard.sh"]`, then runs from a
 copy of the bytes checked, made with the rest of its folder and its
-subfolders (keep a pinned script in a small folder of its own) unless that is
-the project's top folder. Pinning holds or refuses: a pinned command does not
-run, refused like a changed file, when it has no such program or script, as with
-an option before its script (`["bash", "-e", "guard.sh"]`; use `set -e` inside
-instead), or when its program or script is a symlink. The copies are in Pax's
-state folder under `hooks/`, removed once the command ends; one left by a Pax
-that was killed mid-run can be deleted. The agent's shell runs as you, so it
-could rewrite a copy before it runs: outside `/permissions full`, a file write
-to that folder, or a shell command that names it other than to read it, asks you
-first, as for Pax's settings, but one reaching it another way, such as a path a
-script builds, is not caught. A pinned script's `$0` or `__file__` is
-its copy's path, so a script that finds the project or a top-level sibling from
-its own path, or a program that finds files beside it, such as
-`.venv/bin/python`, breaks when pinned. Nor does the approval cover a program
-outside the project,
-such as `sh` or `/usr/bin/python3`, a file such a program reads without naming
-it, such as a module it imports, or a path a shell string builds at run time. A
-table cannot be approved while one of the project files its commands run is
-missing or unreadable. Pax remembers one approved project table at a time, and
-it runs only in sessions whose project file declares that very table. Headless
-runs use the same approval, so they only run a project table you already
-approved. A project cannot list the hooks plugin's module in its `plugins`,
-under any id.
+subfolders unless that is the project's top folder. Pinning holds or refuses: a
+pinned command does not run, refused like a changed file, when it has no such
+program or script, as with an option before its script
+(`["bash", "-e", "guard.sh"]`; use `set -e` inside instead), when its program or
+script is a symlink, when it names another project file, as in
+`["./bin/run", "scripts/guard.sh"]`, or when the copied folder holds more than
+1,000 files and folders, 10 MiB, or 10 levels of subfolders, or anything but
+files, folders and symlinks. Files the script finds beside itself are copied
+unchecked, so keep a pinned script whole, in a small folder of its own. The
+copies are in Pax's state folder under `hooks/`, removed once the command ends;
+one left by a Pax that was killed mid-run can be deleted. The agent's shell
+runs as you, so it could rewrite a copy before it runs: outside
+`/permissions full`, a file write to that folder, or a shell command that names
+it other than to read it, asks you first, as for Pax's settings, but one
+reaching it another way, such as a path a script builds, is not caught. A
+pinned script's `$0` or `__file__` is its copy's path, so a script that finds
+the project or a top-level sibling from its own path, or a program that finds
+files beside it, such as `.venv/bin/python`, breaks when pinned. Nor does the
+approval cover a program outside the project, such as `sh` or
+`/usr/bin/python3`, a file such a program reads without naming it, such as a
+module it imports, or a path a shell string builds at run time. A table cannot
+be approved while one of the project files its commands run is missing or
+unreadable. Pax remembers one approved project table at a time, and it runs
+only in sessions whose project file declares that very table. Headless runs use
+the same approval, so they only run a project table you already approved. A
+project cannot list the hooks plugin's module in its `plugins`, under any id.
 
 ## Observability: default agent tracing
 
@@ -1400,7 +1403,15 @@ run `pax` too, and turning off a plugin such as `hooks` can let it do more, so o
 same way. Explicit module declarations take precedence over a same-named drop-in
 file. Reloading a disabled plugin is rejected; enable it first. Drop-in entry
 modules are compiled from current source. Installed modules use `importlib.reload`,
-which can retain globals removed from source; initialize plugin state explicitly.
+which can retain globals removed from source; initialize plugin state explicitly. A
+single-file drop-in that adds, removes or renames a field of a part or event kind
+it already registered is the exception: `/plugins reload`, another session loading
+it and `load_plugin` refuse it until you restart Pax, because a history may still
+hold values made with the earlier fields. Only field names are compared: a reload
+that only changes a field's type goes through, so restart Pax yourself after one.
+A part or event kind defined in a drop-in package, or in a module a single-file
+drop-in imports, can't be redefined in a running process: `/plugins reload` and
+another session loading the drop-in refuse it, saying to restart Pax.
 
 A plugin loaded before a conversation's first request, at startup or by `/plugins enable` before you
 have sent anything, is part of the instructions every request carries. One that loads once the
@@ -3104,10 +3115,9 @@ Pax builds the advisor model at the start of every prompt the way `/model` build
 a `/keys` entry saved for it in `/model settings`, a `/login` sign-in, an account (`@work`), a
 plugin's model prefix, or a saved chain all work, and a change to any of them applies to the next
 prompt. What `/model settings` saved for that model, such as its effort, temperature, or a
-`custom_params` entry like `store: false`, applies to every consultation, beneath the advisor's own
-`max_tokens`. An `anthropic:` or `openrouter:` advisor with no key, endpoint, or account saved for
-it is the exception: Pax leaves that name to core, so the provider's own advisor tool can run, and
-when it is consulted as a separate request instead, its saved settings don't apply yet (#18177).
+`custom_params` entry like `store: false`, applies to every consultation Pax sends as a separate
+request. The exception is an `anthropic:` or `openrouter:` advisor the provider's own advisor tool
+runs (see below), which takes none of them.
 A name Pax cannot build, such as a chain that no longer exists, fails the prompt with an error
 that names the model and `/plugins configure advisor`. `/plugins add` with
 `pydantic_ai_harness.advisor:Advisor` would instead build the model from environment variables

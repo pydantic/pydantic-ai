@@ -108,6 +108,7 @@ DocumentMediaType: TypeAlias = Literal[
     'text/csv',
     'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
     'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    'application/vnd.openxmlformats-officedocument.presentationml.presentation',
     'text/html',
     'text/markdown',
     'application/msword',
@@ -1619,6 +1620,15 @@ class ToolReturn(_RecordsContentFiles, Generic[_ToolReturnValueT]):
     [`ToolAvailabilityDeltaPart`][pydantic_ai.messages.ToolAvailabilityDeltaPart], then filtered
     against the currently served tool definitions at render time. A name that matches no deferred
     tool, such as a typo or an always-visible tool, is a silent no-op by design.
+    """
+
+    _private_tools: Annotated[list[str], pydantic.Field(exclude_if=lambda private: not private)] = field(
+        default_factory=lambda: [], repr=False
+    )
+    """Which of `tools` are `'private'`, set by the deferred loader that names them from definitions not yet prepared.
+
+    The executor merges it into the reveal part it builds from `tools`. Left out of the serialized return while
+    empty, so returns recorded before it existed are unchanged.
     """
 
     kind: Literal['tool-return'] = 'tool-return'
@@ -6484,8 +6494,37 @@ class DataCapabilityPart(CapabilityPart, Generic[_DataContentT], _register=False
 
     _voice: ClassVar[CapabilityPartVoice | None] = 'data'
 
+    _delivers_tool_return: ClassVar[bool] = False
+    """Whether the body is a tool's return as the tool returned it, which can hold the tool's own registered frames.
+
+    Private: Pydantic AI Harness's background tool results set it, so their bodies aren't checked for tags registered
+    with `register_tag`, as a `ToolReturnPart` isn't (`_capability_parts._body_lookalikes`)."""
+
+    _writes_tags: ClassVar[frozenset[str]] = frozenset()
+    """Tags registered with `register_tag` that this kind writes in its own body, which the body isn't noted for.
+
+    Private: Pydantic AI Harness's background task reports set it for the `<partial_output>` frame a stopped sub-agent's
+    last text goes in, so the report doesn't disown the harness's own frame. Every other registered tag in the body, and
+    every built-in frame, is still noted; text that copies one of these tags is the same author's words as the rest of
+    the body (`_capability_parts._body_lookalikes`)."""
+
     def model_content(self) -> str | StructuredContent | Sequence[UserContent]:
         return self.content
+
+    def frame_overhead(self) -> int:
+        """The number of characters the frame around this part's content adds when it reaches the model.
+
+        That's the `<pyai:data>` opening tag with its attributes, its closing tag, and the line breaks that put a
+        multi-line body on lines of its own. The note isn't counted: it goes in a message of its own.
+
+        A capability that sizes the text it records to a budget, such as a memory snapshot within a token limit,
+        subtracts this rather than a copy of the frame that drifts when the frame changes. To measure it before the
+        content is known, build the part with the attribute values it will carry and a placeholder body: one with a
+        line break for multi-line content, as the line breaks around the body depend on it.
+        """
+        from ._capability_parts import data_frame_overhead
+
+        return data_frame_overhead(self)
 
 
 @dataclass(repr=False, kw_only=True)
