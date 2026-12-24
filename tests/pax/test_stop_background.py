@@ -182,12 +182,15 @@ async def test_work_that_fails_to_stop_is_reported_and_a_prompt_can_go_on_meanwh
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     release = anyio.Event()
+    attempts: list[str] = []
 
     async def status() -> tuple[bool, int | None]:
         return True, None
 
     async def kill() -> None:
-        await release.wait()
+        attempts.append('kill')
+        if len(attempts) == 2:
+            await release.wait()
         raise WorkspaceError('sandbox is\x1b]52;c;aGk=\x07 gone')
 
     def start(shell: SessionRuntime[None, str]) -> None:
@@ -202,13 +205,19 @@ async def test_work_that_fails_to_stop_is_reported_and_a_prompt_can_go_on_meanwh
         assert live.notice == 'Ctrl+X again stops 1 tool call, 1 shell job, 2 file watches.'
         shell.console.width = 300
         live.feed('ctrl-x')
+        await _until(lambda: 'Could not stop shell job echo hi: ' in _transcript(live))
+        assert 'Stopped 1 tool call (slow_tool), 2 file watches (src, docs).' in _transcript(live)
+        assert log.count('tool stopped') == 1
+
+        live.feed('ctrl-x')
+        assert live.notice == 'Ctrl+X again stops 1 shell job (echo hi).'
+        live.feed('ctrl-x')
         shell.send_input('go on')
         await _until(lambda: log.count('request') == 3)
         await _wait_until_idle(shell)
         release.set()
-        await _until(lambda: 'Could not stop shell job echo hi: ' in _transcript(live))
+        await _until(lambda: _transcript(live).count('Could not stop shell job echo hi: ') == 2)
         # Escaped, so a sandbox's error text can't drive the terminal.
         assert ']52;c;aGk=' in _transcript(live)
-        assert 'Stopped 1 tool call (slow_tool), 2 file watches (src, docs).' in _transcript(live)
-        assert log.count('tool stopped') == 1
+        assert _transcript(live).count('Stopped ') == 1
         assert live.notice == ''
