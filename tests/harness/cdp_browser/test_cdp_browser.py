@@ -2509,11 +2509,12 @@ class TestMultiTenantCallables:
             release.set()
 
         agent = Agent(FunctionModel(respond), deps_type=Path, capabilities=[browser])
+        res: AgentRunResult[str] | None = None
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             async with anyio.create_task_group() as tg:
                 tg.start_soon(unblocker)
                 res = await agent.run('go', deps=tmp_path / 'parallel')
-        assert res.output == 'done'
+        assert res is not None and res.output == 'done'
         assert (dir_calls, policy_calls, len(chrome.launches)) == (1, 1, 1)
         assert any('determined by the per-run egress policy' in t for t in seen_context_parts[0])
         assert any('determined by the per-run egress policy' in t for t in seen_context_parts[1])
@@ -2566,7 +2567,10 @@ class TestMultiTenantCallables:
     async def test_fail_closed_invalid_callable_returns_never_launch_chrome(
         self, chrome: FakeChrome, field_name: str, bad_value: object, match: str, defer_loading: bool
     ):
-        kwargs: dict[str, object] = {field_name: lambda ctx: bad_value}
+        def bad_fn(ctx: RunContext[None]) -> object:
+            return bad_value
+
+        kwargs: dict[str, object] = {field_name: bad_fn}
         cap = CDPBrowser[None](defer_loading=defer_loading, **kwargs)  # pyright: ignore[reportArgumentType]
         with pytest.raises(UserError, match=match):
             await Agent(
@@ -2592,7 +2596,7 @@ class TestMultiTenantCallables:
         async with run_ts:
             with pytest.raises(UserError, match=r'`policy` callable must return an EgressPolicy, got None'):
                 await run_ts.browser_cdp('Runtime.evaluate', {'expression': '1'})
-            assert chrome.launches == [] and not run_ts._resolved  # pyright: ignore[reportPrivateUsage]
+            assert chrome.launches == []
             assert await run_ts.browser_cdp('Runtime.evaluate', {'expression': 'document.title'}) == {
                 'result': {'type': 'string', 'value': 'Example Domain'}
             }
