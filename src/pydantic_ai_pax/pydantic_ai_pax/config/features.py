@@ -32,6 +32,7 @@ SUPPORTED_FEATURES: frozenset[str] = frozenset(
         'compaction-search-history',
         'compaction-reset',
         'compaction-native',
+        'compaction-in-context',
         'mcp-defer-loading',
         'mcp-authority',
         'aoe-titles',

@@ -19,6 +19,7 @@ from pydantic_ai_harness.coder._instructions import repo_context_sentences
 from pydantic_ai_harness.repo_context import ContextFilePart, ContextFileState, ContextSource, RepoContext
 from pydantic_ai_pax.config import CLAUDE_GLOBAL_FILE, DEFAULT_GLOBAL_INSTRUCTION_FILES, INSTRUCTION_FILENAMES
 from pydantic_ai_pax.plugins import ConversationChanged, DepsT, Plugin, PluginHost, TurnEnd, TurnStart
+from pydantic_ai_pax.runtime import codex_sessions
 from pydantic_ai_pax.runtime.session import supports_local_workspace
 from pydantic_ai_pax.ui.rendering.status import StatusSegment
 
@@ -48,9 +49,7 @@ def _changes_a_file(part: ContextFilePart | ContextFileState, sent: dict[tuple[s
 
 
 _CODEX_GLOBAL_FILE = '~/.codex/AGENTS.md'
-"""Codex's user-global instruction file, which Codex reads `AGENTS.override.md` beside in place of."""
-CODEX_GLOBAL_OVERRIDE_FILE = str(Path(_CODEX_GLOBAL_FILE).with_name('AGENTS.override.md'))
-"""The `AGENTS.override.md` beside Codex's global file."""
+"""The setting's name for Codex's global instruction file, which `with_codex_override` finds in Codex's home."""
 GLOBAL_FILES_FEATURE = 'repo-context-global-files'
 """Builds without it would reject a saved `global_files`, so they drop the setting instead."""
 
@@ -194,10 +193,10 @@ class RepoContextPlugin(Plugin[RepoContextSettings, DepsT]):
         home_dir = await self._nearest_root(walk_up_roots) if settings.walk_up else None
         home = Path.home()
         paths = self.global_file_paths()
-        codex_path = Path(_CODEX_GLOBAL_FILE).expanduser()
-        if await anyio.Path(Path(CODEX_GLOBAL_OVERRIDE_FILE).expanduser()).is_file():
+        override = codex_global_override_file()
+        if await anyio.Path(override).is_file():
             # Codex reads one file per directory, the override when it exists.
-            paths = tuple(path for path in paths if Path(path).expanduser() != codex_path)
+            paths = tuple(path for path in paths if path != str(override.with_name('AGENTS.md')))
         extra_sources = tuple(_global_source(path, home) for path in paths)
         return replace(
             self._repo_context(),
@@ -248,17 +247,24 @@ class _RunRepoContext(AbstractCapability[DepsT]):
         return await (await self.plugin.run_repo_context()).for_run(ctx)
 
 
-def with_codex_override(paths: Sequence[str]) -> tuple[str, ...]:
-    """`paths` with the `AGENTS.override.md` beside Codex's global file before it, which Codex reads instead when it exists.
+def codex_global_override_file() -> Path:
+    """The `AGENTS.override.md` Codex reads in place of its global `AGENTS.md`."""
+    return codex_sessions.home() / 'AGENTS.override.md'
 
-    A path names Codex's file however it's written, `~/.codex/AGENTS.md` or in full.
+
+def with_codex_override(paths: Sequence[str]) -> tuple[str, ...]:
+    """`paths` with Codex's global file in its home, after the `AGENTS.override.md` Codex reads instead when it exists.
+
+    A path names Codex's file however it's written: `~/.codex/AGENTS.md`, the same in full, or the file in `CODEX_HOME`.
     """
-    codex = Path(_CODEX_GLOBAL_FILE).expanduser()
+    override = codex_global_override_file()
+    codex = override.with_name('AGENTS.md')
+    names = (Path(_CODEX_GLOBAL_FILE).expanduser(), codex)
     return tuple(
         dict.fromkeys(
             entry
             for path in paths
-            for entry in ((CODEX_GLOBAL_OVERRIDE_FILE, path) if Path(path).expanduser() == codex else (path,))
+            for entry in ((str(override), str(codex)) if Path(path).expanduser() in names else (path,))
         )
     )
 
