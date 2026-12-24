@@ -13,7 +13,7 @@ import pydantic_ai
 from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import FunctionToolset
-from pydantic_ai_harness._workspace import is_inside_dir, workspace_path
+from pydantic_ai_harness._workspace import resolve_contained, resolves_symlinks, workspace_path
 
 _REMOTE_BASE = 'https://raw.githubusercontent.com/pydantic/pydantic-ai/{ref}/docs'
 """Raw-markdown base for the remote fallback at a git ref; each topic maps to
@@ -39,7 +39,7 @@ _MODEL_ALIASES_FILE = 'model_aliases/aliases.json'
 CONFINED_READS_PATCH = 'pydantic_ai_harness.pydantic_ai_docs.confined_reads'
 """The replay patch for refusing a page that links out of the local docs directory.
 
-That looks up two real paths per read, in durable units a run recorded before doesn't have: such a run replays reading
+That looks up real paths before each read, in durable units a run recorded before doesn't have: such a run replays reading
 the page as it did.
 """
 
@@ -178,12 +178,12 @@ class PydanticAIDocsToolset(FunctionToolset[AgentDepsT]):
         if local_docs_path is None:
             return None
         workspace = ctx.workspace
-        path = await workspace.resolve(workspace_path(local_docs_path / file))
+        docs = await workspace.resolve(workspace_path(local_docs_path))
+        path: str | None = workspace.paths.join(docs, file)
         if await replay_patched(ctx, CONFINED_READS_PATCH):
-            docs = await workspace.realpath(await workspace.resolve(workspace_path(local_docs_path)))
-            path = await workspace.realpath(path)
-            if not is_inside_dir(workspace.paths, path, docs):
-                return None
+            path = await resolve_contained(workspace, docs, file) if resolves_symlinks(workspace) else None
+        if path is None:
+            return None
         try:
             return await workspace.read_text(path)
         except (FileNotFoundError, IsADirectoryError, NotADirectoryError):

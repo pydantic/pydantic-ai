@@ -20,13 +20,11 @@ from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import AgentToolset, CombinedToolset, FunctionToolset
 from pydantic_ai.workspaces import (
-    SupportsCommands,
-    SupportsRealpath,
     Workspace,
     WorkspaceBackend,
 )
 from pydantic_ai_harness._kept_parts import KeptParts
-from pydantic_ai_harness._workspace import innermost_backend, require_workspace, secondary_workspace
+from pydantic_ai_harness._workspace import require_workspace, resolve_contained, resolves_symlinks, secondary_workspace
 from pydantic_ai_harness.artifact_scanning import ArtifactScanner
 from pydantic_ai_harness.artifact_scanning._scanner import record_flagged
 from pydantic_ai_harness.skills._loader import (
@@ -783,10 +781,10 @@ async def _read_text(entry: _Entry, path: str) -> str:
         raise ModelRetry(
             f"Give a path relative to the directory of skill {skill!r}, such as 'references/guide.md', not {path!r}."
         )
-    if not isinstance(innermost_backend(workspace), (SupportsRealpath, SupportsCommands)):
+    if not resolves_symlinks(workspace):
         raise ToolFailed(f'The workspace of skill {skill!r} cannot resolve symlinks, so its files are not read.')
     try:
-        target = await _contained(workspace, directory, path)
+        target = await resolve_contained(workspace, directory, path)
         if target is None:
             raise ModelRetry(f'{path!r} is outside the directory of skill {skill!r}.')
         if (size := (await workspace.stat(target)).size) is not None and size > _MAX_FILE_BYTES:
@@ -798,17 +796,6 @@ async def _read_text(entry: _Entry, path: str) -> str:
         raise ToolFailed(f'{path!r} in skill {skill!r} cannot be read: permission denied.') from None
     except UnicodeDecodeError:
         raise ModelRetry(f'{path!r} in skill {skill!r} is not a UTF-8 text file.') from None
-
-
-async def _contained(workspace: Workspace, directory: str, path: str) -> str | None:
-    """Where `path`, relative to `directory`, leads with every symlink followed, or `None` when that is outside it."""
-    root = await workspace.realpath(directory)
-    # Joined, not normalized: `link/..` climbs from the link's target, as it would in a shell.
-    target = await workspace.realpath(workspace.paths.join(directory, path))
-    # A resolution that stopped at its symlink limit still holds a link, so resolving it again moves it.
-    if not target.startswith(root + workspace.paths.sep) or await workspace.realpath(target) != target:
-        return None
-    return target
 
 
 def _flagged(scanner: ArtifactScanner | None, skill: SkillDefinition) -> SkippedSkill | None:

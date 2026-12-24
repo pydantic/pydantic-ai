@@ -38,16 +38,14 @@ from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import AgentToolset
 from pydantic_ai.workspaces import (
     AuthorityWorkspace,
-    SupportsCommands,
-    SupportsRealpath,
     Workspace,
     lowest_authority_under,
 )
 from pydantic_ai_harness._warn import NO_TOOLS, tools_from_flag
 from pydantic_ai_harness._workspace import (
     in_working_dir,
-    innermost_backend,
     require_workspace,
+    resolves_symlinks,
     stat_or_none,
     workspace_path,
 )
@@ -1066,7 +1064,7 @@ def _iter_capabilities(root: AbstractCapability[Any]) -> Iterator[AbstractCapabi
 async def _resolve_symlink_roots(workspace: Workspace, roots: Sequence[str | Path]) -> list[Path]:
     if not roots:
         return []
-    if not isinstance(innermost_backend(workspace), (SupportsRealpath, SupportsCommands)):
+    if not resolves_symlinks(workspace):
         raise UserError(
             '`RepoContext.autoload_symlink_roots` requires a workspace backend implementing '
             '`SupportsRealpath` or `SupportsCommands` to resolve symlinks safely.'

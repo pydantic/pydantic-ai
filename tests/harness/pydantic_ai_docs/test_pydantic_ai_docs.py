@@ -25,6 +25,7 @@ from pydantic_ai.workspaces import LocalWorkspaceBackend, Workspace
 from pydantic_ai_harness.pydantic_ai_docs import PydanticAIDocs, PydanticAIDocsToolset, PydanticAIDocsTopic
 from tests.docs_model_aliases import ALIAS_RE, resolve_model_aliases
 from tests.harness._recording_durability import FunctionToolsetRejectingDurability
+from tests.workspace_fakes import FakeWorkspace, FilesystemOnlyWorkspaceBackend, RunOnlyWorkspaceBackend
 
 
 def _docs_returns(messages: list[ModelMessage]) -> list[str]:
@@ -367,6 +368,34 @@ class TestPydanticAIDocsToolset:
         result = await _call_docs_tool(toolset, workspace, 'read_pyai_docs', topic=PydanticAIDocsTopic.hooks)
 
         assert result == '# Hooks local'
+
+    async def test_link_past_the_shell_resolution_limit_is_fetched_instead(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """Without native `realpath`, resolution runs in the shell, which stops following links after 40."""
+        _install_fake_httpx(monkeypatch, text='# Remote')
+        (tmp_path / 'secret').write_text('secret', encoding='utf-8')
+        docs = tmp_path / 'docs'
+        docs.mkdir()
+        (docs / 'hooks.md').symlink_to('link-0')
+        for index in range(40):
+            (docs / f'link-{index}').symlink_to(f'link-{index + 1}')
+        (docs / 'link-40').symlink_to(tmp_path / 'secret')
+        workspace = Workspace(RunOnlyWorkspaceBackend(LocalWorkspaceBackend(working_dir=tmp_path)))
+        toolset = PydanticAIDocsToolset[object](local_docs_path=docs, cache=None)
+
+        result = await _call_docs_tool(toolset, workspace, 'read_pyai_docs', topic=PydanticAIDocsTopic.hooks)
+
+        assert result == '# Remote'
+
+    async def test_workspace_that_cannot_resolve_links_is_not_read(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        _install_fake_httpx(monkeypatch, text='# Remote')
+        backend = FilesystemOnlyWorkspaceBackend(FakeWorkspace('files', {'/app/docs/hooks.md': b'# Local'}))
+        toolset = PydanticAIDocsToolset[object](local_docs_path=Path('/app/docs'), cache=None)
+
+        result = await _call_docs_tool(toolset, Workspace(backend), 'read_pyai_docs', topic=PydanticAIDocsTopic.hooks)
+
+        assert result == '# Remote'
 
     async def test_tilde_is_rejected(self, workspace: Workspace) -> None:
         toolset = PydanticAIDocsToolset[object](local_docs_path=Path('~/docs'), cache=None)

@@ -102,8 +102,8 @@ class PydanticAIDocs(AbstractCapability[AgentDepsT]):
         return DurableTraits(replay_patches=(CONFINED_READS_PATCH,))
 
     def _needs_replay_patch(self, ctx: RunContext[AgentDepsT], patch_id: str) -> bool:
-        # Only an engine that runs function tools in workflow code records the lookups on their own.
-        return ctx.durability.runs_function_tools_inline and self._resolved_local_path() is not None
+        # Asked on every engine, since any can run the tool in workflow code when it's set to `durable=False`.
+        return self._resolved_local_path() is not None
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> PydanticAIDocs[AgentDepsT]:
         """Return a fresh per-run cache so workspace-local content cannot cross runs."""
