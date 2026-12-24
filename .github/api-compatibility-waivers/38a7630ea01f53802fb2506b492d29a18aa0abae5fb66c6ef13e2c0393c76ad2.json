@@ -1,5 +1,5 @@
 {
   "against": "v2.79.0",
-  "reason": "`LLM_API_KEY_ENV_PATTERNS` gains `LOGFIRE_API_KEY`, which the Gateway now accepts as its key when no Gateway key is set (#15913), and `PAIG_API_KEY`, the Gateway's legacy key name. Every existing pattern is unchanged. Pax applies the tuple by default, so agent commands no longer receive an exported `LOGFIRE_API_KEY`; a tool that needs the key loads it itself. Code passing the tuple to `denied_env_patterns` also filters both from `Shell(env=...)`.",
+  "reason": "`LLM_API_KEY_ENV_PATTERNS` gains `LOGFIRE_API_KEY`, which the Gateway now accepts as its key when no Gateway key is set (#15913), and `PAIG_API_KEY`, the Gateway's legacy key name. Every existing pattern is unchanged. Pax applies the tuple by default, so agent commands, and the Git and `gh` commands Pax runs with their repository hooks, no longer receive an exported `LOGFIRE_API_KEY` or `PAIG_API_KEY`; a tool that needs a key loads it itself. Pax already withheld `PYDANTIC_AI_GATEWAY_API_KEY`, and these two are also accepted as Gateway keys. Code passing the tuple to `denied_env_patterns` also filters both from `Shell(env=...)`.",
   "pull_request": "https://github.com/pydantic/pydantic-ai/pull/15915"
 }

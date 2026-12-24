@@ -56,8 +56,10 @@ _IGNORED_BECAUSE = {
 TELEMETRY_PREFIXES = ('LOGFIRE_TOKEN', 'OTEL_EXPORTER_')
 """Prefixes of the variables that set where Pax exports telemetry, and with what token: a `.env` cannot set them.
 
-`LOGFIRE_API_KEY` and the other `LOGFIRE_*` settings are not here: they reach Pax's Logfire tools and the SDK, not
-the export destination.
+`LOGFIRE_API_KEY` and the other `LOGFIRE_*` settings are not here: they reach Pax's Logfire tools and the SDK, and
+the key also reaches the Gateway on the same terms as any Gateway key — except when it came from a `.env` that
+also set an ignored `LOGFIRE_BASE_URL`, where Pax does not count it as a Gateway key at all
+(`IGNORED_LOGFIRE_BASE_URL_ENV`).
 """
 
 _TELEMETRY_BECAUSE = 'a `.env` cannot pick where Pax sends telemetry'
@@ -79,6 +81,40 @@ Pax uses these values itself. A variable that was already exported is not named:
 The names live in the environment they describe, so a process `/update` starts inherits them with the values,
 and commands Pax starts build their environment from it far from startup.
 """
+
+
+IGNORED_LOGFIRE_BASE_URL_ENV = 'PAX_DOTENV_IGNORED_LOGFIRE_BASE_URL'
+"""Set when a loaded `.env` set `LOGFIRE_BASE_URL`, which Pax ignored, so the same file's `LOGFIRE_API_KEY`
+belongs to that ignored self-hosted Logfire. Pax still gives that key to its Logfire tools, but does not count
+it as a Gateway key (the Gateway fallback must not reach a self-hosted Logfire key). The name is recorded in
+`PAX_DOTENV_VARS`, so commands Pax starts do not inherit it.
+"""
+
+
+def logfire_base_url_ignored_from_dotenv(environment: Mapping[str, str]) -> bool:
+    """Whether a loaded `.env` set `LOGFIRE_BASE_URL` and Pax ignored it (see `IGNORED_LOGFIRE_BASE_URL_ENV`)."""
+    return bool(environment.get(IGNORED_LOGFIRE_BASE_URL_ENV))
+
+
+@contextmanager
+def without_dotenv_logfire_gateway_key() -> Generator[None]:
+    """Temporarily take `LOGFIRE_API_KEY` out of the environment when it must not count as a Gateway key.
+
+    That is when `logfire_base_url_ignored_from_dotenv` holds and no Gateway variable is set: building a
+    `gateway/` provider would otherwise send a self-hosted Logfire's key to the public Gateway. The key is
+    restored after, so Pax's Logfire tools keep receiving it exactly as before.
+    """
+    from pydantic_ai.providers.gateway import API_KEY_ENV_VARS
+
+    if not logfire_base_url_ignored_from_dotenv(os.environ) or any(os.getenv(name) for name in API_KEY_ENV_VARS):
+        yield
+        return
+    value = os.environ.pop('LOGFIRE_API_KEY', None)
+    try:
+        yield
+    finally:
+        if value is not None:
+            os.environ['LOGFIRE_API_KEY'] = value
 
 
 def dotenv_var_names(environment: Mapping[str, str]) -> set[str]:
@@ -302,5 +338,9 @@ def _keep_and_record(path: str, *, before: set[str], inherited: set[str]) -> Non
     for name in {*ignored, *(name for name in added if '\n' in name)}:
         del os.environ[name]
     kept = [name for name in added if name in os.environ]
-    os.environ[DOTENV_VARS_ENV] = '\n'.join(sorted(inherited.union(kept)))
+    recorded = inherited.union(kept)
+    if 'LOGFIRE_BASE_URL' in ignored:
+        os.environ[IGNORED_LOGFIRE_BASE_URL_ENV] = '1'
+        recorded.add(IGNORED_LOGFIRE_BASE_URL_ENV)
+    os.environ[DOTENV_VARS_ENV] = '\n'.join(sorted(recorded))
     _say_ignored(path, ignored)

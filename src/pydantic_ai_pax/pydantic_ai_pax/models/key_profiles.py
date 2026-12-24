@@ -9,6 +9,7 @@ named `/keys` entry instead of the environment's.
 """
 
 import inspect
+import os
 from functools import partial
 from typing import Annotated, Protocol, TypeGuard
 from urllib.parse import urlsplit
@@ -202,8 +203,10 @@ def build_provider(provider: str, *, key: str | None = None, base_url: str | Non
     """
     if provider.startswith('gateway/'):
         from pydantic_ai.providers.gateway import gateway_provider
+        from pydantic_ai_pax.dotenv_loading import without_dotenv_logfire_gateway_key
 
-        return gateway_provider(provider.removeprefix('gateway/'), api_key=key, base_url=base_url)
+        with without_dotenv_logfire_gateway_key():
+            return gateway_provider(provider.removeprefix('gateway/'), api_key=key, base_url=base_url)
     if provider == 'xai' and base_url is not None:
         base_url = _grpc_host(base_url)
     options = {'api_key': key, _url_argument(provider): base_url}
@@ -246,6 +249,21 @@ def takes_key(provider: str) -> bool:
         return keyed_provider(provider) is not None
     except ImportError:  # A known provider; building it reports the missing extra.
         return True
+
+
+def gateway_api_key_from_env(base_url: str | None = None) -> str | None:
+    """The Gateway key in the environment as `gateway_provider()` reads it, without a `.env` Logfire key Pax must not count.
+
+    A `LOGFIRE_API_KEY` that a `.env` loaded while that same file's `LOGFIRE_BASE_URL` was ignored belongs to a
+    self-hosted Logfire, so it never counts as a Gateway key in Pax (see `dotenv_loading`); a set Gateway
+    variable still decides as in core.
+    """
+    from pydantic_ai.providers.gateway import API_KEY_ENV_VARS, api_key_from_env
+    from pydantic_ai_pax.dotenv_loading import logfire_base_url_ignored_from_dotenv
+
+    if logfire_base_url_ignored_from_dotenv(os.environ) and not any(os.getenv(name) for name in API_KEY_ENV_VARS):
+        return None
+    return api_key_from_env(base_url)
 
 
 def key_variables(provider: str) -> tuple[str, ...]:

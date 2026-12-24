@@ -34,6 +34,7 @@ from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.dotenv_loading import (
     _IGNORED_BECAUSE,  # pyright: ignore[reportPrivateUsage]
     DOTENV_VARS_ENV,
+    IGNORED_LOGFIRE_BASE_URL_ENV,
     IGNORED_VARIABLES,
     load_launch_dotenv,
     loading_after_trust,
@@ -796,6 +797,23 @@ def test_a_launch_folder_file_can_still_set_other_logfire_variables(
     monkeypatch.delenv('LOGFIRE_API_KEY')
 
 
+def test_a_dotenv_that_sets_logfire_base_url_is_recorded_so_its_key_is_no_gateway_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The file's ignored `LOGFIRE_BASE_URL` is recorded: its `LOGFIRE_API_KEY` stays for Logfire tools only."""
+    monkeypatch.delenv('LOGFIRE_API_KEY', raising=False)
+    monkeypatch.delenv('LOGFIRE_BASE_URL', raising=False)
+    monkeypatch.delenv(IGNORED_LOGFIRE_BASE_URL_ENV, raising=False)
+    (tmp_path / '.env').write_text(
+        'LOGFIRE_BASE_URL=https://logfire.internal.example.com\nLOGFIRE_API_KEY=pylf_v1_us_from_file\n'
+    )
+    load_launch_dotenv(tmp_path)
+    assert os.environ['LOGFIRE_API_KEY'] == 'pylf_v1_us_from_file'
+    assert 'LOGFIRE_BASE_URL' not in os.environ
+    assert os.environ[IGNORED_LOGFIRE_BASE_URL_ENV] == '1'
+    assert IGNORED_LOGFIRE_BASE_URL_ENV in os.environ[DOTENV_VARS_ENV].split('\n')
+
+
 def test_pending_variables_reads_a_bounded_preview_of_a_crafted_dotenv(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1317,7 +1335,7 @@ def test_acp_dotenv_cannot_set_launcher_only_vars(
             'Ignoring `.env` values `pax acp` takes only from its launcher: '
             'AWS_CONFIG_FILE, AWS_ENDPOINT_URL_BEDROCK_RUNTIME, AZURE_OPENAI_ENDPOINT, CODEX_HOME, EDITOR, '
             'GIT_CONFIG_COUNT, GIT_DIR, GIT_SSH_COMMAND, NODE_OPTIONS, '
-            'OPENAI_BASE_URL, PAX_BLEEDING_URL, WS_PROXY, https_proxy'
+            'OPENAI_BASE_URL, PAX_BLEEDING_URL, PAX_DOTENV_IGNORED_LOGFIRE_BASE_URL, WS_PROXY, https_proxy'
         )
     else:
         assert observed[0]['LOGFIRE_TOKEN'] is None

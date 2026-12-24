@@ -122,9 +122,9 @@ class ModelSettingsSource:
             return f'from the {ref.provider} connection'
         if ref.provider.startswith('gateway/'):
             # As `gateway_provider()` reads it: a `LOGFIRE_API_KEY` that doesn't count there names no source here.
-            from pydantic_ai.providers.gateway import api_key_from_env
+            from pydantic_ai_pax.models.key_profiles import gateway_api_key_from_env
 
-            if not api_key_from_env():
+            if not gateway_api_key_from_env():
                 return ''
         variable = next((name for name in key_variables(ref.provider) if os.environ.get(name)), None)
         return f'from {variable} in the environment' if variable else ''

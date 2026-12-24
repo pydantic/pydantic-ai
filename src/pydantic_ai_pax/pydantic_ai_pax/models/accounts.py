@@ -126,10 +126,10 @@ def _environment(row: StoredAccount) -> bool:
         # As `gateway_provider()` reads it: a `LOGFIRE_API_KEY` counts only on its own terms (its own region's
         # Gateway, no custom base URL, no self-hosted Logfire), so an unusable Gateway account stays signed out
         # instead of failing when the pool builds it.
-        from pydantic_ai.providers.gateway import api_key_from_env
+        from pydantic_ai_pax.models.key_profiles import gateway_api_key_from_env
 
-        return bool(api_key_from_env())
-    return row.provider in runnable_providers() and any(os.environ.get(name) for name in key_variables(row.provider))
+        return bool(gateway_api_key_from_env())
+    return any(os.environ.get(name) for name in key_variables(row.provider))
 
 
 def _found() -> list[tuple[str, str | None]]:

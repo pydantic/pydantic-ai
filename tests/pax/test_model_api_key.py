@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import sqlite3
 from pathlib import Path
 
@@ -190,7 +191,13 @@ def test_the_row_offers_saved_keys_and_names_the_environment_key(
     monkeypatch.setenv('GEMINI_API_KEY', 'sk-gemini')
     gemini = FieldMenu(ModelSettingsSource(store, 'google:gemini-2.5-pro')).row_for('api_key')
     assert gemini is not None and gemini.note == 'from GEMINI_API_KEY in the environment'
-    for name in ('PYDANTIC_AI_GATEWAY_API_KEY', 'PAIG_API_KEY', 'PYDANTIC_AI_GATEWAY_BASE_URL', 'PAIG_BASE_URL'):
+    for name in (
+        'PYDANTIC_AI_GATEWAY_API_KEY',
+        'PAIG_API_KEY',
+        'PYDANTIC_AI_GATEWAY_BASE_URL',
+        'PAIG_BASE_URL',
+        'LOGFIRE_BASE_URL',
+    ):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv('LOGFIRE_API_KEY', 'pylf_v1_us_secret')
     gateway_row = FieldMenu(ModelSettingsSource(store, 'gateway/openai:gpt-5')).row_for('api_key')
@@ -204,6 +211,19 @@ def test_the_row_offers_saved_keys_and_names_the_environment_key(
     assert unset is not None and unset.note == ''
     for name, settings_as in (('github-copilot:gpt-5', None), ('single:x', None), ('chain:both', 'openai:gpt-5')):
         assert FieldMenu(ModelSettingsSource(store, name, settings_as=settings_as)).row_for('api_key') is None
+
+
+def test_building_a_gateway_model_never_sends_a_dotenv_logfire_key_pax_ignored(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A `.env` Logfire key whose file's `LOGFIRE_BASE_URL` Pax ignored builds no Gateway provider."""
+    for name in ('PYDANTIC_AI_GATEWAY_API_KEY', 'PAIG_API_KEY', 'PYDANTIC_AI_GATEWAY_BASE_URL', 'PAIG_BASE_URL'):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv('LOGFIRE_API_KEY', 'pylf_v1_us_secret')
+    assert key_profiles.build_provider('gateway/openai').base_url == 'https://gateway-us.pydantic.dev/proxy/openai/'
+    monkeypatch.setenv('PAX_DOTENV_IGNORED_LOGFIRE_BASE_URL', '1')
+    with pytest.raises(UserError, match='Set the `PYDANTIC_AI_GATEWAY_API_KEY` environment variable'):
+        key_profiles.build_provider('gateway/openai')
+    # The key itself stays in the environment for Pax's Logfire tools.
+    assert os.environ['LOGFIRE_API_KEY'] == 'pylf_v1_us_secret'
 
 
 def test_model_and_key_names_share_one_pattern() -> None:
