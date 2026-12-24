@@ -271,49 +271,6 @@ async def test_bwrap_inside_the_working_dir_is_not_executed(tmp_path: Path) -> N
     assert not ran.exists()
 
 
-def _given_bwrap(directory: Path) -> tuple[str, Path]:
-    """A fake `bwrap` at `directory/bwrap` that touches `directory/ran` and then runs the command after `--`."""
-    directory.mkdir()
-    ran = directory / 'ran'
-    bwrap = directory / 'bwrap'
-    bwrap.write_text(f'#!/bin/sh\ntouch {ran}\nwhile [ "$1" != -- ]; do shift; done\nshift\nexec "$@"\n')
-    bwrap.chmod(0o755)
-    return str(bwrap), ran
-
-
-async def test_an_absolute_bwrap_path_is_run_instead_of_resolving_the_name(
-    tools: FakeRemoteTools, tmp_path: Path
-) -> None:
-    """`bwrap=` an absolute path pins which `bwrap` runs, instead of the one the launcher finds on `PATH`."""
-    path, ran = _given_bwrap(tmp_path.parent / f'{tmp_path.name}-bwrap')
-    workspace = BubblewrapWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)), network=True, bwrap=path)
-
-    result = await workspace.run(['printf', '%s', 'ok'])
-
-    assert (result.exit_code, result.stdout) == (0, 'ok')
-    assert ran.exists()
-    # The fake `bwrap` the tools put on `PATH` was never resolved; the given path ran.
-    assert tools.bwrap_calls == []
-
-
-async def test_the_capability_forwards_the_bwrap_path(tools: FakeRemoteTools, tmp_path: Path) -> None:
-    path, ran = _given_bwrap(tmp_path.parent / f'{tmp_path.name}-bwrap')
-    agent = Agent(
-        TestModel(call_tools=['probe']),
-        capabilities=[BubblewrappedWorkspace(LocalWorkspace(tmp_path), allow_internet_access=True, bwrap=path)],
-    )
-
-    @agent.tool
-    async def probe(ctx: RunContext[object]) -> str:
-        return (await ctx.workspace.run(['printf', 'sandboxed'])).stdout
-
-    result = await agent.run('go')
-
-    assert result.output == '{"probe":"sandboxed"}'
-    assert ran.exists()
-    assert tools.bwrap_calls == []
-
-
 async def test_ssh_directory_inside_the_working_dir_is_mounted_read_only(tools: FakeRemoteTools) -> None:
     workspace = BubblewrapWorkspace(Workspace(LocalWorkspaceBackend(tools.home)))
 

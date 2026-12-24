@@ -33,7 +33,7 @@ def absolute_program(
 def shadowing_program(
     name: str, *, environ: Mapping[str, str] = os.environ, windows: bool = os.name == 'nt'
 ) -> str | None:
-    """The executable a relative or empty `PATH` entry would run for `name` before any absolute entry does, else `None`.
+    """The executable a relative or empty `PATH` entry would run for `name` ahead of any absolute one, else `None`.
 
     POSIX `execvp` searches every `PATH` entry in order, including a relative or empty one such as `.`, so when a
     program a relative or empty entry resolves comes before the first absolute entry that has it, that relative one

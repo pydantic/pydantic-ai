@@ -74,12 +74,8 @@ pick() {
   IFS=$saved
   return 1
 }
-bwrap=$1
 shift
-case $bwrap in
-  /*) resolved=$bwrap ;;
-  *) resolved=$(pick "$bwrap") || { printf '%s\n' "$bwrap: command not found" >&2; exit 127; } ;;
-esac
+resolved=$(pick bwrap) || { printf '%s\n' 'bwrap: command not found' >&2; exit 127; }
 if [ -n "$filter" ]; then
   decoder=$(pick base64) || { printf '%s\n' 'base64: command not found' >&2; exit 127; }
   printf %s "$filter" | "$decoder" -d | { exec 3<&0 </dev/null; exec "$resolved" "$@"; }
@@ -87,11 +83,9 @@ else
   exec "$resolved" "$@"
 fi
 """
-"""Runs `bwrap` from a `PATH` directory outside the working directory, or an absolute path given as is.
+"""Runs `bwrap` from a `PATH` directory outside the working directory.
 
-`/bin/sh` is absolute, so the host does not resolve the launcher through `PATH`. The caller names the
-`bwrap` to run in the first argument after the filter: an absolute path is used as given (the caller
-vouches for it), and a bare name is resolved through `PATH`. That resolution, like `base64`'s below,
+`/bin/sh` is absolute, so the host does not resolve the launcher through `PATH`. The script then
 skips relative entries and anything inside the writable working directory, compared as canonical
 paths: a command can plant `bwrap`, `sh` or `base64` there, and the next call would otherwise run
 that plant on the host, before the sandbox exists. It also refuses to start when `/bin/sh` itself
@@ -308,20 +302,14 @@ class BubblewrapWorkspace(WrapperWorkspace):
             such as `['--bind', path, path]` for another writable directory or `['--tmpfs', secrets_dir]`
             to hide one. A command's `env` reaches the sandbox through `bwrap`'s environment, so a command
             run with `env` raises `UserError` when these include `--clearenv`.
-        bwrap: The `bwrap` executable to run. A bare name (the default `'bwrap'`) is resolved through the
-            command host's `PATH`, skipping relative entries and the writable working directory; an absolute
-            path is used as given, so the caller can pin a trusted `bwrap` found outside those entries itself.
     """
 
-    def __init__(
-        self, wrapped: Workspace, *, network: bool = False, bwrap_args: Sequence[str] = (), bwrap: str = 'bwrap'
-    ):
+    def __init__(self, wrapped: Workspace, *, network: bool = False, bwrap_args: Sequence[str] = ()):
         if isinstance(bwrap_args, str):
             raise TypeError('bwrap_args must be a sequence of arguments, not a string')
         super().__init__(wrapped)
         self._network = network
         self._bwrap_args = tuple(bwrap_args)
-        self._bwrap = bwrap
         self._sandbox_works = False
         self._files = wrapped if wrapped.read_only else Workspace(_SandboxedCommands(self))
         self._login_guard: tuple[str, ...] | None = None
@@ -334,7 +322,7 @@ class BubblewrapWorkspace(WrapperWorkspace):
         working_dir = await self.wrapped.working_dir()
         # Later mounts win, so the working directory and `bwrap_args` override the read-only root.
         return [
-            self._bwrap,
+            'bwrap',
             '--die-with-parent',
             # Keep the backend's process group so its timeout/cancellation kills descendants too.
             # Detached Shell jobs start their own session. Wrapped backends must supply no controlling terminal.

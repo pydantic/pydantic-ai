@@ -796,23 +796,6 @@ def test_what_this_machine_lacks(
     assert bubblewrap.bubblewrap_unsupported() == (None if platform == 'linux' else missing)
 
 
-@pytest.mark.parametrize('found', ['/opt/bin/bwrap', None])
-def test_the_wrapper_runs_the_bwrap_from_an_absolute_path_entry(
-    monkeypatch: pytest.MonkeyPatch, folder: Path, found: str | None
-) -> None:
-    """Pax pins the `bwrap` path from `absolute_program`, falling back to the bare name when it finds none."""
-    monkeypatch.setattr(bubblewrap.sys, 'platform', 'linux')
-    monkeypatch.setattr(bubblewrap, 'absolute_program', lambda name: found if name == 'bwrap' else None)
-    expected = found or 'bwrap'
-
-    wrapper = bubblewrap.wrap_in_bubblewrap(LocalWorkspace(folder))
-    assert isinstance(wrapper, bubblewrap.PaxBubblewrap)
-    assert wrapper.bwrap == expected
-
-    workspace = bubblewrap.bubblewrapped(LocalWorkspaceBackend(folder))
-    assert workspace._bwrap == expected  # pyright: ignore[reportPrivateUsage]
-
-
 def sandbox_loader(store: SettingsStore, commands: Commands, folder: Path) -> PluginLoader[None]:
     declaration = next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'workspace')
     return PluginLoader[None](

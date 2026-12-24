@@ -49,21 +49,13 @@ def bubblewrap_missing() -> str | None:
     """
     if (unsupported := bubblewrap_unsupported()) is not None:
         return unsupported
-    # Not `shutil.which`, which honours relative `PATH` entries such as `.`; the wrapper runs this path.
+    # Not `shutil.which`, which honours relative `PATH` entries such as `.`: the harness launcher skips those, so
+    # a `bwrap` found only through one would pass this check and then fail to start.
     if absolute_program('bwrap') is None:
         return (
             'Bubblewrap needs the bwrap command: install the bubblewrap package, such as with apt install bubblewrap.'
         )
     return None
-
-
-def _bwrap_path() -> str:
-    """The `bwrap` the wrapper runs: from an absolute `PATH` directory, else the bare name for its own error.
-
-    `absolute_program` skips relative `PATH` entries such as `.`, so the host doesn't run a `bwrap` the
-    working directory planted; the bare-name fallback only applies when `bubblewrap_missing` already refused.
-    """
-    return absolute_program('bwrap') or 'bwrap'
 
 
 class PaxBubblewrap(BubblewrappedWorkspace[None]):
@@ -85,10 +77,10 @@ def _refuse_unsupported() -> None:
 
 def wrap_in_bubblewrap(local: AbstractCapability[None]) -> AbstractCapability[None]:
     """Wrap the capability supplying Pax's folder, as `ConversationWorkspace.local_wrapper` does."""
-    return PaxBubblewrap(local, allow_internet_access=NETWORK, bwrap=_bwrap_path())
+    return PaxBubblewrap(local, allow_internet_access=NETWORK)
 
 
 def bubblewrapped(local: WorkspaceBackend) -> BubblewrapWorkspace:
     """`local`, the folder's workspace, wrapped as `PaxBubblewrap` wraps it for runs, for a `!` line."""
     _refuse_unsupported()
-    return BubblewrapWorkspace(Workspace(local), network=NETWORK, bwrap=_bwrap_path())
+    return BubblewrapWorkspace(Workspace(local), network=NETWORK)
