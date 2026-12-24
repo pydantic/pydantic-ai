@@ -1137,7 +1137,9 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
         try:
             with self._moving_automatically(ctx, entry, enabled=auto):
                 await asyncio.wait((scoped.task, request_task), return_when=asyncio.FIRST_COMPLETED)
-            if entry.backgrounded:
+            # A call moved on its own can finish in the same step it became ready, such as by raising
+            # `ApprovalRequired` from a toolset below the marker: core handles that in the foreground.
+            if entry.backgrounded and not (auto and scoped.task.done()):
                 receipt = self._start_background(ctx, call, args, handler, adopted=entry)
                 adopted = True
                 return receipt

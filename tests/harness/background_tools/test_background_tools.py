@@ -5823,6 +5823,31 @@ class TestAutoBackground:
         assert [call.tool_call_id for call in result.output.approvals] == ['call_guarded']
         assert tool_ran is False
 
+    async def test_a_call_a_toolset_defers_for_approval_is_not_moved(self) -> None:
+        @dataclass
+        class QueuesANote(AbstractCapability[None]):
+            async def after_tool_validate(
+                self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: Any
+            ) -> Any:
+                ctx.enqueue('A note queued before the call ran.')
+                return args
+
+        async def deploy() -> str:
+            return 'deployed'  # pragma: no cover
+
+        agent = Agent(
+            _model_calling('deploy', tool_call_id='call_deploy'),
+            output_type=[str, DeferredToolRequests],
+            toolsets=[FunctionToolset([deploy]).approval_required()],
+            capabilities=[BackgroundTools(background_on_queued_work=True), QueuesANote()],
+        )
+
+        result = await agent.run('go')
+
+        assert isinstance(result.output, DeferredToolRequests)
+        assert [call.tool_call_id for call in result.output.approvals] == ['call_deploy']
+        assert _results(result.all_messages()) == []
+
     async def test_a_call_moved_automatically_is_detached_with_on_complete(self) -> None:
         completions: list[BackgroundCallCompletion] = []
         settled = asyncio.Event()
