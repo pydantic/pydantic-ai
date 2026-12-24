@@ -152,7 +152,7 @@ class TaskReports:
     """
 
     def __init__(self) -> None:
-        self._open: dict[tuple[str, str], tuple[MarkdownBlock, list[_Report], PromptSurface]] = {}
+        self._open: dict[tuple[str, str], tuple[MarkdownBlock, list[_Report]]] = {}
         """The rows later reports can still join, by `_Report.failure`."""
 
     def close(self) -> None:
@@ -175,8 +175,8 @@ class TaskReports:
             console.print()
             return
         if report.failure is not None and (shared := self._open.get(report.failure)) is not None:
-            block, reports, shown_on = shared
-            if shown_on is surface and surface.transcript.is_unprinted(block):
+            block, reports = shared
+            if surface.transcript.is_unprinted(block):
                 reports.append(report)
                 block.invalidate(extra_chars=sum(len(shown.body) for shown in reports))
                 # Growing can take the transcript past its limit, which drops its oldest rows.
@@ -194,4 +194,4 @@ class TaskReports:
         block.extend('\n')
         block.invalidate(extra_chars=len(body))
         if report.failure is not None:
-            self._open[report.failure] = block, reports, surface
+            self._open[report.failure] = block, reports

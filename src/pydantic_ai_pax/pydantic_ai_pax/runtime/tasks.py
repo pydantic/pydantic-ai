@@ -974,7 +974,6 @@ class Tasks:
         if isinstance(event, DelegationStartedEvent) and self.show_task_models():
             # Held until the child's model answers, so its row names that model; ending or asking first releases it too.
             self._pending_rows[record.id] = event
-            self._row_models.pop(record.id, None)
             if rendered is not None:
                 await self._show_renderable(rendered)
             return
