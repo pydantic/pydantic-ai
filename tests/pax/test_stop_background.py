@@ -108,6 +108,10 @@ async def _interrupted(
                 assert live is not None
                 live.feed('ctrl-b')
                 await streaming.wait()
+                # Before Esc, Ctrl+X offers and stops nothing: each test checks after Esc that all of it still runs.
+                for _ in range(2):
+                    live.feed('ctrl-x')
+                    assert live.notice == ''
                 live.feed('escape')
                 await _wait_until_idle(shell)
                 yield shell, live, log
