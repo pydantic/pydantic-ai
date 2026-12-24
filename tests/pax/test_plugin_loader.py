@@ -66,6 +66,7 @@ from pydantic_ai_pax.plugins.keys import KeySlot
 from pydantic_ai_pax.plugins.loader import TURN_NOTICE, PluginLoader
 from pydantic_ai_pax.plugins.menus import SettingsMenu
 from pydantic_ai_pax.plugins.process_plugins import ProcessPlugins, handling
+from tests.pax.home import fake_home
 
 RECORDER = """
 from pydantic_ai_pax.commands import Command
@@ -1153,7 +1154,7 @@ async def test_repo_context_builtin_walks_up_by_default(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, under_home: bool
 ) -> None:
     # Under home the walk stops at home; elsewhere it stops at the repository root.
-    base = Path.home() if under_home else tmp_path / 'srv'
+    base = fake_home() if under_home else tmp_path / 'srv'
     repo = base / 'repo'
     workspace = repo / 'pkg'
     workspace.mkdir(parents=True)

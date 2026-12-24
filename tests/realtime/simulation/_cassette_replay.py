@@ -103,9 +103,10 @@ def cassette_protocol(path: Path) -> Protocol:
     return _MODULE_PROTOCOLS[module]
 
 
-def websocket_cassettes() -> list[Path]:
+def websocket_cassettes(directory: str | None = None) -> list[Path]:
     """Every WebSocket cassette (the same directories also hold HTTP recordings, e.g. of WebRTC signaling)."""
-    return sorted(path for path in CASSETTES_DIR.glob('*/*.yaml') if _is_websocket(path))
+    pattern = f'{directory}/*.yaml' if directory is not None else '*/*.yaml'
+    return sorted(path for path in CASSETTES_DIR.glob(pattern) if _is_websocket(path))
 
 
 # An HTTP recording's top-level interactions are `request`/`response` pairs, and a LiveKit transport
@@ -118,8 +119,10 @@ def _is_websocket(path: Path) -> bool:
     # All three formats can open with `version:`, so tell them apart by their top-level markers: HTTP
     # recordings hold `request`/`response` pairs, LiveKit recordings carry `local_identity:`, and
     # WebSocket ones hold frames and closes.
-    # Matched on the text rather than parsed: this runs at collection, in every worker, over every cassette.
-    return _NON_WEBSOCKET_CASSETTE.search(path.read_text(encoding='utf-8')) is None
+    # Read only the header rather than the entire multi-megabyte cassette: this runs at collection, in every worker.
+    with path.open(encoding='utf-8') as f:
+        head = f.read(512)
+    return _NON_WEBSOCKET_CASSETTE.search(head) is None
 
 
 def _segments(cassette: RealtimeCassette) -> Iterator[tuple[list[dict[str, Any]], CassetteClose | None, int]]:
@@ -235,11 +238,14 @@ def _connection(protocol: Protocol, frames: list[dict[str, Any]], close: Cassett
     return OpenAIRealtimeConnection(socket)
 
 
-async def replay_codec_events(path: Path) -> list[list[RealtimeCodecEvent]]:
+async def replay_codec_events(
+    path: Path, *, cassette: RealtimeCassette | None = None
+) -> list[list[RealtimeCodecEvent]]:
     """The codec events each recorded socket's provider frames make, per socket."""
     protocol = cassette_protocol(path)
+    loaded = cassette if cassette is not None else RealtimeCassette.load(path)
     events: list[list[RealtimeCodecEvent]] = []
-    for frames, close, _ in _segments(RealtimeCassette.load(path)):
+    for frames, close, _ in _segments(loaded):
         connection = _connection(protocol, frames, close)
         socket_events: list[RealtimeCodecEvent] = []
         async for event in connection:
@@ -250,7 +256,9 @@ async def replay_codec_events(path: Path) -> list[list[RealtimeCodecEvent]]:
     return events
 
 
-async def replay_lifecycle_events(path: Path) -> list[tuple[list[RealtimeCodecEvent | LifecycleEvent], int]]:
+async def replay_lifecycle_events(
+    path: Path, *, cassette: RealtimeCassette | None = None
+) -> list[tuple[list[RealtimeCodecEvent | LifecycleEvent], int]]:
     """The lifecycle stream each recorded socket's provider frames make, per socket.
 
     Each comes with how many inputs the recorded client sent by the end of that socket, which its responses
@@ -258,8 +266,9 @@ async def replay_lifecycle_events(path: Path) -> list[tuple[list[RealtimeCodecEv
     after it started still passes.
     """
     protocol = cassette_protocol(path)
+    loaded = cassette if cassette is not None else RealtimeCassette.load(path)
     events: list[tuple[list[RealtimeCodecEvent | LifecycleEvent], int]] = []
-    for frames, close, inputs_sent in _segments(RealtimeCassette.load(path)):
+    for frames, close, inputs_sent in _segments(loaded):
         connection = _connection(protocol, frames, close)
         socket_events: list[RealtimeCodecEvent | LifecycleEvent] = []
         async for event in lifecycle_events(connection):
@@ -268,3 +277,14 @@ async def replay_lifecycle_events(path: Path) -> list[tuple[list[RealtimeCodecEv
         if isinstance(connection, OpenAILiveConnection):
             await connection.aclose()
     return events
+
+
+async def replay_both(
+    path: Path,
+) -> tuple[list[list[RealtimeCodecEvent]], list[tuple[list[RealtimeCodecEvent | LifecycleEvent], int]]]:
+    """Parse the cassette once and replay both codec and lifecycle streams."""
+    loaded = RealtimeCassette.load(path)
+    return (
+        await replay_codec_events(path, cassette=loaded),
+        await replay_lifecycle_events(path, cassette=loaded),
+    )

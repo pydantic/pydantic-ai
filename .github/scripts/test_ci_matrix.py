@@ -20,6 +20,7 @@ import itertools
 import json
 import re
 from collections.abc import Mapping
+from functools import cache
 from pathlib import Path
 
 import pytest
@@ -70,6 +71,7 @@ def _list(value: object) -> list[object]:
     return _LIST.validate_python(value)
 
 
+@cache
 def _workflow() -> dict[str, object]:
     loaded = _TOP_LEVEL.validate_python(yaml.safe_load(WORKFLOW.read_text(encoding='utf-8')))
     # PyYAML reads the bare `on` key as the boolean `True`.
@@ -378,10 +380,10 @@ def test_pull_requests_test_the_oldest_and_newest_python(job_name: str):
 def _all_extras_splits(version: str, route: str) -> int:
     """The shards `test-all-extras` splits a Python version's tests into on a route."""
     if version == '3.11':
-        return 3 if route == 'harness_only' else 4
+        return 6 if route == 'harness_only' else 16
     if version == '3.14':
-        return 2 if route == 'harness_only' else 3
-    return 2
+        return 4 if route == 'harness_only' else 10
+    return 4 if route == 'harness_only' else 8
 
 
 def _all_extras_test_paths(route: str, shard: object) -> str:

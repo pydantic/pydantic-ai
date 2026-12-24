@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import threading
 from collections.abc import Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -57,6 +58,7 @@ from pydantic_ai_pax.plugins import JsonValue, PluginHost, SessionCatalog, Trans
 from pydantic_ai_pax.runtime.search_index import open_search_index
 from pydantic_ai_pax.runtime.session import Session, SessionStepStore, step_store
 from pydantic_ai_pax.runtime.sessions import Sessions
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 
 
@@ -674,13 +676,9 @@ async def test_falls_back_to_saved_sessions_for_missing_or_incomplete_snapshots_
     }
     assert await source.run_history(run_id='session:unauthorized') == []
 
-    # Simulate a conversation deleted between `listing()` and `saved()`.
-    original_saved = catalog.saved
-
+    # Simulate a conversation deleted between `listing()` and `saved()`; only `conv-imported` is read below.
     async def vanished(conversation_id: str) -> SavedConversation:
-        if conversation_id == 'conv-imported':
-            raise LookupError(conversation_id)
-        return await original_saved(conversation_id)
+        raise LookupError(conversation_id)
 
     monkeypatch.setattr(catalog, 'saved', vanished)
     fresh_source = RepoHistorySource(
@@ -690,7 +688,53 @@ async def test_falls_back_to_saved_sessions_for_missing_or_incomplete_snapshots_
         conversation_id=lambda: 'conv-now',
     )
     after_vanish = await fresh_source.list_runs()
-    assert 'session:conv-imported' not in {run.run_id for run in after_vanish}
+    # Listed from the listing alone, so the deletion shows only once its messages are read.
+    assert 'session:conv-imported' in {run.run_id for run in after_vanish}
+    assert await fresh_source.run_history(run_id='session:conv-imported') == []
+
+
+async def test_a_saved_session_that_never_loads_does_not_hold_up_listing_or_newer_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`list_runs` lists saved sessions without loading them, so newer step runs are still read (#18960).
+
+    Not a VCR test: the catalog is made to hang before any model request, which no provider exchange records.
+    """
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    steps = InMemoryStepStore()
+    catalog = _StoreCatalog(store)
+    repo = _init_repo(tmp_path / 'repo')
+    t0 = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+    await store.save(
+        summary=ConversationSummary(
+            id='conv-old-imported', workspace=str(repo), created_at=t0, updated_at=t0, outcome='completed'
+        ),
+        messages=_exchange('old-imported-detail', 'ok'),
+    )
+    await _record_step_run(
+        steps,
+        run_id='run-newest',
+        conversation_id='conv-now',
+        messages=_exchange('newest-step-detail', 'ok'),
+        started_at=t0 + timedelta(minutes=5),
+    )
+    loads: list[str] = []
+
+    # Only reached if listing loads saved sessions.
+    async def hanging_saved(conversation_id: str) -> SavedConversation:  # pragma: no cover
+        loads.append(conversation_id)
+        await anyio.Event().wait()
+        raise AssertionError('unreachable')
+
+    monkeypatch.setattr(catalog, 'saved', hanging_saved)
+    source = RepoHistorySource(
+        step_store=steps, sessions=catalog, workspace=lambda: repo, conversation_id=lambda: 'conv-now'
+    )
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        runs = await source.list_runs()
+        assert [run.run_id for run in runs] == ['session:conv-old-imported', 'run-newest']
+        assert 'newest-step-detail' in str(await source.run_history(run_id='run-newest'))
+    assert loads == []
 
 
 async def test_caches_idle_and_finished_runs_invalidates_on_update_and_refreshes_active_runs(
@@ -798,6 +842,52 @@ async def test_caches_idle_and_finished_runs_invalidates_on_update_and_refreshes
 async def _search(source: RepoHistorySource) -> list[list[ModelMessage]]:
     """Read every run `source` lists, as `ConversationSearch` does."""
     return [await source.run_history(run_id=run.run_id) for run in await source.list_runs()]
+
+
+async def test_cancelling_a_recall_search_stops_waiting_for_the_repository_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cancelled `list_runs` returns while the repository scan's thread is still running (#19151).
+
+    Not a VCR test: the scan reads only the file system and makes no model request.
+    """
+    source = RepoHistorySource(
+        step_store=None,
+        sessions=_StoreCatalog(SqliteSessionStore(database=tmp_path / 'sessions.db')),
+        workspace=lambda: tmp_path,
+        conversation_id=lambda: 'current',
+    )
+    scanning, scan_done, listing_done = anyio.Event(), anyio.Event(), anyio.Event()
+    release = threading.Event()
+
+    def blocked_scan(entries: Sequence[ConversationSummary], workspace: Path) -> list[ConversationSummary]:
+        anyio.from_thread.run_sync(scanning.set)
+        release.wait()
+        anyio.from_thread.run_sync(scan_done.set)
+        return []
+
+    monkeypatch.setattr(coder_recall, '_repo_summaries', blocked_scan)
+    scope = anyio.CancelScope()
+
+    async def list_runs() -> None:
+        with scope:
+            await source.list_runs()
+        listing_done.set()
+
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(list_runs)
+        try:
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await scanning.wait()
+                scope.cancel()
+                # Without abandoning the thread, `list_runs` would wait here until the scan finished.
+                await listing_done.wait()
+            assert scope.cancelled_caught
+            assert not scan_done.is_set()
+        finally:
+            release.set()
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await scan_done.wait()
 
 
 def _retained_messages(source: RepoHistorySource) -> int:
