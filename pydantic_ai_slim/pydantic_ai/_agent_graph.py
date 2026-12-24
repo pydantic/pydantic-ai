@@ -9825,7 +9825,21 @@ def _merged_stored_tail(
     if not any(isinstance(message, _messages.ModelRequest) and message.parts == parts for message in cleaned):
         return None
     # The stored request itself, with all its fields, unless cleaning merged it with others the store has.
-    return cast(_messages.ModelRequest, given[boundary - 1] if boundary - first == 1 else stored[-1])
+    tail = cast(_messages.ModelRequest, given[boundary - 1] if boundary - first == 1 else stored[-1])
+    if boundary - first > 1 and tail.run_id is None:
+        merged_count = len(tail.parts)
+        contributing: list[_messages.ModelRequest] = []
+        seen_parts = 0
+        for message in reversed(given[first:boundary]):
+            assert isinstance(message, _messages.ModelRequest)
+            contributing.append(message)
+            seen_parts += len(message.parts)
+            if seen_parts >= merged_count:
+                break
+        run_ids = {message.run_id for message in contributing}
+        if len(run_ids) == 1 and (run_id := run_ids.pop()) is not None:
+            tail = replace(tail, run_id=run_id)
+    return tail
 
 
 def _first_new_message_index(

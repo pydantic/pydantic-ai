@@ -2040,6 +2040,43 @@ async def test_a_prompt_appended_after_stored_requests_that_merge_is_stored_once
     assert record is not None and record.branches == []
 
 
+async def test_a_merged_stored_tail_keeps_the_earlier_runs_id() -> None:
+    """When stored requests from one run merge before an appended prompt, the merged tail keeps that run's id."""
+    store = InMemoryConversationStore()
+    agent = Agent(TestModel(), output_type=_Answer)
+    res0 = await agent.run('turn 0', conversation=Conversation(conversation_id='c'))
+    await store.save(res0)
+    loaded = await store.load('c')
+    assert loaded is not None
+    loaded.messages.append(ModelRequest(parts=[UserPromptPart('turn 1')], run_id=res0.run_id))
+    await store.save(loaded)
+    loaded.messages.append(_prompt(2))
+
+    res1 = await agent.run(conversation=loaded)
+    merged_tail = res1.conversation.messages[2]
+    assert isinstance(merged_tail, ModelRequest)
+    assert merged_tail.run_id == res0.run_id
+    assert res1.conversation.messages[3].run_id == res1.run_id
+
+
+async def test_a_merged_stored_tail_drops_run_id_when_stored_requests_differ() -> None:
+    """When consecutive stored requests carry different run ids, the merged tail keeps run_id unset."""
+    store = InMemoryConversationStore()
+    agent = Agent(TestModel(), output_type=_Answer)
+    res0 = await agent.run('turn 0', conversation=Conversation(conversation_id='c'))
+    await store.save(res0)
+    loaded = await store.load('c')
+    assert loaded is not None
+    loaded.messages.append(ModelRequest(parts=[UserPromptPart('turn 1')], run_id='other-run'))
+    await store.save(loaded)
+    loaded.messages.append(_prompt(2))
+
+    res1 = await agent.run(conversation=loaded)
+    merged_tail = res1.conversation.messages[2]
+    assert isinstance(merged_tail, ModelRequest)
+    assert merged_tail.run_id is None
+
+
 @pytest.mark.parametrize(
     'metadata',
     [None, {'__pydantic_ai__': {'ui_message_id': 't1'}}],
