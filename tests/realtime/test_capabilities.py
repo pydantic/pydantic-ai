@@ -4163,6 +4163,27 @@ async def test_session_refuses_a_lowered_capabilitys_tools() -> None:
             pass  # pragma: no cover
 
 
+async def test_session_refuses_the_tools_a_lowered_capability_adds_in_its_wrapper_toolset() -> None:
+    """The tools a lowered capability adds through `get_wrapper_toolset` are lowered too, so a session refuses them."""
+
+    def fetch() -> str:
+        return 'ok'  # pragma: no cover
+
+    @dataclass
+    class AddsFetch(AbstractCapability[None]):
+        id: str | None = 'plugin'
+
+        def get_wrapper_toolset(self, toolset: AbstractToolset[None]) -> AbstractToolset[None]:
+            return CombinedToolset[None]([toolset, FunctionToolset[None]([fetch], id='plugin')])
+
+    agent = Agent(capabilities=[AddsFetch().with_authority('none')])
+    model = FakeRealtimeModel(FakeRealtimeConnection([ResponseDone()]))
+
+    with pytest.raises(UserError, match=r"The tools of 'plugin' have definitions written below operator authority"):
+        async with agent.realtime(model).session():
+            pass  # pragma: no cover
+
+
 @pytest.mark.filterwarnings('ignore:The instructions of capabilities below operator authority')
 async def test_session_frames_a_capabilitys_tool_content_like_a_run() -> None:
     """Content attributed to a capability at `'none'` is recorded and sent as that capability's data, as a run does."""
