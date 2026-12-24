@@ -743,6 +743,17 @@ class PendingMessageQueue(list[PendingMessage]):
         with self._lock:
             self._closed = True
 
+    def restore_front(self, messages: Sequence[PendingMessage]) -> None:
+        """Put drained messages back at the front of the queue, even if it has been closed.
+
+        Used when a drain is interrupted or fails validation before the messages enter history,
+        preserving their original order ahead of anything queued concurrently.
+        """
+        if not messages:
+            return
+        with self._lock:
+            self[0:0] = messages
+
     def request_in_history(self, request: ModelRequest) -> ModelRequest:
         """The copy in history of `request`, if enqueued content was put into it, else `request` itself."""
         if self._spliced_request is not None and self._spliced_request[0] is request:

@@ -4408,3 +4408,115 @@ async def test_a_prompt_repeating_the_resumed_request_is_delivered():
         if isinstance(part, UserPromptPart)
     ]
     assert prompts == ['Q', 'Q']
+
+
+async def test_redirect_with_malformed_pending_message_restores_queue():
+    """A `UserError` during end-of-run drain restores the popped item instead of dropping it."""
+    lone_response = ModelResponse(
+        parts=[TextPart(content='synthetic')], usage=RequestUsage(input_tokens=1, output_tokens=1)
+    )
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if any(isinstance(p, ToolReturnPart) for m in messages if isinstance(m, ModelRequest) for p in m.parts):
+            return ModelResponse(parts=[TextPart(content='done')], usage=RequestUsage(input_tokens=10, output_tokens=5))
+        return ModelResponse(
+            parts=[ToolCallPart(tool_name='queue_bad', args='{}')],
+            usage=RequestUsage(input_tokens=10, output_tokens=5),
+        )
+
+    agent = Agent(FunctionModel(model_fn))
+
+    @agent.tool
+    def queue_bad(ctx: RunContext[object]) -> str:
+        assert ctx.pending_messages is not None
+        ctx.pending_messages.append(PendingMessage(messages=[lone_response], priority='when_idle'))
+        return 'ok'
+
+    async with agent.iter('hi') as agent_run:
+        with pytest.raises(UserError, match='must end with a `ModelRequest`'):
+            async for _ in agent_run:
+                pass
+        assert len(agent_run.pending_messages) == 1
+        assert agent_run.pending_messages[0].messages == [lone_response]
+
+
+async def test_redirect_with_commits_final_before_redirect_node_runs():
+    """Exiting right as the redirect `ModelRequestNode` is yielded does not drop its message or duplicate it."""
+    from pydantic_ai._agent_graph import ModelRequestNode
+    from pydantic_ai.messages import UserPromptPart
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if any(
+            isinstance(p, UserPromptPart) and p.content == 'follow-up'
+            for m in messages
+            if isinstance(m, ModelRequest)
+            for p in m.parts
+        ):
+            return ModelResponse(
+                parts=[TextPart(content='handled follow-up')], usage=RequestUsage(input_tokens=10, output_tokens=5)
+            )
+        if any(isinstance(p, ToolReturnPart) for m in messages if isinstance(m, ModelRequest) for p in m.parts):
+            return ModelResponse(
+                parts=[TextPart(content='first done')], usage=RequestUsage(input_tokens=10, output_tokens=5)
+            )
+        return ModelResponse(
+            parts=[ToolCallPart(tool_name='queue_follow_up', args='{}')],
+            usage=RequestUsage(input_tokens=10, output_tokens=5),
+        )
+
+    agent = Agent(FunctionModel(model_fn))
+
+    @agent.tool
+    def queue_follow_up(ctx: RunContext[object]) -> str:
+        assert ctx.pending_messages is not None
+        follow_up = ModelRequest(parts=[UserPromptPart(content='follow-up')])
+        ctx.pending_messages.append(PendingMessage(messages=[follow_up], priority='when_idle'))
+        return 'ok'
+
+    # Case A: stop right after `_redirect_with` yields the redirect node, before `_prepare_request` runs.
+    async with agent.iter('hi') as agent_run:
+        seen_request_nodes = 0
+        async for node in agent_run:
+            if isinstance(node, ModelRequestNode):
+                seen_request_nodes += 1
+                if seen_request_nodes == 3:
+                    break
+        assert seen_request_nodes == 3
+        assert agent_run.pending_messages == []
+        follow_ups = [
+            p
+            for m in agent_run.all_messages()
+            if isinstance(m, ModelRequest)
+            for p in m.parts
+            if isinstance(p, UserPromptPart) and p.content == 'follow-up'
+        ]
+        assert len(follow_ups) == 1
+
+    # Case B: let the redirect complete and confirm `_in_history=True` prevents a duplicate append.
+    result = await agent.run('hi')
+    follow_ups = [
+        p
+        for m in result.all_messages()
+        if isinstance(m, ModelRequest)
+        for p in m.parts
+        if isinstance(p, UserPromptPart) and p.content == 'follow-up'
+    ]
+    assert len(follow_ups) == 1
+
+
+def test_restore_front_preserves_order_after_concurrent_append_and_close():
+    """Restored items stay ahead of concurrent enqueues even after the queue is closed."""
+    from pydantic_ai._enqueue import PendingMessageQueue
+    from pydantic_ai.messages import UserPromptPart
+
+    first = PendingMessage(messages=[ModelRequest(parts=[UserPromptPart(content='first')])], priority='asap')
+    second = PendingMessage(messages=[ModelRequest(parts=[UserPromptPart(content='second')])], priority='when_idle')
+    third = PendingMessage(messages=[ModelRequest(parts=[UserPromptPart(content='third')])], priority='asap')
+
+    queue = PendingMessageQueue([first, second])
+    asap, when_idle = queue.drain_at_end()
+    queue.append(third)
+    queue.close()
+    queue.restore_front([*asap, *when_idle])
+
+    assert [p.enqueue_id for p in queue] == [first.enqueue_id, second.enqueue_id, third.enqueue_id]

@@ -13,6 +13,7 @@ from pydantic_ai._appended_messages import append_to_history
 from pydantic_ai._enqueue import (
     CapabilityLoadRecord,
     PendingMessage,
+    PendingMessageQueue,
     all_already_held,
     deliver_asap_messages,
     resumes_suspended_response,
@@ -229,48 +230,62 @@ async def drain_pending_messages_at_end(
             # Such as from a tool the model called next to its output tool: the run ends, so it's recorded now.
             _record_capability_unloads_at_end(ctx, queue.pop_capability_loads(), pause=False)
             return result
-        if all_already_held(ctx, drained):
-            from pydantic_ai.durable_exec._base import SKIP_ALREADY_HELD_AT_END_PATCH
-            from pydantic_ai.durable_exec._patches import replay_patched
+        redirect_all = False
+        try:
+            if all_already_held(ctx, drained):
+                from pydantic_ai.durable_exec._base import SKIP_ALREADY_HELD_AT_END_PATCH
+                from pydantic_ai.durable_exec._patches import replay_patched
 
-            if not await replay_patched(ctx, SKIP_ALREADY_HELD_AT_END_PATCH):
-                # A durable run recorded before this skip redirected with it, so its next recorded unit is that request.
-                return _redirect_with(ctx, drained)
+                if not await replay_patched(ctx, SKIP_ALREADY_HELD_AT_END_PATCH):
+                    redirect_all = True
+        except BaseException:
+            queue.restore_front(drained)
+            raise
+        if redirect_all:
+            # A durable run recorded before this skip redirected with it, so its next recorded unit is that request.
+            return _redirect_with(ctx, drained, queue=queue)
         # What the history already held doesn't continue the run: drain again, until something does or the queue is
         # closed empty.
         kept = [*skip_already_held(ctx, leftover_asap), *skip_already_held(ctx, when_idle)]
         if kept:
-            return _redirect_with(ctx, kept)
+            return _redirect_with(ctx, kept, queue=queue)
 
 
-def _redirect_with(ctx: RunContext[Any], drained: list[PendingMessage]) -> ModelRequestNode[Any, Any]:
+def _redirect_with(
+    ctx: RunContext[Any],
+    drained: list[PendingMessage],
+    *,
+    queue: PendingMessageQueue | None = None,
+) -> ModelRequestNode[Any, Any]:
     """Record the drained messages and give the run another model request with the last of them."""
-    stamped = [
-        (
-            pending,
-            stamped_messages(pending, fallback_run_id=ctx.run_id, fallback_conversation_id=ctx.conversation_id),
-        )
-        for pending in drained
-    ]
-    messages = [message for _, pending_messages in stamped for message in pending_messages]
-    # `final` becomes the redirect node's request; `ModelRequestNode._prepare_request`
-    # will re-stamp it during the graph lifecycle. `stamped_messages` already
-    # stamped it, which is harmless (the lifecycle stamp overwrites). `from_content`
-    # guarantees each `PendingMessage` ends in a `ModelRequest`, but a producer can
-    # construct `PendingMessage` (or mutate `RunContext.pending_messages`) directly, so
-    # we check rather than assert. Every message except `final` is appended to history
-    # before the redirect.
-    final = messages[-1]
-    if not isinstance(final, ModelRequest):
-        raise UserError(
-            'Enqueued content must end with a `ModelRequest` so the agent has a request to respond to, '
-            f'but the last queued message is a `{type(final).__name__}`.'
-        )
+    try:
+        stamped = [
+            (
+                pending,
+                stamped_messages(pending, fallback_run_id=ctx.run_id, fallback_conversation_id=ctx.conversation_id),
+            )
+            for pending in drained
+        ]
+        messages = [message for _, pending_messages in stamped for message in pending_messages]
+        # `from_content` guarantees each `PendingMessage` ends in a `ModelRequest`, but a producer can
+        # construct `PendingMessage` (or mutate `RunContext.pending_messages`) directly, so we check
+        # before committing any messages or emitting events.
+        final = messages[-1]
+        if not isinstance(final, ModelRequest):
+            raise UserError(
+                'Enqueued content must end with a `ModelRequest` so the agent has a request to respond to, '
+                f'but the last queued message is a `{type(final).__name__}`.'
+            )
+    except BaseException:
+        if queue is not None:
+            queue.restore_front(drained)
+        raise
+
+    # Single synchronous extend commits all messages (including `final`) with no `await` seam,
+    # so cancellation cannot drop `final` between draining the queue and running `ModelRequestNode`.
+    append_to_history(ctx, *messages)
     for pending, pending_messages in stamped:
-        for message in pending_messages:
-            if message is not final:
-                append_to_history(ctx, message)
         ctx._emit_event(  # pyright: ignore[reportPrivateUsage]
             EnqueuedMessagesEvent(enqueue_id=pending.enqueue_id, messages=tuple(pending_messages))
         )
-    return ModelRequestNode(request=final)
+    return ModelRequestNode(request=final, _in_history=True)
