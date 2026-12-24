@@ -5224,6 +5224,29 @@ async def test_instrumentation_records_settings_only_with_include_content(
         assert 'no robots' not in json.dumps(span['attributes'])
 
 
+@pytest.mark.skipif(not logfire_imports_successful(), reason='logfire not installed')
+@pytest.mark.parametrize('include_content', [True, False])
+async def test_instrumentation_records_operational_settings_with_or_without_content(
+    capfire: CaptureLogfire, include_content: bool
+):
+    """An operational setting carries no content, so its `pydantic_ai.request.*` attribute is on the span either way.
+
+    `ImageGenerationSettings` declares no operational setting yet, but the span records one a provider's settings pass.
+
+    Not a VCR test: the in-memory `TestImageGenerationModel` makes no request, and the test reads the exported span.
+    """
+    generator = ImageGenerator(
+        TestImageGenerationModel(), instrument=InstrumentationSettings(include_content=include_content)
+    )
+    settings = cast(ImageGenerationSettings, {'timeout': 30.0, 'languages': ['en', 'zh-Hans']})
+    await generator.generate('tiny robot', settings=settings)
+
+    spans = capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)
+    span = next(span for span in spans if 'image_generation' in span['name'])
+    assert span['attributes']['pydantic_ai.request.timeout'] == 30.0
+    assert list(span['attributes']['pydantic_ai.request.languages']) == ['en', 'zh-Hans']
+
+
 @pytest.mark.parametrize(
     'base_url,expected',
     [

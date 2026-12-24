@@ -82,9 +82,9 @@ from pydantic_ai.capabilities import (
 from pydantic_ai.capabilities.instrumentation import Instrumentation
 from pydantic_ai.capabilities.mcp import MCP
 from pydantic_ai.direct import model_request
-from pydantic_ai.embeddings import TestEmbeddingModel
+from pydantic_ai.embeddings import EmbeddingSettings, TestEmbeddingModel
 from pydantic_ai.exceptions import ModelHTTPError, ModelRetry, ToolFailed, UnexpectedModelBehavior
-from pydantic_ai.images import TestImageGenerationModel
+from pydantic_ai.images import ImageGenerationSettings, TestImageGenerationModel
 from pydantic_ai.images.cloudflare import CloudflareImageGenerationSettings
 from pydantic_ai.messages import (
     DataCapabilityPart,
@@ -206,6 +206,7 @@ SECRETS = {
     'nested_tool_return_metadata': 'SENTINEL-nested-metadata-note',
     'embedding_setting': 'SENTINEL-embedding-setting',
     'image_setting': 'SENTINEL-image-setting',
+    'operational_setting': 'SENTINEL-operational-setting',
     'workspace_path': 'SENTINEL-workspace-path',
     'workspace_command': 'SENTINEL-workspace-command',
     'workspace_shell_command': 'SENTINEL-workspace-shell-command',
@@ -1247,6 +1248,30 @@ async def test_no_content_reaches_telemetry_from_an_embedding_setting(include_co
     await embedder.embed_documents(['hello'], settings=embedding_settings)
 
     check(exporter, include_content, {'embedding_setting'})
+
+
+@pytest.mark.parametrize('kind', ['embedding', 'image_generation'])
+@pytest.mark.parametrize('include_content', [True, False])
+async def test_no_content_reaches_telemetry_through_an_operational_setting(kind: str, include_content: bool) -> None:
+    """Free text in an operational setting, which embedding and image generation spans record even without content.
+
+    `pydantic_ai.request.*` keeps only numbers, flags and language codes, so text under `timeout`, `truncate` or
+    `languages` reaches the span only in the settings dict, which content capture gates.
+    """
+    settings, exporter = redacted_setup(include_content)
+    free_text: dict[str, object] = {
+        'timeout': SECRETS['operational_setting'],
+        'truncate': SECRETS['operational_setting'],
+        'languages': ['en', SECRETS['operational_setting']],
+    }
+    if kind == 'embedding':
+        embedder = Embedder(TestEmbeddingModel(), instrument=settings)
+        await embedder.embed_query('hello', settings=cast(EmbeddingSettings, free_text))
+    else:
+        generator = ImageGenerator(TestImageGenerationModel(), instrument=settings)
+        await generator.generate('tiny robot', settings=cast(ImageGenerationSettings, free_text))
+
+    check(exporter, include_content, {'operational_setting'})
 
 
 @pytest.mark.parametrize('include_content', [True, False])
