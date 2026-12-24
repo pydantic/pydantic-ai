@@ -233,7 +233,7 @@ class DurableRunContext(RunContext[AgentDepsT]):
         # The unit names who's enqueuing only by what it carries: the capability its durable operation runs as, or
         # the tool's capability. Without either, it can't tell a capability's code from the application's, so it
         # refuses rather than taking what it enqueues as the application's.
-        if self.__dict__.get('_capability') is None and '_tool_capability_id' not in self.__dict__:
+        if self._own_capability() is None and '_tool_capability_id' not in self.__dict__:
             raise UserError(
                 'Enqueuing here is not supported: this durable unit was dispatched without the capability or tool '
                 "it runs for, so what it enqueues can't be attributed. Enqueue from a capability hook, a capability "
