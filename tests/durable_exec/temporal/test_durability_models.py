@@ -147,7 +147,6 @@ with workflow.unsafe.imports_passed_through():
 
     from ..._inline_snapshot import snapshot
 
-    # Loads `vcr`, which Temporal doesn't like without passing through the import
     # `_shared` loads the same sandbox-sensitive modules, so import it passed-through as well.
     from ._shared import (
         BASE_ACTIVITY_CONFIG,

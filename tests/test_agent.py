@@ -12683,7 +12683,7 @@ def test_construction_toolsets_ignores_overrides():
     workflow or flow. This unit test pins the list arithmetic itself: what `override` and a
     `@agent.toolset` each do to the two lists, wrapper unwrapping, and the plain-`AbstractAgent`
     fallback. The end-to-end rejection they enable there is covered by the durability corpora:
-    `tests/durable_exec/temporal/test_durability.py`, `tests/durable_exec/test_dbos.py`, and
+    `tests/durable_exec/temporal/test_durability_tools.py`, `tests/durable_exec/test_dbos.py`, and
     `tests/durable_exec/test_prefect.py`.
     """
     registered = FunctionToolset(id='registered')

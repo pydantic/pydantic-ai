@@ -131,8 +131,6 @@ with workflow.unsafe.imports_passed_through():
 
     from ..._inline_snapshot import snapshot
     from ...clock_utils import LONG_TIMEOUT, Clock
-
-    # Loads `vcr`, which Temporal doesn't like without passing through the import
     from ..preamble_text import (
         RunAndStreamResult,
         StructuredOutput,
