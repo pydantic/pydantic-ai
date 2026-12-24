@@ -495,7 +495,7 @@ imported, or before the herdr plugin loads. The source stays `pax`: it names
 this integration, not the agent.
 
 The pane title follows the persisted conversation title, including background
-naming and manual renames in `/resume`, as `on_conversation_changed` reports
+naming, `/rename` and renames in `/resume`, as `on_conversation_changed` reports
 them. Each metadata update keeps the current title. Only unnamed single-pane
 tabs (where the tab label still matches its tab number) are renamed; a tab that
 already has a custom name is left alone, while the pane metadata title still
@@ -663,6 +663,7 @@ is open.
   after the last running turn ends, and `clear` on `session_end`.
 - **OSC 0 (`title`)**: saves the shell's title (`CSI 22;0t`) before setting the
   tab title to the active plan step (while a turn runs) or the conversation title,
+  or always to a title the user typed (`/rename`, `r` in `/resume`),
   and restores it (`CSI 23;0t`) when cleared or on `session_end`. In `auto` mode
   it is sent only to terminals known to honour the title stack (Ghostty, WezTerm,
   iTerm2, Kitty, VS Code/xterm.js, Windows Terminal, VTE 0.56+, xterm). Under

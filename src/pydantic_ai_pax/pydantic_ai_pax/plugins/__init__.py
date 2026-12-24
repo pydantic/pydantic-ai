@@ -232,7 +232,7 @@ class Conversation(Protocol):
 
     @property
     def title(self) -> str | None:
-        """The conversation's title; `None` until its first prompt is saved."""
+        """The conversation's title; `None` until its first prompt is saved or the user sets one."""
         ...
 
     @property
@@ -941,14 +941,14 @@ class ConversationChanged:
     """The shell switched to another conversation, or the current one got a new title.
 
     Fires after `/new`, `/clear`, and `/resume`, when the first prompt titles a new conversation,
-    and when background naming, a rename in `/resume`, or `host.sessions.rename` retitles the current one. A startup
+    and when background naming, `/rename`, a rename in `/resume`, or `host.sessions.rename` retitles the current one. A startup
     `--resume SESSION-ID`, `--session-id`, or `--fork-session` is already in place when
     `on_session_start` runs, so it fires nothing.
     """
 
     conversation_id: str
     title: str | None
-    """`None` until the conversation's first prompt is saved."""
+    """`None` until the conversation's first prompt is saved or the user sets a title."""
 
 
 @dataclass(frozen=True, kw_only=True)

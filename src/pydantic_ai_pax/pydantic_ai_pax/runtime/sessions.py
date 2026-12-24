@@ -30,6 +30,7 @@ from pydantic_ai_harness.step_persistence.conversations import (
 from pydantic_ai_harness.step_persistence.recovery import inspect_recovery
 from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.plugins import Plugin
+from pydantic_ai_pax.runtime.imported_history import title_text
 from pydantic_ai_pax.runtime.imported_sessions import (
     IMPORT_SOURCES,
     ImportCatalog,
@@ -193,10 +194,11 @@ class Sessions(Generic[DepsT, OutputT]):
         before = self.session.title
         self._newest_name = (conversation_id, title)
         async with self.quiet():
-            # A rename in `/resume` while this waited wins over the generated name, as does a newer name
+            # A manual rename while this waited wins over the generated name, as does a newer name
             # announced meanwhile. A save in the meantime may already have adopted it from the store
             # without telling plugins.
-            if self.session.title in (before, title) and self._newest_name == (conversation_id, title):
+            unchanged = self.session.title in (before, title) and not self.session.user_titled
+            if unchanged and self._newest_name == (conversation_id, title):
                 await self.session.renamed(conversation_id=conversation_id, title=title)
 
     async def generate(self, prompt: str) -> NamingResult | None:
@@ -378,12 +380,18 @@ class Sessions(Generic[DepsT, OutputT]):
         return await run_sync(SqliteWriteDiffs(database=self.store.database, conversation_id=conversation_id).load)
 
     async def rename(self, conversation_id: str, title: str) -> None:
-        """Retitle a saved conversation as a rename in `/resume` does, telling plugins when it is the current one."""
-        title = ' '.join(title.split())
+        """Retitle a conversation as a rename in `/resume` does, telling plugins when it is the current one.
+
+        The current one need not be saved yet: its first save keeps the title.
+        """
+        title = title_text(title)
         if not title:
             raise ValueError('A session title cannot be empty.')
-        await self._rename_saved((await self.store.get(conversation_id=conversation_id)).summary, title)
-        await self.session.renamed(conversation_id=conversation_id, title=title)
+        async with self.session.saving:
+            if conversation_id != self.session.conversation_id or self.session.summary.revision:
+                await self._rename_saved((await self.store.get(conversation_id=conversation_id)).summary, title)
+        # Nothing awaits between the lock and the new title, so no save starts from the old one.
+        await self.session.renamed(conversation_id=conversation_id, title=title, manual=True)
 
     async def _rename_saved(self, source: ConversationSummary, title: str) -> None:
         """Save `title` as a manual title, keeping one a naming model would otherwise replace."""
@@ -527,7 +535,7 @@ class Sessions(Generic[DepsT, OutputT]):
         selected = await run_worker(browse)
         # Plugins hear of renames and deletes once the browser has closed, so none of them draws over it.
         if (title := retitled.get(self.session.conversation_id)) is not None:
-            await self.session.renamed(conversation_id=self.session.conversation_id, title=title)
+            await self.session.renamed(conversation_id=self.session.conversation_id, title=title, manual=True)
         for summary in deleted:
             await self._deleted(summary)
         if not selected:

@@ -1949,7 +1949,9 @@ class Session(Generic[DepsT, OutputT]):
         """Shows the restored history after a recorded `resume`; the shell's `Sessions` sets it."""
         self.on_cancel_stage: Callable[[CancelStage], None] | None = None
         """Told what shielded cleanup step a cancelled turn is waiting on."""
-        self._published = (self.conversation_id, self.title)
+        self._published = self._identity_shown()
+        self.saving = Lock()
+        """Held while a save writes this conversation, and by a rename, so neither misses the other's title."""
         self.step_store: StepStore | None = step_store(conversations) if conversations else None
         if isinstance(self.step_store, SessionStepStore):
             self.step_store.search_index = search_index
@@ -2238,12 +2240,20 @@ class Session(Generic[DepsT, OutputT]):
 
     @property
     def title(self) -> str | None:
-        """The saved title; `None` until the first prompt is saved."""
-        return self.summary.title if self.summary.revision else None
+        """The title; `None` until the first prompt is saved or the user sets one."""
+        return self.summary.title if self.summary.revision or self.user_titled else None
+
+    @property
+    def user_titled(self) -> bool:
+        """Whether the user typed the title, which naming never replaces."""
+        return self.summary.title_source == 'user'
+
+    def _identity_shown(self) -> tuple[str, str | None, bool]:
+        return self.conversation_id, self.title, self.user_titled
 
     async def _publish(self) -> None:
         """Tell `on_change` about a new conversation ID or title, once per change."""
-        identity = (self.conversation_id, self.title)
+        identity = self._identity_shown()
         if identity == self._published:
             return
         self._published = identity
@@ -2401,10 +2411,14 @@ class Session(Generic[DepsT, OutputT]):
             return
         raise ValueError(f'A saved session already uses the ID {conversation_id}.')
 
-    async def renamed(self, *, conversation_id: str, title: str) -> None:
-        """Adopt a title already saved for `conversation_id`, if that is this conversation."""
+    async def renamed(self, *, conversation_id: str, title: str, manual: bool = False) -> None:
+        """Adopt a title already saved for `conversation_id`, if that is this conversation.
+
+        A `manual` one, which the user typed, may come before the first save, which then keeps it.
+        """
         if conversation_id == self.summary.id:
-            self.summary = replace(self.summary, title=title)
+            source = 'user' if manual else self.summary.title_source
+            self.summary = replace(self.summary, title=title, title_source=source)
             await self._publish()
 
     def replace_messages(self, messages: Sequence[ModelMessage]) -> None:
@@ -2427,10 +2441,13 @@ class Session(Generic[DepsT, OutputT]):
 
     async def _persist_messages(self, messages: Sequence[ModelMessage]) -> None:
         if self.conversations is not None:
-            summary = await self._with_checkout(replace(self.summary, outcome='ready', run_id=None, model=self.model))
-            # Cancelled once the store committed, the session keeps that revision, so its next save, of the history
-            # from before this replacement, isn't refused as changed in another process.
-            self.summary = await self._committed(self.conversations.save(summary=summary, messages=messages))
+            async with self.saving:
+                summary = await self._with_checkout(
+                    replace(self.summary, outcome='ready', run_id=None, model=self.model)
+                )
+                # Cancelled once the store committed, the session keeps that revision, so its next save, of the history
+                # from before this replacement, isn't refused as changed in another process.
+                self.summary = await self._committed(self.conversations.save(summary=summary, messages=messages))
             self._unsaved_turn = False
         self._messages = list(messages)
         if self.write_diffs is not None:
@@ -2747,12 +2764,13 @@ class Session(Generic[DepsT, OutputT]):
             await to_thread.run_sync(self.write_diffs.sync_store)
         if self.conversations is None:
             return
-        self.summary = await self._committed(
-            self.conversations.save(
-                summary=replace(self.summary, outcome=outcome, model=self.model, owner_pid=None),
-                messages=self._messages,
+        async with self.saving:
+            self.summary = await self._committed(
+                self.conversations.save(
+                    summary=replace(self.summary, outcome=outcome, model=self.model, owner_pid=None),
+                    messages=self._messages,
+                )
             )
-        )
         self._unsaved_turn = False
 
     async def _committed(self, write: Awaitable[ConversationSummary]) -> ConversationSummary:
@@ -3409,13 +3427,14 @@ class Session(Generic[DepsT, OutputT]):
     ) -> None:
         if self.conversations is None:
             return
-        candidate = replace(self.summary, run_id=run_id, owner_pid=os.getpid(), model=self.model)
-        if self.summary.revision == 0:
-            candidate = replace(candidate, title=_first_title(text))
         accepted: list[ModelMessage] = [*previous, *submitted]
-        self.summary = await self._save_running_head(
-            await self._with_checkout(replace(candidate, outcome='running')), accepted
-        )
+        async with self.saving:
+            candidate = replace(self.summary, run_id=run_id, owner_pid=os.getpid(), model=self.model)
+            if self.title is None:
+                candidate = replace(candidate, title=_first_title(text))
+            self.summary = await self._save_running_head(
+                await self._with_checkout(replace(candidate, outcome='running')), accepted
+            )
         # `accepted` holds every earlier turn, one left unsaved by a locked database included.
         self._unsaved_turn = False
         self._messages = accepted
