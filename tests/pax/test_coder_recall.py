@@ -895,8 +895,9 @@ async def test_cancelling_the_load_of_a_saved_session_stops_waiting_for_it(
 ) -> None:
     """A cancelled `run_history` returns while a saved session still loads, so the scan's time limit holds (#20065).
 
-    The store reads the session in a worker thread a cancel waits for, as `SqliteSessionStore.get` does. Not a VCR
-    test: loading a saved session makes no model request.
+    The store reads the session in a worker thread a cancel waits for, as `SqliteSessionStore.get` does. The next read
+    waits for the same load rather than starting another. Not a VCR test: loading a saved session makes no model
+    request.
     """
     store = SqliteSessionStore(database=tmp_path / 'sessions.db')
     catalog = _StoreCatalog(store)
@@ -913,12 +914,14 @@ async def test_cancelling_the_load_of_a_saved_session_stops_waiting_for_it(
     )
     assert [run.run_id for run in await source.list_runs()] == ['session:conv-huge']
     loading, release, finished = threading.Event(), threading.Event(), threading.Event()
+    loads: list[str] = []
 
     def read_row() -> None:
         loading.set()
         release.wait()
 
     async def slow_saved(conversation_id: str) -> SavedConversation:
+        loads.append(conversation_id)
         try:
             await anyio.to_thread.run_sync(read_row)
             return await store.get(conversation_id=conversation_id)
@@ -949,6 +952,11 @@ async def test_cancelling_the_load_of_a_saved_session_stops_waiting_for_it(
             release.set()
             with anyio.fail_after(READINESS_WAIT_TIMEOUT):
                 await anyio.to_thread.run_sync(finished.wait, abandon_on_cancel=True)
+
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        again = await source.run_history(run_id='session:conv-huge')
+    assert 'huge-session-detail' in str(again)
+    assert loads == ['conv-huge']
 
 
 def _retained_messages(source: RepoHistorySource) -> int:

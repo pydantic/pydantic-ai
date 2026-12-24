@@ -5,7 +5,10 @@ Every saved session through the step store's search index, and this repository's
 
 from __future__ import annotations
 
+import contextvars
+import threading
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from concurrent.futures import Future
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -207,6 +210,7 @@ class RepoHistorySource:
         self._step_runs: dict[str, _StepRunSpec] = {}
         self._step_cache: dict[str, _StepCacheEntry] = {}
         self._saved_cache: dict[str, _SavedCacheEntry] = {}
+        self._saved_loads: dict[str, tuple[_ConvCacheKey, Future[list[ModelMessage]]]] = {}
 
     async def _step_messages(self, run_id: str, *, cacheable: bool, key: _ConvCacheKey | None) -> list[ModelMessage]:
         assert self._snapshot_source is not None
@@ -260,15 +264,28 @@ class RepoHistorySource:
             if cached is not None and cached[0] == key:
                 return cached[1]
             self._saved_cache.pop(entry.id, None)
+        load = self._saved_loads.get(entry.id)
+        if load is None or load[0] != key:
+            # One load of a session at a time: a scan that runs out of time leaves it loading, and the next scan waits
+            # for that load rather than starting another.
+            load = self._saved_loads[entry.id] = (key, _start_load(self._sessions, entry.id))
         try:
-            # In a worker thread a cancel abandons, so the scan's time limit isn't held up by one large session: the
-            # store waits for its own thread to read it, and decoding its messages is CPU work no cancel interrupts.
-            messages = await to_thread.run_sync(_load_saved, self._sessions, entry.id, abandon_on_cancel=True)
+            # Waited for in a worker thread a cancel abandons, so the scan's time limit isn't held up by one large
+            # session: the store waits for its own thread to read it, and decoding is CPU work no cancel interrupts.
+            messages = await to_thread.run_sync(load[1].result, abandon_on_cancel=True)
         except LookupError:
+            self._forget_load(entry.id, load)
             return []
+        self._forget_load(entry.id, load)
         if cacheable and _fits(self._saved_cache, messages):
             self._saved_cache[entry.id] = (key, messages)
         return messages
+
+    def _forget_load(self, conversation_id: str, load: tuple[_ConvCacheKey, Future[list[ModelMessage]]]) -> None:
+        """Drop `load` once its result was taken, unless a load of a newer revision replaced it."""
+        # A concurrent scan only replaces it once the session's revision changed.
+        if self._saved_loads.get(conversation_id) is load:  # pragma: no branch
+            del self._saved_loads[conversation_id]
 
     async def _load_saved_runs(
         self,
@@ -302,6 +319,9 @@ class RepoHistorySource:
             runs.append(RunRecord(run_id=synthetic_id, conversation_id=entry.id, started_at=started_at))
         for stale in self._saved_cache.keys() - cached_saved_ids:
             del self._saved_cache[stale]
+        # A load left running for a session no longer listed is forgotten: its thread finishes on its own.
+        listed = {entry.id for entry, _ in session_runs.values()}
+        self._saved_loads = {key: load for key, load in self._saved_loads.items() if key in listed}
         return runs, session_runs
 
     async def list_runs(self) -> list[RunRecord]:
@@ -350,14 +370,26 @@ class RepoHistorySource:
         return list(await self._step_messages(run_id, cacheable=cacheable, key=key))
 
 
-def _load_saved(sessions: SessionCatalog, conversation_id: str) -> list[ModelMessage]:
-    """A saved session's messages, loaded on an event loop of this worker thread's own (#20065).
+def _start_load(sessions: SessionCatalog, conversation_id: str) -> Future[list[ModelMessage]]:
+    """Load a saved session's messages in a daemon thread of its own, which runs until it has, waited for or not.
 
-    So `sessions.saved` must not depend on the caller's event loop, which Pax's own catalog doesn't: its store opens
-    a connection for each read.
+    The thread runs `sessions.saved` on an event loop of its own (#20065), so `saved` must not depend on the caller's
+    event loop. Pax's own catalog doesn't: its store and media store open a connection for each read, in the thread
+    that reads.
     """
-    saved = anyio.run(sessions.saved, conversation_id)
-    return without_compaction_artifacts(saved.messages)
+    loaded: Future[list[ModelMessage]] = Future()
+
+    def load() -> None:
+        try:
+            saved = anyio.run(sessions.saved, conversation_id)
+            loaded.set_result(without_compaction_artifacts(saved.messages))
+        except Exception as error:  # noqa: BLE001 -- handed to whoever waits for the load.
+            loaded.set_exception(error)
+
+    # In the caller's context, so spans the load records nest where they would have.
+    context = contextvars.copy_context()
+    threading.Thread(target=context.run, args=(load,), name='pax-recall-load', daemon=True).start()
+    return loaded
 
 
 def _fits(cache: Mapping[str, tuple[object, list[ModelMessage]]], messages: list[ModelMessage]) -> bool:
