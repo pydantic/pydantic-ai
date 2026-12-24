@@ -5,7 +5,6 @@ Every saved session through the step store's search index, and this repository's
 
 from __future__ import annotations
 
-import contextvars
 import threading
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from concurrent.futures import Future
@@ -210,6 +209,8 @@ class RepoHistorySource:
         self._step_runs: dict[str, _StepRunSpec] = {}
         self._step_cache: dict[str, _StepCacheEntry] = {}
         self._saved_cache: dict[str, _SavedCacheEntry] = {}
+        # A load a scan that ran out of time left running, kept, with what it loads once done, until a later scan reads
+        # that session or no longer lists it: at most one load for each listed session.
         self._saved_loads: dict[str, tuple[_ConvCacheKey, Future[list[ModelMessage]]]] = {}
 
     async def _step_messages(self, run_id: str, *, cacheable: bool, key: _ConvCacheKey | None) -> list[ModelMessage]:
@@ -286,9 +287,11 @@ class RepoHistorySource:
         return messages
 
     def _forget_load(self, conversation_id: str, load: tuple[_ConvCacheKey, Future[list[ModelMessage]]]) -> None:
-        """Drop `load` once its result was taken, unless a load of a newer revision replaced it."""
-        # A concurrent scan only replaces it once the session's revision changed.
-        if self._saved_loads.get(conversation_id) is load:  # pragma: no branch
+        """Drop `load` once its result was taken.
+
+        Unless another reader of the same load already dropped it, or a load of a newer revision replaced it.
+        """
+        if self._saved_loads.get(conversation_id) is load:
             del self._saved_loads[conversation_id]
 
     async def _load_saved_runs(
@@ -387,12 +390,10 @@ def _start_load(sessions: SessionCatalog, conversation_id: str) -> Future[list[M
         try:
             saved = anyio.run(sessions.saved, conversation_id)
             loaded.set_result(without_compaction_artifacts(saved.messages))
-        except Exception as error:  # noqa: BLE001 -- handed to whoever waits for the load.
-            loaded.set_exception(error)
+        except Exception as exc:  # noqa: BLE001 -- handed to whoever waits for the load.
+            loaded.set_exception(exc)
 
-    # In the caller's context, so spans the load records nest where they would have.
-    context = contextvars.copy_context()
-    threading.Thread(target=context.run, args=(load,), name='pax-recall-load', daemon=True).start()
+    threading.Thread(target=load, name='pax-recall-load', daemon=True).start()
     return loaded
 
 
