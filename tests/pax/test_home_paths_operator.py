@@ -18,7 +18,7 @@ from pydantic_ai.messages import Authority, ModelMessage
 from pydantic_ai.models.function import AgentInfo, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import UsageLimits
-from pydantic_ai_harness.repo_context import ContextFileState
+from pydantic_ai_harness.repo_context import ContextFilePart, ContextFileState
 from pydantic_ai_pax.app import DEFAULT_PLUGINS, create_stock_agent
 from pydantic_ai_pax.builtin_plugins.coder import CoderPlugin, CoderSettings, operator_paths
 from pydantic_ai_pax.builtin_plugins.repo_context import RepoContextPlugin
@@ -108,8 +108,14 @@ async def run_in(
     return result.all_messages(), instructions[0]
 
 
-def context_files(messages: list[ModelMessage]) -> list[ContextFileState]:
-    return [part for message in messages for part in message.parts if isinstance(part, ContextFileState)]
+def context_files(messages: list[ModelMessage]) -> list[ContextFilePart | ContextFileState]:
+    """Every instruction file sent as data: stated, or as the part an earlier version sent."""
+    return [
+        part
+        for message in messages
+        for part in message.parts
+        if isinstance(part, ContextFilePart | ContextFileState)
+    ]
 
 
 async def test_a_link_from_your_home_into_a_rejected_checkout_does_not_keep_its_file_yours(home: Path) -> None:
@@ -175,6 +181,7 @@ async def test_your_home_files_stay_yours_in_an_untrusted_folder(repo: Path) -> 
     # The folder between the repository and home is still the repository's: its file comes as data.
     assert 'Between sentinel.' not in instructions
     [between] = context_files(messages)
+    assert isinstance(between, ContextFileState)
     assert (between.content, between.source.authority) == ('Between sentinel.', 'none')
 
 
