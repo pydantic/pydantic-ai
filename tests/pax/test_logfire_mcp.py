@@ -520,12 +520,12 @@ async def test_a_failing_server_costs_later_prompts_its_tools_not_the_prompt(
     assert await prompt() == 'none'
     assert await prompt() == 'none', 'each prompt connects again'
     [warning] = warnings()
-    assert warning.startswith("Logfire tools are off for this prompt: Logfire's MCP server failed (")
+    assert warning.startswith("Logfire tools are off for this prompt: couldn't connect to Logfire's MCP server (")
     if failure == 'connect':
         assert methods.count('POST') >= 2, 'an HTTP request on each prompt'
     else:
         assert warning == (
-            "Logfire tools are off for this prompt: Logfire's MCP server failed "
+            "Logfire tools are off for this prompt: couldn't connect to Logfire's MCP server "
             '(MCPError: Server returned an error response (code: -32603)). Pax connects again on your next prompt.'
         )
     down = False

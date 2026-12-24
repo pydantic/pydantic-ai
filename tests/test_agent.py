@@ -5563,8 +5563,8 @@ async def test_agent_conversation_id_surfaces_on_iter_and_async_stream() -> None
 def test_agent_conversation_id_surfaces_on_sync_stream() -> None:
     """`conversation_id` is reachable from `StreamedRunResultSync`."""
     agent = Agent(TestModel(custom_output_text='surfaced'))
-    result = agent.run_stream_sync('hi', conversation_id='conv-sync-stream')
-    assert result.conversation_id == 'conv-sync-stream'
+    with agent.run_stream_sync('hi', conversation_id='conv-sync-stream') as result:
+        assert result.conversation_id == 'conv-sync-stream'
 
 
 async def test_agent_run_result_conversation_id_property() -> None:
@@ -5658,8 +5658,8 @@ async def test_after_model_request_fresh_response_stamps_call_tools_node() -> No
 def test_agent_run_id_surfaces_on_sync_stream() -> None:
     """`run_id` is reachable from `StreamedRunResultSync`."""
     agent = Agent(TestModel(custom_output_text='surfaced'))
-    result = agent.run_stream_sync('hi', run_id='run-sync-stream')
-    assert result.run_id == 'run-sync-stream'
+    with agent.run_stream_sync('hi', run_id='run-sync-stream') as result:
+        assert result.run_id == 'run-sync-stream'
 
 
 async def test_agent_run_result_run_id_property() -> None:
@@ -12683,7 +12683,7 @@ def test_construction_toolsets_ignores_overrides():
     workflow or flow. This unit test pins the list arithmetic itself: what `override` and a
     `@agent.toolset` each do to the two lists, wrapper unwrapping, and the plain-`AbstractAgent`
     fallback. The end-to-end rejection they enable there is covered by the durability corpora:
-    `tests/durable_exec/temporal/test_durability.py`, `tests/durable_exec/test_dbos.py`, and
+    `tests/durable_exec/temporal/test_durability_tools.py`, `tests/durable_exec/test_dbos.py`, and
     `tests/durable_exec/test_prefect.py`.
     """
     registered = FunctionToolset(id='registered')
