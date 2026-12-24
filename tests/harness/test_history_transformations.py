@@ -881,6 +881,7 @@ TRANSFORM_EXEMPT: dict[str, str] = {
         _DURABLE_UNIT,
     ),
     'pydantic_ai_harness.compaction._in_context_compaction._with_instruction': _COMPACTION_REQUEST,
+    'pydantic_ai_harness.compaction._in_context_compaction._without_record_lookalikes': _COMPACTION_REQUEST,
     'pydantic_ai.capabilities._native_compaction._rendered_before': _COMPACTION_REQUEST,
     **dict.fromkeys(
         [
@@ -932,6 +933,16 @@ TRANSFORM_EXEMPT: dict[str, str] = {
     ),
     'pydantic_ai_harness.compaction._summarizing_compaction.without_legacy_summaries': (
         'PENDING: `summarizing` never reaches it: it runs only when an earlier summary is in the history'
+    ),
+    **dict.fromkeys(
+        [
+            'pydantic_ai_harness.compaction._summary.migrate_legacy_summaries',
+            'pydantic_ai_harness.compaction._summary.MigratesLegacySummaries.process_history',
+        ],
+        (
+            'PENDING: no case holds a summary an earlier release stored as a system prompt, so these return the '
+            'history unchanged; they only lower it, from operator text to data from the summarization model'
+        ),
     ),
     'pydantic_ai_harness.compaction._summarizing_compaction.SummarizingCompaction._kept_user_messages': (
         'PENDING: `summarizing` never reaches it: it runs only with `keep_user_messages=True`'
