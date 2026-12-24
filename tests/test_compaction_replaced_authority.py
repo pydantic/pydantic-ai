@@ -171,6 +171,51 @@ async def test_a_handlers_own_value_is_only_ever_lowered(stated: Authority, expe
     assert part.replaced_authority == expected
 
 
+@pytest.mark.parametrize(
+    'stated, expected',
+    [
+        pytest.param('operator', 'user', id='capped'),
+        pytest.param('none', 'none', id='lowered'),
+    ],
+)
+async def test_a_lowered_handlers_own_value_is_capped_too(stated: Authority, expected: Authority) -> None:
+    part = await compacted_part(user_turns(), KeepLast(stated=stated).with_authority('user'))
+    assert part.replaced_authority == expected
+
+
+@dataclass
+class LowersTheEarlierSummary(AbstractCapability[None]):
+    """Sends each request the earlier summary as one that replaced data, in place of the stored one."""
+
+    async def before_model_request(
+        self, ctx: RunContext[None], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        request_context.messages = [
+            ModelRequest(parts=[CompactionPart(content='Earlier summary.', replaced_authority='none')])
+            if isinstance(message, ModelRequest) and isinstance(message.parts[0], CompactionPart)
+            else message
+            for message in request_context.messages
+        ]
+        return request_context
+
+
+async def test_what_the_request_sent_in_place_of_the_history_counts_too() -> None:
+    """A hook sent the request a part of lower authority in place of a stored one, so the summary is made from it."""
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[CompactionPart(content='Earlier summary.', replaced_authority='operator')]),
+        ModelResponse(parts=[TextPart('Noted.')]),
+    ]
+    agent = Agent(FunctionModel(answer), deps_type=type(None), capabilities=[LowersTheEarlierSummary(), KeepLast()])
+    result = await agent.run('Go on.', message_history=history, compact=True)
+    [part] = [
+        part
+        for message in result.all_messages()
+        for part in message.parts
+        if isinstance(part, CompactionPart) and part.content == 'Summary.'
+    ]
+    assert part.replaced_authority == 'none'
+
+
 def test_serialization() -> None:
     """Left out of a dump when unset, so an existing history dumps as before; a stored part without it loads unset."""
     history: list[ModelMessage] = [
