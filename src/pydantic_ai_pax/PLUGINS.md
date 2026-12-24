@@ -1660,10 +1660,16 @@ covering this conversation (including messages dropped by compaction) and every 
 saved session, whatever its repository, through harness `SqliteIndexedHistorySource`'s FTS5 index in
 `sessions.db` (`PaxProcess.search_index`). The index is built in the background from session start,
 by one Pax process at a time (`sessions.db.search-index.lock`), committing as it goes, so a build cut
-short resumes; until this process's build finishes, search scans this conversation and the sessions in
-the same repository and its verified worktrees (or the exact directory outside Git) as before,
-loading runs newest first for at most 30 seconds and ranking what it loaded, with the result
-saying older messages were not searched (`HistoryMatches(total_messages=None)`).
+short resumes. Before competing for that lock, each session's process warms the index for its own
+repository (the newest sessions `RepoHistorySource` selects, for any model), so repository recall is
+served from the index for those conversations, and the current one, once that scoped pass finishes,
+while the full build of every other repository's sessions goes on (in this process or another holding the
+lock). A search reaching past the repository, and the whole repository until its scoped pass finishes,
+scans this conversation and the sessions in the same repository and its verified worktrees (or the exact
+directory outside Git) as before, loading runs newest first for at most 30 seconds and ranking what it
+loaded, with the result saying older messages were not searched (`HistoryMatches(total_messages=None)`).
+An empty repository stays scoped to the current conversation rather than becoming a whole-store search,
+and a scoped warm-up that is cancelled or fails leaves its repository scanning until a later build warms it.
 Sessions with no step records (imports that were never continued) are only reached by that scan.
 While it is on only by default, earlier sessions are restricted to those held with the current model
 (excluding imported sessions with no recorded model), matching background naming's privacy default;
