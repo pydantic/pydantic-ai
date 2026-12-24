@@ -17,7 +17,13 @@ from pydantic import JsonValue
 
 from pydantic_ai import Agent, CallToolsNode, ModelRequestNode, RetryModelRequest, RunContext
 from pydantic_ai.agent import AgentRun
-from pydantic_ai.capabilities import AbstractCapability, Capability, SelectModel, ValidatedToolArgs
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    Capability,
+    CombinedCapability,
+    SelectModel,
+    ValidatedToolArgs,
+)
 from pydantic_ai.exceptions import ApprovalRequired, CallDeferred, ModelRetry, UserError
 from pydantic_ai.messages import (
     CapabilityLoadDeltaPart,
@@ -836,7 +842,6 @@ async def test_errors() -> None:
 
 
 async def test_a_member_of_a_deferred_group_is_loaded_with_the_group() -> None:
-    from pydantic_ai.capabilities import CombinedCapability
 
     member = Capability[None](id='member', instructions='Member.')
     group = CombinedCapability[None]([member], id='group', description='A group.', defer_loading=True)
