@@ -4188,9 +4188,12 @@ Once a tool call's arguments or a reply pass 1,048,576 characters, each long str
 them (a `run_code` call's `code`, say) is cut to its first and last 2,000 characters,
 joined by a `[clamped: removed N of M characters]` marker, in the saved session and in
 each request. A call to a tool Pax doesn't type, such as one from a custom tool or MCP
-server, has its whole arguments cut that way instead, under a `_clamped` key. OpenAI
-rejects any longer string, so one left in the history would fail every later turn of the
-session.
+server, has its whole arguments cut that way instead, under a `_clamped` key. A typed call
+that is still too long has each argument cut as a whole, or else becomes such a call.
+OpenAI rejects any longer string, so one left in the history would fail every later turn of
+the session. If OpenAI, or an OpenAI-compatible provider that reports the same error code,
+rejects a call's arguments or a reply as too long anyway, Pax lowers the limit, to 16,384
+characters at the least, and sends the request again.
 
 ```bash
 pax --resume                 # browse saved sessions
