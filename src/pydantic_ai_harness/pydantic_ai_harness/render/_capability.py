@@ -103,6 +103,9 @@ class RenderWorkflows(BaseDurabilityCapability[AgentDepsT]):
         # A retried run starts over with no recorded progress, so the workflow's code is never replayed.
         replays_orchestrator_code=False,
     )
+    # A failed task run's message carries what its operation enqueued and emitted, which the calling task run puts back
+    # on Render's `TaskRunError` (see `_failed_unit_error` and `_restore_failed_unit`).
+    _delivers_failed_unit_side_effects = True
 
     def __init__(
         self,

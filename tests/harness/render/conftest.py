@@ -19,6 +19,7 @@ if _render_spec is None and os.environ.get('CI') == 'true':  # pragma: no cover 
     raise pytest.UsageError('Render tests require the `render` SDK in CI. Install the Harness render extra.')
 
 if TYPE_CHECKING:
+    from render.client.errors import TaskRunError
     from render.workflows import Options, Retry, TaskContext, TaskDefinition, TaskRunMetadata, Workflows
 
     from pydantic_ai import Agent
@@ -34,6 +35,7 @@ elif _render_spec is None:  # pragma: no cover - the optional SDK is installed i
     class TaskContext:
         """Placeholder used only while pytest ignores Render-extra tests."""
 else:
+    from render.client.errors import TaskRunError
     from render.workflows import Options, Retry, TaskContext, TaskDefinition, TaskRunMetadata, Workflows
 
 
@@ -132,10 +134,18 @@ def renderless_environment() -> dict[str, str]:
 
 
 class RecordingTaskContext(TaskContext):
-    """Run child tasks through JSON in this process and record their public names."""
+    """Run child tasks through JSON in this process and record their public names.
 
-    def __init__(self) -> None:
+    With `sdk_failures=True`, a child task that raises fails as it does on Render: the worker's executor logs and
+    reports `str(error)`, and the SDK's `run_subtask` raises `TaskRunError(f'Subtask failed: {error}')` in the caller,
+    which keeps nothing else of the error. Otherwise the child's own error reaches the caller.
+    """
+
+    def __init__(self, *, sdk_failures: bool = False) -> None:
         self.task_names: list[str] = []
+        self.sdk_failures = sdk_failures
+        self.failures: list[str] = []
+        """The message each failed child task reported with `sdk_failures`, as the executor logs it."""
 
     @property
     def metadata(self) -> TaskRunMetadata:
@@ -144,10 +154,17 @@ class RecordingTaskContext(TaskContext):
 
     async def run(self, task: TaskDefinition[P, R], *args: P.args, **kwargs: P.kwargs) -> R:
         self.task_names.append(task.name)
-        result = task.func(self, *json_round_trip(args), **json_round_trip(kwargs))
-        if inspect.isawaitable(result):
-            return json_round_trip(await result)
-        return json_round_trip(result)
+        try:
+            result = task.func(self, *json_round_trip(args), **json_round_trip(kwargs))
+            if inspect.isawaitable(result):
+                return json_round_trip(await result)
+            return json_round_trip(result)
+        except Exception as error:
+            if not self.sdk_failures:
+                raise
+            # `executor.py` reports `str(error)`, and `client.py`'s `run_subtask` raises it without a cause.
+            self.failures.append(str(error))
+            raise TaskRunError(f'Subtask failed: {error}') from None
 
 
 def json_round_trip(value: R) -> R:

@@ -211,6 +211,28 @@ A model task's model error, such as a `ModelHTTPError`, reaches the calling task
 (`ModelRequestRejectedError`, such as a 400) isn't retried. Any other model error fails the task run, which
 `model_options` retries, and the calling task run raises the model error from Render's final `TaskRunError`.
 
+A chained task run whose tool or durable operation fails after it enqueued messages with `ctx.enqueue()` or emitted
+events with `ctx.emit()` carries them in its failure, and the calling task run delivers them before it raises the error,
+as outside durable execution: a run that recovers from the error, such as with an `on_tool_execute_error` hook, sees
+them. Only the attempt Render gives up on counts. The error the calling task run raises is Render's `TaskRunError`, with
+the message `Subtask failed: ` and the original error's message. An error the run decides on by its class, such as a
+model error, `RetryModelRequest`, or one a retry can't fix, still drops them, and so does a failure that would carry
+more than 32 KiB of them, such as a file a tool enqueued. The usage a failed task run added is dropped, as before.
+
+!!! warning "A failed task run's messages and events are plain text in its error"
+    Render keeps nothing of a failed task run but its error message, so the messages and events a failed tool or
+    durable operation carries are written into it as JSON after a marker, and shown wherever that message goes: the
+    failing worker's log, where the SDK writes `Task execution failed: ...`, and the task run's error, which the
+    Render Dashboard shows and the calling task run's SDK raises as `Subtask failed: ...` before this integration
+    takes them back out, along with any log sink those go to. There is no way to keep them out of those places. A
+    tool that enqueues content the people who can read those logs shouldn't see should not raise after enqueueing it.
+
+During a rolling deploy, a worker on an earlier version fails its task runs with the original error's message alone,
+which a newer calling task run handles as before, without the messages and events. A calling task run on an earlier
+version, though, gets a newer worker's encoded failure as is, so its `TaskRunError` message holds the marker and the
+JSON, and nothing is delivered. Deploy every worker of the workflow service together, or expect that text in errors
+while both versions run.
+
 Any other failed chained task run can retry while the entry task run waits. Retrying the entry task run restarts
 `agent.run(...)`, so model and tool calls that already finished may run again. The Render SDK also does not let this
 integration assign stable idempotency keys to chained calls.
@@ -359,8 +381,9 @@ To run a delegate's model requests and supported tools as chained Render task ru
 module load time with its own `RenderWorkflows` instance, using the same `Workflows` app as the parent agent. Without
 that configuration, the delegated agent runs inside the parent task run.
 
-Successful chained operations contribute usage and buffered events to the calling Pydantic agent run. Failed
-operations and `ModelRetry` attempts do not forward those updates. The delegation limit applies within one active
+Successful chained operations contribute usage and buffered events to the calling Pydantic agent run. A failed
+operation forwards its events in its failure, as described under step 6, but not its usage, and `ModelRetry`
+attempts forward neither. The delegation limit applies within one active
 parent task run; it does not impose a shared budget across retries of that run or separate root-level runs.
 
 Immediate capability events require a synchronous decision before their emitter continues, which cannot be
