@@ -171,6 +171,9 @@ SECRETS = {
     'compaction_summary': 'SENTINEL-compaction-summary',
     'compaction_metadata_key': 'SENTINEL-compaction-metadata-key',
     'compaction_metadata_value': 'SENTINEL-compaction-metadata-value',
+    'state_key': 'SENTINEL-state-key',
+    'unowned_capability_id': 'SENTINEL-unowned-capability-id',
+    'content_capability_id': 'SENTINEL-content-capability-id',
     'capability_description': 'SENTINEL-capability-description',
     'state': 'SENTINEL-state',
     'enqueued_state': 'SENTINEL-enqueued-state',
@@ -1487,12 +1490,22 @@ async def test_no_content_reaches_telemetry_from_capability_parts(include_conten
     check(exporter, include_content, {'user_prompt', 'capability_instruction', 'capability_data', 'model_text'})
 
 
+@dataclass
+class _ContentNamed(AbstractCapability[object]):
+    """A capability whose `id` came from run content, such as a skill's name."""
+
+    def _id_is_content(self) -> bool:
+        return True
+
+
 @pytest.mark.parametrize('include_content', [True, False])
 async def test_no_content_reaches_telemetry_from_part_provenance(include_content: bool) -> None:
-    """A compaction summary and data parts in history, whose provenance `pydantic_ai.all_messages` records.
+    """A compaction summary, a statement and data parts in history, whose provenance `pydantic_ai.all_messages` records.
 
-    A data part's author can be a name the model chose, such as a sub-agent's, and a compaction part's metadata is the
-    application's data, keys included. Its values aren't recorded even with content, so they aren't a driven channel.
+    A data part's author can be a name the model chose, such as a sub-agent's, a statement's key can be a path, and a
+    compaction part's metadata is the application's data, keys included. Its values aren't recorded even with content,
+    and neither is the id of a capability the run doesn't have, so they aren't driven channels. `FallbackModel` has
+    its `chat` span record the stored parts, ids included, rather than as rendered for the model.
     """
     settings, exporter = redacted_setup(include_content)
     received: list[list[ModelMessage]] = []
@@ -1508,16 +1521,29 @@ async def test_no_content_reaches_telemetry_from_part_provenance(include_content
                     SECRETS['compaction_summary'],
                     metadata={SECRETS['compaction_metadata_key']: SECRETS['compaction_metadata_value']},
                 ),
-                _RedactedPagePart(content='By a sub-agent.', source=ModelSource(SECRETS['source_author'])),
-                _RedactedPagePart(content='From elsewhere.', source=ImportedSource(SECRETS['imported_harness'])),
+                StatePart(key=SECRETS['state_key'], content='In stock.', source=UserSource()),
+                _RedactedPagePart(
+                    content='By a sub-agent.',
+                    source=ModelSource(SECRETS['source_author']),
+                    capability_id=SECRETS['unowned_capability_id'],
+                ),
+                _RedactedPagePart(
+                    content='From elsewhere.',
+                    source=ImportedSource(SECRETS['imported_harness']),
+                    capability_id=SECRETS['content_capability_id'],
+                ),
             ]
         ),
         ModelResponse(parts=[TextPart('Noted.')]),
     ]
-    agent = Agent(FunctionModel(respond), capabilities=[Instrumentation(settings=settings)])
+    agent = Agent(
+        FallbackModel(FunctionModel(respond)),
+        capabilities=[_ContentNamed(id=SECRETS['content_capability_id']), Instrumentation(settings=settings)],
+    )
     await agent.run(SECRETS['user_prompt'], message_history=history)
     # The parts have to have reached the model, or their sentinels prove nothing.
     assert SECRETS['compaction_summary'] in str(received) and 'By a sub-agent.' in str(received)
+    assert 'In stock.' in str(received)
 
     check(
         exporter,
@@ -1529,6 +1555,8 @@ async def test_no_content_reaches_telemetry_from_part_provenance(include_content
             'compaction_metadata_key',
             'source_author',
             'imported_harness',
+            'state_key',
+            'content_capability_id',
         },
     )
 
