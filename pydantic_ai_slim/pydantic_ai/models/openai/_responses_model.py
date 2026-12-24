@@ -978,6 +978,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         # after the run stopped using it. The SDK's `compact` method has no `tools` argument.
         has_computer_call_output = any(item.get('type') == 'computer_call_output' for item in openai_messages)
         computer_tool_body = {'tools': [{'type': 'computer'}]} if has_computer_call_output else None
+        # The run's `extra_body` is left out: it's written for `/responses`, and this endpoint takes fewer parameters.
         extra_headers, timeout = self._build_request_options(model_settings)
 
         try:

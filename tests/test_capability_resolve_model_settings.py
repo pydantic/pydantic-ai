@@ -137,10 +137,10 @@ def _openai_responses(request: httpx2.Request) -> httpx2.Response:
     if request.url.path.endswith('/input_tokens'):
         return httpx2.Response(200, json={'object': 'response.input_tokens', 'input_tokens': 5})
     if request.url.path.endswith('/compact'):
-        item: dict[str, Any] = {'id': 'cmp_1', 'type': 'compaction', 'encrypted_content': 'opaque'}
-        response: dict[str, Any] = {'id': 'c', 'object': 'response.compaction'}
+        item: dict[str, object] = {'id': 'cmp_1', 'type': 'compaction', 'encrypted_content': 'opaque'}
+        response: dict[str, object] = {'id': 'c', 'object': 'response.compaction'}
     else:
-        content: list[dict[str, Any]] = [{'type': 'output_text', 'text': 'done', 'annotations': []}]
+        content: list[dict[str, object]] = [{'type': 'output_text', 'text': 'done', 'annotations': []}]
         item = {'id': 'm', 'type': 'message', 'role': 'assistant', 'status': 'completed', 'content': content}
         response = {'id': 'r', 'object': 'response', 'model': 'gpt-5', 'status': 'completed'}
         response |= {'parallel_tool_calls': True, 'tool_choice': 'auto', 'tools': []}
