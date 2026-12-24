@@ -8479,7 +8479,18 @@ async def _record_changes_before_resumed_calls(
     still run, and one the application loaded a guard for, from `before_run` or with `AgentRun.load_capability`, would
     run without it. Everything queued so far comes from there.
     """
-    await _record_capability_changes_before_calls(ctx, _run_queue(ctx).pop_capability_loads())
+    queue = _run_queue(ctx)
+    if not queue.has_capability_changes():
+        return
+    from .durable_exec._base import RESUMED_CALLS_SEE_CAPABILITY_CHANGES_PATCH
+    from .durable_exec._patches import replay_patched
+
+    if await replay_patched(build_run_context(ctx), RESUMED_CALLS_SEE_CAPABILITY_CHANGES_PATCH):
+        await _record_capability_changes_before_calls(ctx, queue.pop_capability_loads())
+    else:
+        # A durable run recorded before recorded only the unloads here, still active, and left the loads for the first
+        # request, so its replay finds the calls' units next.
+        await _record_capability_changes_before_calls(ctx, queue.pop_capability_unloads(), deactivate=False)
 
 
 async def _record_host_changes_before_calls(ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, Any]]) -> None:
@@ -8496,6 +8507,8 @@ async def _record_host_changes_before_calls(ctx: GraphRunContext[GraphAgentState
 async def _record_capability_changes_before_calls(
     ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, Any]],
     records: list[_enqueue.CapabilityLoadRecord],
+    *,
+    deactivate: bool = True,
 ) -> None:
     """Record capability loads and unloads ahead of the calls of the history's last response, which run next.
 
@@ -8523,7 +8536,8 @@ async def _record_capability_changes_before_calls(
     ctx.deps.tool_manager = await ctx.deps.tool_manager.for_run_step(run_context)
     await _record_prepared_tools_of_unloads(ctx, run_context, records, resolved=ctx.deps.tool_manager.tool_defs)
     records = _reveal_tools_of_loads_before_run(ctx, request, records)
-    await _deactivate_unloads(run_context, records)
+    if deactivate:
+        await _deactivate_unloads(run_context, records)
     ctx.state.event_stream_buffer.extend(
         _messages.CapabilityLoadDeltaEvent(part=part)
         if isinstance(part, _messages.CapabilityLoadDeltaPart)

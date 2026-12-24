@@ -224,7 +224,10 @@ try:
     )
 
     import pydantic_ai.durable_exec.temporal._toolset as temporal_toolset
-    from pydantic_ai.durable_exec._base import MODEL_RESPONSE_STREAM_EVENT_TYPES
+    from pydantic_ai.durable_exec._base import (
+        MODEL_RESPONSE_STREAM_EVENT_TYPES,
+        RESUMED_CALLS_SEE_CAPABILITY_CHANGES_PATCH,
+    )
     from pydantic_ai.durable_exec._patches import WRAPPER_RELAYS_LOWERED_INSTRUCTIONS_PATCH
     from pydantic_ai.durable_exec._toolset import unwrap_tool_call_result
     from pydantic_ai.durable_exec.temporal import (
@@ -4241,6 +4244,91 @@ async def test_durability_activation_hooks_fire_at_the_same_points_when_the_work
         ['audit', 'tear_down'],
     ]
     replay = await Replayer(workflows=[ActivationWorkflow], plugins=[PydanticAIPlugin()]).replay_workflow(history)
+    assert replay.replay_failure is None
+
+
+class _LoadsGuardBeforeRun(AbstractCapability[None]):
+    async def before_run(self, ctx: RunContext[None]) -> None:
+        ctx.load_capability('guard')
+
+
+def _resumed_load_model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    return ModelResponse(parts=[TextPart('done')])
+
+
+_resumed_load_agent = Agent(
+    FunctionModel(_resumed_load_model_fn),
+    name='resumed_load_agent',
+    capabilities=[
+        _ActivationOperations('guard', defer_loading=True),
+        _LoadsGuardBeforeRun(),
+        TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG),
+    ],
+    deps_type=type(None),
+)
+
+
+@_resumed_load_agent.tool_plain
+def ping() -> str:
+    return 'pong'
+
+
+@workflow.defn
+class ResumedLoadWorkflow:
+    @workflow.run
+    async def run(self, messages: list[ModelMessage]) -> str:
+        return (await _resumed_load_agent.run(message_history=messages)).output
+
+
+@pytest.mark.parametrize('record_patched', [False, True])
+async def test_durability_resumed_calls_see_before_run_loads_only_in_patched_histories(
+    client: Client, monkeypatch: pytest.MonkeyPatch, record_patched: bool
+):
+    """A history recorded before a resumed run loaded `before_run`'s capabilities ahead of its calls replays without it.
+
+    That history ran the resumed call first and activated the capability at the first model request, so its `set_up`
+    activity comes after the call's. A new run activates it before the call, and its history replays too. Not a VCR
+    test: a `FunctionModel` isolates the Temporal markers and activities.
+    """
+    if not record_patched:
+        patched = workflow.patched
+
+        def unpatched(patch_id: str) -> bool:
+            return False if patch_id == RESUMED_CALLS_SEE_CAPABILITY_CHANGES_PATCH else patched(patch_id)
+
+        monkeypatch.setattr(workflow, 'patched', unpatched)
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Ping.')]),
+        ModelResponse(parts=[ToolCallPart('ping', {}, tool_call_id='ping-1')]),
+    ]
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[ResumedLoadWorkflow],
+        plugins=[AgentPlugin(_resumed_load_agent)],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ):
+        handle = await client.start_workflow(
+            ResumedLoadWorkflow.run,
+            args=[messages],
+            id=f'{ResumedLoadWorkflow.__name__}-{record_patched}-{uuid.uuid4()}',
+            task_queue=TASK_QUEUE,
+        )
+        assert await handle.result() == 'done'
+        history = await handle.fetch_history()
+    monkeypatch.undo()
+
+    activities = [name.rsplit('__', 1)[-1] for name in scheduled_activity_types(history)]
+    if record_patched:
+        assert activities == ['set_up', 'call_tool', 'model_request', 'tear_down']
+    else:
+        assert activities == ['call_tool', 'set_up', 'model_request', 'tear_down']
+
+    replay = await Replayer(
+        workflows=[ResumedLoadWorkflow],
+        plugins=[PydanticAIPlugin()],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ).replay_workflow(history)
     assert replay.replay_failure is None
 
 

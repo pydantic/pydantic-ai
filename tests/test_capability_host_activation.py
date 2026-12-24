@@ -16,6 +16,7 @@ import pytest
 from pydantic import JsonValue
 
 from pydantic_ai import Agent, CallToolsNode, ModelRequestNode, RetryModelRequest, RunContext
+from pydantic_ai._run_durability import RunDurability
 from pydantic_ai.agent import AgentRun
 from pydantic_ai.capabilities import (
     AbstractCapability,
@@ -482,6 +483,41 @@ async def test_a_load_from_before_run_reaches_calls_resumed_with_deferred_tool_r
     messages = result.new_messages()
     assert _is_pause_record(messages[0])
     assert _records([messages[0]]) == [CapabilityLoadDeltaPart(loaded=['guard'])]
+    assert _returns(messages) == {'c1': 'Deleted.'}
+    assert _states_rules(model.seen[-1])
+
+
+async def test_a_run_recorded_before_resumed_calls_saw_before_run_loads_replays_that_way(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A durable run recorded before the load was taken ahead of the resumed calls left it for the first request.
+
+    Its next recorded units are the calls', so the patch is asked, and on `False` the call runs without the guard, which
+    loads with the first request as it did then.
+    """
+    guard = _guard()
+    switch = {'on': False}
+    model = Model([[_call('delete', 'c1')]])
+    agent = _plain_agent(model, guard, switch)
+    paused = await agent.run('Delete it')
+    assert isinstance(paused.output, DeferredToolRequests)
+    asked: list[str] = []
+
+    async def patched(durability: RunDurability, patch_id: str) -> bool:
+        asked.append(patch_id)
+        return False
+
+    monkeypatch.setattr(RunDurability, '_patched', patched)
+    switch['on'] = True
+    result = await agent.run(
+        message_history=paused.all_messages(), deferred_tool_results=DeferredToolResults(approvals={'c1': True})
+    )
+
+    assert asked == ['pydantic_ai:resumed_calls_see_capability_changes']
+    assert guard.seen == []
+    messages = result.new_messages()
+    assert not _is_pause_record(messages[0])
+    assert _records(messages) == [CapabilityLoadDeltaPart(loaded=['guard'])]
     assert _returns(messages) == {'c1': 'Deleted.'}
     assert _states_rules(model.seen[-1])
 
