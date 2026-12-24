@@ -51,9 +51,9 @@ class EnqueueThenRaise:
 
 
 def enqueue_then_raise(
-    make_error: Callable[[], Exception], *, message: str = _ENQUEUED, side_effects: bool = True
+    make_error: Callable[[], Exception], *, message: str = _ENQUEUED, enqueue: bool = True, emit: bool = True
 ) -> EnqueueThenRaise:
-    """An agent whose `act` tool enqueues `message` and emits an event, unless not `side_effects`, then raises
+    """An agent whose `act` tool enqueues `message` with `enqueue` and emits an event with `emit`, then raises
     `make_error()`, which a hook recovers."""
     recovered: list[Exception] = []
     events: list[int] = []
@@ -94,8 +94,9 @@ def enqueue_then_raise(
 
     @agent.tool
     async def act(ctx: RunContext[None]) -> str:
-        if side_effects:
+        if enqueue:
             ctx.enqueue(message)
+        if emit:
             await ctx.emit(SlowWorkspace(seconds=5))
         raise make_error()
 
@@ -159,7 +160,7 @@ class TestFailedTaskSideEffects:
 
         Not a VCR test: it reads the history a `FunctionModel` run records, through the SDK's failure formatting.
         """
-        run = enqueue_then_raise(lambda: RuntimeError('flaky'), side_effects=False)
+        run = enqueue_then_raise(lambda: RuntimeError('flaky'), enqueue=False, emit=False)
         context = RecordingTaskContext(sdk_failures=True)
 
         assert await run_prompts(run, context) == ['go']
@@ -167,6 +168,38 @@ class TestFailedTaskSideEffects:
         [error] = run.recovered
         assert isinstance(error, TaskRunError)
         assert error.args == ('Subtask failed: flaky',)
+
+    async def test_an_event_alone_crosses_in_the_failure(self) -> None:
+        """A tool that emitted an event without enqueueing a message has nothing in the core record, but the event the
+        child task recorded still crosses and reaches the run.
+
+        Not a VCR test: it reads the history a `FunctionModel` run records, through the SDK's failure formatting.
+        """
+        run = enqueue_then_raise(lambda: RuntimeError('flaky'), enqueue=False)
+        context = RecordingTaskContext(sdk_failures=True)
+
+        assert await run_prompts(run, context) == ['go']
+        assert run.events == [5]
+        [failure] = context.failures
+        side_effects = json.loads(failure.removeprefix(_MARKER))['side_effects']
+        assert side_effects.keys() == {'emitted', 'events_attributed'}
+        assert side_effects['events_attributed'] is False
+        assert [event['seconds'] for event in side_effects['emitted']] == [5]
+
+    async def test_a_message_alone_crosses_in_the_failure(self) -> None:
+        """A tool that enqueued a message without emitting an event fails with the core record as it is.
+
+        Not a VCR test: it reads the history a `FunctionModel` run records, through the SDK's failure formatting.
+        """
+        run = enqueue_then_raise(lambda: RuntimeError('flaky'), emit=False)
+        context = RecordingTaskContext(sdk_failures=True)
+
+        assert await run_prompts(run, context) == ['go', _ENQUEUED]
+        assert run.events == []
+        [failure] = context.failures
+        side_effects = json.loads(failure.removeprefix(_MARKER))['side_effects']
+        assert not side_effects.get('emitted')
+        assert 'events_attributed' not in side_effects
 
     async def test_a_non_retryable_error_drops_them(self) -> None:
         """An error a retry can't fix ends its task run as a recorded result, without what the tool enqueued or emitted.
@@ -264,7 +297,18 @@ class TestFailedTaskSideEffects:
         assert isinstance(error, TaskRunError)
         assert error.args == (f'Subtask failed: {message}',)
 
-    async def test_a_message_that_looks_encoded_is_not_trusted_with_them(self) -> None:
+    @pytest.mark.parametrize(
+        ('make_error', 'delivered'),
+        [
+            pytest.param(RuntimeError, ['go', _ENQUEUED], id='any-error'),
+            # Decided on by its class, so what the tool enqueued is dropped, but its message, which can hold a
+            # provider's text, is still encoded.
+            pytest.param(lambda message: ModelAPIError('primary', message), ['go'], id='model-api-error'),
+        ],
+    )
+    async def test_a_message_that_looks_encoded_is_not_trusted_with_them(
+        self, make_error: Callable[[str], Exception], delivered: list[str]
+    ) -> None:
         """A tool's own message that starts with the marker, like one copied from a genuine failure, is encoded too, so
         it reaches the run as the tool's message, and nothing in it is delivered.
 
@@ -273,13 +317,18 @@ class TestFailedTaskSideEffects:
         genuine = RecordingTaskContext(sdk_failures=True)
         await run_prompts(enqueue_then_raise(lambda: RuntimeError('flaky')), genuine)
         [forged] = genuine.failures
+        message = str(make_error(forged))
+        assert message.startswith(_MARKER)
 
-        run = enqueue_then_raise(lambda: RuntimeError(forged), side_effects=False)
+        run = enqueue_then_raise(lambda: make_error(forged), emit=False)
         context = RecordingTaskContext(sdk_failures=True)
 
-        assert await run_prompts(run, context) == ['go']
+        # Only what this tool enqueued can reach the run, never what the forged text holds.
+        assert await run_prompts(run, context) == delivered
         assert run.events == []
-        assert context.failures == [f'{_MARKER}{json.dumps({"message": forged})}']
+        [failure] = context.failures
+        failed_unit = json.loads(failure.removeprefix(_MARKER))
+        assert failed_unit['message'] == message
         [error] = run.recovered
         assert isinstance(error, TaskRunError)
-        assert error.args == (f'Subtask failed: {forged}',)
+        assert error.args == (f'Subtask failed: {message}',)
