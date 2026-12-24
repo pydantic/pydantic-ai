@@ -204,7 +204,7 @@ Gotchas:
 
 - Shapes a test sees: when a streamed model request fails, the saved history (default read included)
   ends with an empty or partial-text `ModelResponse`. With `Planning`, each plan tool's `ToolReturnPart`
-  ends with the plan in a `<plan_reminder>` tag and carries
+  ends with the plan and carries
   `metadata={'origin': 'pydantic-ai-harness.planning.plan_reminder.v1', 'plan': ...}`; a `PlanReminderPart`
   (from `pydantic_ai_harness.planning`) records the plan only when the latest plan isn't visible (after
   compaction, say).
@@ -260,9 +260,9 @@ Import them from `pydantic_ai_harness.temporal`, `pydantic_ai_harness.dbos` and 
 where the code lives until Pydantic AI v3. Both paths give the same objects and the same recorded workflow,
 activity, step and task names, so existing `pydantic_ai.durable_exec.*` imports keep working until v3. The
 deprecated `TemporalAgent`, `DBOSAgent`, `PrefectAgent`, `PrefectFunctionToolset` and `PrefectMCPToolset` are
-only on the core path. See the [Temporal](https://pydantic.dev/docs/ai/capabilities/durable_execution/temporal/),
-[DBOS](https://pydantic.dev/docs/ai/capabilities/durable_execution/dbos/) and
-[Prefect](https://pydantic.dev/docs/ai/capabilities/durable_execution/prefect/) docs.
+only on the core path. See the [Temporal](https://pydantic.dev/docs/ai/harness/temporal/),
+[DBOS](https://pydantic.dev/docs/ai/harness/dbos/) and
+[Prefect](https://pydantic.dev/docs/ai/harness/prefect/) docs.
 
 ## Harness capabilities under core durable execution
 
@@ -600,11 +600,11 @@ async def main():
 Gotchas: a run raises `UserError` unless its workspace is a writable `LocalWorkspace`, because
 authored code executes in your process and would bypass a sandbox. A run also raises `UserError` unless
 `ctx.workspace.authority_of(directory)` is `'operator'`, so point `directory` at code the operator controls, not
-a clone or an upload; a directory outside the working directory needs `path_authority={path: 'operator'}`.
-With `defer_loading=True` these checks refuse each authoring tool call instead. `creation.load_active(workspace)`
+a clone or an upload; a directory outside the working directory needs `authority={path: 'operator'}`.
+They run in `before_run`, or with `defer_loading=True` in `on_activate` when the capability loads, and again before each authoring tool call. `creation.load_active(workspace)`
 makes them against `workspace` before loading, and only against it, so pass the same workspace as `agent.run(workspace=...)`
 instead of a `LocalWorkspace` capability (for a directory outside the working directory,
-`AuthorityWorkspace(Workspace(LocalWorkspaceBackend('.')), authority='operator', path_authority={'/abs/path': 'operator'})`); `creation.store.load_active()` has no workspace and skips them, so only
+`AuthorityWorkspace(Workspace(LocalWorkspaceBackend('.')), authority={'/abs/path': 'operator'})`); `creation.store.load_active()` has no workspace and skips them, so only
 use it where you would run the model's code yourself. Authored code runs during `author_capability` validation, in the current run.
 `load_active()` runs the same checks and skips entries that fail them. Inside a Temporal or DBOS
 workflow, `capabilities=` on a run is refused, so authored capabilities cannot be activated there;
@@ -649,7 +649,7 @@ same name creates `v2`, `v3`, ... without overwriting prior files; hand-edits on
 load. Trust boundary matches `CapabilityCreation`: runs, authoring tools, output validation, and
 `await dynamic_output.active_output_type(workspace)` require a writable `LocalWorkspace` giving `directory` and
 each selected `.py` module (and its symlink target) `'operator'` authority (loading via
-`active_output_type(workspace)` needs no extra deps; `path_authority` does not restrict `FileSystem`/`Shell`
+`active_output_type(workspace)` needs no extra deps; a workspace's `authority` does not restrict `FileSystem`/`Shell`
 tools). `guidance=''` omits the built-in guidance. Not spec-serializable.
 
 ## Harness capabilities in agent specs

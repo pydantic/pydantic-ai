@@ -639,6 +639,7 @@ def voyageai_modules() -> tuple[ModuleType, ModuleType, ModuleType]:
     )
 
 
+@pytest.mark.xdist_group(name='torch')
 @pytest.mark.skipif(find_spec('voyageai') is None, reason='voyageai not installed')
 @pytest.mark.parametrize(
     ('error_class', 'args', 'categories', 'attrs'),

@@ -240,6 +240,30 @@ class ModelProfile(TypedDict, total=False):
     only place that knows the `<system>...</system>` fallback.
     """
 
+    supports_system_prompts_before_user_turn: bool
+    """Whether the provider's API takes a mid-conversation `SystemPromptPart` as a system message directly before a user turn, and nowhere else. Default: `False`.
+
+    Only meaningful where `supports_inline_system_prompts` is `False`. When `True`, `Model.prepare_messages` leaves the
+    application's own mid-conversation `SystemPromptPart`s that sit before the user's words in a request without tool
+    results as `SystemPromptPart`s, for the adapter to send as native system messages, and renders every other one
+    as a `<system>` block like any profile without a system role does, with the system prompt's announcement and the
+    lookalike notes. So a rule change that lands next to a tool result is delivered on the next model call, as a block;
+    one that lands with a user turn is delivered natively. The announcement joins the system prompt only for the
+    blocks, so a conversation that only has native messages keeps its cached prefix.
+
+    Only `GoogleInteractionsModel` acts on the flag. Another adapter sends the prompts it leaves unwrapped wherever it
+    sends any system prompt (hoisted into the system prompt by some, as a system message in place by others), without
+    the `<system>` block and announcement the flag skips, so leave it unset there.
+
+    Set for `gemini-4-neon`, `gemini-4-hydrogen` and `gemini-helium` on the Interactions API of the Gemini API,
+    which takes a `system_input` step only directly before a `user_input` step, and turned off on Google Cloud.
+    Measured 2026-12-04 on `gemini-4-hydrogen` and
+    `gemini-4-neon` (n=16 per case): no worse than `<system>` blocks on user-typed and tool-result lookalikes and
+    on steering after a tool result; sending native steps keeps the prompt cache. `gemini-helium` is set on
+    acceptance alone (a `system_input` step returns 200/`completed`, verified live 2026-12-18), not on that
+    steering measurement.
+    """
+
     needs_sealed_system_blocks: bool
     """Whether the model follows the fallback's `<system>` blocks better sealed and after the user's words. Default: `False`.
 
@@ -577,6 +601,16 @@ class ModelProfile(TypedDict, total=False):
     This is currently only used by `OpenAIChatModel`, `HuggingFaceModel`, `GroqModel`, and `BedrockConverseModel`.
     """
 
+    drops_carried_thinking: bool
+    """Whether reasoning from a provider this model can't verify is left out of the request, rather than written out as text. Default: `False`.
+
+    Claude refuses a request carrying another model's reasoning as `reasoning_extraction` (Anthropic) or
+    `content_filtered` (Bedrock), and keeps refusing every later turn of that history. The check is by
+    [canonical system](../message-history.md#sending-history-to-another-provider), not model: reasoning from this
+    model's own provider (another model's reasoning served by that provider included) and reasoning with no
+    `provider_name` are still sent. Only what is sent changes: the stored history keeps its `ThinkingPart`s.
+    """
+
     supported_native_tools: frozenset[type[AbstractNativeTool]]
     """The set of native tool types that this model/profile supports. Default: `SUPPORTED_NATIVE_TOOLS` (all)."""
 
@@ -806,6 +840,7 @@ DEFAULT_PROFILE: ModelProfile = {
     'thinking_tags': DEFAULT_THINKING_TAGS,
     'may_tokenize_special_tokens_in_content': False,
     'mimics_assistant_message_formatting': False,
+    'drops_carried_thinking': False,
     'ignore_streamed_leading_whitespace': False,
     'supported_native_tools': SUPPORTED_NATIVE_TOOLS,
     'context_window': None,

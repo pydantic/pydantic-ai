@@ -648,6 +648,8 @@ class DecisionModel(Model[InterfaceClient]):
     # Retry feedback is a step taken for the prompt, so it goes along as a `retry` entry: translated, a validation
     # error would become the user text judged as the request, and a `ModelRetry` message a system prompt.
     _renders_retry_feedback = True
+    # A summary is a `summary` entry, not user text the decision would judge as the request.
+    _renders_compaction_summary = True
 
     @cached_property
     def profile(self) -> ModelProfile:
@@ -692,6 +694,13 @@ class DecisionModel(Model[InterfaceClient]):
         if model_request_parameters is not None and _loads_capabilities(model_request_parameters):
             messages = _without_catalog_changes(messages)
         return super().prepare_messages(messages, model_request_parameters)
+
+    def _replays_native_tool_part(
+        self, response: ModelResponse, part: NativeToolCallPart | NativeToolReturnPart
+    ) -> bool:
+        # The state reads every native tool call and result as a tool entry, its images included, whichever provider
+        # ran it, so none goes as a function tool call.
+        return True
 
     @abstractmethod
     async def decide(self, request: DecisionRequest, model_settings: DecisionModelSettings) -> DecisionResponse:

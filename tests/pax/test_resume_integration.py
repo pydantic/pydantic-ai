@@ -7,6 +7,7 @@ from dataclasses import replace
 from decimal import Decimal
 from io import StringIO
 from pathlib import Path
+from typing import Any
 from uuid import UUID, uuid5
 
 import anyio
@@ -70,11 +71,9 @@ async def test_reload_keeps_the_database_folder_as_typed(tmp_path: Path, monkeyp
 
     stores: list[SettingsStore | None] = []
 
-    def record(
-        mode: Callable[[], PermissionMode], *, store: SettingsStore | None = None, managed: None = None
-    ) -> object:
+    def record(mode: Callable[[], PermissionMode], *, store: SettingsStore | None = None, **kwargs: Any) -> object:
         stores.append(store)
-        return session_permissions(mode, store=store, managed=managed)
+        return session_permissions(mode, store=store, **kwargs)
 
     monkeypatch.setattr('pydantic_ai_pax.app.reload_pax', rebuild)
     monkeypatch.setattr('pydantic_ai_pax.runtime.session_runtime.session_permissions', record)

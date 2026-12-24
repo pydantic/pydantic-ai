@@ -43,12 +43,14 @@ class LocalClient:
     """The live session `live_id` of `service`'s Pax, driven as its page drives it.
 
     It is named by its live ID, which stays the same when the session switches conversation with `/new`
-    or `/resume`; `LookupError` once it closed.
+    or `/resume`; `LookupError` once it closed. With `answering_agent`, it answers the session's questions as
+    that agent, whose answers the session's model reads as the agent's, not its user's, and never an approval.
     """
 
-    def __init__(self, service: 'WebService', live_id: str) -> None:
+    def __init__(self, service: 'WebService', live_id: str, *, answering_agent: str | None = None) -> None:
         self.service = service
         self.live_id = live_id
+        self.answering_agent = answering_agent
 
     def _channel(self) -> SessionChannel:
         return self.service.channel(self.service.live.get(self.live_id))
@@ -62,10 +64,14 @@ class LocalClient:
             raise ValueError(f'/{menu} opens a menu in the page; send it with arguments instead.')
 
     async def interrupt(self) -> bool:
-        return self._channel().session.interrupt()
+        """Cancel the running turn, as the page's stop button does, but leave the session taking peer messages.
+
+        The orchestrator drives the session with `send_message`, which the hold Esc leaves would only queue.
+        """
+        return self._channel().session.interrupt(hold=False)
 
     async def answer(self, request_id: str, answers: Sequence[AskUserAnswer] | None) -> None:
-        self._channel().answer(request_id, answers)
+        self._channel().answer(request_id, answers, answering_agent=self.answering_agent)
 
     async def answer_dialog(self, dialog_id: str, value: str | None) -> None:
         raise LookupError(f'No dialog {dialog_id!r}: dialogs belong to the page, not to a session.')

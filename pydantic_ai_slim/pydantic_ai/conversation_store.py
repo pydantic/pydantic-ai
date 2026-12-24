@@ -133,6 +133,16 @@ class ConversationRecord:
     [`branch`][pydantic_ai.conversation_store.ConversationStore.branch] back to one with `from_entry`.
     """
 
+    branch_deferred_tool_requests: dict[str, DeferredToolRequests] = dataclasses.field(
+        default_factory=dict[str, DeferredToolRequests]
+    )
+    """The tool calls each branch in `branches` was waiting on when the conversation left it, by the branch's last entry.
+
+    [`branch`][pydantic_ai.conversation_store.ConversationStore.branch] back to that entry with
+    `from_entry` restores them, and [`fork`][pydantic_ai.conversation_store.ConversationStore.fork] from it
+    copies them to the new conversation, so it waits on those calls again.
+    """
+
     revision: str = dataclasses.field(default_factory=lambda: str(uuid7()))
     """A token that changes on every save, so concurrent writers can't overwrite each other unnoticed.
 
@@ -177,6 +187,12 @@ def _in_scope(record: ConversationRecord | None, scope: str | None) -> bool:
 def _left(branches: list[str], tip: str) -> list[str]:
     """`branches` with `tip`, the last entry of a history a conversation left, recorded as the newest."""
     return [*(entry for entry in branches if entry != tip), tip]
+
+
+def _keep_left_requests(paused: dict[str, DeferredToolRequests], record: ConversationRecord) -> None:
+    """Record what `record`'s head waits on under that entry, as the conversation leaves it for another branch."""
+    if record.head_id is not None and record.deferred_tool_requests is not None:
+        paused[record.head_id] = record.deferred_tool_requests
 
 
 def _part_count(messages: Sequence[_messages.ModelMessage]) -> int:
@@ -337,6 +353,7 @@ class ConversationStore(ABC):
         if (record.revision if record is not None else None) != expected_revision or not _in_scope(record, scope):
             raise ConversationConflict(conversation_id)
         branches = list(record.branches) if record is not None else []
+        paused = dict(record.branch_deferred_tool_requests) if record is not None else {}
         boundary = stored_boundary(conversation)
         if record is not None and boundary is not None:
             parent_id = record.head_id
@@ -347,6 +364,8 @@ class ConversationStore(ABC):
             parent_id, unsaved, branches = await self._unsaved_after_history(
                 record, conversation_id, messages, branches, window=conversation.new_message_index
             )
+        if record is not None and record.head_id in branches:
+            _keep_left_requests(paused, record)
         new_entries: list[ConversationEntry] = []
         for message in unsaved:
             entry = ConversationEntry(parent_id=parent_id, message=message)
@@ -363,6 +382,7 @@ class ConversationStore(ABC):
             title=record.title if record is not None else None,
             metadata=record.metadata if record is not None else None,
             branches=branches,
+            branch_deferred_tool_requests=paused,
         )
         await self.write_record(updated, new_entries=new_entries, expected_revision=expected_revision)
         conversation.revision = updated.revision
@@ -498,14 +518,22 @@ class ConversationStore(ABC):
             raise ConversationConflict(conversation_id)
         kept = await self._kept_history(record, history, at=at, from_entry=from_entry)
         branches = list(record.branches)
+        paused = dict(record.branch_deferred_tool_requests)
         if history and history[-1].id not in {entry.id for entry in kept}:
             branches = _left(branches, history[-1].id)
+            _keep_left_requests(paused, record)
         head_id = kept[-1].id if kept else None
+        if head_id == record.head_id:
+            deferred_tool_requests = record.deferred_tool_requests
+        else:
+            # Back on a branch's last entry, the conversation waits on what it waited on when it left.
+            deferred_tool_requests = paused.pop(head_id, None) if head_id is not None else None
         branched = dataclasses.replace(
             record,
             head_id=head_id,
-            deferred_tool_requests=record.deferred_tool_requests if head_id == record.head_id else None,
+            deferred_tool_requests=deferred_tool_requests,
             branches=[tip for tip in branches if tip != head_id],
+            branch_deferred_tool_requests=paused,
             revision=str(uuid7()),
             updated_at=now_utc(),
         )
@@ -593,11 +621,15 @@ class ConversationStore(ABC):
         kept = await self._kept_history(record, history, at=at, from_entry=from_entry, default_all=True)
         head_id = kept[-1].id if kept else None
         whole = head_id == record.head_id
+        if whole:
+            deferred_tool_requests = record.deferred_tool_requests
+        else:
+            deferred_tool_requests = record.branch_deferred_tool_requests.get(head_id) if head_id is not None else None
         fork = ConversationRecord(
             conversation_id=new_conversation_id if new_conversation_id is not None else str(uuid7()),
             head_id=head_id,
             usage=dataclasses.replace(record.usage) if whole else _usage.RunUsage(),
-            deferred_tool_requests=record.deferred_tool_requests if whole else None,
+            deferred_tool_requests=deferred_tool_requests,
             scope=scope if scope is not None else record.scope,
             forked_from=record.conversation_id,
             forked_at=head_id,

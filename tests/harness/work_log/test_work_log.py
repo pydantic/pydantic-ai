@@ -14,7 +14,7 @@ from pathlib import Path
 import anyio
 import pytest
 from inline_snapshot import snapshot
-from pydantic import BaseModel, TypeAdapter
+from pydantic import BaseModel, TypeAdapter, ValidationError
 
 import pydantic_ai_harness.work_log
 from pydantic_ai import Agent, RunContext, ToolOutput, ToolReturn
@@ -130,6 +130,11 @@ def _returned(messages: Sequence[ModelMessage], tool_call_id: str) -> object:
 def _name(log_id: str) -> str:
     """The name a persistent store keeps `log_id`'s log under."""
     return hashlib.sha256(log_id.encode()).hexdigest()
+
+
+def _entry_name(seq: int, key: str) -> str:
+    """The file name a workspace store keeps the entry for `key` under."""
+    return f'{seq:08d}-{hashlib.sha256(key.encode()).hexdigest()[:16]}.json'
 
 
 async def _call_tools(
@@ -1530,6 +1535,42 @@ class TestWorkLogStores:
         assert [entry['key'] for entry in await cold.read(workspace, 'log', 1, 2)] == ['k1']
         assert await cold.append(workspace, 'log', _record('k3')) == 3
 
+    @pytest.mark.parametrize('kept', [0, 0.5], ids=['empty', 'truncated'])
+    async def test_workspace_store_rewrites_an_entry_a_crash_cut_short(self, tmp_path: Path, kept: float) -> None:
+        """A crash while an entry file is written leaves it empty or cut short (#17604)."""
+        workspace = Workspace(LocalWorkspaceBackend(tmp_path))
+        store = WorkspaceWorkLogStore()
+        for key in ('k1', 'k2'):
+            await store.append(workspace, 'log', _record(key))
+        entry = tmp_path / '.pydantic-ai-harness' / 'work-log' / _name('log') / _entry_name(2, 'k2')
+        content = entry.read_bytes()
+        entry.write_bytes(content[: int(len(content) * kept)])
+
+        cold = WorkspaceWorkLogStore()
+        assert [entry['key'] for entry in await cold.read(workspace, 'log')] == ['k1']
+        assert await cold.append(workspace, 'log', _record('k2', 'retried')) == 2
+        assert await cold.append(workspace, 'log', _record('k2', 'again')) == 2
+        assert await cold.append(workspace, 'log', _record('k1', 'again')) == 1
+        assert [(entry['key'], entry['content']) for entry in await cold.read(workspace, 'log')] == [
+            ('k1', 'result'),
+            ('k2', 'retried'),
+        ]
+
+    async def test_workspace_store_still_refuses_a_complete_entry_that_is_not_valid(self, tmp_path: Path) -> None:
+        """Only an entry that isn't complete JSON counts as cut short: one of the wrong shape is left as it is.
+
+        `read` still raises on it, and a fresh store's append of its key still counts it as written.
+        """
+        workspace = Workspace(LocalWorkspaceBackend(tmp_path))
+        await WorkspaceWorkLogStore().append(workspace, 'log', _record('k1'))
+        entry = tmp_path / '.pydantic-ai-harness' / 'work-log' / _name('log') / _entry_name(1, 'k1')
+        entry.write_bytes(b'{}')
+
+        with pytest.raises(ValidationError):
+            await WorkspaceWorkLogStore().read(workspace, 'log')
+        assert await WorkspaceWorkLogStore().append(workspace, 'log', _record('k1', 'again')) == 1
+        assert entry.read_bytes() == b'{}'
+
     async def test_workspace_store_forget_drops_cached_names_and_keeps_the_entries(self, tmp_path: Path) -> None:
         workspace = Workspace(LocalWorkspaceBackend(tmp_path))
         store = WorkspaceWorkLogStore()
@@ -1624,6 +1665,11 @@ class TestWorkLogStores:
         with pytest.raises(WorkspaceError, match=r'00000003-0{16}\.json` in the workspace is a symlink'):
             await store.read(workspace, 'log')
         (logs / _name('log') / f'00000003-{"0" * 16}.json').unlink()
+        # A cold append of a key whose entry is a symlink to another log's valid entry is refused, not counted as written.
+        (logs / _name('log') / _entry_name(3, 'k3')).symlink_to(other_entry)
+        with pytest.raises(WorkspaceError, match='is a symlink'):
+            await WorkspaceWorkLogStore().append(workspace, 'log', _record('k3'))
+        (logs / _name('log') / _entry_name(3, 'k3')).unlink()
 
         (logs / _name('log')).rename(tmp_path / 'moved')
         (logs / _name('log')).symlink_to(tmp_path / 'moved')

@@ -12,6 +12,7 @@ import threading
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 import anyio
 import httpx
@@ -51,6 +52,7 @@ from pydantic_ai.workspaces import (
 )
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.sprites_sandbox import SpritesSandbox, SpritesSandboxBackend, _backend
+from tests.conftest import Instrumented
 
 from .conftest import live_token
 from .fake_sprites import FakeExecSocket, SpriteTransport
@@ -267,6 +269,30 @@ class TestSpritesSandbox:
         first, second = await asyncio.gather(attached.run(['cat', 'note.txt']), attached.exists(note))
         assert (first.stdout, second) == ('hi', True)
         assert (len(transport.clients), transport.close_calls) == (2, 2)
+
+    async def test_only_the_first_operation_of_a_rebuilt_backend_is_traced_as_attaching(
+        self, transport: SpriteTransport, instrumented: Instrumented
+    ) -> None:
+        """A backend that opens a client per operation attaches once; later operations rebuild the handle locally."""
+        owner = SpritesSandboxBackend()
+        await owner.get_sandbox()
+        # What a Temporal activity does: rebuild the backend from the ref and run several operations.
+        backend = SpritesSandbox[None]().get_workspace(context(), ref=owner.ref)
+        instrumentation, exporter = instrumented(False)
+        agent = Agent(TestModel(call_tools=['twice']), deps_type=type(None), capabilities=[instrumentation])
+
+        @agent.tool
+        async def twice(ctx: RunContext[None]) -> str:
+            await ctx.workspace.run(['true'])
+            await ctx.workspace.run(['true'])
+            return 'done'
+
+        await agent.run('go', workspace=backend)
+        assert [span.name for span in exporter.get_finished_spans() if span.name.startswith('workspace ')] == [
+            'workspace attach',
+            'workspace run',
+            'workspace run',
+        ]
 
     async def test_operations_on_one_backend_look_the_sprite_up_once(self, transport: SpriteTransport) -> None:
         owner = SpritesSandboxBackend()
@@ -732,7 +758,7 @@ class TestSpritesSandbox:
         assert not (transport.root / 'ran').exists()
         # Confirmed from `/` only after the command failed, not before every command.
         failed, check = transport.execs
-        assert failed.query['cmd'][5:] == ['touch', 'ran']
+        assert failed.query['cmd'][6:] == ['touch', 'ran']
         assert (check.query['cmd'][-3:], check.query['dir']) == (['test', '-d', str(directory)], ['/'])
 
     async def test_the_working_directory_check_stays_within_the_command_timeout(
@@ -1111,7 +1137,7 @@ class TestSpritesSandbox:
         assert make.query['dir'] == ['/']
         # The wrapper ends both streams with a marker; the fake conformance suite checks separation.
         assert socket.query['cmd'][:2] == ['sh', '-c']
-        assert socket.query['cmd'][5:] == ['echo', 'a b']
+        assert socket.query['cmd'][6:] == ['echo', 'a b']
         assert socket.query['dir'] == [str(transport.root)]
         # Without it a non-TTY command outlives a closed socket by 10 seconds.
         assert socket.query['max_run_after_disconnect'] == ['1s']
@@ -1151,6 +1177,42 @@ class TestSpritesSandbox:
         monkeypatch.setenv('SPRITE_OWN', 'kept')
         result = await SpritesSandboxBackend().run(['env'], env={'-i': 'option-like'})
         assert {'SPRITE_OWN=kept', '-i=option-like'} <= set(result.stdout.splitlines())
+
+    async def test_env_values_stay_out_of_the_exec_url(self, transport: SpriteTransport) -> None:
+        """Proxies and request logs record the exec URL, so the values travel as stdin data instead."""
+        backend = SpritesSandbox[None](env={'TOKEN': 'backend-secret'}).get_workspace(context(), ref=None)
+        assert isinstance(backend, SpritesSandboxBackend)
+
+        result = await backend.run(['sh', '-c', 'printf "%s|%s" "$TOKEN" "$KEY"'], env={'KEY': "call-secret's"})
+
+        assert result.stdout == "backend-secret|call-secret's"
+        assert transport.execs
+        assert not any('secret' in unquote(socket.query_url) for socket in transport.execs)
+        assert any(b'call-secret' in data for data in transport.stdin_data)
+
+    @pytest.mark.parametrize(
+        'value',
+        ['$(touch pwned)', '`touch pwned`', '$HOME', "it's", 'a\nb', 'trailing\n', 'trailing ', ' "x" \\ ; *'],
+    )
+    async def test_env_values_reach_the_command_as_written(self, transport: SpriteTransport, value: str) -> None:
+        """The wrapper `eval`s the words on stdin, so only their quoting keeps a value from running as shell code."""
+        result = await SpritesSandboxBackend().run(['sh', '-c', 'printf %s "$KEY"'], env={'KEY': value})
+
+        assert (result.exit_code, result.stdout, result.stderr) == (0, value, '')
+        assert not (transport.root / 'pwned').exists()
+
+    async def test_a_command_whose_env_does_not_arrive_does_not_run(self, transport: SpriteTransport) -> None:
+        """A Sprite that stops delivering stdin data must not run the command without its environment."""
+        transport.drop_stdin_data = True
+
+        result = await SpritesSandboxBackend().run(['touch', 'ran'], env={'KEY': 'value'})
+
+        assert result.exit_code == 125
+        assert (result.stdout, result.stderr) == (
+            '',
+            'the environment of the command did not arrive on stdin, so it did not run\n',
+        )
+        assert not (transport.root / 'ran').exists()
 
     @pytest.mark.parametrize(
         'command,env',
