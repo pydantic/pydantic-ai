@@ -573,11 +573,7 @@ class BedrockAgentCoreSandboxBackend(WorkspaceBackend, SupportsCommands, Support
             ) from error
 
     async def _read(self, path: str, limit: int | None = None) -> bytes:
-        """At most `limit` bytes of `path`; without one, the size the file had at the first chunk bounds the read.
-
-        That bound comes with the first chunk rather than from a `stat` before it, so a small file is one call, and a
-        file growing meanwhile still can't make the read run on.
-        """
+        """At most `limit` bytes of `path`; without one, the size the file had at the first chunk bounds the read, so a file growing meanwhile can't make it run on."""
         chunks: list[bytes] = []
         offset = 0
         while True:
@@ -592,7 +588,7 @@ class BedrockAgentCoreSandboxBackend(WorkspaceBackend, SupportsCommands, Support
                     raise WorkspaceError(f'AgentCore reported a size of {chunk["size"]} bytes for {path!r}.')
                 limit = chunk['size']
             # A file that grew between the kernel sizing it and reading it gives back more than that size.
-            data = data[: max(limit - offset, 0)]
+            data = data[: limit - offset]
             chunks.append(data)
             offset += len(data)
             if chunk['eof'] or offset >= limit:

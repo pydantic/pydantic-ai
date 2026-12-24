@@ -367,7 +367,7 @@ async def test_files_and_output_travel_in_chunks(
     assert fake_agentcore.calls.count('executeCode') == 4
     fake_agentcore.calls.clear()
     assert await backend.read_bytes(path) == b'0123456789'
-    assert fake_agentcore.calls == ['executeCode'] * 3  # Three 4-byte reads, with no `stat` before them.
+    assert fake_agentcore.calls == ['executeCode'] * 3  # Three 4-byte reads.
     fake_agentcore.calls.clear()
     assert (await backend.run(['cat', path])).stdout == '0123456789'
     # Past the 4-byte inline limit, so the output is read back in chunks too.
@@ -396,13 +396,13 @@ async def test_a_read_stops_at_the_size_the_file_had(
 
 
 @pytest.mark.parametrize(
-    ('content', 'calls'), [(b'0123', 1), (b'01234567', 2), (b'', 1)], ids=['small', 'whole-chunks', 'empty']
+    ('content', 'calls'), [(b'012', 1), (b'01234567', 2), (b'', 1)], ids=['small', 'whole-chunks', 'empty']
 )
 async def test_a_read_takes_one_call_per_chunk(
     fake_agentcore: FakeAgentCore, monkeypatch: pytest.MonkeyPatch, content: bytes, calls: int
 ) -> None:
-    # The size comes back with the first chunk, so no `stat` precedes it, and a file ending on a chunk boundary
-    # needs no further call to find its end.
+    # The size comes back with the first chunk, and a file ending on a chunk boundary needs no further call
+    # to find its end.
     monkeypatch.setattr('pydantic_ai_harness.bedrock_agentcore_sandbox._backend._READ_CHUNK_BYTES', 4)
     backend = BedrockAgentCoreSandboxBackend()
     path = fake_agentcore.home / 'note'
