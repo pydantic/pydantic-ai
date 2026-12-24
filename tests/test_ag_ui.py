@@ -13347,6 +13347,23 @@ async def test_resume_with_the_deferred_result_supplied_by_the_application_resum
 
 
 @pytestmark_interrupts
+async def test_partial_application_results_beside_a_non_empty_resume_fails_the_whole_run() -> None:
+    """Application-supplied results replace the client's answers, but a non-empty `resume` still requires every pending call answered."""
+    agent, executed_delete, executed_refresh = _mixed_approval_and_deferred_agent()
+    deferred = DeferredToolResults(approvals={'tc-001': True})
+
+    events = await _collect_adapter_events(agent, _mixed_approval_and_deferred_input(), deferred_tool_results=deferred)
+
+    assert [e['type'] for e in events] == snapshot(['RUN_STARTED', 'RUN_ERROR'])
+    assert events[-1]['message'] == snapshot(
+        "`resume` leaves 1 pending tool call(s) without a result: 'tc-002'. A `resume` has to provide a result "
+        'for every pending tool call the previous run ended with; partial resumes are not supported.'
+    )
+    assert executed_delete == []
+    assert executed_refresh == []
+
+
+@pytestmark_interrupts
 async def test_resume_answering_every_interrupt_beside_an_unanswered_frontend_call_resumes_the_run() -> None:
     """A frontend tool's call is answered by a tool message, not an interrupt, so `resume[]` doesn't have to answer it."""
     executed: list[str] = []
