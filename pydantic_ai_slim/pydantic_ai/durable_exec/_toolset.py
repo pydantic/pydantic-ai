@@ -738,6 +738,10 @@ def carrying_unit_side_effects() -> Generator[UnitSideEffects]:
         try:
             yield effects
         except Exception as error:
+            # Only this body's own record may reach the container: drop one the error already carries, such as one
+            # put on it by hand, which could hold an event attributed to another capability.
+            while failed_unit_side_effects(error) is not None:
+                pass
             if effects.enqueued or effects.emitted:
                 # A JSON value, so it survives an engine pickling the error or sending it to another process.
                 setattr(error, FAILED_UNIT_SIDE_EFFECTS_KEY, JSON_CODEC.dump(UnitSideEffects, effects))

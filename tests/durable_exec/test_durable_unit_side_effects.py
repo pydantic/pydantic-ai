@@ -31,6 +31,7 @@ from pydantic_ai.durable_exec._operation import DurableOperationId, OperationCon
 from pydantic_ai.durable_exec._operation_backend import CallableOperationBackend
 from pydantic_ai.durable_exec._operation_names import JournalOperationNamer
 from pydantic_ai.durable_exec._toolset import (
+    FAILED_UNIT_SIDE_EFFECTS_KEY,
     CallToolResult,
     ToolConfig,
     record_child_workflow_usage,
@@ -537,9 +538,11 @@ async def test_durable_operation_that_enqueues_then_raises_delivers_its_message_
     assert _shape(durable.all_messages()) == _shape(plain.all_messages())
 
 
-async def test_tool_that_raises_without_enqueueing_carries_nothing_on_its_error():
+@pytest.mark.parametrize('forged', [False, True], ids=['plain', 'forged'])
+async def test_tool_that_raises_without_enqueueing_carries_nothing_on_its_error(forged: bool):
     """Only a body that enqueued or emitted marks its error, so an error from any other unit reaches the run as is.
 
+    A record the body put on the error or its cause by hand is dropped: only the unit's own reaches the container.
     Not a VCR test: it reads the error a `FunctionModel` run's hook receives.
     """
 
@@ -568,13 +571,18 @@ async def test_tool_that_raises_without_enqueueing_carries_nothing_on_its_error(
         capabilities=[Hooks[None](tool_execute_error=record), JournalDurability({})],
     )
 
+    cause = ValueError('upstream')
+    if forged:
+        setattr(cause, FAILED_UNIT_SIDE_EFFECTS_KEY, {'enqueued': [], 'emitted': []})
+
     @agent.tool_plain
     async def fail() -> str:
-        raise RuntimeError('failed')
+        raise RuntimeError('failed') from cause
 
     await agent.run('Go')
     [error] = seen
     assert error.__dict__ == {}
+    assert cause.__dict__ == {}
 
 
 class _HouseStyleNote(AbstractCapability[Any]):
