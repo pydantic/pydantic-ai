@@ -431,39 +431,67 @@ def build_chain(
     fallback_on: tuple[type[Exception], ...] = (ModelAPIError, FallbackExceptionGroup, UsageLimitExceeded)
     if not explicit:
         fallback_on = (*fallback_on, UnexpectedModelBehavior)
-    max_tokens = config.threshold_tokens
-    max_fraction = config.threshold if max_tokens is None else None
-    summarizer: SummarizingCompaction[None] | None = None
     chain: list[AbstractCapability[None]]
     if config.strategy == 'reset':
         if work_log is None:
             raise ValueError('The `reset` strategy needs the `WorkLog` registered on the agent.')
         chain = [ResetCompaction(work_log)]
     else:
-        if config.strategy == 'summarization' and not drop_summarizer:
-            summarizer = SummarizingCompaction(
+        summarizer = (
+            None
+            if config.strategy != 'summarization' or drop_summarizer
+            else SummarizingCompaction[None](
                 model=config.summarization_model if summarization_model is None else summarization_model,
                 keep_tokens=config.protected_tokens,
                 summarization_capabilities=summarization_capabilities,
             )
-        sliding = SlidingWindowCompaction[None](keep_tokens=config.protected_tokens)
-        chain = [sliding] if summarizer is None else [summarizer, sliding]
-        if summarizer is not None and config.in_context and not explicit:
-            chain = [InContextCompaction[None](), *chain]
-        if judge is not None:
-            relevance = RelevanceCompaction[None](
-                judge,
-                summarizer=summarizer,
-                target_tokens=None if max_tokens is None else max(1, max_tokens // 2),
-                target_fraction=None if max_fraction is None else max_fraction / 2,
-                context_window=config.context_window,
-                keep_tokens=max(config.protected_tokens, 1),  # It needs a tail; `protected_tokens` may be 0.
-                judge_capabilities=judge_capabilities,
-            )
-            chain = [relevance, *chain]
+        )
+        chain = _reducing_chain(
+            config, summarizer, judge=judge, explicit=explicit, judge_capabilities=judge_capabilities
+        )
     if _native(config) and not explicit:
         chain = [NativeFirst(), *chain]
     return FallbackCompaction(fallback_chain=chain, fallback_on=fallback_on)
+
+
+def _reducing_chain(
+    config: CompactionSettings,
+    summarizer: SummarizingCompaction[None] | None,
+    *,
+    judge: Model | None,
+    explicit: bool,
+    judge_capabilities: Sequence[AbstractCapability[None]],
+) -> list[AbstractCapability[None]]:
+    """`build_chain` for `summarization` and `sliding_window`: relevance, in-context, summary, then sliding window."""
+    chain: list[AbstractCapability[None]] = [SlidingWindowCompaction[None](keep_tokens=config.protected_tokens)]
+    if summarizer is not None:
+        chain = [summarizer, *chain]
+        if config.in_context and not explicit:
+            chain = [InContextCompaction[None](), *chain]
+    if judge is not None:
+        chain = [_relevance(config, judge, summarizer=summarizer, judge_capabilities=judge_capabilities), *chain]
+    return chain
+
+
+def _relevance(
+    config: CompactionSettings,
+    judge: Model,
+    *,
+    summarizer: SummarizingCompaction[None] | None,
+    judge_capabilities: Sequence[AbstractCapability[None]],
+) -> RelevanceCompaction[None]:
+    """`RelevanceCompaction` judged by `judge`, reducing the history to half the threshold."""
+    max_tokens = config.threshold_tokens
+    max_fraction = config.threshold if max_tokens is None else None
+    return RelevanceCompaction[None](
+        judge,
+        summarizer=summarizer,
+        target_tokens=None if max_tokens is None else max(1, max_tokens // 2),
+        target_fraction=None if max_fraction is None else max_fraction / 2,
+        context_window=config.context_window,
+        keep_tokens=max(config.protected_tokens, 1),  # It needs a tail; `protected_tokens` may be 0.
+        judge_capabilities=judge_capabilities,
+    )
 
 
 _NATIVE_ONLY = ContextVar('_NATIVE_ONLY', default=False)
