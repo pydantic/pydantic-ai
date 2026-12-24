@@ -142,7 +142,7 @@ class ModelCooldowns:
 
 @dataclass(init=False)
 class CooldownModel(WrapperModel):
-    """One model of a fallback chain, recording its quota cooldown as `name`: the chain's error can't tell accounts apart."""
+    """One model of a chain or pool, recording its quota cooldown as `name`: the run knows only the chain's name."""
 
     def __init__(self, wrapped: Model | str, *, name: str, cooldowns: ModelCooldowns) -> None:
         super().__init__(wrapped)

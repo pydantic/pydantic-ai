@@ -805,17 +805,16 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
                 f' Try one of: {", ".join(alternatives)}.' if alternatives else ' Omit `model` or handle directly.'
             )
             raise ModelRetry(f'Model {name!r} is unavailable ({label}).{alt_text}')
-        if len(members) == 1:
+        if list(members) == [name]:
             return await resolve_model_name(self.host.resolve_model, name)
         from pydantic_ai_pax.models.resolver import fallback_model
 
-        return fallback_model(
-            *[
-                CooldownModel(await self.host.resolve_model(member), name=member, cooldowns=cooldowns)
-                for member in members
-                if cooldowns.remaining(member) is None
-            ]
-        )
+        first, *rest = [
+            CooldownModel(await self.host.resolve_model(member), name=member, cooldowns=cooldowns)
+            for member in members
+            if cooldowns.remaining(member) is None
+        ]
+        return fallback_model(first, *rest) if rest else first
 
     def get_commands(self) -> Sequence[Command]:
         return tuple(

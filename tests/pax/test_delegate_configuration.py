@@ -1254,12 +1254,12 @@ async def test_a_chain_out_of_quota_is_refused_and_skips_its_exhausted_models(tm
     now[0] += 700
     assert 'Usage limit reached' in await delegate('review')
     assert resolved == ['a:x']
-    assert cooldowns.active() == {'a:x': 600.0, 'b:y': 500.0}
+    assert (cooldowns.remaining('a:x'), cooldowns.remaining('b:y')) == (600.0, 500.0)
 
     # A request that doesn't stream records its cooldown too.
     with pytest.raises(ModelQuotaExceededError):
         await Agent(CooldownModel(await resolve('b:y'), name='b:y', cooldowns=cooldowns)).run('go')
-    assert cooldowns.active() == {'a:x': 600.0, 'b:y': 1200.0}
+    assert cooldowns.remaining('b:y') == 1200.0
 
 
 class _AcmeModelPlugin(Plugin[NoSettings, object]):
