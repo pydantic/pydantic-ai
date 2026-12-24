@@ -8,10 +8,10 @@ The GoogleJsonSchemaTransformer transforms JSON schemas for compatibility with G
 
 from __future__ import annotations as _annotations
 
-from typing import Literal
+from typing import Annotated, Literal
 
 import pytest
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, TypeAdapter
 
 from pydantic_ai._json_schema import JsonSchema
 from pydantic_ai.profiles.google import (
@@ -445,3 +445,56 @@ def test_google_interactions_declares_sampling_params_on_documented_models(
     assert google_interactions_model_profile(model_name).get('google_ignores_sampling_params', False) is (
         ignores_sampling_params
     )
+
+
+def test_discriminated_union_with_default_requires_tag_in_google_transformers():
+    class Click(BaseModel):
+        kind: Literal['click'] = 'click'
+        x: int
+
+    class Move(BaseModel):
+        kind: Literal['move'] = 'move'
+        x: int
+
+    raw = TypeAdapter(Annotated[Click | Move, Field(discriminator='kind')]).json_schema()
+
+    g_json = GoogleJsonSchemaTransformer(raw, strict=False).walk()
+    assert 'discriminator' not in g_json
+    for def_name in ('Click', 'Move'):
+        branch = g_json['$defs'][def_name]
+        assert 'kind' in branch['required']
+        assert 'default' not in branch['properties']['kind']
+
+    g_live = GoogleOpenAPISchemaTransformer(raw, strict=None).walk()
+    assert 'discriminator' not in g_live
+    for branch in g_live['anyOf']:
+        assert 'kind' in branch['required']
+        assert 'default' not in branch['properties']['kind']
+
+
+def test_discriminated_union_clones_shared_defs_without_mutating_standalone_use():
+    class Click(BaseModel):
+        kind: Literal['click'] = 'click'
+        x: int
+
+    class Move(BaseModel):
+        kind: Literal['move'] = 'move'
+        x: int
+
+    class Combined(BaseModel):
+        standalone: Click
+        step: Annotated[Click | Move, Field(discriminator='kind')]
+
+    raw = Combined.model_json_schema()
+    g_json = GoogleJsonSchemaTransformer(raw, strict=False).walk()
+
+    assert g_json['$defs']['Click']['required'] == ['x']
+    assert g_json['$defs']['Click']['properties']['kind']['default'] == 'click'
+
+    step_refs = [branch['$ref'] for branch in g_json['properties']['step']['oneOf']]
+    assert step_refs[0] != '#/$defs/Click'
+    cloned_name = step_refs[0].removeprefix('#/$defs/')
+    assert 'kind' in g_json['$defs'][cloned_name]['required']
+    assert 'default' not in g_json['$defs'][cloned_name]['properties']['kind']
+    assert 'kind' in g_json['$defs']['Move']['required']
+    assert 'default' not in g_json['$defs']['Move']['properties']['kind']

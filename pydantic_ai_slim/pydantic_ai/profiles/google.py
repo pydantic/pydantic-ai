@@ -1,11 +1,12 @@
 from __future__ import annotations as _annotations
 
 import re
+from copy import deepcopy
 from itertools import chain
 from typing import TYPE_CHECKING, Any, Literal, TypeAlias, cast
 
 from .._file_input import KNOWN_DOCUMENT_MEDIA_TYPES, KNOWN_IMAGE_MEDIA_TYPES
-from .._json_schema import JsonSchema, JsonSchemaTransformer
+from .._json_schema import JsonSchema, JsonSchemaTransformer, definition_key
 from ..exceptions import UserError
 from ..native_tools import WebSearchTool
 from . import ModelProfile, merge_profile
@@ -839,8 +840,27 @@ class GoogleJsonSchemaTransformer(JsonSchemaTransformer):
     Gemini supports [a subset of OpenAPI v3.0.3](https://ai.google.dev/gemini-api/docs/function-calling#function_declarations).
     """
 
+    def __init__(
+        self,
+        schema: JsonSchema,
+        *,
+        strict: bool | None = None,
+        prefer_inlined_defs: bool = False,
+        simplify_nullable_unions: bool = False,
+    ):
+        super().__init__(
+            schema,
+            strict=strict,
+            prefer_inlined_defs=prefer_inlined_defs,
+            simplify_nullable_unions=simplify_nullable_unions,
+        )
+        self._tagged_unions: list[tuple[JsonSchema, str]] = []
+
     def walk(self) -> JsonSchema:
+        self._tagged_unions.clear()
         schema = super().walk()
+        if self._tagged_unions:
+            _promote_tagged_union_defs(schema, self._tagged_unions)
         # Gemini's `VALIDATED` mode enforces the declared schema with no rewrites (unlike OpenAI/Anthropic
         # strict), so every schema is compatible. Keeping `is_strict_compatible` at `True` lets a `strict=None`
         # tool resolve as VALIDATED-eligible: `GoogleModel._get_tool_config` defaults supported models to
@@ -865,7 +885,10 @@ class GoogleJsonSchemaTransformer(JsonSchemaTransformer):
                     schema['type'] = 'integer'
                 elif isinstance(const, float):
                     schema['type'] = 'number'
-        schema.pop('discriminator', None)
+        if _handle_discriminator(schema, prefer_inlined_defs=self.prefer_inlined_defs) is not None:
+            prop_name = _handle_discriminator_prop_name(schema)
+            if prop_name is not None:
+                self._tagged_unions.append((schema, prop_name))
         schema.pop('examples', None)
         _fold_described_options(schema)
 
@@ -1018,3 +1041,117 @@ def _fold_described_options(schema: JsonSchema) -> None:
     described = [f'{option["enum"][0]}: {option["description"]}' for option in options if option.get('description')]
     if described:
         schema['description'] = '\n'.join([*filter(None, [schema.get('description')]), *described])
+
+
+def _iter_union_branches(union_node: JsonSchema) -> list[dict[str, Any]]:
+    """Return dict branches under `oneOf` or `anyOf` on `union_node`."""
+    result: list[dict[str, Any]] = []
+    for key in ('oneOf', 'anyOf'):
+        branches = union_node.get(key)
+        if isinstance(branches, list):
+            result.extend(
+                cast('dict[str, Any]', branch) for branch in cast('list[Any]', branches) if isinstance(branch, dict)
+            )
+    return result
+
+
+def _handle_discriminator(schema: JsonSchema, *, prefer_inlined_defs: bool) -> bool | None:
+    """Strip `discriminator`, promote inline branches, and report whether `$ref` branches remain."""
+    discriminator = schema.pop('discriminator', None)
+    if not isinstance(discriminator, dict):
+        return None
+    prop_name = cast('dict[str, Any]', discriminator).get('propertyName')
+    if not isinstance(prop_name, str):
+        return None
+    has_refs = False
+    for branch in _iter_union_branches(schema):
+        if '$ref' in branch:
+            has_refs = True
+        else:
+            _promote_discriminator_property(branch, prop_name)
+    if has_refs and not prefer_inlined_defs:
+        schema['_pydantic_ai_discriminator_prop'] = prop_name
+        return True
+    return False
+
+
+def _handle_discriminator_prop_name(schema: JsonSchema) -> str | None:
+    prop_name = schema.pop('_pydantic_ai_discriminator_prop', None)
+    return prop_name if isinstance(prop_name, str) else None
+
+
+def _promote_discriminator_property(branch: dict[str, Any], property_name: str) -> None:
+    """Require `property_name` and drop its `default` on a discriminated union branch."""
+    properties = branch.get('properties')
+    if not isinstance(properties, dict) or property_name not in properties:
+        return
+    prop_schema = cast('dict[str, Any]', properties)[property_name]
+    if isinstance(prop_schema, dict):
+        cast('dict[str, Any]', prop_schema).pop('default', None)
+    required = branch.get('required')
+    if isinstance(required, list):
+        required_list = cast('list[str]', required)
+        if property_name not in required_list:
+            required_list.append(property_name)
+    else:
+        branch['required'] = [property_name]
+
+
+def _collect_non_tagged_refs(root: JsonSchema, defs_dict: dict[str, Any], tagged_branch_ids: set[int]) -> set[str]:
+    """Return `$defs` keys referenced outside recorded discriminated-union branches."""
+    non_tagged_refs: set[str] = set()
+    stack: list[Any] = [root, *defs_dict.values()]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            node_dict = cast('dict[str, Any]', node)
+            if id(node_dict) not in tagged_branch_ids and isinstance(ref := node_dict.get('$ref'), str):
+                non_tagged_refs.add(definition_key(ref, defs_dict))
+            stack.extend(v for k, v in node_dict.items() if not (node_dict is root and k == '$defs'))
+        elif isinstance(node, list):
+            stack.extend(cast('list[Any]', node))
+    return non_tagged_refs
+
+
+def _unique_clone_key(defs_dict: dict[str, Any], def_key: str, prop_name: str) -> str:
+    """Return an unused `$defs` key for a discriminator-promoted clone of `def_key`."""
+    base = f'{def_key}_{prop_name}_required'
+    clone_key = base
+    suffix = 2
+    while clone_key in defs_dict:
+        clone_key = f'{base}_{suffix}'
+        suffix += 1
+    return clone_key
+
+
+def _promote_tagged_union_defs(root: JsonSchema, tagged_unions: list[tuple[JsonSchema, str]]) -> None:
+    """Promote discriminator properties onto `$defs` referenced by tagged unions, cloning shared defs."""
+    defs = root.get('$defs')
+    if not isinstance(defs, dict):
+        return
+    defs_dict = cast('dict[str, Any]', defs)
+
+    tagged_branch_ids = {id(branch) for union_node, _ in tagged_unions for branch in _iter_union_branches(union_node)}
+    non_tagged_refs = _collect_non_tagged_refs(root, defs_dict, tagged_branch_ids)
+
+    promoted_clones: dict[tuple[str, str], str] = {}
+    for union_node, prop_name in tagged_unions:
+        for branch in _iter_union_branches(union_node):
+            ref = branch.get('$ref')
+            if not isinstance(ref, str):
+                continue
+            def_key = definition_key(ref, defs_dict)
+            target = defs_dict.get(def_key)
+            if not isinstance(target, dict):
+                continue
+            if def_key not in non_tagged_refs:
+                _promote_discriminator_property(cast('dict[str, Any]', target), prop_name)
+                continue
+            clone_key = promoted_clones.get((def_key, prop_name))
+            if clone_key is None:
+                clone_key = _unique_clone_key(defs_dict, def_key, prop_name)
+                cloned = deepcopy(cast('dict[str, Any]', target))
+                _promote_discriminator_property(cloned, prop_name)
+                defs_dict[clone_key] = cloned
+                promoted_clones[(def_key, prop_name)] = clone_key
+            branch['$ref'] = f'#/$defs/{clone_key}'
