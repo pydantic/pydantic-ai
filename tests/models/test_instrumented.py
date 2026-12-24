@@ -3821,6 +3821,11 @@ def test_response_part_renders_as_classified(part_type: type, version: Literal[5
             id='language_codes_and_flag_timestamps',
         ),
         pytest.param({'languages': 'fr'}, {'pydantic_ai.request.languages': 'fr'}, id='one_language_code'),
+        pytest.param(
+            {'languages': ['zh-Hant-TW', 'EN', 'en-GB-oxendict']},
+            {'pydantic_ai.request.languages': ['zh-Hant-TW', 'EN', 'en-GB-oxendict']},
+            id='script_region_variant_and_upper_case_tags',
+        ),
         pytest.param({'timeout': 'soon', 'diarize': 'please'}, {}, id='text_in_a_number_or_flag_setting'),
         pytest.param({'timestamps': 'word'}, {'pydantic_ai.request.timestamps': 'word'}, id='timestamp_granularity'),
         pytest.param({'timestamps': 'every other word'}, {}, id='free_text_timestamps'),

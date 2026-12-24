@@ -115,8 +115,10 @@ _ALLOWED_TEXT_VALUES: dict[str, frozenset[str]] = {'timestamps': frozenset({'wor
 A value from a closed set can't carry content, so it's recorded; any other string in these settings is dropped.
 """
 
-_LANGUAGE_CODE = re.compile(r'[a-z]{2,3}(?:-(?:[A-Za-z]{2,4}|\d{3}))?')
-"""An ISO 639 language code, optionally with a script or region subtag, such as `en`, `en-US`, `zh-Hans` or `es-419`.
+_LANGUAGE_CODE = re.compile(r'(?i)[a-z]{2,3}(?:-[a-z]{4})?(?:-(?:[a-z]{2}|\d{3}))?(?:-[a-z\d]{5,8})*')
+"""A BCP-47 language tag: an ISO 639 code, optionally with a script, a region and variants, in any case.
+
+Such as `en`, `EN-us`, `zh-Hans`, `zh-Hant-TW`, `es-419` or `en-GB-oxendict`.
 
 Anything else could be free text, which a span without content mustn't carry.
 """
