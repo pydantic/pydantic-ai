@@ -7,7 +7,19 @@ from collections.abc import Awaitable, Callable, Iterable, Iterator, Sequence
 from dataclasses import KW_ONLY, dataclass, field, fields, replace
 from functools import partial, update_wrapper, wraps
 from itertools import accumulate
-from typing import TYPE_CHECKING, Any, Generic, ParamSpec, Self, TypeVar, cast, get_args, get_origin, get_type_hints
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    ForwardRef,
+    Generic,
+    ParamSpec,
+    Self,
+    TypeVar,
+    cast,
+    get_args,
+    get_origin,
+    get_type_hints,
+)
 from weakref import WeakKeyDictionary
 
 from typing_inspection import typing_objects
@@ -748,48 +760,29 @@ def _marked_methods(
     return handlers
 
 
-def _accepts_model_request_context_return(annotation: object, seen_aliases: set[int] | None = None) -> bool:
+def _accepts_model_request_context_return(annotation: object, seen_aliases: frozenset[int] = frozenset()) -> bool:
     """Whether a declared return annotation admits the `ModelRequestContext` the operation returns.
 
-    An alias that cannot be resolved to concrete types (a string value, an unresolvable name, a cycle, or a type
-    parameter) admits it: only a return type that provably excludes the context is rejected.
+    An alias that cannot be resolved to concrete types (a string value, an unresolvable name, a cycle, or a bare
+    type parameter) admits it: only a return type that provably excludes the context is rejected.
     """
     annotation = unwrap_annotated(annotation)
-    if (
-        annotation is Any
-        or annotation is object
-        or annotation is ModelRequestContext
-        or isinstance(annotation, TypeVar)
-    ):
+    if annotation is Any or annotation is object or annotation is ModelRequestContext:
         return True
-    seen: set[int] = seen_aliases if seen_aliases is not None else set()
+    if isinstance(annotation, (str, ForwardRef, TypeVar)):
+        return True
     alias = get_origin(annotation) or annotation
     if typing_objects.is_typealiastype(alias):
-        value = _alias_value(alias, seen)
-        return value is None or _accepts_model_request_context_return(value, seen)
-    if is_union_origin(get_origin(annotation)):
-        return any(_accepts_model_request_context_return(arg, seen) for arg in get_args(annotation))
-    return False
-
-
-def _alias_value(alias: Any, seen_aliases: set[int]) -> object | None:
-    """The value of a type alias, or `None` when it cannot be resolved to concrete types."""
-    if id(alias) in seen_aliases:
-        return None
-    seen_aliases.add(id(alias))
-    try:
-        value = alias.__value__
-    except Exception:
-        return None
-    if isinstance(value, str) or _contains_type_var(value):
-        return None
-    return value
-
-
-def _contains_type_var(annotation: object) -> bool:
-    if isinstance(annotation, TypeVar):
-        return True
-    return any(_contains_type_var(arg) for arg in get_args(annotation))
+        if id(alias) in seen_aliases:
+            return True
+        try:
+            value = alias.__value__
+        except Exception:
+            return True
+        return _accepts_model_request_context_return(value, seen_aliases | {id(alias)})
+    return is_union_origin(get_origin(annotation)) and any(
+        _accepts_model_request_context_return(arg, seen_aliases) for arg in get_args(annotation)
+    )
 
 
 def _declaration(
