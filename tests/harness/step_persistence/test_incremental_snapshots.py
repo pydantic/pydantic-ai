@@ -1046,6 +1046,28 @@ class TestCompactSnapshotDeltas:
         await _assert_reads_match(full, incremental.mirror)
         assert await full.compact_snapshot_deltas() == 0
 
+    async def test_the_newest_complete_snapshot_stays_whole_behind_an_interrupted_one(self, tmp_path: Path) -> None:
+        incremental = _mirrored(tmp_path / 'incremental.db')
+        await _run(incremental, steps=6)
+        saved = await _saved(incremental)
+        # A run interrupted after its last complete step, so its newest snapshot isn't its newest `complete` one.
+        interrupted = ContinuableSnapshot(
+            run_id='r1',
+            step_index=saved[-1].step_index + 1,
+            messages=[*saved[-1].messages, ModelRequest(parts=[UserPromptPart(content='and then?')])],
+            state='interrupted',
+        )
+
+        full_db = tmp_path / 'full.db'
+        full = await _full(full_db, [*saved, interrupted])
+        assert await full.compact_snapshot_deltas()
+
+        newest = _newest_seqs(full_db)
+        assert len(newest) == 2
+        # A build that predates deltas reads the newest `complete` snapshot through `latest_snapshot`: it stays whole.
+        assert all(_whole_snapshots(full_db)[seq] for seq in newest)
+        await _assert_reads_match(full, await _whole([*saved, interrupted]))
+
     async def test_a_run_with_an_empty_id_is_rewritten(self, tmp_path: Path) -> None:
         incremental = _mirrored(tmp_path / 'incremental.db')
         await _run(incremental, steps=4)
