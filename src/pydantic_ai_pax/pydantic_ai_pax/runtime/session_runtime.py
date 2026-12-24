@@ -1698,6 +1698,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             *permissions,
             self._question_status,
             self._footer_activity,
+            self.loader.prompt_plugins(),
             NON_STRICT_SCHEMAS,
         )
         if self.session.delegations is not None:

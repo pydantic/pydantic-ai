@@ -1417,10 +1417,12 @@ session's change) is bound as an [on-demand
 capability](https://pydantic.dev/docs/ai/capabilities/on-demand/) group, `plugin_<name>`, that Pax
 loads from code on the next prompt: its instructions are appended to the conversation. On
 `--resume`, Pax restores the group from the saved load or, even before the next prompt, from the
-conversation's plugin modes in the same settings database. If a plugin was enabled elsewhere while
-this conversation was closed, Pax has no record of its load here. Resuming can then add its
-instructions to the standing prompt and change the cached prefix. The same applies to a fork whose
-history ends before the load. Reloading it appends what changed; disabling it appends a withdrawal
+conversation's plugin modes in the same settings database. Each request also saves, in its
+message's metadata, which plugins its instructions were built with. A plugin enabled elsewhere while
+this conversation was closed isn't among them, so resuming appends it too, as does a fork whose
+history ends before the load. A history that saved none, from Pax 1.0.0 or earlier or compacted down
+to a summary, takes every plugin loaded at its next request into the instructions, which can change
+the cached prefix once. Reloading it appends what changed; disabling it appends a withdrawal
 note, which doesn't remove the earlier text from the history. Only a capability that contributes
 instructions alone joins the group; one returned as a function, deferred itself, with tools,
 declaring a class authority below operator, or overriding any hook stays bound as before, since a
