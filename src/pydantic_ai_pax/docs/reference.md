@@ -446,7 +446,8 @@ full authority. Your personal agent folders are yours either way.
 Pax uses the session folder, not the sandbox workspace, to set the maximum authority
 for project MCP servers, even in a `/workspace` conversation. The same cap applies to
 `.mcp.json` and `.pax/mcp_servers.json` (including the `.clai` fallback) from the
-session folder up to the repository root. If you haven't
+session folder up to the repository root, or in the session folder alone outside a Git
+repository. If you haven't
 trusted the session folder, the server's authority is `'none'`,
 even if you accepted it with `/mcp trust accept` and its `authority` setting asks for more,
 and the model calls its tools through one gate tool, with the server's tools as a catalog sent as data.
@@ -791,7 +792,8 @@ directory and each parent, stopping at the first directory that contains
 `.git`, and uses the nearest file it finds. When both `.pax/settings.json` and
 `.clai/settings.json` exist in the same folder, `.pax/settings.json` wins and
 `.clai/settings.json` is ignored rather than merged. Nothing is loaded from above the
-repository.
+repository. Outside a Git repository, only the launch directory is checked, so a file in a
+parent folder such as your home directory doesn't apply.
 
 ```json
 {

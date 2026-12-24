@@ -278,8 +278,8 @@ async def scope_authority(directory: Path) -> Authority:
     """The most `authority` folder trust gives the files in `directory` during the running session's run.
 
     In the session's trust scope, `'operator'`: the session's own decision is what `workspace_authority` gives. In
-    another scope, such as a folder above a session outside a Git repository, the decision you made for that folder,
-    and `'none'` without one. `'operator'` outside a session's run, and for a host that decides trust itself.
+    another scope, the decision you made for that folder, and `'none'` without one. `'operator'` outside a session's
+    run, and for a host that decides trust itself.
     """
     if (folder := _FOLDER_AUTHORITY.get()) is None or folder.trust is None:
         return 'operator'
