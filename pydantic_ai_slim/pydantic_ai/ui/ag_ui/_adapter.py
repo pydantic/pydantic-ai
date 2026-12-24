@@ -613,8 +613,9 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
         """Strip untrusted client parts, refusing a `resume` that leaves a pending tool call without a result.
 
         With a client-held history and a non-empty `resume`, a pending tool call that no result answers
-        is a `UserError` (a `RUN_ERROR` on the stream) rather than a stripped dangling tail, since the
-        AG-UI spec requires a `resume` to address every pending tool call. The check runs here because
+        is a `UserError` (a `RUN_ERROR` on the stream) rather than a stripped dangling tail: the AG-UI
+        spec requires a `resume` to address every open interrupt, and this adapter applies the same rule
+        to a deferred call still awaiting its result. The check runs here because
         this is where the run's final `deferred_tool_results` are known, alongside the messages: an
         application-supplied result answers its call, a tool message answers its call by making it no
         longer pending, and a frontend tool's call (answered by a tool message, not an interrupt) stays
