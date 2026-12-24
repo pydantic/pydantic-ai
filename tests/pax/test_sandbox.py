@@ -2818,7 +2818,7 @@ class TestKubernetes:
     def test_missing(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv('PAX_KUBERNETES_WARM_POOL', raising=False)
         monkeypatch.delenv('CLAI_KUBERNETES_WARM_POOL', raising=False)
-        monkeypatch.setattr(kubernetes_provider.shutil, 'which', installed)
+        monkeypatch.setattr(kubernetes_provider, 'absolute_program', installed)
         provider = kubernetes_provider.KubernetesProvider()
         assert provider.missing() == (
             'Add the agent-sandbox warm pool to claim sandboxes from in /keys as PAX_KUBERNETES_WARM_POOL, '
@@ -2830,7 +2830,7 @@ class TestKubernetes:
         monkeypatch.delenv('CLAI_KUBERNETES_WARM_POOL', raising=False)
         monkeypatch.setenv('PAX_KUBERNETES_WARM_POOL', 'pool')
         assert provider.missing() is None
-        monkeypatch.setattr(kubernetes_provider.shutil, 'which', not_installed)
+        monkeypatch.setattr(kubernetes_provider, 'absolute_program', not_installed)
         assert provider.missing() == 'Install kubectl: Pax reaches the sandbox pods through kubectl port-forward.'
         monkeypatch.setattr(base_provider, 'find_spec', not_installed)
         assert provider.missing() == (
@@ -2851,7 +2851,7 @@ class TestKubernetes:
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, platform: str, filename: str, refused: bool
     ) -> None:
         """Windows would start it instead of the `kubectl` on `PATH`, and the SDK takes no path to `kubectl`."""
-        monkeypatch.setattr(kubernetes_provider.shutil, 'which', installed)
+        monkeypatch.setattr(kubernetes_provider, 'absolute_program', installed)
         monkeypatch.setattr(kubernetes_provider, 'sys', SimpleNamespace(platform=platform))
         monkeypatch.setenv('PAX_KUBERNETES_WARM_POOL', 'pool')
         monkeypatch.chdir(tmp_path)
@@ -2862,6 +2862,20 @@ class TestKubernetes:
         )
         # On the event loop, where `/workspace` asks.
         assert kubernetes_provider.KubernetesProvider().missing() == (message if refused else None)
+
+    def test_kubectl_in_relative_path_entry_is_ignored(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        monkeypatch.setenv('PAX_KUBERNETES_WARM_POOL', 'pool')
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv('PATH', '.')
+        (tmp_path / 'kubectl.exe').write_text('')
+        (tmp_path / 'kubectl').write_text('')
+        monkeypatch.setattr(kubernetes_provider, 'sys', SimpleNamespace(platform='linux'))
+        assert (
+            kubernetes_provider.KubernetesProvider().missing()
+            == 'Install kubectl: Pax reaches the sandbox pods through kubectl port-forward.'
+        )
 
     async def test_create_reopen_delete(self, fake_cluster: 'FakeCluster', monkeypatch: pytest.MonkeyPatch) -> None:
         fake_cluster.pools.add('pax-pool')

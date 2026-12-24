@@ -790,9 +790,21 @@ def test_what_this_machine_lacks(
     def fake_which(name: str) -> str | None:
         return which if name == 'bwrap' else None
 
-    monkeypatch.setattr(bubblewrap.shutil, 'which', fake_which)
+    monkeypatch.setattr(bubblewrap, 'absolute_program', fake_which)
     assert bubblewrap.bubblewrap_missing() == missing
     assert bubblewrap.bubblewrap_unsupported() == (None if platform == 'linux' else missing)
+
+
+def test_bwrap_in_relative_path_entry_is_ignored(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(bubblewrap.sys, 'platform', 'linux')
+    fake = tmp_path / 'bwrap'
+    fake.write_text('#!/bin/sh\n', encoding='utf-8')
+    fake.chmod(fake.stat().st_mode | stat.S_IXUSR)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv('PATH', '.')
+    assert bubblewrap.bubblewrap_missing() == (
+        'Bubblewrap needs the bwrap command: install the bubblewrap package, such as with apt install bubblewrap.'
+    )
 
 
 def sandbox_loader(store: SettingsStore, commands: Commands, folder: Path) -> PluginLoader[None]:
