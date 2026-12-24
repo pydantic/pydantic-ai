@@ -11,6 +11,7 @@ from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai_harness.dynamic_workflow import DynamicWorkflow, WorkflowCall
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.harness.sub_agents._sent import sent_texts
 
 SCRIPT = "import asyncio\nawait asyncio.gather(summarize(task='alpha'), summarize(task='beta'))"
@@ -63,7 +64,7 @@ def summarize_model(
             alpha_started.set()
         if must_overlap:
             other = beta_done if task == 'alpha' else alpha_started
-            await asyncio.wait_for(other.wait(), timeout=5)
+            await asyncio.wait_for(other.wait(), timeout=READINESS_WAIT_TIMEOUT)
         return ModelResponse(parts=[ToolCallPart('noop')])
 
     return FunctionModel(summarize)
