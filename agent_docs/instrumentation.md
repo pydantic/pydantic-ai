@@ -50,7 +50,7 @@ Each rule names its source. A PR that changes one changes documented behavior an
 
 ### Errors and control flow
 
-- Deferrals, approvals, skips, `RetryModelRequest` and a durable engine's suspension (an error in its `control_flow_error_types`) are control flow, not errors: the span status stays unset (#4661 from version 5; `pydantic_ai.control_flow` on `ctx.instrumentation` spans, #13150; #18786 at every version, on the tool, agent-run, model-request and `ctx.instrumentation` spans). `ModelRetry` and `ToolFailed` are errors. Except in the cases tracked in #19624 (AWS Lambda streamed teardown) and #19701 (a nested run with no durability capability of its own).
+- Deferrals, approvals, skips, `RetryModelRequest` and a durable engine's suspension (an error in its `control_flow_error_types`) are control flow, not errors: the span status stays unset (#4661 from version 5; `pydantic_ai.control_flow` on `ctx.instrumentation` spans, #13150; #18786 at every version, on the tool, agent-run, model-request and `ctx.instrumentation` spans, except #19624 (AWS Lambda streamed teardown) and #19701 (a nested run without its own durability capability)). `ModelRetry` and `ToolFailed` are errors.
 - Validation failures are observe-only: the validation span opens only after every other capability declined to recover, the same error is re-raised, and a recovered validation emits no span (#6601).
 - A failed `FallbackModel` request's span names the model that failed, not the `fallback:` wrapper (#7018).
 
