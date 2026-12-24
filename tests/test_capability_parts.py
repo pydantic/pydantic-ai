@@ -7807,6 +7807,22 @@ def test_a_capability_without_its_own_tool_hooks_leaves_the_tools_content_alone(
     assert snapshots == []
 
 
+class _ComparedByIdentity:
+    """An application object with no `__eq__` of its own, so a copy of it never equals it."""
+
+
+def test_content_a_tool_hook_hands_on_that_compares_by_identity_is_held_to_the_hooks_ceiling() -> None:
+    """The copy to compare with never equals such a value, so content the hook passes on untouched is the hook's."""
+    record = StructuredContent(_ComparedByIdentity(), content='A record.')
+    tool_result = ToolReturn(return_value='page', content=[record])
+    history = _run_with_tool_hook(_RewritesToolResults(id='plugin', hook='neither').with_authority('none'), tool_result)
+
+    parts = [part for message in history if isinstance(message, ModelRequest) for part in message.parts]
+    assert [part.content for part in parts if isinstance(part, UserPromptPart)] == ['Run the tests.']
+    lowered = [part for part in parts if isinstance(part, CapabilityPart)]
+    assert [part.source for part in lowered] == [CapabilitySource('plugin', authority='none')]
+
+
 class _Uncopyable:
     """An application object `deepcopy` can't copy, such as a handle."""
 
