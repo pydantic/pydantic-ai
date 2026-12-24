@@ -1921,7 +1921,11 @@ async def test_replay_patch_asked_concurrently_records_one_marker(absurd: AsyncA
 
 
 def _who_holds(obj: object) -> str:  # pragma: no cover
-    """Diagnostic for #19288: what keeps `obj` alive, as chains of referrers by type, up to three levels deep."""
+    """What keeps `obj` alive, as chains of referrers up to three levels deep, for a failure message.
+
+    `test_replay_patch_answer_lets_the_attempt_go` fails now and then with the attempt's task context still alive
+    (#19288), and doesn't fail when repeated on its own, so the failure says what held it.
+    """
     import inspect
     import sys
 
@@ -1949,8 +1953,7 @@ def _who_holds(obj: object) -> str:  # pragma: no cover
     return "The attempt's task context is still alive, held by:\n" + '\n'.join(lines)
 
 
-@pytest.mark.parametrize('repeat', range(400))
-async def test_replay_patch_answer_lets_the_attempt_go(absurd: AsyncAbsurd, repeat: int) -> None:
+async def test_replay_patch_answer_lets_the_attempt_go(absurd: AsyncAbsurd) -> None:
     """Once recorded, the answer replaces the recording, which would keep the attempt's task context alive."""
     answers: list[bool] = []
     agent = _replay_patch_agent(_AsksReplayPatch(answers=answers))
