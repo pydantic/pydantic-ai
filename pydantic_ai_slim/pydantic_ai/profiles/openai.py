@@ -9,6 +9,7 @@ from .._json_schema import (
     InlineDefsJsonSchemaTransformer,
     JsonSchema,
     JsonSchemaTransformer,
+    definition_key as _definition_key,
     inline_objects,
     resolve_json_pointer,
     split_definitions,
@@ -135,6 +136,14 @@ _GPT_5_PRO_EFFORTS: frozenset[OpenAIReasoningEffort] = frozenset(('medium', 'hig
 
 _GPT_6_2_MODEL_PREFIXES = ('gpt-6.2-sol', 'gpt-6.2-astra')
 
+_GPT_6_3_MODEL_PREFIXES = ('gpt-6.3-astra',)
+
+_RESPONSES_AUDIO_INPUT_MODEL_PREFIXES = ('gpt-6.3-astra',)
+"""The models live-verified to take `input_audio` on Responses, kept apart from the family's other facts."""
+
+_INSTRUCTIONS_AFTER_INPUT_MODEL_PREFIXES = (*_GPT_6_2_MODEL_PREFIXES, *_GPT_6_3_MODEL_PREFIXES)
+"""The models that put the top-level `instructions` after `input`, outside the cached prefix."""
+
 _GPT_6_MODEL_PREFIXES = (
     'gpt-6-astra',
     'gpt-6-sol',
@@ -142,6 +151,7 @@ _GPT_6_MODEL_PREFIXES = (
     'gpt-6.1-sol',
     'gpt-6.1-terra',
     *_GPT_6_2_MODEL_PREFIXES,
+    *_GPT_6_3_MODEL_PREFIXES,
 )
 
 _GPT_6_ALWAYS_ON_REASONING = _ReasoningSupport(
@@ -152,6 +162,15 @@ _GPT_6_ALWAYS_ON_REASONING = _ReasoningSupport(
     efforts=frozenset(('low', 'medium', 'high', 'xhigh', 'max')),
 )
 """The GPT-6 models that always reason, at efforts `low` through `max`: they reject `effort='none'` and `'minimal'`."""
+
+_GPT_6_3_ASTRA_REASONING = _ReasoningSupport(
+    enabled_by_default=True,
+    can_be_disabled=False,
+    supports_mode=False,
+    supports_context=True,
+    efforts=frozenset(('low', 'medium', 'high', 'xhigh', 'max')),
+)
+"""GPT-6.3 Astra reasons like GPT-6.2 Astra but rejects `reasoning.mode` (live-verified 2026-12-11)."""
 
 _REASONING_SUPPORT_BY_PREFIX: dict[str, _ReasoningSupport] = {
     # GPT-6 Astra reasons by default and does not accept `effort='none'` (its guide migrates
@@ -165,6 +184,9 @@ _REASONING_SUPPORT_BY_PREFIX: dict[str, _ReasoningSupport] = {
     # https://developers.openai.com/api/docs/guides/latest-model
     'gpt-6.2-sol': _GPT_6_ALWAYS_ON_REASONING,
     'gpt-6.2-astra': _GPT_6_ALWAYS_ON_REASONING,
+    # GPT-6.3 Astra drops `reasoning.mode` ("doesn't support Pro mode"); the rest follows GPT-6.2 Astra.
+    # https://developers.openai.com/api/docs/guides/latest-model/gpt-6.3-astra
+    'gpt-6.3-astra': _GPT_6_3_ASTRA_REASONING,
     # GPT-6.1 Terra, GPT-6 Sol and Luna retain GPT-5.6's default medium reasoning and accept `effort='none'`.
     # https://developers.openai.com/api/docs/guides/latest-model
     'gpt-6.1-terra': _ReasoningSupport(
@@ -346,7 +368,8 @@ class OpenAIModelProfile(ModelProfile, total=False):
     OpenAI itself and most compatible providers accept multiple system messages, so this defaults to `True`.
     Set to `False` for strict OpenAI-compatible backends (e.g. some LiteLLM/vLLM deployments) that require
     exactly one initial system message; consecutive system messages at the start will be merged into one
-    (joined with two newlines) before being sent."""
+    (joined with two newlines) before being sent, and `OpenAIChatModel` sets `supports_inline_system_prompts` to
+    `False` (unless the profile passed in sets it) so no system message is sent mid-conversation."""
 
     openai_chat_streaming_requires_finish_reason: bool
     """Whether a streamed Chat Completions response must include a non-null `finish_reason`. Default: `False`.
@@ -482,7 +505,8 @@ class OpenAIModelProfile(ModelProfile, total=False):
     included, with reasoning on, before anything is sent: the API rejects the combination with a 400 pointing at
     `/v1/responses` or `reasoning_effort='none'`. `OpenAIProvider` enables it for the GPT-5.4, GPT-5.6 and GPT-6
     families (verified live on gpt-5.4, gpt-5.4-mini, gpt-5.4-nano, gpt-5.6, gpt-5.6-sol, gpt-5.6-luna,
-    gpt-5.6-terra, gpt-6-luna, gpt-6-sol, gpt-6.1-terra, gpt-6-astra, gpt-6.1-sol, gpt-6.2-sol and gpt-6.2-astra).
+    gpt-5.6-terra, gpt-6-luna, gpt-6-sol, gpt-6.1-terra, gpt-6-astra, gpt-6.1-sol, gpt-6.2-sol, gpt-6.2-astra and
+    gpt-6.3-astra).
     GPT-5.4 reasons only when asked, so its tool requests are rejected only with reasoning turned on.
     `openai_model_profile` leaves it off, because the restriction is unverified on the OpenAI-compatible endpoints
     that share that profile.
@@ -531,7 +555,7 @@ class OpenAIModelProfile(ModelProfile, total=False):
     openai_responses_supports_reasoning_mode: bool
     """Whether the Responses API supports `reasoning.mode` (`'standard' | 'pro'`) for this model. Default: `False`.
 
-    Currently only supported by the GPT-5.6 family."""
+    Supported by the GPT-5.6 and GPT-6 families, except `gpt-6.3-astra`."""
 
     openai_responses_supports_reasoning_context: bool
     """Whether the Responses API accepts `reasoning.context='all_turns'` for this model. Default: `False`.
@@ -642,12 +666,13 @@ class OpenAIModelProfile(ModelProfile, total=False):
     in the top-level `instructions` field, and with
     [`openai_cache_instructions`][pydantic_ai.models.openai.OpenAIResponsesModelSettings.openai_cache_instructions]
     too. All of them stay there on a request that sets a concrete `openai_previous_response_id` or
-    `openai_conversation_id`, continues a compacted history, has a dynamic system prompt, or uses the `'user'` system
-    prompt role. With `openai_previous_response_id='auto'` (which `openai_transport='websocket'` sets by default), they
+    `openai_conversation_id`, continues a provider's compaction, has a dynamic system prompt, or uses the `'user'`
+    system prompt role. With `openai_previous_response_id='auto'` (which `openai_transport='websocket'` sets by default), they
     lead the input when the chain starts or resends the history, and are left out while it continues: each response's
     history digest records them, so a request with different ones resends the history.
 
-    Set by `OpenAIProvider` for `gpt-6.2-sol` and `gpt-6.2-astra`, which put the top-level `instructions` after
+    Set by `OpenAIProvider` for `gpt-6.2-sol`, `gpt-6.2-astra` and `gpt-6.3-astra`, and by `AzureProvider` for the
+    first two (matched against the deployment name), which put the top-level `instructions` after
     `input` and bill them at the uncached rate on every request:
     https://developers.openai.com/api/docs/guides/prompt-caching#how-prefix-matching-works.
     """
@@ -672,6 +697,14 @@ class OpenAIModelProfile(ModelProfile, total=False):
     [`openai_prompt_cache_diagnostics`][pydantic_ai.models.openai.OpenAIResponsesModelSettings.openai_prompt_cache_diagnostics]
     setting is `False`. Set by `OpenAIProvider` for GPT-5.6 and later models; OpenAI-compatible Responses
     endpoints may reject the field (OpenRouter does), so it stays off for them.
+    """
+
+    openai_responses_supports_audio_input: bool
+    """Whether the model takes audio files as `input_audio` on the Responses API. Default: `False`.
+
+    `OpenAIResponsesModel` takes it as its default for `supports_audio_file_input`, which the profile shares with
+    Chat Completions and a user's `profile=` can still set. Set by `OpenAIProvider` for `gpt-6.3-astra`.
+    https://developers.openai.com/api/docs/guides/audio-understanding
     """
 
     openai_responses_supports_websocket: bool
@@ -714,6 +747,32 @@ class OpenAIModelProfile(ModelProfile, total=False):
     When `True`, `store=false` is sent even when no `openai_store` setting is given (the field cannot be
     omitted), and an explicit `openai_store=True` setting is silently overridden, consistent with how
     other backend-rejected settings are dropped.
+    """
+
+    openai_responses_rejects_cut_off_reasoning: bool
+    """Whether the Responses API rejects a reasoning item whose stream was cut off before the item finished.
+    Default: `False`.
+
+    When enabled, `OpenAIResponsesModel` sends the part of the reasoning summary it received as text in the model's
+    thinking tags instead of as a reasoning item, unless storage is off for the request, or the response was created
+    in background mode or over a WebSocket. In testing, OpenAI answered a request that sent such an item from a
+    response that was created with storage on (the default) with a 404 (`Item with id 'rs_…' not found`), and accepted
+    it from a response created with `openai_store=False`. `OpenAIProvider` enables it, and `OpenAIResponsesModel` turns
+    it off for an Azure OpenAI client. `openai_model_profile` leaves it off, because the behavior is unverified on the
+    OpenAI-compatible endpoints that share that profile. `OpenAIProvider(base_url=...)` keeps the flag, as a proxy to
+    OpenAI should; for another server that accepts the item, pass
+    `profile=OpenAIModelProfile(openai_responses_rejects_cut_off_reasoning=False)`."""
+
+    openai_responses_background_items_expire: bool
+    """Whether the API deletes a background response's stored items soon after it completes.
+    Default: `False`.
+
+    When enabled, `OpenAIResponsesModel` keeps a background response's empty reasoning item,
+    sends it back by its ID for 5 minutes after the response completed, and after that sends
+    the response without item IDs. `OpenAIProvider` enables it, and it is off for an Azure
+    client. Turning it off drops the empty reasoning item and always sends the response's
+    other items by their IDs, which OpenAI rejects, so only do that for another server that
+    accepts it: `profile=OpenAIModelProfile(openai_responses_background_items_expire=False)`.
     """
 
     openai_supports_input_token_counting: bool
@@ -796,7 +855,6 @@ def openai_model_profile(model_name: str) -> ModelProfile:
         supports_json_schema_output=True,
         supports_json_object_output=True,
         supports_image_output=supports_image_output,
-        supports_inline_system_prompts=True,
         supports_thinking=reasoning.supported,
         thinking_always_enabled=reasoning.always_enabled,
         openai_system_prompt_role=openai_system_prompt_role,
@@ -822,20 +880,31 @@ def openai_model_profile(model_name: str) -> ModelProfile:
         # gpt-oss gives a mid-conversation `system` message little more weight than the user's own words: on hosts
         # that pass one through as a native system turn, a user message written to look like an application frame
         # can override the application's rule, while `<system>` blocks in a user turn hold on every host measured.
-        # That's a fact about the model, not OpenAI's API (which the `True` above describes), so gpt-oss gets the
-        # blocks whatever the host offers. A provider whose route measures otherwise sets the flag in its own
+        # That's a fact about the model, not the host, so gpt-oss gets the blocks even from a provider that turns the
+        # native role on for OpenAI's other models. A provider whose route measures otherwise sets the flag in its own
         # `model_profile`, which merges after this one.
         profile['supports_inline_system_prompts'] = False
         # gpt-oss keeps to its system prompt more reliably once told what the `<system>` blocks mean, so it gets the
         # announcement from the first request (see the field's docstring). Here rather than in
         # `harmony_model_profile`, which builds on this one, because not every host of gpt-oss uses that.
         profile['default_framing_announcement'] = 'always'
+        # The announcement is a system message of its own ahead of the instructions, and OpenAI's reference gpt-oss
+        # chat template keeps only the first system message as the developer message and drops any other, so the
+        # instructions would be lost: merge the leading system messages into one, as `VLLMProvider` does.
+        # https://huggingface.co/openai/gpt-oss-120b/raw/main/chat_template.jinja
+        profile['openai_chat_supports_multiple_system_messages'] = False
     elif model_name.startswith('gpt-'):
         # OpenAI's own GPT models, not other models served through an OpenAI-compatible API (see the fields' docstrings).
         profile['delegates_unprompted'] = True
         profile['reinterprets_malformed_inputs'] = True
         profile['omits_handoff_evidence'] = True
         profile['ignores_stated_runtime_constraints'] = True
+        if model_name.startswith('gpt-6.1-sol'):
+            # With its native mid-conversation system role, GPT-6.1 Sol lost a request-scoped reminder once it called
+            # a tool. With sealed `<system>` blocks it kept it, and measured the same on every other cell (see
+            # `needs_sealed_system_blocks`).
+            profile['supports_inline_system_prompts'] = False
+            profile['needs_sealed_system_blocks'] = True
     return profile
 
 
@@ -1044,7 +1113,7 @@ class OpenAIJsonSchemaTransformer(JsonSchemaTransformer):
         super().__init__(schema, strict=strict)
         self.root_ref = schema.get('$ref')
         if self.root_ref is not None:
-            root_key = re.sub(r'^#/\$defs/', '', self.root_ref).replace('~1', '/').replace('~0', '~')
+            root_key = _definition_key(self.root_ref, self.defs)
             root_schema = self.defs.get(root_key)
             if isinstance(root_schema, bool):
                 if not root_schema:
@@ -1068,7 +1137,7 @@ class OpenAIJsonSchemaTransformer(JsonSchemaTransformer):
         # Because the following should never change the semantics of the schema we apply it unconditionally.
         if self.root_ref is not None:
             result.pop('$ref', None)  # We replace references to the self.root_ref with just '#' in the transform method
-            root_key = re.sub(r'^#/\$defs/', '', self.root_ref).replace('~1', '/').replace('~0', '~')
+            root_key = _definition_key(self.root_ref, self.defs)
             root_schema = self.defs.get(root_key)
             assert not isinstance(root_schema, bool)
             result.update(root_schema or {})
@@ -1209,7 +1278,7 @@ class _GptOssInlineDefsJsonSchemaTransformer(InlineDefsJsonSchemaTransformer):
 
     def walk(self) -> JsonSchema:
         inlined = super().walk()
-        if any(resolve_json_pointer(inlined, ref) is None for ref in _refs(inlined)):
+        if any(resolve_json_pointer(inlined, ref, as_written=True) is None for ref in _refs(inlined)):
             return self.schema
         return inlined
 

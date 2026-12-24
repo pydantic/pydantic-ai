@@ -98,6 +98,24 @@ class LenientChatCompletionMessage(chat.ChatCompletionMessage):
     def _join_content_parts(cls, value: object) -> object:
         return split_content_parts(value)[0]
 
+    @field_validator('tool_calls', mode='before')
+    @classmethod
+    def _default_tool_call_type(cls, value: object) -> object:
+        """Read a tool call that carries a `function` but leaves out its required `type` as a function call.
+
+        Some OpenAI-compatible servers leave `type` out. The SDK doesn't validate the response, so the `model_dump` that
+        feeds this reads the missing `type` as `None`. It also dumps a `custom` call with `function: None`, so the
+        value decides, not the key.
+        """
+        if not isinstance(value, list):
+            return value
+        return [
+            {**tool_call, 'type': 'function'}
+            if _utils.is_str_dict(tool_call) and tool_call.get('type') is None and tool_call.get('function') is not None
+            else tool_call
+            for tool_call in cast(list[object], value)
+        ]
+
 
 class LenientChatCompletionChoice(chat_completion.Choice):
     finish_reason: Annotated[str, Field(min_length=1)]  # type: ignore[reportIncompatibleVariableOverride]
@@ -108,7 +126,20 @@ class LenientChatCompletionChoice(chat_completion.Choice):
 
 
 class LenientChatCompletion(chat.ChatCompletion):
-    """Relaxes validation on fields that OpenAI-compatible providers may return non-standard values for."""
+    """A `ChatCompletion` that tolerates the deviations OpenAI-compatible servers are known to send.
+
+    [`OpenAIChatModel`][pydantic_ai.models.openai.OpenAIChatModel] validates non-streamed responses with it, and
+    [`OpenAIChatModel.validate_completion`][pydantic_ai.models.openai.OpenAIChatModel.validate_completion] returns it.
+    It accepts:
+
+    - any non-empty string as a choice's `finish_reason`
+    - `content` given as a list of parts instead of a string, whose text parts are joined
+    - any string as `service_tier`
+    - non-string values in `metadata`
+
+    Anything else that doesn't match the OpenAI schema still fails validation; a subclass of `OpenAIChatModel` can repair
+    such a payload in `validate_completion` first.
+    """
 
     model_config = {'title': 'ChatCompletion'}
 
@@ -122,7 +153,13 @@ class LenientChatCompletion(chat.ChatCompletion):
 
 
 class LenientChatCompletionChunk(ChatCompletionChunk):
-    """Relaxes strict Literal validation on fields that OpenAI-compatible providers may return non-standard values for."""
+    """A `ChatCompletionChunk` that tolerates the deviations OpenAI-compatible servers are known to send.
+
+    It accepts any string as `service_tier`. The OpenAI SDK builds the chunks of a streamed response without
+    validating them; a subclass of
+    [`OpenAIStreamedResponse`][pydantic_ai.models.openai.OpenAIStreamedResponse] can repair them in
+    [`validate_chunks`][pydantic_ai.models.openai.OpenAIStreamedResponse.validate_chunks].
+    """
 
     model_config = {'title': 'ChatCompletionChunk'}
 

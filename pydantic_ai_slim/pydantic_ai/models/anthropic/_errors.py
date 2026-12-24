@@ -150,10 +150,15 @@ def map_api_errors(model_name: str, model_id_namespace: str = 'anthropic') -> Ge
             ) from e
         raise _model_errors.connection_error(model_name, e.message, e, timeout=isinstance(e, APITimeoutError)) from e
     except httpx2.TransportError as e:
-        # `anthropic` wraps transport failures in `APIConnectionError` only until the response starts; one that breaks
-        # off a stream mid-way surfaces as the raw `httpx2` error.
+        # Before 2.17.0, `anthropic` wraps transport failures in `APIConnectionError` only until the response starts, so
+        # one that breaks off a stream mid-way surfaces as the raw `httpx2` error. From 2.17.0 it wraps that one too (a
+        # timeout as `APITimeoutError`), and the `APIConnectionError` branch above handles it.
         timeout = isinstance(e, httpx2.TimeoutException)
         raise _model_errors.connection_error(model_name, transport_error_message(e), e, timeout=timeout) from e
+    except _model_errors.aws_credential_retrieval_errors() as e:
+        # `AsyncAnthropicBedrock` and `AsyncAnthropicBedrockMantle` sign requests with botocore, which refreshes expired
+        # temporary credentials as it signs and raises a failed refresh as it is.
+        raise _model_errors.bedrock_credential_error(model_name, e) from e
 
 
 def api_error(
@@ -173,6 +178,13 @@ def api_error(
     error_code = details.get('error_code') if _utils.is_str_dict(details) else None
     category = error_category(error_type, error_message, error_code)
     provider_error_type = error_type if isinstance(error_type, str) else None
+    provider_error_code = None
+    if status_code < 400 and (bedrock_status := _bedrock_stream_exception_status(provider_error_type)):
+        # Bedrock (`AsyncAnthropicBedrock`) reports a failure inside the stream as an AWS exception event, which the SDK
+        # raises as an `error` event whose `type` is the AWS code. It gets the status Bedrock documents for it and the
+        # category of the code, as in `BedrockConverseModel`.
+        status_code, provider_error_code = bedrock_status, provider_error_type
+        category = _model_errors.bedrock_code_category(provider_error_code, error_message)
     if status_code < 400:
         # An `error` event inside a stream whose type has no known status.
         return (category or ModelAPIError)(
@@ -183,7 +195,6 @@ def api_error(
         suggested_model_id = _suggest_known_model_id_from_provider_error(model_id_namespace, model_name)
     reported = reported_error_body(body)
     reported_message = reported.get('message') if _utils.is_str_dict(reported) else None
-    provider_error_code = None
     if category is None and headers and (amzn_error_type := headers.get('x-amzn-errortype')):
         # Bedrock (`AsyncAnthropicBedrock`) reports the error's code in this header, as `Code:namespace`, and
         # only a `message` in the body, so it's classified the way `BedrockConverseModel` classifies the code.
@@ -204,6 +215,11 @@ def api_error(
         provider_error_type=provider_error_type,
         in_stream=in_stream,
     )
+
+
+def _bedrock_stream_exception_status(error_type: str | None) -> int | None:
+    """The status Bedrock documents for a stream `error` event whose `type` is one of its exception codes, if it is."""
+    return _model_errors.BEDROCK_STREAM_EXCEPTION_STATUS_CODES.get((error_type or '').lower())
 
 
 def error_category(

@@ -6,6 +6,9 @@ re-imports it: keep its imports to the standard library.
 
 from __future__ import annotations
 
+import sys
+import typing
+from collections.abc import Iterator
 from pathlib import Path
 
 
@@ -20,3 +23,26 @@ def temporal_dev_server_cache_dir() -> str:
     path = Path.home() / '.cache' / 'temporal-dev-server'
     path.mkdir(parents=True, exist_ok=True)
     return str(path)
+
+
+def release_workflow_references() -> Iterator[None]:
+    """Fixture body that lets a Temporal test's objects be collected in its own teardown.
+
+    The workflow sandbox re-imports a test module for each workflow run, and `typing`'s caches and the child-workflow
+    classes that `TemporalDurability` writes to its module globals keep those copies alive past the test. Anything
+    still alive then is frozen by `tests/gc_isolation.py`, and a frozen reference cycle is never collected during the
+    session, which runs a full session out of memory.
+    """
+    # Not imported here. Temporal test modules import durability at collection, so it is loaded before any setup.
+    backend = sys.modules.get('pydantic_ai.durable_exec.temporal._operation_backend')
+    registry = vars(backend) if backend else {}
+    registered = dict(registry)
+    yield
+    # CPython's private list of `typing` cache-clearing hooks: no public API clears them. Reading it directly makes a
+    # Python release that drops it fail here instead of retaining memory again.
+    for clear in typing._cleanups:  # pyright: ignore[reportAttributeAccessIssue,reportUnknownMemberType,reportUnknownVariableType]
+        clear()
+    # A sandboxed re-import overwrites the entries made when the test module was first imported.
+    registry.update(registered)
+    for name in registry.keys() - registered.keys():
+        del registry[name]

@@ -44,7 +44,7 @@ from typing import TYPE_CHECKING, Any, TypeVar
 
 import anyio
 
-from .._utils import is_str_dict, now_utc
+from .._utils import aclose_if_supported, is_str_dict, now_utc
 from ..exceptions import ModelRequestTimeout
 from ..messages import ModelMessage, ModelResponse
 from ..settings import ModelSettings
@@ -123,14 +123,17 @@ class RequestDeadline:
     async def iterate(self, iterator: AsyncIterator[_T]) -> AsyncIterator[_T]:
         """Pull from `iterator` under the deadline, one item at a time, and the first under the first-event one too."""
         deadline = self
-        while True:
-            with deadline.enforce():
-                try:
-                    item = await anext(iterator)
-                except StopAsyncIteration:
-                    return
-            deadline = deadline.after_first_event()
-            yield item
+        try:
+            while True:
+                with deadline.enforce():
+                    try:
+                        item = await anext(iterator)
+                    except StopAsyncIteration:
+                        return
+                deadline = deadline.after_first_event()
+                yield item
+        finally:
+            await aclose_if_supported(iterator)
 
 
 def _expires_at(deadline: float) -> str:
@@ -227,10 +230,17 @@ async def open_request_stream(
 
     They start when the stream is opened, not when this is called, and cover opening the stream and each pull of its
     next event.
+
+    Leaving it closes the stream's events, before its connection: an `async for` its consumer broke out of doesn't
+    close them, and would leave them to the garbage collector.
     """
     stream = model.request_stream(messages, model_settings, model_request_parameters)
     async with stream_under_deadline(start_request_deadline(model, model_settings, stream=True), stream) as response:
-        yield response
+        try:
+            yield response
+        finally:
+            if (events := response._event_iterator) is not None:  # pyright: ignore[reportPrivateUsage]
+                await aclose_if_supported(events)
 
 
 @asynccontextmanager

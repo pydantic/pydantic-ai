@@ -5,8 +5,11 @@ import io
 import threading
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from pathlib import Path
+from typing import Any, Literal, cast
 
 import anyio
+import httpx
+import httpx2
 import pytest
 from fastmcp import Client
 from keyring.errors import KeyringError
@@ -17,7 +20,9 @@ from termflow.tui.menu import Menu, MenuResult
 from termflow.tui.textinput import TextInputResult
 
 from pydantic_ai import Agent, RunContext
+from pydantic_ai._mcp_compat import MCP_SDK_V2
 from pydantic_ai.exceptions import UserError
+from pydantic_ai.mcp import MCPError, MCPToolset
 from pydantic_ai.messages import (
     LoadCapabilityReturnPart,
     ModelMessage,
@@ -28,7 +33,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
-from pydantic_ai.toolsets import FunctionToolset
+from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, ToolsetTool
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.logfire_mcp import LOGFIRE_EU_MCP_URL, LOGFIRE_US_MCP_URL, LogfireMCP
@@ -47,6 +52,7 @@ from pydantic_ai_pax.plugins.menus import SettingsMenu
 from pydantic_ai_pax.ui.menus import dialogs
 from pydantic_ai_pax.ui.menus.field_menu import FieldMenu, Runners, is_save_and_close
 from pydantic_ai_pax.ui.menus.plugin_menu import PluginMenu, open_plugins_menu
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.dialog_script import Answer, Asked, Back, Confirm, Pick, ScriptedDialogs, Type
 from tests.pax.menu_script import UNTIL_CLOSED, Script, pick, typed
 
@@ -69,7 +75,7 @@ class Shell:
             # A terminal without colours: the settings menu opens in it, and printed warnings stay plain text.
             console=Console(file=self.output, width=200, force_terminal=terminal, color_system=None),
             commands=Commands(),
-            session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=self.store.load()),
+            session_start=lambda: SessionStart(agent=Agent(TestModel())),
             builtin=(declaration,),
         )
 
@@ -354,22 +360,47 @@ async def test_conventional_saved_key_beats_browser_sign_in_and_resolves_each_ru
         capability.auth(None)
 
 
+def query_run_server() -> FunctionToolset[None]:
+    """Logfire's MCP server, served in-process with its `query_run` tool."""
+    toolset = FunctionToolset[None]()
+
+    @toolset.tool_plain
+    def query_run(query: str) -> str:
+        return 'rows'
+
+    return toolset
+
+
 def stub_connections(monkeypatch: pytest.MonkeyPatch) -> list[str | None]:
     """Serve `query_run` in-process, recording the token each run connects with."""
     connected: list[str | None] = []
 
     def connect(self: LogfireMCP[None], auth: str | None) -> FunctionToolset[None]:
         connected.append(auth)
-        toolset = FunctionToolset[None]()
-
-        @toolset.tool_plain
-        def query_run(query: str) -> str:
-            return 'rows'
-
-        return toolset
+        return query_run_server()
 
     monkeypatch.setattr(LogfireMCP, '_connect', connect)
     return connected
+
+
+def unavailable_server(methods: list[str]) -> MCPToolset[None]:
+    """Logfire's MCP server answering every HTTP request with 503, recording each request's method."""
+    # The HTTPX the installed FastMCP drives: `httpx2` under FastMCP 4, legacy `httpx` under FastMCP 3.
+    httpx_module = cast(Any, httpx2 if MCP_SDK_V2 else httpx)
+
+    def respond(request: Any) -> Any:
+        methods.append(request.method)
+        return httpx_module.Response(503, request=request)
+
+    client = httpx_module.AsyncClient(transport=httpx_module.MockTransport(respond))
+    return MCPToolset(LOGFIRE_US_MCP_URL, id='logfire-mcp', http_client=client)
+
+
+class FailingToolList(FunctionToolset[None]):
+    """Logfire's MCP server once connected, answering `tools/list` with an error."""
+
+    async def get_tools(self, ctx: RunContext[None]) -> dict[str, ToolsetTool[None]]:
+        raise MCPError('Server returned an error response', code=-32603)
 
 
 def load_then_query(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -449,6 +480,92 @@ async def test_a_session_with_logfire_and_skills_reads_the_skills_from_the_launc
     assert len(loads) == 1
 
 
+def logfire_tools(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    """Answer with the Logfire tools the request offers."""
+    names = [tool.name for tool in info.function_tools if tool.name.startswith('logfire_')]
+    return ModelResponse(parts=[TextPart(', '.join(names) or 'none')])
+
+
+@pytest.mark.parametrize('failure', ['connect', 'list'])
+async def test_a_failing_server_costs_later_prompts_its_tools_not_the_prompt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: Literal['connect', 'list']
+) -> None:
+    """Regression: once a prompt loaded the Logfire tools, a server answering with an error failed every later one."""
+    down = False
+    methods: list[str] = []
+
+    def connect(self: LogfireMCP[None], auth: str | None) -> AbstractToolset[None]:
+        if not down:
+            return query_run_server()
+        return unavailable_server(methods) if failure == 'connect' else FailingToolList()
+
+    monkeypatch.setattr(LogfireMCP, '_connect', connect)
+    monkeypatch.setenv('LOGFIRE_API_KEY', 'env-key')
+    shell = Shell(tmp_path, {'read_only': False})
+    await shell.loader.enable('logfire_mcp')
+    agent = Agent(FunctionModel(load_then_query), deps_type=type(None), capabilities=shell.loader.run_capabilities())
+    history = (await agent.run('Query Logfire.')).all_messages()
+
+    async def prompt() -> str:
+        nonlocal history
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            result = await agent.run('Which tools?', message_history=history, model=FunctionModel(logfire_tools))
+        history = result.all_messages()
+        return result.output
+
+    def warnings() -> list[str]:
+        return [line for line in shell.output.getvalue().splitlines() if line.startswith('Logfire tools are off')]
+
+    down = True
+    assert await prompt() == 'none'
+    assert await prompt() == 'none', 'each prompt connects again'
+    [warning] = warnings()
+    assert warning.startswith("Logfire tools are off for this prompt: couldn't connect to Logfire's MCP server (")
+    if failure == 'connect':
+        assert methods.count('POST') >= 2, 'an HTTP request on each prompt'
+    else:
+        assert warning == (
+            "Logfire tools are off for this prompt: couldn't connect to Logfire's MCP server "
+            '(MCPError: Server returned an error response (code: -32603)). Pax connects again on your next prompt.'
+        )
+    down = False
+    assert await prompt() == 'logfire_query_run'
+    assert len(warnings()) == 1
+    down = True
+    assert await prompt() == 'none'
+    assert len(warnings()) == 2, 'a server that failed again after connecting warns again'
+
+
+async def test_a_load_while_the_server_fails_still_tells_the_model_why(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    methods: list[str] = []
+
+    def connect(self: LogfireMCP[None], auth: str | None) -> MCPToolset[None]:
+        return unavailable_server(methods)
+
+    def load(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        """Load the Logfire tools once, then answer with what the load returned."""
+        returns = [part for part in messages[-1].parts if isinstance(part, ToolReturnPart)]
+        if not returns:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'logfire-mcp'})])
+        [load_return] = returns
+        # A failed load is a retry: the model reads why in the `load_capability` return, as a retried outcome.
+        assert (load_return.tool_name, load_return.outcome) == ('load_capability', 'retried')
+        return ModelResponse(parts=[TextPart(str(load_return.content))])
+
+    monkeypatch.setattr(LogfireMCP, '_connect', connect)
+    monkeypatch.setenv('LOGFIRE_API_KEY', 'env-key')
+    shell = Shell(tmp_path, {'read_only': False})
+    await shell.loader.enable('logfire_mcp')
+    agent = Agent(FunctionModel(load), deps_type=type(None), capabilities=shell.loader.run_capabilities())
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        result = await agent.run('Query Logfire.')
+    assert result.output.startswith("Couldn't load capability 'logfire-mcp': setting up its tools failed (")
+    assert 'POST' in methods
+    assert shell.output.getvalue() == '', 'the model says why, so Pax adds no warning'
+
+
 async def test_browser_sign_in_is_the_default_and_runs_get_no_tools_until_signed_in(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -467,6 +584,17 @@ async def test_browser_sign_in_is_the_default_and_runs_get_no_tools_until_signed
 
     monkeypatch.setattr(LogfireSignIn, 'signed_in', signed_in)
     assert await shell.run_capability() is shell.capability(), 'signing in applies to the next prompt'
+
+
+async def test_a_key_saved_mid_session_replaces_the_browser_sign_in(tmp_path: Path) -> None:
+    shell = Shell(tmp_path)
+    await shell.loader.enable('logfire_mcp')
+    assert await shell.run_capability() is None, 'signed out'
+    api_keys.save_key(name='LOGFIRE_API_KEY', value='saved-later')
+    capability = await shell.run_capability()
+    assert capability is not None and capability.client is None and capability.auth == 'saved-later'
+    api_keys.delete_key(name='LOGFIRE_API_KEY')
+    assert await shell.run_capability() is None, 'back to the browser sign-in, still signed out'
 
 
 async def test_with_sign_in_off_and_no_key_the_menu_still_loads_and_runs_fail_closed(tmp_path: Path) -> None:

@@ -19,7 +19,7 @@ from pydantic_ai.workspaces import (
     WorkspaceCommand,
     WorkspacePlatform,
     WorkspaceRef,
-    _host as host_module,
+    _host as host_module,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai_harness.coder import FILE_TOOL_NAMES
 from pydantic_ai_harness.file_system import FileSystem
@@ -146,9 +146,28 @@ class TestFileSystemOnWindows:
         )
         assert results == [
             'notes.txt\nsrc/app.py',
-            'notes.txt:1:main notes\nsrc/app.py:4:def main():',
-            'src/app.py:4:def main():',
+            '[2 matching lines in 2 files]\nnotes.txt:1:main notes\nsrc/app.py:4:def main():',
+            '[1 matching line in 1 file]\nsrc/app.py:4:def main():',
         ]
+
+    async def test_search_names_files_over_the_size_limit(self, drive: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Without a shell to check sizes in, a directory search states the limit rather than naming what it skipped."""
+        monkeypatch.setattr('pydantic_ai_harness.file_system._toolset._MAX_SEARCH_FILE_BYTES', 1 << 20)
+        (drive / 'project' / 'src' / 'large.py').write_text('def main():\n' + 'x' * (1 << 20))
+        tools = FileSystem[None](tools=['search_files'], content_hashes=False)
+        search = await call_tool([tools], 'search_files', {'pattern': 'def main'}, workspace=DriveBackend(drive))
+        assert search == (
+            '[1 matching line in 1 file]\nsrc/app.py:4:def main():\n'
+            "[files over 1 MiB aren't searched on this workspace and aren't named]"
+        )
+        # A search without matches still says so before the caveat.
+        search = await call_tool([tools], 'search_files', {'pattern': 'absent'}, workspace=DriveBackend(drive))
+        assert search == "No matches found.\n[files over 1 MiB aren't searched on this workspace and aren't named]"
+        # A file named outright is checked by its size, and named.
+        search = await call_tool(
+            [tools], 'search_files', {'pattern': 'def main', 'path': 'src\\large.py'}, workspace=DriveBackend(drive)
+        )
+        assert search == '[1 files skipped (too large or unreadable): src/large.py]'
 
     async def test_search_without_ripgrep_walks_the_files(self, drive: Path) -> None:
         """There is no POSIX `grep` or `find` to fall back to, so the files are read instead."""
@@ -160,9 +179,9 @@ class TestFileSystemOnWindows:
             'src/app.py',
         ]
         grep = await call_tool([tools], 'grep', {'pattern': 'main', 'glob': '*.py'}, workspace=backend)
-        assert grep == 'src/app.py:4:def main():'
+        assert grep == '[1 matching line in 1 file]\nsrc/app.py:4:def main():'
         search = await call_tool([tools], 'search_files', {'pattern': 'def main'}, workspace=backend)
-        assert search == 'src/app.py:4:def main():'
+        assert search == '[1 matching line in 1 file]\nsrc/app.py:4:def main():'
 
     async def test_output_past_the_workspace_cap_is_cut(self, drive: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         for index in range(100):

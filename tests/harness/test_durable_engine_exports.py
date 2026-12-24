@@ -120,6 +120,37 @@ def test_temporal_activity_names_do_not_depend_on_the_import_path() -> None:
     assert harness_names == core_names
 
 
+def test_temporal_names_pydantic_ai_docs_activities_after_the_capability_id() -> None:
+    """Temporal refused the agent while the docs toolset had no `id`; the capability's `id` now names its activities."""
+    pytest.importorskip('temporalio')
+    from temporalio.activity import _Definition as ActivityDefinition  # pyright: ignore[reportPrivateUsage]
+
+    from pydantic_ai_harness.pydantic_ai_docs import PydanticAIDocs
+    from pydantic_ai_harness.temporal import TemporalDurability
+
+    default = Agent(TestModel(), name='docs_agent', capabilities=[PydanticAIDocs(), TemporalDurability()])
+    custom = Agent(TestModel(), name='docs_agent', capabilities=[PydanticAIDocs(id='docs'), TemporalDurability()])
+    for agent, toolset_id in ((default, 'pydantic_ai_docs'), (custom, 'docs')):
+        durability = TemporalDurability.from_agent(agent)
+        assert durability is not None
+        names = {
+            ActivityDefinition.must_from_callable(activity).name  # pyright: ignore[reportUnknownMemberType]
+            for activity in durability.temporal_activities
+        }
+        assert names == {
+            'agent__docs_agent__external_event_ask',
+            'agent__docs_agent__model_cancel_suspended_response',
+            'agent__docs_agent__model_compact_messages',
+            'agent__docs_agent__model_count_tokens',
+            'agent__docs_agent__model_request',
+            'agent__docs_agent__model_request_stream',
+            'agent__docs_agent__toolset__<agent>__call_tool',
+            'agent__docs_agent__toolset__<agent>__validate_args',
+            f'agent__docs_agent__toolset__{toolset_id}__call_tool',
+            f'agent__docs_agent__toolset__{toolset_id}__validate_args',
+        }
+
+
 def test_dbos_step_names_do_not_depend_on_the_import_path() -> None:
     pytest.importorskip('dbos')
     from pydantic_ai.durable_exec.dbos import DBOSOperationNamer as CoreDBOSOperationNamer

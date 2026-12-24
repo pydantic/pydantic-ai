@@ -7,8 +7,6 @@ description: "Tell a Pydantic AI agent's model when earlier assistant turns in i
 
 Tell the model when earlier assistant turns in its conversation came from another model, so after a model upgrade, an A/B handoff, or a fallback, it treats them as inherited context instead of statements it made itself.
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
-
 ```mermaid
 flowchart TB
     accTitle: Label Cross Model History: tell the model when earlier turns came from another model
@@ -65,8 +63,12 @@ The notice is an instruction block named `notice` with `on_change='append'`, ret
 ## Composition
 
 - The notice and its withdrawal are appended where they apply instead of rewriting the instructions, so the cached prompt prefix doesn't move, including when a conversation returns to an earlier model. Models also follow an appended change more reliably than one rewritten into a prompt they continue their own history under. The message history you pass in is not changed; the run's new messages carry the appended change.
-- It adds no tools, model settings, or spans. The appended change is part of the recorded message history, which core's spans include when content is included in traces.
+- It adds no tools or model settings.
 - Its default `id` is `'label_cross_model_history'`, which qualifies the block's id as `capability:label_cross_model_history:notice`. Two instances merge into one, so the notice is stated once.
+
+## Telemetry
+
+`LabelCrossModelHistory` emits no spans, events, or callbacks. The notice is an instruction block appended to the message history when it starts to apply and withdrawn when it stops, so the `chat` span's messages show when a request carried it, with the content behind the usual instrumentation settings.
 
 ## API reference
 

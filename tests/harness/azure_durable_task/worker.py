@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 from collections import deque
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
@@ -49,6 +50,8 @@ class InMemoryWorker(worker.TaskHubGrpcWorker):
         self.instances: dict[str, _Instance] = {}
         self.activity_queue: deque[tuple[str, str, int, str | None]] = deque()
         self.activity_calls: list[str] = []
+        self.tamper_result: Callable[[str, str | None], str | None] | None = None
+        """Rewrites an activity's JSON result by activity name, as a foreign or future worker's bytes would read."""
         self.timers: list[tuple[str, int, pb.CreateTimerAction]] = []
 
     def schedule(
@@ -135,6 +138,8 @@ class InMemoryWorker(worker.TaskHubGrpcWorker):
                 taskFailed=pb.TaskFailedEvent(taskScheduledId=task_id, failureDetails=ph.new_failure_details(exc))
             )
         else:
+            if self.tamper_result is not None:
+                result = self.tamper_result(name, result)
             event = self.event(
                 taskCompleted=pb.TaskCompletedEvent(taskScheduledId=task_id, result=ph.get_string_value(result))
             )
@@ -179,6 +184,15 @@ class InMemoryWorker(worker.TaskHubGrpcWorker):
         self.instances[instance_id].new_events.append(
             ph.new_event_raised_event(event_name, self._data_converter.serialize(data))
         )
+
+
+def portal_threads() -> list[str]:
+    """Names of the live `anyio` blocking-portal threads, which each Monty dispatch must close.
+
+    Counting all threads instead is flaky: other libraries start and stop threads of their own.
+    """
+    # `anyio` names them `asyncio-portal-<id>`, or `Thread-<n> (run_blocking_portal)` in older versions.
+    return [thread.name for thread in threading.enumerate() if 'portal' in thread.name]
 
 
 @contextmanager

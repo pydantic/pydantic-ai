@@ -45,6 +45,7 @@ from pydantic import BeforeValidator, ConfigDict, Field
 from pydantic.dataclasses import dataclass
 from typing_extensions import TypedDict
 
+from ._enqueue import register_acted_on_metadata
 from .messages import BinaryImage, ToolCallPart, ToolKind, ToolReturnPart
 
 __all__ = (
@@ -335,6 +336,10 @@ class ComputerResult(TypedDict):
     """Set by the runner when a person approved this call; providers that need an acknowledgement send one only when it
     is set."""
 
+    display_restarted: NotRequired[Literal[True]]
+    """Set by the runner when the display restarted before this call's screenshot, so the windows open on it before
+    are gone. It's for the application: model adapters don't send it, and the screenshot shows the new screen."""
+
 
 COMPUTER_KIND = ToolKind(
     'computer_use', 'computer', args=ComputerArgs, content=ComputerContent, metadata=ComputerResult
@@ -346,6 +351,14 @@ sent to the model in place of the tool of this kind, which still runs the calls.
 
 A runner must set [`confirmed`][pydantic_ai.computer_use.ComputerResult.confirmed] on the result of a call with a
 [`confirmation`][pydantic_ai.computer_use.ComputerCallPart.confirmation] that a person approved."""
+
+
+def _is_computer_call(call: ToolCallPart) -> bool:
+    return call.tool_kind == COMPUTER_KIND.id
+
+
+# A model adapter reads `confirmed` on any result of a `computer` call, a plain return such as a failed call's included.
+register_acted_on_metadata('confirmed', applies_to=_is_computer_call)
 
 
 class ComputerCallPart(ToolCallPart[ComputerArgs], kind=COMPUTER_KIND):

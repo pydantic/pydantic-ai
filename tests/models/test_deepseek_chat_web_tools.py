@@ -95,6 +95,13 @@ def _part_shapes(response: ModelResponse) -> list[tuple[str, str | None]]:
     ]
 
 
+def _assistant_and_tool_messages(body: dict[str, JsonValue]) -> list[JsonValue]:
+    """The assistant and tool messages in `body`, which the responses in a history go out as."""
+    messages = body['messages']
+    assert isinstance(messages, list)
+    return [m for m in messages if isinstance(m, dict) and m['role'] in ('assistant', 'tool')]
+
+
 def _assistant_message(body: dict[str, JsonValue]) -> dict[str, JsonValue]:
     messages = body['messages']
     assert isinstance(messages, list)
@@ -488,6 +495,78 @@ async def test_streamed_calls_the_last_chunk_completes(
     )
 
 
+SEARCH_CALL: dict[str, JsonValue] = {
+    'index': 0,
+    'id': 'search_1',
+    'type': 'deepseek_web_search',
+    'kind': 'search',
+    'action': {'type': 'search', 'queries': ['example']},
+}
+READ_COMPLETED: dict[str, JsonValue] = {'index': 0, 'id': 'read_1', 'status': 'completed', 'page': PAGE}
+HELD_TEXT: dict[str, JsonValue] = {'delta': {'content': '<thi'}}
+
+
+def _last_chunk(call: dict[str, JsonValue]) -> dict[str, JsonValue]:
+    return {'delta': {'content': '', 'server_tool_calls': [{'index': 0, 'calls': [call]}]}, 'finish_reason': 'stop'}
+
+
+def _event(kind: str, call: dict[str, JsonValue]) -> dict[str, JsonValue]:
+    return {'server_tool_event': {'type': kind, 'step': 0, 'call': call}}
+
+
+@pytest.mark.parametrize(
+    'choices,expected',
+    [
+        pytest.param(
+            [HELD_TEXT, _event('call_started', READ_CALL), _last_chunk(READ_DONE)],
+            ['TextPart', 'NativeToolCallPart', 'NativeToolReturnPart'],
+            id='announced',
+        ),
+        pytest.param(
+            [HELD_TEXT, _last_chunk(READ_DONE)],
+            ['TextPart', 'NativeToolCallPart', 'NativeToolReturnPart'],
+            id='last_chunk_only',
+        ),
+        pytest.param(
+            [
+                _event('call_started', READ_CALL),
+                HELD_TEXT,
+                _event('call_completed', READ_COMPLETED),
+                _last_chunk(READ_DONE),
+            ],
+            ['NativeToolCallPart', 'TextPart', 'NativeToolReturnPart'],
+            id='completed',
+        ),
+        pytest.param(
+            [
+                _event('call_started', SEARCH_CALL),
+                HELD_TEXT,
+                _last_chunk({**SEARCH_CALL, 'status': 'failed', 'error': {'code': 'unavailable'}}),
+            ],
+            ['NativeToolCallPart', 'TextPart', 'NativeToolReturnPart'],
+            id='result_in_last_chunk',
+        ),
+    ],
+)
+async def test_streamed_text_held_as_a_tag_start_is_released_before_a_web_tool_call(
+    choices: list[dict[str, JsonValue]],
+    expected: list[str],
+    request_capture: RequestCapture,
+    allow_model_requests: None,
+) -> None:
+    """Text that may start a thinking tag is released as its own part before a web tool part, so the order of parts holds.
+
+    Whether a held partial tag is released depends on when the stream ends the text, which a recording can't be made to do.
+    """
+    model = DeepSeekChatModel('deepseek-flash', provider=_mock_provider(request_capture, _stream(*choices)))
+    async with model.request_stream([ModelRequest.user_text_prompt('Look.')], None, ModelRequestParameters()) as stream:
+        events = [event async for event in stream]
+
+    started = [event.part for event in events if isinstance(event, PartStartEvent)]
+    assert [type(part).__name__ for part in started] == expected
+    assert [part for part in started if isinstance(part, TextPart)] == [TextPart(content='<thi')]
+
+
 async def test_failed_search_and_usage_counts(request_capture: RequestCapture, allow_model_requests: None) -> None:
     """A failed call maps to a failed result, and each non-zero web tool count lands in the usage details.
 
@@ -618,21 +697,105 @@ async def test_history_steps(
 
 
 @pytest.mark.parametrize(
-    'parts',
+    ('parts', 'expected'),
     [
-        pytest.param(_search_parts('a', step=0, details='edited'), id='invalid-details'),
-        pytest.param(_search_parts('a', step=0, content='edited'), id='invalid-content'),
-        pytest.param(_search_parts('a', step=0, content={'status': 'edited'}), id='invalid-status'),
-        pytest.param(_search_parts('a', step=0)[:1], id='no-result'),
         pytest.param(
-            [replace(part, provider_name='other') for part in _search_parts('a', step=0)], id='other-provider'
+            _search_parts('a', step=0, details='edited'),
+            snapshot(
+                [
+                    {
+                        'role': 'assistant',
+                        'content': None,
+                        'tool_calls': [
+                            {
+                                'id': 'a',
+                                'type': 'function',
+                                'function': {'name': 'web_search', 'arguments': '{"queries":["a"]}'},
+                            }
+                        ],
+                        'reasoning_content': '',
+                    },
+                    {'role': 'tool', 'tool_call_id': 'a', 'content': '[]'},
+                    {'role': 'assistant', 'content': 'Found it.'},
+                ]
+            ),
+            id='invalid-details',
+        ),
+        pytest.param(
+            _search_parts('a', step=0, content='edited'),
+            snapshot(
+                [
+                    {
+                        'role': 'assistant',
+                        'content': None,
+                        'tool_calls': [
+                            {
+                                'id': 'a',
+                                'type': 'function',
+                                'function': {'name': 'web_search', 'arguments': '{"queries":["a"]}'},
+                            }
+                        ],
+                        'reasoning_content': '',
+                    },
+                    {'role': 'tool', 'tool_call_id': 'a', 'content': '"edited"'},
+                    {'role': 'assistant', 'content': 'Found it.'},
+                ]
+            ),
+            id='invalid-content',
+        ),
+        pytest.param(
+            _search_parts('a', step=0, content={'status': 'edited'}),
+            snapshot(
+                [
+                    {
+                        'role': 'assistant',
+                        'content': None,
+                        'tool_calls': [
+                            {
+                                'id': 'a',
+                                'type': 'function',
+                                'function': {'name': 'web_search', 'arguments': '{"queries":["a"]}'},
+                            }
+                        ],
+                        'reasoning_content': '',
+                    },
+                    {'role': 'tool', 'tool_call_id': 'a', 'content': '{"status":"edited"}'},
+                    {'role': 'assistant', 'content': 'Found it.'},
+                ]
+            ),
+            id='invalid-status',
+        ),
+        pytest.param(
+            _search_parts('a', step=0)[:1],
+            snapshot(
+                [
+                    {
+                        'role': 'assistant',
+                        'content': None,
+                        'tool_calls': [
+                            {
+                                'id': 'a',
+                                'type': 'function',
+                                'function': {'name': 'web_search', 'arguments': '{"queries":["a"]}'},
+                            }
+                        ],
+                        'reasoning_content': '',
+                    },
+                    {'role': 'tool', 'tool_call_id': 'a', 'content': 'No result was recorded.'},
+                    {'role': 'assistant', 'content': 'Found it.'},
+                ]
+            ),
+            id='no-result',
         ),
     ],
 )
-async def test_history_calls_left_out(
-    parts: list[ModelResponsePart], request_capture: RequestCapture, allow_model_requests: None
+async def test_history_calls_it_cant_send_back_go_as_function_calls(
+    parts: list[ModelResponsePart],
+    expected: list[JsonValue],
+    request_capture: RequestCapture,
+    allow_model_requests: None,
 ) -> None:
-    """A call with edited data, no result, or from another provider isn't sent back.
+    """A call with edited data or no result isn't sent back as a DeepSeek call, but as a function tool call.
 
     No recording holds an edited history, so a mock transport answers.
     """
@@ -644,7 +807,43 @@ async def test_history_calls_left_out(
         'deepseek-flash', provider=_mock_provider(request_capture, _completion({'content': 'ok'}))
     )
     await Agent(model).run('What did you find?', message_history=history)
-    assert _assistant_message(request_capture.body(CHAT_PATH)) == {'role': 'assistant', 'content': 'Found it.'}
+    assert _assistant_and_tool_messages(request_capture.body(CHAT_PATH)) == expected
+
+
+async def test_history_calls_from_other_provider_go_as_function_calls(
+    request_capture: RequestCapture, allow_model_requests: None
+) -> None:
+    """A web tool call another provider ran is sent back as a function tool call, not as a DeepSeek call.
+
+    No recording holds a mixed-provider history, so a mock transport answers.
+    """
+    parts = [replace(part, provider_name='other') for part in _search_parts('a', step=0)]
+    history: list[ModelMessage] = [
+        ModelRequest.user_text_prompt('Search.'),
+        ModelResponse(parts=[*parts, TextPart('Found it.')], provider_name='deepseek'),
+    ]
+    model = DeepSeekChatModel(
+        'deepseek-flash', provider=_mock_provider(request_capture, _completion({'content': 'ok'}))
+    )
+    await Agent(model).run('What did you find?', message_history=history)
+    assert _assistant_and_tool_messages(request_capture.body(CHAT_PATH)) == snapshot(
+        [
+            {
+                'role': 'assistant',
+                'content': None,
+                'tool_calls': [
+                    {
+                        'id': 'a',
+                        'type': 'function',
+                        'function': {'name': 'web_search', 'arguments': '{"queries":["a"]}'},
+                    }
+                ],
+                'reasoning_content': '',
+            },
+            {'role': 'tool', 'tool_call_id': 'a', 'content': '[]'},
+            {'role': 'assistant', 'content': 'Found it.'},
+        ]
+    )
 
 
 @pytest.mark.parametrize('stream', [False, True], ids=['non_streamed', 'streamed'])
@@ -662,7 +861,8 @@ async def test_without_web_tools(
 ) -> None:
     """`OpenAIChatModel`, and `DeepSeekChatModel` without the profile flag, don't send, map or replay the web tools.
 
-    DeepSeek returns no web tool call for a request without the tools, so a mock transport does.
+    Neither sends a web tool call back, so both send it as a function tool call. DeepSeek returns no web tool call for
+    a request without the tools, so a mock transport does.
     """
     steps: list[JsonValue] = [{'index': 0, 'calls': [READ_DONE]}]
     annotation: dict[str, JsonValue] = {
@@ -691,7 +891,24 @@ async def test_without_web_tools(
     assert isinstance(text.citations[0].anchor, MarkerCitationAnchor)
     body = request_capture.body(CHAT_PATH)
     assert 'tools' not in body
-    assert _assistant_message(body) == {'role': 'assistant', 'content': 'Found it.'}
+    assert _assistant_and_tool_messages(body) == snapshot(
+        [
+            {
+                'role': 'assistant',
+                'content': None,
+                'tool_calls': [
+                    {
+                        'id': 'a',
+                        'type': 'function',
+                        'function': {'name': 'web_search', 'arguments': '{"queries":["a"]}'},
+                    }
+                ],
+                'reasoning_content': '',
+            },
+            {'role': 'tool', 'tool_call_id': 'a', 'content': '[]'},
+            {'role': 'assistant', 'content': 'Found it.'},
+        ]
+    )
 
 
 async def test_web_search_options_without_web_tools(
@@ -868,7 +1085,7 @@ def test_web_tool_profile_scope() -> None:
 
 
 async def test_history_to_another_provider(request_capture: RequestCapture, allow_model_requests: None) -> None:
-    """A signed DeepSeek read in history stays out of a request to another provider.
+    """A signed DeepSeek read in history goes to another provider as a function tool call, without its signature.
 
     The claim is about what the second request carries, so a mock transport stands in for both providers.
     """
@@ -879,7 +1096,24 @@ async def test_history_to_another_provider(request_capture: RequestCapture, allo
     )
     openai = OpenAIChatModel('gpt-5.4', provider=OpenAIProvider(api_key='test', http_client=request_capture.client))
     await Agent(openai).run('What did the page say?', message_history=result.all_messages())
-    assert _assistant_message(request_capture.body('/v1/chat/completions')) == {
-        'role': 'assistant',
-        'content': 'Found it.',
-    }
+    assert _assistant_and_tool_messages(request_capture.body('/v1/chat/completions')) == snapshot(
+        [
+            {
+                'role': 'assistant',
+                'content': None,
+                'tool_calls': [
+                    {
+                        'id': 'read_1',
+                        'type': 'function',
+                        'function': {'name': 'web_fetch', 'arguments': '{"url":"https://example.com"}'},
+                    }
+                ],
+            },
+            {
+                'role': 'tool',
+                'tool_call_id': 'read_1',
+                'content': '{"title":"Example","url":"https://example.com","status":"completed"}',
+            },
+            {'role': 'assistant', 'content': 'Found it.'},
+        ]
+    )

@@ -76,6 +76,7 @@ from pydantic_ai_harness._workspace_provider import (
     check_timeout,
     command_argv,
     command_deadline,
+    lifecycle_span,
     require_asyncio,
     run_to_completion,
     running_on_asyncio,
@@ -576,13 +577,17 @@ class BoxdSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesystem,
             self._panel_start_pending = False
         return client.machines.computer, machine_id
 
-    async def _start_display(self, size: tuple[int, int]) -> None:
-        """Fix the screen at `size`, which starts boxd's desktop if it isn't running."""
+    async def _start_display(self, size: tuple[int, int]) -> bool:
+        """Fix the screen at `size`, which starts boxd's desktop if it isn't running.
+
+        boxd doesn't say whether this started the desktop, so it never reports a restart.
+        """
         assert self._client is not None and self._ref is not None
         # Fixing the size makes boxd's console scale the screen instead of resizing it.
         await self._client.machines.computer.set_screen_size(self._ref.id, *size)
         # Not started here, where a shell command would wait for its install too, but before the next screen call.
         self._panel_start_pending = True
+        return False
 
     async def get_sandbox(self) -> Machine:
         """Return the machine's current `boxd.Machine` record, creating or attaching to it on first use.
@@ -634,24 +639,34 @@ class BoxdSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesystem,
         """The API client and the id of a machine that is ready for commands, creating or attaching on first use."""
         require_asyncio(_ASYNCIO_ONLY)
         async with self._lock:
-            if self._client is None:
-                self._client = _new_client()
             client = self._client
-            if (ref := self._ref) is None:
-                # Creation finishes even if the caller is cancelled, so a billed machine is never left unrecorded.
-                ref = await run_to_completion(lambda: self._create(client))
             if not self._ready:
-                machine_id = await self._wait_until_ready(client, ref.id)
-                if machine_id != ref.id:
-                    # A ref may name the machine; names can be reused once it is deleted, ids cannot.
-                    self._ref = ref = WorkspaceRef(provider='boxd', id=machine_id)
-                self._ready = True
-            if self._working_dir_pending:
-                # A caller cancelled during creation stops here; the next operation makes the directory.
-                await anyio.lowlevel.checkpoint_if_cancelled()
-                await self._make_working_dir(client, ref.id)
+                with lifecycle_span(self, 'boxd', attach=self._ref is not None):
+                    if client is None:
+                        client = self._client = _new_client()
+                    if (ref := self._ref) is None:
+                        # Creation finishes even if the caller is cancelled, so a billed machine is never left unrecorded.
+                        ref = await run_to_completion(lambda: self._create(client))
+                    machine_id = await self._wait_until_ready(client, ref.id)
+                    if machine_id != ref.id:
+                        # A ref may name the machine; names can be reused once it is deleted, ids cannot.
+                        self._ref = ref = WorkspaceRef(provider='boxd', id=machine_id)
+                    self._ready = True
+                    await self._make_pending_working_dir(client, ref.id)
+            else:
+                ref = self._ref
+                # Dropping the client also clears `_ready`, so a ready machine always has one.
+                assert ref is not None and client is not None
+                # A ready machine whose directory failed or was cancelled earlier retries it here.
+                await self._make_pending_working_dir(client, ref.id)
         await anyio.lowlevel.checkpoint_if_cancelled()
         return client, ref.id
+
+    async def _make_pending_working_dir(self, client: AsyncBoxd, machine_id: str) -> None:
+        if self._working_dir_pending:
+            # A caller cancelled during creation stops here; the next operation makes the directory.
+            await anyio.lowlevel.checkpoint_if_cancelled()
+            await self._make_working_dir(client, machine_id)
 
     async def _create(self, client: AsyncBoxd) -> WorkspaceRef:
         """Create an isolated machine under a name kept across retries, so a lost reply is found rather than duplicated."""

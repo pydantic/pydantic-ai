@@ -40,7 +40,7 @@ class _Diverging:
     [
         ("try:\n    await lookup()\nexcept Exception:\n    'caught'", False),
         ("import asyncio\ntry:\n    await asyncio.gather(lookup())\nexcept Exception:\n    'caught'", False),
-        ("try:\n    lookup()\nexcept Exception:\n    'caught'", True),
+        ("try:\n    await lookup()\nexcept Exception:\n    'caught'", True),
         ("import time\nfuture = lookup()\ntime.sleep(0)\n'ignored'", False),
     ],
     ids=['awaited', 'gathered', 'sequential', 'never-awaited'],

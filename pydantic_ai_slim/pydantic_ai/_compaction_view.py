@@ -20,11 +20,13 @@ edits applied to what it kept.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections import Counter
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, replace
 from typing import Literal, TypeAlias, TypeVar
 
-from .messages import ModelMessage, ModelRequest, ModelResponse
+from .messages import ModelMessage, ModelRequest, ModelRequestPart, ModelResponse, SystemPromptPart
+from .models import _leading_standing_system_prompt  # pyright: ignore[reportPrivateUsage]
 
 T = TypeVar('T')
 
@@ -146,6 +148,54 @@ def _shown_parts(original: Sequence[T], copy: Sequence[T]) -> list[T] | None:
     return parts
 
 
+def _standing_originals(
+    history: Sequence[ModelMessage], messages: Sequence[ModelMessage]
+) -> list[tuple[int, SystemPromptPart]]:
+    """The standing system prompt parts of `history` that `messages` shows a substitute for, with the substitute's `id`.
+
+    A compaction keeps the standing system prompt ahead of its part in a request of its own, so it can't be told
+    apart by the message holding it, only by its parts.
+    """
+    return _part_substitutes(_leading_standing_system_prompt(history), _leading_standing_system_prompt(messages))
+
+
+def _substituted_parts(original: ModelMessage, version: ModelMessage) -> list[tuple[int, ModelRequestPart]]:
+    """The parts of `original` that `version` shows a substitute for, with the substitute's `id`.
+
+    A compaction can keep such a substitute in a message of its own, like a strategy keeping a pinned part, so it can't
+    be told apart by the message holding it, only by its own identity. Only a request's parts: a compaction keeps
+    them in a request.
+    """
+    if not isinstance(original, ModelRequest) or not isinstance(version, ModelRequest):
+        return []
+    return _part_substitutes(original.parts, version.parts)
+
+
+def _part_substitutes(originals: Sequence[T], shown: Sequence[T]) -> list[tuple[int, T]]:
+    """The originals that `shown` has a one-for-one substitute for, with the substitute's `id`."""
+    aligned = _align(originals, shown)
+    counts = Counter(aligned)
+    return [
+        (id(part), originals[item.start])
+        for part, item in zip(shown, aligned)
+        if item.kind == 'substitute' and item.end - item.start == 1 and counts[item] == 1
+    ]
+
+
+def _unambiguous(substitutes: Iterable[tuple[int, T]]) -> dict[int, T]:
+    """Each substitute's original, by the substitute's `id`, leaving out a substitute that stands for several originals.
+
+    A hook can put one object in place of several parts, like one redacted part for several pins. Which original a
+    copy of it a compaction kept stands for can't be told, so it's committed as the substitute, as before.
+    """
+    originals: dict[int, T] = {}
+    ambiguous: set[int] = set()
+    for key, original in substitutes:
+        if originals.setdefault(key, original) is not original:
+            ambiguous.add(key)
+    return {key: original for key, original in originals.items() if key not in ambiguous}
+
+
 @dataclass
 class CompactionView:
     """A request's view of the history, split into what a compaction is made from and what only this request has."""
@@ -164,6 +214,9 @@ class CompactionView:
     """The persistent original of a message in `messages` that stands for one history message, by `id`."""
     _sent: dict[int, ModelMessage]
     """This request's version of a message in `messages` that stands for one history message, by `id`."""
+    _part_originals: dict[int, ModelRequestPart]
+    """The persistent original of a part this request substituted, by the substitute's `id`: a part of a history
+    request, or of the standing system prompt."""
 
     @classmethod
     def of(cls, history: Sequence[ModelMessage], view: Sequence[ModelMessage]) -> CompactionView:
@@ -174,6 +227,7 @@ class CompactionView:
         origins: list[tuple[int, int]] = []
         persistent: dict[int, ModelMessage] = {}
         sent: dict[int, ModelMessage] = {}
+        substituted: list[tuple[int, ModelRequestPart]] = []
         # What this request leaves out isn't given to the compaction either, as this request doesn't send it. It's
         # still history: committed if the compaction keeps the messages around it.
         index = 0
@@ -195,13 +249,23 @@ class CompactionView:
                 origins.append((item.start, item.end))
                 persistent[id(version)] = original
                 sent[id(version)] = view[index]
+                substituted.extend(_substituted_parts(original, version))
             else:
                 # Several messages standing in for several others can't be told apart, so they're one substitution.
                 for substitute in view[index:run_end]:
                     messages.append(substitute)
                     origins.append((item.start, item.end))
             index = run_end
-        return cls(history, view, messages, origins, aligned, persistent, sent)
+        return cls(
+            history,
+            view,
+            messages,
+            origins,
+            aligned,
+            persistent,
+            sent,
+            _unambiguous([*substituted, *_standing_originals(history, messages)]),
+        )
 
     def _kept_start(self, kept: int) -> int:
         """Where in `history` the originals of the last `kept` of `messages` start.
@@ -219,11 +283,20 @@ class CompactionView:
         """The history to commit: `compacted`, with the persistent originals of everything it kept.
 
         `compacted[kept_from:]` are the last messages of `messages`; their originals start at the same index of the
-        result. A message of `messages` kept elsewhere is replaced by its original too.
+        result. A message of `messages` kept elsewhere is replaced by its original too, and so is a part this request
+        substituted, like the standing system prompt or a pinned part, kept in a request of the compaction's own.
         """
         start = self._kept_start(len(compacted) - kept_from)
-        prefix = [self._persistent.get(id(message), message) for message in compacted[:kept_from]]
+        prefix = [self._persistent_original(message) for message in compacted[:kept_from]]
         return [*prefix, *self.history[start:]]
+
+    def _persistent_original(self, message: ModelMessage) -> ModelMessage:
+        if (original := self._persistent.get(id(message))) is not None:
+            return original
+        originals = self._part_originals
+        if isinstance(message, ModelRequest) and any(id(part) in originals for part in message.parts):
+            return replace(message, parts=[originals.get(id(part), part) for part in message.parts])
+        return message
 
     def sent(self, compacted: Sequence[ModelMessage], kept_from: int) -> list[ModelMessage]:
         """The messages to send: `compacted`, with this request's edits to everything it kept.

@@ -100,21 +100,23 @@ def test_researcher_members_are_transparent() -> None:
     assert any(isinstance(capability, ToolOutputLimits) for capability in delegate_capabilities)
 
 
-def test_researcher_threads_instructions() -> None:
+def test_researcher_appends_instructions_to_the_defaults() -> None:
     researcher = Researcher(instructions='Custom instructions')
 
     capability = next(capability for capability in researcher.capabilities if isinstance(capability, Capability))
-    assert capability.get_instructions() == ['Custom instructions']
+    assert capability.get_instructions() == [DEFAULT_RESEARCHER_INSTRUCTIONS, 'Custom instructions']
 
 
-def test_researcher_none_disables_instructions() -> None:
-    researcher = Researcher(instructions=None)
+def test_researcher_instructions_starting_with_the_defaults_are_appended_whole() -> None:
+    instructions = DEFAULT_RESEARCHER_INSTRUCTIONS + 'Answer in French.\n'
+    researcher = Researcher(instructions=instructions)
 
-    assert not any(isinstance(capability, Capability) for capability in researcher.capabilities)
+    capability = next(capability for capability in researcher.capabilities if isinstance(capability, Capability))
+    assert capability.get_instructions() == [DEFAULT_RESEARCHER_INSTRUCTIONS, instructions]
 
 
-def test_researcher_empty_subagents_disables_delegation() -> None:
-    researcher = Researcher(subagents=[])
+def test_researcher_empty_sub_agents_disables_delegation() -> None:
+    researcher = Researcher(sub_agents=[])
 
     assert not any(isinstance(capability, SubAgents) for capability in researcher.capabilities)
 

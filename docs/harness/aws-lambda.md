@@ -15,8 +15,6 @@ Lambda keeps a log of durable operations. When an execution resumes, the handler
 the top and completed steps return their stored results rather than executing. Without
 checkpointing, a resumed run would repeat every model request and tool call.
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
-
 ```mermaid
 flowchart TB
     accTitle: AWS Lambda Durability: resume an agent run from its last completed step
@@ -58,7 +56,7 @@ pip/uv-add "pydantic-ai-harness[aws-lambda]" "pydantic-ai-slim[bedrock]"
 Attach the capability when you build the agent, then adapt an async handler body with
 `durable_agent_handler`:
 
-```python {title="handler.py" test="skip" lint="skip"}
+```python {title="handler.py" lint="skip"}
 from typing import Any
 
 from aws_durable_execution_sdk_python import DurableContext, durable_execution
@@ -258,6 +256,11 @@ Questions from Pydantic AI Harness's [`AskUser`](ask-user.md) wait the same way:
 step, and an answerer that takes a resume token can hand the question on and let the answer arrive
 through the callback.
 
+Treat the callback ID as a bearer credential: anyone allowed to call `SendDurableExecutionCallbackSuccess` with it
+can resolve the wait and decide the pending calls without going through your approval endpoint. Keep it out of client
+responses and logs, restrict IAM permission for `lambda:SendDurableExecutionCallbackSuccess`, and authorize the
+approver in your endpoint.
+
 Outside a durable handler, as in local development, the same agent waits in process instead, and
 `resolve_external_event` from `pydantic_ai.external_events` resolves its token: see
 [A round trip in one process](../capabilities/handle-deferred-tool-calls.md#a-round-trip-in-one-process). A handler without a token
@@ -296,11 +299,6 @@ A model operation that does not use the agent's default model records its model 
 (for example, `{name}__model.request.{model_id}`), so the execution history shows which model each
 checkpoint came from. The default model keeps the plain, suffix-less name.
 
-A step served from its checkpoint emits no telemetry: [instrumentation](https://pydantic.dev/docs/ai/integrations/logfire/)
-records a model request's or tool call's span, and a model request's token and cost metrics, in the
-invocation that ran it, and an agent run's span in each invocation that did work for it. A resumed
-execution's traces show only the work that invocation did, and costs are counted once.
-
 Upgrading Pydantic AI to a version in which stateless
 [`OpenAICompaction`](../models/openai.md#message-compaction) emits
 [compaction events](../capabilities/compaction.md#compaction-events) adds two
@@ -324,6 +322,21 @@ with extra steps; deploy under a new published version and let in-flight executi
 previous one. Without `ModelFallback`, a hook that raises `RetryModelRequest`, or an overflow, a
 step makes one attempt and compacts once, as before.
 
+With [`ModelFallback`](../capabilities/model-fallback.md) and a response handler in `fallback_on`, a
+streamed response the handlers reject makes another attempt instead of being accepted, which adds
+steps to the run. An execution already in flight across the upgrade keeps accepting such a response,
+with the warning it gave then, once it has recorded a step after the response, so it resumes with
+the steps it recorded; an execution that starts after the upgrade, or that stopped right after the
+response, makes the other attempt. Let an execution that streams with such a `ModelFallback` reach
+its next step on the previous version before upgrading.
+
+Upgrading Pydantic AI to a version in which `run_stream()` hands a streamed call to a tool that
+requires approval or is external to a capability that resolves deferred tool calls, such as
+`HandleDeferredToolCalls`, adds that handler's tool call and model request steps to a run that ended
+on the call before, so executions already in flight that call `run_stream()` with such a capability
+resume with a different step sequence: deploy under a new published version and let in-flight
+executions drain on the previous one.
+
 A run started without `run_id=` gets a default built from a hash of the durable execution ARN, the
 agent's `name`, and how many runs that agent has started in the invocation so far, across all its
 `run_durable` calls. Its default `conversation_id` follows from it, so a resumed execution gives each
@@ -335,7 +348,13 @@ agent that start concurrently. A run started inside a parallel branch gets a ran
 - **Steps are at least once, and retried by default.** A step is checkpointed after it runs, so an
   interruption between a tool's side effect and its checkpoint re-runs the tool when the execution
   resumes. On top of that, the SDK's default retry policy is six attempts with exponential backoff
-  (5s to 60s), applied to every model request and every tool call. Keep tool side effects
+  (5s to 60s), applied to every model request and every tool call. A step that fails with an error
+  a retry can't fix ([`NON_RETRYABLE_ERRORS`][pydantic_ai.durable_exec.NON_RETRYABLE_ERRORS], such as
+  `UserError` or `UsageLimitExceeded`) isn't retried, whatever its `retry_strategy`; nor is a model step whose
+  request the provider rejected ([`ModelRequestRejectedError`][pydantic_ai.exceptions.ModelRequestRejectedError],
+  such as a 400). A failed model step reaches the agent as the model error it raised, not as the SDK's step error,
+  so [`ModelFallback`](../capabilities/model-fallback.md) and `on_model_request_error` hooks see it, and the
+  `retry_strategy` you configure is called with it too. Keep tool side effects
   idempotent. `AT_MOST_ONCE_PER_RETRY` alone is not enough to make a tool run once: it prevents
   re-execution after an interruption *within* an attempt, but the retry policy still starts further
   attempts that do execute the body. For a tool that must not repeat, set both:
@@ -383,6 +402,12 @@ agent that start concurrently. A run started inside a parallel branch gets a ran
   `for_run` of the toolset it returns (for an `MCPToolset`, its `auth` or `headers` function), run in
   the handler on every invocation, so keep them deterministic given the run's `deps` and leave their
   I/O to the steps.
+- **Per-run capabilities need bound operations.** Inside a durable execution, a capability passed to
+  `run(capabilities=[...])` or added by `override(capabilities=...)` whose
+  [`@durable_operation`][pydantic_ai.capabilities.durable_operation] methods the agent didn't bind
+  raises a `UserError`. Attach it to the agent instead; a replacement that keeps the `id` of one of
+  the agent's own capabilities and its implementation of each operation dispatches through that
+  capability's operations. See the [wrapper rules](../capabilities/custom.md#durable-capability-operations).
 - **Step results must survive the SDK serializer.** Results are checkpointed through the Lambda
   SDK's serializer. Tool results are encoded by Pydantic first, so structured returns such as
   `ToolReturn` and `BinaryContent` round-trip; a value Pydantic cannot serialize does not.
@@ -391,14 +416,35 @@ agent that start concurrently. A run started inside a parallel branch gets a ran
   completes, so there is no channel to stream tokens to a caller while it runs. An
   `event_stream_handler` works: model events are handled live inside the model step and each
   agent-level event is checkpointed in its own step.
-- **`ctx.enqueue()` is not available inside a durable step**, whether a checkpointed tool or an
-  `event_stream_handler` (which runs inside the model step for model events and its own step for
-  agent events), because a resumed execution serves the recorded step output and would drop the
-  enqueued messages. Enqueue from handler-level code instead.
-- **Checkpoints hold run data.** Model responses, tool results, and the error messages of failed
-  steps (which can include a provider's error response body) are stored in the execution's durable
-  state for the `RetentionPeriodInDays` of the durable configuration. Anyone who can read the
-  execution history can read them, so keep the retention period short for sensitive workloads.
+- **A retried model step reports its attempt.** A model step the SDK retries, including after a `retry_after` wait,
+  streams its events again with a higher
+  [`execution_attempt`][pydantic_ai.messages.ModelResponseOrigin.execution_attempt] on their
+  [`origin`](../agent.md#replaced-responses), so an `event_stream_handler` can drop the earlier run's events. The
+  attempt comes from the SDK's `StepContext.attempt`, which older versions of `aws-durable-execution-sdk-python`
+  don't have; on those, it stays `1`.
+- **A checkpointed tool's `ctx.enqueue()` is carried by its checkpoint**: the message is queued
+  when the tool step returns, on the first invocation and on resume alike. Other durable steps,
+  such as an `event_stream_handler` (which runs inside the model step for model events and its own
+  step for agent events), don't carry it: a resumed execution serves the recorded step output and
+  would drop the enqueued messages, so `ctx.enqueue()` raises there. Enqueue from handler-level
+  code instead.
+- **A failed step delivers what its tool enqueued and emitted.** A tool or durable operation that
+  called `ctx.enqueue()` or `ctx.emit()` before it raised leaves them, as outside durable execution,
+  when the run recovers from the error, such as with an `on_tool_execute_error` hook: the step
+  checkpoints them in its error's data like a step result, and fails with a `StepError` that keeps
+  the original error's type, on the first invocation and on resume alike. An error the run decides
+  on by its type, such as a model error or one a retry can't fix, fails its step without them, and
+  so do side effects that encode to more than 32 KiB of JSON, those of a step with its own `serdes`,
+  which the SDK doesn't apply to an error's data, or any on SDK versions before 2.0.
+- **`ctx.in_flight` raises throughout a durable execution**, in handler-level code and in steps alike.
+  Lambda runs tool calls sequentially and records steps in the order they run, so work can't run
+  alongside the run. See
+  [Work that outlives a step](../capabilities/custom.md#in-flight-work).
+- **Checkpoints hold run data.** Model responses, tool results, the error messages of failed
+  steps (which can include a provider's error response body), and what a failed step enqueued and
+  emitted are stored in the execution's durable state for the `RetentionPeriodInDays` of the durable
+  configuration. Anyone who can read the execution history can read them, so keep the retention
+  period short for sensitive workloads.
 - **Budgets.** A durable execution allows 30,000 operations and 100 MB of cumulative checkpointed
   state. A turn costs one model step plus one step per tool call, so the operation budget is
   generous, but large tool results consume the state budget: return a reference (an S3 key, say)
@@ -415,7 +461,7 @@ agent that start concurrently. A run started inside a parallel branch gets a ran
 Tool metadata under the `aws_lambda` key configures that tool's step. It accepts the `StepConfig`
 fields `retry_strategy`, `step_semantics`, and `serdes`:
 
-```python {test="skip" lint="skip"}
+```python {lint="skip"}
 from aws_durable_execution_sdk_python.config import StepSemantics
 from pydantic_ai.toolsets import FunctionToolset
 
@@ -440,6 +486,10 @@ overrides it key by key, so a tool that sets only `step_semantics` keeps the bas
 
 `AWSLambdaDurability` orders itself innermost, so any other capability's contribution to a model
 request is already applied inside the durable step. Attach it alongside other capabilities as usual.
+
+## Telemetry
+
+`AWSLambdaDurability` emits no spans of its own. A step served from its checkpoint emits no telemetry: [instrumentation](../capabilities/instrumentation.md) records a model request's or tool call's span, and a model request's token and cost metrics, in the invocation that ran it, and an agent run's span in each invocation that did work for it. A resumed execution's traces show only the work that invocation did, and costs are counted once.
 
 ## Further reading
 

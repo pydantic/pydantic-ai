@@ -11,6 +11,8 @@ from pydantic_ai import (
     ModelMessage,
     ModelResponse,
 )
+from pydantic_ai._request_settings import merge_request_settings, resolve_request_settings
+from pydantic_ai._run_context import get_current_run_context
 from pydantic_ai._utils import fill_run_metadata
 from pydantic_ai.agent import EventStreamHandler
 from pydantic_ai.models import CompletedStreamedResponse, Model, ModelRequestParameters, StreamedResponse
@@ -19,8 +21,10 @@ from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import RunContext
 
+from ..._context_size import mark_context_window
 from .._operation_backend import durable_unit_scope
 from .._utils import reject_serving_wrapper
+from ._request_settings import dispatch_request_settings, dispatched_request_settings, uncached_if_settings_unkeyable
 from ._types import TaskConfig, default_task_config
 
 
@@ -36,6 +40,12 @@ def _stamp_response_provenance(response: ModelResponse, messages: list[ModelMess
     if messages:  # pragma: no branch
         final_request = messages[-1]
         fill_run_metadata(response, run_id=final_request.run_id, conversation_id=final_request.conversation_id)
+
+
+def _sent_model_settings(model_settings: ModelSettings | None) -> ModelSettings | None:
+    """A task's recorded settings, plus what capabilities added with `resolve_model_settings` as it was dispatched."""
+    dispatched = dispatched_request_settings()
+    return merge_request_settings(model_settings, None if dispatched is None else dispatched.settings)
 
 
 class PrefectModel(WrapperModel):
@@ -61,9 +71,11 @@ class PrefectModel(WrapperModel):
             model_settings: ModelSettings | None,
             model_request_parameters: ModelRequestParameters,
         ) -> ModelResponse:
+            sent_settings = _sent_model_settings(model_settings)
             with durable_unit_scope():
-                response = await super(PrefectModel, self).request(messages, model_settings, model_request_parameters)
+                response = await super(PrefectModel, self).request(messages, sent_settings, model_request_parameters)
             _stamp_response_provenance(response, messages)
+            mark_context_window(response, self.wrapped.model_name, self.wrapped.context_window)
             return response
 
         self._wrapped_request = wrapped_request
@@ -76,9 +88,10 @@ class PrefectModel(WrapperModel):
             ctx: RunContext[Any] | None,
         ) -> ModelResponse:
             event_stream_handler = self._get_event_stream_handler()
+            sent_settings = _sent_model_settings(model_settings)
             with durable_unit_scope():
                 async with open_durable_unit_stream(
-                    self.wrapped, messages, model_settings, model_request_parameters, ctx
+                    self.wrapped, messages, sent_settings, model_request_parameters, ctx
                 ) as streamed_response:
                     if event_stream_handler is not None:
                         assert ctx is not None, (
@@ -92,6 +105,7 @@ class PrefectModel(WrapperModel):
                         pass
             response = streamed_response.get()
             _stamp_response_provenance(response, messages)
+            mark_context_window(response, self.wrapped.model_name, self.wrapped.context_window)
             return response
 
         self._wrapped_request_stream = request_stream_task
@@ -102,6 +116,18 @@ class PrefectModel(WrapperModel):
 
         self._wrapped_cancel_suspended_response = cancel_suspended_response_task
 
+    @asynccontextmanager
+    async def _dispatch(self, run_context: RunContext[Any] | None) -> AsyncGenerator[TaskConfig]:
+        """Resolve the request's `resolve_model_settings` settings in the flow, for its task's cache key and body.
+
+        Prefect computes the key before the task runs. Outside a flow, the agent graph already added them.
+        """
+        if FlowRunContext.get() is None:
+            yield self.task_config
+            return
+        with dispatch_request_settings(await resolve_request_settings(run_context, self.wrapped)):
+            yield uncached_if_settings_unkeyable(self.task_config)
+
     def _start_request_deadline(self, model_settings: ModelSettings | None, *, stream: bool) -> RequestDeadline | None:
         # In a flow, the task consumes the stream before this side gets it, so the task enforces the
         # `first_event_timeout` deadline, and this side just `request_timeout`'s.
@@ -110,6 +136,9 @@ class PrefectModel(WrapperModel):
 
     def _with_serving_wrapper(self, wrap: Callable[[Model], Model]) -> Model:
         return reject_serving_wrapper(self, wrap, 'PrefectAgent', 'PrefectDurability')
+
+    def _hands_requests_to_durable_unit(self) -> bool:
+        return FlowRunContext.get() is not None
 
     def _run_scope(self) -> AbstractAsyncContextManager[None]:
         # The flow's run must not create resources shared across durable tasks implicitly.
@@ -124,9 +153,10 @@ class PrefectModel(WrapperModel):
         model_request_parameters: ModelRequestParameters,
     ) -> ModelResponse:
         """Make a model request, wrapped as a Prefect task when in a flow."""
-        return await self._wrapped_request.with_options(
-            name=f'Model Request: {self.wrapped.model_name}', **self.task_config
-        )(messages, model_settings, model_request_parameters)
+        async with self._dispatch(get_current_run_context()) as task_config:
+            return await self._wrapped_request.with_options(
+                name=f'Model Request: {self.wrapped.model_name}', **task_config
+            )(messages, model_settings, model_request_parameters)
 
     async def cancel_suspended_response(self, response: ModelResponse) -> None:
         """Cancel a server-side suspended/background response, wrapped as a Prefect task.
@@ -163,9 +193,10 @@ class PrefectModel(WrapperModel):
                 return
 
         # If in a flow, consume the stream in a task and return the final response
-        response = await self._wrapped_request_stream.with_options(
-            name=f'Model Request (Streaming): {self.wrapped.model_name}', **self.task_config
-        )(messages, model_settings, model_request_parameters, run_context)
+        async with self._dispatch(run_context) as task_config:
+            response = await self._wrapped_request_stream.with_options(
+                name=f'Model Request (Streaming): {self.wrapped.model_name}', **task_config
+            )(messages, model_settings, model_request_parameters, run_context)
         # Without an `event_stream_handler`, the task drained and discarded the real stream's events
         # (e.g. `agent.iter` inside a flow, where the caller drives the flow-side stream via
         # `node.stream(...)`/`stream_text()`). Replay the response's parts as events so that stream

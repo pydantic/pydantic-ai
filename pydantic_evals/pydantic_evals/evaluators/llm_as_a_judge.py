@@ -4,7 +4,7 @@ import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, fields as dataclass_fields, is_dataclass
 from textwrap import dedent
-from typing import Any, Literal, get_args
+from typing import Any, Literal, cast, get_args
 
 from pydantic import AliasChoices, BaseModel, Field, RootModel
 from pydantic.dataclasses import is_pydantic_dataclass
@@ -13,11 +13,14 @@ from pydantic.json_schema import JsonSchemaValue
 from pydantic_core import to_json
 
 from pydantic_ai import Agent, StructuredDict, UserContent, models
-from pydantic_ai._utils import is_model_like, is_str_dict
+from pydantic_ai._file_input import text_file_content
+from pydantic_ai._utils import has_yaml_structured_suffix, is_model_like, is_str_dict, is_text_like_media_type
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import MULTI_MODAL_CONTENT_TYPES, ModelResponse
+from pydantic_ai.messages import MULTI_MODAL_CONTENT_TYPES, BinaryContent, ModelResponse
+from pydantic_ai.models.decision import DecisionModel
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.wrapper import WrapperModel
+from pydantic_ai.profiles.decision import DecisionModelProfile
 from pydantic_ai.settings import ModelSettings
 
 __all__ = (
@@ -96,6 +99,17 @@ def _resolve_judge_model(model: models.Model | models.KnownModelName | str | Non
     if isinstance(model, models.Model):
         return model
     return models.infer_model(model)
+
+
+def _judge_score_levels(model: models.Model) -> int | None:
+    """The most rubric levels every model that may handle the request can score, `None` for no limit."""
+    if isinstance(model, FallbackModel):
+        limits = [limit for candidate in model.models if (limit := _judge_score_levels(candidate)) is not None]
+        return min(limits, default=None)
+    if isinstance(model, WrapperModel):
+        return _judge_score_levels(model.wrapped)
+    default = model.max_score_levels if isinstance(model, DecisionModel) else None
+    return cast(DecisionModelProfile, model.profile).get('decision_max_score_levels', default)
 
 
 def _model_supports_text_output(model: models.Model) -> bool:
@@ -419,8 +433,31 @@ def _section_items(content: Any) -> list[str | UserContent]:
     return [item if isinstance(item, (str, *MULTI_MODAL_CONTENT_TYPES)) else _stringify(item) for item in items]
 
 
+def _text_file_texts(sections: Sequence[Sequence[str | UserContent]]) -> list[str]:
+    """The text of each file in `sections` that an adapter inlines into the prompt as text, framed as it writes it.
+
+    The judge has no model when it builds the prompt, so a file counts when any adapter inlines it: the widest rule,
+    which is the Mistral one and includes every file any adapter inlines.
+    """
+    texts = (
+        text_file_content(
+            item,
+            inlines_text_file=lambda file: (
+                isinstance(file, BinaryContent)
+                and (
+                    is_text_like_media_type(file.media_type)
+                    or (has_yaml_structured_suffix(file.media_type) and not file.is_image)
+                )
+            ),
+        )
+        for items in sections
+        for item in items
+    )
+    return [text for text in texts if text is not None]
+
+
 def _section_tag_suffix(sections: Sequence[Sequence[str | UserContent]], rubric: str | None) -> str:
-    """The suffix for every section's tags, which is empty unless one of `sections` contains a section tag."""
+    """The suffix for every section's tags, which is empty unless one of `sections` contains a section tag, in a string or a text file."""
     # Next to multimodal content, strings are separate parts, which a provider may join with nothing between them.
     multimodal = any(not isinstance(item, str) for items in sections for item in items)
     separators = ('\n', '') if multimodal else ('\n',)
@@ -429,6 +466,7 @@ def _section_tag_suffix(sections: Sequence[Sequence[str | UserContent]], rubric:
         for items in sections
         for separator in separators
     ]
+    texts.extend(_text_file_texts(sections))
     if not any(_SECTION_TAG.search(text) for text in texts):
         return ''
     used = set(_NUMBERED_SECTION_NAME.findall('\n'.join([*texts, str(rubric)])))
@@ -455,7 +493,7 @@ def _build_prompt(
     A judge whose questions live on its output type rather than in the prompt passes no `rubric`,
     so the prompt carries only the material to judge.
 
-    When the input, output or expected output contains a section tag, every section's tags get the
+    When the input, output or expected output contains a section tag, in a string or a text file, every section's tags get the
     first number not used in any of them or in the rubric, as in `<Output_1>`. So the content goes in as
     written, in tags it can't contain. The rubric doesn't trigger this and goes in as written too, so
     once the tags are numbered, a rubric that names a section by its tag, such as `<Output>`, refers
@@ -661,8 +699,12 @@ class _GEvalResult:
     score: int
 
 
-def _g_eval_output_type(score_range: tuple[int, int]) -> type[JsonSchemaValue]:
-    """A normalized integer rubric for a judge that cannot write the reasoning trace."""
+def _g_eval_output_type(score_range: tuple[int, int], *, rubric: bool) -> type[JsonSchemaValue]:
+    """A normalized integer rubric for a judge that cannot write the reasoning trace.
+
+    With `rubric=False`, the levels are left unmarked, which a decision model asks as a pick-one: for a range with
+    more levels than the judge can score as a rubric.
+    """
     minimum, maximum = score_range
     levels: list[dict[str, int | str]] = []
     for score in range(minimum, maximum + 1):
@@ -673,15 +715,17 @@ def _g_eval_output_type(score_range: tuple[int, int]) -> type[JsonSchemaValue]:
         else:
             description = f'{score}: an intermediate score between the worst and best.'
         levels.append({'const': score - minimum, 'description': description})
+    score_schema: JsonSchemaValue = {
+        'description': 'What score does the output earn according to the criteria and evaluation steps?',
+        'anyOf': levels,
+    }
+    if rubric:
+        # The bounds mark the levels as an ordered rubric rather than a pick-one.
+        score_schema |= {'minimum': 0, 'maximum': maximum - minimum}
     return StructuredDict(
         {
             'type': 'object',
-            'properties': {
-                'score': {
-                    'description': 'What score does the output earn according to the criteria and evaluation steps?',
-                    'anyOf': levels,
-                }
-            },
+            'properties': {'score': score_schema},
             'required': ['score'],
             'additionalProperties': False,
         },
@@ -756,7 +800,11 @@ async def _judge_g_eval(
                 user_prompt,
                 model=resolved_model,
                 model_settings=model_settings,
-                output_type=_g_eval_output_type(score_range),
+                # A range with more levels than the judge scores as a rubric is asked as a pick-one, as it was
+                # before rubrics were marked, rather than refused.
+                output_type=_g_eval_output_type(
+                    score_range, rubric=(limit := _judge_score_levels(resolved_model)) is None or score_levels <= limit
+                ),
             )
         ).output.get('score')
         if not isinstance(normalized, int) or isinstance(normalized, bool):

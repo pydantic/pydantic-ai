@@ -1,5 +1,6 @@
 """Edit and Retry of an earlier prompt from the browser, which rewind the conversation as the terminal's Esc Esc does."""
 
+from collections.abc import AsyncIterator
 from typing import ClassVar
 
 import anyio
@@ -7,6 +8,9 @@ import pytest
 from starlette.testclient import WebSocketTestSession
 
 from pydantic_ai import Agent
+from pydantic_ai.capabilities import ProcessHistory
+from pydantic_ai.messages import ModelMessage
+from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_pax.builtin_plugins.web.protocol import (
     PROTOCOL,
@@ -23,7 +27,9 @@ from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.plugins import Plugin, TurnEnd
 from pydantic_ai_pax.runtime import image_codec
 from pydantic_ai_pax.runtime.image_codec import decode_images
-from tests.pax.test_web import TOKEN, MakeWeb, encoded, make_web, png, receive_until
+from tests._timeouts import READINESS_WAIT_TIMEOUT
+from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
+from tests.pax.test_web import TOKEN, MakeWeb, Web, encoded, make_web, png, receive_until
 from tests.pax.test_web_queue import ORIGIN, waiting_agent
 
 __all__ = ['make_web']
@@ -105,6 +111,7 @@ def test_edit_and_retry_replace_a_prompt_and_every_later_turn(make_web: MakeWeb)
                 {'detail': "Images waiting in this session's prompt leave no room for these (32 MiB limit)."},
             )
             web_.shell.images.pending.clear()
+        assert receive_until(socket, Snapshot)[1].items == [], 'the browser follows the rewind'
         restored = receive_until(socket, Snapshot)[1].items
         assert [item.kind for item in restored] == ['user', 'assistant', 'turn'] * 2, 'the browser gets it back'
         assert prompts() == [('A', [image_id(red)]), ('B', [])], 'a refusal keeps the history'
@@ -203,3 +210,71 @@ def test_rewinding_waits_for_a_command(make_web: MakeWeb) -> None:
         receive_until(socket, Notice)
         web_.post('/api/input', {'text': '/exit'})
         assert running.result(timeout=10) == 'exit'
+
+
+def snapshots_before_a_notice(web_: Web, socket: WebSocketTestSession) -> list[Snapshot]:
+    """The snapshots browsers got before the notice of a `/missing` sent now, so nothing sent waits forever."""
+    web_.post('/api/input', {'text': '/missing'})
+    received, _ = receive_until(socket, Notice)
+    return [message for message in received if isinstance(message, Snapshot)]
+
+
+def test_history_replaced_outside_a_turn_reaches_the_browser(make_web: MakeWeb) -> None:
+    """A terminal `!` line and a between-turn `commit_messages`, as the terminal's rewind makes, send browsers a snapshot."""
+    web_ = make_web(Agent(TestModel(call_tools=[], custom_output_text='done'), deps_type=type(None)))
+    with web_.client.websocket_connect(f'/ws?token={TOKEN}&protocol={PROTOCOL}', headers=ORIGIN) as socket:
+        socket.receive_text()
+        running = web_.run()
+        web_.post('/api/input', {'text': 'A'})
+        settle(socket)
+        web_.portal.call(web_.plugin.service.default().session.send_input, '!echo shell-line')
+        [shown] = snapshots_before_a_notice(web_, socket)
+        assert [item.kind for item in shown.items] == ['user', 'assistant', 'turn', 'tool']
+        session = web_.shell.session
+        web_.portal.call(session.commit_messages, session.messages[:0])
+        [shown] = snapshots_before_a_notice(web_, socket)
+        assert shown.items == []
+        web_.post('/api/input', {'text': '/exit'})
+        assert running.result(timeout=READINESS_WAIT_TIMEOUT) == 'exit'
+
+
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+@pytest.mark.parametrize('outcome', ['completed', 'failed', 'cancelled'])
+def test_a_turn_that_compacts_its_history_sends_the_browser_a_snapshot(make_web: MakeWeb, outcome: str) -> None:
+    """Prompts a turn's compaction drops leave the browser, which no longer offers to edit them, however the turn ends."""
+
+    def compact(messages: list[ModelMessage]) -> list[ModelMessage]:
+        return messages[-1:] if len(messages) > 3 else messages
+
+    answered: list[None] = []
+    stuck = anyio.Event()
+
+    async def answer(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        answered.append(None)
+        if len(answered) == 3 and outcome == 'failed':
+            raise RuntimeError('provider down')
+        if len(answered) == 3 and outcome == 'cancelled':
+            stuck.set()
+            await anyio.sleep_forever()
+        yield 'done'
+
+    agent = Agent(FunctionModel(stream_function=answer), deps_type=type(None), capabilities=[ProcessHistory(compact)])
+    web_ = make_web(agent)
+
+    def turn(text: str) -> list[Snapshot]:
+        web_.post('/api/input', {'text': text})
+        if text == 'C' and outcome == 'cancelled':
+            web_.portal.call(stuck.wait)
+            assert web_.post('/api/interrupt').json() == {'interrupted': True}
+        receive_until(socket, TurnEnded)
+        received, _ = receive_until(socket, SessionsChanged)
+        return [message for message in received if isinstance(message, Snapshot)]
+
+    with web_.client.websocket_connect(f'/ws?token={TOKEN}&protocol={PROTOCOL}', headers=ORIGIN) as socket:
+        socket.receive_text()
+        running = web_.run()
+        assert turn('A') == turn('B') == [], 'a turn adding to the history sends none'
+        [shown] = turn('C')
+        assert [item.text for item in shown.items if item.kind == 'user'] == ['C']
+        web_.post('/api/input', {'text': '/exit'})
+        assert running.result(timeout=READINESS_WAIT_TIMEOUT) == 'exit'

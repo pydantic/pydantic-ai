@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING
+from dataclasses import KW_ONLY, dataclass, replace
+
+from pydantic import JsonValue
+from pydantic_core import to_json
 
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import (
@@ -15,10 +17,7 @@ from pydantic_ai.messages import (
     ToolCallPart,
 )
 from pydantic_ai.tools import AgentDepsT, RunContext
-from pydantic_ai_harness.compaction._shared import compact_with_span, context_for_request, estimate_text_tokens
-
-if TYPE_CHECKING:
-    from pydantic_ai.models import ModelRequestContext
+from pydantic_ai_harness.compaction._shared import compact_with_span, estimate_text_tokens
 
 _CLAMP_MARKER = '\n[clamped: removed {removed} of {original} characters]\n'
 """Inserted between the head and tail slices of a clamped part. `{removed}` and `{original}`
@@ -50,9 +49,10 @@ class ClampOversizedMessages(AbstractCapability[AgentDepsT]):
     - `ToolCallPart` args, when `clamp_tool_call_args` is set (the same failure shape for a
       giant tool-call payload). The args are replaced with a small JSON object so they stay
       valid function arguments; the original call already executed, so this only shrinks the
-      history copy. Framework-typed subclasses (`ToolSearchCallPart`, `LoadCapabilityCallPart`)
-      are never clamped: their typed args must survive the `ModelMessagesTypeAdapter`
-      round-trip that persistence relies on.
+      history copy. A typed subclass (`RunCodeCallPart`, `ToolSearchCallPart`, ...) keeps its
+      args' shape, with each long string in them clamped, so it survives the
+      `ModelMessagesTypeAdapter` round-trip that persistence relies on; one that would still be
+      oversized is left as it is.
 
     Request-side parts (user prompts, tool returns, system prompts) are out of scope: user
     input should not be silently rewritten, and oversized tool *returns* are the job of
@@ -69,8 +69,9 @@ class ClampOversizedMessages(AbstractCapability[AgentDepsT]):
     A part is clamped only when it is oversized *and* the clamp actually shrinks it, so set
     `keep_head_chars` + `keep_tail_chars` well below your per-part threshold.
 
-    Composes as the first tier of a `TieredCompaction` (run it before `ClearToolResults`):
-    it is the only zero-LLM way to keep a run alive after a runaway generation.
+    Register it on the agent next to the compaction strategies: it clamps before each request on its own
+    per-part trigger, not as a `TieredCompaction` tier, and it is the only zero-LLM way to keep a run alive
+    after a runaway generation.
 
     Example:
         ```python
@@ -84,6 +85,9 @@ class ClampOversizedMessages(AbstractCapability[AgentDepsT]):
         ```
     """
 
+    strategy_id = 'clamp_oversized_messages'
+
+    _: KW_ONLY
     max_part_tokens: int | None = None
     """Clamp a part whose estimated token count exceeds this value. `None` disables this trigger."""
 
@@ -126,17 +130,54 @@ class ClampOversizedMessages(AbstractCapability[AgentDepsT]):
             return True
         return False
 
-    def _clamp(self, text: str) -> str | None:
+    def _cut(self, text: str) -> str | None:
         """Return the head/tail-clamped form of *text*, or `None` if it would not shrink."""
-        if not self._is_oversized(text):
-            return None
         head = text[: self.keep_head_chars]
         tail = text[len(text) - self.keep_tail_chars :] if self.keep_tail_chars else ''
         removed = len(text) - len(head) - len(tail)
         clamped = head + _CLAMP_MARKER.format(removed=removed, original=len(text)) + tail
-        if len(clamped) >= len(text):
+        return clamped if len(clamped) < len(text) else None
+
+    def _clamp(self, text: str) -> str | None:
+        """Return the clamped form of oversized *text*, or `None` if it is not oversized or would not shrink."""
+        return self._cut(text) if self._is_oversized(text) else None
+
+    def _cut_strings(self, value: JsonValue) -> JsonValue:
+        """*value* with every string in it that a cut shrinks clamped, keeping its shape."""
+        if isinstance(value, str):
+            return self._cut(value) or value
+        if isinstance(value, dict):
+            return {key: self._cut_strings(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [self._cut_strings(item) for item in value]
+        return value
+
+    def _clamp_args(self, part: ToolCallPart) -> str | dict[str, JsonValue] | None:
+        """The clamped args of an oversized call, or `None` if it is not clamped."""
+        if type(part) is ToolCallPart:
+            clamped = self._clamp(part.args_as_json_str())
+            return None if clamped is None else {_CLAMP_ARGS_KEY: clamped}
+        # A typed subclass (`RunCodeCallPart`, `ToolSearchCallPart`, ...) narrows `args` to a shape that
+        # `ModelMessagesTypeAdapter` validates when persisted history is restored (e.g. a `StepPersistence`
+        # resume), so its args keep their shape and only the strings in them are cut. Args that aren't a JSON
+        # object (a call cut off mid-stream) are cut as one raw string. Valid args that stay oversized are left
+        # as they are: cutting them any further would break their shape or hide what the call did (#18312).
+        raw = part.args_as_json_str()
+        if not self._is_oversized(raw):
             return None
-        return clamped
+        raw = part.args if isinstance(part.args, str) else raw
+        try:
+            args: dict[str, JsonValue] = part.args_as_dict(raise_if_invalid=True)
+        except (ValueError, AssertionError):
+            return self._cut(raw)
+        clamped = self._cut_strings(args)
+        if (
+            isinstance(clamped, dict)
+            and not self._is_oversized(to_json(clamped).decode())
+            and replace(part, args=clamped).typed_args is not None
+        ):
+            return clamped
+        return None
 
     def _clamp_part(self, part: ModelResponsePart) -> ModelResponsePart | None:
         """The clamped copy of *part*, or `None` if it is not clamped."""
@@ -145,15 +186,9 @@ class ClampOversizedMessages(AbstractCapability[AgentDepsT]):
             # The OpenAI Responses API resolves an item ID to its stored copy and ignores the
             # content sent with it, so an edited part can't keep its ID. Same for the args below.
             return None if clamped is None else replace(part, content=clamped, id=None)
-        # Exact type, not `isinstance`: typed `ToolCallPart` subclasses such as
-        # `ToolSearchCallPart` and `LoadCapabilityCallPart` narrow `args` to a typed shape
-        # that `ModelMessagesTypeAdapter` validates when persisted history is restored
-        # (e.g. a `StepPersistence` resume). Replacing that shape with the `_clamped`
-        # object keeps the concrete class but fails the round-trip, so only plain tool
-        # calls are clamped.
-        if type(part) is ToolCallPart and self.clamp_tool_call_args:
-            clamped = self._clamp(part.args_as_json_str())
-            return None if clamped is None else replace(part, args={_CLAMP_ARGS_KEY: clamped}, id=None)
+        if isinstance(part, ToolCallPart) and self.clamp_tool_call_args:
+            args = self._clamp_args(part)
+            return None if args is None else replace(part, args=args, id=None)
         return None
 
     async def compact(
@@ -180,21 +215,13 @@ class ClampOversizedMessages(AbstractCapability[AgentDepsT]):
             out.append(replace(message, parts=new_parts) if changed else message)
         return out
 
-    async def before_model_request(
-        self,
-        ctx: RunContext[AgentDepsT],
-        request_context: ModelRequestContext,
-    ) -> ModelRequestContext:
-        """Clamp any oversized response part before the request is sent."""
-        messages: list[ModelMessage] = list(ctx.messages)
-        request_ctx = context_for_request(ctx, request_context)
-        compacted = await compact_with_span(
-            request_ctx,
-            strategy='ClampOversizedMessages',
+    async def process_history(self, ctx: RunContext[AgentDepsT], messages: list[ModelMessage]) -> list[ModelMessage]:
+        """Clamp any oversized response part; the clamped history is sent and kept."""
+        # Not recorded: clamping's own reclaim has never fed the usage-reporter correction.
+        return await compact_with_span(
+            ctx,
+            strategy=self.strategy_id,
             messages=messages,
-            compact=lambda: self.compact(messages, request_ctx),
+            compact=lambda: self.compact(messages, ctx),
             tokenizer=self.tokenizer,
         )
-        ctx.messages[:] = compacted
-        # Not recorded: clamping's own reclaim has never fed the usage-reporter correction.
-        return replace(request_context, messages=compacted)

@@ -239,6 +239,10 @@ async def test_partially_answered_parallel_tool_calls():
                         timestamp=TS,
                         outcome='interrupted',
                     ),
+                    UserPromptPart(
+                        content='<system>The following tool(s) are no longer available: `get_volume`</system>',
+                        timestamp=IsDatetime(),
+                    ),
                 ],
                 timestamp=IsDatetime(),
                 run_id=IsStr(),
@@ -1373,10 +1377,9 @@ async def test_full_pipeline_idempotent_and_deterministic():
             ModelResponse(
                 parts=[
                     ToolCallPart('real_tool', {'a': 1}, tool_call_id='real_1'),
-                    NativeToolCallPart(
-                        'code_execution', {'code': 'x'}, tool_call_id='srv_1', provider_name='anthropic'
-                    ),
-                    NativeToolReturnPart('code_execution', 'y', tool_call_id='srv_1', provider_name='anthropic'),
+                    # The model's own, so `prepare_messages` sends it as it is rather than as a frame.
+                    NativeToolCallPart('code_execution', {'code': 'x'}, tool_call_id='srv_1', provider_name='function'),
+                    NativeToolReturnPart('code_execution', 'y', tool_call_id='srv_1', provider_name='function'),
                 ],
                 timestamp=TS,
             ),
@@ -1792,6 +1795,10 @@ async def test_tool_return_answering_call_across_intervening_response():
                 parts=[
                     ToolReturnPart(tool_name='get_weather', content='Sunny', tool_call_id='call_1', timestamp=TS),
                     UserPromptPart(content='Thanks.', timestamp=IsDatetime()),
+                    UserPromptPart(
+                        content='<system>The following tool(s) are no longer available: `get_weather`</system>',
+                        timestamp=IsDatetime(),
+                    ),
                 ],
                 timestamp=IsDatetime(),
             ),

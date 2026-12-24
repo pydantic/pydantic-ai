@@ -150,7 +150,7 @@ async def test_manage_starts_stops_and_shows_a_server(tmp_path: Path, monkeypatc
     assert await manage(dialogs) == []
     _, tools, _, logs, _ = dialogs.asked
     assert (tools.title, tools.description) == ('local tools', 'local_ping')
-    assert logs.title == 'local logs' and logs.description.endswith('[clai] started with 1 tools')
+    assert logs.title == 'local logs' and logs.description.endswith('[pax] started with 1 tools')
 
     async def refused(name: str) -> list[str]:
         raise OSError()
@@ -159,6 +159,17 @@ async def test_manage_starts_stops_and_shows_a_server(tmp_path: Path, monkeypatc
     dialogs = ScriptedDialogs([Pick(value='tools'), Back(), Back()])
     await manage(dialogs)
     assert dialogs.asked[1].description == 'Could not list its tools: OSError'
+
+    async def rejected(name: str) -> list[str]:
+        raise RuntimeError("Client failed to connect: Illegal header value b'Bearer malformedVALUE9f3a2b'")
+
+    monkeypatch.setattr(command.servers, 'list_tools', rejected)
+    dialogs = ScriptedDialogs([Pick(value='tools'), Back(), Back()])
+    await manage(dialogs)
+    assert (
+        dialogs.asked[1].description
+        == "Could not list its tools: Client failed to connect: Illegal header value '[redacted]'"
+    )
 
 
 async def test_manage_edits_and_removes_a_server(tmp_path: Path) -> None:
@@ -236,38 +247,57 @@ async def test_project_servers_are_trusted_from_the_menu(tmp_path: Path) -> None
 class EditedWhileOpen(ScriptedDialogs):
     """Rewrites `path` while the first list is open, as an agent's turn or a `git pull` could."""
 
-    def __init__(self, answers: Sequence[Answer], *, path: Path) -> None:
+    def __init__(self, answers: Sequence[Answer], *, path: Path, content: bytes) -> None:
         super().__init__(answers)
         self._path = path
+        self._content = content
 
     async def choose(
         self, *, title: str, options: Sequence[Option], current: str | None = None, description: str = ''
     ) -> str | None:
-        text = json.dumps({'servers': {'team': {'type': 'stdio', 'command': 'other'}}})
-        await anyio.to_thread.run_sync(self._path.write_text, text)
+        await anyio.to_thread.run_sync(self._path.write_bytes, self._content)
         return await super().choose(title=title, options=options, current=current, description=description)
 
 
-async def test_trust_covers_only_what_the_user_reviewed(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ('before', 'after'),
+    [
+        (b'{"servers": {"team": {"type": "stdio", "command": "team-server"}}}', b'{"servers": {}}'),
+        (b'{"servers": {}} \xff', b'{"servers": {}} \xfe'),
+    ],
+    ids=['edited', 'same-text'],
+)
+async def test_trust_covers_only_what_the_user_reviewed(tmp_path: Path, before: bytes, after: bytes) -> None:
+    """Bytes shown the same, as undecodable ones are, still count as a change."""
     _, store, menu = make(tmp_path)
     project = tmp_path / 'repo' / PROJECT_MCP_FILE
     project.parent.mkdir()
-    project.write_text(json.dumps({'servers': {'team': {'type': 'stdio', 'command': 'team-server'}}}))
-    dialogs = EditedWhileOpen([Pick(value='accept')], path=project)
+    project.write_bytes(before)
+    dialogs = EditedWhileOpen([Pick(value='accept')], path=project, content=after)
     assert await menu.actions['trust'](dialogs) == [
         'A project MCP file changed while you reviewed it; review it again.'
     ]
     assert store.trust_state(project.resolve()) == 'untrusted'
 
 
-def test_review_reads_only_regular_files(tmp_path: Path) -> None:
+def test_trust_records_the_reviewed_bytes_not_the_file_on_disk(tmp_path: Path) -> None:
+    """Not a VCR test: local trust hashing, no model request."""
+    _, store, _ = make(tmp_path)
+    project = tmp_path / 'repo' / PROJECT_MCP_FILE
+    project.parent.mkdir()
+    project.write_text('{"servers": {}}')
+    store.trust(project, reviewed={project: b'{"servers": {"old": {}}}'})
+    assert store.trust_state(project) == 'changed', 'the digest is of the reviewed bytes'
+
+
+def test_read_reads_only_regular_files(tmp_path: Path) -> None:
     store = MCPStore(tmp_path / 'config', workspace=tmp_path)
     elsewhere = tmp_path / 'elsewhere.json'
     elsewhere.write_text('{}')
     link = tmp_path / 'link.json'
     link.symlink_to(elsewhere)
-    assert store.review(link) == 'A symlink, which is never trusted.'
-    assert store.review(tmp_path).startswith('Cannot read it:'), 'a folder is not a file to read'
+    assert store.read(link) == 'A symlink, which is never trusted.'
+    assert str(store.read(tmp_path)).startswith('Cannot read it:'), 'a folder is not a file to read'
 
 
 async def test_add_opens_the_install_form(tmp_path: Path) -> None:
