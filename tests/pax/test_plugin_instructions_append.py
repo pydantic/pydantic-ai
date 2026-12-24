@@ -776,10 +776,24 @@ async def test_existing_group_id_keeps_original_binding(tmp_path: Path, owner: s
 
 
 @pytest.mark.parametrize('owner', ['agent', 'session'])
-@pytest.mark.parametrize('deferred', [False, True])
+@pytest.mark.parametrize(
+    'deferred',
+    [
+        pytest.param(
+            False, marks=pytest.mark.moves_cache_prefix(reason='The factory stops returning its eager instructions.')
+        ),
+        True,
+    ],
+)
 async def test_a_group_leaves_a_factory_result_its_id(tmp_path: Path, owner: str, deferred: bool) -> None:
     model = Recorder()
     prompts: list[str] = []
+    bound: list[AbstractCapability[None] | None] = []
+
+    @dataclass
+    class Watch(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            bound.append(ctx.capabilities.get('plugin_greeter'))
 
     async def factory(ctx: RunContext[None]) -> AbstractCapability[None] | None:
         prompts.append(str(ctx.prompt))
@@ -789,7 +803,8 @@ async def test_a_group_leaves_a_factory_result_its_id(tmp_path: Path, owner: str
         return Capability(id='plugin_greeter', instructions='Original.', description='Own.', defer_loading=deferred)
 
     process = ProcessPlugins[None](store=SettingsStore(tmp_path / 'config.db'))
-    session = Live(tmp_path, model, process=process, name='custom', extra=(factory,) if owner == 'agent' else ())
+    extra = (Watch(), factory) if owner == 'agent' else (Watch(),)
+    session = Live(tmp_path, model, process=process, name='custom', extra=extra)
     session.supplied = (factory,) if owner == 'session' else ()
     await session.loader.load_all()
     await session.prompt('Hi')
@@ -798,11 +813,13 @@ async def test_a_group_leaves_a_factory_result_its_id(tmp_path: Path, owner: str
     await session.prompt('Again')
     await session.prompt('Once more')
     assert prompts == ['Hi', 'Again', 'Once more']
+    assert [capability and capability.get_description() for capability in bound] == ['Own.'] * 3
     assert len(set(model.instructions)) == 1
     assert ('Original.' in str(model.instructions[0])) is not deferred
     assert model.appended(1)[1:] == [loaded()]
     assert model.appended(2) == []
     await session.prompt('Without')
+    assert bound[3] is None
     assert 'Original.' not in str(model.instructions[3])
     assert loaded() not in model.appended(3)
     await session.loader.close('exit')
