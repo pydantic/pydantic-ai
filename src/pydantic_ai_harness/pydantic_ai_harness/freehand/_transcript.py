@@ -6,6 +6,8 @@ import base64
 import hashlib
 import json
 import re
+import shlex
+import uuid
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, replace
@@ -60,8 +62,15 @@ from pydantic_ai.messages import (
     sanitize_messages,
 )
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
-from pydantic_ai.workspaces import Workspace, WorkspaceError
-from pydantic_ai_harness._workspace import is_inside_dir, metadata_dir, restrict_metadata_dir, stat_or_none
+from pydantic_ai.workspaces import LocalWorkspaceBackend, Workspace, WorkspaceError
+from pydantic_ai_harness._workspace import (
+    innermost_backend,
+    is_inside_dir,
+    metadata_dir,
+    restrict_metadata_dir,
+    stat_or_none,
+    supports_commands,
+)
 from pydantic_ai_harness.freehand._instructions import (
     DEFAULT_TRANSCRIPT_SUBDIR,
     TRANSCRIPT_FILENAME,
@@ -99,6 +108,11 @@ _MAX_EDITED_TRANSCRIPT_BYTES: Final = 16 * 1024 * 1024
 _MAX_EDITED_JSON_DEPTH: Final = 64
 _MAX_EDITED_MESSAGES: Final = 2_000
 _MAX_EDITED_PARTS: Final = 10_000
+_SANDBOX_COMMAND_TIMEOUT: Final = 60
+_MAX_SANDBOX_APPEND_BYTES: Final = 48 * 1024
+"""Keeps an append, as base64, within the 64 KiB core sends in one command."""
+_SHA256_FUNCTION: Final = 'h() { [ -f "$1" ] && { sha256sum < "$1" || shasum -a 256 < "$1"; } 2>/dev/null; }; '
+_SHA256_OUTPUT_RE: Final = re.compile(r'([0-9a-f]{64})\s')
 _TRUSTED_ONLY_REQUEST_PART_TYPES = (
     CapabilityPart,
     CompactionPart,
@@ -930,6 +944,54 @@ async def _ensure_no_symlink_path(
         raise WorkspaceError(f'Transcript path {label!r} traverses or points to a symbolic link; refusing to use it.')
 
 
+async def _run_for_sha256(workspace: Workspace, script: str) -> str | None:
+    """The SHA-256 a POSIX `script` prints with `h`, run where the transcript is so its bytes stay there.
+
+    `None` when it fails, and on this machine or a workspace without commands, where the caller reads the file.
+    """
+    if (
+        not supports_commands(workspace)
+        or workspace.platform != 'posix'
+        or isinstance(innermost_backend(workspace), LocalWorkspaceBackend)
+    ):
+        return None
+    try:
+        result = await workspace.run(_SHA256_FUNCTION + script, shell=True, timeout=_SANDBOX_COMMAND_TIMEOUT)
+    except WorkspaceError:
+        return None
+    match = _SHA256_OUTPUT_RE.match(result.stdout)
+    return match.group(1) if result.exit_code == 0 and match else None
+
+
+async def _append_in_sandbox(
+    workspace: Workspace, workspace_path: str, added: bytes, base_sha: str, base_bytes: int, label: str
+) -> _TranscriptWriteResult | None:
+    """Add `added` to the array in the file hashing to `base_sha` without transferring that file, or return `None`."""
+    closing = len(b'\n]\n')
+    if len(added) > _MAX_SANDBOX_APPEND_BYTES or base_bytes <= closing:
+        return None
+    await _refuse_symlinks(workspace, workspace_path, label)
+    encoded = base64.b64encode(added).decode('ascii')
+    kept = base_bytes - closing
+    sha = await _run_for_sha256(
+        workspace,
+        f'f={shlex.quote(workspace_path)}; n="$f".{uuid.uuid4().hex}.tmp; trap \'rm -f "$n"\' EXIT; '
+        f'case "$(h "$f")" in {base_sha}*) ;; *) exit 1 ;; esac; '
+        # Copied first to keep the file's mode.
+        f'cp "$f" "$n" && {{ head -c {kept} "$f" && printf %s {encoded} | base64 -d; }} > "$n" '
+        '&& h "$n" && mv -f "$n" "$f"',
+    )
+    if sha is None:
+        return None
+    return _TranscriptWriteResult(workspace_path=workspace_path, sha256=sha, size_bytes=kept + len(added))
+
+
+async def _refuse_symlinks(workspace: Workspace, workspace_path: str, label: str) -> None:
+    """Refuse a transcript whose path, or a parent of it below the working directory, is a symbolic link."""
+    anchor, rel_parts = _split_inside_working_dir(workspace, workspace_path, await workspace.working_dir())
+    await _ensure_no_symlink_path(workspace, anchor, rel_parts, workspace_path, label)
+
+
 async def _write_transcript_bytes(
     workspace: Workspace,
     workspace_path: str,
@@ -937,9 +999,7 @@ async def _write_transcript_bytes(
     label: str,
 ) -> None:
     """Write `raw` to `workspace_path` through `workspace`, refusing symlink parents or targets."""
-    working_dir = await workspace.working_dir()
-    anchor, rel_parts = _split_inside_working_dir(workspace, workspace_path, working_dir)
-    await _ensure_no_symlink_path(workspace, anchor, rel_parts, workspace_path, label)
+    await _refuse_symlinks(workspace, workspace_path, label)
     await workspace.make_dir(workspace.paths.dirname(workspace_path))
     await workspace.write_bytes(workspace_path, raw)
 
@@ -953,9 +1013,7 @@ async def _read_transcript_bytes(
     entry = await stat_or_none(workspace, workspace_path)
     if entry is None:
         return 'missing', None, 0
-    working_dir = await workspace.working_dir()
-    anchor, rel_parts = _split_inside_working_dir(workspace, workspace_path, working_dir)
-    await _ensure_no_symlink_path(workspace, anchor, rel_parts, workspace_path, workspace_path)
+    await _refuse_symlinks(workspace, workspace_path, workspace_path)
     if entry.size is not None and entry.size > max_bytes:
         return 'oversized', None, entry.size
     try:
@@ -1078,7 +1136,15 @@ class _EditableTranscript(AbstractCapability[AgentDepsT]):
         Returns `None` without writing when the file isn't the one described.
         """
         workspace_path = await _prepare_transcript_path(ctx.workspace, configured_path, conversation_id)
+        label = (
+            resolve_transcript_path(configured_path, conversation_id) if configured_path is not None else workspace_path
+        )
         if append_to_sha is not None:
+            added = b',\n' + _dump_message_lines(_strip_request_scoped_parts(messages)) + b'\n]\n'
+            if appended := await _append_in_sandbox(
+                ctx.workspace, workspace_path, added, append_to_sha, append_base_bytes, label
+            ):
+                return appended
             status, existing, _ = await _read_transcript_bytes(ctx.workspace, workspace_path, append_base_bytes)
             if (
                 status != 'ok'
@@ -1087,20 +1153,17 @@ class _EditableTranscript(AbstractCapability[AgentDepsT]):
                 or _sha256(existing) != append_to_sha
             ):
                 return None
-            raw = existing[:-3] + b',\n' + _dump_message_lines(_strip_request_scoped_parts(messages)) + b'\n]\n'
+            raw = existing[:-3] + added
         elif earlier is not None:
             _, existing, _ = await _read_transcript_bytes(ctx.workspace, workspace_path, earlier.max_file_bytes)
             matched = None if existing is None else await _off_loop(ctx, _match_earlier_history, existing, earlier)
             if matched is None:
                 return None
             extra, raw = matched
-            if added := messages[extra:]:
-                raw = raw[:-3] + b',\n' + _dump_message_lines(added) + b'\n]\n'
+            if messages[extra:]:
+                raw = raw[:-3] + b',\n' + _dump_message_lines(messages[extra:]) + b'\n]\n'
         else:
             raw = _dump_messages(messages)
-        label = (
-            resolve_transcript_path(configured_path, conversation_id) if configured_path is not None else workspace_path
-        )
         await _write_transcript_bytes(ctx.workspace, workspace_path, raw, label)
         return _TranscriptWriteResult(workspace_path=workspace_path, sha256=_sha256(raw), size_bytes=len(raw))
 
@@ -1114,6 +1177,8 @@ class _EditableTranscript(AbstractCapability[AgentDepsT]):
         earlier: _EarlierHistory | None = None,
     ) -> _TranscriptReadResult:
         """Read `transcript.json` up to `max_bytes`, returning bytes only when neither its hash nor `earlier` matches."""
+        if await _run_for_sha256(ctx.workspace, f'h {shlex.quote(workspace_path)}') == expected_sha:
+            return _TranscriptReadResult(status='unchanged')
         status, raw, size_bytes = await _read_transcript_bytes(ctx.workspace, workspace_path, max_bytes)
         if status != 'ok' or raw is None:
             return _TranscriptReadResult(status=status, size_bytes=size_bytes)

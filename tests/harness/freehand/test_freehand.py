@@ -8,7 +8,7 @@ import shutil
 import stat
 import sys
 import threading
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -87,10 +87,15 @@ from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, ToolsetTool, 
 from pydantic_ai.usage import RequestUsage
 from pydantic_ai.workspaces import (
     AuthorityWorkspace,
+    CommandResult,
     LocalWorkspaceBackend,
+    SupportsCommands,
     WindowsWorkspaceBackend,
     Workspace,
+    WorkspaceBackend,
+    WorkspaceCommand,
     WorkspaceError,
+    WorkspaceRef,
     WrapperWorkspace,
 )
 from pydantic_ai_harness import (
@@ -578,6 +583,37 @@ class TestFreehandMeter:
         assert _meter_texts(result.all_messages()) == []
         assert seen_instructions[0] is not None
         assert 'status meter' not in seen_instructions[0]
+
+
+class _CommandsOnlySandbox(WorkspaceBackend, SupportsCommands):
+    """A remote sandbox reached only through commands, which counts what crosses the connection."""
+
+    def __init__(self, root: Path, *, missing: str | None = None) -> None:
+        self._local = LocalWorkspaceBackend(root)
+        self._missing = missing
+        self.transferred = 0
+
+    @property
+    def ref(self) -> WorkspaceRef | None:
+        return None
+
+    async def working_dir(self) -> str:
+        return await self._local.working_dir()
+
+    async def run(
+        self,
+        command: WorkspaceCommand,
+        *,
+        shell: bool = False,
+        env: Mapping[str, str] | None = None,
+        timeout: float | None = None,
+    ) -> CommandResult:
+        self.transferred += len(str(command))
+        if self._missing is not None and self._missing in str(command):
+            raise WorkspaceError(f'{self._missing} failed')
+        result = await self._local.run(command, shell=shell, env=env, timeout=timeout)
+        self.transferred += len(result.stdout)
+        return result
 
 
 class _UnwakeableLoopDurability(RecordingDurability):
@@ -3188,6 +3224,34 @@ class TestFreehandEditableTranscript:
         persisted = ModelMessagesTypeAdapter.validate_json((tmp_path / 'transcript.json').read_bytes())
         prompts = [p.content for m in persisted for p in m.parts if isinstance(p, UserPromptPart)]
         assert prompts == [marker, 'second', 'third']
+
+    @pytest.mark.skipif(sys.platform == 'win32', reason='The sandbox runs POSIX commands.')
+    @pytest.mark.parametrize('missing', [None, 'sha256sum'])
+    async def test_unchanged_transcript_stays_in_a_remote_sandbox(self, tmp_path: Path, missing: str | None) -> None:
+        sandbox = _CommandsOnlySandbox(tmp_path, missing=missing)
+        transferred: list[int] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            transferred.append(sandbox.transferred)
+            if len(transferred) < 5:
+                return ModelResponse(parts=[ToolCallPart('note', {})])
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(FunctionModel(respond), capabilities=[Freehand(transcript_path='transcript.json', meter=False)])
+
+        @agent.tool_plain
+        def note() -> str:
+            return "it's noted: é"
+
+        prompt = 'x' * 200_000
+        result = await agent.run(prompt, workspace=sandbox)
+        per_request = [after - before for before, after in zip(transferred, transferred[1:])]
+        assert (max(per_request) < len(prompt)) is (missing is None)
+
+        transcript_file = tmp_path / 'transcript.json'
+        persisted = ModelMessagesTypeAdapter.validate_json(transcript_file.read_bytes())
+        assert [m.parts for m in persisted] == [m.parts for m in result.all_messages()]
+        assert [path.name for path in tmp_path.iterdir()] == ['transcript.json']
 
     async def test_retrying_a_failed_request_keeps_a_file_that_already_holds_it(self, tmp_path: Path) -> None:
         failing = False
