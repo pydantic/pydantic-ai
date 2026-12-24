@@ -4814,40 +4814,143 @@ def test_alibaba_qwen():
 
 @pytest.mark.skipif(not openai_imports(), reason='openai not installed')
 @pytest.mark.parametrize(
-    ('model_name', 'by_default'),
+    ('model_name', 'by_default', 'expected'),
     [
-        ('qwen3.5-plus', True),
-        ('qwen3.6-flash', True),
-        ('qwen3.7-max', True),
-        ('qwen3.8-plus-2026-01-01', True),
-        ('qwen-plus', False),
-        ('qwen-plus-latest', False),
-        ('qwen-plus-2025-04-28', False),
-        ('qwen-flash-2025-07-28', False),
+        (
+            'qwen3.5-plus',
+            True,
+            snapshot(
+                {
+                    'json_schema_transformer': InlineDefsJsonSchemaTransformer,
+                    'openai_chat_supports_document_input': False,
+                    'ignore_streamed_leading_whitespace': True,
+                    'supports_json_schema_output': True,
+                    'supports_json_object_output': True,
+                    'supports_thinking': True,
+                    'thinking_enabled_by_default': True,
+                    'openai_chat_thinking_on_body': {'enable_thinking': True},
+                    'openai_chat_thinking_false_body': {'enable_thinking': False},
+                }
+            ),
+        ),
+        (
+            'qwen3.6-flash',
+            True,
+            snapshot(
+                {
+                    'json_schema_transformer': InlineDefsJsonSchemaTransformer,
+                    'openai_chat_supports_document_input': False,
+                    'ignore_streamed_leading_whitespace': True,
+                    'supports_thinking': True,
+                    'thinking_enabled_by_default': True,
+                    'openai_chat_thinking_on_body': {'enable_thinking': True},
+                    'openai_chat_thinking_false_body': {'enable_thinking': False},
+                }
+            ),
+        ),
+        (
+            'qwen3.7-max',
+            True,
+            snapshot(
+                {
+                    'json_schema_transformer': InlineDefsJsonSchemaTransformer,
+                    'openai_chat_supports_document_input': False,
+                    'ignore_streamed_leading_whitespace': True,
+                    'supports_thinking': True,
+                    'thinking_enabled_by_default': True,
+                    'openai_chat_thinking_on_body': {'enable_thinking': True},
+                    'openai_chat_thinking_false_body': {'enable_thinking': False},
+                }
+            ),
+        ),
+        (
+            'qwen3.8-plus-2026-01-01',
+            True,
+            snapshot(
+                {
+                    'json_schema_transformer': InlineDefsJsonSchemaTransformer,
+                    'openai_chat_supports_document_input': False,
+                    'ignore_streamed_leading_whitespace': True,
+                    'supports_thinking': True,
+                    'thinking_enabled_by_default': True,
+                    'openai_chat_thinking_on_body': {'enable_thinking': True},
+                    'openai_chat_thinking_false_body': {'enable_thinking': False},
+                }
+            ),
+        ),
+        (
+            'qwen-plus',
+            False,
+            snapshot(
+                {
+                    'json_schema_transformer': InlineDefsJsonSchemaTransformer,
+                    'openai_chat_supports_document_input': False,
+                    'ignore_streamed_leading_whitespace': True,
+                    'supports_thinking': True,
+                    'supports_forced_tool_choice_with_thinking': False,
+                    'openai_chat_thinking_on_body': {'enable_thinking': True},
+                    'openai_chat_thinking_false_body': {'enable_thinking': False},
+                }
+            ),
+        ),
+        (
+            'qwen-plus-latest',
+            False,
+            snapshot(
+                {
+                    'json_schema_transformer': InlineDefsJsonSchemaTransformer,
+                    'openai_chat_supports_document_input': False,
+                    'ignore_streamed_leading_whitespace': True,
+                    'supports_thinking': True,
+                    'supports_forced_tool_choice_with_thinking': False,
+                    'openai_chat_thinking_on_body': {'enable_thinking': True},
+                    'openai_chat_thinking_false_body': {'enable_thinking': False},
+                }
+            ),
+        ),
+        (
+            'qwen-plus-2025-04-28',
+            False,
+            snapshot(
+                {
+                    'json_schema_transformer': InlineDefsJsonSchemaTransformer,
+                    'openai_chat_supports_document_input': False,
+                    'ignore_streamed_leading_whitespace': True,
+                    'supports_thinking': True,
+                    'supports_forced_tool_choice_with_thinking': False,
+                    'openai_chat_thinking_on_body': {'enable_thinking': True},
+                    'openai_chat_thinking_false_body': {'enable_thinking': False},
+                }
+            ),
+        ),
+        (
+            'qwen-flash-2025-07-28',
+            False,
+            snapshot(
+                {
+                    'json_schema_transformer': InlineDefsJsonSchemaTransformer,
+                    'openai_chat_supports_document_input': False,
+                    'ignore_streamed_leading_whitespace': True,
+                    'supports_thinking': True,
+                    'supports_forced_tool_choice_with_thinking': False,
+                    'openai_chat_thinking_on_body': {'enable_thinking': True},
+                    'openai_chat_thinking_false_body': {'enable_thinking': False},
+                }
+            ),
+        ),
     ],
 )
-def test_alibaba_hybrid_qwen_thinking(model_name: str, by_default: bool):
+def test_alibaba_hybrid_qwen_thinking(model_name: str, by_default: bool, expected: Any):
     """Hybrid DashScope models switch thinking with `enable_thinking`; the docs list which ones can think:
     https://www.alibabacloud.com/help/en/model-studio/deep-thinking."""
     profile = AlibabaProvider.model_profile(model_name)
     assert profile is not None
     # `_normalize` strips `thinking_enabled_by_default=False` as the canonical default, so pin it directly.
     assert profile.get('thinking_enabled_by_default') is by_default
-    expected: dict[str, Any] = {
-        'json_schema_transformer': InlineDefsJsonSchemaTransformer,
-        'openai_chat_supports_document_input': False,
-        'ignore_streamed_leading_whitespace': True,
-        'supports_thinking': True,
-        'openai_chat_thinking_on_body': {'enable_thinking': True},
-        'openai_chat_thinking_false_body': {'enable_thinking': False},
-    }
-    if model_name == 'qwen3.5-plus':
-        expected |= {'supports_json_schema_output': True, 'supports_json_object_output': True}
-    if by_default:
-        expected['thinking_enabled_by_default'] = True
-    assert _normalize(profile) == snapshot(expected)
+    assert _normalize(profile) == expected
 
 
+@pytest.mark.skipif(not openai_imports(), reason='openai not installed')
 def test_alibaba_qwen_audio():
     """Alibaba audio models get `openai_chat_audio_input_encoding='uri'`."""
 
