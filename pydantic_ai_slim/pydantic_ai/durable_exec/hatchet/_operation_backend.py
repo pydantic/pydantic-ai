@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Callable, Coroutine, Iterator, Mapping, Sequence
+from collections.abc import Callable, Coroutine, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Generic, TypeVar, cast
@@ -334,7 +334,7 @@ class _FailedUnitError(Exception):
 
 
 @contextmanager
-def _failed_unit_side_effects_in_message() -> Iterator[None]:
+def _failed_unit_side_effects_in_message() -> Generator[None]:
     """Raise a unit's error that carries what its body enqueued and emitted as a `_FailedUnitError` with both encoded.
 
     Hatchet keeps a failed task's message as its only record of the error, and retries the `_FailedUnitError` like the

@@ -2672,7 +2672,7 @@ def test_failed_unit_side_effects_cross_in_the_task_failure_up_to_a_size(size: i
     A unit test: what it checks is the message the task fails with, which Hatchet records.
     """
     error = RuntimeError('failed')
-    side_effects = {'enqueued': [], 'emitted': [], 'padding': 'x' * size}
+    side_effects: dict[str, Any] = {'enqueued': [], 'emitted': [], 'padding': 'x' * size}
     setattr(error, FAILED_UNIT_SIDE_EFFECTS_KEY, side_effects)
 
     def fail() -> None:
