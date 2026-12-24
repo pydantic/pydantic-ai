@@ -179,7 +179,7 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 | `GITHUB_COPILOT_API_KEY`, `GITHUB_COPILOT_API_TOKEN`, `COPILOT_GITHUB_TOKEN` | A Copilot token when you have not run `/login github-copilot` |
 | `GITHUB_COPILOT_CLIENT_ID` | Your own OAuth app for Copilot sign-in |
 | `GITHUB_COPILOT_INTEGRATION_ID` | The `Copilot-Integration-Id` Copilot requests carry, `vscode-chat` by default; see [Integration id](../../../docs/models/github-copilot.md#integration-id) |
-| `CLAUDE_CONFIG_DIR`, `CODEX_HOME` | Where Claude Code and Codex sessions are read from for `/resume`. `/login claude-agent` without a profile uses `CLAUDE_CONFIG_DIR` too |
+| `CLAUDE_CONFIG_DIR`, `CODEX_HOME` | Where Claude Code and Codex sessions are read from for `/resume`. `/login claude-agent` without a profile uses `CLAUDE_CONFIG_DIR` too. An absolute `CODEX_HOME` is also where Codex's [global instructions](#repository-instructions) are read from; a relative one is ignored |
 | `PYTHONWARNINGS` | `default` enables library warnings, which Pax hides by default (written to `pax.log` during interactive sessions, or stderr in `-p`) |
 
 ### Files
@@ -428,7 +428,7 @@ Your own files in your home folder stay yours, whatever folder you work in: your
 your personal agent folders (`~/.agents/agents`, `~/.claude/agents`, `~/.codex/agents` for each
 `agent_folders` name, and any `agent_folders` entry starting with `~/`), your instruction files in
 your home folder (`~/AGENTS.override.md`, `~/AGENTS.md`, `~/CLAUDE.md`, `~/.claude/CLAUDE.md`), and
-Codex's `~/.codex/AGENTS.override.md`. Pax names exactly these in the `LocalWorkspace`'s
+Codex's `~/.codex/AGENTS.override.md` (in an absolute `CODEX_HOME` when set). Pax names exactly these in the `LocalWorkspace`'s
 `authority` mapping at `'operator'`, so your home skills are in the catalog and your home instruction
 files are in the instructions. The folders between the repository and your home are not on that
 list: their instruction files are still the repository's. The same holds for `pax acp`, with the
@@ -669,6 +669,7 @@ Pax uses the values from a `.env` itself and does not pass them on to the comman
 For `pax acp`, which an editor starts in whatever folder is open, the variables below come only from the launcher, even when the launch directory is trusted. Names match in any case. When a trusted `.env` adds one the launcher did not set, Pax drops it and names it in a one-line notice on stderr:
 
 - `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `HOME`, `USERPROFILE`, `HOMEDRIVE`, and `HOMEPATH`, which the plugin folder follows
+- `CODEX_HOME`, which Codex's global instructions follow
 - `LOGFIRE_*` (including `LOGFIRE_TOKEN`), `OTEL_EXPORTER_*`, `AWS_ENDPOINT_URL*`, and any name ending in `_URL`, `_API_BASE`, or `_ENDPOINT`, such as `OPENAI_BASE_URL` or `PAX_BLEEDING_URL`, which choose where telemetry, model requests and downloads go, and the credentials they carry
 - any name ending in `_PROXY` (such as `HTTPS_PROXY` or `NO_PROXY`), `SSL_CERT_FILE`, `SSL_CERT_DIR`, `SSLKEYLOGFILE`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, `AWS_CA_BUNDLE`, `DOCKER_HOST`, and `CONTAINER_HOST`
 - `AWS_CONFIG_FILE`, `AWS_SHARED_CREDENTIALS_FILE`, `GOOGLE_APPLICATION_CREDENTIALS`, and `GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES`, whose files can name a program that supplies credentials
@@ -947,7 +948,8 @@ shared directory.
 
 `repo_context.global_file_paths` defaults to `["~/.claude/CLAUDE.md", "~/.agents/AGENTS.md", "~/.codex/AGENTS.md"]`.
 As in Codex, `~/.codex/AGENTS.override.md` loads in place of `~/.codex/AGENTS.md` when it exists, also in a
-list you save.
+list you save. When `CODEX_HOME` is set to an absolute path, a `~/.codex/AGENTS.md` entry
+loads that folder's `AGENTS.override.md` or `AGENTS.md` instead, as in Codex.
 `~/.claude/CLAUDE.md` loads only from this list, never as `~`'s own `.claude/CLAUDE.md`.
 Missing files are skipped, identical targets or contents load once, and `self`
 delegates carry the same global instructions with `repo_context`. While the
@@ -4259,7 +4261,7 @@ case-insensitive and includes text instructions in multimodal prompts.
 Pax can continue a session you started in Claude Code or Codex. It reads their
 saved transcripts: Claude Code's under `~/.claude/projects` (or
 `$CLAUDE_CONFIG_DIR/projects`), and Codex's under `~/.codex/sessions` (or
-`$CODEX_HOME/sessions`).
+`$CODEX_HOME/sessions`, when that is an absolute path).
 
 ```bash
 pax --resume-claude              # browse Claude Code sessions

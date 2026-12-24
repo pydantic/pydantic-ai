@@ -811,29 +811,32 @@ two is not caught, unless a list command sets `"pin": true`. Its program, or
 else the script written right after a shell, Python, Node, Ruby, Perl, PHP,
 PowerShell or Lua program, as in `["sh", "scripts/guard.sh"]`, then runs from a
 copy of the bytes checked, made with the rest of its folder and its
-subfolders (keep a pinned script in a small folder of its own) unless that is
-the project's top folder. Pinning holds or refuses: a pinned command does not
-run, refused like a changed file, when it has no such program or script, as with
-an option before its script (`["bash", "-e", "guard.sh"]`; use `set -e` inside
-instead), or when its program or script is a symlink. The copies are in Pax's
-state folder under `hooks/`, removed once the command ends; one left by a Pax
-that was killed mid-run can be deleted. The agent's shell runs as you, so it
-could rewrite a copy before it runs: outside `/permissions full`, a file write
-to that folder, or a shell command that names it other than to read it, asks you
-first, as for Pax's settings, but one reaching it another way, such as a path a
-script builds, is not caught. A pinned script's `$0` or `__file__` is
-its copy's path, so a script that finds the project or a top-level sibling from
-its own path, or a program that finds files beside it, such as
-`.venv/bin/python`, breaks when pinned. Nor does the approval cover a program
-outside the project,
-such as `sh` or `/usr/bin/python3`, a file such a program reads without naming
-it, such as a module it imports, or a path a shell string builds at run time. A
-table cannot be approved while one of the project files its commands run is
-missing or unreadable. Pax remembers one approved project table at a time, and
-it runs only in sessions whose project file declares that very table. Headless
-runs use the same approval, so they only run a project table you already
-approved. A project cannot list the hooks plugin's module in its `plugins`,
-under any id.
+subfolders unless that is the project's top folder. Pinning holds or refuses: a
+pinned command does not run, refused like a changed file, when it has no such
+program or script, as with an option before its script
+(`["bash", "-e", "guard.sh"]`; use `set -e` inside instead), when its program or
+script is a symlink, when it names another project file, as in
+`["./bin/run", "scripts/guard.sh"]`, or when the copied folder holds more than
+1,000 files and folders, 10 MiB, or 10 levels of subfolders, or anything but
+files, folders and symlinks. Files the script finds beside itself are copied
+unchecked, so keep a pinned script whole, in a small folder of its own. The
+copies are in Pax's state folder under `hooks/`, removed once the command ends;
+one left by a Pax that was killed mid-run can be deleted. The agent's shell
+runs as you, so it could rewrite a copy before it runs: outside
+`/permissions full`, a file write to that folder, or a shell command that names
+it other than to read it, asks you first, as for Pax's settings, but one
+reaching it another way, such as a path a script builds, is not caught. A
+pinned script's `$0` or `__file__` is its copy's path, so a script that finds
+the project or a top-level sibling from its own path, or a program that finds
+files beside it, such as `.venv/bin/python`, breaks when pinned. Nor does the
+approval cover a program outside the project, such as `sh` or
+`/usr/bin/python3`, a file such a program reads without naming it, such as a
+module it imports, or a path a shell string builds at run time. A table cannot
+be approved while one of the project files its commands run is missing or
+unreadable. Pax remembers one approved project table at a time, and it runs
+only in sessions whose project file declares that very table. Headless runs use
+the same approval, so they only run a project table you already approved. A
+project cannot list the hooks plugin's module in its `plugins`, under any id.
 
 ## Observability: default agent tracing
 
@@ -1414,8 +1417,9 @@ A plugin loaded before a conversation's first request, at startup or by `/plugin
 have sent anything, is part of the instructions every request carries. One that loads once the
 conversation has begun (`/plugins enable`, `/plugins reload`, `load_plugin`, or another live
 session's change) is bound as an [on-demand
-capability](https://pydantic.dev/docs/ai/capabilities/on-demand/) group, `plugin_<name>`, that Pax
-loads from code on the next prompt: its instructions are appended to the conversation. On
+capability](https://pydantic.dev/docs/ai/capabilities/on-demand/) group, `pax_plugin_<name>`, that Pax
+loads from code on the next prompt: its instructions are appended to the conversation. Capability
+ids that start with `pax_plugin_` are reserved for these groups. On
 `--resume`, Pax restores the group from the saved load or, even before the next prompt, from the
 conversation's plugin modes in the same settings database. If a plugin was enabled elsewhere while
 this conversation was closed, Pax has no record of its load here. Resuming can then add its
@@ -1818,7 +1822,7 @@ Three global user-only `/set` keys control autoload boundaries and user-global f
 |---|---|---|
 | `repo_context.walk_up_roots` | `["~"]` | JSON string list of inclusive stops, resolved through symlinks, used only when `walk_up` is `true`; the nearest one containing the workspace applies, and with none, the walk stops at the repository root |
 | `repo_context.autoload_symlink_roots` | `[]` | JSON string list of authorized external instruction-symlink target directories |
-| `repo_context.global_file_paths` | `["~/.claude/CLAUDE.md", "~/.agents/AGENTS.md", "~/.codex/AGENTS.md"]` | JSON string list of user-global instruction files or directories loaded before repository instructions when `global_files` is `true`; use `[]` to turn them off; `~/.codex/AGENTS.override.md`, when it exists, loads in place of `~/.codex/AGENTS.md`, as in Codex |
+| `repo_context.global_file_paths` | `["~/.claude/CLAUDE.md", "~/.agents/AGENTS.md", "~/.codex/AGENTS.md"]` | JSON string list of user-global instruction files or directories loaded before repository instructions when `global_files` is `true`; use `[]` to turn them off; `~/.codex/AGENTS.override.md`, when it exists, loads in place of `~/.codex/AGENTS.md`, as in Codex; with an absolute `CODEX_HOME`, a `~/.codex/AGENTS.md` entry loads that folder's file instead |
 
 These keys are rejected in `.pax/settings.json` and plugin JSON. Changes apply
 next run. See [Repository instructions](docs/reference.md#repository-instructions)
