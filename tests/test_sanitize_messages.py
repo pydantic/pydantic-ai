@@ -1042,7 +1042,7 @@ def test_rejected_files_are_kept_as_data_in_a_user_prompt(item: UserContent):
         sanitized = sanitize_messages(history, rejected_files='keep_as_data')
 
     content = _rejected_content(sanitized)
-    assert isinstance(content, list)
+    assert _is_sequence(content)
     assert content[0] == 'look' and content[2] == 'after'
     text = content[1]
     assert isinstance(text, str)
