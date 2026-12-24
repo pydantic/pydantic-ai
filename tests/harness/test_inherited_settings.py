@@ -19,6 +19,7 @@ from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, Text
 from pydantic_ai.models import Model, ModelRequestContext
 from pydantic_ai.models.concurrency import ConcurrencyLimitedModel
 from pydantic_ai.models.fallback import FallbackModel
+from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai_harness.approval_reviewer import ApprovalReviewer
 from pydantic_ai_harness.compaction import SummarizingCompaction, compact_now
@@ -238,6 +239,35 @@ async def test_a_review_on_a_fallback_model_drops_the_headers_of_a_model_past_it
     assert api.requests[-1].tenant_key == 'key for https://third.test/v1/'
     [review] = api.nested
     assert (review.host, review.tenant_key) == ('first.test', None)
+
+
+async def test_a_review_never_sends_a_fallbacks_headers_to_a_primary_without_a_url() -> None:
+    """Models without a URL are told apart by their ID."""
+    reviews: list[ModelSettings | None] = []
+
+    def primary(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if not info.output_tools:
+            raise ModelAPIError('primary', 'down')
+        reviews.append(info.model_settings)
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'response': 'no'})])
+
+    def fallback(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) > 1:
+            return ModelResponse(parts=[TextPart('done')])
+        return ModelResponse(parts=[ToolCallPart('delete_all', {})])
+
+    agent = _agent(
+        FunctionModel(primary, model_name='primary'),
+        ApprovalReviewer(question='Could this cause harm?'),
+        ModelFallback(FunctionModel(fallback, model_name='fallback')),
+    )
+
+    result = await agent.run('go', model_settings=_endpoint_key)
+
+    assert result.output == 'done'
+    [review] = reviews
+    assert review is not None
+    assert 'extra_headers' not in review
 
 
 @pytest.mark.skipif(not openai_imports(), reason='openai not installed')
