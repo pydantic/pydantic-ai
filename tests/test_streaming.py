@@ -99,7 +99,12 @@ from pydantic_ai.capabilities import (
 )
 from pydantic_ai.direct import model_request_stream
 from pydantic_ai.exceptions import ApprovalRequired, CallDeferred, ModelRetry
-from pydantic_ai.models import CompletedStreamedResponse, _continuation, _request_timeout, test as test_model_module
+from pydantic_ai.models import (
+    CompletedStreamedResponse,
+    _continuation,
+    _request_timeout,  # pyright: ignore[reportPrivateUsage]
+    test as test_model_module,
+)
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel, TestStreamedResponse as ModelTestStreamedResponse
@@ -8574,7 +8579,7 @@ async def test_leaving_run_stream_early_closes_the_model_stream(
             items = result.stream_text(delta=True, debounce_by=None)
             for _ in range(read):
                 await anext(items)
-            await items.aclose()
+            await _utils.aclose_if_supported(items)
     names = {agen.ag_code.co_qualname for agen in started}
     assert {
         'StreamedResponse._timed_provider_events',
