@@ -17334,7 +17334,7 @@ def test_output_validator_retry_counter_with_tool_switch():
             ToolOutput(output_a, max_retries=3),
             ToolOutput(output_b, max_retries=1),
         ],
-        retries={'tools': 0, 'output': 2},
+        retries={'tools': 0, 'output': 0},
     )
 
     @agent.output_validator
@@ -17350,8 +17350,8 @@ def test_output_validator_retry_counter_with_tool_switch():
 
     # Global retry counter increments across tool switches
     assert validator_retries == [0, 1, 2]
-    # max_retries reflects the configured agent-level output retry budget
-    assert validator_max_retries == [2, 2, 2]
+    # max_retries reflects the agent-level default (0) since output_retries not set
+    assert validator_max_retries == [0, 0, 0]
 
 
 def test_output_tool_validation_vs_execution_retry_counting():
