@@ -11,7 +11,7 @@ import sys
 import threading
 import warnings
 import weakref
-from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Awaitable, Callable, Generator, Iterator
+from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Awaitable, Callable, Generator
 from contextlib import asynccontextmanager, contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
@@ -8425,7 +8425,7 @@ async def test_node_stream_early_exit_closes_event_stream(usage_limits: UsageLim
 
 
 @contextmanager
-def _tracked_async_generators(*modules: str) -> Iterator[list[AsyncGeneratorType[Any, Any]]]:
+def _tracked_async_generators(*modules: str) -> Generator[list[AsyncGeneratorType[Any, Any]]]:
     """Hold every async generator started in `modules` while the block runs.
 
     Held, so the garbage collector can't close one its consumer left suspended: a generator its consumer closed has no
@@ -8511,7 +8511,7 @@ async def test_closing_stream_response_closes_the_shared_event_pull() -> None:
                     async with node.stream(run.ctx) as stream:
                         responses = stream.stream_response(debounce_by=None)
                         await anext(responses)
-                        await responses.aclose()
+                        await _utils.aclose_if_supported(responses)
                 assert {'AgentStream._model_response_events', 'AgentStream._pull_shared'} <= {
                     agen.ag_code.co_qualname for agen in started
                 }

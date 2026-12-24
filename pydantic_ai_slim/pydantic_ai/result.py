@@ -540,7 +540,9 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
                 yield part.content, i
 
         last_text_index: int | None = None
-        async with aclosing(self._shared_events()) as events:
+        # Through `__aiter__`, which a subclass can override, and closed on the way out.
+        events = aiter(self)
+        try:
             async for event in events:
                 if (
                     isinstance(event, _messages.PartStartEvent)
@@ -568,13 +570,11 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
                     # The next attempt's response is another one: its tool call doesn't interrupt the rejected
                     # response's text.
                     last_text_index = None
+        finally:
+            await _utils.aclose_if_supported(events)
 
     def __aiter__(self) -> AsyncIterator[AgentStreamEvent]:
         """Stream [`AgentStreamEvent`][pydantic_ai.messages.AgentStreamEvent]s, interleaving events emitted into the run's event buffer."""
-        return self._shared_events()
-
-    def _shared_events(self) -> AsyncGenerator[AgentStreamEvent, None]:
-        """The events `__aiter__` streams, as a generator the stream's own consumers close when they stop."""
         if self._events_iterator is None:
             # Token-limit checks run after every event and only look at token counts, so skip the per-event
             # cost calculation that the `usage` property does and pass the cheaper token-only usage.
@@ -717,9 +717,7 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
             async for event in self._raw_stream_response:
                 yield self._with_origin(event)
 
-    async def _pull_shared(
-        self, events_iterator: AsyncIterator[AgentStreamEvent]
-    ) -> AsyncGenerator[AgentStreamEvent, None]:
+    async def _pull_shared(self, events_iterator: AsyncIterator[AgentStreamEvent]) -> AsyncIterator[AgentStreamEvent]:
         # Serialize access to the shared iterator. An early break from stream_text() can leave a
         # pending `anext()` task in group_by_temporal while cleanup/drain starts iterating the same
         # stream.
@@ -744,7 +742,9 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
 
     async def _model_response_events(self) -> AsyncIterator[ModelResponseStreamEvent]:
         """Iterate only the model response stream events, dropping events emitted into the run's event buffer."""
-        async with aclosing(self._shared_events()) as events:
+        # Through `__aiter__`, which a subclass can override, and closed on the way out.
+        events = aiter(self)
+        try:
             async for event in events:
                 if isinstance(
                     event,
@@ -754,6 +754,8 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
                     | _messages.FinalResultEvent,
                 ):
                     yield event
+        finally:
+            await _utils.aclose_if_supported(events)
 
     async def _events_iter(self, base_iter: AsyncIterator[_ModelOrRejectionEvent]) -> AsyncIterator[AgentStreamEvent]:
         try:
