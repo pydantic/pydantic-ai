@@ -1027,8 +1027,13 @@ class TestCompactSnapshotDeltas:
         """A run deleted between finding it and rewriting it rewrites nothing; the race can't be timed in-process."""
         db = tmp_path / 'full.db'
         await SqliteStepStore(database=db, media_store=None).compact_snapshot_deltas()
-        with closing(sqlite3.connect(db)) as conn:
-            assert _rewrite_run_deltas(conn, 'pruned') == 0
+
+        def rewrite() -> int:
+            with closing(sqlite3.connect(db)) as conn:
+                return _rewrite_run_deltas(conn, 'pruned')
+
+        # In a thread, as the store runs it, so the event loop isn't blocked on SQLite.
+        assert await anyio.to_thread.run_sync(rewrite) == 0
 
     @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
     async def test_a_snapshot_sharing_no_prefix_with_its_successor_stays_whole(self, tmp_path: Path) -> None:
