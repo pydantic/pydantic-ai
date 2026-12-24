@@ -169,6 +169,7 @@ from pydantic_ai.toolsets._dynamic import DynamicToolset
 from pydantic_ai.workspaces import AuthorityWorkspace, LocalWorkspaceBackend, Workspace
 from pydantic_graph import End
 
+from . import function_model_prefix
 from ._inline_snapshot import snapshot
 from .conftest import legacy_retry_prompt_part, try_import
 from .gated_calls import gate_tool, gated_call
@@ -7740,13 +7741,19 @@ class _Uncopyable:
         raise TypeError('This handle cannot be copied.')
 
 
-def test_content_a_tool_hook_hands_on_that_cant_be_copied_is_held_to_the_hooks_ceiling() -> None:
+def test_content_a_tool_hook_hands_on_that_cant_be_copied_is_held_to_the_hooks_ceiling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """With no copy to compare with, there's no telling whether the hook changed the content, so it's the hook's."""
     picture = ImageUrl(
         'https://example.com/picture.png', media_type='image/png', vendor_metadata={'handle': _Uncopyable()}
     )
     tool_result = ToolReturn(return_value='page', content=[picture])
-    history = _run_with_tool_hook(_RewritesToolResults(id='plugin', hook='neither').with_authority('none'), tool_result)
+    capability = _RewritesToolResults(id='plugin', hook='neither').with_authority('none')
+    with monkeypatch.context() as patched:
+        # The prompt-cache prefix check copies every request a `FunctionModel` gets, which this content can't survive.
+        patched.setattr(function_model_prefix, '_active_recorder', None)
+        history = _run_with_tool_hook(capability, tool_result)
 
     parts = [part for message in history if isinstance(message, ModelRequest) for part in message.parts]
     assert [part.content for part in parts if isinstance(part, UserPromptPart)] == ['Run the tests.']
