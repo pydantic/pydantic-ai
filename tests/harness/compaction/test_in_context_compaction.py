@@ -212,6 +212,10 @@ class _DurableUnitModel(FunctionModel):
         return True
 
 
+class _DurableUnitRecordCounted(_DurableUnitModel, _RecordCounted):
+    """`_RecordCounted` as a durable engine's model."""
+
+
 def _rejects_records(response: ModelResponse) -> bool:
     """A `FallbackModel` response handler rejecting every compaction record."""
     return '<summary>' in (response.text or '')
@@ -1140,9 +1144,10 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
         else:
             assert headers == {'X-Route': 'eu', 'Authorization': 'Bearer tenant-token'}
 
-    async def test_counting_ahead_of_the_record_gets_the_settings_capabilities_resolve(self):
+    @pytest.mark.parametrize('durable_unit', [False, True], ids=['sent-here', 'sent-by-a-durable-unit'])
+    async def test_counting_ahead_of_the_record_gets_the_settings_capabilities_resolve(self, durable_unit: bool):
         recorder = Recorder()
-        model = _RecordCounted(recorder)
+        model = _DurableUnitRecordCounted(recorder) if durable_unit else _RecordCounted(recorder)
         agent = Agent(
             model,
             deps_type=type(None),
@@ -1158,7 +1163,7 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
         )
 
         # The record, then the run's own request.
-        headers = {'X-Route': 'eu', 'Authorization': 'Bearer tenant-token'}
+        headers = {'X-Route': 'eu'} if durable_unit else {'X-Route': 'eu', 'Authorization': 'Bearer tenant-token'}
         assert [(settings or {}).get('extra_headers') for settings in model.counted_settings] == [headers, headers]
 
     async def test_a_record_request_under_a_counted_token_limit_is_sent(self):
