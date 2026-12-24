@@ -402,6 +402,7 @@ _ToolHook: TypeAlias = Literal[
     # The content of a result it returns for a tool's call reaches the model as the hook's own text.
     'after_tool_execute',
     'wrap_tool_execute',
+    'on_tool_execute_error',
 ]
 _HeldHook: TypeAlias = _ModelRequestHook | _RunHook | _OutputHook | _DeferredCallHook | _ToolHook
 """A hook in which what a capability below `'operator'` adds to the run's history, or the retry it asks for, is held to

@@ -1338,11 +1338,15 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
                 if cap_ctx is None:
                     continue
                 try:
-                    return await capability.on_tool_execute_error(
+                    recovered = await capability.on_tool_execute_error(
                         cap_ctx, call=call, tool_def=tool_def, args=args, error=error
                     )
                 except Exception as new_error:
                     error = new_error
+                    continue
+                # The tool returned nothing, so all the content of what the hook recovers with is the hook's.
+                capability_id = _tool_hook_held(cap_ctx, 'on_tool_execute_error')
+                return recovered if capability_id is None else _hook_content_held(recovered, None, capability_id)
             raise error
         finally:
             # The raised error's traceback holds this frame; retaining error would keep ctx.deps in a cycle.
