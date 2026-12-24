@@ -245,6 +245,8 @@ class CompactionSource(ModelFieldSource[CompactionSettings]):
 
         owner = self._yielded_to()
         recall_note = f'Currently inactive while {owner} provides conversation search.' if owner is not None else ''
+        inactive = 'Inactive: it applies only to the summarization strategy.'
+        summarization_note = '' if self.settings.strategy == 'summarization' else inactive
         return (
             self._compact_at(),
             row('strategy', 'Strategy', ('summarization', 'sliding_window', 'reset')),
@@ -253,7 +255,7 @@ class CompactionSource(ModelFieldSource[CompactionSettings]):
             row('summarization_model', 'Summarization model'),
             row('search_history', 'Search history', ('true', 'false'), note=recall_note),
             row('native', 'Native compaction', ('true', 'false')),
-            row('in_context', 'In-context compaction', ('true', 'false')),
+            row('in_context', 'In-context compaction', ('true', 'false'), note=summarization_note),
         )
 
     def _yielded_to(self) -> str | None:

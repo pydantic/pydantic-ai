@@ -1428,7 +1428,7 @@ def test_settings_source_shows_validates_saves_and_resets() -> None:
         save_settings=saved.append,
     )
     source = CompactionSource(host)
-    compact_at, strategy, protected, window, summarizer, search, native = source.rows()
+    compact_at, strategy, protected, window, summarizer, search, native, in_context = source.rows()
     assert [source.current(row) for row in source.rows()] == [
         '85%',
         'summarization',
@@ -1437,6 +1437,7 @@ def test_settings_source_shows_validates_saves_and_resets() -> None:
         '(not set)',
         'false',
         'true',
+        'false',
     ]
     assert [row.default for row in source.rows()] == [
         '85%',
@@ -1446,9 +1447,12 @@ def test_settings_source_shows_validates_saves_and_resets() -> None:
         '(not set)',
         'false',
         'true',
+        'false',
     ]
     assert search.choices == ('true', 'false') and not search.allow_custom
     assert native.choices == ('true', 'false') and not native.allow_custom
+    assert in_context.choices == ('true', 'false') and not in_context.allow_custom
+    assert 'Inactive' not in in_context.description
     assert strategy.choices == ('summarization', 'sliding_window', 'reset') and not strategy.allow_custom
     assert source.problem(protected, '2.5') == 'Input should be a valid integer'
     assert source.apply(window, '200000') == 'Saved Context window.'
@@ -1456,6 +1460,7 @@ def test_settings_source_shows_validates_saves_and_resets() -> None:
     assert source.apply(strategy, 'sliding_window') == 'Saved Strategy.'
     assert source.apply(search, 'true') == 'Saved Search history.'
     assert source.apply(native, 'false') == 'Saved Native compaction.'
+    assert source.apply(in_context, 'true') == 'Saved In-context compaction.'
     assert source.apply(compact_at, '70%') == 'Saved Compact at.'
     assert saved[-1] == {
         'protected_tokens': 0,
@@ -1464,11 +1469,19 @@ def test_settings_source_shows_validates_saves_and_resets() -> None:
         'strategy': 'truncation',
         'search_history': True,
         'native': False,
+        'in_context': True,
         'threshold': 0.7,
     }, 'only chosen settings are saved, so later default changes still apply'
     assert source.current(window) == '200000'
     assert source.reset(window) == 'Reset Context window.'
     assert 'context_window' not in saved[-1] and source.current(window) == '(not set)'
+
+
+@pytest.mark.parametrize('strategy', ['sliding_window', 'reset'])
+def test_the_in_context_row_says_it_applies_only_to_summarization(strategy: str) -> None:
+    host = PluginHost[None](name='compaction', console=Console(file=io.StringIO()), settings={'strategy': strategy})
+    [row] = [row for row in CompactionSource(host).rows() if row.key == 'in_context']
+    assert row.description.endswith('Inactive: it applies only to the summarization strategy.')
 
 
 def test_compact_at_row_steps_through_shares_or_takes_a_token_count() -> None:

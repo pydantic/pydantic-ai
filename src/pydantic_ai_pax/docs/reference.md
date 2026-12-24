@@ -3400,8 +3400,17 @@ With `in_context` set to `true`, automatic compaction next asks the model runnin
 itself, with harness [`InContextCompaction`](../../../docs/harness/compaction.md#incontextcompaction-the-conversations-model-compacts-in-place): the request is the conversation's
 own history and settings plus one message asking for a record, so on a warm prompt cache only that message and the
 record are new tokens. The record replaces the older messages as a summary with verbatim quotes, keeping the turn
-being answered. It's cheaper only while the cache is warm, and it ignores `summarization_model`. When the record
-request fails or its record can't be read, the summary above is written instead. `/compact` always summarizes.
+being answered. It's cheaper only while the cache is warm, and it ignores `summarization_model`. Automatic
+compaction then tries, in order, until one compacts:
+
+1. native compaction, while `native` is on and the model compacts on demand;
+2. the in-context record;
+3. the summary, written by `summarization_model` or the model in use;
+4. the sliding window, which drops the oldest messages.
+
+A failed record request, a record that can't be read, or a record no smaller than the history moves on to the
+summary. `/compact` skips the in-context record, so a focus it is given reaches the summary. `in_context` applies
+only to the `summarization` strategy: the settings menu says so under the others.
 
 The chain runs automatically before requests above `threshold` (85% of the context
 window by default). While automatic compaction runs, the status row shows `compacting` and both the
