@@ -512,9 +512,13 @@ async def test_a_run_that_is_cancelled_deactivates_shielded_from_the_cancellatio
 
 
 async def test_a_failing_on_deactivate_does_not_replace_the_cancellation_of_a_run() -> None:
-    """The cancellation stays what the run leaves with, so the scope that cancelled it catches it, after every capability deactivated."""
+    """The cancellation stays what the run leaves with, so the scope that cancelled it catches it, after every capability deactivated.
+
+    What `on_deactivate` raised is in the cancellation's notes, so its traceback still shows it.
+    """
     log: list[str] = []
     scope = anyio.CancelScope()
+    cancelled: list[BaseException] = []
 
     async def cancels(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         scope.cancel()
@@ -530,10 +534,17 @@ async def test_a_failing_on_deactivate_does_not_replace_the_cancellation_of_a_ru
         deps_type=type(None),
     )
     with scope:
-        await agent.run('hi')
+        try:
+            await agent.run('hi')
+        except anyio.get_cancelled_exc_class() as error:
+            cancelled.append(error)
+            raise
 
     assert scope.cancelled_caught
     assert log[-2:] == ['second: deactivate', 'first: deactivate']
+    assert cancelled[0].__notes__ == [
+        "Deactivating the capabilities also failed: RuntimeError('second cannot deactivate')"
+    ]
 
 
 @pytest.mark.parametrize('ending', ['ends', 'fails', 'is cancelled'])
@@ -888,6 +899,42 @@ async def test_a_cancelled_activation_of_a_group_deactivates_the_children_it_had
     assert log == ['one: activate (active=True)', 'one: deactivate']
 
 
+async def test_a_failing_rollback_of_a_cancelled_activation_of_a_group_is_noted_on_the_cancellation() -> None:
+    """What rolling back the children raised isn't raised over the cancellation, but is in its notes."""
+    log: list[str] = []
+    raised: list[BaseException] = []
+
+    @dataclass
+    class _Cancels(_Recorder):
+        async def on_activate(self, ctx: RunContext[None]) -> None:
+            cancellation = anyio.get_cancelled_exc_class()()
+            raised.append(cancellation)
+            raise cancellation
+
+    group = CombinedCapability[None](
+        [
+            _recorder('one', log, fail_deactivate=True, with_toolset=False),
+            _Cancels(log=log, id='two', with_toolset=False),
+        ],
+        id='group',
+        description='A group.',
+        defer_loading=True,
+    )
+    hooks = Hooks[None]()
+
+    @hooks.on.before_run
+    def load(ctx: RunContext[None]) -> None:
+        ctx.load_capability('group')
+
+    agent = Agent(FunctionModel(_answers(log)), capabilities=[group, hooks], deps_type=type(None))
+
+    with pytest.raises(anyio.get_cancelled_exc_class()):
+        await agent.run('hi')
+
+    assert log == ['one: activate (active=True)', 'one: deactivate']
+    assert raised[0].__notes__ == ["Rolling back the activation also failed: RuntimeError('one cannot deactivate')"]
+
+
 async def test_a_cancelled_load_by_the_model_exits_the_toolsets_it_entered() -> None:
     log: list[str] = []
     capability = _recorder('billing', log, deferred=True, cancel_activate=True)
@@ -897,6 +944,40 @@ async def test_a_cancelled_load_by_the_model_exits_the_toolsets_it_entered() -> 
         await agent.run('hi')
 
     assert log == ['model request', 'billing: toolset enter', 'billing: toolset exit']
+
+
+async def test_a_failing_rollback_of_a_cancelled_load_by_the_model_is_noted_on_the_cancellation() -> None:
+    """A load cancelled after its capability activated deactivates it; what that raised is in the cancellation's notes."""
+    log: list[str] = []
+    raised: list[BaseException] = []
+
+    class _CancelsRelisting(_Toolset):
+        async def get_tools(self, ctx: RunContext[None]):
+            tools = await super().get_tools(ctx)
+            if self.listings == 2:
+                # The load lists the tools again once the capability activated.
+                cancellation = anyio.get_cancelled_exc_class()()
+                raised.append(cancellation)
+                raise cancellation
+            return tools
+
+    capability = _recorder('billing', log, deferred=True, fail_deactivate=True)
+    capability.toolset = _CancelsRelisting(log, 'billing')
+    agent = Agent(FunctionModel(_loads(log, 'billing')), capabilities=[capability], deps_type=type(None))
+
+    with pytest.raises(anyio.get_cancelled_exc_class()):
+        await agent.run('hi')
+
+    assert log == snapshot(
+        [
+            'model request',
+            'billing: toolset enter',
+            'billing: activate (active=True)',
+            'billing: deactivate',
+            'billing: toolset exit',
+        ]
+    )
+    assert raised[0].__notes__ == ["Rolling back the load also failed: RuntimeError('billing cannot deactivate')"]
 
 
 async def test_every_on_deactivate_callback_of_one_hooks_runs_when_one_fails() -> None:

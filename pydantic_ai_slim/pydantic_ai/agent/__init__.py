@@ -6127,7 +6127,7 @@ class _PreparedAgentRun(Generic[_PreparedDepsT, _PreparedOutputT]):
             try:
                 # In-flight work may still be using what `on_deactivate` releases, and the toolset, so it
                 # stops first. A `cancel` callback's error is raised only if the run itself didn't fail.
-                await graph_deps.in_flight._aclose(raise_callback_errors=run_error is None)  # pyright: ignore[reportPrivateUsage]
+                await graph_deps.in_flight._aclose(run_error=run_error)  # pyright: ignore[reportPrivateUsage]
             finally:
                 if agent_run.result is not None:
                     self.resolve_metadata(agent_run.ctx)
@@ -6147,7 +6147,9 @@ class _PreparedAgentRun(Generic[_PreparedDepsT, _PreparedOutputT]):
                     teardown_ctx._run_error = node_error or run_error  # pyright: ignore[reportPrivateUsage]
                 else:
                     teardown_ctx._run_error = ending_error  # pyright: ignore[reportPrivateUsage]
-                await _deactivate_recording_failure(teardown_ctx, run_error, deactivation_errors)
+                # A run abandoned without a result can be cancelled while the close waits for its in-flight work: the
+                # cancellation is then what it leaves with, so a failing `on_deactivate` mustn't replace it either.
+                await _deactivate_recording_failure(teardown_ctx, run_error or ending_error, deactivation_errors)
 
 
 async def _deactivate_recording_failure(
@@ -6156,14 +6158,15 @@ async def _deactivate_recording_failure(
     """Deactivate the run's capabilities, adding what `on_deactivate` raised to `failures` before raising it.
 
     When the run is leaving with a cancellation, or another error that isn't an `Exception`, that stays what it leaves
-    with and what `on_deactivate` raised isn't raised, as when `CombinedCapability` rolls back a cancelled activation:
-    raising it would hide the cancellation from the scope that cancelled the run, and let `on_run_error` recover a
-    cancelled run.
+    with and what `on_deactivate` raised is added to its notes instead, as when `CombinedCapability` rolls back a
+    cancelled activation: raising it would hide the cancellation from the scope that cancelled the run, and let
+    `on_run_error` recover a cancelled run.
     """
     try:
         await deactivate_capabilities(run_context)
     except Exception as error:
         if run_error is not None and not isinstance(run_error, Exception):
+            _utils.note_dropped_errors(run_error, 'Deactivating the capabilities', [error])
             return
         failures.append(error)
         raise

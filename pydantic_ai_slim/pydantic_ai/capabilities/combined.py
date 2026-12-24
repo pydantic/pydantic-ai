@@ -33,7 +33,14 @@ from pydantic_ai._instructions import (
     validate_instruction_id_segment,
 )
 from pydantic_ai._request_settings import merge_request_settings
-from pydantic_ai._utils import aclose_all, await_maybe, gather, replace_no_init, validate_before_model_request_context
+from pydantic_ai._utils import (
+    aclose_all,
+    await_maybe,
+    gather,
+    note_dropped_errors,
+    replace_no_init,
+    validate_before_model_request_context,
+)
 from pydantic_ai.exceptions import ModelRetry, RetryModelRequest, SkipModelRequest, UserError
 from pydantic_ai.messages import (
     AgentStreamEvent,
@@ -874,6 +881,9 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
                 raise ExceptionGroup(
                     '`on_activate` failed, and so did rolling back what it had activated', [error, *rollback_errors]
                 ) from None
+            # A cancellation, or another error that isn't an `Exception`, stays what's raised, with the rollback's
+            # failures in its notes.
+            note_dropped_errors(error, 'Rolling back the activation', rollback_errors)
             raise
         return newly_activated
 
