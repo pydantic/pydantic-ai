@@ -30,11 +30,11 @@ from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.pax_docs import PaxDocs
-from pydantic_ai_pax.plugins import ConversationChanged, ConversationDeleted, SessionStart
+from pydantic_ai_pax.plugins import ConversationChanged, ConversationDeleted, SessionStart, TurnStart
 from pydantic_ai_pax.plugins.loader import PluginError, PluginLoader, PluginLoads
 from pydantic_ai_pax.plugins.process_plugins import ProcessPlugins
 from pydantic_ai_pax.runtime.capability_guard import CapabilitySetupError
-from pydantic_ai_pax.runtime.session_runtime import create_shell
+from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 
 GREETER = """
 from pydantic_ai.capabilities import Capability
@@ -289,8 +289,7 @@ async def test_a_resumed_conversation_keeps_each_plugin_where_it_was(tmp_path: P
         first.store.clear_deferred_plugins(first.session.conversation_id)
     await first.loader.close('exit')
     _, [resumed] = live(tmp_path, model=model)
-    if first.session.messages:
-        await resumed.session.resume(first.session.conversation_id)
+    await resumed.session.resume(first.session.conversation_id)
     await resumed.loader.load_all()
     await resumed.prompt('Resumed')
     assert len(set(model.instructions)) == 1
@@ -358,6 +357,41 @@ async def test_a_plugin_enabled_while_a_conversation_was_closed_appends(
     assert ('One.' in str(model.instructions[0])) is startup
     assert [model.appended(index) for index in (1, 2)] == [[catalog(), loaded()], []]
     await resumed.loader.close('exit')
+
+
+async def test_a_shell_resumes_with_the_plugins_of_its_saved_turn(tmp_path: Path) -> None:
+    model = Recorder()
+    store = SettingsStore(tmp_path / 'config.db')
+    agent = Agent(model.model, deps_type=type(None), instructions=BASE, capabilities=[PaxDocs()])
+
+    def shell() -> SessionRuntime[None, str]:
+        return create_shell(
+            agent,
+            deps=None,
+            plugins=(),
+            usage_limits=None,
+            console=Console(file=io.StringIO()),
+            settings=Settings(model=None, code_mode=False),
+            store=store,
+            builtin_plugins=(),
+            project=ProjectSettings(),
+            headless=True,
+            workspace=tmp_path,
+            signals=False,
+        )
+
+    first = shell()
+    await first.loader.load_all()
+    assert (await first.run_turn(TurnStart(text='Hi'), headless=True)).outcome == 'completed'
+    await first.close('exit')
+    await enable_elsewhere(tmp_path)
+    resumed = shell()
+    await resumed.session.resume(first.session.conversation_id)
+    await resumed.loader.load_all()
+    assert (await resumed.run_turn(TurnStart(text='Resumed'), headless=True)).outcome == 'completed'
+    assert model.instructions[0] == model.instructions[1]
+    assert loaded() in model.appended(1)
+    await resumed.close('exit')
 
 
 @pytest.mark.parametrize('truncated', [False, True])
