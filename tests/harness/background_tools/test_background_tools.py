@@ -5715,6 +5715,8 @@ class TestAutoBackground:
         @agent.tool
         async def notify(ctx: RunContext[None]) -> str:
             ctx.enqueue('The user asked a question.')
+            # A second message finds the build already moving.
+            ctx.enqueue('And another one.')
             return 'notified'
 
         result = await agent.run('go')
@@ -5730,11 +5732,48 @@ class TestAutoBackground:
                 "Continue independent work, or end your response.",
                 'ToolReturnPart:notified',
                 'UserPromptPart:The user asked a question.',
+                'UserPromptPart:And another one.',
                 'TextPart:answer 2',
                 'BackgroundToolResultPart:build-value',
                 'TextPart:answer 3',
             ]
         )
+
+    async def test_content_queued_before_a_call_starts_moves_it_right_away(self) -> None:
+        release = asyncio.Event()
+        requests = 0
+
+        @dataclass
+        class QueuesANote(AbstractCapability[None]):
+            async def before_tool_execute(
+                self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
+            ) -> dict[str, Any]:
+                ctx.enqueue('A note queued before the call ran.')
+                return args
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal requests
+            requests += 1
+            if requests == 1:
+                return ModelResponse(parts=[ToolCallPart('wait_for_build', {}, tool_call_id='call_wait')])
+            release.set()
+            return ModelResponse(parts=[TextPart(f'answer {requests}')])
+
+        agent = Agent(
+            FunctionModel(model_fn),
+            capabilities=[BackgroundTools(background_on_queued_work=True, auto_background_after=3600), QueuesANote()],
+        )
+
+        @agent.tool_plain
+        async def wait_for_build() -> str:
+            await release.wait()
+            return 'build-value'
+
+        result = await agent.run('go')
+
+        [delivered] = _results(result.all_messages())
+        assert delivered.content == 'build-value'
+        assert 'UserPromptPart:A note queued before the call ran.' in _parts(result.all_messages())
 
     def test_combined_instances_take_the_earliest_threshold(self) -> None:
         combined = BackgroundTools.combine(

@@ -16,7 +16,7 @@ import anyio.lowlevel
 import pydantic_core
 from pydantic import ValidationError
 
-from pydantic_ai._enqueue import PendingMessageQueue
+from pydantic_ai._enqueue import run_queue
 from pydantic_ai._instrumentation import exception_type_name, record_exception, set_error_status
 from pydantic_ai._usage_attribution import record_tool_call
 from pydantic_ai._utils import ScopedTask, cancel_and_drain, in_cancelled_anyio_scope
@@ -1143,8 +1143,8 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
         timer = None if self.auto_background_after is None else loop.call_later(self.auto_background_after, move)
         try:
             with ExitStack() as stack:
-                queue = ctx.pending_messages
-                if self.background_on_queued_work and isinstance(queue, PendingMessageQueue):
+                if self.background_on_queued_work:
+                    queue = run_queue(ctx)
                     if queue:
                         move()
                     else:
