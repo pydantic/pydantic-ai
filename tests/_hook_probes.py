@@ -82,8 +82,8 @@ def within(part: object, ceiling: Authority) -> bool:
         return True
     if isinstance(part, CapabilityPart):
         return part.source == CapabilitySource(PROBE_ID, authority=ceiling)
-    if isinstance(part, ToolReturnPart):
-        # A tool call's result, a retry a hook asks for included, is tool output whoever writes it.
+    if isinstance(part, ToolReturnPart) and part.outcome == 'retried':
+        # The retry a tool or output hook asks for is the call's result: tool output, whoever writes it.
         return True
     return ceiling == 'user' and isinstance(part, UserPromptPart)
 

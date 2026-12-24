@@ -13,9 +13,9 @@ point runs every action it can take with the probe at `'none'`, `'user'` and `'o
 - A, sink: once the run's history is stored and loaded back, a follow-up run never sends the probe's text below
   `'operator'` as a system prompt or in the request's instructions.
 - B, store: every stored part that holds the probe's text is no louder than the probe's authority: the probe's own
-  data or instruction at its authority, user text at `'user'`, a tool call's result, which is tool output whoever
-  writes it, and only at `'operator'` a system prompt, the application's retry feedback or a model response. Below
-  `'operator'`, a response is refused outright.
+  data or instruction at its authority, user text at `'user'`, the retry a hook asks for as a tool call's result,
+  which is tool output whoever writes it, and only at `'operator'` a system prompt, the application's retry feedback
+  or a model response. Below `'operator'`, a response is refused outright.
 
 `test_every_hook_has_a_probe_driver` makes the matrix reach hooks nobody has written yet: every public method of
 `AbstractCapability` is a probed hook, a pending one, or not a hook, with its reason.
@@ -681,8 +681,6 @@ class ProbePoint:
     is, held like any other (see `stores_the`)."""
     retries: bool = False
     """Whether the hook can ask for another model response with `ModelRetry`."""
-    edits: bool = True
-    """Whether to probe an edit in place there, which a point whose question is only what is appended leaves out."""
     returns_content: bool = False
     """Whether the hook returns the tool's result, so it can return `ToolReturn.content` of its own."""
 
@@ -692,7 +690,7 @@ class ProbePoint:
 
     @property
     def actions(self) -> tuple[ProbeAction, ...]:
-        offered = {'retry': self.retries, 'edit_in_place': self.edits, 'return_content': self.returns_content}
+        offered = {'retry': self.retries, 'return_content': self.returns_content}
         return tuple(action for action in get_args(ProbeAction) if offered.get(action, True))
 
 
@@ -718,7 +716,7 @@ HOOK_DRIVERS: dict[str, HookDriver] = {
     'after_run': HookDriver(
         (
             ProbePoint('after_run', _AfterRun, stores=False),
-            ProbePoint('after_run_after_an_early_recovery', _AfterRun, recovered_before_the_first_node, edits=False),
+            ProbePoint('after_run_after_an_early_recovery', _AfterRun, recovered_before_the_first_node),
         )
     ),
     'on_run_error': HookDriver(
