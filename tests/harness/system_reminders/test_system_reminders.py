@@ -689,10 +689,13 @@ class TestPerRunState:
 
     async def test_for_run_preserves_config(self) -> None:
         cap = SystemReminders[None](reminders=[Reminder('r', tag=None)], dynamic_reminders=[lambda ctx: None])
-        fresh = await cap.for_run(_ctx())
+        ctx = _ctx()
+        ctx.durability._patched = AsyncMock(return_value=True)
+        fresh = await cap.for_run(ctx)
         assert fresh is not cap
         assert fresh.reminders is cap.reminders
         assert fresh._dynamic_snapshot == cap.dynamic_reminders  # pyright: ignore[reportPrivateUsage]
+        ctx.durability._patched.assert_awaited_once_with('pydantic_ai_harness.system_reminders.run_scoped_goal')
 
     async def test_two_runs_independent(self) -> None:
         # One instance, as an agent's would be, fires its `max_fires=1` reminder once in each run.
