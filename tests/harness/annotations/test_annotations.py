@@ -1,4 +1,8 @@
-"""A user's reactions and replies reach the model as quoted data, and stay that way after a restart."""
+"""A user's reactions and replies reach the model as quoted data, and stay that way after a restart.
+
+Not VCR tests: the behavior is the parts added to the request and the instructions beside them, which a
+`FunctionModel` records directly; no provider response is under test.
+"""
 
 from __future__ import annotations
 

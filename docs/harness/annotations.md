@@ -74,6 +74,8 @@ A quote has to occur verbatim in a `TextPart` of a `ModelResponse` in the `histo
 
 A reply steers the run like any user message, into any tool that doesn't require approval. A reaction is an instruction to the model, not an enforced check, so it doesn't count as approval. Verification proves that the history you pass says the model wrote the quote. With client-held history, such as through a UI adapter, the client can supply an assistant `TextPart` and then quote it.
 
+UI adapters keep capability parts on the server, so a client-held history doesn't bring a `QuotePart` back: later turns don't show the model the quote, and a record your store still holds is delivered again. Keep the history on the server.
+
 See the [source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/annotations/).
 
 ## Telemetry
