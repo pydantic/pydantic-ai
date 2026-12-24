@@ -985,9 +985,10 @@ async def _append_in_sandbox(
         workspace,
         f'f={shlex.quote(workspace_path)}; n="$f".{uuid.uuid4().hex}.tmp; trap \'rm -f "$n" "$n.new"\' EXIT; '
         # Checked and read from a copy, so a concurrent edit can't slip in between; the second copy keeps the mode.
-        f'cp "$f" "$n" || exit; case "$(h "$n")" in {base_sha}*) ;; *) exit 1 ;; esac; '
+        f'[ -w "$f" ] && cp "$f" "$n" || exit; case "$(h "$n")" in {base_sha}*) ;; *) exit 1 ;; esac; '
         f'cp "$n" "$n.new" && {{ head -c {kept} "$n" && printf %s "$FREEHAND_ADDED" | base64 -d; }} > "$n.new" '
-        '&& h "$n.new" && mv -f "$n.new" "$f"',
+        # The size check catches a sandbox that doesn't pass the environment on.
+        f'&& [ "$(wc -c < "$n.new")" -eq {kept + len(added)} ] && h "$n.new" && mv -f "$n.new" "$f"',
         # Traces record a command but not its environment, and this is conversation content.
         env={'FREEHAND_ADDED': encoded},
     )

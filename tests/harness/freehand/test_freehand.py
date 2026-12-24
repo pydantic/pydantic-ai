@@ -588,9 +588,10 @@ class TestFreehandMeter:
 class _CommandsOnlySandbox(WorkspaceBackend, SupportsCommands):
     """A remote sandbox reached only through commands, which counts what crosses the connection."""
 
-    def __init__(self, root: Path, *, missing: str | None = None) -> None:
+    def __init__(self, root: Path, *, missing: str | None = None, drops_env: bool = False) -> None:
         self._local = LocalWorkspaceBackend(root)
         self._missing = missing
+        self._drops_env = drops_env
         self.transferred = 0
         self.commands: list[str] = []
 
@@ -613,7 +614,7 @@ class _CommandsOnlySandbox(WorkspaceBackend, SupportsCommands):
         self.transferred += len(str(command)) + len(str(env))
         if self._missing is not None and self._missing in str(command):
             raise WorkspaceError(f'{self._missing} failed')
-        result = await self._local.run(command, shell=shell, env=env, timeout=timeout)
+        result = await self._local.run(command, shell=shell, env=None if self._drops_env else env, timeout=timeout)
         self.transferred += len(result.stdout)
         return result
 
@@ -3292,6 +3293,18 @@ class TestFreehandEditableTranscript:
         persisted = ModelMessagesTypeAdapter.validate_json(transcript_file.read_bytes())
         assert [m.parts for m in persisted] == [m.parts for m in result.all_messages()]
         assert [path.name for path in tmp_path.iterdir()] == ['transcript.json']
+
+    @pytest.mark.skipif(sys.platform == 'win32', reason='The sandbox runs POSIX commands.')
+    async def test_append_survives_a_sandbox_that_drops_the_environment(self, tmp_path: Path) -> None:
+        agent = Agent(
+            TestModel(call_tools=[], custom_output_text='done'),
+            capabilities=[Freehand(transcript_path='transcript.json', meter=False)],
+        )
+        sandbox = _CommandsOnlySandbox(tmp_path, drops_env=True)
+        result = await agent.run('hi', workspace=sandbox)
+        assert any('FREEHAND_ADDED' in command for command in sandbox.commands)
+        persisted = ModelMessagesTypeAdapter.validate_json((tmp_path / 'transcript.json').read_bytes())
+        assert [m.parts for m in persisted] == [m.parts for m in result.all_messages()]
 
     async def test_retrying_a_failed_request_keeps_a_file_that_already_holds_it(self, tmp_path: Path) -> None:
         failing = False
