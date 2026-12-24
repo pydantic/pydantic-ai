@@ -90,6 +90,11 @@ async def test_a_title_set_before_the_first_prompt_survives_saving_naming_and_a_
     await restarted.session.fork(title_suffix=' (fork)')
     assert not await name_in_background(restarted)
     assert restarted.session.title == "Laís's tab (fork)"
+    # A session nobody titled is still named.
+    await restarted.session.clear()
+    await restarted.session.prompt('fix the parser')
+    assert await name_in_background(restarted)
+    assert restarted.session.title == 'Generated'
 
 
 @pytest.mark.parametrize('title', ['\t', '\x07'])
