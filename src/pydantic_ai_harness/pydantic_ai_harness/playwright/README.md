@@ -604,10 +604,12 @@ These paths stay outside the policy:
   `cdp_url`. The default headless launch opens no desktop apps. With
   `headless=False` and an enforced policy, a launched browser opens only `http`,
   `https`, `about`, `blob` and `data` URLs and its own `chrome://` pages, so such a
-  link, or one to a `file://` page, leads to an error page. If the machine's
-  administrator sets Chromium's `URLBlocklist` policy, that list applies instead. If
-  it blocks `*`, set `URLAllowlist` too: without it, the session's own allowlist
-  applies, and it opens every web page the egress policy permits.
+  link, or one to a `file://` page, leads to an error page. An administrator's
+  `URLBlocklist` and `URLAllowlist` policies each replace only the session's list of
+  the same name, so set both on a machine that has either. With only `URLBlocklist`,
+  entries such as `*` or `http://*` no longer block web pages, while an entry naming
+  a host does, and links to desktop apps open unless that list blocks them. With only
+  `URLAllowlist`, every other URL is refused.
 
 Where these paths matter, enforce egress outside the browser with a firewall or a
 filtering proxy that also covers UDP.

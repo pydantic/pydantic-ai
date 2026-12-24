@@ -304,10 +304,14 @@ off by a profile preference that `chrome-headless-shell` does not read, so there
 reach a host the policy refuses. Use Chrome or Chromium.
 
 Chrome opens only `http`, `https`, `about`, `blob` and `data` URLs and its own `chrome://` pages, whatever the egress
-policy. A link to a desktop app, such as `mailto:`, or to a `file://` page leads to an error page. If the machine's
-administrator sets Chrome's `URLBlocklist` policy, that list applies in place of this one. If it blocks `*`, set
-`URLAllowlist` too: without it, this browser's own allowlist applies, and it opens every web page the egress policy
-permits.
+policy. A link to a desktop app, such as `mailto:`, or to a `file://` page leads to an error page.
+
+Chrome keeps this as a blocklist and an allowlist, and an administrator's `URLBlocklist` and `URLAllowlist` policies each
+replace only the list of the same name. Set both on a machine that has either:
+
+- With only `URLBlocklist`, this browser's allowlist still applies, so entries such as `*` or `http://*` no longer block
+  web pages, while an entry naming a host does. Links to desktop apps open unless that list blocks them.
+- With only `URLAllowlist`, every other URL is refused.
 
 What the guard does not cover:
 

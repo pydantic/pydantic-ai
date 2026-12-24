@@ -224,8 +224,8 @@ DESKTOP_APP_BLOCK: dict[str, object] = {
 Chrome has no launch switch for this. These are the preferences behind its `URLBlocklist` and `URLAllowlist` enterprise
 policies, which it also reads from a profile's own `Preferences` file. The wildcard leaves Chrome's own `chrome://`
 pages open. Verified 2026-12-24 against Chromium 159. `test_a_page_opens_no_desktop_app` in
-`tests/harness/playwright/test_playwright_chromium.py` checks it with a window. `CDPBrowser`'s `--headless=new` was
-checked only by hand, against Chrome for Testing 159.0.8154.6.
+`tests/harness/playwright/test_playwright_chromium.py` checks it with a window, and `scripts/cdp_browser_smoke.py`, run by
+hand, with `CDPBrowser`'s `--headless=new`. An administrator's policy for one of the two lists replaces only that list.
 """
 
 
