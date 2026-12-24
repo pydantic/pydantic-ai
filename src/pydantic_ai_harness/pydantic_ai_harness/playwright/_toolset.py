@@ -174,6 +174,7 @@ import itertools
 import json
 import re
 import sys
+import tempfile
 import warnings
 from collections import deque
 from collections.abc import Awaitable
@@ -1985,9 +1986,11 @@ class PlaywrightBrowserSession:
                 proxy=proxy,
             )
         async with AsyncExitStack() as stack:
-            profile = await stack.enter_async_context(
-                anyio.TemporaryDirectory(prefix='pydantic-ai-chromium-', ignore_cleanup_errors=True)
+            directory = await anyio.to_thread.run_sync(
+                partial(tempfile.TemporaryDirectory[str], prefix='pydantic-ai-chromium-', ignore_cleanup_errors=True)
             )
+            stack.push_async_callback(anyio.to_thread.run_sync, directory.cleanup)
+            profile = directory.name
             settings = anyio.Path(profile) / 'Default'
             await settings.mkdir()
             await (settings / 'Preferences').write_text(json.dumps(DESKTOP_APP_BLOCK), 'utf-8')
