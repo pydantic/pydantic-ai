@@ -1254,7 +1254,7 @@ class PlaywrightBrowserSession:
     def _policy_needs_resolution(self) -> bool:
         return self._policy_function is not None and self.policy is self._unresolved_policy
 
-    async def _resolve_policy(self) -> EgressPolicy:
+    async def resolve_policy(self) -> EgressPolicy:
         """Return the session's egress policy, resolving a dynamic policy function once under `_launch_lock`."""
         if not self._policy_needs_resolution:
             return self.policy
@@ -2108,7 +2108,7 @@ class PlaywrightBrowserSession:
         is asked about: the route guard, the socket guard, the `navigate`
         pre-check, and the post-action re-check.
         """
-        policy = await self._resolve_policy()
+        policy = await self.resolve_policy()
         return await refusal_reason(policy, request)
 
     async def _route_guard(self, route: PlaywrightRoute, request: PlaywrightRequest) -> None:
@@ -2844,18 +2844,19 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
         if (error := self._timeout_error(timeout_ms)) is not None:
             return error
         try:
-            reason = await self._session.decide(EgressRequest(url=url, kind='navigation'))
+            await self._session.resolve_policy()
         except PlaywrightTimeoutError as exc:
-            # `decide()` bounds the policy resolver with the session's `launch_timeout_ms`,
+            # `resolve_policy()` bounds the policy resolver with the session's `launch_timeout_ms`,
             # not the per-call `timeout_ms` or toolset `navigation_timeout_ms`.
             return await self._refuse(
                 'navigate', timeout_ms, self._playwright_error('navigate', exc, self._session.launch_timeout_ms)
             )
-        except BaseException:
+        except Exception:
             with self._session.tracer.start_as_current_span(
                 'browser navigate', attributes={'browser.action': 'navigate', 'browser.outcome': 'error'}
             ):
                 raise
+        reason = await self._session.decide(EgressRequest(url=url, kind='navigation'))
         if reason is not None:
             # Refused before `_in_operation`, so a disallowed URL never launches Chromium.
             # Not redacted, unlike the URLs below: this one is the argument the model

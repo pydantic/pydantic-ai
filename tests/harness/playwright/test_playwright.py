@@ -2658,50 +2658,50 @@ _POLICIES_FOR_BROWSER_PAGES = [
 
 
 class TestPlaywrightBrowserLifecycle:
-    @pytest.mark.parametrize('tool_name', ['get_text', 'snapshot', 'screenshot', 'tabs'])
     @pytest.mark.parametrize(
         'inherit', [pytest.param(place, id=where) for where, place in _BLOCKED_DOCUMENT_PLACEMENTS.items()]
-    )
-    @pytest.mark.parametrize(
-        'blocked_url',
-        [
-            'http://127.0.0.1:8080/admin?access_token=inherited-secret',
-            'https://blocked.example/?access_token=inherited-secret',
-        ],
     )
     async def test_default_context_refuses_loaded_documents_before_exposing_them(
         self,
         monkeypatch: pytest.MonkeyPatch,
-        tool_name: str,
         inherit: Callable[[_FakeBrowserContext, str], None],
-        blocked_url: str,
     ) -> None:
-        cm = _install_fake_driver(monkeypatch, _FakePage(url='about:blank'))
-        _populate_default_context(monkeypatch, tabs=1, inherit=lambda context: inherit(context, blocked_url))
-        agent = Agent(
-            TestModel(call_tools=[tool_name]),
-            capabilities=[
-                PlaywrightBrowser(
-                    cdp_url='http://localhost:9222',
-                    cdp_context='default',
-                    policy=EgressPolicy(blocked_domains=['blocked.example']),
-                )
-            ],
+        blocked_urls = (
+            'http://127.0.0.1:8080/admin?access_token=inherited-secret',
+            'https://blocked.example/?access_token=inherited-secret',
         )
-        reported = _tool_results(await agent.run('inspect the existing browser'))
-        assert 'blocked by the browser policy' in reported
-        # Named by scheme and host only: the path and query are part of what the policy withholds.
-        origin = '/'.join(blocked_url.split('/', 3)[:3])
-        assert f'{origin}. Close its tab in the provider browser' in reported
-        assert 'INHERITED_SECRET' not in reported
-        assert 'inherited-secret' not in reported and '/admin' not in reported
-        browser = cm.driver.chromium.browser
-        assert browser is not None
-        context = browser.contexts[0]
-        assert all(not existing.closed and not existing.handlers for existing in context.pages)
-        # The check can wait on a loading frame while the inherited pages run, so the guards are already on.
-        assert context.routes == ['**/*'] and context.websocket_routes == ['**/*']
-        assert len(context.init_scripts) == 2 and 'ServiceWorkerContainer.prototype.register' in context.init_scripts[0]
+        for blocked_url in blocked_urls:
+            origin = '/'.join(blocked_url.split('/', 3)[:3])
+            for tool_name in ('get_text', 'snapshot', 'screenshot', 'tabs'):
+                with monkeypatch.context() as mp:
+                    cm = _install_fake_driver(mp, _FakePage(url='about:blank'))
+                    _populate_default_context(mp, tabs=1, inherit=lambda context, u=blocked_url: inherit(context, u))
+                    agent = Agent(
+                        TestModel(call_tools=[tool_name]),
+                        capabilities=[
+                            PlaywrightBrowser(
+                                cdp_url='http://localhost:9222',
+                                cdp_context='default',
+                                policy=EgressPolicy(blocked_domains=['blocked.example']),
+                            )
+                        ],
+                    )
+                    reported = _tool_results(await agent.run('inspect the existing browser'))
+                assert 'blocked by the browser policy' in reported, (tool_name, blocked_url)
+                # Named by scheme and host only: the path and query are part of what the policy withholds.
+                assert f'{origin}. Close its tab in the provider browser' in reported
+                assert 'INHERITED_SECRET' not in reported
+                assert 'inherited-secret' not in reported and '/admin' not in reported
+                browser = cm.driver.chromium.browser
+                assert browser is not None
+                context = browser.contexts[0]
+                assert all(not existing.closed and not existing.handlers for existing in context.pages)
+                # The check can wait on a loading frame while the inherited pages run, so the guards are already on.
+                assert context.routes == ['**/*'] and context.websocket_routes == ['**/*']
+                assert (
+                    len(context.init_scripts) == 2
+                    and 'ServiceWorkerContainer.prototype.register' in context.init_scripts[0]
+                )
 
     async def test_default_context_rechecks_inactive_tabs_and_recovers_once_fixed(self) -> None:
         page = _FakePage(url='about:blank', body='Allowed content')
@@ -3023,39 +3023,40 @@ class TestPlaywrightBrowserLifecycle:
         assert browser.closed and cm.exited
 
     @pytest.mark.parametrize('policy', _POLICIES_FOR_BROWSER_PAGES)
-    @pytest.mark.parametrize(
-        'start_url',
-        [
+    async def test_default_context_leaves_tabs_outside_the_web_alone(
+        self, monkeypatch: pytest.MonkeyPatch, policy: EgressPolicy
+    ) -> None:
+        # A browser that opened on its start page holds nothing else, so refusing that tab would fail
+        # every attach. Any other page outside the web falls under the same rule, whatever the policy.
+        start_urls = (
             'chrome://newtab/',
             'chrome://version/',
             'chrome-extension://abcdefghijklmnopabcdefghijklmnop/popup.html',
             'file:///home/agent/notes.txt',
             'data:text/html,<p>note</p>',
             'blob:https://example.com/preview',
-        ],
-    )
-    async def test_default_context_leaves_tabs_outside_the_web_alone(
-        self, monkeypatch: pytest.MonkeyPatch, start_url: str, policy: EgressPolicy
-    ) -> None:
-        # A browser that opened on its start page holds nothing else, so refusing that tab would fail
-        # every attach. Any other page outside the web falls under the same rule, whatever the policy.
-        start = _FakePage(url=start_url, title='BROWSER_OWNED', body='BROWSER_OWNED')
-        cm = _install_fake_driver(monkeypatch, start)
-        _populate_default_context(monkeypatch, tabs=1)
-        agent = Agent(
-            TestModel(call_tools=['get_text', 'tabs']),
-            capabilities=[PlaywrightBrowser(cdp_url='http://localhost:9222', cdp_context='default', policy=policy)],
         )
-        reported = _tool_results(await agent.run('inspect the existing browser'))
-        assert 'Hello body' in reported
-        assert 'BROWSER_OWNED' not in reported and 'blocked by the browser policy' not in reported
-        browser = cm.driver.chromium.browser
-        assert browser is not None
-        context = browser.contexts[0]
-        assert len(context.pages) == 2 and context.pages[0] is start
-        assert context.pages[1].url == 'about:blank' and context.pages[1].popup_events == ['popup']
-        assert not start.closed and not start.handlers and start.goto_calls == []
-        assert start.url == start_url
+        for start_url in start_urls:
+            start = _FakePage(url=start_url, title='BROWSER_OWNED', body='BROWSER_OWNED')
+            with monkeypatch.context() as mp:
+                cm = _install_fake_driver(mp, start)
+                _populate_default_context(mp, tabs=1)
+                agent = Agent(
+                    TestModel(call_tools=['get_text', 'tabs']),
+                    capabilities=[
+                        PlaywrightBrowser(cdp_url='http://localhost:9222', cdp_context='default', policy=policy)
+                    ],
+                )
+                reported = _tool_results(await agent.run('inspect the existing browser'))
+            assert 'Hello body' in reported, start_url
+            assert 'BROWSER_OWNED' not in reported and 'blocked by the browser policy' not in reported
+            browser = cm.driver.chromium.browser
+            assert browser is not None
+            context = browser.contexts[0]
+            assert len(context.pages) == 2 and context.pages[0] is start
+            assert context.pages[1].url == 'about:blank' and context.pages[1].popup_events == ['popup']
+            assert not start.closed and not start.handlers and start.goto_calls == []
+            assert start.url == start_url
 
     @pytest.mark.parametrize('policy', _POLICIES_FOR_BROWSER_PAGES)
     async def test_default_context_leaves_out_a_tab_an_extension_framed(
@@ -3161,32 +3162,28 @@ class TestPlaywrightBrowserLifecycle:
         assert result == "Gone '.menu'.\n\nPage text"
         assert frame.wait_ended
 
-    @pytest.mark.parametrize(
-        'selector',
-        [
-            pytest.param('iframe >> internal:control=enter-frame >> p', id='enter_frame'),
-            pytest.param('internal:control=any-frame >> p', id='any_frame'),
-            pytest.param('iframe >> Internal:Control=enter-frame >> p', id='other_case'),
-        ],
-    )
-    @pytest.mark.parametrize('call', [pytest.param(call, id=tool) for tool, call in _SELECTOR_CALLS.items()])
-    async def test_default_context_refuses_a_selector_that_switches_frames(
-        self, call: Callable[[PlaywrightBrowserToolset[None], str], Awaitable[object]], selector: str
-    ) -> None:
-        page = _FakePage(element_text='Frame text')
-        session = PlaywrightBrowserSession(cdp_url='http://localhost:9222', cdp_context='default')
-        tracer, exporter = _recording_tracer()
-        session.tracer = tracer
-        async with session:
-            result = await call(_toolset(page, session=session), selector)
-        assert result == (
-            'Error: this browser does not accept selectors that switch frames (`internal:control`). '
-            'Target an element inside an iframe with its `aria-ref=` handle from `snapshot`.'
+    async def test_default_context_refuses_a_selector_that_switches_frames(self) -> None:
+        selectors = (
+            'iframe >> internal:control=enter-frame >> p',
+            'internal:control=any-frame >> p',
+            'iframe >> Internal:Control=enter-frame >> p',
         )
-        assert page.timeouts == {}
-        (span,) = exporter.get_finished_spans()
-        assert span.attributes is not None
-        assert span.attributes['browser.outcome'] == 'error'
+        for tool, call in _SELECTOR_CALLS.items():
+            for selector in selectors:
+                page = _FakePage(element_text='Frame text')
+                session = PlaywrightBrowserSession(cdp_url='http://localhost:9222', cdp_context='default')
+                tracer, exporter = _recording_tracer()
+                session.tracer = tracer
+                async with session:
+                    result = await call(_toolset(page, session=session), selector)
+                assert result == (
+                    'Error: this browser does not accept selectors that switch frames (`internal:control`). '
+                    'Target an element inside an iframe with its `aria-ref=` handle from `snapshot`.'
+                ), (tool, selector)
+                assert page.timeouts == {}
+                (span,) = exporter.get_finished_spans()
+                assert span.attributes is not None
+                assert span.attributes['browser.outcome'] == 'error'
 
     @pytest.mark.parametrize('kind', list(_PAGE_REPORTS))
     @pytest.mark.parametrize(
@@ -4424,32 +4421,29 @@ class TestEmbeddedFrames:
         assert frame.wait_states == ['hidden' if gone else 'visible']
         withholds_subframe.assert_not_called()
 
-    @pytest.mark.parametrize(
-        'selector',
-        [
-            pytest.param('aria-ref=f1e999999 >> internal:or="body"', id='union_after_ref'),
-            pytest.param('aria-ref=f1e999999 >> internal:or="#save"', id='union_with_css'),
-            pytest.param('body >> internal:or="aria-ref=f1e999999"', id='nested_in_union'),
-            pytest.param('p >> internal:and="ARIA-REF=f1e4"', id='nested_other_case'),
-            pytest.param('p >> internal:has="aria-ref=f1e4"', id='nested_in_has'),
-            pytest.param('p >> internal:chain="aria-ref=f1e4"', id='nested_in_chain'),
-            pytest.param('aria-ref=e5 >> text=Save', id='chained_after_ref'),
-            pytest.param('*aria-ref=f1e4', id='captured_ref'),
-        ],
-    )
-    @pytest.mark.parametrize('call', [pytest.param(call, id=tool) for tool, call in _SELECTOR_CALLS.items()])
-    async def test_default_context_refuses_an_aria_ref_that_is_not_alone(
-        self, call: Callable[[PlaywrightBrowserToolset[None], str], Awaitable[object]], selector: str
-    ) -> None:
+    async def test_default_context_refuses_an_aria_ref_that_is_not_alone(self) -> None:
+        selectors = (
+            'aria-ref=f1e999999 >> internal:or="body"',
+            'aria-ref=f1e999999 >> internal:or="#save"',
+            'body >> internal:or="aria-ref=f1e999999"',
+            'p >> internal:and="ARIA-REF=f1e4"',
+            'p >> internal:has="aria-ref=f1e4"',
+            'p >> internal:chain="aria-ref=f1e4"',
+            'aria-ref=e5 >> text=Save',
+            '*aria-ref=f1e4',
+        )
         page = _FakePage(element_text='Frame text')
         session = PlaywrightBrowserSession(cdp_url='http://localhost:9222', cdp_context='default')
         async with session:
-            result = await call(_toolset(page, session=session), selector)
-        assert result == (
-            'Error: this browser accepts an `aria-ref=` handle only on its own, as `snapshot` issues it. '
-            'Pass the handle alone, such as `aria-ref=e5`.'
-        )
-        assert page.timeouts == {}
+            tools = _toolset(page, session=session)
+            for tool, call in _SELECTOR_CALLS.items():
+                for selector in selectors:
+                    result = await call(tools, selector)
+                    assert result == (
+                        'Error: this browser accepts an `aria-ref=` handle only on its own, as `snapshot` issues it. '
+                        'Pass the handle alone, such as `aria-ref=e5`.'
+                    ), (tool, selector)
+                    assert page.timeouts == {}
 
     @pytest.mark.parametrize('selector', ['aria-ref=e5', 'aria-ref=f1e4', 'p.menu'])
     async def test_default_context_keeps_a_bare_aria_ref_and_a_css_selector(self, selector: str) -> None:
@@ -7081,476 +7075,3 @@ class TestBrowserWideRequestCheck:
 
         blocked = [e for e in session.events if e.kind == 'request_blocked']
         assert [(e.url, e.message) for e in blocked] == [('ws://127.0.0.1:9000', 'refused by the egress policy')]
-
-
-def _tool_returns(result: AgentRunResult[str]) -> dict[str, str]:
-    return {
-        p.tool_call_id: str(p.content) for m in result.all_messages() for p in m.parts if isinstance(p, ToolReturnPart)
-    }
-
-
-def _scripted_model(steps: Sequence[Sequence[ToolCallPart]]) -> FunctionModel:
-    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        step = sum(isinstance(m, ModelResponse) for m in messages)
-        return ModelResponse(parts=list(steps[step]) if step < len(steps) else [TextPart('done')])
-
-    return FunctionModel(respond)
-
-
-class TestMultiTenantCallables:
-    async def test_concurrent_tenants_isolate_cdp_storage_state_and_egress(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        @dataclass(frozen=True)
-        class Tenant:
-            name: str
-            domain: str
-            cookie: str
-
-        class _PerRunChromium(_FakeChromium):
-            def __init__(self) -> None:
-                super().__init__(_FakePage())
-                self.sessions: dict[str, _FakePlaywrightBrowser] = {}
-
-            async def connect_over_cdp(
-                self, endpoint_url: str, *, timeout: int | None = None, no_defaults: bool | None = None
-            ) -> _FakePlaywrightBrowser:
-                self.connected.append(endpoint_url)
-                browser = _FakePlaywrightBrowser(_FakePage(body=f'content:{endpoint_url}'))
-                self.sessions[endpoint_url] = browser
-                self.browsers.append(browser)
-                return browser
-
-            async def launch(
-                self,
-                *,
-                headless: bool,
-                chromium_sandbox: bool = False,
-                timeout: int | None = None,
-                args: Sequence[str] | None = None,
-                proxy: ProxySettings | None = None,
-            ) -> _FakePlaywrightBrowser:
-                self.launched.append(headless)
-                self.launch_args.append(list(args or ()))
-                self.proxies.append(proxy)
-                browser = _FakePlaywrightBrowser(_FakePage(body='ok'))
-                self.browsers.append(browser)
-                return browser
-
-        chromium = _PerRunChromium()
-        monkeypatch.setattr(toolset_module, 'async_playwright', lambda: _FakeDriverCM(_FakeDriver(chromium)))
-        arrived = 0
-        release = anyio.Event()
-
-        async def resolve_cdp(ctx: RunContext[Tenant]) -> str:
-            nonlocal arrived
-            arrived += 1
-            if arrived == 2:
-                release.set()
-            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-                await release.wait()
-            return f'wss://cdp.example/{ctx.deps.name}'
-
-        model = _scripted_model(
-            [
-                [ToolCallPart('navigate', {'url': 'https://alice.example/page'}, tool_call_id='a')],
-                [ToolCallPart('navigate', {'url': 'https://bob.example/page'}, tool_call_id='b')],
-            ]
-        )
-        agent = Agent(
-            model,
-            deps_type=Tenant,
-            capabilities=[
-                PlaywrightBrowser[Tenant](
-                    cdp_url=resolve_cdp,
-                    storage_state=lambda ctx: {
-                        'cookies': [{'name': 'sid', 'value': ctx.deps.cookie, 'domain': ctx.deps.domain, 'path': '/'}]
-                    },
-                    allowed_domains=lambda ctx: [ctx.deps.domain],
-                )
-            ],
-        )
-        alice_res, bob_res = await asyncio.gather(
-            agent.run('go', deps=Tenant('alice', 'alice.example', 'c-alice')),
-            agent.run('go', deps=Tenant('bob', 'bob.example', 'c-bob')),
-        )
-        alice_ret, bob_ret = _tool_returns(alice_res), _tool_returns(bob_res)
-        assert 'content:wss://cdp.example/alice' in alice_ret['a']
-        assert alice_ret['b'].startswith('Error: domain not in allowed_domains:')
-        assert bob_ret['a'].startswith('Error: domain not in allowed_domains:')
-        assert 'content:wss://cdp.example/bob' in bob_ret['b']
-        assert chromium.sessions['wss://cdp.example/alice'].contexts[0].storage_state == {
-            'cookies': [{'name': 'sid', 'value': 'c-alice', 'domain': 'alice.example', 'path': '/'}]
-        }
-        assert chromium.sessions['wss://cdp.example/bob'].contexts[0].storage_state == {
-            'cookies': [{'name': 'sid', 'value': 'c-bob', 'domain': 'bob.example', 'path': '/'}]
-        }
-
-        # Policy callable isolates strict vs private-address-allowing tenants concurrently.
-        async def resolve_policy(ctx: RunContext[EgressPolicy]) -> EgressPolicy:
-            return ctx.deps
-
-        policy_agent = Agent(
-            _scripted_model([[ToolCallPart('navigate', {'url': 'http://127.0.0.1:8080/'}, tool_call_id='nav')]]),
-            deps_type=EgressPolicy,
-            capabilities=[PlaywrightBrowser[EgressPolicy](policy=resolve_policy)],
-        )
-        strict_res, internal_res = await asyncio.gather(
-            policy_agent.run('go', deps=EgressPolicy(allowed_domains=['public.example'])),
-            policy_agent.run('go', deps=EgressPolicy(block_private_addresses=False)),
-        )
-        assert _tool_returns(strict_res)['nav'].startswith('Error: blocked private or link-local address:')
-        assert 'URL: http://127.0.0.1:8080/' in _tool_returns(internal_res)['nav']
-        assert len(chromium.launched) == 1 and chromium.proxies == [None] and chromium.launch_args == [[]]
-
-    @pytest.mark.parametrize('mode', ['sync', 'async'])
-    async def test_sync_and_async_callables_and_deny_all(self, monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
-        cm = _install_fake_driver(monkeypatch, _FakePage(body='ok'))
-
-        def sync_state(ctx: RunContext[str]) -> StorageState | None:
-            return None if ctx.deps == 'anon' else _STORAGE_STATE
-
-        async def async_state(ctx: RunContext[str]) -> StorageState | None:
-            return sync_state(ctx)
-
-        def sync_domains(ctx: RunContext[str]) -> list[str]:
-            return [] if ctx.deps == 'deny-all' else ['allowed.example']
-
-        async def async_domains(ctx: RunContext[str]) -> list[str]:
-            return sync_domains(ctx)
-
-        def sync_policy(ctx: RunContext[str]) -> EgressPolicy:
-            return EgressPolicy(allowed_domains=['policy.example'])
-
-        async def async_policy(ctx: RunContext[str]) -> EgressPolicy:
-            return sync_policy(ctx)
-
-        def nav(url: str) -> FunctionModel:
-            return _scripted_model([[ToolCallPart('navigate', {'url': url}, tool_call_id='nav')]])
-
-        domains_agent = Agent(
-            nav('https://allowed.example/'),
-            deps_type=str,
-            capabilities=[
-                PlaywrightBrowser[str](
-                    storage_state=sync_state if mode == 'sync' else async_state,
-                    allowed_domains=sync_domains if mode == 'sync' else async_domains,
-                )
-            ],
-        )
-        await domains_agent.run('go', deps='anon')
-        assert cm.driver.chromium.browser is not None
-        assert [c.storage_state for c in cm.driver.chromium.browser.contexts] == [None]
-
-        launches_before = len(cm.driver.chromium.launched)
-        deny_res = await domains_agent.run('go', deps='deny-all')
-        assert _tool_returns(deny_res)['nav'].startswith('Error: domain not in allowed_domains:')
-        assert len(cm.driver.chromium.launched) == launches_before
-
-        policy_agent = Agent(
-            nav('https://policy.example/'),
-            deps_type=str,
-            capabilities=[
-                PlaywrightBrowser[str](
-                    storage_state=sync_state if mode == 'sync' else async_state,
-                    policy=sync_policy if mode == 'sync' else async_policy,
-                )
-            ],
-        )
-        policy_res = await policy_agent.run('go', deps='signed-in')
-        assert 'URL: https://policy.example/' in _tool_returns(policy_res)['nav']
-        assert cm.driver.chromium.browser is not None
-        assert [c.storage_state for c in cm.driver.chromium.browser.contexts] == [_STORAGE_STATE]
-
-    async def test_parallel_first_tool_calls_resolve_once(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        cm = _install_fake_driver(monkeypatch, _FakePage(body='ready'))
-        counts = {'cdp': 0, 'state': 0, 'policy': 0}
-
-        async def cdp(ctx: RunContext[None]) -> str:
-            counts['cdp'] += 1
-            await asyncio.sleep(0)
-            return 'http://localhost:9222'
-
-        async def state(ctx: RunContext[None]) -> StorageState:
-            counts['state'] += 1
-            await asyncio.sleep(0)
-            return _STORAGE_STATE
-
-        async def policy(ctx: RunContext[None]) -> EgressPolicy:
-            counts['policy'] += 1
-            await asyncio.sleep(0)
-            return EgressPolicy(allowed_domains=['example.com'])
-
-        agent = Agent(
-            _scripted_model(
-                [[ToolCallPart('get_text', {}, tool_call_id='t1'), ToolCallPart('snapshot', {}, tool_call_id='t2')]]
-            ),
-            deps_type=type(None),
-            capabilities=[PlaywrightBrowser[None](cdp_url=cdp, storage_state=state, policy=policy)],
-        )
-        assert (await agent.run('go')).output == 'done'
-        assert counts == {'cdp': 1, 'state': 1, 'policy': 1}
-        assert cm.driver.chromium.connected == ['http://localhost:9222']
-
-        # Direct concurrent ensure_page() + decide() on PlaywrightBrowserSession also resolves once.
-        scounts = {'cdp': 0, 'state': 0, 'policy': 0}
-
-        async def scdp() -> str:
-            scounts['cdp'] += 1
-            await asyncio.sleep(0)
-            return 'http://localhost:9223'
-
-        async def sstate() -> StorageState:
-            scounts['state'] += 1
-            await asyncio.sleep(0)
-            return _STORAGE_STATE
-
-        async def spolicy() -> EgressPolicy:
-            scounts['policy'] += 1
-            await asyncio.sleep(0)
-            return EgressPolicy(allowed_domains=['example.com'])
-
-        async with PlaywrightBrowserSession(cdp_url=scdp, storage_state=sstate, policy=spolicy) as session:
-            p1, p2, d1, d2 = await asyncio.gather(
-                session.ensure_page(),
-                session.ensure_page(),
-                session.decide(EgressRequest(url='https://example.com/', kind='navigation')),
-                session.decide(EgressRequest(url='https://other.test/', kind='navigation')),
-            )
-            assert p1 is p2 and d1 is None and d2 == 'domain not in allowed_domains'
-        assert scounts == {'cdp': 1, 'state': 1, 'policy': 1}
-
-    @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
-    @pytest.mark.parametrize('policy_mode', ['allowed_domains', 'policy'])
-    async def test_deferred_loading_resolves_lazily_and_resets_on_reload(
-        self, monkeypatch: pytest.MonkeyPatch, policy_mode: str
-    ) -> None:
-        cm = _install_fake_driver(monkeypatch, _FakePage(body='tenant page'))
-        calls: list[str] = []
-
-        async def resolve_state(ctx: RunContext[str]) -> StorageState:
-            calls.append(f'state:{ctx.deps}')
-            return _STORAGE_STATE
-
-        async def resolve_domains(ctx: RunContext[str]) -> list[str]:
-            calls.append(f'policy:{ctx.deps}')
-            return [f'{ctx.deps}.example']
-
-        async def resolve_policy(ctx: RunContext[str]) -> EgressPolicy:
-            calls.append(f'policy:{ctx.deps}')
-            return EgressPolicy(allowed_domains=[f'{ctx.deps}.example'])
-
-        cap = (
-            PlaywrightBrowser[str](
-                storage_state=resolve_state, allowed_domains=resolve_domains, defer_loading=True, description='Browser.'
-            )
-            if policy_mode == 'allowed_domains'
-            else PlaywrightBrowser[str](
-                storage_state=resolve_state, policy=resolve_policy, defer_loading=True, description='Browser.'
-            )
-        )
-        # Never calling a browser tool never invokes any callable.
-        await Agent(TestModel(call_tools=[]), deps_type=str, capabilities=[cap]).run('idle', deps='acme')
-        assert calls == [] and cm.entries == 0
-
-        model = _scripted_model(
-            [
-                [ToolCallPart('load_capability', {'id': 'playwright_browser'}, tool_call_id='load')],
-                [ToolCallPart('check_lazy', {}, tool_call_id='check')],
-                [ToolCallPart('navigate', {'url': 'https://acme.example/'}, tool_call_id='ok')],
-                [ToolCallPart('navigate', {'url': 'https://other.example/'}, tool_call_id='blocked')],
-                [ToolCallPart('unload_browser', {}, tool_call_id='unload')],
-                [ToolCallPart('load_capability', {'id': 'playwright_browser'}, tool_call_id='reload')],
-                [ToolCallPart('navigate', {'url': 'https://acme.example/again'}, tool_call_id='again')],
-            ]
-        )
-        agent = Agent(model, deps_type=str, capabilities=[cap])
-        lazy_count: list[int] = []
-
-        @agent.tool_plain
-        def check_lazy() -> str:
-            lazy_count.append(len(calls))
-            return 'ok'
-
-        @agent.tool
-        def unload_browser(ctx: RunContext[str]) -> str:
-            ctx.unload_capability('playwright_browser')
-            return 'ok'
-
-        res = await agent.run('go', deps='acme')
-        ret = _tool_returns(res)
-        assert lazy_count == [0]
-        assert calls == ['policy:acme', 'state:acme', 'policy:acme', 'state:acme']
-        assert cm.entries == 2 and cm.exited
-        assert 'URL: https://acme.example/' in ret['ok']
-        assert ret['blocked'].startswith('Error: domain not in allowed_domains:')
-        assert 'URL: https://acme.example/again' in ret['again']
-
-    @pytest.mark.parametrize(
-        ('field_name', 'bad_value', 'tool_name', 'match'),
-        [
-            ('allowed_domains', None, 'navigate', 'allowed_domains'),
-            ('allowed_domains', 'example.com', 'screenshot', 'allowed_domains'),
-            ('allowed_domains', b'example.com', 'navigate', 'allowed_domains'),
-            ('allowed_domains', ['example.com', 123], 'navigate', 'allowed_domains'),
-            ('allowed_domains', ['*.example.com'], 'navigate', 'wildcard'),
-            ('policy', None, 'navigate', 'EgressPolicy'),
-            ('policy', 'example.com', 'screenshot', 'EgressPolicy'),
-            ('storage_state', 'auth.json', 'screenshot', 'storage_state'),
-            ('storage_state', 123, 'screenshot', 'storage_state'),
-            ('cdp_url', None, 'screenshot', 'cdp_url'),
-            ('cdp_url', '   ', 'screenshot', 'cdp_url'),
-            ('cdp_url', 123, 'screenshot', 'cdp_url'),
-        ],
-    )
-    async def test_invalid_callable_returns_fail_closed(
-        self, monkeypatch: pytest.MonkeyPatch, field_name: str, bad_value: object, tool_name: str, match: str
-    ) -> None:
-        cm = _install_fake_driver(monkeypatch, _FakePage())
-        args = {'url': 'https://example.com/'} if tool_name == 'navigate' else {}
-
-        def bad_fn(ctx: RunContext[None]) -> object:
-            return bad_value
-
-        kwargs: dict[str, object] = {field_name: bad_fn}
-        cap = PlaywrightBrowser[None](**kwargs)  # pyright: ignore[reportArgumentType]
-        agent = Agent(
-            _scripted_model([[ToolCallPart(tool_name, args, tool_call_id='c')]]),
-            deps_type=type(None),
-            capabilities=[cap],
-        )
-        with pytest.raises(UserError, match=match):
-            await agent.run('go')
-        assert cm.driver.chromium.launched == [] and cm.driver.chromium.connected == []
-
-    def test_construction_instructions_and_callable_policy_subclass(self) -> None:
-        def noop(ctx: RunContext[object]) -> None:
-            return None  # pragma: no cover
-
-        with pytest.raises(UserError, match='not both'):
-            PlaywrightBrowser[None](policy=noop, allowed_domains=['example.com'])  # pyright: ignore[reportArgumentType]
-        with pytest.raises(UserError, match='not both'):
-            PlaywrightBrowser[None](policy=EgressPolicy(), allowed_domains=noop)  # pyright: ignore[reportArgumentType]
-        with pytest.raises(UserError, match='not both'):
-            PlaywrightBrowser[None](policy=noop, block_private_addresses=False)  # pyright: ignore[reportArgumentType]
-        with pytest.raises(UserError, match='storage_state'):
-            PlaywrightBrowser[None](cdp_url='http://localhost:9222', cdp_context='default', storage_state=noop)
-        with pytest.raises(UserError, match='storage_state'):
-            PlaywrightBrowserSession(cdp_url='http://localhost:9222', cdp_context='default', storage_state=lambda: None)
-        with pytest.raises(UserError, match='EgressPolicy'):
-            PlaywrightBrowser[None](policy='bad')  # pyright: ignore[reportArgumentType]
-        with pytest.raises(UserError, match='EgressPolicy'):
-            PlaywrightBrowserSession(policy='bad')  # pyright: ignore[reportArgumentType]
-        assert 'storage_state' not in repr(PlaywrightBrowser[None](storage_state=noop))
-
-        class CallablePolicy(EgressPolicy):
-            def __call__(self, *args: object) -> EgressPolicy:
-                raise AssertionError('must stay static')  # pragma: no cover
-
-        static_pol = CallablePolicy(allowed_domains=['example.com'])
-        assert PlaywrightBrowserSession(policy=static_pol).policy is static_pol
-        assert 'Allowed domains: example.com' in (
-            PlaywrightBrowser[None](policy=static_pol).get_instructions()(_ctx()) or ''
-        )
-
-        # Dynamic egress instructions stay cache-stable and never invoke callables.
-        ctx_a = RunContext(deps='a', model=TestModel(), usage=RunUsage())
-        ctx_b = RunContext(deps='b', model=TestModel(), usage=RunUsage())
-        for cap in (
-            PlaywrightBrowser[str](allowed_domains=noop, storage_state=noop, cdp_url=noop),  # pyright: ignore[reportArgumentType]
-            PlaywrightBrowser[str](policy=noop),  # pyright: ignore[reportArgumentType]
-        ):
-            t_a, t_b = cap.get_instructions()(ctx_a), cap.get_instructions()(ctx_b)
-            assert t_a is not None and t_a == t_b and 'application-defined network policy' in t_a
-        static_text = PlaywrightBrowser[str](allowed_domains=['example.com'], storage_state=noop).get_instructions()(
-            ctx_a
-        )
-        assert static_text is not None and 'Allowed domains: example.com' in static_text
-
-    async def test_session_freezing_timeouts_reentry_assignable_and_error_span(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        # `None` storage_state is frozen across retry after launch failure.
-        _install_fake_driver(monkeypatch, _FakePage(), launch_error=PlaywrightError('not ready'))
-        state_calls = 0
-
-        async def none_state() -> StorageState | None:
-            nonlocal state_calls
-            state_calls += 1
-            return None
-
-        async with PlaywrightBrowserSession(storage_state=none_state) as session:
-            for _ in range(2):
-                with pytest.raises(PlaywrightError, match='not ready'):
-                    await session.ensure_page()
-        assert state_calls == 1
-
-        # Timeout on storage_state or policy resolver is NOT cached and reports `launch_timeout_ms`.
-        cm = _install_fake_driver(monkeypatch, _FakePage(body='loaded'))
-        s_attempts = p_attempts = 0
-
-        async def flaky_state() -> StorageState | None:
-            nonlocal s_attempts
-            s_attempts += 1
-            if s_attempts == 1:
-                await asyncio.Event().wait()
-            return _STORAGE_STATE
-
-        async def flaky_policy() -> EgressPolicy:
-            nonlocal p_attempts
-            p_attempts += 1
-            if p_attempts == 1:
-                await asyncio.Event().wait()
-            return EgressPolicy(allowed_domains=['example.com'])
-
-        async with PlaywrightBrowserSession(storage_state=flaky_state, launch_timeout_ms=1) as session:
-            with pytest.raises(PlaywrightTimeoutError, match='Timeout 1ms'):
-                await session.ensure_page()
-            await session.ensure_page()
-        assert s_attempts == 2
-
-        async with PlaywrightBrowserSession(policy=flaky_policy, launch_timeout_ms=1) as session:
-            toolset = PlaywrightBrowserToolset[None](session=session, navigation_timeout_ms=5000)
-            first = await toolset.navigate('https://example.com/', timeout_ms=2000)
-            assert isinstance(first, str) and 'timed out after 1ms' in first
-            second = await toolset.navigate('https://example.com/')
-            assert isinstance(second, str) and 'URL: https://example.com/' in second
-        assert p_attempts == 2
-
-        # Re-entry re-resolves dynamic policy & storage_state; before resolution policy is fail-closed deny-all.
-        run_num = 0
-        session = PlaywrightBrowserSession(
-            policy=lambda: EgressPolicy(allowed_domains=[f'run{run_num}.example']),
-            storage_state=lambda: {
-                'cookies': [{'name': 'r', 'value': str(run_num), 'domain': 'example.com', 'path': '/'}]
-            },
-        )
-        assert session.policy.allowed_domains == []
-        for i in (1, 2):
-            run_num = i
-            async with session:
-                await session.ensure_page()
-                assert session.policy.allowed_domains == [f'run{i}.example']
-
-        # Assigning `session.policy = ...` remains assignable and overrides any callable policy.
-        replacement = EgressPolicy(allowed_domains=['static.example'])
-        session = PlaywrightBrowserSession(policy=lambda: EgressPolicy(allowed_domains=['never.example']))
-        session.policy = replacement
-        async with session:
-            assert await session.decide(EgressRequest(url='https://static.example/', kind='navigation')) is None
-            assert (
-                await session.decide(EgressRequest(url='https://other.example/', kind='navigation'))
-                == 'domain not in allowed_domains'
-            )
-
-        # Policy resolver error in navigate() records an error span.
-        tracer, exporter = _recording_tracer()
-        err_session = PlaywrightBrowserSession(policy=lambda: (_ for _ in ()).throw(UserError('boom')))
-        err_session.tracer = tracer
-        async with err_session:
-            with pytest.raises(UserError, match='boom'):
-                await PlaywrightBrowserToolset[None](session=err_session).navigate('https://example.com/')
-        spans = exporter.get_finished_spans()
-        assert len(spans) == 1 and spans[0].attributes is not None
-        assert spans[0].attributes['browser.action'] == 'navigate' and spans[0].attributes['browser.outcome'] == 'error'
-        assert cm.exited

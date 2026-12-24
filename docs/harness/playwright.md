@@ -389,7 +389,7 @@ string.
 function of `RunContext[Deps]`, so one shared `Agent` can serve concurrent
 tenants with isolated browsers, cookies, and egress rules:
 
-```python
+```python {run_agent="agent"}
 from dataclasses import dataclass
 
 from playwright.async_api import StorageState
