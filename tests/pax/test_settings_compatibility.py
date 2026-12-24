@@ -1850,7 +1850,11 @@ async def test_a_strategy_chosen_in_the_menu_loads_in_builds_without_reset(
 
 @pytest.mark.parametrize(
     ('setting', 'feature', 'chosen'),
-    [('search_history', 'compaction-search-history', True), ('native', 'compaction-native', False)],
+    [
+        ('search_history', 'compaction-search-history', True),
+        ('native', 'compaction-native', False),
+        ('in_context', 'compaction-in-context', True),
+    ],
 )
 @pytest.mark.parametrize(
     ('saved_it', 'supported'),

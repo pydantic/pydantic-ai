@@ -182,7 +182,7 @@ from ._instructions import (
     update_loaded_instruction_history,
     update_lowered_instruction_history,
 )
-from ._request_settings import merge_request_settings, resolve_request_settings, warn_recorded_credential_headers
+from ._request_settings import sent_request_settings, warn_recorded_credential_headers
 from ._run_context import (
     AnchoredEvidence,
     ContextValues,
@@ -3557,15 +3557,10 @@ def _check_continuation_usage(
 async def _sent_model_settings(
     model: models.Model, model_settings: ModelSettings | None, run_context: RunContext[Any]
 ) -> ModelSettings | None:
-    """The settings `model` is called with: the request's, plus what capabilities add with `resolve_model_settings`.
-
-    A model that hands its requests to a durable unit is called with the request's alone, which the unit records: the
-    unit adds the capabilities' settings itself, where the request is sent.
-    """
+    """`sent_request_settings`, warning about credentials a durable unit records with the request's own settings."""
     if model._hands_requests_to_durable_unit():  # pyright: ignore[reportPrivateUsage]
         warn_recorded_credential_headers(model_settings)
-        return model_settings
-    return merge_request_settings(model_settings, await resolve_request_settings(run_context, model))
+    return await sent_request_settings(model, model_settings, run_context)
 
 
 async def model_request(  # noqa: C901
@@ -6552,11 +6547,10 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         outgoing_namespace_before: dict[str, Any] = (
             dict(raw_outgoing_namespace_before) if is_str_dict(raw_outgoing_namespace_before) else {}
         )
+        model_settings = await sent_request_settings(model, request_context.model_settings, run_context)
         # The request this counts warns about ignored settings when it's sent.
         with set_current_run_context(run_context), suppress_unsupported_setting_warnings():
-            counted_usage = await model.count_tokens(
-                messages, request_context.model_settings, request_context.model_request_parameters
-            )
+            counted_usage = await model.count_tokens(messages, model_settings, request_context.model_request_parameters)
         _copy_counted_metadata_to_history(outgoing_request, outgoing_namespace_before, ctx.state.message_history)
         # Price this request's input tokens so the accumulated cost reflects them. Output tokens don't
         # exist yet, so this is a lower bound: it only catches a request whose input alone exceeds the limit.

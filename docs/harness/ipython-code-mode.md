@@ -152,6 +152,8 @@ The model can pass `restart: true` with its code to restart the kernel and clear
 
 Each agent run starts its own kernel when the model first calls `run_code`, and shuts it down when the run ends. A run that never calls `run_code` starts no kernel. The kernel is a separate `ipykernel` process, launched from the `python3` kernelspec with the agent's own Python interpreter, so the code can import whatever the agent's environment has installed. The agent talks to it over Unix sockets in a private temporary directory that only the user running the agent can access. Windows has no such transport, so there the kernel listens on local TCP ports without transport encryption, and other users of the same machine can connect to them and read the code and its output.
 
+With a `LocalWorkspace`, or `WindowsWorkspace` on Windows, the kernel a run starts runs in the workspace's working directory with the environment the workspace gives commands, as [`Shell`](shell.md)'s commands get: the few host variables the workspace passes on, such as `PATH` and `HOME`, plus the workspace's own `env`. Model code then opens the workspace's files by relative path, and does not see the agent process's other environment variables, such as API keys. With no workspace, the kernel runs in the agent process's working directory with its full environment. A kernel you pass in with `kernel=` keeps the `cwd` and `env` you give it, whatever the run's workspace.
+
 ### Keep the kernel across runs
 
 To keep variables, imports, and loaded data across the runs of a conversation, create an `IPythonKernel` and pass it to `IPythonCodeMode(kernel=...)`. You own its lifecycle: use it as an async context manager, or call `shutdown()`.

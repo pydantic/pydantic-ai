@@ -1689,7 +1689,9 @@ async def test_a_parallel_input_guard_runs_in_a_unit_of_its_own(absurd: AsyncAbs
     )
     async with running_task_context(absurd) as ctx:
         assert (await agent.run('go')).output == 'done'
-    assert any('.unit-' in name for name in await checkpoints(absurd, ctx.task_id))
+    guard, request = sorted(await checkpoints(absurd, ctx.task_id))
+    assert guard.startswith('guarded__capability__guard.guard.unit-')
+    assert request == 'guarded__model.request'
 
 
 @dataclass

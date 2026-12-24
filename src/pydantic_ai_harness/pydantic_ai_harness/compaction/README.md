@@ -607,7 +607,8 @@ handler after `InContextCompaction` for what it leaves to the next one, such as 
 `'context_overflow'`.
 
 The summary goes in a request-side `CompactionPart`, sent as historical context, and the quotes
-follow it as unverified data in `<compaction_quote>` tags. Under tool output the request no longer
+follow it as unverified data in `<compaction_quote>` tags. The part sets `own_model=True`, so its
+`source` records that the conversation's own model wrote it; its authority stays `'none'`. Under tool output the request no longer
 forces a tool call, which Anthropic counts as a cache miss on the history; native and prompted
 output are dropped. The compacted history is the standing system prompt, the `CompactionPart`,
 pinned parts and the turn being answered: the summary carries the first user message.

@@ -616,6 +616,7 @@ def create_shell(
         default_model=partial(_default_model, store=store, models=models, fallback=agent.model),
         default_model_name=partial(_default_model_name, store=store, fallback=agent.model),
         resolve_model=models.resolve,
+        expand_model=models.expand,
         model_settings=context.model_settings,
         composer=ask_in_composer,
         append_to_draft=lambda text: shell.append_to_draft(text),
@@ -2949,8 +2950,9 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         ]
         if stopping:
             self.interrupts.set_stage('stopping tasks')
-        for task_id in stopping:
-            await self.tasks.owner.cancel(task_id)
+        async with create_task_group() as cancels:
+            for task_id in stopping:
+                cancels.start_soon(self.tasks.router.cancel, task_id)
 
     def _interrupt_changed(self) -> None:
         if self.interrupts.interrupting:

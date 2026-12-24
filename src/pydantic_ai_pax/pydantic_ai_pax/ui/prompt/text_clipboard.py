@@ -1,7 +1,6 @@
 """Copy text out of Pax: the local clipboard command, or OSC 52 for the terminal to set it."""
 
 import os
-import shutil
 import subprocess
 import sys
 import threading
@@ -9,6 +8,8 @@ from dataclasses import dataclass, field, replace
 from typing import IO
 
 from termflow.ansi import make_clipboard_copy
+
+from pydantic_ai_pax.runtime.processes import absolute_program
 
 COPY_TIMEOUT = 30.0
 """Seconds a clipboard command may take before the copy is abandoned.
@@ -49,7 +50,8 @@ def copy_command(*, platform: str = sys.platform) -> ClipboardCommand | None:
             candidates.append(ClipboardCommand(argv=('xclip', '-selection', 'clipboard')))
             candidates.append(ClipboardCommand(argv=('xsel', '--clipboard', '--input')))
     for candidate in candidates:
-        if path := shutil.which(candidate.argv[0]):
+        # Not `shutil.which`, which honours relative `PATH` entries such as `.`.
+        if path := absolute_program(candidate.argv[0]):
             return replace(candidate, argv=(path, *candidate.argv[1:]))
     return None
 

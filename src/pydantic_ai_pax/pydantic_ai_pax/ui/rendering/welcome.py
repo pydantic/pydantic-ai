@@ -40,5 +40,5 @@ def _report_project(project: ProjectSettings, console: Console) -> None:
     if project.unknown:
         names = terminal_text(', '.join(project.unknown), keep='')
         console.print(f'Ignoring unknown settings: {names}', style=theme.color(theme.WARNING), markup=False)
-    if project.pending_notice is not None:
-        console.print(project.pending_notice, style=theme.color(theme.WARNING), markup=False)
+    for notice in project.notices:
+        console.print(notice, style=theme.color(theme.WARNING), markup=False)
