@@ -8,7 +8,7 @@ from copy import copy, deepcopy
 from dataclasses import dataclass, field, fields, is_dataclass, replace
 from datetime import datetime
 from functools import partial
-from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Self, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Self, TypeAlias, TypeVar, cast
 
 import anyio
 from pydantic import ValidationError
@@ -1526,7 +1526,11 @@ def _tool_hook_held(cap_ctx: RunContext[Any], hook: _ToolHook) -> str | None:
     return held[0] if held is not None and held[1] == 'none' else None
 
 
-def _tool_return_content(result: Any) -> tuple[object, object] | None:
+_ContentSnapshot: TypeAlias = tuple[str | Sequence[Any], str | list[Any]]
+"""A `ToolReturn.content` as a tool hook was handed it, and `_content_snapshot` of it then."""
+
+
+def _tool_return_content(result: Any) -> _ContentSnapshot | None:
     """The `ToolReturn.content` of `result`, with a copy that tells an edit in place apart, if it has any."""
     if not isinstance(result, ToolReturn):
         return None
@@ -1537,7 +1541,7 @@ def _tool_return_content(result: Any) -> tuple[object, object] | None:
     return content, _content_snapshot(content)
 
 
-def _content_snapshot(content: str | Sequence[Any]) -> object:
+def _content_snapshot(content: str | Sequence[Any]) -> str | list[Any]:
     """`content` as it is now, to compare with what it is later, whatever kind of sequence holds its items.
 
     Each item that is a dataclass, such as an `ImageUrl` or a `BinaryContent`, is copied shallowly, so an edit in
@@ -1548,13 +1552,12 @@ def _content_snapshot(content: str | Sequence[Any]) -> object:
     return [copy(item) if is_dataclass(item) else item for item in content]
 
 
-def _content_unchanged(content: str | Sequence[Any], snapshot: object) -> bool:
+def _content_unchanged(content: str | Sequence[Any], snapshot: str | list[Any]) -> bool:
     """Whether `content` still has the items `_content_snapshot` recorded, item by item."""
-    if isinstance(content, str) or not isinstance(snapshot, list):
+    if isinstance(content, str):
         return content == snapshot
     items = list(content)
-    recorded = cast(list[Any], snapshot)
-    return len(items) == len(recorded) and all(map(_same_item, items, recorded))
+    return len(items) == len(snapshot) and all(map(_same_item, items, snapshot))
 
 
 def _same_item(item: Any, recorded: Any) -> bool:
@@ -1570,7 +1573,7 @@ def _same_item(item: Any, recorded: Any) -> bool:
     )
 
 
-def _hook_content_held(result: Any, handed: tuple[object, object] | None, capability_id: str) -> Any:
+def _hook_content_held(result: Any, handed: _ContentSnapshot | None, capability_id: str) -> Any:
     """`result`, with the `ToolReturn.content` a tool hook at `'none'` wrote marked as the hook's own.
 
     That content is the hook's text, not the tool's, so it's held to the hook's ceiling as well as to the tool owner's,
@@ -1846,15 +1849,16 @@ def _make_tool_execute_wrap(
         if (capability_id := _tool_hook_held(cap_ctx, 'wrap_tool_execute')) is None:
             return await cap.wrap_tool_execute(cap_ctx, call=call, tool_def=tool_def, args=args, handler=inner)
         # What the tool returned, as the hook got it from `handler`, so content it passes on unchanged stays the tool's.
-        handed: list[tuple[object, object] | None] = [None]
+        handed: _ContentSnapshot | None = None
 
         async def recording(args: dict[str, Any]) -> Any:
+            nonlocal handed
             result = await inner(args)
-            handed[0] = _tool_return_content(result)
+            handed = _tool_return_content(result)
             return result
 
         result = await cap.wrap_tool_execute(cap_ctx, call=call, tool_def=tool_def, args=args, handler=recording)
-        return _hook_content_held(result, handed[0], capability_id)
+        return _hook_content_held(result, handed, capability_id)
 
     return wrapped
 
