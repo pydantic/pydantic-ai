@@ -82,6 +82,9 @@ class AzureDurableTaskDurability(BaseDurabilityCapability[AgentDepsT]):
         # A failed activity is recorded in the orchestration history, so a replay raises it again.
         _records_unit_failures=True,
     )
+    # A failed activity's failure details carry what its body enqueued and emitted in an exception property, which the
+    # orchestration puts back on the `TaskFailedError` on the first run and on a replay alike (see `_BoundOperation`).
+    _delivers_failed_unit_side_effects = True
 
     def __init__(
         self,

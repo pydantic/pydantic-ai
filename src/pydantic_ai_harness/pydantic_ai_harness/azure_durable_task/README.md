@@ -160,6 +160,17 @@ completed results from history. This shapes how you write agents for it:
   on every replay, so one run shows its agent run and model request spans several times.
 - **Activity errors change type.** An exception raised in a model request or tool reaches the
   orchestrator as `durabletask.task.TaskFailedError`. `UserError` and a model request's model errors keep their type.
+- **A failed activity delivers what its tool enqueued and emitted.** A tool or durable operation that
+  called `ctx.enqueue()` or `ctx.emit()` before it raised delivers them, as outside durable execution,
+  when the run recovers from the error, such as with an `on_tool_execute_error` hook: the activity's
+  failure details keep them in an exception property, so a replay delivers them again. For this,
+  `register(worker)` installs its own `exception_properties_provider` on the worker, which keeps the
+  properties of the one you configured. The `TaskFailedError` keeps its type, and the property is taken
+  off it, so an orchestration that fails with it doesn't pass it on. An error the run decides on by its
+  type, such as a model error or one a retry can't fix, fails its activity without them, and so do side
+  effects that encode to more than 32 KiB of JSON. History export and the Durable Task Scheduler
+  dashboard show exception properties, so anyone who can read an orchestration's history there can read
+  what its failed activities enqueued and emitted.
 - **Activities on a worker share one event loop.** A blocking call in an async tool or event handler
   stalls every other activity on that worker.
 - **In-flight work restarts each dispatch.** Work started with `ctx.in_flight` in orchestrator code

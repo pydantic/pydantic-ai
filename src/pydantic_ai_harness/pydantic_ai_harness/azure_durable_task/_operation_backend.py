@@ -2,16 +2,19 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
+import logging
 import math
 import re
-from collections.abc import Callable, Generator, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, contextmanager
 from dataclasses import dataclass, replace
 from datetime import timedelta
-from typing import Generic, Literal, TypeVar
+from typing import Any, Generic, Literal, TypeVar, cast
 
 from anyio.from_thread import BlockingPortal, start_blocking_portal
 from durabletask import task
+from durabletask.exception_properties import ExceptionPropertiesProvider
 from durabletask.grpc_options import GrpcChannelOptions
 from durabletask.internal import helpers as _helpers, orchestrator_service_pb2 as _pb
 from durabletask.worker import TaskHubGrpcWorker
@@ -33,7 +36,12 @@ from pydantic_ai.durable_exec import (
     is_non_retryable,
     model_error_retry_after,
 )
-from pydantic_ai.exceptions import UserError
+from pydantic_ai.durable_exec._toolset import (
+    FAILED_UNIT_SIDE_EFFECTS_KEY,
+    failed_unit_side_effects,
+    load_failed_unit_side_effects,
+)
+from pydantic_ai.exceptions import ModelAPIError, RetryModelRequest, UserError
 
 from .._model_errors import (
     ModelErrorCrossing,
@@ -182,12 +190,16 @@ class _BoundOperation(BoundDurableOperation[ParamsT, WireT, ResultT], Generic[Pa
                 _JSON.validate_python(self.operation.parameter_transport.dump(params)), config
             )
         except task.TaskFailedError as failed:
+            side_effects = _take_failed_unit_side_effects(failed)
             # A model activity raised a `ModelErrorCrossing`, whose message the failure keeps.
             if (
                 isinstance(self.operation.operation_id, MODEL_OPERATION_IDS)
                 and (model_error := model_error_in(failed)) is not None
             ):
                 raise model_error from failed
+            if side_effects is not None:
+                # What the activity's body enqueued and emitted, for `AzureDurableTaskDurability` to deliver.
+                setattr(failed, FAILED_UNIT_SIDE_EFFECTS_KEY, side_effects)
             raise
         if recorded.error is not None:
             raise UserError(recorded.error)
@@ -244,10 +256,13 @@ async def _run_operation(
     try:
         result = await operation.handler(params)
     except Exception as exc:
+        # Taken off the error whatever the activity does with it, so only `_carry_failed_unit_side_effects` keeps them.
+        side_effects = failed_unit_side_effects(exc)
         crossing = ModelErrorCrossing.from_unit(operation.operation_id, exc)
         if (recorded := _recorded_failure(exc, crossing, wait_retry_after=wait_retry_after)) is not None:
             return recorded
         if crossing is None:
+            _carry_failed_unit_side_effects(exc, side_effects)
             raise
         # A model error the retry policy retries fails the activity with the error encoded in its message.
         raise crossing from exc
@@ -272,6 +287,165 @@ def _recorded_failure(
             _ActivityResult(format=_RESULT_FORMAT, non_retryable=failure_record(error)), mode='json'
         )
     return _retry_after_result(error, crossing or error) if wait_retry_after else None
+
+
+_FAILED_UNIT_PROPERTY_LIMIT = 32 * 1024
+"""The longest exception property that carries what a failed activity's body enqueued and emitted, in characters.
+
+The property is stored in the orchestration history with the activity's failure details, so a larger one, like that of
+a tool that enqueued a file, fails the activity without them, as a body whose side effects can't be dumped as JSON does.
+"""
+
+_DECIDED_BY_TYPE = (RetryModelRequest, ModelAPIError)
+"""The errors an activity fails with without what their body enqueued and emitted, with those `is_non_retryable`.
+
+The retry policy and the run decide on them by their class: a request for another model attempt, a model error, and an
+error a retry can't fix, which `_recorded_failure` records rather than failing the activity with.
+"""
+
+_FAILED_UNIT_PROPERTY_ATTRIBUTE = '_pydantic_ai_harness_failed_unit_property'
+"""The attribute of an activity's error with the exception property `_FailedUnitPropertiesProvider` records for it."""
+
+
+def _carry_failed_unit_side_effects(error: Exception, side_effects: object | None) -> None:
+    """Have the failure details of the activity that fails with `error` carry what its body enqueued and emitted.
+
+    `_FailedUnitPropertiesProvider` records them as an exception property when the SDK builds the failure details, as
+    one JSON string: the SDK stores a property's numbers as floats. An error decided on by its class
+    (`_DECIDED_BY_TYPE`), or side effects whose encoding is over the limit, fail the activity without them.
+    """
+    error.__dict__.pop(_FAILED_UNIT_PROPERTY_ATTRIBUTE, None)
+    if side_effects is None or isinstance(error, _DECIDED_BY_TYPE) or is_non_retryable(error):
+        return
+    # `json.dumps` without an indent writes a single line.
+    encoded = json.dumps(side_effects)
+    if len(encoded) <= _FAILED_UNIT_PROPERTY_LIMIT:
+        setattr(error, _FAILED_UNIT_PROPERTY_ATTRIBUTE, encoded)
+
+
+def _take_failed_unit_side_effects(error: task.TaskFailedError) -> JsonValue | None:
+    """What the body of the activity that failed with `error` enqueued and emitted, from its failure details.
+
+    The property is taken out of the error's failure details at every depth, so it doesn't reach a parent orchestration
+    through an orchestration that fails with the error: the SDK nests the error's failure details in the
+    orchestration's own. The error keeps its type and everything else of its failure details. A property that's
+    malformed or over the limit, which `_FailedUnitPropertiesProvider` never records, carries nothing.
+    """
+    # The SDK keeps the failure details it raised the error from, which are those of the history event, on the error.
+    recorded: _pb.TaskFailureDetails = error._failure_details  # pyright: ignore[reportPrivateUsage]
+    encoded: str | None = None
+    # Looked up first, as indexing a protobuf map adds a missing key.
+    if FAILED_UNIT_SIDE_EFFECTS_KEY in recorded.properties:
+        value = recorded.properties[FAILED_UNIT_SIDE_EFFECTS_KEY]
+        if value.WhichOneof('kind') == 'string_value':
+            encoded = value.string_value
+    stripped = _pb.TaskFailureDetails()
+    stripped.CopyFrom(recorded)
+    if not _strip_failed_unit_property(stripped):
+        return None
+    # A copy, so the history event the details came from is left as the SDK recorded it.
+    error._failure_details = stripped  # pyright: ignore[reportPrivateUsage]
+    error._details = _helpers.failure_details_from_protobuf(stripped)  # pyright: ignore[reportPrivateUsage]
+    if encoded is None or len(encoded) > _FAILED_UNIT_PROPERTY_LIMIT:
+        return None
+    try:
+        side_effects = _JSON.validate_json(encoded)
+        load_failed_unit_side_effects(side_effects)
+    except Exception:
+        # Whatever loading them raises, the activity's error wins, without them.
+        return None
+    return side_effects
+
+
+def _strip_failed_unit_property(details: _pb.TaskFailureDetails) -> bool:
+    """Take the side effects property out of `details` and its inner failures, returning whether any of them had it."""
+    found = FAILED_UNIT_SIDE_EFFECTS_KEY in details.properties
+    if found:
+        del details.properties[FAILED_UNIT_SIDE_EFFECTS_KEY]
+    if details.HasField('innerFailure'):
+        found = _strip_failed_unit_property(details.innerFailure) or found
+    return found
+
+
+class _FailedUnitPropertiesProvider:
+    """The worker's `exception_properties_provider`, recording what a failed activity's body enqueued and emitted.
+
+    It keeps the properties of the provider the worker was configured with, if any. The side effects property is set
+    only on the error `_carry_failed_unit_side_effects` marked, and taken out of the configured provider's properties
+    at every depth, so only this module puts it in failure details. It never raises: the SDK drops every property of an
+    error whose provider raised.
+    """
+
+    def __init__(self, wrapped: ExceptionPropertiesProvider | None, logger: logging.Logger) -> None:
+        self.wrapped = wrapped
+        self._logger = logger
+        self.scopes = 1
+        """The `worker_scope`s using this provider, which the last of them to exit uninstalls."""
+
+    def get_exception_properties(self, exception: Exception) -> Mapping[str, Any] | None:
+        properties = self._wrapped_properties(exception)
+        encoded = exception.__dict__.get(_FAILED_UNIT_PROPERTY_ATTRIBUTE)
+        if isinstance(encoded, str):
+            properties = {**(properties or {}), FAILED_UNIT_SIDE_EFFECTS_KEY: encoded}
+        return properties
+
+    def _wrapped_properties(self, exception: Exception) -> dict[str, Any] | None:
+        if self.wrapped is None:
+            return None
+        try:
+            provided: object = self.wrapped.get_exception_properties(exception)
+            if provided is None:
+                return None
+            if not isinstance(provided, Mapping):
+                raise TypeError('ExceptionPropertiesProvider.get_exception_properties() must return a mapping or None.')
+            return _without_failed_unit_property(cast(Mapping[Any, Any], provided))
+        except Exception:
+            # As the SDK does for a provider that raises, but keeping the side effects property.
+            self._logger.warning(
+                'ExceptionPropertiesProvider failed while processing %s.',
+                _helpers.get_qualified_name(type(exception)),
+                exc_info=True,
+            )
+            return None
+
+
+def _without_failed_unit_property(properties: Mapping[Any, Any]) -> dict[str, Any]:
+    """`properties` without the side effects property, at every depth, like in an inner failure's properties."""
+    return {
+        str(key): _value_without_failed_unit_property(value)
+        for key, value in properties.items()
+        if str(key) != FAILED_UNIT_SIDE_EFFECTS_KEY
+    }
+
+
+def _value_without_failed_unit_property(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return _without_failed_unit_property(cast(Mapping[Any, Any], value))
+    if isinstance(value, list | tuple):
+        return [_value_without_failed_unit_property(item) for item in cast(Sequence[Any], value)]
+    return value
+
+
+@contextmanager
+def _recording_failed_unit_properties(worker: TaskHubGrpcWorker) -> Generator[None]:
+    """Install `_FailedUnitPropertiesProvider` as `worker`'s `exception_properties_provider` while it's registered.
+
+    The SDK has no public setter for the provider after construction. The agents registered on one worker share one
+    provider, which the last of them to exit replaces with the one the worker was configured with again.
+    """
+    current = worker._exception_properties_provider  # pyright: ignore[reportPrivateUsage]
+    if isinstance(current, _FailedUnitPropertiesProvider):
+        provider = current
+        provider.scopes += 1
+    else:
+        provider = _FailedUnitPropertiesProvider(current, worker._logger)  # pyright: ignore[reportPrivateUsage]
+        worker._exception_properties_provider = provider  # pyright: ignore[reportPrivateUsage]
+    try:
+        yield
+    finally:
+        provider.scopes -= 1
+        if provider.scopes == 0:
+            worker._exception_properties_provider = provider.wrapped  # pyright: ignore[reportPrivateUsage]
 
 
 class AzureDurableTaskOperationBackend(RegisteredOperationBackend[task.RetryPolicy | None]):
@@ -373,7 +547,7 @@ class AzureDurableTaskOperationBackend(RegisteredOperationBackend[task.RetryPoli
             else:
                 raw_options.append(('grpc.primary_user_agent', 'pydantic-ai'))
             worker._channel_options = replace(channel_options, raw_options=raw_options)  # pyright: ignore[reportPrivateUsage]
-        with start_blocking_portal(name='pydantic-ai-durabletask') as portal:
+        with start_blocking_portal(name='pydantic-ai-durabletask') as portal, _recording_failed_unit_properties(worker):
             self._portal = portal
             try:
                 for activity in self.registrations():
