@@ -13,6 +13,7 @@ from importlib.machinery import ModuleSpec
 from types import ModuleType, SimpleNamespace
 from typing import TYPE_CHECKING, cast
 
+import anyio.pytest_plugin
 import httpx2
 import pytest
 from cassetter import Body, Cassette, RecordMode, WsFrame
@@ -640,27 +641,25 @@ def test_fresh_logfire_skips_redundant_shutdown_and_resets_otel_context(
 
 def test_pytest_runtest_setup_restores_session_event_loop(monkeypatch: pytest.MonkeyPatch) -> None:
     """`pytest_runtest_setup` restores `_session_event_loop` only when AnyIO has no active runner."""
-    import anyio.pytest_plugin as anyio_pytest_plugin
-
     original_loop = asyncio.get_event_loop()
     session_loop = asyncio.new_event_loop()
     other_loop = asyncio.new_event_loop()
     try:
         monkeypatch.setattr(conftest, '_session_event_loop', session_loop)
-        monkeypatch.setattr(anyio_pytest_plugin, '_current_runner', None)
+        monkeypatch.setattr(anyio.pytest_plugin, '_current_runner', None)
         asyncio.set_event_loop(None)
         conftest.pytest_runtest_setup()
         assert asyncio.get_event_loop() is session_loop
 
         # Active AnyIO runner: keep the runner's current loop untouched.
-        monkeypatch.setattr(anyio_pytest_plugin, '_current_runner', object())
+        monkeypatch.setattr(anyio.pytest_plugin, '_current_runner', object())
         asyncio.set_event_loop(other_loop)
         conftest.pytest_runtest_setup()
         assert asyncio.get_event_loop() is other_loop
 
         # No session loop recorded yet: leave the current loop untouched.
         monkeypatch.setattr(conftest, '_session_event_loop', None)
-        monkeypatch.setattr(anyio_pytest_plugin, '_current_runner', None)
+        monkeypatch.setattr(anyio.pytest_plugin, '_current_runner', None)
         asyncio.set_event_loop(other_loop)
         conftest.pytest_runtest_setup()
         assert asyncio.get_event_loop() is other_loop

@@ -9,8 +9,10 @@ import pytest
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, UserPromptPart
 from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import ToolDefinition
 
+from . import function_model_prefix
 from .conftest import try_import
 from .function_model_prefix import (
     RequestRecorder,
@@ -161,10 +163,6 @@ def test_a_marker_without_a_reason_fails(request: pytest.FixtureRequest) -> None
 
 async def test_session_recorder_records_only_while_active() -> None:
     """`install_session_recorder` passes through when inactive and records when `record_requests()` is active."""
-    from pydantic_ai.models.test import TestModel
-
-    from . import function_model_prefix
-
     model = TestModel()
     messages: list[ModelMessage] = [_request('hi')]
     params = _tools()
