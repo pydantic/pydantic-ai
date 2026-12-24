@@ -438,11 +438,9 @@ async def test_a_read_reply_that_breaks_the_request_is_refused(
     path.write_bytes(b'0123456789')
 
     async def forged(adapter: TypeAdapter[object], operation: str, **arguments: JsonValue) -> object:
-        if operation == 'read':
-            return {'data': base64.b64encode(data).decode(), 'eof': eof, 'size': 10}
-        return await code(adapter, operation, **arguments)
+        assert operation == 'read'
+        return {'data': base64.b64encode(data).decode(), 'eof': eof, 'size': 10}
 
-    code = backend._code  # pyright: ignore[reportPrivateUsage]
     monkeypatch.setattr(backend, '_code', forged)
     with pytest.raises(WorkspaceError, match='byte read of'):
         await backend.read_bytes(str(path))
