@@ -836,6 +836,8 @@ current session, and the project value returns at the next start. A project file
 cannot set `update_channel`: like `worktree_remove_commands`, it is user-only, and
 a file that sets it stops startup. Until you approve
 one, Pax uses your own setting for it and names it under the banner at startup.
+A key your organization's [managed settings](#managed-settings) lock is ignored instead: the managed value applies,
+Pax names the key at startup, `/project` lists it as ignored, and it cannot be approved.
 `/project` lists what the file sets, with each value and whether it applies;
 `/project approve NAME...` (or `all`) applies those keys now and in every later
 session in that repository, and `/project revoke NAME...` (or `all`) removes saved
@@ -3303,8 +3305,8 @@ applies, but `pax config show` warns that it is not locked down. On Windows, whe
 
 Order, lowest to highest: Pax's defaults, `defaults`, your saved settings, the project file, launch flags, then the
 `locked` keys. These are refused with `Locked by your organization's managed settings (PATH).`, or, at launch, with
-a message that names the file: `/set` and `/config` of a locked key, `pax config set` and `reset` of one, `--request-limit` when that setting is locked, a project file that sets one, and `/permissions` wider than
-`max_permission_mode`. `pax config show` and `/config show` list what the file sets first, under
+a message that names the file: `/set` and `/config` of a locked key, `pax config set` and `reset` of one, `--request-limit` when that setting is locked, and `/permissions` wider than
+`max_permission_mode`. A project file that sets a locked key does not stop startup: Pax ignores that key and names it at startup and in `/project`. `pax config show` and `/config show` list what the file sets first, under
 `Managed by your organization (PATH)`.
 
 A file that cannot be read, is not valid JSON, has a key Pax does not know outside `defaults`, has a bad rule

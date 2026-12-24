@@ -2496,7 +2496,7 @@ agent = Agent('test', capabilities=[limits])
 
 
 @agent.tool
-def open_file(ctx: RunContext[None]) -> str:
+def open_file(ctx: RunContext[object]) -> str:
     limits.limits(ctx).append('changed by the tool')  # dropped when the tool returns
     seen.append(('tool', limits.limits(ctx)))
     return 'Opened.'

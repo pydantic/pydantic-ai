@@ -105,12 +105,13 @@ By default, a `Model` instance runs locally and keeps its own provider, client, 
 |---|---:|---|
 | `model` | required | Advisor model name or `Model` instance. |
 | `native` | `True` | The provider-native advisor. `False` disables it; an `AdvisorTool` instance or a function returning one replaces the one built from these options, which then don't apply to it. |
-| `local` | `True` | The local fallback. `True` builds the `advisor` tool; `False` disables it; a `Tool` or function replaces it and, like the built tool, is left out of requests where the native advisor applies. A replacement keeps its own tool name. It can't be combined with `output_type`, `forward_history=True`, or, on OpenRouter, `max_uses`, which only the built tool applies; otherwise `max_uses`, `max_tokens` and `caching` still shape the native advisor. |
+| `local` | `True` | The local fallback. `True` builds the `advisor` tool; `False` disables it; a `Tool` or function replaces it and, like the built tool, is left out of requests where the native advisor applies. A replacement keeps its own tool name. It can't be combined with `output_type`, `forward_history=True`, `model_settings`, or, on OpenRouter, `max_uses`, which only the built tool applies; otherwise `max_uses`, `max_tokens` and `caching` still shape the native advisor. |
 | `output_type` | `str` | Local advisor output specification. Non-default values require local execution. |
 | `max_uses` | `None` | Maximum consultations in one executor model request. An int must be at least `1`; a callable returns the limit for each request. |
 | `max_tokens` | `None` | Maximum output tokens for each consultation. Must be at least `1024`. |
 | `caching` | `None` | Native-only prompt caching, as for [`ModelSettings.cache`][pydantic_ai.settings.ModelSettings.cache]: a retention snaps down to `'5m'` or `'1h'`, `True` is `'5m'` and `False` turns it off, and unlike `None` it counts as stated in a merge. Supported by Anthropic; OpenRouter and the local fallback have no equivalent control. |
 | `forward_history` | `False` | Forward completed executor message history to local consultations. |
+| `model_settings` | `None` | [`ModelSettings`][pydantic_ai.settings.ModelSettings] for local consultations, over the advisor model's own and beneath `max_tokens`. Ignored by the native advisor. Unlike settings on a `Model` instance, they leave a named `model` eligible for it. |
 | `id` | `'advisor'` | Capability and toolset ID. Advisors that share it merge into one. |
 | `defer_loading` | `False` | Make `Advisor` an [on-demand capability](../capabilities/on-demand.md): its tools stay hidden until the model loads it by `id`. |
 | `description` | `None` | Catalog entry the model reads to decide whether to load an on-demand `Advisor`. |
@@ -165,8 +166,8 @@ The built tool is named `advisor`; a `local=` replacement keeps its own name. Th
 
 Two `Advisor` capabilities with the same `id` merge into one:
 
-- An option left at `None` (`max_uses`, `max_tokens`, `caching`) takes the other instance's value. `caching=False` is stated, so it isn't filled in.
-- Two list `output_type`s are combined.
+- An option left at `None` (`max_uses`, `max_tokens`, `caching`, `model_settings`) takes the other instance's value. `caching=False` is stated, so it isn't filled in.
+- Two list `output_type`s are combined, and so are two `model_settings`, the later one's value winning for a shared key.
 - Every other option takes the later instance's value. `native` and `local` both default to `True`, so a later `Advisor` left at its defaults restores the built native advisor and local tool.
 - A merge that leaves an OpenRouter `Advisor` with `local=False`, the built native advisor, and a `max_uses` ignores `max_uses` with a `UserWarning`, since no single `Advisor` accepts that combination.
 

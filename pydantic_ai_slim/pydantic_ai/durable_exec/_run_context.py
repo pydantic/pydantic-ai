@@ -145,7 +145,7 @@ _DEFAULTED_UNLESS_CARRIED: tuple[tuple[str, Any], ...] = (
 
 # TODO(v3): drop. A worker on 2.84 carries the managed layer of the harness's `Permissions` under a key of its own. Both
 # are written and either is read, as a delegation whose layer is ignored runs without its limits.
-_MANAGED_LAYERS_STATE = 'CarriedLayers.layers'
+_MANAGED_LAYERS_STATE = 'pydantic_ai_harness.permissions:CarriedLayers.layers'
 _MANAGED_LAYERS_2_84 = '_permission_layers'
 
 # Payloads written by a worker running an older version, or by a custom `serialize_run_context` that
