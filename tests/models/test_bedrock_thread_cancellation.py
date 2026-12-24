@@ -103,6 +103,7 @@ class _BlockingBedrockClient:
         self.called = threading.Event()
         """Set once the call is made: a thread the request gave up on before it started doesn't make it at all."""
         self.stream = _BlockingEventStream(self)
+        self.streams: list[_BlockingEventStream] = [self.stream]
 
     def block(self) -> None:
         if self.on_blocked is not None:
@@ -124,7 +125,11 @@ class _BlockingBedrockClient:
         self.called.set()
         if self.blocks == 'converse_stream':
             self.block()
-        return {'stream': self.stream, 'ResponseMetadata': {}}
+            return {'stream': self.stream, 'ResponseMetadata': {}}
+        stream = _BlockingEventStream(self)
+        self.streams.append(stream)
+        self.stream = stream
+        return {'stream': stream, 'ResponseMetadata': {}}
 
 
 def _model(client: _BlockingBedrockClient) -> BedrockConverseModel:
@@ -686,10 +691,12 @@ async def test_concurrent_requests_stay_on_default_limiter(
     default_limiter = anyio.to_thread.current_default_thread_limiter()
     with _default_thread_tokens(default_threads):
         async with anyio.create_task_group() as tg:
-            for _ in range(parties):
+            for _ in range(expected_max_active):
                 tg.start_soon(request)
             with anyio.fail_after(READINESS_WAIT_TIMEOUT):
                 await reached.wait()
+            for _ in range(parties - expected_max_active):
+                tg.start_soon(request)
             # Wait until every surplus request is queued on the limiter, so a limiter that is too large
             # (which would start it instead) fails here rather than passing by thread scheduling.
             with anyio.fail_after(READINESS_WAIT_TIMEOUT):
@@ -697,6 +704,11 @@ async def test_concurrent_requests_stay_on_default_limiter(
                     await anyio.lowlevel.checkpoint()
             client.release.set()
     assert client.max_active == expected_max_active
+
+
+def _release_borrowers(limiter: anyio.CapacityLimiter, borrowers: list[object]) -> None:
+    for borrower in borrowers:
+        limiter.release_on_behalf_of(borrower)
 
 
 async def test_cancelled_large_pool_cleanup_runs_on_shared_limiter(allow_model_requests: None):
@@ -745,11 +757,10 @@ async def test_cancelled_large_pool_cleanup_runs_on_shared_limiter(allow_model_r
                 await blocked.wait()
                 while default_limiter.statistics().tasks_waiting < 1:
                     await anyio.lowlevel.checkpoint()
-                for borrower in borrowers:
-                    default_limiter.release_on_behalf_of(borrower)
-                    released += 1
+                _release_borrowers(default_limiter, borrowers)
+                released = borrowed
     finally:
-        for borrower in borrowers[released:]:
-            default_limiter.release_on_behalf_of(borrower)
+        _release_borrowers(default_limiter, borrowers[released:])
     assert blocked_count == parties
-    assert await anyio.to_thread.run_sync(client.stream.closed.wait, RELEASE_TIMEOUT)
+    assert len(client.streams) == parties + 1
+    assert all(stream.closed.is_set() for stream in client.streams[1:])
