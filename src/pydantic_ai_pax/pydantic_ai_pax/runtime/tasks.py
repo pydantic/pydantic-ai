@@ -279,20 +279,22 @@ class TaskRouter:
                 # Held while this session's tasks cancel, so the last session closes the owner only after them.
                 async with self._lock:
                     self._users -= 1
-                    # The owner's drain timeout: a task that ignores cancellation must not crash Pax.
                     if self._users:
                         for record in [record for record in self.owner.records.values() if view.runs(record)]:
-                            try:
-                                await self.owner.cancel(record.id, user=False)
-                            except RuntimeError:
-                                logging.getLogger(__name__).exception(
-                                    'Delegated task %s did not cancel cleanly', record.id
-                                )
+                            await self.cancel(record.id, user=False)
                     else:
+                        # The owner's drain timeout: a task that ignores cancellation must not crash Pax.
                         try:
                             await self._stack.aclose()
                         except RuntimeError:
                             logging.getLogger(__name__).exception('Delegated tasks did not close cleanly')
+
+    async def cancel(self, task_id: str, *, user: bool = True) -> None:
+        """Cancel the task, logging one that ignores its cancellation so it can't crash Pax or cut short the others."""
+        try:
+            await self.owner.cancel(task_id, user=user)
+        except RuntimeError:
+            logging.getLogger(__name__).exception('Delegated task %s did not cancel cleanly', task_id)
 
     async def observe(self, update: DelegationTaskEvent) -> None:
         """Record the task's progress, then tell the session holding its conversation."""

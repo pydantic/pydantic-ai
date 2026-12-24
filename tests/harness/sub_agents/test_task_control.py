@@ -32,7 +32,14 @@ from pydantic import TypeAdapter
 
 from pydantic_ai import Agent, AgentRunResult, RunContext, ToolOutput, capture_run_messages
 from pydantic_ai.agent import AbstractAgent
-from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls, PrefixTools, Toolset, on_event
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    HandleDeferredToolCalls,
+    PrefixTools,
+    SelectModel,
+    Toolset,
+    on_event,
+)
 from pydantic_ai.capabilities.abstract import ValidatedToolArgs
 from pydantic_ai.exceptions import (
     ApprovalRequired,
@@ -5379,7 +5386,7 @@ async def test_parallel_managed_children_tool_call_budgets_start_after_the_deleg
         ),
         (
             ContentFilterError('blocked'),
-            'Content filtered by ',
+            'Content filtered by function:function::failing_child.',
             'rephrase the prompt',
         ),
         (
@@ -5563,6 +5570,22 @@ async def test_unclassified_subagent_exception_leaves_error_summary_unset() -> N
     assert record.error_summary is None
     assert 'RuntimeError: private child text' in record.output
     assert [e.error_summary for e in observed if e.outcome != 'ok'] == [None]
+
+
+async def test_a_content_filter_after_a_model_switch_names_the_new_model() -> None:
+    """Not a VCR test: local models answer one request on the first model and filter the next on the second."""
+
+    def blocked(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        raise ContentFilterError('blocked')
+
+    first = TestModel(model_name='first')
+    second = FunctionModel(blocked, model_name='second')
+    child = Agent(first, name='worker', capabilities=[SelectModel(lambda ctx: second if ctx.run_step > 1 else first)])
+    child.tool_plain(name='step')(lambda: 'ok')
+    sub_agents = SubAgents[None](agents=[SubAgent(child, on_model_error='return')])
+    parent = Agent(delegate_in_parallel('worker', 1), deps_type=type(None), capabilities=[sub_agents])
+    result = await parent.run('go')
+    assert 'Content filtered by function:second.' in result.output
 
 
 def _task_reports(ctx: RunContext[None]) -> DelegationReports:

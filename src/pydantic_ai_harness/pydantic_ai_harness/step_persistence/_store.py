@@ -394,14 +394,14 @@ def _store_messages(conn: sqlite3.Connection, snapshot_seq: int, messages: list[
         )
     conn.executemany('INSERT OR IGNORE INTO snapshot_messages (sha256, message) VALUES (?, ?)', keyed)
     if instructions:
-        msg_instructions = [
-            (msg_sha256, inst_sha256)
-            for (msg_sha256, _), message in zip(keyed, extracted)
-            if (inst_sha256 := instruction_ref(message)) is not None
+        message_instructions = [
+            (message_sha256, instructions_sha256)
+            for (message_sha256, _), message in zip(keyed, extracted)
+            if (instructions_sha256 := instruction_ref(message)) is not None
         ]
         conn.executemany(
             'INSERT OR IGNORE INTO snapshot_message_instructions (message_sha256, instructions_sha256) VALUES (?, ?)',
-            msg_instructions,
+            message_instructions,
         )
     conn.executemany(
         'INSERT INTO snapshot_message_refs (snapshot_seq, position, sha256) VALUES (?, ?, ?)',
@@ -650,10 +650,10 @@ def _read_file_instructions(run_dir: Path, refs: set[str], *, skip_unreadable: b
     """Read the `<run_dir>/instructions/<sha256>.json` files named in `refs` that exist."""
     if not refs:
         return {}
-    inst_dir = run_dir / 'instructions'
+    instructions_dir = run_dir / 'instructions'
     stored: dict[str, str] = {}
     for sha256 in refs:
-        path = inst_dir / f'{sha256}.json'
+        path = instructions_dir / f'{sha256}.json'
         try:
             stored[sha256] = path.read_text(encoding='utf-8')
         except FileNotFoundError:
@@ -1044,12 +1044,12 @@ class FileStepStore:
             return
         messages, instructions = extract_instructions(_OBJECT_LIST_ADAPTER.validate_python(messages_json))
         if instructions:
-            inst_dir = run_dir / 'instructions'
-            inst_dir.mkdir(exist_ok=True)
+            instructions_dir = run_dir / 'instructions'
+            instructions_dir.mkdir(exist_ok=True)
             for sha256, dumped in instructions.items():
-                inst_path = inst_dir / f'{sha256}.json'
-                if not inst_path.exists():
-                    _atomic_write_text(inst_path, dumped)
+                instructions_path = instructions_dir / f'{sha256}.json'
+                if not instructions_path.exists():
+                    _atomic_write_text(instructions_path, dumped)
         payload: dict[str, object] = {
             'run_id': snapshot.run_id,
             'step_index': snapshot.step_index,
