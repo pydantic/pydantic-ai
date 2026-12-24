@@ -15,17 +15,12 @@ from aws_durable_execution_sdk_python.serdes import JsonSerDes, SerDes
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import Hooks, ProcessEventStream, ValidatedToolArgs
-from pydantic_ai.durable_exec._toolset import FAILED_UNIT_SIDE_EFFECTS_KEY, failed_unit_side_effects
 from pydantic_ai.exceptions import ModelAPIError, RetryModelRequest
 from pydantic_ai.messages import AgentStreamEvent, CustomEvent, ModelMessage, ToolCallPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.workspaces import WorkspaceTimeoutError
 from pydantic_ai_harness.aws_lambda import AWSLambdaDurability, run_durable
-from pydantic_ai_harness.aws_lambda._operation_backend import (
-    _FailedUnitError as HarnessFailedUnitError,  # pyright: ignore[reportPrivateUsage]
-    _raising_failed_unit,  # pyright: ignore[reportPrivateUsage]
-)
 
 from .conftest import FakeDurableContext
 
@@ -165,65 +160,38 @@ class TestFailedStepSideEffects:
             assert isinstance(cause, DurableOperationError)
             assert (cause.error_type, cause.data) == ('RuntimeError', None)
 
-    def test_an_error_decided_on_by_its_type_drops_them(self) -> None:
-        """An error a retry can't fix fails its step as itself, as before, without what the tool enqueued and emitted.
+    @pytest.mark.parametrize(
+        'make_error',
+        [
+            pytest.param(lambda: WorkspaceTimeoutError('slow'), id='non-retryable'),
+            pytest.param(RetryModelRequest, id='retry-model-request'),
+            pytest.param(lambda: ModelAPIError('primary', 'unavailable'), id='model-api-error'),
+            pytest.param(lambda: DurableExecutionsError('fatal'), id='sdk-error'),
+        ],
+    )
+    def test_an_error_decided_on_by_its_type_drops_them(self, make_error: Callable[[], Exception]) -> None:
+        """An error the run or the retry strategy decides on by its class fails its step as itself, as before, without
+        what the tool enqueued and emitted.
 
         Not a VCR test: it reads the history a `FunctionModel` run records, through the SDK's own error round trip.
         """
         from aws_durable_execution_sdk_python.exceptions import StepError
 
-        run = enqueue_then_raise(lambda: WorkspaceTimeoutError('slow'))
+        error_class = type(make_error())
+        error_type = f'{error_class.__module__}.{error_class.__qualname__}'
+        run = enqueue_then_raise(make_error)
         ctx = FakeDurableContext(sdk_failures=True)
 
         assert run_prompts(run, ctx) == ['go']
         # The step ran in the invocation, so its event went out live; only the message is dropped.
         assert run.events == [5]
-        assert run.retry_decided_on == []
+        # Checkpointed as the error itself, not as one carrying what the tool enqueued and emitted.
+        [failed] = ctx.failed
+        assert failed.error_object is not None
+        assert (failed.error_object.type, failed.error_object.data) == (error_type, None)
         [error] = run.recovered
         assert isinstance(error, StepError)
-        assert error.error_type == f'{WorkspaceTimeoutError.__module__}.{WorkspaceTimeoutError.__qualname__}'
-        assert error.data is None
-
-    @pytest.mark.parametrize(
-        'error',
-        [
-            pytest.param(RetryModelRequest(), id='retry-model-request'),
-            pytest.param(ModelAPIError('primary', 'unavailable'), id='model-api-error'),
-            pytest.param(DurableExecutionsError('fatal'), id='sdk-error'),
-            pytest.param(WorkspaceTimeoutError('slow'), id='non-retryable'),
-        ],
-    )
-    async def test_a_body_error_decided_on_by_its_class_is_raised_as_itself(self, error: Exception) -> None:
-        """A step body's error the retry strategy and the run decide on by its class isn't wrapped to carry them.
-
-        The step fails with the error itself, which the run's model and SDK machinery handle as before, and what the
-        body enqueued and emitted is dropped with it.
-        """
-        payload = {'enqueued': [_ENQUEUED]}
-
-        async def body() -> object:
-            setattr(error, FAILED_UNIT_SIDE_EFFECTS_KEY, payload)
-            raise error
-
-        with pytest.raises(type(error)) as raised:
-            await _raising_failed_unit(body, carry=True)
-        assert raised.value is error
-        assert failed_unit_side_effects(error) is None
-
-    async def test_any_other_body_error_carries_them(self) -> None:
-        """The control for the test above: another error is wrapped, with what the body enqueued and emitted."""
-        error = RuntimeError('flaky')
-        payload = {'enqueued': [_ENQUEUED]}
-
-        async def body() -> object:
-            setattr(error, FAILED_UNIT_SIDE_EFFECTS_KEY, payload)
-            raise error
-
-        with pytest.raises(HarnessFailedUnitError) as raised:
-            await _raising_failed_unit(body, carry=True)
-        assert raised.value.error is error
-        assert raised.value.data is not None
-        assert json.loads(raised.value.data) == {'type': 'RuntimeError', 'side_effects': payload}
+        assert (error.error_type, error.data) == (error_type, None)
 
     def test_side_effects_over_the_limit_are_dropped(self) -> None:
         """A step whose side effects encode to more than the limit fails with the tool's error, without them.
