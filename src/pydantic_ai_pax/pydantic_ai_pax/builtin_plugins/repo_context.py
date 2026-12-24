@@ -46,7 +46,7 @@ def _file_text(part: ContextFilePart | ContextFileInstructionPart) -> str:
 
 
 _CODEX_GLOBAL_FILE = '~/.codex/AGENTS.md'
-"""The setting's name for Codex's user-global instruction file, which `with_codex_override` finds in `codex_sessions.home()`."""
+"""The setting's name for Codex's global instruction file, which `with_codex_override` finds in Codex's home."""
 GLOBAL_FILES_FEATURE = 'repo-context-global-files'
 """Builds without it would reject a saved `global_files`, so they drop the setting instead."""
 

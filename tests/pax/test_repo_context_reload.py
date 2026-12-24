@@ -297,10 +297,10 @@ async def test_codex_global_file_is_read_from_codex_home(
     assert 'rule in .codex.' not in sent
 
     (codex / 'AGENTS.override.md').write_text('Override rule in codex.\n')
-    await _turn(shell, 'second')
-    sent = sent_instructions(shell.session.messages)
-    assert sent is not None
+    await shell.session.clear()
+    sent = await _sent_after_first_turn(shell)
     assert 'Override rule in codex.' in sent
+    assert 'Plain rule in codex.' not in sent
 
 
 async def test_a_relative_codex_home_is_ignored(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

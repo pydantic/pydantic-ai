@@ -3,7 +3,8 @@
 An editor launches `pax acp` in whatever checkout is open, so that checkout's `.env` must not move the plugin folder
 (the config-directory variables) or Codex's global instructions (`CODEX_HOME`), choose where telemetry, credentials
 and model requests go (endpoint, proxy and certificate variables), or choose a program or code Pax runs (executable,
-Git and loader variables), even when the checkout is trusted. `cli._load_launch_dotenv` takes the snapshot right before it loads a trusted folder's `.env`.
+Git and loader variables), even when the checkout is trusted. `cli._load_launch_dotenv` takes the snapshot right before
+it loads a trusted folder's `.env`.
 """
 
 import os
