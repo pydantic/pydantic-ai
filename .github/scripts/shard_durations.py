@@ -10,7 +10,7 @@ Every sharded test job stores the durations of the tests it ran (`pytest --store
   file is then empty). It reports the number of failed prefixes as the `errors` step output, so a
   `main` run caches only a baseline that no failure emptied.
 - `select` assigns whole test modules to shards by those durations (by source size without them) and
-  prints the `--ignore` options that leave pytest only this shard's modules.
+  writes an ignore file of the other shards' paths for pytest's `--shard-ignore-file` option.
 - `report` compares a shard's measured durations with the baseline and lists, in the job summary, new
   tests that take a while and tests that got much slower.
 """
@@ -185,6 +185,24 @@ def assign(weights: Mapping[str, float], shards: int) -> list[list[str]]:
     return assigned
 
 
+def compact_ignored(kept: Sequence[str], ignored: Sequence[str], root_path: str = 'tests') -> list[str]:
+    """Collapse ignored modules under subdirectories with no kept modules into directory entries.
+
+    Skipping an entire unowned subdirectory stops pytest from walking its files and importing its
+    `conftest.py` during collection, while never pruning any ancestor of a kept module.
+    """
+    min_depth = len(PurePosixPath(root_path.rstrip('/')).parts) + 1
+    kept_dirs: set[PurePosixPath] = set()
+    for path in kept:
+        kept_dirs.update(PurePosixPath(path).parents)
+    compacted: set[str] = set()
+    for path in ignored:
+        ancestors = [d for d in reversed(PurePosixPath(path).parents) if len(d.parts) >= min_depth]
+        unowned = next((d for d in ancestors if d not in kept_dirs), None)
+        compacted.add(unowned.as_posix() if unowned is not None else path)
+    return sorted(compacted)
+
+
 @dataclass(frozen=True)
 class Report:
     new: list[tuple[str, float]]
@@ -262,7 +280,7 @@ def main(argv: list[str] | None = None) -> int:
     fetch_parser.add_argument('--output', action='append', type=Path, required=True)
 
     select_parser = subparsers.add_parser(
-        'select', help="Print the `--ignore` options that leave pytest only this shard's test modules."
+        'select', help="Write the compacted ignore file read by pytest's `--shard-ignore-file` option."
     )
     select_parser.add_argument('--durations', type=Path, required=True)
     select_parser.add_argument('--shards', type=int, required=True)
@@ -271,6 +289,12 @@ def main(argv: list[str] | None = None) -> int:
         '--exclude', action='append', default=[], help='A directory or module pytest ignores anyway.'
     )
     select_parser.add_argument('--path', default='tests', help='The directory whose test modules to split.')
+    select_parser.add_argument(
+        '--ignore-file',
+        type=Path,
+        required=True,
+        help='Write compacted ignored paths (one per line) to this file for pytest `--shard-ignore-file`.',
+    )
 
     report_parser = subparsers.add_parser('report', help='Summarize new slow tests and slowdowns against a baseline.')
     report_parser.add_argument('--baseline', type=Path, required=True)
@@ -316,9 +340,11 @@ def main(argv: list[str] | None = None) -> int:
             marker = '*' if shard == args.shard else ' '
             total = sum(weights[path] for path in paths)
             print(f'{marker} shard {shard}: {len(paths)} modules, estimated {total:.0f}{unit}', file=sys.stderr)
-        for shard, paths in enumerate(assigned, start=1):
-            if shard != args.shard:
-                print('\n'.join(f'--ignore={path}' for path in paths))
+        shard_index: int = args.shard - 1
+        kept_paths = assigned[shard_index]
+        ignored_paths = [path for shard, paths in enumerate(assigned) if shard != shard_index for path in paths]
+        compacted = compact_ignored(kept_paths, ignored_paths, args.path)
+        args.ignore_file.write_text('\n'.join(compacted) + ('\n' if compacted else ''), encoding='utf-8')
         return 0
 
     baseline = _load(args.baseline)

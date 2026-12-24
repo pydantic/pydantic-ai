@@ -28,6 +28,8 @@ from .conftest import (
 if TYPE_CHECKING:
     from blockbuster import BlockBuster, BlockingError
 
+pytest_plugins = ['pytester']
+
 
 @pytest.mark.parametrize(
     'content_encoding, content',
@@ -478,3 +480,35 @@ def test_prefect_harness_gives_up_after_its_attempts(monkeypatch: pytest.MonkeyP
     assert harness.entered == 0
     assert [server.stopped for server in harness.servers] == [True, True, False]
     assert harness.instances[None] is harness.servers[-1]
+
+
+def test_shard_ignore_file_skips_listed_paths(pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`--shard-ignore-file` wires through `pytest_addoption`/`_configure_shard_ignore`/`pytest_ignore_collect` in O(1)."""
+    # Disable third-party plugins and only load the shard-ignore hooks (not the full suite plugin set in
+    # `tests.conftest.pytest_configure`) so the nested session cannot write to `GITHUB_STEP_SUMMARY` or unfreeze
+    # the outer session's GC heap.
+    monkeypatch.setenv('PYTEST_DISABLE_PLUGIN_AUTOLOAD', '1')
+    monkeypatch.delenv('GITHUB_STEP_SUMMARY', raising=False)
+    pytester.makeconftest(
+        'from tests.conftest import (\n'
+        '    _configure_shard_ignore as pytest_configure,\n'
+        '    pytest_addoption,\n'
+        '    pytest_ignore_collect,\n'
+        ')\n'
+    )
+    pytester.makepyfile(
+        test_kept='def test_ok(): pass\n',
+        test_skipped='raise RuntimeError("must not be imported")\n',
+    )
+    sub = pytester.mkpydir('sub_skipped')
+    (sub / 'test_nested.py').write_text('raise RuntimeError("must not be imported")\n', encoding='utf-8')
+    ignore_file = pytester.path / 'shard-ignore.txt'
+    ignore_file.write_text('test_skipped.py\n\n  sub_skipped  \n', encoding='utf-8')
+
+    result = pytester.runpytest_inprocess(
+        '--collect-only', '-p', 'no:cacheprovider', f'--shard-ignore-file={ignore_file}'
+    )
+    assert result.ret == pytest.ExitCode.OK
+    result.stdout.fnmatch_lines(['*<Function test_ok>*'])
+    assert 'test_skipped' not in result.stdout.str()
+    assert 'sub_skipped' not in result.stdout.str()

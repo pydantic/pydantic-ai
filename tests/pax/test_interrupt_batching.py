@@ -18,11 +18,19 @@ from pydantic import BaseModel
 from rich.console import Console
 from rich.text import Text
 
-from pydantic_ai import Agent, AgentStreamEvent, DeferredToolRequests, RunContext, SkipModelRequest
+from pydantic_ai import (
+    Agent,
+    AgentRunResult,
+    AgentStreamEvent,
+    DeferredToolRequests,
+    RunContext,
+    SkipModelRequest,
+)
 from pydantic_ai.capabilities import AbstractCapability, CombinedCapability
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     BinaryContent,
+    EnqueuedMessagesEvent,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -45,7 +53,7 @@ from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import Plugin, TurnEnd, TurnStart
 from pydantic_ai_pax.runtime.interrupt_note import INTERRUPT_NOTE, InterruptNotePart, with_interrupt_note
-from pydantic_ai_pax.runtime.pending_deferred import PendingDeferredStore
+from pydantic_ai_pax.runtime.pending_deferred import PAUSED_OUTCOMES, PendingDeferredStore
 from pydantic_ai_pax.runtime.session import (
     UNKNOWN_OUTCOME_TOOL_RETURN,
     Session,
@@ -1233,6 +1241,82 @@ async def test_held_steering_waits_out_the_turns_that_resume_a_pause(
     await session.prompt('next')
     assert [part.content for part in seen_requests[-1].parts if _typed(part)] == ['unread', 'next']
     assert session.unread_steering == []
+
+
+async def test_resuming_a_saved_deferred_pause_sends_the_steering_recorded_at_it(tmp_path: Path) -> None:
+    """Steering recorded at a deferred-tool pause reaches the model when a new session resumes the saved pause (#19972).
+
+    Not a VCR test: a `FunctionModel` drives both the pause and the resume and a `SqliteSessionStore` in `tmp_path`
+    tracks the `pending_deferred` row, so no provider request is made and there is nothing for a cassette to record.
+
+    Core drains the steering the run took as it paused into history *after* `PendingCheckpoint.observe` wrote the row
+    on `DeferredToolRequestsEvent`, so the saved row lacks that steering. A new session that resumes the pause takes
+    the row's messages (`_restore_messages`), so the steering must still reach the model exactly once, never twice.
+    """
+    started, release, drained = anyio.Event(), anyio.Event(), anyio.Event()
+    seen_typed: list[list[object]] = []
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+        seen_typed.append(
+            [part.content for m in messages if isinstance(m, ModelRequest) for part in m.parts if _typed(part)]
+        )
+        if any(isinstance(p, ToolReturnPart) for m in messages if isinstance(m, ModelRequest) for p in m.parts):
+            # The resumed run answers the declined approval instead of pausing again.
+            yield 'answered'
+            return
+        started.set()
+        await release.wait()
+        yield {0: DeltaToolCall(name='need_approval', json_args='{}', tool_call_id='a1')}
+
+    agent = Agent(FunctionModel(stream_function=stream), output_type=[str, DeferredToolRequests], deps_type=type(None))
+
+    @agent.tool_plain(requires_approval=True)
+    def need_approval() -> str:
+        return 'approved'  # pragma: no cover
+
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+
+    async def hold_at_drain(event: AgentStreamEvent) -> None:
+        # Hold the paused run once the steering has been drained into history, so closing the session here leaves the
+        # row (written before the drain) resumable without settling it, as a crash or close mid-wait would.
+        if isinstance(event, EnqueuedMessagesEvent):
+            drained.set()
+            await anyio.sleep_forever()
+
+    session = Session(agent, deps=None, conversations=store, workspace=tmp_path, on_stream_event=hold_at_drain)
+
+    async def run_until_closed() -> None:
+        await session.prompt('go')
+
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(run_until_closed)
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await started.wait()
+        # The run takes the steering while it streams the response that pauses it.
+        assert session.steer('mid')
+        release.set()
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await drained.wait()
+        # Close the session mid-wait: the turn is cancelled, so its outcome stays resumable and the row is not settled.
+        tasks.cancel_scope.cancel()
+
+    summary_id = session.summary.id
+    assert session.summary.outcome in PAUSED_OUTCOMES
+    pending_row = await PendingDeferredStore(database=tmp_path / 'sessions.db').get(summary_id)
+    assert pending_row is not None and not pending_row.cancelled
+
+    # A new session resumes the saved pause and answers it; the steering recorded at the pause reaches the model once.
+    resumed = Session(agent, deps=None, conversations=store, workspace=tmp_path)
+    await resumed.resume(summary_id, unattended=True)
+    assert resumed.pending_deferred is not None
+    result: AgentRunResult[str | DeferredToolRequests] = await resumed.prompt('decline it')
+
+    assert result.output == 'answered'
+    assert resumed.pending_deferred is None
+    assert len(seen_typed) == 2
+    assert seen_typed[0] == ['go']
+    assert seen_typed[-1].count('mid') == 1
+    assert 'decline it' in seen_typed[-1]
 
 
 @pytest.mark.parametrize('parallel', [False, True])

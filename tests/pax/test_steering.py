@@ -21,6 +21,7 @@ from pydantic_ai import (
     Agent,
     AgentRunResult,
     AgentStreamEvent,
+    DeferredToolRequests,
     FinalResultEvent,
     ModelRequestNode,
     ModelRetry,
@@ -28,7 +29,14 @@ from pydantic_ai import (
     RunContext,
 )
 from pydantic_ai.capabilities import AbstractCapability, AgentNode, ProcessHistory
-from pydantic_ai.messages import BinaryContent, ModelMessage, ModelRequest, ModelResponse, UserPromptPart
+from pydantic_ai.messages import (
+    BinaryContent,
+    EnqueuedMessagesEvent,
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    UserPromptPart,
+)
 from pydantic_ai.models import Model, ModelRequestContext, ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
@@ -1738,6 +1746,79 @@ async def test_steering_accepted_at_the_end_of_a_run_is_delivered_in_that_run(wh
     ] == ['start', 'late']
     assert session.unread_steering == [] and not session.steering_closed
     assert session.steering_status() == ''
+
+
+async def test_steering_at_a_deferred_tool_pause_is_recorded_and_counted_delivered() -> None:
+    """Steering a run takes as it pauses for deferred tools is recorded at the pause and counted delivered (#19144).
+
+    `drain_pending_messages_at_end` drains the accepted steering into history marked as part of the pause, emitting the
+    `EnqueuedMessagesEvent` that makes the footer read 'Steering delivered' even though the paused run never sends the
+    steering to the model. So the steering lands once in the turn's history, after the paused response, and is not held
+    for the next prompt; the delivered count clears when the turn ends. A new session resuming the saved pause then
+    sends that steering to the model, which
+    `test_resuming_a_saved_deferred_pause_sends_the_steering_recorded_at_it` in `test_interrupt_batching.py` covers.
+    """
+    seen_typed: list[list[object]] = []
+    started, release = anyio.Event(), anyio.Event()
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls]:
+        seen_typed.append(
+            [
+                part.content
+                for m in messages
+                if isinstance(m, ModelRequest)
+                for part in m.parts
+                if isinstance(part, UserPromptPart)
+            ]
+        )
+        started.set()
+        await release.wait()
+        yield {0: DeltaToolCall(name='need_approval', json_args='{}', tool_call_id='a1')}
+
+    agent = Agent(FunctionModel(stream_function=stream), output_type=[str, DeferredToolRequests], deps_type=type(None))
+
+    @agent.tool_plain(requires_approval=True)
+    def need_approval() -> str:
+        return 'approved'  # pragma: no cover
+
+    delivered_status: list[str] = []
+
+    async def capture(event: AgentStreamEvent) -> None:
+        if isinstance(event, EnqueuedMessagesEvent):
+            delivered_status.append(session.steering_status())
+
+    session = Session(agent, deps=None, on_stream_event=capture)
+
+    result: AgentRunResult[str | DeferredToolRequests] | None = None
+
+    async def run_until_pause() -> None:
+        nonlocal result
+        result = await session.prompt('go')
+
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(run_until_pause)
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await started.wait()
+        # The run takes the steering while it is streaming the response that pauses it.
+        assert session.steer('mid')
+        release.set()
+
+    assert result is not None
+    assert isinstance(result.output, DeferredToolRequests)
+    # The pause drained the steering into history and counted it delivered, though the model never read it: the one
+    # model request the paused run made carried only the prompt.
+    assert delivered_status == ['Steering delivered: 1']
+    assert seen_typed == [['go']]
+    # The steering is recorded after the paused response, not held for the next prompt; the count clears at turn end.
+    assert session.unread_steering == []
+    assert session.steering_status() == ''
+    response_index = next(i for i, m in enumerate(session.messages) if isinstance(m, ModelResponse))
+    steering = [
+        i
+        for i, m in enumerate(session.messages)
+        if isinstance(m, ModelRequest) and any(isinstance(p, UserPromptPart) and p.content == 'mid' for p in m.parts)
+    ]
+    assert len(steering) == 1 and steering[0] > response_index
 
 
 async def test_interrupting_a_run_keeps_the_steering_it_never_read(tmp_path: Path) -> None:
