@@ -190,6 +190,15 @@ def test_the_row_offers_saved_keys_and_names_the_environment_key(
     monkeypatch.setenv('GEMINI_API_KEY', 'sk-gemini')
     gemini = FieldMenu(ModelSettingsSource(store, 'google:gemini-2.5-pro')).row_for('api_key')
     assert gemini is not None and gemini.note == 'from GEMINI_API_KEY in the environment'
+    for name in ('PYDANTIC_AI_GATEWAY_API_KEY', 'PAIG_API_KEY', 'PYDANTIC_AI_GATEWAY_BASE_URL', 'PAIG_BASE_URL'):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv('LOGFIRE_API_KEY', 'pylf_v1_us_secret')
+    gateway_row = FieldMenu(ModelSettingsSource(store, 'gateway/openai:gpt-5')).row_for('api_key')
+    assert gateway_row is not None and gateway_row.note == 'from LOGFIRE_API_KEY in the environment'
+    # A Logfire key that `gateway_provider()` would not use names no source here either.
+    monkeypatch.setenv('PYDANTIC_AI_GATEWAY_BASE_URL', 'https://proxy.example.com')
+    gateway_row = FieldMenu(ModelSettingsSource(store, 'gateway/openai:gpt-5')).row_for('api_key')
+    assert gateway_row is not None and gateway_row.note == ''
     monkeypatch.delenv('OPENAI_API_KEY')
     unset = FieldMenu(ModelSettingsSource(store, 'openai:gpt-4.1')).row_for('api_key')
     assert unset is not None and unset.note == ''

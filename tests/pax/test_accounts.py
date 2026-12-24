@@ -961,6 +961,10 @@ def test_a_gateway_default_account_uses_a_logfire_key_on_gateway_terms(
     monkeypatch.setenv('PYDANTIC_AI_GATEWAY_BASE_URL', 'https://proxy.example.com')
     assert [item.signed_in for item in accounts(store, settings.accounts)] == [False, True]
     assert [item.profile for item in pool(store, 'gateway/openai', settings.accounts)] == ['team']
+    # An unknown `gateway/` provider is never signed in from the environment, usable key or not.
+    monkeypatch.delenv('PYDANTIC_AI_GATEWAY_BASE_URL')
+    unknown = Settings.model_validate({'accounts': [{'account': 'gateway/not-a-provider'}]}).accounts
+    assert [item.signed_in for item in accounts(store, unknown) if item.listed] == [False]
 
 
 def test_the_accounts_menu_follows_accounts_added_while_it_is_open(tmp_path: Path) -> None:

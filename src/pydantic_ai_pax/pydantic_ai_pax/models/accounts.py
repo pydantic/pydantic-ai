@@ -120,6 +120,8 @@ def _environment(row: StoredAccount) -> bool:
 
     if row.profile is not None or row.provider in (*LOGINS, *CONNECTIONS):
         return False
+    if row.provider not in runnable_providers():
+        return False
     if row.provider.startswith('gateway/'):
         # As `gateway_provider()` reads it: a `LOGFIRE_API_KEY` counts only on its own terms (its own region's
         # Gateway, no custom base URL, no self-hosted Logfire), so an unusable Gateway account stays signed out
