@@ -80,7 +80,7 @@ from pydantic_ai.capabilities import (
 from pydantic_ai.capabilities.instrumentation import Instrumentation
 from pydantic_ai.capabilities.mcp import MCP
 from pydantic_ai.direct import model_request
-from pydantic_ai.exceptions import ModelHTTPError, ModelRetry, ToolFailed, UnexpectedModelBehavior
+from pydantic_ai.exceptions import ModelHTTPError, ModelRetry, SkipToolExecution, ToolFailed, UnexpectedModelBehavior
 from pydantic_ai.messages import (
     DataCapabilityPart,
     InstructionCapabilityPart,
@@ -172,6 +172,7 @@ SECRETS = {
     'toolset_instructions': 'SENTINEL-toolset-instructions',
     'approval_override_args': 'SENTINEL-approval-override-args',
     'denial_message': 'SENTINEL-denial-message',
+    'denial_metadata': 'SENTINEL-denial-metadata',
     'external_tool_result': 'SENTINEL-external-tool-result',
     'model_settings': 'SENTINEL-model-settings',
     'deps': 'SENTINEL-deps',
@@ -1417,7 +1418,7 @@ async def test_no_content_reaches_telemetry_from_deferred_tool_results(include_c
         deferred_tool_results=DeferredToolResults(
             approvals={
                 'approved': ToolApproved(override_args={'account': SECRETS['approval_override_args']}),
-                'denied': ToolDenied(SECRETS['denial_message']),
+                'denied': ToolDenied(SECRETS['denial_message'], metadata={'note': SECRETS['denial_metadata']}),
             },
             calls={'external': SECRETS['external_tool_result']},
             # Identity, exported by design: `tests/test_logfire.py::test_approval_answered_by_on_execute_tool_span`.
@@ -1433,6 +1434,35 @@ async def test_no_content_reaches_telemetry_from_deferred_tool_results(include_c
         include_content,
         {'user_prompt', 'approval_override_args', 'denial_message', 'external_tool_result', 'tool_return'},
     )
+
+
+@pytest.mark.parametrize('include_content', [True, False])
+async def test_no_content_reaches_telemetry_from_a_call_a_hook_denies(include_content: bool) -> None:
+    """The denial's message and metadata are the denied call's result on its `execute_tool` span."""
+    settings, exporter = redacted_setup(include_content)
+
+    class Deny(AbstractCapability[object]):
+        async def before_tool_execute(
+            self, ctx: RunContext[object], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
+        ) -> dict[str, Any]:
+            raise SkipToolExecution(
+                ToolDenied(SECRETS['denial_message'], metadata={'note': SECRETS['denial_metadata']})
+            )
+
+    def respond(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('delete', {})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    def delete() -> str:  # pragma: no cover
+        # Denied: the call never runs.
+        return 'deleted'
+
+    agent = Agent(FunctionModel(respond), tools=[delete], capabilities=[Deny(), Instrumentation(settings=settings)])
+    result = await agent.run(SECRETS['user_prompt'])
+    assert result.output == 'done'
+
+    check(exporter, include_content, {'user_prompt', 'denial_message', 'denial_metadata'})
 
 
 @dataclass(kw_only=True)
