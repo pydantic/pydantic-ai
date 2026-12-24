@@ -47,7 +47,8 @@ for message in result.all_messages():
 The loop reads `ToolReturnPart.metadata['sources']`, so it renders sources from
 your tools and from the search capabilities alike.
 
-`metadata` is never sent to the model, so put any source text or URLs you want
-the model to cite in `return_value`. `TextPart.citations` stays
+A [`ToolReturn`][pydantic_ai.messages.ToolReturn]'s `metadata` is never sent to
+the model, so put any source text or URLs you want the model to cite in its
+`return_value`. `TextPart.citations` stays
 provider-populated; see [Citations](../citations.md) for the provider-native
 citation shape.
