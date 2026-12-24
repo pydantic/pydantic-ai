@@ -61,8 +61,15 @@ flowchart TB
 | `WarnNearLimits` | zero-LLM | Injects an URGENT/CRITICAL warning as limits approach | The agent should wrap up rather than have its history rewritten |
 | `ReportContextUsage` | zero-LLM | Reports context usage to your application; never edits history | You want a live context gauge in a UI |
 
-`ClampOversizedMessages` clamps the current request as earlier hooks left it, keeping their
-request-only edits, and the same messages in the persisted run history.
+`ClampOversizedMessages` edits the history in the `process_history` hook, which runs once per request
+step before any capability's `before_model_request`, so a message a `before_model_request` hook adds
+for one request only is never clamped into the history. What it returns is both what the model is
+sent and what the run keeps, so `all_messages()` and durable replay see the history the model saw.
+A realtime session runs the same hook over the history it's seeded with, so it clamps that history
+once, at the start.
+Compaction is not redaction: a `ConversationStore` saves `result.conversation`, which can still hold
+output that clamping trimmed from the history before the run ended, so don't rely on compaction to
+delete sensitive tool output from stored transcripts.
 
 ## Searching compacted history
 
@@ -1210,9 +1217,16 @@ capabilities across compaction" below). `WarnOnCacheBusts` reports its cache dro
 
 The strategy marks its own summaries, and their write time, in the part's model-invisible
 `metadata`, so a `CompactionPart` your application wrote is left alone. A history from an older
-release whose opening request holds summaries as system prompt parts starting `Summary of previous
-conversation:` keeps them in the standing system prompt, which every request still sends, until a
-reset drops them; the next summary is written fresh, not as an update of them.
+release holds its summaries as system prompt parts starting `Summary of previous conversation:`,
+which a model wrote but which went out as the application's own words. Every compaction strategy
+in this package rewrites them before the first request of a run: the newest becomes today's summary
+`CompactionPart`, sent as data from the summarization model, in its request after that request's
+leading system prompts, and the older ones, which it folded in, are left out. The rewrite is stored,
+so it happens once, and the next summary extends it. That changes the bytes the history opens with,
+so the prompt cache is written again on that request. An agent with none of these strategies, or
+with only strategies lowered below `'operator'` (which can't add a `CompactionPart` their compaction
+didn't write), still sends such a summary as a system prompt; a system prompt your application wrote
+that happens to open with the same sentence is rewritten too.
 
 `summary_prompt` is the user-turn template and must contain a `{messages}` placeholder and no other
 replacement field (otherwise it raises `ValueError`). `instructions` sets the internal agent's static instructions, sent in the system

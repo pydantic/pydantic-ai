@@ -163,7 +163,7 @@ class AzureDurableTaskEngine:
 class TestAzureDurableTask(BuiltInEngineSuite):
     support = engine_table('azure_durable_task').support
     recovery = engine_table('azure_durable_task').recovery
-    cases = suite_cases(DURABLE_AZURE_DURABLE_TASK, 'azure_durable_task')
+    cases = suite_cases(DURABLE_AZURE_DURABLE_TASK)
     durable_steps = 'azure_durable_task'
     model_request_units = ('model.request', 'model.request_stream')
 

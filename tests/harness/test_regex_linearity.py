@@ -29,7 +29,7 @@ from pydantic_ai_harness.artifact_scanning import DEFAULT_ARTIFACT_PATTERNS
 from pydantic_ai_harness.guardrails.detectors import DEFAULT_PII_PATTERNS, DEFAULT_SECRET_PATTERNS
 from pydantic_ai_harness.require_verification import DEFAULT_EDIT_COMMANDS, DEFAULT_VERIFICATION_COMMANDS
 from tests._regex_call_sites import PackageScan
-from tests._regex_steps import GROWTH_LIMIT, Method, StepCounter, linearity_failure
+from tests._regex_steps import GROWTH_LIMIT, StepCounter, linearity_failure
 
 PATTERN_TABLES: dict[str, dict[str, tuple[str, int]]] = {
     'DEFAULT_SECRET_PATTERNS': {name: (pattern, 0) for name, pattern in DEFAULT_SECRET_PATTERNS.items()},
@@ -74,15 +74,18 @@ RUNTIME_PATTERNS: dict[str, tuple[str, ...]] = {
 source order. A built-in table they compile is checked through `PATTERN_TABLES`; a caller's own pattern can't be."""
 
 
-_SCAN = PackageScan(Path(pydantic_ai_harness.__file__).parent)
+@pytest.fixture(scope='module')
+def scan() -> PackageScan:
+    return PackageScan(Path(pydantic_ai_harness.__file__).parent)
 
 
-@pytest.mark.parametrize(
-    ('pattern', 'flags', 'method'),
-    [pytest.param(*p, id=label) for label, p in _SCAN.checked_patterns(PATTERN_TABLES).items()],
-)
-def test_scanning_is_linear(pattern: str, flags: int, method: Method):
-    assert linearity_failure(pattern, flags, method) is None
+def test_scanning_is_linear(scan: PackageScan):
+    failures = {
+        label: failure
+        for label, (pattern, flags, method) in scan.checked_patterns(PATTERN_TABLES).items()
+        if (failure := linearity_failure(pattern, flags, method)) is not None
+    }
+    assert failures == {}
 
 
 @pytest.mark.parametrize(
@@ -104,16 +107,16 @@ def test_the_default_formatter_check_is_linear(prefix: str, repeated: str, suffi
     assert steps[2] - steps[1] <= GROWTH_LIMIT * (steps[1] - steps[0])
 
 
-def test_every_runtime_pattern_says_where_it_comes_from():
+def test_every_runtime_pattern_says_where_it_comes_from(scan: PackageScan):
     """Each call whose pattern only exists at runtime has an entry, and each entry still has its call."""
-    assert _SCAN.unresolved() == {location: len(sources) for location, sources in RUNTIME_PATTERNS.items()}
+    assert scan.unresolved() == {location: len(sources) for location, sources in RUNTIME_PATTERNS.items()}
 
 
-def test_every_pattern_table_is_checked():
+def test_every_pattern_table_is_checked(scan: PackageScan):
     """A new table reaches `re` through a call `RUNTIME_PATTERNS` already lists, so it has to be listed by name."""
-    assert _SCAN.default_tables() == sorted(name for name in PATTERN_TABLES if name.endswith('_PATTERNS'))
+    assert scan.default_tables() == sorted(name for name in PATTERN_TABLES if name.endswith('_PATTERNS'))
 
 
-def test_re_functions_are_only_called_directly():
+def test_re_functions_are_only_called_directly(scan: PackageScan):
     """A `from re import compile`, a renamed `re` or `re.compile` passed on would hide calls from the scan above."""
-    assert _SCAN.hidden_re_uses() == []
+    assert scan.hidden_re_uses() == []
