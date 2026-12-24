@@ -1745,6 +1745,9 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
 
         If `handler()` raises and this method catches the exception and returns a result instead,
         the error is suppressed and the recovery result is used directly without `after_run`.
+        Once [`run_stream()`][pydantic_ai.agent.AbstractAgent.run_stream] has yielded its result, an error
+        raised in its `async with` block is still raised to the caller after a recovery, because the block
+        can't receive the recovered result.
 
         Note: if the caller cancels the run (e.g. by breaking out of an
         `iter()` loop, or by raising `GeneratorExit` or `KeyboardInterrupt` in its `async with` block,
@@ -1790,6 +1793,9 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
 
         For a realtime session, returning a recovery result sets `session.result` and suppresses the
         error at the caller's `async with` boundary, after events may already have been observed.
+        Once [`run_stream()`][pydantic_ai.agent.AbstractAgent.run_stream] has yielded its result, an error
+        raised in its `async with` block is still raised to the caller after a recovery, because the block
+        can't receive the recovered result.
         """
         raise error
 
