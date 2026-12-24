@@ -1035,8 +1035,9 @@ def superseded_at(messages: Sequence[ModelMessage], index: int) -> set[str]:
     Each one's statement below `'operator'`, after the request's baseline, replaces text the window before carried in
     the operator's voice (see `lowered_from_operator`), so it's rendered with a note saying so. History alone decides
     it, so every later request, and a restart, renders it the same. The window is the request's first baseline's: a
-    request resumed in a window with no blocks records another empty baseline after the statements. A compaction in
-    the request supersedes nothing: it already took the earlier text out.
+    history saved before an empty window stopped recording a baseline on every request can hold a request resumed
+    in a window with no blocks recording another empty baseline after the statements, and the first baseline is
+    read for such a request. A compaction in the request supersedes nothing: it already took the earlier text out.
 
     History doesn't say which capability owns a toolset's block, `toolset:<id>`: the block is the capability's when
     its statement holds the text the window before sent for it, as a lowered capability's block holds its toolsets'.

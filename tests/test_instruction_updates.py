@@ -15,6 +15,7 @@ from inline_snapshot import snapshot
 
 from pydantic_ai import Agent, AgentRunResultEvent, RunContext, capture_run_messages
 from pydantic_ai._instructions import recorded_prefix
+from pydantic_ai._token_estimate import collect_message_text
 from pydantic_ai.capabilities import AbstractCapability, Capability, Hooks, ModelFallback, ProcessHistory
 from pydantic_ai.exceptions import ModelHTTPError, UserError
 from pydantic_ai.messages import (
@@ -1004,6 +1005,50 @@ async def test_instruction_updates_history_with_several_empty_baselines_stops_gr
     loaded = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(history))
     result = await agent.run('Once more', message_history=loaded, deps=empty)
     assert baseline_of(result.new_messages()[0]) is None
+
+
+@pytest.mark.moves_cache_prefix(reason='an empty rewrite-mode part removes its block from the prefix')
+async def test_instruction_updates_lowered_statement_in_empty_window_is_counted_and_sent():
+    """A lowered capability's statement recorded in an empty window is still sent, and the token estimate counts it.
+
+    The statement's block is below `'operator'`, so it never makes the window's recorded values non-empty and
+    records no baseline of its own. The window stays at the empty baseline it was recorded after, so the estimate
+    counts the text the model is still sent on later requests.
+    """
+    received: list[list[ModelMessage]] = []
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        received.append(messages)
+        return ModelResponse(parts=[TextPart('ok')])
+
+    agent = Agent(
+        FunctionModel(model_fn, profile=ModelProfile(supports_inline_system_prompts=True)),
+        instructions='Base',
+        deps_type=InstructionPart | None,
+    )
+
+    @agent.instructions(name='state')
+    def state(ctx: RunContext[InstructionPart | None]) -> InstructionPart | None:
+        return ctx.deps
+
+    lowered = Capability[InstructionPart | None](instructions='Unnamed note.').with_authority('none')
+    empty = InstructionPart(content='', on_change='rewrite')
+    history = (await agent.run('Hi', deps=InstructionPart(content='A', on_change='append'))).all_messages()
+    history = (await agent.run('Again', message_history=history, deps=empty)).all_messages()
+    history = (await agent.run('Once more', message_history=history, deps=empty, capabilities=[lowered])).all_messages()
+    result = await agent.run('And again', message_history=history, deps=empty, capabilities=[lowered])
+    history = result.all_messages()
+
+    requests = [message for message in history if isinstance(message, ModelRequest)]
+    assert [baseline_of(request) for request in requests[2:]] == snapshot([None, None])
+    # The model is sent the statement in the request that recorded it, and on later requests alike.
+    assert any(
+        'Unnamed note.' in str(getattr(part, 'content', ''))
+        for message in received[-1]
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+    )
+    assert '<pyai:context id="capability::capability">\nUnnamed note.\n</pyai:context>' in collect_message_text(history)
 
 
 @pytest.mark.parametrize(
