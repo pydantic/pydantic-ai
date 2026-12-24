@@ -179,7 +179,8 @@ class TestFailedActivitySideEffects:
         # Every replay rebuilds the error from history and gets them again, as the first run did.
         assert len(run.recovered) > 1
         recovered_task_failure(run)
-        assert run.events
+        # Once for each replay the run recovered on.
+        assert len(run.events) == len(run.recovered)
         for detail in run.events:
             assert detail == _DETAIL
             assert type(detail['seconds']) is int
