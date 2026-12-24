@@ -8,13 +8,13 @@ from __future__ import annotations as _annotations
 
 import json
 from collections.abc import Mapping
-from typing import Literal
+from typing import Literal, NotRequired
 from unittest.mock import patch
 
 import httpx2
 import pytest
 from pydantic import BaseModel, Field, JsonValue, TypeAdapter
-from typing_extensions import NotRequired, TypedDict
+from typing_extensions import TypedDict
 
 from pydantic_ai import Agent, BinaryContent, ModelMessage, ModelRequest, ModelResponse, ToolCallPart, ToolReturnPart
 from pydantic_ai.messages import UserPromptPart
