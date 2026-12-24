@@ -256,14 +256,12 @@ DASHSCOPE_CASES = [
         'qwen-plus-first-snapshot', 'qwen-plus-2025-04-28', {'thinking': True}, snapshot({'enable_thinking': True})
     ),
     DashScopeCase('qwen-flash-level', 'qwen-flash', {'thinking': 'low'}, snapshot({'enable_thinking': True})),
-    DashScopeCase('always-on-true', _ALWAYS_ON, {'thinking': True}, snapshot({'enable_thinking': True})),
-    DashScopeCase('always-on-level', _ALWAYS_ON, {'thinking': 'high'}, snapshot({'enable_thinking': True})),
-    # An always-on model has no off body, so `thinking=False` sends nothing.
+    # An always-on model doesn't need `enable_thinking`, so no `thinking` value sends a field or `reasoning_effort`.
+    DashScopeCase('always-on-true', _ALWAYS_ON, {'thinking': True}, snapshot({})),
+    DashScopeCase('always-on-level', _ALWAYS_ON, {'thinking': 'high'}, snapshot({})),
     DashScopeCase('always-on-false', _ALWAYS_ON, {'thinking': False}, snapshot({})),
     # The thinking-only Qwen3.7 Max models are always on too.
-    DashScopeCase(
-        'always-on-max-preview-true', 'qwen3.7-max-preview', {'thinking': True}, snapshot({'enable_thinking': True})
-    ),
+    DashScopeCase('always-on-max-preview-true', 'qwen3.7-max-preview', {'thinking': True}, snapshot({})),
     DashScopeCase('always-on-max-preview-false', 'qwen3.7-max-preview', {'thinking': False}, snapshot({})),
     DashScopeCase('always-on-max-dated-false', 'qwen3.7-max-2026-05-17', {'thinking': False}, snapshot({})),
     # An `MMDD` snapshot suffix matches the on-by-default pattern.

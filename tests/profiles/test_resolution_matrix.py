@@ -4807,7 +4807,7 @@ def test_alibaba_qwen():
             'supports_thinking': True,
             'thinking_always_enabled': True,
             'thinking_enabled_by_default': True,
-            'openai_chat_thinking_on_body': {'enable_thinking': True},
+            'openai_chat_thinking_on_body': {},
         }
     )
 

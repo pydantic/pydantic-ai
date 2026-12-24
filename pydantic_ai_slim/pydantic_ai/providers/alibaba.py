@@ -85,14 +85,15 @@ class AlibabaProvider(_OpenAISDKProvider):
         # This is set here rather than in `qwen_model_profile`, which other gateways inherit.
         # The wire shape comes from the DashScope docs and hasn't been verified live.
         if '-thinking' in model_name or model_name in _THINKING_ALWAYS_ON_MODELS:
-            # Always on, so there is no off body: `thinking=False` sends nothing.
+            # Always on, and DashScope's docs say these models don't need `enable_thinking`, so `thinking` sends
+            # nothing. The empty on body also keeps `reasoning_effort` out of the request.
             openai_profile = merge_profile(
                 openai_profile,
                 OpenAIModelProfile(
                     supports_thinking=True,
                     thinking_always_enabled=True,
                     thinking_enabled_by_default=True,
-                    openai_chat_thinking_on_body={'enable_thinking': True},
+                    openai_chat_thinking_on_body={},
                 ),
             )
         elif (on_by_default := _hybrid_thinking_default(model_name)) is not None:
