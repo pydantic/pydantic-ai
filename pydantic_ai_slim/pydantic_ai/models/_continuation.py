@@ -485,7 +485,8 @@ class _ContinuationStreamedResponse(StreamedResponse):
     # consumer raises its own errors outside the iteration, so this tells a failed stream apart from them.
     iteration_error: Exception | None = field(default=None, init=False)
     # The inner segment stream owns each segment's `async with request_stream(...)`; keep it
-    # separately because the outer cancel-guard's `async for` does not forward `aclose()`.
+    # separately because the outer cancel-guard's `async for` does not forward `aclose()`. `aclose()` closes it
+    # directly, then the outer guard (`_event_iterator`) and the deadline pull between them.
     _segment_stream: _utils.PeekableAsyncStream[ModelResponseStreamEvent] | None = field(default=None, init=False)
     # The `request_timeout` deadline's pull between the two, when there is one, closed with them for the same reason.
     _deadline_events: AsyncIterator[ModelResponseStreamEvent] | None = field(default=None, init=False)
@@ -1072,7 +1073,9 @@ class _ContinuationStreamedResponse(StreamedResponse):
         Closes the inner segment generator through a pull wrapper that cancels and drains any active
         `anext()` before closing it. The outer cancel-guard's `async for … in iterator` does not forward
         `aclose()` to the segment generator, so it must be closed directly to release each segment's
-        `request_stream(...)` context manager and connection.
+        `request_stream(...)` context manager and connection. The outer cancel-guard and the
+        `request_timeout` deadline's pull, when there is one, are closed after it, so no generator of the
+        stream is left for the garbage collector.
         """
         # Record that the consumer stopped and the stream was torn down without cancelling. `get()`
         # reads this to report a still-pending suspended job as resumable `'suspended'` rather than a
