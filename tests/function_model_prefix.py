@@ -11,6 +11,8 @@ from __future__ import annotations
 import copy
 import json
 import warnings
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from typing import Any, cast
 
@@ -52,6 +54,10 @@ FALLBACK_REWINDS = 'a failed fallback continuation rewinds the history to before
 COMPACTION_REWRITES_HISTORY = 'compaction or tool-result clearing rewrites earlier history by design'
 REQUEST_SCOPED_PROMPT_DROPPED = (
     'a request-scoped prompt is sent with its own request only, so the next request drops it by design'
+)
+AUTHORITY_LOWERED = (
+    "a capability's authority is lowered, so the request opens a new instruction window without the text it had in "
+    "the operator's voice, by design"
 )
 HOOK_REWRITES_REQUEST = (
     'a hook or history processor removes or rewrites parts of an earlier request, which the test exercises'
@@ -119,48 +125,100 @@ class RequestRecorder:
         self.requests.append(recorded)
 
 
+_active_recorder: RequestRecorder | None = None
+_session_recorder_installed: bool = False
+_RECORDED_MODEL_CLASSES: tuple[type[Model], ...] = (FunctionModel, TestModel, ReplayModel)
+
+
+def _wrap_model_methods(
+    model_class: type[Model],
+    get_recorder: Callable[[], RequestRecorder | None],
+) -> tuple[tuple[str, Any, Any], ...]:
+    """Build wrapped `prepare_messages`, `request`, and `request_stream` methods for `model_class`."""
+    original_request = model_class.request
+    original_request_stream = model_class.request_stream
+    original_prepare_messages = model_class.prepare_messages
+
+    async def request(
+        self: Any,
+        messages: list[ModelMessage],
+        model_settings: ModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+        _original: Any = original_request,
+    ) -> Any:
+        if (recorder := get_recorder()) is not None:
+            recorder.record(self, messages, model_settings, model_request_parameters)
+        return await _original(self, messages, model_settings, model_request_parameters)
+
+    def request_stream(
+        self: Any,
+        messages: list[ModelMessage],
+        model_settings: ModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+        run_context: Any = None,
+        _original: Any = original_request_stream,
+    ) -> Any:
+        if (recorder := get_recorder()) is not None:
+            recorder.record(self, messages, model_settings, model_request_parameters)
+        return _original(self, messages, model_settings, model_request_parameters, run_context)
+
+    def prepare_messages(
+        self: Any,
+        messages: list[ModelMessage],
+        model_request_parameters: ModelRequestParameters | None = None,
+        _original: Any = original_prepare_messages,
+    ) -> list[ModelMessage]:
+        prepared = _original(self, messages, model_request_parameters)
+        if (recorder := get_recorder()) is not None:
+            recorder.authored[id(self)] = list(messages)
+        return prepared
+
+    return (
+        ('prepare_messages', prepare_messages, original_prepare_messages),
+        ('request', request, original_request),
+        ('request_stream', request_stream, original_request_stream),
+    )
+
+
+@contextmanager
+def install_session_recorder() -> Generator[None, None, None]:
+    """Patch `FunctionModel`, `TestModel`, and `ReplayModel` once per session for O(1) per-test recording."""
+    global _session_recorder_installed
+    if _session_recorder_installed:
+        yield
+        return
+    originals: list[tuple[type[Model], str, Any]] = []
+    for model_class in _RECORDED_MODEL_CLASSES:
+        for attr, wrapper, original in _wrap_model_methods(model_class, lambda: _active_recorder):
+            setattr(model_class, attr, wrapper)
+            originals.append((model_class, attr, original))
+    _session_recorder_installed = True
+    try:
+        yield
+    finally:
+        for model_class, attr, original in originals:
+            setattr(model_class, attr, original)
+        _session_recorder_installed = False
+
+
+@contextmanager
+def record_requests() -> Generator[RequestRecorder, None, None]:
+    """Activate a fresh `RequestRecorder` for the current test."""
+    global _active_recorder
+    recorder = RequestRecorder()
+    previous = _active_recorder
+    _active_recorder = recorder
+    try:
+        yield recorder
+    finally:
+        _active_recorder = previous
+
+
 def patch_models(monkeypatch: pytest.MonkeyPatch, recorder: RequestRecorder) -> None:
     """Record every request `FunctionModel`, `TestModel`, and `ReplayModel` receive, before they run it."""
-    for model_class in (FunctionModel, TestModel, ReplayModel):
-        original_request = model_class.request
-        original_request_stream = model_class.request_stream
-
-        async def request(
-            self: Any,
-            messages: list[ModelMessage],
-            model_settings: ModelSettings | None,
-            model_request_parameters: ModelRequestParameters,
-            _original: Any = original_request,
-        ) -> Any:
-            recorder.record(self, messages, model_settings, model_request_parameters)
-            return await _original(self, messages, model_settings, model_request_parameters)
-
-        def request_stream(
-            self: Any,
-            messages: list[ModelMessage],
-            model_settings: ModelSettings | None,
-            model_request_parameters: ModelRequestParameters,
-            run_context: Any = None,
-            _original: Any = original_request_stream,
-        ) -> Any:
-            recorder.record(self, messages, model_settings, model_request_parameters)
-            return _original(self, messages, model_settings, model_request_parameters, run_context)
-
-        original_prepare_messages = model_class.prepare_messages
-
-        def prepare_messages(
-            self: Any,
-            messages: list[ModelMessage],
-            model_request_parameters: ModelRequestParameters | None = None,
-            _original: Any = original_prepare_messages,
-        ) -> list[ModelMessage]:
-            prepared = _original(self, messages, model_request_parameters)
-            recorder.authored[id(self)] = list(messages)
-            return prepared
-
-        monkeypatch.setattr(model_class, 'prepare_messages', prepare_messages)
-        monkeypatch.setattr(model_class, 'request', request)
-        monkeypatch.setattr(model_class, 'request_stream', request_stream)
+    for model_class in _RECORDED_MODEL_CLASSES:
+        for attr, wrapper, _original in _wrap_model_methods(model_class, lambda: recorder):
+            monkeypatch.setattr(model_class, attr, wrapper)
 
 
 class _Captured(Exception):

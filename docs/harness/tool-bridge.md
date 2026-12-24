@@ -7,8 +7,6 @@ description: "Keep a Pydantic AI agent's tool list fixed with three dispatcher t
 
 Keep the tool list the model sees fixed while the tools behind it are many or change during a run, so the tool definitions at the head of the prompt stay cached on every provider. Use it for large or dynamic tool populations, such as several MCP servers, on providers that have no cache-safe way to reveal a tool mid-run.
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
-
 ```mermaid
 flowchart TB
     accTitle: Tool Bridge: three fixed tools in front of many
@@ -45,6 +43,8 @@ agent = Agent('{{ anthropic:large }}', capabilities=[ToolBridge()])
 `tool_call` takes the arguments as a JSON object string rather than a nested object, because some models send nested free-form objects as `null`. An empty string is read as `{}`. `tool_call` has the tool kind `TOOL_CALL_KIND` (`tool_bridge.tool_call`), exported from `pydantic_ai_harness.tool_bridge`, so an approval UI or another capability can recognize it whatever it is named.
 
 A tool added, removed or changed mid-run changes what `tool_search` finds, not the tool definitions sent to the provider. A tool reached through the bridge is validated and run through the same path as a direct call, under the `tool_call` call's ID: argument validation, tool hooks, `ModelRetry` and usage limits apply to it as to any tool (approval works differently, see [What stays native](#what-stays-native)), and an unknown name or invalid arguments ask the model to retry. Both `tool_call` and the bridged tool count as tool calls, and `tool_calls_limit` is checked for both before the bridged tool runs. A bridged tool's retries are counted under its own name, as for a direct call, so its `ctx.retry` and `max_retries` see only its own failures; each one also spends a retry of `tool_call`. If any bridged tool is `sequential`, so is `tool_call`.
+
+The agent's tools leave the tools the model is sent without leaving the run, so while this capability is part of the agent, loaded or [deferred](../capabilities/on-demand.md), no tool is recorded as [no longer available](../tools-advanced.md#mid-run-tool-removals): a call to a tool that really left is refused as an unknown tool.
 
 ## Options
 

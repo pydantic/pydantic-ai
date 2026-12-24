@@ -666,7 +666,7 @@ command or ! line, never before a command.
 For named validated fields, reuse FieldSource, FieldMenu and run_flow_async in
 field_menu.py rather than write another editor. SettingsSource in set_menu.py
 shows the adapter; model_menu.py uses the same editor for model settings. Tests
-inject Runners with scripted widget results (tests/menu_script.py). These are
+inject Runners with scripted widget results (tests/pax/menu_script.py). These are
 internal shell helpers, not a promise of a stable third-party UI API. Plugins do
 not currently receive CommandContext through PluginHost; do not invent host.context.
 
@@ -812,8 +812,8 @@ CatalogModel values in model_catalog.py and merge it in catalog(). Adding a
 catalog row does not implement provider support. Editable per-model settings
 are declared in ModelSettingsForm in model_settings.py; extend that form, not a
 second editor. Credentials belong in provider-supported storage, not model
-settings. /login signs in to subscriptions: /login openai-codex,
-/login github-copilot, and any sign-in a plugin returns from get_logins.
+settings. /login signs in to subscriptions: openai-codex, github-copilot,
+claude-agent, and any sign-in a plugin returns from get_logins.
 
 ## Test and verify
 

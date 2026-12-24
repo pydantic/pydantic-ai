@@ -19,10 +19,13 @@ from pydantic_ai import (
     Agent,
     BinaryImage,
     Conversation,
+    ConversationTypeAdapter,
     DeferredToolRequests,
     ModelMessage,
+    ModelMessagesTypeAdapter,
     ModelRequest,
     ModelResponse,
+    StatePart,
     TextPart,
     ToolCallPart,
     UserPromptPart,
@@ -154,6 +157,10 @@ def _user_prompts(conversation: Conversation) -> list[object]:
     ]
 
 
+def _state_parts(conversation: Conversation) -> list[StatePart]:
+    return [part for message in conversation.messages for part in message.parts if isinstance(part, StatePart)]
+
+
 class ConversationStoreContract:
     @pytest.fixture
     def backend(self) -> Backend:
@@ -283,6 +290,48 @@ class ConversationStoreContract:
         assert len({entry.id for entry in history}) == 4
         assert await backend.store.load(conversation.conversation_id) == conversation
         assert (await backend.count_entries(), await backend.count_messages()) == (4, 2)
+
+    async def test_state_parts_round_trip_and_continuing_does_not_branch(self, backend: Backend) -> None:
+        """`save` matches messages with `==`, so a `StatePart` that came back different would branch on every save.
+
+        Each run continues from a copy passed through `ConversationTypeAdapter`, which drops what `load` remembers about
+        the stored messages, so every `save` compares the loaded `StatePart`s with the stored ones instead of appending.
+        """
+        store = backend.store
+        items = [f'item {i}: a long product description' for i in range(10)]
+        cart: dict[str, list[str]] | None = {'items': items}
+        page = 'Checkout, step one of three, entering the delivery address.'
+        agent = Agent(TestModel())
+        agent.state(authority='user', key='cart')(lambda: cart)
+        agent.state(authority='operator', key='page')(lambda: page)
+
+        conversation = (await agent.run('One')).conversation
+        for next_cart in ({'items': [*items, 'eggs']}, None):
+            await store.save(conversation)
+            loaded = await store.load(conversation.conversation_id)
+            assert loaded is not None
+            assert loaded == conversation
+            assert [type(part) for part in _state_parts(loaded)] == [type(part) for part in _state_parts(conversation)]
+            assert ModelMessagesTypeAdapter.dump_json(loaded.messages) == ModelMessagesTypeAdapter.dump_json(
+                conversation.messages
+            )
+            cart = next_cart
+            page = 'Checkout, step two of three, entering the delivery address.'
+            unmarked = ConversationTypeAdapter.validate_json(ConversationTypeAdapter.dump_json(loaded))
+            conversation = (await agent.run('Next', conversation=unmarked)).conversation
+
+        await store.save(conversation)
+        assert await store.load(conversation.conversation_id) == conversation
+        assert await backend.count_entries() == len(conversation.messages)
+        record = await store.read_record(conversation.conversation_id)
+        assert record is not None and record.branches == []
+        assert [(part.key, part.statement_type) for part in _state_parts(conversation)] == [
+            ('cart', 'baseline'),
+            ('page', 'baseline'),
+            ('cart', 'delta'),
+            ('page', 'delta'),
+            ('cart', 'withdrawal'),
+        ]
 
     async def test_an_entry_reads_back_alone(self, backend: Backend) -> None:
         conversation = Conversation(messages=[_prompt('one'), ModelResponse(parts=[TextPart('two')])])

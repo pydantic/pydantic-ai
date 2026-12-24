@@ -33,6 +33,7 @@ from pydantic_ai.tools import (
 )
 from pydantic_ai.toolsets import AgentToolset, FunctionToolset
 from pydantic_ai_harness._capability_tree import capabilities_of_type
+from pydantic_ai_harness._dynamic_workflow_markers import RUN_WORKFLOW_METADATA_KEY
 from pydantic_ai_harness._ipython_code_mode_kinds import IPYTHON_RUN_CODE_KIND
 from pydantic_ai_harness._plan_mode_kinds import (
     EXIT_PLAN_MODE_KIND,
@@ -40,8 +41,10 @@ from pydantic_ai_harness._plan_mode_kinds import (
     ExitPlanModeArgs,
     ExitPlanModeCallPart,
 )
+from pydantic_ai_harness._plan_mode_markers import DENIED_IN_PLAN_MODE_METADATA_KEY
 from pydantic_ai_harness._shell_command import shell_command
 from pydantic_ai_harness._tool_names import tool_name_exposes
+from pydantic_ai_harness.capability_creation._toolset import AUTHORING_TOOL_METADATA_KEY, WRITING_AUTHORING_TOOL_NAMES
 from pydantic_ai_harness.file_system._tool_kinds import WRITE_TOOL_KINDS
 from pydantic_ai_harness.permissions import Permissions
 from pydantic_ai_harness.planning import Planning
@@ -294,6 +297,8 @@ class PlanMode(CombinedCapability[AgentDepsT]):
 
     While active, `PlanMode` denies `FileSystem` writes (`write_file`, `edit_file`, `create_directory`) and the ACP editor's `write_file`,
     shell commands (tools with `code_arg_language='shell'` and `code_arg_name`), `IPythonCodeMode` cells,
+    `DynamicWorkflow` workflows, `CapabilityCreation`'s `author_capability` and `disable_authored_capability`,
+    `LocalStack`'s `aws_cli` commands,
     and `SubAgents` delegations (plus `message_task`/`answer_task` calls) whose target delegate is not marked
     `read_only=True`. `CodeMode` `'read-write'` mounts are downgraded to `'read-only'` while active. Other
     custom tools, MCP tools, and custom `CodeMode` `os_access` or `external_modules` handlers are not
@@ -341,8 +346,9 @@ class PlanMode(CombinedCapability[AgentDepsT]):
 
         Args:
             active: Whether plan mode starts active, or a callable queried on every request and tool call.
-            planning: Include `Planning()`. Pass a configured `Planning(...)` to share a store, or `False`
-                when planning is bound separately or omitted.
+            planning: Include `Planning()`, which a configured `Planning` elsewhere on the agent or run overrides.
+                Pass a configured `Planning(...)` to share a store, or `False` when planning is bound separately
+                or omitted.
             instructions: Guidance stated while plan mode is active.
             on_approve: Optional sync or async callback invoked when the user approves `exit_plan_mode`.
             id: Stable capability ID for the guard and its `exit_plan_mode` toolset.
@@ -353,7 +359,7 @@ class PlanMode(CombinedCapability[AgentDepsT]):
         if isinstance(planning, Planning):
             capabilities.append(planning)
         elif planning:
-            capabilities.append(Planning[AgentDepsT]())
+            capabilities.append(Planning[AgentDepsT]._bundled())  # pyright: ignore[reportPrivateUsage]
         super().__init__(capabilities)
 
     @classmethod
@@ -380,9 +386,13 @@ def _plan_approval_required(args: dict[str, Any]) -> ApprovalRequired:
     return ApprovalRequired(metadata=_PlanAskedMetadata(plan_mode=asked).model_dump())
 
 
-def _is_read_only_delegate(owner: SubAgents[Any], agent_name: str) -> bool:
-    """Whether `agent_name` resolves to a delegate marked `read_only=True`."""
-    tasks = DelegationTasks.current()
+def _tasks_of(ctx: RunContext[Any], owner: SubAgents[Any]) -> DelegationTasks | None:
+    """The task owner `owner`'s delegate tool uses in this run, such as the one a `SubAgents` loaded mid-run opened."""
+    return owner._tasks_of(ctx)  # pyright: ignore[reportPrivateUsage]
+
+
+def _is_read_only_delegate(owner: SubAgents[Any], tasks: DelegationTasks | None, agent_name: str) -> bool:
+    """Whether `agent_name` resolves to a delegate marked `read_only=True`, with `tasks` the run's task owner."""
     target = tasks.aliases.get(agent_name, agent_name) if tasks is not None else agent_name
     if owner.include_self and target == SELF_AGENT_NAME:
         return False
@@ -392,11 +402,11 @@ def _is_read_only_delegate(owner: SubAgents[Any], agent_name: str) -> bool:
 
 
 def _denied_delegation(
-    owner: SubAgents[Any], tool_def: ToolDefinition, args: dict[str, Any]
+    ctx: RunContext[Any], owner: SubAgents[Any], tool_def: ToolDefinition, args: dict[str, Any]
 ) -> tuple[_PlanAction, str] | None:
     if tool_name_exposes(tool_def.name, owner.tool_name):
         agent_name = args.get('agent_name')
-        if isinstance(agent_name, str) and not _is_read_only_delegate(owner, agent_name):
+        if isinstance(agent_name, str) and not _is_read_only_delegate(owner, _tasks_of(ctx, owner), agent_name):
             return (
                 'delegate',
                 f'Plan mode is active: delegating to {agent_name!r} is disabled because it is not read-only. '
@@ -406,12 +416,12 @@ def _denied_delegation(
         tool_def.name, ANSWER_TASK_TOOL_NAME
     ):
         task_id = args.get('task_id')
-        tasks = DelegationTasks.current()
+        tasks = _tasks_of(ctx, owner)
         if (
             isinstance(task_id, str)
             and tasks is not None
             and (record := tasks.records.get(task_id)) is not None
-            and not _is_read_only_delegate(owner, record.agent_name)
+            and not _is_read_only_delegate(owner, tasks, record.agent_name)
         ):
             verb = 'answering' if tool_name_exposes(tool_def.name, ANSWER_TASK_TOOL_NAME) else 'messaging'
             return (
@@ -419,6 +429,33 @@ def _denied_delegation(
                 f'Plan mode is active: {verb} task {task_id!r} ({record.agent_name}) is disabled because it '
                 'is not read-only. Wait until the user approves the plan.',
             )
+    return None
+
+
+def _denied_harness_tool(tool_def: ToolDefinition) -> tuple[_PlanAction, str] | None:
+    """Deny the harness tools marked for plan mode, `DynamicWorkflow`'s workflows and `CapabilityCreation`'s writes."""
+    metadata = tool_def.metadata or {}
+    if isinstance(denied := metadata.get(DENIED_IN_PLAN_MODE_METADATA_KEY), str):
+        return (
+            'command',
+            f'Plan mode is active: {denied} are disabled until the user approves the plan. '
+            'Explore with read-only tools, update the plan, and call `exit_plan_mode` when ready.',
+        )
+    if metadata.get(RUN_WORKFLOW_METADATA_KEY):
+        # A workflow agent may have write tools, and nothing marks one read-only, so every workflow is denied.
+        return (
+            'delegate',
+            'Plan mode is active: running workflows is disabled until the user approves the plan. Explore with '
+            'read-only tools or read-only delegates, update the plan, and call `exit_plan_mode` when ready.',
+        )
+    if metadata.get(AUTHORING_TOOL_METADATA_KEY) and any(
+        tool_name_exposes(tool_def.name, name) for name in WRITING_AUTHORING_TOOL_NAMES
+    ):
+        return (
+            'write',
+            'Plan mode is active: authoring and disabling capabilities is disabled until the user approves the plan. '
+            'Explore with read-only tools, update the plan, and call `exit_plan_mode` when ready.',
+        )
     return None
 
 
@@ -444,10 +481,12 @@ def _denied_action(
             'Plan mode is active: IPython code execution is disabled until the user approves the plan. '
             'Explore with read-only tools, update the plan, and call `exit_plan_mode` when ready.',
         )
+    if (denied := _denied_harness_tool(tool_def)) is not None:
+        return denied
     owner = ctx.capabilities.get(tool_def.capability_id or '')
     if owner is not None:
         for sub_agents in capabilities_of_type((owner,), SubAgents):
-            if (denied := _denied_delegation(sub_agents, tool_def, args)) is not None:
+            if (denied := _denied_delegation(ctx, sub_agents, tool_def, args)) is not None:
                 return denied
     return None
 

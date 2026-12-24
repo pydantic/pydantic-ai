@@ -13,17 +13,22 @@ Core's compaction step calls `keep_loaded_state` once per attempt, after whichev
 compacted, a provider's included. A provider compacting inside a model request runs no hook, so preparing the next
 request calls it too. It's a no-op on a history it already recorded the loads in, and a plain function of messages
 and capability ids, so it runs workflow-side in a durable run.
+
+The same steps call `keep_surviving_parts`, which adds again the capability parts whose kind declares a survival
+policy (see `CompactionSurvival`) that the compaction dropped, in the same place.
 """
 
 from __future__ import annotations
 
 from collections.abc import Collection, Iterator, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
 
 from pydantic_ai._deferred_capabilities import LoadExchanges, code_unloaded_capability_ids, code_unloaded_prepared_tools
 from pydantic_ai._instructions import loaded_instruction_id, restated_lowered_instructions
 from pydantic_ai.messages import (
     CapabilityLoadDeltaPart,
+    CapabilityPart,
     CompactionPart,
     InstructionDeltaPart,
     InstructionId,
@@ -35,10 +40,11 @@ from pydantic_ai.messages import (
     ModelResponse,
     ModelResponsePart,
     ToolAvailabilityDeltaPart,
+    _names_client_tools,  # pyright: ignore[reportPrivateUsage]
     post_compaction_window,
 )
 from pydantic_ai.tools import AgentDepsT, RunContext
-from pydantic_ai.toolsets._tool_search import discovered_tool_names_in_order, parse_discovered_tools
+from pydantic_ai.toolsets._tool_search import discovered_tool_names_in_order, parse_discovered_tools, removed_tool_names
 
 
 @dataclass(frozen=True)
@@ -46,6 +52,9 @@ class _Load:
     capability_id: str
     tools: list[str] | None
     """The tools the load revealed, if any."""
+
+    private_tools: list[str] = field(default_factory=lambda: [])
+    """Which of `tools` a client is never sent, as the load's reveal recorded them."""
 
 
 def _loads(messages: Sequence[ModelMessage]) -> dict[str, _Load]:
@@ -63,7 +72,7 @@ def _loads(messages: Sequence[ModelMessage]) -> dict[str, _Load]:
     """The capability each completed `load_capability` call loaded, by its `tool_call_id`."""
     for part, previous in _parts_with_previous(post_compaction_window(messages)):
         if isinstance(part, ToolAvailabilityDeltaPart) and (owner := _reveal_owner(part, previous, calls)):
-            loads[owner] = _Load(owner, part.tools_added)
+            loads[owner] = _Load(owner, part.tools_added, list(part._private_tools))  # pyright: ignore[reportPrivateUsage]
         for capability_id in exchanges.unloads(part):
             loads.pop(capability_id)
         for capability_id in exchanges.loads(part):
@@ -151,7 +160,9 @@ def _recorded_loads(loads: Sequence[_Load]) -> ModelRequest:
     for load in loads:
         parts.append(CapabilityLoadDeltaPart(loaded=[load.capability_id]))
         if load.tools:
-            parts.append(ToolAvailabilityDeltaPart(tools_added=list(load.tools)))
+            parts.append(
+                ToolAvailabilityDeltaPart(tools_added=list(load.tools), _private_tools=list(load.private_tools))
+            )
     return ModelRequest(parts=parts)
 
 
@@ -194,25 +205,61 @@ def _load_reveals(messages: Sequence[ModelMessage]) -> set[str]:
     return {name for load in _loads(messages).values() for name in load.tools or ()}
 
 
+def _revealed_in_window(messages: Sequence[ModelMessage]) -> set[str]:
+    """The tools a reveal in *messages*' post-compaction window names, which ends an earlier removal of them.
+
+    A reveal in a message `sanitize_messages` marked as the client's doesn't count, as in `removed_tool_names`.
+    """
+    return {
+        name
+        for message in post_compaction_window(messages)
+        if not _names_client_tools(message)
+        for part in message.parts
+        if isinstance(part, ToolAvailabilityDeltaPart)
+        for name in part.tools_added
+    }
+
+
+def _reveal_again(original: Sequence[ModelMessage], lost: list[str]) -> ToolAvailabilityDeltaPart:
+    """A reveal of the *lost* tools, keeping which of them *original*'s reveals recorded as `'private'`."""
+    private = {
+        name
+        for message in post_compaction_window(original)
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ToolAvailabilityDeltaPart)
+        for name in part._private_tools  # pyright: ignore[reportPrivateUsage]
+    }
+    return ToolAvailabilityDeltaPart(tools_added=lost, _private_tools=[name for name in lost if name in private])
+
+
 def keep_tool_discoveries(
     original: Sequence[ModelMessage], compacted: list[ModelMessage], *, index: int
 ) -> list[ModelMessage]:
-    """Record again at *index* each tool discovery *compacted* lost from *original*, as a `ToolAvailabilityDeltaPart`.
+    """Record again at *index* each tool discovery and removal *compacted* lost from *original*.
 
     A discovery is lost when *original*'s post-compaction window records it and *compacted*'s doesn't, whether
     it was a local `search_tools` exchange, a provider's native search result or a tool's `ToolReturn(tools=...)`.
     The reveal names the lost tools in the order they were discovered. A tool a capability load revealed is left
-    to that load: it is recorded with it, or unloaded with it. A no-op when nothing was lost, including on its
-    own result.
+    to that load: it is recorded with it, or unloaded with it. A lost tool an earlier reveal recorded as `'private'`
+    is recorded so again, so no client is sent its name. A removal is lost the same way, as when an unload from code
+    keeps its capability's reveal counted as discovered: it is recorded again in a part after the reveal, so the tool
+    stays withdrawn, unless a reveal *compacted* kept has ended it since. A no-op when nothing was lost, including on
+    its own result.
     """
     # Every reveal counts, a plain tool's cache-safe addition included: each records what the model was shown.
     # Tools the run no longer registers aren't filtered out, as adapters drop names a request doesn't declare.
     after = parse_discovered_tools(compacted)
     by_loads = _load_reveals(original)
     lost = [name for name in discovered_tool_names_in_order(original) if name not in after and name not in by_loads]
-    if not lost:
+    removals = sorted(removed_tool_names(original) - removed_tool_names(compacted) - _revealed_in_window(compacted))
+    parts: list[ModelRequestPart] = [_reveal_again(original, lost)] if lost else []
+    if removals:
+        # A part of its own: a removal and a reveal of the same tool in one part leave it revealed.
+        parts.append(ToolAvailabilityDeltaPart(tools_removed=removals))
+    if not parts:
         return compacted
-    return [*compacted[:index], ModelRequest(parts=[ToolAvailabilityDeltaPart(tools_added=lost)]), *compacted[index:]]
+    return [*compacted[:index], ModelRequest(parts=parts), *compacted[index:]]
 
 
 def keep_loaded_state(
@@ -412,6 +459,108 @@ def _anchored(
     if isinstance(part, InstructionDeltaPart) and part.content is None and part.id is not None:
         return [blocks.get(part.id)]
     return []
+
+
+def _created_order(part: CapabilityPart) -> tuple[datetime, str]:
+    """When *part* was created, for finding the latest: a naive `timestamp` a caller passed counts as UTC.
+
+    So a part with a naive one next to one with the default aware `now_utc()` compares, rather than raising.
+    """
+    timestamp = part.timestamp if part.timestamp.tzinfo is not None else part.timestamp.replace(tzinfo=UTC)
+    return timestamp, part.record_id
+
+
+def surviving_parts(messages: Sequence[ModelMessage]) -> list[CapabilityPart]:
+    """The latest part per key of each capability part kind with `compaction_survival`, in the order they were found.
+
+    Only the parts in the post-compaction window of *messages* count: one before it is no longer seen by the model.
+    The latest is the one created last: by `timestamp`, then by `record_id`, a UUIDv7 that orders the parts a process
+    created within one clock tick, and then the one found last. Not by position first: a part added again after a
+    compaction that kept an older one of its key goes ahead of that one.
+    """
+    latest: dict[tuple[str, tuple[object, ...]], CapabilityPart] = {}
+    for message in post_compaction_window(messages):
+        for part in message.parts:
+            if not isinstance(part, CapabilityPart) or (key := part._compaction_survival_key()) is None:  # pyright: ignore[reportPrivateUsage]
+                continue
+            if (found := latest.get(key)) is None or _created_order(part) >= _created_order(found):
+                # Moved to the end, so the parts keep the order their latest ones were found in.
+                latest.pop(key, None)
+                latest[key] = part
+    return list(latest.values())
+
+
+def keep_surviving_parts(
+    original: Sequence[ModelMessage],
+    compacted: list[ModelMessage],
+    *,
+    kept_from: int,
+    run_id: str | None,
+    upcoming: Sequence[ModelMessage] = (),
+) -> list[ModelMessage]:
+    """Add again each capability part that must survive compaction that *compacted* dropped from *original*.
+
+    Such a part is the latest of its kind for its key, as its kind's `keep_latest_by` policy says, in *original*'s
+    post-compaction window. It's dropped when no capability part with its `record_id` is in *compacted*'s, and then
+    it's added again as stored, in a request of its own where the load records go. Unless *compacted*'s window already
+    holds a part of its key created as late or later, such as a fresher state or a redacted replacement a
+    `compact_history` hook wrote: that one supersedes it. So does one in *upcoming*, the messages on their way into
+    that window, such as what a tool enqueued for the request being prepared. A no-op when nothing was dropped,
+    including on its own result.
+
+    A part of a kind whose `lifetime` is `'run'` is added again only while its run, *run_id*, is the one recording
+    it: its `origin_run_id`, or else the `run_id` of the message it's in. A part added again carries its run as its
+    `origin_run_id`, so it keeps it wherever it ends up. Any other part is added again as the same object.
+    """
+    origins = _origin_run_ids(original)
+    window = post_compaction_window(compacted)
+    kept = {part.record_id for message in window for part in message.parts if isinstance(part, CapabilityPart)}
+    newest = {part._compaction_survival_key(): part for part in surviving_parts([*window, *upcoming])}  # pyright: ignore[reportPrivateUsage]
+    dropped = [
+        part
+        for part in surviving_parts(original)
+        if part.record_id not in kept
+        and _lives_on(part, origins.get(part.record_id), run_id)
+        and not (
+            (superseding := newest.get(part._compaction_survival_key())) is not None  # pyright: ignore[reportPrivateUsage]
+            and _created_order(superseding) >= _created_order(part)
+        )
+    ]
+    if not dropped:
+        return compacted
+    restored = [_with_origin_run_id(part, origins.get(part.record_id)) for part in dropped]
+    index = _insert_index(compacted, kept_from)
+    return [*compacted[:index], ModelRequest(parts=[*restored]), *compacted[index:]]
+
+
+def _with_origin_run_id(part: CapabilityPart, origin_run_id: str | None) -> CapabilityPart:
+    """*part* carrying the run that recorded it, if its kind is kept only for that run and it doesn't carry it yet."""
+    survival = part.compaction_survival
+    if survival is None or survival.lifetime == 'conversation' or part.origin_run_id is not None:
+        return part
+    return replace(part, origin_run_id=origin_run_id)
+
+
+def _origin_run_ids(messages: Sequence[ModelMessage]) -> dict[str, str | None]:
+    """The run that recorded each capability part in *messages*, by `record_id`: see `CapabilityPart.origin_run_id`."""
+    return {
+        part.record_id: part.origin_run_id or message.run_id
+        for message in messages
+        for part in message.parts
+        if isinstance(part, CapabilityPart)
+    }
+
+
+def _lives_on(part: CapabilityPart, origin_run_id: str | None, run_id: str | None) -> bool:
+    """Whether *part* is still kept across compaction in the run *run_id*, given the run that recorded it.
+
+    A kind whose `lifetime` is `'run'` is kept only in the run that recorded it. A part with no known run is one a
+    caller built into the history passed to the run, so not this run's.
+    """
+    survival = part.compaction_survival
+    if survival is None or survival.lifetime == 'conversation':
+        return True
+    return origin_run_id is not None and origin_run_id == run_id
 
 
 def keep_lowered_instructions(

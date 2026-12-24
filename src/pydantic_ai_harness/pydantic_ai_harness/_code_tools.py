@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import builtins
 import warnings
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any, TypeAlias
 
@@ -328,33 +328,18 @@ def _failed_call_outcome(
     return NestedCallOutcome(error=exc, tool_kind=tool_kind)
 
 
-def segment_content(content: str | Sequence[UserContent]) -> str | list[UserContent]:
-    """`ToolReturn.content` as a list, keeping the capability each tool behind a `ToolBridge` call came from.
-
-    A `str` becomes a one-item list, as Code Mode has always stored a nested call's content.
-    """
-    if not isinstance(content, NestedCallContent):
-        return [content] if isinstance(content, str) else list(content)
-    if not content.matches_segments():
-        # Edited in place, as by a hook: `owned_segments()` holds the edit to every capability that contributed to it.
-        return content
-    return NestedCallContent(
-        [replace(segment, content=segment_content(segment.content)) for segment in content.segments]
-    )
-
-
 def record_nested_call(
     call_part: ToolCallPart,
     outcome: NestedCallOutcome,
     *,
     calls: dict[str, ToolCallPart],
     returns: dict[str, ToolReturnPart],
-    user_content: dict[str, NestedCallSegment | None],
+    user_content: dict[str, tuple[NestedCallSegment, ...] | None],
 ) -> None:
     """Record a nested call and how it settled with the typed parts a direct call would leave in history.
 
     A call that failed gets no return part unless a handler denied it. `user_content` gets the call's
-    `ToolReturn.content` with its tool's capability, which reaches the model on the enclosing `run_code` return,
+    `ToolReturn.content` held to its tool's capability, which reaches the model on the enclosing `run_code` return,
     not inside the code.
     """
     tool_call_id = call_part.tool_call_id
@@ -380,10 +365,23 @@ def record_nested_call(
         )
     )
     # Like core, empty content sends the model nothing.
-    if outcome.user_content:
-        user_content[tool_call_id] = NestedCallSegment(
-            capability_id=outcome.capability_id, content=segment_content(outcome.user_content)
-        )
+    if content := outcome.user_content:
+        user_content[tool_call_id] = tuple(_held_segments(content, outcome.capability_id))
+
+
+def _held_segments(content: str | Sequence[UserContent], capability_id: str | None) -> Iterator[NestedCallSegment]:
+    """A called tool's `ToolReturn.content` as segments held to its capability, `capability_id`.
+
+    Content that keeps the capabilities it came from, such as what a deferred-call handler at `'none'` supplied for the
+    call, is held to each of them first, as it is when the model calls the tool, rather than flattened.
+    """
+    if not isinstance(content, NestedCallContent):
+        items = [content] if isinstance(content, str) else list(content)
+        yield NestedCallSegment(capability_id=capability_id, content=items)
+        return
+    for capability_ids, segment_content in content.owned_segments():
+        innermost, *outer = (*capability_ids, capability_id)
+        yield NestedCallSegment(capability_id=innermost, content=segment_content, outer_capability_ids=tuple(outer))
 
 
 def schema_arg_names(tool_def: ToolDefinition, kwargs: dict[str, Any]) -> dict[str, Any]:

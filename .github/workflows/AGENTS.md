@@ -15,6 +15,12 @@ driven by the repo's `AGENTS.md` and `agent_docs/*.md`:
 It then validates the JSON object that ends the answer, so prose before the object passes, even prose that holds a `{`.
 Text after the object or the closing fence still fails.
 
+The review jobs hand the result to the publisher as an artifact, never a job output: GitHub drops a job output
+whose value contains any secret's value, even by coincidence, and the publisher then got an empty result.
+The publisher fails with a message naming the cause when the artifact is missing or empty.
+Before uploading, both review jobs run the default branch's `douwebot_secret_guard.py` on the result, with each
+secret the job can see passed as a `GUARD_*` variable, because an artifact and a PR review are not scrubbed.
+
 If GitHub rejects inline publication with HTTP 422, retry once with the findings in the review body.
 Recheck the live head before that retry. Preserve the verdict; body findings still prevent a clean approval.
 Cancellation keeps ordinary-label cleanup and comments that the review did not finish, naming no cause and saying per label how to run it again. Report actual review or publisher failures separately.
@@ -123,8 +129,10 @@ the labelling jobs and `PR Review Checks` skip it. After each Dependabot push, a
 and reapplies `trusted:ci-run`. Until then the head has no `PR Review Checks` status.
 
 The review and report labels check their own sender instead. `douwebot`,
-`douwebot:review-agent-config`, `trigger:docs-preview` and `trigger:ci-duration-report` each require
-the sender's `write` or `admin` permission. The triage role, below write, can apply labels.
+`douwebot:review-agent-config`, `trigger:docs-preview`, `trigger:ci-duration-report` and
+`trigger:latest-versions` each require the sender's `write` or `admin` permission. The triage role,
+below write, can apply labels. `latest-versions-canary-pr.yml` handles `trigger:latest-versions` with
+`contents: read` only, so it leaves the label on the PR.
 
 ## A douwebot review of a PR that changes `bots.yml` uses that PR's `bots.yml`
 
@@ -314,8 +322,9 @@ window. An exemption lets a release that is hours old into the lock, and from th
     Removing or tightening an exemption does not trigger it. A bare date counts as its latest possible instant on the
     new side and its earliest on the old one, because uv reads it in the machine's time zone.
   - **A cutoff the gate cannot order.** It counts as later. That includes every spelling uv rejects (a capitalized or
-    misordered unit, a leading space, an ISO week date), because uv then ignores the whole `[tool.uv]` table. A changed
-    file that does not parse fails this gate only, and the job.
+    misordered unit, a leading space, an ISO week date) and every value of a type uv rejects (a number, a list, a
+    table), because uv then ignores the whole `[tool.uv]` table. A changed file that does not parse fails this gate
+    only, and the job.
   - **Where uv looks.** uv takes `uv.toml` over `pyproject.toml`, skips a `pyproject.toml` with no `[tool.uv]` and reads
     the nearest parent directory's file, so a nested project that gains a `[tool.uv]` table of its own stops
     inheriting the parent's cutoffs; the gate compares what each directory inherits. A workspace member keeps no
@@ -336,7 +345,9 @@ window. An exemption lets a release that is hours old into the lock, and from th
     each with the less indented lines above it (its job and step), at the merge base and at the head, so a line that a
     diff leaves as context but moves to another step counts. That costs two reads a file, so it compares at most
     `MAX_TEXT_COMPARES` files: a pull request with more changed files than that under `.github/` or at the `Makefile`
-    needs the approval, unread. A renamed file that holds a matching line counts as changed.
+    needs the approval, unread. An added or removed file whose diff GitHub sent is not compared and uses none of
+    that budget: its diff holds every line, so it decides alone. A symbolic link is the exception: its diff holds only
+    its target, so it is compared. A renamed file that holds a matching line counts as changed.
   - **Pushes and renames.** The pusher walk reads each file at the path it had at that push, from the renames that git
     reports between the push and the head, so a push before a later rename keeps its pusher excluded. A rename git
     does not detect (a heavily edited file) is not followed. A commit that git cannot compare with the head (a force
@@ -378,9 +389,7 @@ window. An exemption lets a release that is hours old into the lock, and from th
   files are guarded only by the `Gate: .github changes by a maintainer` one-maintainer rule, like every gate here.
   Main judges every pull request with main's copy of the gate, so a change to the gate takes effect only after it
   merges.
-- **Rollout.** The `main` ruleset does not require this context yet. A repository admin adds it to the required checks,
-  from the `pydantic-ai-review-gates` app, only once this gate is live on `main`: required earlier, every PR blocks on
-  a status nothing posts.
+- **Rollout.** The `main` ruleset requires this context, posted by the `pydantic-ai-review-gates` app.
 
 `Gate: clean douwebot approval` requires a clean douwebot approval for M/L/XL.
 The status fails until exactly one size label matches the shared PR Bots calculation; changing a label cannot
@@ -586,7 +595,10 @@ The status blocks merge only while the `main` ruleset lists `PR Review Checks` a
   private triage Slack webhook, escaped and quoted in a code block because the model wrote it. Result
   artifacts are public, so they carry no private report. A
   review job also leaves out a finding on a file outside its check or on a line the pull request did
-  not add or remove, and its result keeps only how many it dropped of each severity.
+  not add or remove, and its result keeps only how many it dropped of each severity. The
+  `tests-and-dependencies` review job also leaves out, uncounted, a finding that claims a syntax
+  error in a changed `with pytest.raises(..., match=f'...')` line by quoting it as `mat'...'`, when
+  that line in the head has no such text and the file compiles.
 - `publish` validates every finding against its check's files, and drops a finding on a line outside
   GitHub's patch for its file, unless GitHub returned no patch for that file, such as a diff too
   large to show. The review body carries every finding on such a file. The job log counts every
@@ -909,9 +921,9 @@ tier:
 The `CI_LINUX_RUNNER` repository variable sets the runner label of `check` and of every Linux job
 it depends on, including the jobs of `pax-web.yml`, except `harness-bubblewrap-integration` and
 `harness-kubernetes-integration`. It also sets the label of the `latest-versions-canary.yml` jobs
-that `ci.yml` runs on tags. Those two reusable workflows read it wherever they run, so it also
-moves the build that `pax-bleeding.yml` publishes and the scheduled canary of
-`latest-versions-canary-nightly.yml`. A fork or other copy sets it when GitHub's standard runners
+that `latest-versions-canary-tag.yml` runs on tags. Those two reusable workflows read it wherever
+they run, so it also moves the build that `pax-bleeding.yml` publishes, the scheduled canary of
+`latest-versions-canary-nightly.yml`, and the PR canary of `latest-versions-canary-pr.yml`. A fork or other copy sets it when GitHub's standard runners
 are too small or unavailable for those jobs. Leave it unset in pydantic/pydantic-ai: unset, each
 job runs on its fallback label: `ubuntu-24.04` for `test-all-extras` and the jobs that restore its
 `all-extras` uv cache (see below), and `ubuntu-latest` for the rest.

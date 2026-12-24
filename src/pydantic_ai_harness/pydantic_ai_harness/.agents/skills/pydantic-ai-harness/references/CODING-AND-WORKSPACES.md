@@ -46,7 +46,7 @@ except UserError as e:
   `pydantic_ai.capabilities`; `- LocalWorkspace: .` in an agent spec) or a sandbox capability, or pass
   `workspace=` to `run()`. `working_dir=` with any other workspace fails the run at its start, whatever the order.
 - Set the directory with `working_dir=` or **on the workspace**: `LocalWorkspace('./repo')`. `Coder('dir')`, `Shell(cwd=)`,
-  `FileSystem(cwd=)`, `Macroscope(cwd=)`, `RepoContext(workspace_dir=)` warn and are **ignored**.
+  `FileSystem(cwd=)`, `Macroscope(cwd=)`, `RepoContext(workspace_dir=)` are removed.
 - `LocalWorkspace` needs a POSIX host and is not a sandbox.
   Commands inherit only `PATH`, `HOME`, `LANG`, `LC_ALL`, `LC_CTYPE`; pass the rest with
   `LocalWorkspace('.', env={'GH_TOKEN': ...})`. Never pass `os.environ` (leaks LLM API keys to the
@@ -69,6 +69,32 @@ except UserError as e:
 - **Harness files** (Shell job logs, sticky-`cd` state, tool-output spills) go in
   `.pydantic-ai-harness/` under the working directory, with a `.gitignore` of `*`. Spills are never
   pruned. `FileSystem` keeps that directory read-only.
+
+## Freehand
+
+Minimal coding-agent alternative to `Coder` with zero extra dependencies: a short descriptive prompt, one
+`Shell(denied_commands=[], tools=['shell'])` tool, self-managed `transcript.json` inside `ctx.workspace`
+(`.pydantic-ai-harness/freehand/<conversation_id>/transcript.json`, git-ignored by default; custom paths are not
+git-ignored and should include `{conversation_id}` when multiple conversations share a workspace), a per-turn
+`FreehandMeterPart` status meter, spill-on-overflow `ToolOutputLimits` (40,000 chars, no extra spill-query tool), and
+prompt caching (`cache=True`). Automatic compaction is off by default.
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai.capabilities import LocalWorkspace
+
+from pydantic_ai_harness import Freehand
+
+agent = Agent(
+    'test',  # e.g. 'anthropic:claude-opus-5-5'
+    capabilities=[LocalWorkspace('.'), Freehand()],
+)
+```
+
+Keyword-only options: `working_dir=None`, `instructions=None`, `transcript_path=None`,
+`default_timeout=MAX_FOREGROUND_WAIT`, `max_output_chars=40_000`, `meter=True`, `context_window=None`,
+`caching=True`, `strict=False`. Also ships as an opt-in Pax built-in plugin (`freehand`, off by default;
+enabling it replaces `coder` and `compaction`).
 
 ## Coder
 
@@ -178,9 +204,15 @@ are passed on the `SubAgents` instance instead when supplying one), `caching=Tru
   to `Coder` runs twice; a second `WrapUpAtLimits` combines at the later position, taking the later custom `prompt` and
   the larger `timeout_margin`). `ReportRemainingBudget` is not bundled, since it adds a status to every request.
 - Your own `CompactionThreshold` / `WarnNearLimits` next to `Coder` run as well (no id clash), each at its
-  own threshold. Compaction handlers are asked in capability order and the first to compact wins, so
-  `Coder`'s `ClearToolResults` answers whenever it has old tool results to clear. List a `TieredCompaction` or
-  `SummarizingCompaction` of your own before `Coder`, or it runs only where `ClearToolResults` declines. `WrapUpAtLimits` runs inside compactions that make model requests (such as
+  own threshold. Only `Coder`'s `ClearToolResults` serves its 70% threshold. It waits until clearing
+  frees at least a quarter of the history or the history passes 90% of the window.
+  - By default, with `Coder` alone, its `ClearToolResults` also serves your threshold, `/compact` and
+    model-requested compaction.
+  - With your own `TieredCompaction` or `SummarizingCompaction` bound, that strategy takes those over.
+    `Coder` still clears at its own threshold and on a context overflow.
+  - Order decides what happens when your strategy declines: listed after `Coder`, `Coder` doesn't clear
+    in its place; listed before, `Coder` clears there.
+- `WrapUpAtLimits` runs inside compactions that make model requests (such as
   `SummarizingCompaction`) wherever they are listed, so it counts what they spent. List your
   `ToolOutputLimits` **after** `Coder` so it sees raw returns; listed before, it sees Coder's spill
   marker for a result over 64,000 chars. For `shell`, bands must sit under ~16,000 chars.
@@ -257,6 +289,7 @@ downscaled first, in its own format; the header adds a `Shown downscaled from Wx
 and keeps the file's own size and hash; one over 25 megapixels at its decoding scale is described as too
 large. It needs Pillow (the `coder` extra); setting `max_image_side` without it raises `ImportError`. A
 file over 64 MiB is described by its size instead of read: find the lines with `search_files` or `grep`.
+`edit_file` refuses such a file, and an `expected_hash` for one is refused.
 
 `read_file` has the tool kind `READ_FILE_KIND` (`file_system.read_file`). `ToolOutputLimits`'
 `read_tool_result` and `grep_tool_result`, `Memory`'s `read_memory` and `RepoContext`'s inventory tool step aside for it when
@@ -391,7 +424,7 @@ watcher = ShellJobWatcher(
 | `ShellJobWatcher` | Host-owned watcher polling `status()` and throttled `is_alive()`, queuing notices per conversation and calling `wake()`. |
 | `ShellJobFinishedPart` | `InstructionCapabilityPart` (`namespace='shell'`, `name='job_finished'`) naming the finished job and where to read its output. |
 | `ShellLaunchTool` | `Literal['shell', 'start_command']` naming the launching tool. |
-| `ShellJobReports` | `ShellJobWatcher.reports()` delivery capability: enqueues job notices as `'asap'` at run start and `'when_idle'` before a run ends, acknowledges them on `EnqueuedMessagesEvent`, settles jobs on `CommandCollectedEvent`. |
+| `ShellJobReports` | `ShellJobWatcher.reports()` delivery capability: enqueues job notices as `'asap'` at run start and `'when_idle'` before a run ends, acknowledges them once the model answers the request that carries them or the run ends without failing, settles jobs on `CommandCollectedEvent`. |
 
 ## AnnounceWorkingDirectory
 
@@ -792,7 +825,7 @@ Below `'operator'` workspace authority, each walk-up or extra-source file is rea
 ancestor or out-of-workspace extra source: its `authority` mapping entry's level, else the workspace's), and only
 `'operator'` files go in the instructions: the working directory's own file is named for the model to read with its
 file tools, and an ancestor's or extra source's lowered file is sent once as a workspace-sourced `ContextFilePart`
-(again when it changes).
+(again when it changes; a compaction during the run keeps it, with `CompactionSurvival(lifetime='run')`).
 Pass keyword-only `extra_sources=()` with workspace paths or `ContextSource(path, position='before' | 'after', label=None)`
 (from `pydantic_ai_harness.repo_context`) to load extra instruction files before the walk-up (default
 `position='before'`, framed so repository files below override them when trusted) or sub-repository directories after
@@ -803,33 +836,41 @@ display labels.
 whatever `FileSystem` reads, lists, writes or edits in, shallowest first, each directory once while its note is in the
 conversation, and again on a run's first traversal after the file a note inlined changed
 (`nested_inject='contents'` by default, or `'pointer'`), in the message tail so the cached
-prefix stays stable. Notes are workspace-sourced `DataCapabilityPart`s, `ContextFilePathPart`
-(`<pyai:data kind="repo_context.context_file_path">`) or `ContextFilePart`
-(`<pyai:data kind="repo_context.context_file" path="...">`), from
-`pydantic_ai_harness.repo_context`; find them by type, and their `directory` field. With it on, the
+prefix stays stable. Notes are workspace-sourced capability parts from `pydantic_ai_harness.repo_context`:
+`ContextFilePathPart` (`<pyai:data kind="repo_context.context_file_path">`) for a pointer, and for contents a
+kind that follows the file's own authority (`Workspace.authority_of`), as the walk-up's does:
+`ContextFileInstructionPart` (a mid-conversation system message holding the walk-up's `<context-file path="...">`
+block) for a file at `'operator'`, else `ContextFilePart` (`<pyai:data kind="repo_context.context_file" path="...">`),
+which a file whose text looks like a framework frame also falls back to; find them by type, and their `directory`
+field. With it on, the
 instructions also gain one static sentence: each instruction file applies to its subtree, the deeper file
 wins, and the user's direct instructions win over all of them.
 `nested_max_chars` (32,000 by default) caps the `'contents'` inlined per conversation, counting the
 inlined notes still in history, so a compaction frees room: a file that would go past it becomes a pointer;
 `None` removes the cap. It doesn't apply with
 `nested_inject='pointer'`.
-`nested_exclude` (`('node_modules', '.venv', 'venv', 'site-packages')` by default) lists `fnmatch` patterns for
-directory names below the working directory whose instruction files nested traversal never surfaces, nor
-anything beneath them.
+`nested_exclude` (`('node_modules', '.venv', 'venv', 'site-packages', 'vendor', 'third_party')` by default) lists
+`fnmatch` patterns for directory names below the working directory whose instruction files nested traversal never
+surfaces, nor anything beneath them; a directory holding a `.git` file (a submodule or linked worktree) is skipped
+too, and the working directory never is.
 
 To pin files a user accepted (instruction files, `SKILL.md`, sub-agent definitions), record
 `file_digest(workspace, path)` at acceptance and pass the digests to
 `await pin_accepted_files(workspace, accepted, changed='none')` (both from `pydantic_ai_harness.repo_context`)
 before each run: a changed file is capped at `changed` in `authority_of` until its new digest is recorded.
 
+Two on one agent, such as one of your own beside `Coder`'s, share the default `id` `'repo_context'` and combine into one: list options are unioned and any other option both set takes the later value; one passed to a run replaces the agent's.
+
 ## ReportStaleFiles
 
 Tells the model when a file a `FileSystem` tool read or wrote has since changed or been deleted in the
 workspace, by someone else (a user, another agent, a build step). It records each file's content hash from
 `FileReadEvent` / `FileWrittenEvent` and, before each model request, reads the recorded files through
-`ctx.workspace`; a mismatch is named in a request-scoped `StaleFilesPart` (`.report_stale_files`, with the
-workspace's authority), on every request until the model reads the file again (a deleted file once). The model's
-own writes and edits refresh the record. Records are per conversation and workspace, in memory on the instance, so
+`ctx.workspace`; the mismatches are stated as a `StaleFilesState` (a `StatePart` under the key `stale_files`, with
+the workspace's authority, its kind's `description` telling the model what the files are), listed under
+`Changed:` and `Deleted:`, sent when the set of stale files changes and withdrawn once none is, and stated again
+after a compaction. A file stays stale until the model reads or writes it again. The model's own writes and edits
+refresh the record. Records are per conversation and workspace, in memory on the instance, so
 a continued run hears about changes made between runs.
 
 ```python
@@ -841,6 +882,8 @@ capabilities = [FileSystem(), ReportStaleFiles(max_tracked_files=100, max_report
 Before every request, each recorded file costs a sequential `realpath`, `stat` and read, most recent first, up to
 `max_checked_bytes`; lower `max_tracked_files` on a slow remote workspace. A file whose real path changed since it
 was read is skipped. Not supported under durable execution: the run fails at its start.
+
+Two on one agent share the default `id` `'report_stale_files'` and combine into one, so each notice is sent once; one passed to a run replaces the agent's.
 
 ## Macroscope
 

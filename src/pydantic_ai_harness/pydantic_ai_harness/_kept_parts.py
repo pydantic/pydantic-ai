@@ -6,8 +6,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Generic, TypeVar
 
-from pydantic_ai._enqueue import PendingMessagePlacement
-from pydantic_ai.messages import DataCapabilityPart, ModelRequest, post_compaction_window
+from pydantic_ai.messages import DataCapabilityPart, ModelRequest, PendingMessagePlacement, post_compaction_window
 from pydantic_ai.tools import RunContext
 
 PartT = TypeVar('PartT', bound=DataCapabilityPart[str])

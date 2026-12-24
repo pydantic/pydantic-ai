@@ -149,6 +149,7 @@ from ..capabilities.abstract import (
 )
 from ..capabilities.combined import (
     _gating_deferred_wrappers,  # pyright: ignore[reportPrivateUsage]
+    _keeping_run_history,  # pyright: ignore[reportPrivateUsage]
     _wraps_toolset_while_deferred,  # pyright: ignore[reportPrivateUsage]
     bind_capabilities_tier,
     is_deferred_group,
@@ -158,6 +159,7 @@ from ..capabilities.instrumentation import Instrumentation as InstrumentationCap
 from ..capabilities.wrapper import WrapperCapability
 from ..conversation import Conversation
 from ..in_flight import InFlightRegistry
+from ..messages import PendingMessagePlacement
 from ..models import _SettingsLayer  # pyright: ignore[reportPrivateUsage]
 from ..models.instrumented import InstrumentationSettings, InstrumentedModel
 from ..native_tools import AbstractNativeTool
@@ -195,7 +197,7 @@ from ..tools import (
 )
 from ..toolsets import AbstractToolset, AgentToolset
 from ..toolsets._deferred_capability_loader import capability_load_window, resolve_loaded_capability_instructions
-from ..toolsets._definition_gate import DefinitionGate, gate_catalogs, unloaded_gate_names
+from ..toolsets._definition_gate import DefinitionGate, gate_catalogs, reject_realtime_gates, unloaded_gate_names
 from ..toolsets._dynamic import (
     DynamicToolset,
     ToolsetFunc,
@@ -384,6 +386,8 @@ class _WrapRunHandoff:
     result_ready: Callable[[], bool] | None
     outer_context: contextvars.Context
     """The caller's context as `wrap_run` is entered, which `wrap_context` is measured against."""
+    kept_history: Callable[[], list[_messages.ModelMessage] | None] | None = None
+    """The history the run keeps, so `on_run_error` holds what its hooks append to it (see `_keeping_run_history`)."""
     run_ready: anyio.Event = dataclasses.field(default_factory=anyio.Event)
     run_done: anyio.Event = dataclasses.field(default_factory=anyio.Event)
     run_error: BaseException | None = None
@@ -439,7 +443,7 @@ class _WrapRunHandoff:
             if isinstance(error, _SHUTDOWN_EXCEPTIONS):
                 raise error
             try:
-                result = await self.run_capability.on_run_error(self.run_ctx, error=error)
+                result = await self.on_run_error(error)
             except BaseException as exc:
                 self.handler_errors.append(exc)
                 raise
@@ -461,6 +465,11 @@ class _WrapRunHandoff:
         except BaseException as exc:
             self.handler_errors.append(exc)
             raise
+
+    async def on_run_error(self, error: BaseException) -> AgentRunResult[Any]:
+        """Run `on_run_error`, its hooks holding what they append to the history the run keeps, if any."""
+        with _keeping_run_history(self.kept_history() if self.kept_history is not None else None):
+            return await self.run_capability.on_run_error(self.run_ctx, error=error)
 
     def extract(self, error: BaseException) -> BaseException:
         return self.extract_error(error) if self.extract_error is not None else error
@@ -540,6 +549,7 @@ async def _run_lifecycle_hooks(
     finalize: Callable[[AgentRunResult[Any]], Awaitable[None]],
     extract_error: Callable[[BaseException], BaseException] | None = None,
     result_ready: Callable[[], bool] | None = None,
+    kept_history: Callable[[], list[_messages.ModelMessage] | None] | None = None,
     restore_context_on: AsyncExitStack | None = None,
 ) -> AsyncGenerator[_RunLifecycle]:
     """Dispatch run hooks around a caller-owned run body.
@@ -561,6 +571,7 @@ async def _run_lifecycle_hooks(
         extract_error=extract_error,
         result_ready=result_ready,
         outer_context=contextvars.copy_context(),
+        kept_history=kept_history,
     )
     # Teardown after the run body returns, raises, or exits early waits for `wrap_run` through `ScopedTask`, so a
     # cancellation of the caller reaches it in the form it arrived: shielded cleanup in `wrap_run` finishes under a
@@ -1370,7 +1381,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             '_override_output_retries', default=None
         )
         self._override_tool_retries: ContextVar[_utils.Option[int]] = ContextVar('_override_tool_retries', default=None)
-        self._override_workspace: ContextVar[_utils.Option[WorkspaceBackend | WorkspaceRef | Literal['new']]] = (
+        self._override_workspace: ContextVar[_utils.Option[WorkspaceBackend | WorkspaceRef | Literal['new'] | None]] = (
             ContextVar('_override_workspace', default=None)
         )
         # The override's root, and the ids of the infrastructure capabilities it injected itself (see
@@ -3364,6 +3375,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         description: str | None = None,
         render: Callable[[Any], _messages.StructuredContent] | None = None,
         on_change: Literal['append', 'rewrite'] = 'append',
+        placement: PendingMessagePlacement = 'before_prompt',
     ) -> StateDecorator[AgentDepsT]:
         """Decorator to register a function that generates the current value of a piece of state the model sees.
 
@@ -3415,6 +3427,8 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                 rather than as a JSON Patch.
             on_change: How the history keeps a changed value: see
                 [`StatePart.on_change`][pydantic_ai.messages.StatePart.on_change].
+            placement: Where in its request a statement is recorded: right before the user's prompt by default, or
+                after it. See [`StatePart.placement`][pydantic_ai.messages.StatePart.placement].
 
         Raises:
             UserError: If the key isn't a valid [`StatePart.key`][pydantic_ai.messages.StatePart.key], or a state
@@ -3430,6 +3444,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                 description=description,
                 render=render,
                 on_change=on_change,
+                placement=placement,
             )
             return func
 
@@ -4971,6 +4986,10 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         """
         check_realtime_durability([self.root_capability])
 
+    def _has_workspace_override(self) -> bool:
+        """Whether `override(workspace=...)` names a workspace; `None` only drops the run's own `workspace=`."""
+        return (override := self._override_workspace.get()) is not None and override.value is not None
+
     @asynccontextmanager
     async def _resolve_realtime_session(
         self,
@@ -5091,7 +5110,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                 base_is_override=base_is_override,
             )
         run_capability = resolved_caps.run_capability
-        if run_capability._has_get_workspace:  # pyright: ignore[reportPrivateUsage]
+        if run_capability._has_get_workspace or self._has_workspace_override():  # pyright: ignore[reportPrivateUsage]
             # Realtime does not select a workspace yet; don't suggest attaching a capability that is already here.
             run_context.workspace = Workspace(UnavailableWorkspace('Realtime sessions do not support workspaces yet.'))
         # Read back off the resolved tree, as `iter` does, so an `Instrumentation` only a `for_run`
@@ -5190,6 +5209,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                         run_context,
                         build_result=run_edge.build_result,
                         finalize=run_edge.finalize,
+                        kept_history=run_edge.kept_history,
                     )
                 )
                 context_values = lifecycle.context_values
@@ -5271,6 +5291,10 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                 _tool_concurrency_limiter=_concurrency.normalize_to_limiter(self._max_tool_concurrency),
             ).for_run_step(run_context)
             await _reject_realtime_gated_tools(tool_manager.toolset, run_context)
+            # As the graph activates after a step's `for_run_step`, before it resolves the step's instructions: so an
+            # instruction function reads what `on_activate` set up. On the session's stack, so the capabilities are
+            # deactivated before the toolset exits.
+            await session_stack.enter_async_context(_activated(run_context, context_values, enabled=run_lifecycle))
             tool_defs = tool_manager.tool_defs
 
             # Resolve authored instructions, then fold in toolset-contributed
@@ -5315,9 +5339,9 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                 model_request_parameters, model_profile, unsupported_settings=model.unsupported_native_tool_settings
             )
             _reject_realtime_withheld_tools(model_request_parameters, model, deferred_capability_ids)
-            # Realtime codecs read `function_tools` directly, so hidden tools are dropped from the
-            # connect-time advertisement entirely — the same physical removal this path applied
-            # before visibility became a resolved table.
+            # The session reads `function_tools` as the tools the connection opened with, so hidden
+            # tools are dropped from it entirely, as the connection leaves them out of what it
+            # advertises.
             model_request_parameters = dataclasses.replace(
                 model_request_parameters,
                 function_tools=model_request_parameters.declared_function_tools,
@@ -5354,13 +5378,12 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                 },
                 context_values=context_values,
             )
-            async with _activated(run_context, context_values, enabled=run_lifecycle):
-                setup_user.close()
-                setup_run.close()
-                try:
-                    yield resolution
-                finally:
-                    yielded = True
+            setup_user.close()
+            setup_run.close()
+            try:
+                yield resolution
+            finally:
+                yielded = True
 
         if yielded:
             # Reached on the normal path, and when the run-lifecycle hooks suppressed a caller-side
@@ -6063,6 +6086,7 @@ class _PreparedAgentRun(Generic[_PreparedDepsT, _PreparedOutputT]):
                 finalize=_finalize_result,
                 extract_error=_extract_error,
                 result_ready=lambda: agent_run.result is not None,
+                kept_history=agent_run.all_messages,
                 # Restore on `stack` in LIFO order (after toolset exit, before graph run exit).
                 restore_context_on=stack,
             ) as lifecycle:
@@ -6098,6 +6122,7 @@ class _PreparedAgentRun(Generic[_PreparedDepsT, _PreparedOutputT]):
     ) -> None:
         """Stop the run's in-flight work and deactivate its capabilities, before `after_run` and the toolset's exit."""
         graph_deps = self.graph_deps
+        ending_error: BaseException | None = None
         try:
             try:
                 # In-flight work may still be using what `on_deactivate` releases, and the toolset, so it
@@ -6106,12 +6131,22 @@ class _PreparedAgentRun(Generic[_PreparedDepsT, _PreparedOutputT]):
             finally:
                 if agent_run.result is not None:
                     self.resolve_metadata(agent_run.ctx)
+        except BaseException as error:
+            # Raised while ending a run that hadn't failed, it's what the run fails with.
+            ending_error = error
+            raise
         finally:
             # Whether the run ended, failed or was cancelled. Not when a durable engine suspends it: the run isn't
             # over, and resumes in a later invocation, which deactivates its capabilities at its end.
             if graph_deps.activated_capabilities and (run_error is None or not suspends_run(run_ctx, run_error)):
                 teardown_ctx = _agent_graph.build_run_context(agent_run.ctx, for_teardown=True)
                 teardown_ctx.validation_context = run_ctx.validation_context
+                if run_error is not None:
+                    # The node's own error, as `on_run_error` gets it, not what the graph's exit turned it into.
+                    node_error = agent_run._node_error  # pyright: ignore[reportPrivateUsage]
+                    teardown_ctx._run_error = node_error or run_error  # pyright: ignore[reportPrivateUsage]
+                else:
+                    teardown_ctx._run_error = ending_error  # pyright: ignore[reportPrivateUsage]
                 await _deactivate_recording_failure(teardown_ctx, run_error, deactivation_errors)
 
 
@@ -6170,7 +6205,7 @@ async def _activated(
         raise
     finally:
         with run_step_scope(run_context, context_values):
-            await _deactivate_recording_failure(run_context, session_error, [])
+            await _deactivate_recording_failure(replace(run_context, _run_error=session_error), session_error, [])
 
 
 @contextmanager
@@ -6328,6 +6363,14 @@ class _RealtimeRunEdge:
         else:
             self.lifecycle_state.session._result = result  # pyright: ignore[reportPrivateUsage]
 
+    def kept_history(self) -> list[_messages.ModelMessage] | None:
+        """The history the run keeps: before the session opens, the seed a cancellation hands back.
+
+        So does the closed session a recovery yields then, whichever capability recovers, so it's kept for any error.
+        Once it opens, the session's own history is the one kept, and nothing appended to the run's context is stored.
+        """
+        return self.run_context.messages if self.lifecycle_state.session is None else None
+
     def _run_cancelled(self, message: str) -> exceptions.RunCancelled:
         session = self.lifecycle_state.session
         # Before the session opens, the run's history is the seed, which the history processors change in place
@@ -6457,19 +6500,12 @@ async def _reject_realtime_gated_tools(
     without the catalog that says which tools it calls. Rejected up front rather than advertising a tool the model
     can't use. That includes the tools of a deferred capability not yet loaded, which a model that takes new tools
     mid-session (see `_realtime_deferred_capability_ids`) would otherwise be told it loaded without getting any of:
-    one the history loaded is listed here already.
+    one the history loaded is listed here already. One whose tools are only known to be gated once listed after the
+    load is refused by the session when `load_capability` loads it (see `RealtimeSession._unadvertised_tools`).
     """
-    # TODO(#14458): send the catalogs to a realtime session as framed data, and offer the gate tools.
     names = [group.name for group, _, _ in await gate_catalogs(toolset, run_context)]
     names += await unloaded_gate_names(toolset, run_context)
-    if names:
-        namespaces = ', '.join(repr(name) for name in names)
-        raise exceptions.UserError(
-            f'The tools of {namespaces} have definitions written below operator authority, which a realtime session '
-            "can't offer: a standard run states their catalog as framed data in the message history, which a session "
-            'has no channel for yet. Use an agent without them for realtime sessions. '
-            'See https://github.com/pydantic/pydantic-ai/issues/14458.'
-        )
+    reject_realtime_gates(names)
 
 
 def _warn_realtime_uncalled_hooks(run_capability: AbstractCapability[Any]) -> None:
@@ -6554,12 +6590,18 @@ async def _gates_deferred_wrappers(ctx: RunContext[AgentDepsT], run_capability: 
 
 
 async def _ask_replay_patches(ctx: RunContext[AgentDepsT], layers: Sequence[AbstractCapability[AgentDepsT]]) -> None:
-    """Ask each capability's replay patches one at a time, before the `for_run` gather, at the same point every run."""
+    """Ask each capability's replay patches one at a time, before the `for_run` gather, at the same point every run.
+
+    A capability's `deferred_replay_patches` are asked too when it's deferred: with its own `defer_loading`, through
+    a wrapper's, or as a member of a deferred group, whose own `defer_loading` is `False`.
+    """
     leaves = [leaf for layer in layers for leaf in leaf_capabilities(layer)]
+    # Everything under a deferred capability is: a group's members, also under a wrapper standing in for the group.
+    deferred = {id(cap) for leaf in leaves if leaf.defer_loading is True for cap in leaf_capabilities(leaf)}
     patch_ids = [
         patch_id
         for leaf in leaves
-        for patch_id in leaf.durable_traits().replay_patches
+        for patch_id in _declared_replay_patches(leaf, deferred=id(leaf) in deferred)
         if leaf._needs_replay_patch(ctx, patch_id)  # pyright: ignore[reportPrivateUsage]
     ]
     if not patch_ids:
@@ -6569,6 +6611,12 @@ async def _ask_replay_patches(ctx: RunContext[AgentDepsT], layers: Sequence[Abst
 
     for patch_id in dict.fromkeys(patch_ids):
         await replay_patched(ctx, patch_id)
+
+
+def _declared_replay_patches(capability: AbstractCapability[Any], *, deferred: bool) -> tuple[str, ...]:
+    """The replay patches `capability` declares for the run's start, with its `deferred_replay_patches` if deferred."""
+    traits = capability.durable_traits()
+    return (*traits.replay_patches, *traits.deferred_replay_patches) if deferred else traits.replay_patches
 
 
 def _without_bundled_defaults(
@@ -7052,9 +7100,11 @@ def _synthetic_capability_id(cls: type[AbstractCapability[Any]], *, taken: Colle
     """A key for a capability the user never named, shaped so nobody mistakes it for a name.
 
     Every capability in a run needs a key, including the ones with no `id`, or `ctx.capabilities`
-    could not list them. Nothing carries such a key out of the run: the paths that persist one --
+    could not list them. Nothing relies on such a key outside the run: the paths that persist one --
     the load records progressive disclosure reads back out of message history -- all require
-    `defer_loading=True`, which in turn requires an explicit `id`. So this is a run-local handle,
+    `defer_loading=True`, which in turn requires an explicit `id`. A capability part it enqueues does
+    carry the key in history, and the drain that recognizes such a part from an earlier run compares
+    it without the suffix (`_utils.stable_capability_id`). So this is a run-local handle,
     and the only thing wrong with the `thinking` / `thinking_2` it used to be was that it looked
     exactly like an `id` somebody chose.
 
@@ -7070,7 +7120,7 @@ def _synthetic_capability_id(cls: type[AbstractCapability[Any]], *, taken: Colle
     """
     base_id = to_snake(cls.__name__)
     while True:
-        candidate = f'<{base_id}:{uuid4().hex[:6]}>'
+        candidate = _utils.synthetic_capability_id(base_id, uuid4().hex)
         if candidate not in taken:
             return candidate
 

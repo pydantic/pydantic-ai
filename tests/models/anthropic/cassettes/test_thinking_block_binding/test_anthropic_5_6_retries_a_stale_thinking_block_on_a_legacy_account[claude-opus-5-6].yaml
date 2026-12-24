@@ -1,0 +1,317 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: https://api.anthropic.com/v1/messages?beta=true
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "1925"
+      content-type:
+      - application/json
+      host:
+      - api.anthropic.com
+    body:
+      type: json
+      content:
+        max_tokens: 128000
+        messages:
+        - role: user
+          content:
+          - text: Think it through, then say what 4817 * 2963 is.
+            type: text
+        - role: assistant
+          content:
+          - thinking: ""
+            signature: >-
+              CAQSjwcKEAgkGAI4AUIIdGhpbmtpbmcSDIL4OBeuRQ//AnqSMBoM/RYwOf9OTCn463nyIjAg1mT6NkI3QFwIY5PoX8rpAb5C8ZE4ps3s/YT94+v97B7FbU0jX8E+tvHg5zHn32AqrAagLmIkJyuS6rxiv4sPWhYtnI5rSpywERaNI15Wi64BpT0OL1UYQHvzoHAu9GZWEbXJK9FY+LBQ/WRfdHmUa8iP+A3Ljy2w1jqiU9qfUCIGpy/+CUcS65+q74C2ddOXNKSEwWj1QOnvAAR4pQTFKJ3R5V+yB5XKAThaP5P/kR1RzuZhVcbZxJIj1tbjrHUYvtXYX7lUyLFd87Rqbx6XER5Vmfw4eEthalCt5n+AkkTez+L2jRfxwofxoEjRix7qD09OdsxvONSzVe8WFwcUcV+Uxa3+5oyz3ozaqtr34MGBdSDnBthfbOITrc9K3Pf1Qe8d+Td/VZZfCIXUrInQEsowQF+if0Jb8GTzjej3CbWFdMResflqRkVnd0CppW2S/zNapZN3HI/zDtahiWanucPzwUxdIfYSgEOm7ydZgd+u7LVJZAgfpkx44s0noccenv5RYsHV70cg0vyEooL0gOvvQGe9cWst8lFIiYLaFM03jOeHs/I4rlLraK6+q6bcRUveF9m11DOuRln8mZ7QtGsLWgY7jd9V9AM+ttU9THSRGhtozB8x2t6nnX2pfdteR/0MXRo9pZNKC6T70AVlV+xw25sFuHZzU7WYBTubgbGelk1oVAEtqLt/hbKYWN2IrYAM3L7te3mBvoHYsHgAB7TfarWpRTyeX6me5CNkyof0URusOAsWWlmdN1Ora8fXj7jt67aBQkeEfcfwfTG3405KDPZkj980N5g5hZLElCKOXvsDlFf7NK/5BEAAfsRqmU6MLJEHYS5rWUSIghykxM4KcGCEPqsBjlsbFhNngXB5Oecv1W1/W15NtBtv2ZlrCQq0oVACbt0xA1HFPkJIjC3J9R2tQLlcXQtyF2Bs17rNZVe5/2PsUYKE9wayfGG3bJ9ruNAnZE8ChYsG/NAV7IfQQZklOvIUjmM7faw751Rof9+j79ftCslvWqkcbGczLPf77ejlZ+nteGgIhRsjHnNXnWukc5C/ON/+HbSeEy+TNcJ8OTEyjG9w32/Bk3+OyNK7kf8jIC13Fwq8wMwqK6pW3TW+T5qGmBWIopYEgPHP5ZJxr5+yeU/S5jqy6RgB
+            type: thinking
+          - text: |-
+              4817 × 2963 = 4817 × 3000 − 4817 × 37
+
+              - 4817 × 3000 = 14,451,000
+              - 4817 × 37 = 144,510 + 33,719 = 178,229
+
+              14,451,000 − 178,229 = **14,272,771**
+            type: text
+        - role: user
+          content:
+          - text: And times two?
+            type: text
+        model: claude-opus-5-6
+        stream: true
+        system:
+        - type: text
+          text: You are a helpful assistant. Answer briefly. Today is 2026-09-01.
+        thinking:
+          type: adaptive
+          block_binding:
+            prefix_mismatch_behavior: drop_block
+  response:
+    status: 200
+    headers:
+      accept-encoding:
+      - gzip, identity
+      cache-control:
+      - no-cache
+      connection:
+      - keep-alive
+      content-security-policy:
+      - default-src 'none'; frame-ancestors 'none'
+      content-type:
+      - text/event-stream; charset=utf-8
+      server-timing:
+      - x-originResponse;dur=102
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+      traceresponse:
+      - 00-9af04788735772f71c3ecc77c841cacf-611b55c93163c446-01
+      transfer-encoding:
+      - chunked
+      vary:
+      - Accept-Encoding
+    body:
+      type: text
+      content: |+
+        event: message_start
+        data: {"type":"message_start","message":{"model":"claude-opus-5-6","id":"msg_011CiFXCvPM8qipCUNr4ZnTj","type":"message","role":"assistant","content":[],"container":null,"stop_reason":null,"stop_sequence":null,"stop_details":null,"usage":{"input_tokens":158,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0},"output_tokens":8,"service_tier":"standard","inference_geo":"global","speed":"standard"},"input_transformations":[{"type":"thinking_dropped","path":"messages.1.content.0","reason":"prefix_binding_mismatch"}],"diagnostics":null}           }
+
+        event: content_block_start
+        data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}             }
+
+        event: ping
+        data: {"type": "ping"}
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"14,272,771 × "}               }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"2 = **28,545,"}      }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"542**"}              }
+
+        event: content_block_stop
+        data: {"type":"content_block_stop","index":0               }
+
+        event: message_delta
+        data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null,"stop_details":null,"container":null},"usage":{"input_tokens":158,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":20,"output_tokens_details":{"thinking_tokens":0}}           }
+
+        event: message_stop
+        data: {"type":"message_stop"               }
+
+  recorded_at: 2026-12-21T20:43:14.187475+00:00
+- request:
+    method: POST
+    uri: https://api.anthropic.com/v1/messages?beta=true
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "1836"
+      content-type:
+      - application/json
+      host:
+      - api.anthropic.com
+    body:
+      type: json
+      content:
+        max_tokens: 128000
+        messages:
+        - role: user
+          content:
+          - text: Think it through, then say what 4817 * 2963 is.
+            type: text
+        - role: assistant
+          content:
+          - thinking: ""
+            signature: >-
+              CAQSjwcKEAgkGAI4AUIIdGhpbmtpbmcSDIL4OBeuRQ//AnqSMBoM/RYwOf9OTCn463nyIjAg1mT6NkI3QFwIY5PoX8rpAb5C8ZE4ps3s/YT94+v97B7FbU0jX8E+tvHg5zHn32AqrAagLmIkJyuS6rxiv4sPWhYtnI5rSpywERaNI15Wi64BpT0OL1UYQHvzoHAu9GZWEbXJK9FY+LBQ/WRfdHmUa8iP+A3Ljy2w1jqiU9qfUCIGpy/+CUcS65+q74C2ddOXNKSEwWj1QOnvAAR4pQTFKJ3R5V+yB5XKAThaP5P/kR1RzuZhVcbZxJIj1tbjrHUYvtXYX7lUyLFd87Rqbx6XER5Vmfw4eEthalCt5n+AkkTez+L2jRfxwofxoEjRix7qD09OdsxvONSzVe8WFwcUcV+Uxa3+5oyz3ozaqtr34MGBdSDnBthfbOITrc9K3Pf1Qe8d+Td/VZZfCIXUrInQEsowQF+if0Jb8GTzjej3CbWFdMResflqRkVnd0CppW2S/zNapZN3HI/zDtahiWanucPzwUxdIfYSgEOm7ydZgd+u7LVJZAgfpkx44s0noccenv5RYsHV70cg0vyEooL0gOvvQGe9cWst8lFIiYLaFM03jOeHs/I4rlLraK6+q6bcRUveF9m11DOuRln8mZ7QtGsLWgY7jd9V9AM+ttU9THSRGhtozB8x2t6nnX2pfdteR/0MXRo9pZNKC6T70AVlV+xw25sFuHZzU7WYBTubgbGelk1oVAEtqLt/hbKYWN2IrYAM3L7te3mBvoHYsHgAB7TfarWpRTyeX6me5CNkyof0URusOAsWWlmdN1Ora8fXj7jt67aBQkeEfcfwfTG3405KDPZkj980N5g5hZLElCKOXvsDlFf7NK/5BEAAfsRqmU6MLJEHYS5rWUSIghykxM4KcGCEPqsBjlsbFhNngXB5Oecv1W1/W15NtBtv2ZlrCQq0oVACbt0xA1HFPkJIjC3J9R2tQLlcXQtyF2Bs17rNZVe5/2PsUYKE9wayfGG3bJ9ruNAnZE8ChYsG/NAV7IfQQZklOvIUjmM7faw751Rof9+j79ftCslvWqkcbGczLPf77ejlZ+nteGgIhRsjHnNXnWukc5C/ON/+HbSeEy+TNcJ8OTEyjG9w32/Bk3+OyNK7kf8jIC13Fwq8wMwqK6pW3TW+T5qGmBWIopYEgPHP5ZJxr5+yeU/S5jqy6RgB
+            type: thinking
+          - text: |-
+              4817 × 2963 = 4817 × 3000 − 4817 × 37
+
+              - 4817 × 3000 = 14,451,000
+              - 4817 × 37 = 144,510 + 33,719 = 178,229
+
+              14,451,000 − 178,229 = **14,272,771**
+            type: text
+        - role: user
+          content:
+          - text: And times two?
+            type: text
+        model: claude-opus-5-6
+        stream: true
+        system:
+        - type: text
+          text: You are a helpful assistant. Answer briefly. Today is 2026-09-01.
+  response:
+    status: 400
+    headers:
+      accept-encoding:
+      - gzip, identity
+      connection:
+      - keep-alive
+      content-security-policy:
+      - default-src 'none'; frame-ancestors 'none'
+      content-type:
+      - application/json
+      server-timing:
+      - x-originResponse;dur=76
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+      traceresponse:
+      - 00-10670adef4e2752433724a71ecdf6c77-dff063358033633b-01
+      transfer-encoding:
+      - chunked
+      vary:
+      - Accept-Encoding
+    body:
+      type: json
+      content:
+        type: error
+        error:
+          type: invalid_request_error
+          message: "messages.1.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation. Remove the block, or set `thinking.block_binding.prefix_mismatch_behavior` to \"drop_block\". That setting requires the `thinking-binding-controls-2026-08-01` value in the `anthropic-beta` header. The `system` prompt differs from the one this block was created with."
+        request_id: req_011CiFXCuFtGiwQDJBWERD6z
+  recorded_at: 2026-12-21T20:43:13.603347+00:00
+- request:
+    method: POST
+    uri: https://api.anthropic.com/v1/messages?beta=true
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "289"
+      content-type:
+      - application/json
+      host:
+      - api.anthropic.com
+    body:
+      type: json
+      content:
+        max_tokens: 128000
+        messages:
+        - role: user
+          content:
+          - text: Think it through, then say what 4817 * 2963 is.
+            type: text
+        model: claude-opus-5-6
+        output_config:
+          effort: max
+        stream: true
+        system:
+        - type: text
+          text: You are a helpful assistant. Answer briefly.
+  response:
+    status: 200
+    headers:
+      accept-encoding:
+      - gzip, identity
+      cache-control:
+      - no-cache
+      connection:
+      - keep-alive
+      content-security-policy:
+      - default-src 'none'; frame-ancestors 'none'
+      content-type:
+      - text/event-stream; charset=utf-8
+      server-timing:
+      - x-originResponse;dur=106
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+      traceresponse:
+      - 00-ccb163f77d76c04cfb108adb1bcc737c-1719ae0341d552df-01
+      transfer-encoding:
+      - chunked
+      vary:
+      - Accept-Encoding
+    body:
+      type: text
+      content: |+
+        event: message_start
+        data: {"type":"message_start","message":{"model":"claude-opus-5-6","id":"msg_011CiFXCj3iV2N71cYded4tM","type":"message","role":"assistant","content":[],"container":null,"stop_reason":null,"stop_sequence":null,"stop_details":null,"usage":{"input_tokens":45,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0},"output_tokens":2,"service_tier":"standard","inference_geo":"global","speed":"standard"},"diagnostics":null}  }
+
+        event: content_block_start
+        data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}        }
+
+        event: ping
+        data: {"type": "ping"}
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":""}             }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":""}    }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"CAQSjwcKEAgkGAI4AUIIdGhpbmtpbmcSDIL4OBeuRQ//AnqSMBoM/RYwOf9OTCn463nyIjAg1mT6NkI3QFwIY5PoX8rpAb5C8ZE4ps3s/YT94+v97B7FbU0jX8E+tvHg5zHn32AqrAagLmIkJyuS6rxiv4sPWhYtnI5rSpywERaNI15Wi64BpT0OL1UYQHvzoHAu9GZWEbXJK9FY+LBQ/WRfdHmUa8iP+A3Ljy2w1jqiU9qfUCIGpy/+CUcS65+q74C2ddOXNKSEwWj1QOnvAAR4pQTFKJ3R5V+yB5XKAThaP5P/kR1RzuZhVcbZxJIj1tbjrHUYvtXYX7lUyLFd87Rqbx6XER5Vmfw4eEthalCt5n+AkkTez+L2jRfxwofxoEjRix7qD09OdsxvONSzVe8WFwcUcV+Uxa3+5oyz3ozaqtr34MGBdSDnBthfbOITrc9K3Pf1Qe8d+Td/VZZfCIXUrInQEsowQF+if0Jb8GTzjej3CbWFdMResflqRkVnd0CppW2S/zNapZN3HI/zDtahiWanucPzwUxdIfYSgEOm7ydZgd+u7LVJZAgfpkx44s0noccenv5RYsHV70cg0vyEooL0gOvvQGe9cWst8lFIiYLaFM03jOeHs/I4rlLraK6+q6bcRUveF9m11DOuRln8mZ7QtGsLWgY7jd9V9AM+ttU9THSRGhtozB8x2t6nnX2pfdteR/0MXRo9pZNKC6T70AVlV+xw25sFuHZzU7WYBTubgbGelk1oVAEtqLt/hbKYWN2IrYAM3L7te3mBvoHYsHgAB7TfarWpRTyeX6me5CNkyof0URusOAsWWlmdN1Ora8fXj7jt67aBQkeEfcfwfTG3405KDPZkj980N5g5hZLElCKOXvsDlFf7NK/5BEAAfsRqmU6MLJEHYS5rWUSIghykxM4KcGCEPqsBjlsbFhNngXB5Oecv1W1/W15NtBtv2ZlrCQq0oVACbt0xA1HFPkJIjC3J9R2tQLlcXQtyF2Bs17rNZVe5/2PsUYKE9wayfGG3bJ9ruNAnZE8ChYsG/NAV7IfQQZklOvIUjmM7faw751Rof9+j79ftCslvWqkcbGczLPf77ejlZ+nteGgIhRsjHnNXnWukc5C/ON/+HbSeEy+TNcJ8OTEyjG9w32/Bk3+OyNK7kf8jIC13Fwq8wMwqK6pW3TW+T5qGmBWIopYEgPHP5ZJxr5+yeU/S5jqy6RgB"}       }
+
+        event: content_block_stop
+        data: {"type":"content_block_stop","index":0    }
+
+        event: content_block_start
+        data: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}        }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"4817 ×"}     }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":" 2963 = 4817"}              }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":" × 3000 − "}       }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"4817 × 37"}            }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"\n\n- 4817 × 3"}     }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"000 = 14,451,"}              }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"000\n- 4817 ×"}        }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":" 37 = 144"}    }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":",510 + 33,719"}   }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":" = 178,229"}       }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"\n\n14,451,000 − "}              }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"178,229 = **14,"}             }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"272,771**"}               }
+
+        event: content_block_stop
+        data: {"type":"content_block_stop","index":1              }
+
+        event: message_delta
+        data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null,"stop_details":null,"container":null},"usage":{"input_tokens":45,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":262,"output_tokens_details":{"thinking_tokens":168}}}
+
+        event: message_stop
+        data: {"type":"message_stop"          }
+
+  recorded_at: 2026-12-21T20:43:13.375788+00:00

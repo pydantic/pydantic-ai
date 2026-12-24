@@ -69,6 +69,7 @@ from pydantic_ai.messages import (
     RealtimeSessionErrorEvent,
     SpeechPart,
     SpeechPartDelta,
+    StatePart,
     StructuredContent,
     SystemPromptPart,
     TextContent,
@@ -79,6 +80,7 @@ from pydantic_ai.messages import (
     ToolReturn,
     ToolReturnPart,
     UserPromptPart,
+    UserSource,
 )
 from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -5417,6 +5419,45 @@ async def test_append_voice_instructions_needs_a_voice_model_with_instructions_o
     assert supported.all_messages() == []
 
 
+async def test_send_context_input_requires_profile_support() -> None:
+    """`send(..., respond=False)` is gated on `supports_context_input` before calling the connection.
+
+    Unit test for the flag-off/flag-on session guard without relying on a provider-specific codec raise.
+    """
+    conn = FakeRealtimeConnection([])
+    unsupported = RealtimeSession(conn, _noop_runner, profile={**_profile(), 'supports_context_input': False})
+    with pytest.raises(UserError, match='does not support non-responding context'):
+        await unsupported.send('Background note.', respond=False)
+    with pytest.raises(UserError, match='does not support non-responding context'):
+        await unsupported.send(SystemPromptPart('Stay brief.'), respond=False)
+    with pytest.raises(UserError, match=r'does not support non-responding context.*`send\(\[\.\.\.\], respond=True\)`'):
+        await unsupported.send(['first', 'second'], respond=True)
+    with pytest.raises(UserError, match='does not support non-responding context'):
+        await unsupported.send(['first', 'second'], respond=False)
+    assert conn.sent == []
+    assert unsupported.all_messages() == []
+
+    # An audio-first sequence has no leading text context, so `respond=True` works even when `supports_context_input=False`.
+    audio = BinaryContent(data=b'\x00\x00', media_type='audio/pcm')
+    await unsupported.send([audio, 'second'], respond=True)
+    assert [type(item).__name__ for item in conn.sent] == ['BinaryAudio', 'str']
+
+    # With default `respond=None`, each sequence item keeps its normal turn-taking behavior (`respond=True`).
+    seq_conn = FakeRealtimeConnection([])
+    async with RealtimeSession(
+        seq_conn, _noop_runner, profile={**_profile(), 'supports_context_input': False}
+    ) as seq_session:
+        await seq_session.send(['first', 'second'])
+    assert seq_conn.sent == ['first', 'second']
+    assert len(seq_session.all_messages()) == 2
+
+    supported_conn = FakeRealtimeConnection([])
+    supported = RealtimeSession(supported_conn, _noop_runner, profile={**_profile(), 'supports_context_input': True})
+    await supported.send('Background note.', respond=False)
+    assert supported_conn.sent == [TextContext('Background note.')]
+    assert len(supported.all_messages()) == 1
+
+
 async def test_send_respond_sequence_can_lead_with_audio() -> None:
     """Non-last items are sent as context, so audio ahead of the text turn is fine with an explicit `respond`."""
     conn = FakeRealtimeConnection([])
@@ -7797,9 +7838,10 @@ async def test_grounding_streams_and_folds_native_tool_parts() -> None:
 
 
 async def test_grounded_history_hands_off_with_native_parts_intact() -> None:
-    # The native tool parts from a grounded voice turn survive the `all_messages()` → `agent.run` handoff:
-    # `Model.prepare_messages` passes `NativeToolCallPart`/`NativeToolReturnPart` through untouched (only
-    # the `SpeechPart`s are converted to the plain user-prompt / text shapes any model can consume).
+    # The native tool parts from a grounded voice turn survive the `all_messages()` → `agent.run` handoff: the
+    # session's history keeps `NativeToolCallPart`/`NativeToolReturnPart` as they are, and `Model.prepare_messages`
+    # sends them to a model that can't replay Gemini's, here a `FunctionModel`, as a function tool call and its return
+    # (the `SpeechPart`s become the plain user-prompt / text shapes any model takes).
     conn = FakeRealtimeConnection(
         [
             InputTranscript(text='weather in rome?', is_final=True),
@@ -7820,28 +7862,37 @@ async def test_grounded_history_hands_off_with_native_parts_intact() -> None:
     agent = Agent(FunctionModel(respond))
     await agent.run('and now?', message_history=session.all_messages())
 
+    assert [
+        type(part).__name__
+        for message in session.all_messages()
+        if isinstance(message, ModelResponse)
+        for part in message.parts
+    ] == ['NativeToolCallPart', 'NativeToolReturnPart', 'SpeechPart']
     assert received == snapshot(
         [
             ModelRequest(
                 parts=[UserPromptPart(content='weather in rome?', timestamp=IsDatetime())], timestamp=IsDatetime()
             ),
             ModelResponse(
+                parts=[ToolCallPart(tool_name='web_search', args={'queries': ['weather rome']}, tool_call_id='g1')],
+                usage=RequestUsage(cost=Decimal('0.0')),
+                model_name='gemini-live-2.5-flash',
+                timestamp=IsDatetime(),
+                finish_reason='stop',
+            ),
+            ModelRequest(
                 parts=[
-                    NativeToolCallPart(
+                    ToolReturnPart(
                         tool_name='web_search',
-                        args={'queries': ['weather rome']},
-                        tool_call_id='g1',
-                        provider_name='google',
-                    ),
-                    NativeToolReturnPart(
-                        tool_name='web_search',
-                        content=[{'domain': 'example.com', 'title': 'Example', 'uri': 'https://example.com'}],
+                        content='[{"title":"Example","url":"https://example.com"}]',
                         tool_call_id='g1',
                         timestamp=IsDatetime(),
-                        provider_name='google',
-                    ),
-                    TextPart(content='It is sunny in Rome'),
+                    )
                 ],
+                timestamp=IsDatetime(),
+            ),
+            ModelResponse(
+                parts=[TextPart(content='It is sunny in Rome')],
                 usage=RequestUsage(cost=Decimal('0.0')),
                 model_name='gemini-live-2.5-flash',
                 timestamp=IsDatetime(),
@@ -7878,7 +7929,8 @@ def _code_execution_parts() -> list[NativeToolCallPart | NativeToolReturnPart]:
 async def test_code_execution_history_hands_off_with_native_parts_intact() -> None:
     # A code-execution voice turn writes the `NativeToolCallPart`/`NativeToolReturnPart` pair into history
     # (ahead of the speech, like the classic `GoogleModel`), and those parts survive the `all_messages()`
-    # → `agent.run` handoff untouched by `Model.prepare_messages` — the same path grounding takes.
+    # → `agent.run` handoff, going as a function tool call to a model that can't replay Gemini's — the same path
+    # grounding takes.
     conn = FakeRealtimeConnection(
         [
             InputTranscript(text='what is 1 + 1?', is_final=True),
@@ -7899,28 +7951,37 @@ async def test_code_execution_history_hands_off_with_native_parts_intact() -> No
     agent = Agent(FunctionModel(respond))
     await agent.run('and 2 + 2?', message_history=session.all_messages())
 
+    assert [
+        type(part).__name__
+        for message in session.all_messages()
+        if isinstance(message, ModelResponse)
+        for part in message.parts
+    ] == ['NativeToolCallPart', 'NativeToolReturnPart', 'SpeechPart']
     assert received == snapshot(
         [
             ModelRequest(
                 parts=[UserPromptPart(content='what is 1 + 1?', timestamp=IsDatetime())], timestamp=IsDatetime()
             ),
             ModelResponse(
+                parts=[ToolCallPart(tool_name='code_execution', args={'code': 'print(1 + 1)'}, tool_call_id='c1')],
+                usage=RequestUsage(cost=Decimal('0.0')),
+                model_name='gemini-live-2.5-flash',
+                timestamp=IsDatetime(),
+                finish_reason='stop',
+            ),
+            ModelRequest(
                 parts=[
-                    NativeToolCallPart(
+                    ToolReturnPart(
                         tool_name='code_execution',
-                        args={'code': 'print(1 + 1)', 'language': 'PYTHON'},
-                        tool_call_id='c1',
-                        provider_name='google',
-                    ),
-                    NativeToolReturnPart(
-                        tool_name='code_execution',
-                        content={'outcome': 'OUTCOME_OK', 'output': '2\n'},
+                        content='{"output":"2\\n","outcome":"OUTCOME_OK"}',
                         tool_call_id='c1',
                         timestamp=IsDatetime(),
-                        provider_name='google',
-                    ),
-                    TextPart(content='The answer is 2.'),
+                    )
                 ],
+                timestamp=IsDatetime(),
+            ),
+            ModelResponse(
+                parts=[TextPart(content='The answer is 2.')],
                 usage=RequestUsage(cost=Decimal('0.0')),
                 model_name='gemini-live-2.5-flash',
                 timestamp=IsDatetime(),
@@ -8917,24 +8978,29 @@ async def test_session_enqueue_records_system_prompts_alone_as_system_prompts() 
 async def test_session_enqueue_before_prompt_is_delivered_as_append_delivers_it() -> None:
     """A session has no prompt request to place data in, so `'before_prompt'` content is its own turn, as with `'append'`.
 
-    The restriction to data capability parts holds here too.
+    The restriction to data capability parts and statements of state holds here too.
     """
-    conn = FakeRealtimeConnection([ResponseDone()])
+    conn = FakeRealtimeConnection([ResponseDone(), ResponseDone()])
     agent: Agent[None, str] = Agent()
     report = _LiveReportPart(content='found it', source=OperatorSource())
+    state = StatePart(key='mood', content='calm', source=UserSource())
 
     async with agent.realtime(FakeRealtimeModel(conn)).session() as session:
         with pytest.raises(UserError, match="placement='before_prompt'"):
             session.enqueue('plain text', placement='before_prompt')
         assert session.enqueue(report, placement='before_prompt') is not None
+        assert session.enqueue(state, placement='before_prompt') is not None
         _ = [event async for event in session]
 
     assert [item for item in conn.sent if isinstance(item, str)] == [
-        '<pyai:data kind="test_realtime.report">\nfound it\n</pyai:data>'
+        '<pyai:data kind="test_realtime.report">\nfound it\n</pyai:data>',
+        '<system>The accompanying <pyai:data kind="pydantic_ai.state" key="mood"> is the latest value of the `mood` '
+        "state, which replaces any earlier one. It's from the user: the application attached it on the user's behalf, "
+        "and the user didn't type it now.</system>\n\n"
+        '<pyai:data kind="pydantic_ai.state" key="mood">\ncalm\n</pyai:data>',
     ]
-    assert session.new_messages()[-1] == ModelRequest(
-        parts=[report], timestamp=IsDatetime(), conversation_id=IsStr(), run_id=IsStr()
-    )
+    requests = [message for message in session.new_messages() if isinstance(message, ModelRequest)]
+    assert [request.parts for request in requests[-2:]] == [[report], [state]]
 
 
 async def test_session_replays_a_system_prompt_sent_first_where_it_was_sent() -> None:
@@ -9018,6 +9084,85 @@ async def test_session_enqueue_empty_call_is_noop() -> None:
     agent: Agent[None, str] = Agent()
     async with agent.realtime(FakeRealtimeModel(FakeRealtimeConnection([]))).session() as session:
         assert session.enqueue() is None
+
+
+async def test_session_enqueue_failed_send_loses_only_its_own_message() -> None:
+    """A message leaves the queue only as its own send is attempted, so a failed send doesn't take the others along.
+
+    Not a VCR test: a recording can't make one send of a drain fail and leave the next to succeed.
+    """
+
+    class _FailsFirstSend(BlockingRealtimeConnection):
+        transport_errors = (ConnectionResetError,)
+        failed = False
+
+        async def send_input(self, content: RealtimeInput) -> None:
+            if not self.failed:
+                self.failed = True
+                raise ConnectionResetError('link dropped')
+            await super().send_input(content)
+
+    conn = _FailsFirstSend([])
+    agent: Agent[None, str] = Agent()
+    still_queued: list[str] = []
+
+    with pytest.raises(RealtimeError, match='failed while sending'):
+        async with agent.realtime(FakeRealtimeModel(conn)).session() as session:
+            enqueue_ids: dict[str, str] = {}
+            for text in ('one', 'two', 'three'):
+                enqueue_id = session.enqueue(text)
+                assert enqueue_id is not None
+                enqueue_ids[text] = enqueue_id
+            await _until(lambda: conn.failed)
+            # Let the other drains the enqueues started finish too.
+            await asyncio.gather(*session._background_tasks, return_exceptions=True)  # pyright: ignore[reportPrivateUsage]
+            still_queued = [text for text, enqueue_id in enqueue_ids.items() if session.dequeue(enqueue_id)]
+
+    sent = [item for item in conn.sent if isinstance(item, str)]
+    # The message whose send failed is gone; each of the others was delivered by a later drain or is still queued.
+    assert 'one' not in sent and 'one' not in still_queued
+    assert sorted(sent + still_queued) == ['three', 'two']
+
+
+async def test_session_enqueue_change_while_an_earlier_message_sends_is_respected() -> None:
+    """A drain skips a message dequeued, or given another priority, while an earlier one of its own was sending.
+
+    Not a VCR test: a recording can't hold a send open while the application changes the queue.
+    """
+
+    class _HoldsFirstSend(BlockingRealtimeConnection):
+        def __init__(self) -> None:
+            super().__init__([])
+            self.sending = asyncio.Event()
+            self.release = asyncio.Event()
+            self.senders: dict[str, object] = {}
+
+        async def send_input(self, content: RealtimeInput) -> None:
+            # Only the queued texts are sent here, each by the drain that took it.
+            self.senders[str(content)] = asyncio.current_task()
+            if not self.sending.is_set():
+                self.sending.set()
+                await self.release.wait()
+            await super().send_input(content)
+
+    conn = _HoldsFirstSend()
+    agent: Agent[None, str] = Agent()
+
+    async with agent.realtime(FakeRealtimeModel(conn)).session() as session:
+        enqueue_ids: dict[str, str] = {}
+        for text in ('one', 'two', 'three'):
+            enqueue_id = session.enqueue(text)
+            assert enqueue_id is not None
+            enqueue_ids[text] = enqueue_id
+        await _until(conn.sending.is_set)
+        assert session.dequeue(enqueue_ids['two'])
+        assert session.set_enqueue_priority(enqueue_ids['three'], 'when_idle')
+        conn.release.set()
+        await asyncio.gather(*session._background_tasks, return_exceptions=True)  # pyright: ignore[reportPrivateUsage]
+
+        # 'two' was dequeued, and 'three' went out later, from the `when_idle` drain its new priority started.
+        assert [item for item in conn.sent if isinstance(item, str)] == ['one', 'three']
+        assert conn.senders['three'] is not conn.senders['one']
 
 
 async def test_session_enqueue_after_close_raises() -> None:
@@ -9355,12 +9500,13 @@ async def test_tool_completion_drains_messages_deferred_until_usage_arrives(monk
         response_continues: bool,
         run_step: int,
         reserved_budget: bool,
-    ) -> tuple[ToolReturnPart, None, list[ModelRequestPart], list[str]]:
+    ) -> tuple[ToolReturnPart, None, list[ModelRequestPart], list[str], list[str]]:
         del validation_done, execution_prerequisites, response_usage_follows, response_continues
         del run_step, reserved_budget
         return (
             ToolReturnPart(tool_name=call_part.tool_name, content='done', tool_call_id=call_part.tool_call_id),
             None,
+            [],
             [],
             [],
         )
@@ -9418,12 +9564,13 @@ async def test_deferred_asap_drain_failure_after_tool_is_forwarded(
         response_continues: bool,
         run_step: int,
         reserved_budget: bool,
-    ) -> tuple[ToolReturnPart, None, list[ModelRequestPart], list[str]]:
+    ) -> tuple[ToolReturnPart, None, list[ModelRequestPart], list[str], list[str]]:
         del validation_done, execution_prerequisites, response_usage_follows, response_continues
         del run_step, reserved_budget
         return (
             ToolReturnPart(tool_name=call_part.tool_name, content='done', tool_call_id=call_part.tool_call_id),
             None,
+            [],
             [],
             [],
         )
@@ -9735,6 +9882,73 @@ async def test_agent_realtime_session_denied_tool_returns_denial_message() -> No
     assert 'denied' in str(result.part.content).lower()
 
 
+async def test_agent_realtime_session_approved_tool_that_raises_records_who_approved_it() -> None:
+    """The failed return of an approved call that raised names its approver, as a successful one does.
+
+    Not a VCR test: who answered a call is session-side bookkeeping on the recorded return, which no provider exchange
+    shows.
+    """
+    agent: Agent[None, str] = Agent()
+
+    @agent.tool_plain(requires_approval=True)
+    def pay() -> str:
+        raise ValueError('boom')
+
+    def approve(ctx: RunContext[Any], requests: DeferredToolRequests) -> DeferredToolResults:
+        ids = [call.tool_call_id for call in requests.approvals]
+        return DeferredToolResults(approvals=dict.fromkeys(ids, True), answered_by=dict.fromkeys(ids, 'alice'))
+
+    conn = FakeRealtimeConnection([ToolCall(tool_call_id='tc', tool_name='pay', args='{}'), ResponseDone()])
+    history: list[ModelMessage] = []
+    with pytest.raises(ValueError, match='boom'):
+        async with agent.realtime(
+            FakeRealtimeModel(conn), capabilities=[HandleDeferredToolCalls(handler=approve)]
+        ).session() as session:
+            try:
+                _ = [e async for e in session]
+            finally:
+                history = session.all_messages()
+
+    returns = [part for message in history for part in message.parts if isinstance(part, ToolReturnPart)]
+    assert [(part.outcome, part.answered_by) for part in returns] == [('failed', 'alice')]
+
+
+async def test_agent_realtime_session_approved_tool_cut_off_records_who_approved_it() -> None:
+    """The interrupted return of an approved call the provider cancelled while it ran names its approver.
+
+    Not a VCR test: who answered a call is session-side bookkeeping on the recorded return, which no provider exchange
+    shows.
+    """
+    agent: Agent[None, str] = Agent()
+    started = asyncio.Event()
+
+    @agent.tool_plain(requires_approval=True)
+    async def pay() -> str:
+        started.set()
+        await asyncio.Event().wait()
+        return 'never'  # pragma: no cover
+
+    def approve(ctx: RunContext[Any], requests: DeferredToolRequests) -> DeferredToolResults:
+        ids = [call.tool_call_id for call in requests.approvals]
+        return DeferredToolResults(approvals=dict.fromkeys(ids, True), answered_by=dict.fromkeys(ids, 'alice'))
+
+    class _CancelsOnceStarted(FakeRealtimeConnection):
+        async def codec_events(self) -> AsyncIterator[RealtimeCodecEvent]:
+            yield ToolCall(tool_call_id='tc', tool_name='pay', args='{}')
+            await started.wait()
+            yield ToolCallCancelled(tool_call_ids=['tc'])
+
+    conn = _CancelsOnceStarted([])
+    async with agent.realtime(
+        FakeRealtimeModel(conn), capabilities=[HandleDeferredToolCalls(handler=approve)]
+    ).session() as session:
+        _ = [e async for e in session]
+        history = session.all_messages()
+
+    returns = [part for message in history for part in message.parts if isinstance(part, ToolReturnPart)]
+    assert [(part.outcome, part.answered_by) for part in returns] == [('interrupted', 'alice')]
+
+
 async def test_agent_realtime_session_shows_a_token_handler_wait() -> None:
     """A session waiting on a token handler's answer yields the wait's start and end, as a streamed run does."""
     agent = Agent()
@@ -9999,6 +10213,181 @@ async def test_executed_call_still_consumes_the_tool_call_limit() -> None:
     # Refused before anything of it streams. (The response that made it ended in the same frame, so it is
     # recorded, and the call gets the interrupted return a call that never ran gets.)
     assert events == []
+
+
+async def test_inline_approved_calls_count_against_the_tool_call_limit() -> None:
+    """Calls a handler approves inline count toward `tool_calls_limit`, as they do in a standard run.
+
+    The first approved call runs; the ones approved once it has settled never reach the tool body, get an interrupted
+    return, and the limit is raised once.
+
+    Not a VCR test: the limit is enforced session-side before an approved call runs, with no provider exchange of its
+    own, and the handler has to hold its approvals until the first call settled, which a recording can't arrange.
+    """
+    executed: list[str] = []
+    agent: Agent[None, str] = Agent(deps_type=type(None))
+
+    @agent.tool_plain(requires_approval=True)
+    async def transfer_funds() -> str:
+        executed.append('ran')
+        return 'transferred'
+
+    first_settled = anyio.Event()
+
+    async def approve_after_the_first(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
+        if any(call.tool_call_id != 'tc1' for call in requests.approvals):
+            await first_settled.wait()
+        return DeferredToolResults(approvals={call.tool_call_id: True for call in requests.approvals})
+
+    conn = FakeRealtimeConnection(
+        [
+            ToolCall(tool_call_id='tc1', tool_name='transfer_funds', args='{}'),
+            ToolCall(tool_call_id='tc2', tool_name='transfer_funds', args='{}'),
+            ToolCall(tool_call_id='tc3', tool_name='transfer_funds', args='{}'),
+            ResponseDone(),
+        ]
+    )
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        # Exits cleanly: the limit is raised once, from iteration, not again as the session closes.
+        async with agent.realtime(
+            FakeRealtimeModel(conn),
+            usage_limits=UsageLimits(tool_calls_limit=1),
+            capabilities=[HandleDeferredToolCalls(handler=approve_after_the_first)],
+        ).session() as session:
+            with pytest.raises(UsageLimitExceeded, match='tool_calls_limit'):
+                async for event in session:
+                    if isinstance(event, FunctionToolResultEvent) and event.part.tool_call_id == 'tc1':
+                        # The first call ran and counts, so the calls approved from here are past the limit.
+                        first_settled.set()
+
+    assert executed == ['ran']
+    assert session.usage.tool_calls == 1
+    returns = {
+        part.tool_call_id: part.outcome
+        for message in session.all_messages()
+        for part in message.parts
+        if isinstance(part, ToolReturnPart)
+    }
+    assert returns == {'tc1': 'success', 'tc2': 'interrupted', 'tc3': 'interrupted'}
+
+
+async def test_denied_calls_leave_the_tool_call_limit_to_approved_ones() -> None:
+    """Calls a handler denies don't count toward `tool_calls_limit`, so an approved call after them still fits under it.
+
+    Not a VCR test: the limit is enforced session-side before an approved call runs, with no provider exchange of its
+    own to record.
+    """
+    agent, executed = _approval_agent()
+
+    def approve_only_the_last(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
+        return DeferredToolResults(
+            approvals={call.tool_call_id: call.tool_call_id == 'tc3' for call in requests.approvals}
+        )
+
+    conn = FakeRealtimeConnection(
+        [
+            ToolCall(tool_call_id='tc1', tool_name='transfer_funds', args='{}'),
+            ToolCall(tool_call_id='tc2', tool_name='transfer_funds', args='{}'),
+            ToolCall(tool_call_id='tc3', tool_name='transfer_funds', args='{}'),
+            ResponseDone(),
+        ]
+    )
+    async with agent.realtime(
+        FakeRealtimeModel(conn),
+        usage_limits=UsageLimits(tool_calls_limit=1),
+        capabilities=[HandleDeferredToolCalls(handler=approve_only_the_last)],
+    ).session() as session:
+        _ = [e async for e in session]
+
+    assert executed == ['ran']
+    assert session.usage.tool_calls == 1
+    returns = {
+        part.tool_call_id: part.outcome
+        for message in session.all_messages()
+        for part in message.parts
+        if isinstance(part, ToolReturnPart)
+    }
+    assert returns == {'tc1': 'denied', 'tc2': 'denied', 'tc3': 'success'}
+
+
+async def test_an_approved_call_releases_its_budget_when_it_settles() -> None:
+    """The `tool_calls_limit` budget an inline-approved call reserves is released once it settles.
+
+    So a later approved call still fits under the limit, rather than being charged for one that already ran.
+
+    Not a VCR test: the limit is enforced session-side before an approved call runs, with no provider exchange of its
+    own, and the handler has to hold the second approval until the first call settled, which a recording can't arrange.
+    """
+    executed: list[str] = []
+    agent: Agent[None, str] = Agent(deps_type=type(None))
+
+    @agent.tool_plain(requires_approval=True)
+    async def transfer_funds() -> str:
+        executed.append('ran')
+        return 'transferred'
+
+    first_settled = anyio.Event()
+
+    async def approve_after_the_first(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
+        if any(call.tool_call_id != 'tc1' for call in requests.approvals):
+            await first_settled.wait()
+        return DeferredToolResults(approvals={call.tool_call_id: True for call in requests.approvals})
+
+    conn = FakeRealtimeConnection(
+        [
+            ToolCall(tool_call_id='tc1', tool_name='transfer_funds', args='{}'),
+            ToolCall(tool_call_id='tc2', tool_name='transfer_funds', args='{}'),
+            ResponseDone(),
+        ]
+    )
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        async with agent.realtime(
+            FakeRealtimeModel(conn),
+            usage_limits=UsageLimits(tool_calls_limit=2),
+            capabilities=[HandleDeferredToolCalls(handler=approve_after_the_first)],
+        ).session() as session:
+            async for event in session:
+                if isinstance(event, FunctionToolResultEvent) and event.part.tool_call_id == 'tc1':
+                    first_settled.set()
+
+    assert executed == ['ran', 'ran']
+    assert session.usage.tool_calls == 2
+
+
+async def test_approved_call_that_raised_for_approval_is_counted_once() -> None:
+    """Approving a call that raised `ApprovalRequired` doesn't charge it against `tool_calls_limit` a second time.
+
+    Unlike a `requires_approval=True` call, it holds its budget from dispatch, as an ordinary call does.
+
+    Not a VCR test: the limit is enforced session-side before an approved call runs, with no provider exchange of its
+    own to record.
+    """
+    executed: list[str] = []
+    agent: Agent[None, str] = Agent(deps_type=type(None))
+
+    @agent.tool
+    def transfer_funds(ctx: RunContext[None]) -> str:
+        if not ctx.tool_call_approved:
+            raise ApprovalRequired()
+        executed.append('ran')
+        return 'transferred'
+
+    def approve(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
+        return DeferredToolResults(approvals={call.tool_call_id: True for call in requests.approvals})
+
+    conn = FakeRealtimeConnection([ToolCall(tool_call_id='tc', tool_name='transfer_funds', args='{}'), ResponseDone()])
+    async with agent.realtime(
+        FakeRealtimeModel(conn),
+        usage_limits=UsageLimits(tool_calls_limit=1),
+        capabilities=[HandleDeferredToolCalls(handler=approve)],
+    ).session() as session:
+        events = [e async for e in session]
+
+    assert executed == ['ran']
+    assert session.usage.tool_calls == 1
+    result = next(e for e in events if isinstance(e, FunctionToolResultEvent))
+    assert isinstance(result.part, ToolReturnPart)
+    assert result.part.outcome == 'success'
 
 
 async def test_tools_from_one_response_share_a_run_step() -> None:
@@ -13166,17 +13555,14 @@ async def test_wait_for_reply_returns_when_a_tool_result_trips_the_request_limit
     async def runner(name: str, args: dict[str, Any], call_id: str) -> str:
         return 'done'
 
-    session = RealtimeSession(
-        BlockingRealtimeConnection(
-            [
-                ToolCall(tool_call_id='c1', tool_name='noop', args='{}', response_usage_follows=True),
-                SessionUsage(usage=RequestUsage(input_tokens=1), finish_reason='tool_call'),
-            ],
-            after_input=True,
-        ),
-        runner,
-        usage_limits=UsageLimits(request_limit=1),
+    conn = BlockingRealtimeConnection(
+        [
+            ToolCall(tool_call_id='c1', tool_name='noop', args='{}', response_usage_follows=True),
+            SessionUsage(usage=RequestUsage(input_tokens=1), finish_reason='tool_call'),
+        ],
+        after_input=True,
     )
+    session = RealtimeSession(conn, runner, usage_limits=UsageLimits(request_limit=1))
     with pytest.raises(UsageLimitExceeded):
         async with session:
             await session.send('Go.')
@@ -13184,8 +13570,55 @@ async def test_wait_for_reply_returns_when_a_tool_result_trips_the_request_limit
             with anyio.fail_after(_LIVENESS_TIMEOUT):
                 await session.wait_for_reply()
             await events
+    # The tool returned, so history records what it returned, as a standard run does, and no failure is sent for it.
     returns = [part for message in session.all_messages() for part in message.parts if isinstance(part, ToolReturnPart)]
-    assert [part.outcome for part in returns] == ['failed']
+    assert [(part.content, part.outcome) for part in returns] == [('done', 'success')]
+    assert not any(isinstance(item, ToolResult) for item in conn.sent)
+
+
+async def test_a_tool_result_lost_to_a_dropped_link_is_recorded_as_returned() -> None:
+    """A tool that returned isn't recorded as failed because the link dropped as its result went out."""
+
+    agent: Agent[None, str] = Agent()
+
+    @agent.tool_plain
+    def charge_card() -> str:
+        return 'charged, receipt 123'
+
+    class _DropsOnResult(BlockingRealtimeConnection):
+        transport_errors = (ConnectionResetError,)
+
+        def __init__(self, events: list[RealtimeCodecEvent]) -> None:
+            super().__init__(events)
+            self.unanswered: list[str] = []
+
+        async def send_input(self, content: RealtimeInput) -> None:
+            # The tool's result is the only input this session sends.
+            await super().send_input(content)
+            raise ConnectionResetError('link dropped')
+
+        def _tool_call_unanswered(self, tool_call_id: str) -> None:
+            self.unanswered.append(tool_call_id)
+
+    conn = _DropsOnResult([ToolCall(tool_call_id='c1', tool_name='charge_card', args='{}'), ResponseDone()])
+    history: list[ModelMessage] = []
+    events: list[RealtimeEvent] = []
+    with pytest.raises(RealtimeError, match='failed while sending'):
+        async with agent.realtime(FakeRealtimeModel(conn)).session() as session:
+            try:
+                async for event in session:
+                    events.append(event)
+            finally:
+                history = session.all_messages()
+    returns = [part for message in history for part in message.parts if isinstance(part, ToolReturnPart)]
+    assert [(part.content, part.outcome) for part in returns] == [('charged, receipt 123', 'success')]
+    # The application gets the result event, as for any return, before the error.
+    assert [event.part for event in events if isinstance(event, FunctionToolResultEvent)] == returns
+    # Only the tool's own result was tried: no failure was sent after it.
+    assert [item for item in conn.sent if isinstance(item, ToolResult)] == [
+        ToolResult(tool_call_id='c1', output='charged, receipt 123')
+    ]
+    assert conn.unanswered == ['c1']
 
 
 # --- context window ----------------------------------------------------------------------------

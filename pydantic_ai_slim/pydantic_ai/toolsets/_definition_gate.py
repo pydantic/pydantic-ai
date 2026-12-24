@@ -20,11 +20,13 @@ import sys
 from collections.abc import Awaitable, Callable, Iterable
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any, Final, Generic, NotRequired
+from typing import TYPE_CHECKING, Any, Final, Generic, NotRequired, cast
 
 from pydantic_core import PydanticCustomError, SchemaValidator, core_schema
 from typing_extensions import TypedDict
 
+from .._deferred_capabilities import context_code_unloaded_capability_ids
+from .._instructions import lowered_block_id
 from .._json_schema_validation import json_schema_validator
 from .._run_context import AgentDepsT, RunContext
 from .._usage_reservations import ToolCallReservation, reserved_tool_calls
@@ -40,6 +42,7 @@ from ..messages import (
     Authority,
     InstructionPart,
     ToolCallPart,
+    ToolReturn,
     ToolReturnPart,
     _lower_authority,  # pyright: ignore[reportPrivateUsage]
 )
@@ -91,6 +94,21 @@ def _gets_gate(tool_def: ToolDefinition) -> bool:
     return tool_def.description_authority != 'operator' and tool_def.unless_native is None
 
 
+def _kept_after_code_unload(tool_def: ToolDefinition, ctx: RunContext[Any]) -> bool:
+    """Whether `tool_def` is a revealed tool of a capability the application unloaded, which stays offered.
+
+    Its definition stays in what the model is given, so the cached prefix holds, and calls to it are refused: an
+    operator definition stays revealed (`_revealed_tool_names`), and a gated one keeps its gate tool, through which a
+    call is refused as a call to an operator definition is. The load revealed the gate
+    tool's name, not the tool's (see `visible_tool_names`), so that's the reveal it stays offered on. It isn't in its
+    group's catalog (`GateGroup.catalogued`): its capability's `prepare_tools` no longer runs, so its definition here
+    is the toolset's own, which may show what that hook hid or redacted.
+    """
+    if tool_def.capability_id not in context_code_unloaded_capability_ids(ctx):
+        return False
+    return any(name in ctx.discovered_tool_names for name in visible_tool_names([tool_def], ctx))
+
+
 def _gate_tool_def(name: str, wording: GateWording) -> ToolDefinition:
     return ToolDefinition(
         name=name,
@@ -130,6 +148,8 @@ class GateGroup(Generic[AgentDepsT]):
     """The capability the tools belong to, whose block carries the catalog, if they are a capability's."""
     tools: dict[str, ToolsetTool[AgentDepsT]]
     """The tools as a native call would find them: after every wrapper toolset and `prepare_tools` has run."""
+    catalogued: set[str] = field(default_factory=set[str])
+    """The names of the tools its catalog lists: the available ones, not those kept only so a call is refused."""
 
     @property
     def name(self) -> str:
@@ -143,6 +163,20 @@ class GateGroup(Generic[AgentDepsT]):
     @property
     def wording(self) -> GateWording:
         return _wording(self.owner)
+
+    @property
+    def capability_id(self) -> str | None:
+        """The capability the gate tool belongs to: the one its tools share, else none.
+
+        Capabilities of one class without an `id` share a gate, as can one whose toolset's `id` is another's `id`, so
+        the tool belongs to none of them, and the content each tool returns is held to its own capability's authority.
+        """
+        return None if self.shared else next(iter(self.tools.values())).tool_def.capability_id
+
+    @property
+    def shared(self) -> bool:
+        """Whether the tools come from more than one capability, or from a capability and a toolset of no capability."""
+        return len({tool.tool_def.capability_id for tool in self.tools.values()}) > 1
 
     def parse_call(self, tool_args: dict[str, Any]) -> tuple[str, dict[str, Any]]:
         """The tool a gate call names and its arguments, checked the same way before approval and at dispatch."""
@@ -162,7 +196,10 @@ class GateGroup(Generic[AgentDepsT]):
             raise ModelRetry(f'`args_json` is not valid JSON: {e}') from e
         if not is_str_dict(arguments):
             raise ModelRetry('`args_json` must encode a JSON object.')
-        _check_server_schema(tool_name, self.tools[tool_name], arguments)
+        if tool_name in self.catalogued:
+            # A tool kept only after a code unload has its toolset's own schema, which `prepare_tools` may have
+            # redacted: the nested manager refuses the call before anything checks the arguments against it.
+            _check_server_schema(tool_name, self.tools[tool_name], arguments)
         return tool_name, arguments
 
 
@@ -191,22 +228,30 @@ class DefinitionGate(WrapperToolset[AgentDepsT]):
     ) -> dict[str, GateGroup[AgentDepsT]]:
         """The tools below `'operator'` among `tools`, grouped, by the name of the gate tool that offers each group."""
         below: dict[str, dict[str, ToolsetTool[AgentDepsT]]] = {}
+        owners: dict[str, AbstractCapability[AgentDepsT] | None] = {}
+        catalogued: dict[str, set[str]] = {}
         for name, tool in tools.items():
             # A tool not offered yet (deferred, and not loaded or discovered) isn't in any catalog or gate: its
             # definition is hidden, and revealing it brings it in here.
-            if not _gets_gate(tool.tool_def) or not ctx.is_tool_available(tool.tool_def):
+            if not _gets_gate(tool.tool_def):
                 continue
-            namespace = tool.tool_def.capability_id or tool.tool_def.toolset_id
+            available = ctx.is_tool_available(tool.tool_def)
+            if not (available or _kept_after_code_unload(tool.tool_def, ctx)):
+                continue
+            namespace, owner = _namespace(tool.tool_def, ctx)
             if namespace is None:
                 raise UserError(
                     f'The tool {name!r} has a definition written below {tool.tool_def.description_authority!r} '
-                    'authority, which is offered through one gate tool named for its capability or toolset, but it '
-                    'has neither. Pass an `id` to the toolset or the capability.'
+                    "authority, which is offered through one gate tool named for its capability's or toolset's `id`, "
+                    'but neither has one. Pass an `id` to the toolset or the capability.'
                 )
             below.setdefault(namespace, {})[name] = tool
+            owners.setdefault(namespace, owner)
+            if available:
+                catalogued.setdefault(namespace, set()).add(name)
         groups: dict[str, GateGroup[AgentDepsT]] = {}
         for namespace, gated in below.items():
-            group = GateGroup(namespace, ctx.capabilities.get(namespace), gated)
+            group = GateGroup(namespace, owners[namespace], gated, catalogued.get(namespace, set()))
             tool_name = group.tool_name
             if tool_name in groups:
                 raise UserError(
@@ -236,7 +281,6 @@ class DefinitionGate(WrapperToolset[AgentDepsT]):
         offered = {name: tool for name, tool in kept.items() if tool.tool_def.description_authority == 'operator'}
         for tool_name, group in self._groups.items():
             gated = group.tools
-            first = next(iter(gated.values()))
             offered[tool_name] = ToolsetTool(
                 toolset=self,
                 tool_def=replace(
@@ -244,7 +288,7 @@ class DefinitionGate(WrapperToolset[AgentDepsT]):
                     sequential=any(t.tool_def.sequential for t in gated.values()),
                     ui_visibility=_gate_ui_visibility(gated.values()),
                     # As owned and hidden as the tools it calls: a capability's gate tool comes with the capability.
-                    capability_id=first.tool_def.capability_id,
+                    capability_id=group.capability_id,
                 ),
                 # Each real call also counts against its own tool's budget, so the largest leaves each tool's to decide.
                 max_retries=max(t.max_retries for t in gated.values()),
@@ -261,7 +305,8 @@ class DefinitionGate(WrapperToolset[AgentDepsT]):
         descriptions and input schemas from it, and not from tool definitions. As the step's tool collection found
         them: every caller reads them from the toolset of a `ToolManager` prepared for `ctx`'s step, which collected
         them. Reading before collection raises even under `python -O`: the previous step may have gated different
-        tools or none at all.
+        tools or none at all. A group with no tool in its catalog, as when its capability was unloaded from code, has
+        none, so the block that stated it is withdrawn.
         """
         if self._groups_step != ctx.run_step:
             raise RuntimeError(
@@ -270,7 +315,7 @@ class DefinitionGate(WrapperToolset[AgentDepsT]):
             )
         if not self._groups:
             return []
-        return [(group, *_catalog_of(group)) for group in self._groups.values()]
+        return [(group, *_catalog_of(group)) for group in self._groups.values() if group.catalogued]
 
     @property
     def tool_name_conflict_hint(self) -> str:
@@ -364,7 +409,26 @@ class DefinitionGate(WrapperToolset[AgentDepsT]):
             raise ToolFailed(exc.tool_failed.model_response_str(wrap_if_error=False)) from exc
         if isinstance(result, ToolDenied):
             raise ToolFailed(result.message)
+        return _owned_by_called_tool(result, group, tool_name)
+
+
+def _owned_by_called_tool(result: Any, group: GateGroup[Any], tool_name: str) -> Any:
+    """`result`, with its `ToolReturn.content` held to the called tool's capability when the gate tool has none.
+
+    A gate shared by several capabilities belongs to none of them (see `GateGroup.capability_id`), so the content is
+    kept as that of a tool the gate tool called, as `run_code` keeps its calls', and held to its own capability's
+    authority rather than to another's.
+    """
+    from .._tool_execution import NestedCallContent, NestedCallSegment
+
+    if not isinstance(result, ToolReturn):
         return result
+    tool_return = cast(ToolReturn[Any], result)
+    if not (content := tool_return.content) or not group.shared:
+        return tool_return
+    capability_id = group.tools[tool_name].tool_def.capability_id
+    segment = NestedCallSegment(capability_id=capability_id, content=content)
+    return replace(tool_return, content=NestedCallContent([segment]))
 
 
 def _check_server_schema(name: str, tool: ToolsetTool[Any], arguments: dict[str, Any]) -> None:
@@ -438,9 +502,10 @@ def _reserve_inner_call(ctx: RunContext[Any], call: ToolCallPart) -> ToolCallRes
     """Check `tool_calls_limit` for the gated call `call` before it runs, and reserve it until it's counted.
 
     The gated call and the gate call each count once they succeed, as `run_code` and the calls its code makes do.
-    The gate call is already reserved with the rest of its batch, so the check adds the gated call to every call
-    that's counted or reserved against the run's usage. The reservation keeps gate calls started together, and runs
-    sharing the usage, from all passing it, without changing the usage the run reports.
+    The batch's check counted both, so a batch that can't run them is refused before any of its calls runs, but only
+    the gate call is reserved with the rest of its batch. So the check adds the gated call to every call that's
+    counted or reserved against the run's usage, which runs sharing it can have added to since. The reservation keeps
+    those runs from all passing it, without changing the usage the run reports.
 
     Raises:
         UsageLimitExceeded: the gated call would exceed `tool_calls_limit`.
@@ -457,19 +522,38 @@ def _reserve_inner_call(ctx: RunContext[Any], call: ToolCallPart) -> ToolCallRes
 
 def _catalog_of(group: GateGroup[Any]) -> tuple[InstructionPart, Authority]:
     authority: Authority = 'user'
-    for tool in group.tools.values():
-        authority = _lower_authority(authority, tool.tool_def.description_authority)
+    for name in group.catalogued:
+        authority = _lower_authority(authority, group.tools[name].tool_def.description_authority)
     # The gate tool's name lets the model match this catalog to its gate; the namespace is data here, never in a
     # definition. Sorted by name, so a server that lists the same tools in another order doesn't restate its catalog.
     catalog = json.dumps(
         {
             'gate_tool': group.tool_name,
             group.wording.catalog_key: group.name,
-            'tools': [_catalog_entry(group.tools[name].tool_def) for name in sorted(group.tools)],
+            'tools': [_catalog_entry(group.tools[name].tool_def) for name in sorted(group.catalogued)],
         },
         ensure_ascii=False,
     )
     return InstructionPart(content=catalog, dynamic=True, name='tool_catalog'), authority
+
+
+def _namespace(
+    tool_def: ToolDefinition, ctx: RunContext[AgentDepsT]
+) -> tuple[str | None, AbstractCapability[AgentDepsT] | None]:
+    """What names the gate tool that offers `tool_def`, and the capability it belongs to, if any.
+
+    The capability's `id`, else the toolset's. A capability without an `id` is registered under a key the run makes up,
+    which differs every run, so it can't name a gate tool, whose name and catalog have to come out the same on a
+    restart: the toolset's `id` names it instead, else the key its lowered instructions are stated under, its class's
+    name, which capabilities of one class without an `id` share, as they share that block. The capability still owns
+    the tools.
+    """
+    capability_id = tool_def.capability_id
+    capability = ctx.capabilities.get(capability_id) if capability_id is not None else None
+    if capability is not None and capability.id is None:
+        return tool_def.toolset_id or lowered_block_id(capability), capability
+    namespace = capability_id or tool_def.toolset_id
+    return namespace, ctx.capabilities.get(namespace) if namespace is not None else None
 
 
 def _wording(owner: AbstractCapability[Any] | None) -> GateWording:
@@ -518,6 +602,23 @@ async def unloaded_gate_names(toolset: AbstractToolset[AgentDepsT], ctx: RunCont
     return names
 
 
+def reject_realtime_gates(names: Iterable[str]) -> None:
+    """Raise for the gates named `names`, whose tools a realtime session can't offer, if there are any.
+
+    A session has no channel for a gate's catalog, which must never reach it as instructions, so the gate tool would go
+    out without the catalog that says which tools it calls. Checked when the session opens and when `load_capability`
+    loads a capability during one.
+    """
+    # TODO(#14458): send the catalogs to a realtime session as framed data, and offer the gate tools.
+    if namespaces := ', '.join(repr(name) for name in names):
+        raise UserError(
+            f'The tools of {namespaces} have definitions written below operator authority, which a realtime session '
+            "can't offer: a standard run states their catalog as framed data in the message history, which a session "
+            'has no channel for yet. Use an agent without them for realtime sessions. '
+            'See https://github.com/pydantic/pydantic-ai/issues/14458.'
+        )
+
+
 def visible_tool_names(tool_defs: Iterable[ToolDefinition], ctx: RunContext[Any]) -> list[str]:
     """The names the model sees for `tool_defs`: a definition that gets a gate is its gate tool's, once per gate.
 
@@ -530,8 +631,9 @@ def visible_tool_names(tool_defs: Iterable[ToolDefinition], ctx: RunContext[Any]
     visible: dict[str, None] = {}
     for tool_def in tool_defs:
         name = tool_def.name
-        if _gets_gate(tool_def) and (namespace := tool_def.capability_id or tool_def.toolset_id):
-            wording = _wording(ctx.capabilities.get(namespace))
+        namespace, owner = _namespace(tool_def, ctx) if _gets_gate(tool_def) else (None, None)
+        if namespace is not None:
+            wording = _wording(owner)
             name = gate_tool_name(wording.namespace or namespace, wording)
         elif tool_def.description_authority != 'operator':
             # Offered neither as it is nor through a gate: a local fallback, or a tool with no namespace to name a

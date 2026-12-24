@@ -7,7 +7,8 @@ replayed from the calls (see `_before`), with the file's last commit as the star
 calls cannot give. In Git, they also list, without a diff, the files changed otherwise since the
 scope began, such as by a shell command (see `_other_changes`). `Uncommitted` and `Branch vs base`
 run Git in the session's workspace; `Uncommitted` lists untracked files as added, as `git status`
-does. The payloads are mirrored by `web-ui/src/protocol.ts`.
+does. Every scope ignores `assume-unchanged` and present `skip-worktree` bits (see `temp_index`).
+The payloads are mirrored by `web-ui/src/protocol.ts`.
 """
 
 import difflib
@@ -218,9 +219,18 @@ async def _other_changes(workspace: Path, since: datetime, called: set[str]) -> 
     except (GitError, OSError):
         return []
     try:
-        listing = await git(
-            workspace, 'diff', '--name-status', '-z', '--no-renames', '--relative', 'HEAD', timeout=GIT_TIMEOUT
-        )
+        async with temp_index(workspace, clear_flags=True, timeout=GIT_TIMEOUT) as index:
+            listing = await git(
+                workspace,
+                'diff',
+                '--name-status',
+                '-z',
+                '--no-renames',
+                '--relative',
+                'HEAD',
+                index=index,
+                timeout=GIT_TIMEOUT,
+            )
     except GitError:
         # No commits yet.
         listing = ''
@@ -444,12 +454,14 @@ async def _git_changes(workspace: Path, *, scope: Literal['uncommitted', 'branch
                 return Changes(scope=scope, note='No base branch found: neither origin/HEAD nor main or master.')
             base, base_commit = resolved
             against = (await git(workspace, 'merge-base', 'HEAD', base_commit, timeout=GIT_TIMEOUT)).strip()
-            result = await diff_against(workspace, against, diffs=diffs, max_files=MAX_FILES, timeout=GIT_TIMEOUT)
         else:
-            async with temp_index(workspace, intent_to_add=True, timeout=GIT_TIMEOUT) as index:
-                result = await diff_against(
-                    workspace, 'HEAD', index=index, diffs=diffs, max_files=MAX_FILES, timeout=GIT_TIMEOUT
-                )
+            against = 'HEAD'
+        async with temp_index(
+            workspace, intent_to_add=scope == 'uncommitted', clear_flags=True, timeout=GIT_TIMEOUT
+        ) as index:
+            result = await diff_against(
+                workspace, against, index=index, diffs=diffs, max_files=MAX_FILES, timeout=GIT_TIMEOUT
+            )
     except GitError as exc:
         return Changes(scope=scope, base=base, note=f'Git could not compare: {exc}')
     return Changes(

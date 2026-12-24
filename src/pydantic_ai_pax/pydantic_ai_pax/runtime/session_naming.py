@@ -13,10 +13,17 @@ import anyio
 from pydantic import BaseModel, Field, ValidationInfo, field_validator
 
 from pydantic_ai import Agent, ModelRequestContext, RunContext
-from pydantic_ai._history_data import render_relabeled_history_as_data
+from pydantic_ai._history_data import render_relabeled_history_as_data, rendered_history_exceeds
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.framing import neutralize_tags, register_tag, second_model_prompt
-from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, UserPromptPart
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelRequestPart,
+    ModelResponse,
+    ModelResponsePart,
+    TextPart,
+    UserPromptPart,
+)
 from pydantic_ai.models import Model
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness.compaction._shared import HARNESS_HISTORY_NOTE, describe_harness_data
@@ -27,6 +34,14 @@ from pydantic_ai_pax.runtime.strict_schemas import NON_STRICT_SCHEMAS
 
 _NAMING_ENTRY = register_tag('naming_entry')
 """The tag of each message in the conversation a session namer is shown."""
+
+
+def _naming_include(part: ModelRequestPart | ModelResponsePart) -> bool:
+    """Whether `part` is shown to a session namer: the user's prompts and the assistant's text, nothing else.
+
+    One predicate for the render and the measure, so the two cannot drift apart as the filter changes.
+    """
+    return isinstance(part, UserPromptPart | TextPart)
 
 
 def _naming_transcript(
@@ -43,8 +58,19 @@ def _naming_transcript(
         tag=_NAMING_ENTRY,
         max_chars=max_chars,
         keep=keep,
-        include=lambda part: isinstance(part, UserPromptPart | TextPart),
+        include=_naming_include,
         describe=describe_harness_data,
+    )
+
+
+def _naming_transcript_exceeds(messages: Sequence[ModelMessage], *, limit: int) -> bool:
+    """Whether the whole naming transcript is longer than `limit`, without rendering all of it to measure it."""
+    return rendered_history_exceeds(
+        messages,
+        tag=_NAMING_ENTRY,
+        describe=describe_harness_data,
+        limit=limit,
+        include=_naming_include,
     )
 
 
@@ -288,10 +314,9 @@ class SessionNamer:
             # A fallback title is a placeholder cut from the first prompt, not a name to keep stable: sessions
             # started from one template would all keep the same prefix. Their distinguishing detail, such as
             # an issue number, may lie past it and have left the tail, so the namer sees the start instead.
-            full = _naming_transcript(saved.messages)
             context = (
                 f'Conversation start:\n{_naming_transcript(saved.messages, max_chars=400, keep="head")}\n'
-                if len(full) > len(digest)
+                if _naming_transcript_exceeds(saved.messages, limit=len(digest))
                 else ''
             )
         siblings = await self._siblings(saved.summary)

@@ -71,6 +71,7 @@ from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, trust_scope
 from tests.function_model_prefix import INSTRUCTIONS_CHANGE_MID_RUN
 from tests.pax.dialog_script import Back, Pick, ScriptedDialogs
+from tests.pax.function_models import without_working_directory
 from tests.pax.pretend_windows import pretend_windows
 
 PromptT = TypeVar('PromptT')
@@ -1031,7 +1032,8 @@ class TestSkillCommands:
         texts: list[str] = []
 
         async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
-            for part in [part for part in messages[-1].parts if isinstance(part, UserPromptPart)]:
+            request = without_working_directory(messages[-1:])[0]
+            for part in [part for part in request.parts if isinstance(part, UserPromptPart)]:
                 items = [part.content] if isinstance(part.content, str) else part.content
                 texts.extend(item.content if isinstance(item, TextContent) else str(item) for item in items)
             yield 'reviewed'

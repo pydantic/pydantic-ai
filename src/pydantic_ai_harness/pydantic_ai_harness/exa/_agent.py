@@ -22,7 +22,6 @@ from pydantic_ai.tools import AgentDepsT, DeferredToolRequests, DeferredToolResu
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai_harness._combine import one_per_id
 from pydantic_ai_harness._durable import RetryRequest, raise_retry, retry_as_result
-from pydantic_ai_harness._warn import positional_args_deprecated, warn_argument_renamed
 from pydantic_ai_harness._workspace_provider import stop_shielded
 from pydantic_ai_harness.exa._toolset import (
     DefaultExa,
@@ -238,9 +237,6 @@ class ExaAgentToolset(FunctionToolset[AgentDepsT]):
         raise CallDeferred(metadata={RUN_ID_METADATA_KEY: run_id, _OWNER_METADATA_KEY: self._owner_id})
 
 
-@positional_args_deprecated(
-    'effort', 'execution', 'output_schema', 'system_prompt', 'poll_interval', 'timeout_ms', 'guidance', 'runs'
-)
 @dataclass
 class ExaAgent(AbstractCapability[AgentDepsT]):
     """Delegation of deep research tasks to the [Exa](https://exa.ai) Agent API.
@@ -296,9 +292,6 @@ class ExaAgent(AbstractCapability[AgentDepsT]):
     poll_interval: int = 1000
     """Milliseconds between polls while resolving a run inline. Must be positive."""
 
-    timeout_ms: int | None = field(default=None, repr=False)
-    """Deprecated: pass `timeout`, in seconds, instead."""
-
     guidance: str | None = None
     """Custom delegation guidance for the system prompt.
 
@@ -330,13 +323,6 @@ class ExaAgent(AbstractCapability[AgentDepsT]):
         """Validate the inline polling bounds."""
         if self.poll_interval <= 0:
             raise ValueError(f'poll_interval must be positive, got {self.poll_interval}')
-        if self.timeout_ms is not None:
-            if self.timeout != _DEFAULT_TIMEOUT:
-                raise TypeError('Pass `timeout` only: `timeout_ms` is its deprecated form, in milliseconds.')
-            warn_argument_renamed(
-                'ExaAgent', 'timeout_ms', 'timeout', note=', which takes seconds, not milliseconds', stacklevel=4
-            )
-            self.timeout, self.timeout_ms = self.timeout_ms / 1000, None
         if not math.isfinite(self.timeout) or self.timeout <= 0:
             raise ValueError(f'timeout must be positive, got {self.timeout}')
 
@@ -511,7 +497,6 @@ class ExaAgent(AbstractCapability[AgentDepsT]):
         id: str | None = 'exa_agent',
         description: str | None = None,
         defer_loading: bool = False,
-        timeout_ms: int | None = None,
     ) -> ExaAgent[AgentDepsT]:
         """Construct the capability from serializable spec options.
 
@@ -531,5 +516,4 @@ class ExaAgent(AbstractCapability[AgentDepsT]):
             id=id,
             description=description,
             defer_loading=defer_loading,
-            timeout_ms=timeout_ms,
         )

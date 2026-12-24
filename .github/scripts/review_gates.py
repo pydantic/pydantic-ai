@@ -18,7 +18,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path, PurePosixPath
-from typing import Literal, NamedTuple, Protocol
+from typing import Annotated, Literal, NamedTuple, Protocol
 from urllib.parse import quote, urlencode
 
 from pr_gates import ChangedFile, Commit, GateError, GhCli, Label, Verdict
@@ -30,7 +30,7 @@ from publish_douwebot_review import (
     REVIEW_ENGINES,
 )
 from publish_pr_review_checks import MARKER as PR_REVIEW_CHECKS_MARKER
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, TypeAdapter, ValidationError
 
 ReviewGate = Literal['douwebot', 'github-dir', 'dispositions', 'cooldown']
 Size = Literal['size: S', 'size: M', 'size: L', 'size: XL']
@@ -521,7 +521,19 @@ def _package_name(name: str) -> str:
     return normalized if _NORMALIZED_NAME.fullmatch(normalized) else json.dumps(normalized)
 
 
-Cutoff = bool | datetime | date | str
+def _accepted_cutoff(value: object) -> object:
+    """A cutoff in a form uv accepts: a bool, a string, a date or a datetime.
+
+    uv rejects any other type (a number, a list, a table) and drops the whole `[tool.uv]` table, so such a
+    value stays as a spelling `_later` cannot order and counts as later. Without this a lax parse reads `0`
+    as `False` and `2` as a datetime, and changing `false` to `0` passes the gate.
+    """
+    if value is None or isinstance(value, (bool, str, date, datetime)):
+        return value
+    return f'unreadable {json.dumps(value, sort_keys=True, default=str)}'
+
+
+Cutoff = Annotated[bool | datetime | date | str, BeforeValidator(_accepted_cutoff)]
 
 
 class _Cutoffs(BaseModel):
@@ -810,6 +822,7 @@ class _CooldownReads(Protocol):
     def renames(self, base: str, head: str) -> dict[str, str] | None: ...
     def merge_base(self, base: str, head: str) -> str: ...
     def is_symlink(self, path: str, ref: str) -> bool: ...
+    def regular_files(self, ref: str) -> frozenset[str]: ...
 
 
 @dataclass
@@ -827,10 +840,11 @@ class _CachedReads:
         default_factory=dict[tuple[str, str], dict[str, str] | None]
     )
     links: dict[tuple[str, str], bool] = field(default_factory=dict[tuple[str, str], bool])
+    regular: dict[str, frozenset[str]] = field(default_factory=dict[str, frozenset[str]])
     size: int = 0
 
     def _spend(self) -> None:
-        if len(self.texts) + len(self.moves) + len(self.links) >= MAX_COOLDOWN_READS:
+        if len(self.texts) + len(self.moves) + len(self.links) + len(self.regular) >= MAX_COOLDOWN_READS:
             raise GateError(f'The cooldown gate reads more than {MAX_COOLDOWN_READS} files of this branch.')
 
     def is_symlink(self, path: str, ref: str) -> bool:
@@ -838,6 +852,15 @@ class _CachedReads:
             self._spend()
             self.links[path, ref] = self.github.is_symlink(path, ref)
         return self.links[path, ref]
+
+    def regular_files(self, ref: str) -> frozenset[str]:
+        """The `.github/` files that are regular files at `ref`, not symbolic links, from one read of its tree."""
+        if ref not in self.regular:
+            self._spend()
+            self.regular[ref] = frozenset(
+                path for path, mode in self.github.protected_files(ref).items() if mode.startswith('100')
+            )
+        return self.regular[ref]
 
     def file_text(self, path: str, ref: str) -> str | None:
         if (path, ref) not in self.texts:
@@ -1003,6 +1026,20 @@ def _mentions(github: _CooldownReads, path: str, ref: str) -> tuple[str, ...]:
     return tuple(found)
 
 
+def _patch_holds_every_line(github: _CooldownReads, pull: ReviewPullRequest, file: ChangedFile) -> bool:
+    """Whether the patch GitHub sent holds every line of the file at both ends, none as context.
+
+    It does for an added or removed file, except a symbolic link: its patch holds only its target, while the runner
+    reads the file it points to. Whether it is a regular file at the end it exists at comes from one read of the
+    `.github/` tree there, not one read a file, so a pull request that adds many files spends no more of the read
+    budget. The `Makefile`, outside that tree, is compared.
+    """
+    if file.patch is None or file.status not in {'added', 'removed'}:
+        return False
+    end = pull.head.sha if file.status == 'added' else github.merge_base(pull.base.sha, pull.head.sha)
+    return file.filename in github.regular_files(end)
+
+
 def _mentioning_paths(
     github: _CooldownReads, pull: ReviewPullRequest, files: list[ChangedFile]
 ) -> tuple[dict[str, str], list[str]]:
@@ -1012,7 +1049,8 @@ def _mentioning_paths(
     lines that mention the settings, each with the less indented lines above it, are compared at the merge base and at
     the head: a diff can leave a moved line as context, or move the lines around it, and GitHub sends none for a
     binary file, a pure rename or a very large diff. A renamed file holding such a line counts as changed: the line
-    moves between paths.
+    moves between paths. An added or removed file whose patch GitHub sent needs no comparison: its patch holds every
+    line, so it decides alone. A symbolic link does: its patch holds only its target.
 
     Reading both ends costs two reads a file, so only `MAX_TEXT_COMPARES` files are compared. The rest, returned
     second, are not judged: the caller counts them as a change instead of failing the gate.
@@ -1024,9 +1062,14 @@ def _mentioning_paths(
         old_path = file.previous_filename or file.filename
         if not (_text_judged(file.filename) or _text_judged(old_path)):
             continue
+        # Git ends a line only at LF. `splitlines` would also split at CR and Unicode separators inside a line, leaving
+        # the text after one without its `+` or `-`.
         hit = file.patch is not None and any(
-            line[:1] in '+-' and COOLDOWN_TEXT.search(line) is not None for line in file.patch.splitlines()
+            line[:1] in '+-' and COOLDOWN_TEXT.search(line) is not None for line in file.patch.split('\n')
         )
+        if not hit and _patch_holds_every_line(github, pull, file):
+            # A patch without a matching line already shows the file mentions no setting at either end.
+            continue
         if not hit and compared >= MAX_TEXT_COMPARES:
             skipped.append(file.filename)
             continue

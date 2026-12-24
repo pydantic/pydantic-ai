@@ -10,6 +10,7 @@ from pydantic_ai import AbstractToolset
 from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, ToolSearch
 from pydantic_ai.tools import AgentDepsT, ToolSelector
 from pydantic_ai_harness._code_tools import check_native_capabilities
+from pydantic_ai_harness._combine import one_per_id
 from pydantic_ai_harness._from_spec import use_default_from_spec
 from pydantic_ai_harness._judge import SerializableToolSelector
 from pydantic_ai_harness.ipython_code_mode._kernel import IPythonKernel
@@ -42,6 +43,17 @@ class IPythonCodeMode(AbstractCapability[AgentDepsT]):
     # Local agent only: model-written code runs with your permissions.
     agent = Agent('anthropic:claude-sonnet-4-6', capabilities=[IPythonCodeMode()])
     ```
+
+    The kernel runs on this machine. A run whose workspace is not this machine's own writable folder is
+    refused with `UserError` before any code runs, until the kernel can run through the workspace. Use it
+    with a local or windows, writable workspace (`LocalWorkspace`, or `WindowsWorkspace` on Windows) or no workspace at all, and `CodeMode` where the workspace is not
+    this machine's own folder. Refused, with the reason named: another provider's workspace (not local or windows), bubblewrap-wrapped,
+    attached with no ref, read-only, an explicit `UnavailableWorkspace`, or a workspace that reports no
+    environment; and a realtime session whose agent has a workspace capability or runs under
+    `override(workspace=...)`, since realtime sessions do not support workspaces yet. Not detected: a custom
+    wrapper that confines commands over a local workspace, a backend of your own whose ref names the provider
+    `local` or `windows` but runs elsewhere, and a run or realtime session continuing a history that names a
+    sandbox workspace with no workspace capability or override.
     """
 
     tools: ToolSelector[AgentDepsT] = field(default='all')
@@ -89,6 +101,12 @@ class IPythonCodeMode(AbstractCapability[AgentDepsT]):
     it and shut it down.
     """
 
+    id: str | None = field(default='ipython_code_mode', kw_only=True)
+    """Fixed, so two `IPythonCodeMode` on one agent that agree are one, and two that differ raise when it's built.
+
+    Both register `run_code`. To keep two, give each its own `id` and wrap them in `PrefixTools`.
+    """
+
     # Core reads this signature to generate the spec's JSON schema. Inherited, core falls back to the variadic base
     # `from_spec`, because the `ToolSelector` hint on `tools` refers to `ToolDefinition`, which this module doesn't
     # import, and publishes only the bare `'IPythonCodeMode'`. Reading `__init__` would not help: generating the
@@ -99,7 +117,7 @@ class IPythonCodeMode(AbstractCapability[AgentDepsT]):
         tools: SerializableToolSelector = 'all',
         max_retries: int = 3,
         *,
-        id: str | None = None,
+        id: str | None = 'ipython_code_mode',
         description: str | None = None,
         defer_loading: bool = False,
         native_capabilities: tuple[()] = (),
@@ -120,6 +138,15 @@ class IPythonCodeMode(AbstractCapability[AgentDepsT]):
             kernel=kernel,
         )
 
+    @classmethod
+    def combine(cls, capabilities: Sequence[AbstractCapability[AgentDepsT]]) -> AbstractCapability[AgentDepsT]:
+        """Two under one `id` are one configuration stated twice; two that disagree raise rather than merge.
+
+        Merging field by field would keep one of two `kernel`s silently, and union what two `tools` selectors move
+        behind `run_code`.
+        """
+        return one_per_id(capabilities)
+
     def __post_init__(self) -> None:
         check_native_capabilities(self.native_capabilities)
 
@@ -134,6 +161,11 @@ class IPythonCodeMode(AbstractCapability[AgentDepsT]):
     def get_ordering(self) -> CapabilityOrdering:
         """Wrap around `ToolSearch`, so `search_tools` stays native, and `ToolBridge`, so its dispatchers are sandboxed."""
         return CapabilityOrdering(position='outermost', wraps=[ToolSearch, ToolBridge])
+
+    @property
+    def _moves_tools_behind_its_own(self) -> bool:
+        # A tool it takes off the list stays callable through `run_code`, so leaving the list isn't a withdrawal.
+        return True
 
     @property
     def _wrapper_toolset_only_relocates_tools(self) -> bool:

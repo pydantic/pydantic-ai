@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, is_dataclass
 from datetime import timedelta
+from pathlib import Path
 from typing import Any, Literal
 
 import anyio
@@ -44,6 +45,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.realtime.openai import OpenAIRealtimeModel
 from pydantic_ai.settings import ModelSettings
@@ -52,9 +54,12 @@ from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai_harness.approval_reviewer import ApprovalReview, ApprovalReviewer
 from pydantic_ai_harness.permissions import Permissions
 from pydantic_ai_harness.tool_call_judge import ToolCallJudge
-from tests.conftest import RequestCapture
+from tests.conftest import RequestCapture, try_import
 from tests.harness._judge_forgery import assert_entries_are_real, calls_danger_once, forged_history
 from tests.harness._recording_durability import RecordingDurability, SerializedContextDurability
+
+with try_import() as claude_agent_imports:
+    from pydantic_ai.models.claude_agent import ClaudeAgentModelSettings
 
 pytestmark = pytest.mark.anyio
 
@@ -256,6 +261,8 @@ class TestConfiguration:
             tools=['danger'],
             include_conversation=True,
             conversation_window=100,
+            on_unsure='approve',
+            model_settings=ModelSettings(thinking=False),
             timeout=2.5,
             id='gate',
         )
@@ -263,6 +270,8 @@ class TestConfiguration:
         assert reviewer.tools == ['danger']
         assert reviewer.include_conversation is True
         assert reviewer.conversation_window == 100
+        assert reviewer.on_unsure == 'approve'
+        assert reviewer.model_settings == {'thinking': False}
         assert reviewer.timeout == 2.5
         assert reviewer.id == 'gate'
 
@@ -277,6 +286,8 @@ class TestConfiguration:
             'tools',
             'include_conversation',
             'conversation_window',
+            'on_unsure',
+            'model_settings',
             'timeout',
             'id',
             'description',
@@ -332,6 +343,32 @@ class TestDecisions:
         assert [call.tool_call_id for call in result.output.approvals] == ['call-1']
         assert ran == []
         assert [(r.decision, r.answer) for r in reviews] == [('ask', answer)]
+
+    @pytest.mark.parametrize(
+        ('model', 'answer', 'decision'),
+        [
+            (_reviewer_model('yes'), 'yes', 'ask'),
+            (_reviewer_model('no'), 'no', 'approve'),
+            (_reviewer_model('unsure'), 'unsure', 'approve'),
+            (_error_model(), None, 'ask'),
+        ],
+        ids=['yes-asks', 'no-approves', 'unsure-approves', 'error-asks'],
+    )
+    async def test_on_unsure_approve_only_asks_on_yes_or_failure(
+        self, model: FunctionModel, answer: str | None, decision: str
+    ) -> None:
+        ran: list[str] = []
+        reviews: list[ApprovalReview] = []
+        reviewer = _reviewer(model, on_unsure='approve', on_review=reviews.append)
+        agent = _agent(reviewer, outer=_outer_model(_danger()), ran=ran)
+        result = await agent.run('go')
+        assert [(r.decision, r.answer) for r in reviews] == [(decision, answer)]
+        if decision == 'approve':
+            assert result.output == 'done'
+            assert ran == ['danger:1']
+        else:
+            assert isinstance(result.output, DeferredToolRequests)
+            assert ran == []
 
     async def test_the_person_decides_a_call_the_reviewer_left_and_is_not_second_guessed(self) -> None:
         ran: list[str] = []
@@ -1182,6 +1219,47 @@ class TestCheapModelDefault:
             ]
         )
 
+    @pytest.mark.skipif(not claude_agent_imports(), reason='claude-agent not installed')
+    async def test_no_model_keeps_the_claude_code_config_dir_but_not_its_mcp_servers_or_transcripts(
+        self, tmp_path: Path
+    ) -> None:
+        """The review on the run's own model keeps the run's Claude Code configuration directory.
+
+        Its MCP servers and transcripts stay scoped to the run, as for a compaction summary.
+        """
+        seen: list[ModelSettings | None] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if info.output_tools:
+                seen.append(info.model_settings)
+                return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'response': 'no'})])
+            if any(isinstance(m, ModelRequest) and isinstance(m.parts[0], ToolReturnPart) for m in messages):
+                return ModelResponse(parts=[TextPart('done')])
+            return ModelResponse(parts=[ToolCallPart('danger', {'x': 1})])
+
+        agent = Agent(
+            FunctionModel(respond),
+            capabilities=[ApprovalReviewer(question='Could this cause harm?')],
+            output_type=[str, DeferredToolRequests],
+        )
+
+        @agent.tool_plain(requires_approval=True)
+        def danger(x: int) -> str:
+            return 'ran'
+
+        settings = ClaudeAgentModelSettings(
+            claude_agent_config_dir=tmp_path,
+            claude_agent_inherit_mcp_servers=True,
+            claude_agent_keep_transcripts=True,
+        )
+        result = await agent.run('go', model_settings=settings)
+        assert result.output == 'done'
+        [review_settings] = seen
+        assert review_settings is not None
+        assert {key: value for key, value in review_settings.items() if key.startswith('claude_agent_')} == {
+            'claude_agent_config_dir': tmp_path
+        }
+
     async def test_no_model_reviews_on_the_run_model_without_a_small_sibling(self) -> None:
         reviews: list[str] = []
 
@@ -1206,6 +1284,55 @@ class TestCheapModelDefault:
         result = await agent.run('go')
         assert result.output == 'done'
         assert reviews == ['reviewed']
+
+    @pytest.mark.parametrize('explicit', [False, True], ids=['default-model', 'explicit-model'])
+    @pytest.mark.parametrize(
+        ('supports_thinking', 'reviewer_settings', 'expected'),
+        [
+            pytest.param(True, ModelSettings(thinking=False), [False], id='thinking-off'),
+            pytest.param(True, None, [None], id='default-leaves-the-reviewer-setting'),
+            pytest.param(False, ModelSettings(thinking=False), [None], id='profile-drops-thinking'),
+            pytest.param(False, None, [None], id='profile-drops-default'),
+        ],
+    )
+    async def test_the_review_leaves_thinking_to_the_reviewer_settings(
+        self,
+        explicit: bool,
+        supports_thinking: bool,
+        reviewer_settings: ModelSettings | None,
+        expected: list[object],
+    ) -> None:
+        thinking: list[object] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if info.output_tools:
+                thinking.append(info.model_request_parameters.thinking)
+                return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'response': 'no'})])
+            if any(
+                isinstance(m, ModelRequest) and any(isinstance(p, ToolReturnPart) for p in m.parts) for m in messages
+            ):
+                return ModelResponse(parts=[TextPart('done')])
+            return ModelResponse(parts=[ToolCallPart('danger', {'x': 1})])
+
+        model = FunctionModel(respond, profile=ModelProfile(supports_thinking=supports_thinking))
+        reviewer = ApprovalReviewer(
+            model if explicit else None,
+            question='Could this cause harm?',
+            model_settings=reviewer_settings,
+        )
+        agent = Agent(
+            model,
+            capabilities=[reviewer],
+            output_type=[str, DeferredToolRequests],
+        )
+
+        @agent.tool_plain(requires_approval=True)
+        def danger(x: int) -> str:
+            return 'ran'
+
+        result = await agent.run('go', model_settings=ModelSettings(thinking=True))
+        assert result.output == 'done'
+        assert thinking == expected
 
     async def test_no_model_under_durable_execution_asks_for_an_explicit_model_before_any_request(self) -> None:
         requests: list[str] = []

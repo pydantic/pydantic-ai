@@ -5,7 +5,6 @@ from __future__ import annotations
 import base64
 import codecs
 import logging
-import posixpath
 import re
 import sys
 import warnings
@@ -35,11 +34,11 @@ from pydantic_ai.toolsets import AgentToolset
 from pydantic_ai.workspaces import WorkspaceError, WorkspaceReadOnlyError
 from pydantic_ai_harness._line_slice import MAX_READ_CHARS, MAX_READ_LINES, ReadUnit
 from pydantic_ai_harness._models import is_request_response_model
+from pydantic_ai_harness._summarizer_instrumentation import summarizer_instrumentation
 from pydantic_ai_harness._typeguards import is_mapping, is_object_list, is_object_list_or_tuple
-from pydantic_ai_harness._usage import limits_before_parent_request
-from pydantic_ai_harness._warn import positional_args_deprecated, renamed_selector
+from pydantic_ai_harness._usage import limits_before_parent_request, run_with_count_tokens_fallback
 from pydantic_ai_harness._work_log_kinds import WORK_LOG_READ_KIND, WORK_LOG_SEARCH_KIND
-from pydantic_ai_harness._workspace import METADATA_DIR, raise_tool_failure
+from pydantic_ai_harness._workspace import METADATA_DIR, is_inside_dir, raise_tool_failure
 from pydantic_ai_harness.file_system import READ_FILE_KIND
 from pydantic_ai_harness.file_system._tool_kinds import step_aside_for_read_file
 from pydantic_ai_harness.tool_output_limits._bands import (
@@ -61,7 +60,12 @@ from pydantic_ai_harness.tool_output_limits._payload import (
     to_text,
     truncate_text,
 )
-from pydantic_ai_harness.tool_output_limits._store import SPILL_DIR, OverflowStore, WorkspaceOverflowStore, iter_payload
+from pydantic_ai_harness.tool_output_limits._store import (
+    SPILL_DIR,
+    OverflowStore,
+    WorkspaceOverflowStore,
+    iter_payload,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -165,17 +169,6 @@ class _Unreduced:
     """The band's action."""
 
 
-@positional_args_deprecated(
-    'bands',
-    'per_tool',
-    'tool_filter',
-    'over_tokens',
-    'tokenizer',
-    'store',
-    'strip_ansi',
-    'summary_prompt',
-    'serializer',
-)
 @dataclass
 class ToolOutputLimits(AbstractCapability[AgentDepsT]):
     """Reduce oversized tool returns when they are produced, persisting the reduction.
@@ -241,9 +234,6 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
     tools: ToolSelector[AgentDepsT] = 'all'
     """Which tools this capability touches. Non-matching tools always pass through."""
 
-    tool_filter: ToolSelector[AgentDepsT] | None = None
-    """Deprecated: renamed to `tools`."""
-
     over_tokens: bool = False
     """Measure band thresholds in estimated tokens instead of characters."""
 
@@ -293,10 +283,6 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
     """
 
     def __post_init__(self) -> None:
-        self.tools, self.tool_filter = (
-            renamed_selector('ToolOutputLimits', 'tool_filter', self.tool_filter, self.tools),
-            None,
-        )
         self._store = self.store if self.store is not None else WorkspaceOverflowStore()
         self._bands = self._prepare_bands(self.bands)
         self._per_tool = {name: self._prepare_bands(bands) for name, bands in self.per_tool.items()}
@@ -810,15 +796,23 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
         action = self._resolve_summarize(action_path)
         model = self._summary_model(ctx, action)
         prompt = self.summary_prompt.format(tool_name=tool_name, output=text)
+        # Traced under the run's own instrumentation and content setting: the prompt is the whole tool output.
         agent: Agent[None, str] = Agent(
-            model, name='tool_output_limits', instructions='You summarize oversized tool output.'
+            model,
+            name='tool_output_limits',
+            instructions='You summarize oversized tool output.',
+            capabilities=summarizer_instrumentation(ctx),
         )
         with second_model_prompt():
-            run = await agent.run(
-                prompt,
-                conversation_id=ctx.conversation_id,
-                usage=ctx.usage,
-                usage_limits=limits_before_parent_request(ctx.usage_limits),
+            run = await run_with_count_tokens_fallback(
+                lambda limits: agent.run(
+                    prompt,
+                    conversation_id=ctx.conversation_id,
+                    usage=ctx.usage,
+                    usage_limits=limits,
+                ),
+                limits_before_parent_request(ctx.usage_limits),
+                ctx.usage,
             )
         return run.output.strip()
 
@@ -878,10 +872,13 @@ async def _reads_a_spill(ctx: RunContext[Any], tool_def: ToolDefinition, args: d
         return False
     # Ordinary reads are told apart without asking the workspace for its working directory.
     workspace = ctx.workspace
-    if f'{METADATA_DIR}/{SPILL_DIR}/' not in posixpath.normpath(path) or not workspace.attached:
+    paths = workspace.paths
+    sep = paths.sep
+    spill_marker = f'{METADATA_DIR}{sep}{SPILL_DIR}{sep}'
+    if spill_marker not in paths.normcase(paths.normpath(path)) or not workspace.attached:
         return False
-    spill_dir = posixpath.join(await workspace.working_dir(), METADATA_DIR, SPILL_DIR)
-    return (await workspace.resolve(path)).startswith(spill_dir + '/')
+    spill_dir = paths.join(await workspace.working_dir(), METADATA_DIR, SPILL_DIR)
+    return is_inside_dir(paths, await workspace.resolve(path), spill_dir)
 
 
 def _text_and_handle(reduction: _Reduction | None) -> tuple[str | None, str | None]:

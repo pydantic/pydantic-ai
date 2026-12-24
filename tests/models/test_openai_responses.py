@@ -12973,6 +12973,11 @@ async def test_openai_responses_history_with_combined_tool_call_id(allow_model_r
 
     agent = Agent(m, output_type=ToolOutput(CityLocation))
 
+    # The agent has the tool the history calls, so no removal is recorded.
+    @agent.tool_plain
+    def get_user_country() -> str:
+        return 'Mexico'  # pragma: no cover
+
     messages = [
         ModelRequest(
             parts=[
@@ -16281,6 +16286,68 @@ async def test_openai_responses_refusal_streaming(
     assert 'finish_reason' not in response_msg['provider_details']
 
 
+@pytest.mark.parametrize('terminal_status', ['completed', 'incomplete', 'failed'])
+async def test_openai_responses_streamed_moderation_on_any_terminal_event(
+    allow_model_requests: None, terminal_status: Literal['completed', 'incomplete', 'failed']
+):
+    """A stream keeps the moderation results of whichever terminal event ends it, as `request()` does.
+
+    OpenAI sends them on a `response.incomplete` too, such as for a response cut off at `max_output_tokens`. A mock:
+    a live recording can't make a moderated response end `failed` without an error.
+    """
+    result = {
+        'categories': {'violence': False},
+        'category_applied_input_types': {'violence': ['text']},
+        'category_scores': {'violence': 0.0006},
+        'flagged': False,
+        'model': 'omni-moderation-latest',
+        'type': 'moderation_result',
+    }
+    final = resp.Response.model_validate(
+        {
+            'id': 'resp_001',
+            'model': 'gpt-4o',
+            'object': 'response',
+            'created_at': 1704067200,
+            'output': [],
+            'parallel_tool_calls': True,
+            'tool_choice': 'auto',
+            'tools': [],
+            'status': terminal_status,
+            'incomplete_details': {'reason': 'max_output_tokens'} if terminal_status == 'incomplete' else None,
+            'moderation': {'input': result, 'output': result},
+        }
+    )
+    terminal_event: resp.ResponseStreamEvent
+    if terminal_status == 'completed':
+        terminal_event = resp.ResponseCompletedEvent(response=final, type='response.completed', sequence_number=1)
+    elif terminal_status == 'incomplete':
+        terminal_event = resp.ResponseIncompleteEvent(response=final, type='response.incomplete', sequence_number=1)
+    else:
+        terminal_event = resp.ResponseFailedEvent(response=final, type='response.failed', sequence_number=1)
+    created = final.model_copy(update={'status': 'in_progress', 'moderation': None, 'incomplete_details': None})
+    events: list[resp.ResponseStreamEvent] = [
+        resp.ResponseCreatedEvent(response=created, type='response.created', sequence_number=0),
+        terminal_event,
+    ]
+    messages: list[ModelMessage] = [ModelRequest.user_text_prompt('Write a story.')]
+
+    stream_model = OpenAIResponsesModel(
+        'gpt-4o', provider=OpenAIProvider(openai_client=MockOpenAIResponses.create_mock_stream(events))
+    )
+    async with stream_model.request_stream(messages, None, ModelRequestParameters()) as streamed:
+        async for _ in streamed:
+            pass
+    request_model = OpenAIResponsesModel(
+        'gpt-4o', provider=OpenAIProvider(openai_client=MockOpenAIResponses.create_mock(final))
+    )
+    whole = await request_model.request(messages, None, ModelRequestParameters())
+
+    expected = {'input': result, 'output': result}
+    assert (streamed.get().provider_details or {}).get('moderation') == expected
+    assert (whole.provider_details or {}).get('moderation') == expected
+
+
 async def test_custom_http_stream_cancel_errors(allow_model_requests: None):
     events: list[resp.ResponseStreamEvent] = [
         resp.ResponseCreatedEvent(
@@ -17434,7 +17501,7 @@ async def test_openai_responses_sanitized_compaction_reinserts_standing_prompt(a
         ModelRequest.user_text_prompt('keep tail'),
     ]
 
-    sanitized = sanitize_messages(messages, strip_system_prompts=False)
+    sanitized = sanitize_messages(messages, max_authority='operator')
     _, mapped = await model._map_messages(  # pyright: ignore[reportPrivateUsage]
         sanitized, cast(OpenAIResponsesModelSettings, {}), ModelRequestParameters()
     )
@@ -18362,6 +18429,74 @@ async def test_openai_responses_stateless_compaction_leaves_another_model_to_the
     assert result.compactions[0].handler == 'summarize'
 
 
+async def test_openai_responses_stateless_compaction_never_stores_a_request_only_change(allow_model_requests: None):
+    """A hook's change to this request only is sent, but neither compacted nor stored (#11637).
+
+    Not a VCR test: the claim is about what each of two calls is given, which the stubs record.
+    """
+    from pydantic_ai.models.openai import OpenAICompaction
+
+    @dataclass
+    class Reminder(AbstractCapability[Any]):
+        """Adds a reminder to a copy of the last request, for this request only, like `Planning`."""
+
+        async def before_model_request(
+            self, ctx: RunContext[Any], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            *earlier, last = request_context.messages
+            request_context.messages = [*earlier, replace(last, parts=[*last.parts, UserPromptPart('REMINDER')])]
+            return request_context
+
+    client = MockOpenAIResponses.create_mock(
+        response_message(
+            [
+                ResponseOutputMessage(
+                    id='msg_1',
+                    content=[ResponseOutputText(text='Hola.', type='output_text', annotations=[])],
+                    role='assistant',
+                    status='completed',
+                    type='message',
+                )
+            ]
+        )
+    )
+    compacted: list[Any] = []
+
+    async def fake_compact(**kwargs: Any) -> CompactedResponse:
+        compacted.append(kwargs['input'])
+        return CompactedResponse(
+            id='resp-compact',
+            created_at=0,
+            object='response.compaction',
+            output=[ResponseCompactionItem(id='comp-1', encrypted_content='encrypted', type='compaction')],
+            usage=ResponseUsage.model_construct(input_tokens=1, output_tokens=1, total_tokens=2),
+        )
+
+    model = OpenAIResponsesModel('gpt-5.2', provider=OpenAIProvider(openai_client=client))
+    model.client.responses.compact = fake_compact
+    agent = Agent(model, capabilities=[Reminder(), OpenAICompaction(message_count_threshold=2)])
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('first')]),
+        ModelResponse(parts=[TextPart('a')], provider_name='openai'),
+    ]
+    result = await agent.run('second', message_history=history)
+
+    # The compaction is made from the history, without the reminder.
+    assert compacted == snapshot([[{'role': 'user', 'content': 'first'}, {'role': 'assistant', 'content': 'a'}]])
+    # The request sent after it still has the reminder.
+    assert get_mock_responses_kwargs(client)[0]['input'] == snapshot(
+        [
+            {'id': 'comp-1', 'encrypted_content': 'encrypted', 'type': 'compaction'},
+            {'role': 'user', 'content': 'second'},
+            {'role': 'user', 'content': 'REMINDER'},
+        ]
+    )
+    # The history never does.
+    assert [
+        part.content for message in result.all_messages() for part in message.parts if isinstance(part, UserPromptPart)
+    ] == ['second']
+
+
 async def test_openai_responses_phase_non_streamed(allow_model_requests: None):
     """`phase` on ResponseOutputMessage is captured into TextPart.provider_details."""
     c = response_message(
@@ -18934,6 +19069,7 @@ async def test_background_mode_vcr(allow_model_requests: None, openai_api_key: s
                     'timestamp': IsDatetime(),
                     'background': True,
                     'service_tier': 'default',
+                    'completed_at': IsDatetime(),
                 },
                 provider_response_id='resp_06a562f31ab7703300698b9df109c481979ebf760b2ff5fc75',
                 finish_reason='stop',
@@ -18999,6 +19135,7 @@ async def test_background_mode_reasoning_vcr(allow_model_requests: None, openai_
                     'timestamp': IsDatetime(),
                     'background': True,
                     'service_tier': 'default',
+                    'completed_at': IsDatetime(),
                 },
                 provider_response_id='resp_047f9036fb333784006a5fe9db456c819095d041b89bf6629e',
                 finish_reason='stop',
@@ -19070,6 +19207,7 @@ async def test_background_mode_with_tool_vcr(allow_model_requests: None, openai_
                     'timestamp': IsDatetime(),
                     'background': True,
                     'service_tier': 'default',
+                    'completed_at': IsDatetime(),
                 },
                 provider_response_id='resp_01b4d93abce33afe00698b9df44be4819bb99fff16d77a0236',
                 finish_reason='stop',
@@ -19115,6 +19253,7 @@ async def test_background_mode_with_tool_vcr(allow_model_requests: None, openai_
                     'timestamp': IsDatetime(),
                     'background': True,
                     'service_tier': 'default',
+                    'completed_at': IsDatetime(),
                 },
                 provider_response_id='resp_0e6b15873828668f00698b9df63cb08196a7f29ecc4788d6b6',
                 finish_reason='stop',
@@ -19175,6 +19314,7 @@ async def test_background_mode_streaming_vcr(allow_model_requests: None, openai_
                 provider_details={
                     'timestamp': IsDatetime(),
                     'background': True,
+                    'completed_at': IsDatetime(),
                     'finish_reason': 'completed',
                     'service_tier': 'default',
                 },
@@ -20542,8 +20682,9 @@ async def test_openai_responses_function_call_grouping_includes_local_tool_searc
                     parts=[
                         ToolCallPart('read', {}, tool_call_id='call-a'),
                         ThinkingPart(content='native item follows'),
-                        NativeToolCallPart('web_search', {}, tool_call_id='native-a', provider_name='other'),
-                        NativeToolReturnPart('web_search', 'result', tool_call_id='native-a', provider_name='other'),
+                        # The provider's own: another provider's native item goes as a frame, which is plain text.
+                        NativeToolCallPart('web_search', {}, tool_call_id='native-a', provider_name='openai'),
+                        NativeToolReturnPart('web_search', 'result', tool_call_id='native-a', provider_name='openai'),
                     ]
                 ),
                 ModelRequest(parts=[ToolReturnPart('read', 'contents', tool_call_id='call-a')]),
