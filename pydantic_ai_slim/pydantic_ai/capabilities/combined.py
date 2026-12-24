@@ -1541,15 +1541,35 @@ def _tool_return_content(result: Any) -> _ContentSnapshot | None:
     return content, _content_snapshot(content)
 
 
+_UNCOPYABLE = object()
+"""What `_content_snapshot` records for an item it can't copy, which no item is the same as."""
+
+
 def _content_snapshot(content: str | Sequence[Any]) -> str | list[Any]:
     """`content` as it is now, to compare with what it is later, whatever kind of sequence holds its items.
 
-    Each item that is a dataclass, such as an `ImageUrl` or a `BinaryContent`, is copied shallowly, so an edit in
-    place to one of its fields shows, without copying a binary payload.
+    Each item that is a dataclass, such as an `ImageUrl`, a `BinaryContent` or a `StructuredContent`, is copied
+    deeply, so an edit in place anywhere in it shows, in a nested `value` or `vendor_metadata` too. `deepcopy` returns
+    a `str` or `bytes` as it is, so a binary payload isn't copied: a `BinaryContent`'s `data` is validated to `bytes`
+    when it's built, so it's never a `bytearray` or `memoryview` the copy would duplicate, and the memo needs no
+    seeding. Both ways the comparison can fail count the content as the hook's, the side that holds it to the
+    hook's authority: an item `deepcopy` can't copy, such as an application object in `vendor_metadata`, is
+    recorded as `_UNCOPYABLE`, and a copied value without an `__eq__` of its own isn't equal to the original.
     """
     if isinstance(content, str):
         return content
-    return [copy(item) if is_dataclass(item) else item for item in content]
+    return [_item_snapshot(item) for item in content]
+
+
+def _item_snapshot(item: Any) -> Any:
+    """A deep copy of `item` if it's a dataclass, else `item`; `_UNCOPYABLE` if it can't be copied."""
+    if not is_dataclass(item):
+        return item
+    try:
+        return deepcopy(item)
+    except Exception:
+        # Whatever the object raises, the snapshot never fails the run: the content just counts as the hook's.
+        return _UNCOPYABLE
 
 
 def _content_unchanged(content: str | Sequence[Any], snapshot: str | list[Any]) -> bool:
@@ -1564,8 +1584,10 @@ def _same_item(item: Any, recorded: Any) -> bool:
     """Whether `item` is what `recorded` copied, every dataclass field compared.
 
     Not `==`: it skips the fields declared with `compare=False`, such as a `FileUrl`'s `_identifier`, which some
-    models send in the user turn.
+    models send in the user turn. An item that couldn't be copied is never the same.
     """
+    if recorded is _UNCOPYABLE:
+        return False
     if not is_dataclass(recorded):
         return item == recorded
     return type(item) is type(recorded) and all(
