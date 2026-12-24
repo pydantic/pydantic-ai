@@ -180,6 +180,7 @@ from pydantic_ai_pax.runtime.workspace_trust import (
     trust_scope,
 )
 from pydantic_ai_pax.ui import telemetry
+from pydantic_ai_pax.ui.copy_response import run_copy_command
 from pydantic_ai_pax.ui.menus.dialogs import run_settings_menu
 from pydantic_ai_pax.ui.menus.fork import fork_conversation
 from pydantic_ai_pax.ui.menus.input_menu import input_menu
@@ -212,6 +213,7 @@ from pydantic_ai_pax.ui.prompt.prompt_transcript import TranscriptBuffer
 from pydantic_ai_pax.ui.prompt.screen import Screen
 from pydantic_ai_pax.ui.prompt.source_span import SelectedSpan
 from pydantic_ai_pax.ui.prompt.terminal import Terminal
+from pydantic_ai_pax.ui.prompt.text_clipboard import copy_text, local_copy_command
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.compact_renderer import CompactStreamRenderer
 from pydantic_ai_pax.ui.rendering.duration import format_duration
@@ -954,6 +956,15 @@ def _register_builtin_commands(
             description='Show retained history and auxiliary cost and tokens',
             handler=lambda _: sessions.cost(),
             during_turn=True,
+        )
+    )
+    commands.register(
+        Command(
+            name='copy',
+            description="Copy the last response's Markdown to the clipboard; /copy N copies the Nth-latest",
+            handler=lambda args: run_copy_command(args, messages=shell().session.messages, copy=shell().copy),
+            during_turn=True,
+            args_during_turn=True,
         )
     )
     commands.register(Command(name='exit', description='Quit Pax', handler=lambda _: 'Goodbye.'))
@@ -1917,14 +1928,17 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         """Hold `text` from the peer `sender` for this session's run, starting one when it is idle.
 
         Typed input, its queue, and an open question or approval are never touched: the run reads it as peer data.
-        A message that arrives once the turn's run reads no more input starts the next turn, as when idle, however
-        that run ends (#19610), unless the user is interrupting the turn to hold its wake-ups.
+        A message that arrives once the turn's run reads no more input, or while the turn is being cancelled, starts
+        the next turn, as when idle, however that run ends (#19610, #19861), unless the user is interrupting the turn
+        to hold its wake-ups.
         """
         accepts = self.context.settings.session_accept_messages and self.can_wake and not self._closing
         if not (accepts and self.session.reads_peer_input):
             raise RuntimeError(NO_MESSAGES)
-        running = self.turning and not self._run_over
-        held = self._wakes_held_by_interrupt or (self.turning and self.interrupts.holding)
+        # The turn's own operation, not the newest one `interrupts` runs, which may be another started meanwhile.
+        interruption = self.interrupts.interruption(self) if self.turning else None
+        running = self.turning and not self._run_over and interruption is None
+        held = self._wakes_held_by_interrupt or bool(interruption)
         self.session.peer_input.put(peer_message(text, sender=sender, recipient=self.live_session.id), steer=steer)
         if not running:
             self._peer_wake_requested = True
@@ -1957,6 +1971,19 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         else:
             self._inbox.wake()
         self.live_session.changed()
+        return True
+
+    def copy(self, text: str) -> bool:
+        """Put `text` on the clipboard, as a drag over the transcript does; `False` when nothing can.
+
+        Without a clipboard command, only the terminal can copy, over OSC 52: a session with no terminal, like one
+        the browser opened on a server, has none to ask.
+        """
+        # While the editor is open this is its surface, which sends the OSC 52 request to the terminal between frames.
+        output = self.console.file
+        if local_copy_command() is None and not output.isatty():
+            return False
+        copy_text(text, output=output)
         return True
 
     def request_reload(self, args: list[str]) -> str:
@@ -2883,7 +2910,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         if batch and editor is not None:
             editor.guard_queued_escape(count=1 + len(self._plain_followups()))
         try:
-            return await self.interrupts.run(run_turn())
+            return await self.interrupts.run(run_turn(), owner=self)
         finally:
             # The terminal shares its editor across sessions: leave a guard another one set alone.
             if editor is not None and self.editor is editor:

@@ -25,7 +25,7 @@ from typing import Any
 import pytest
 
 from pydantic_ai import Agent
-from pydantic_ai.capabilities import CombinedCapability, Thinking
+from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, Thinking
 from pydantic_ai.capabilities.abstract import (
     _combine_duplicate_capabilities as combine_duplicate_capabilities,  # pyright: ignore[reportPrivateUsage]
     leaf_capabilities,
@@ -53,6 +53,14 @@ from ..capability_cases import Anonymous, Collides, Narrows, Rejected, shipped_c
 from .capability_cases import CASES, COMBINE_ROOT_A, HARNESS_CAPABILITY_PACKAGES
 
 
+@pytest.fixture(scope='module')
+def shipped_capabilities() -> dict[str, type[AbstractCapability[None]]]:
+    """Import every installed harness capability module once per worker, outside per-test time budgets."""
+    shipped, _ = shipped_capability_types(HARNESS_CAPABILITY_PACKAGES)
+    return shipped
+
+
+@pytest.mark.usefixtures('shipped_capabilities')
 def test_the_capability_walk_hides_a_missing_extra_and_nothing_else(monkeypatch: pytest.MonkeyPatch) -> None:
     """The walk may ignore an uninstalled optional group, and must not ignore anything else.
 
@@ -106,31 +114,29 @@ def test_the_capability_walk_hides_a_missing_extra_and_nothing_else(monkeypatch:
         shipped_capability_types(HARNESS_CAPABILITY_PACKAGES)
 
 
-@pytest.mark.parametrize('name', sorted(CASES))
-def test_capability_combine_policy_holds(name: str) -> None:
+def test_capability_combine_policy_holds(shipped_capabilities: dict[str, type[AbstractCapability[None]]]) -> None:
     """Each capability composes -- or refuses to -- the way its policy says."""
-    policy = CASES[name].combine
-    shipped, _ = shipped_capability_types(HARNESS_CAPABILITY_PACKAGES)
-    if name not in shipped:  # pragma: lax no cover
-        pytest.skip(f'{name} needs an optional dependency group that is not installed')
-    capability_type = shipped[name]
-
-    if isinstance(policy, (Anonymous, Collides, Rejected)):
-        # Two never meet, as the `default_id_matches_combine` contract checks: there is nothing to combine.
-        return
-
-    if isinstance(policy, Narrows):
-        first, second = policy.make(capability_type)
-        assert first.id is not None and first.id == second.id
-        assert capability_type.combine([first, first]) is first
-        with pytest.raises(UserError, match='disagree on'):
-            capability_type.combine([first, second])
-        return
-    first, second = policy.make()
-    assert first.id is not None and first.id == second.id, (
-        f'{name} is declared `Combines` but two instances do not share an id'
-    )
-    policy.check(type(first).combine([first, second]))
+    shipped = shipped_capabilities
+    for name in sorted(CASES):
+        policy = CASES[name].combine
+        if isinstance(policy, (Anonymous, Collides, Rejected)):
+            # Two never meet, as the `default_id_matches_combine` contract checks: there is nothing to combine.
+            continue
+        if name not in shipped:  # pragma: lax no cover
+            continue
+        capability_type = shipped[name]
+        if isinstance(policy, Narrows):
+            first, second = policy.make(capability_type)
+            assert first.id is not None and first.id == second.id
+            assert capability_type.combine([first, first]) is first
+            with pytest.raises(UserError, match='disagree on'):
+                capability_type.combine([first, second])
+            continue
+        first, second = policy.make()
+        assert first.id is not None and first.id == second.id, (
+            f'{name} is declared `Combines` but two instances do not share an id'
+        )
+        policy.check(type(first).combine([first, second]))
 
 
 # Asyncio only: `Agent.run` reaches `asyncio.create_task` for its lifecycle hooks.
@@ -138,14 +144,16 @@ def test_capability_combine_policy_holds(name: str) -> None:
 @pytest.mark.parametrize(
     'name', sorted(n for n, c in CASES.items() if isinstance(c.combine, Collides) and c.combine.make is not None)
 )
-async def test_two_of_a_colliding_capability_still_raise(name: str, anyio_backend: str) -> None:
+async def test_two_of_a_colliding_capability_still_raise(
+    name: str, anyio_backend: str, shipped_capabilities: dict[str, type[AbstractCapability[None]]]
+) -> None:
     """A `Collides` entry states a fact about the capability, so the fact is checked.
 
     Each pair here is built with *different* configuration -- two roots, two timeouts --
     because that is exactly the shape the reasons in this table used to claim was supported. It is
     not: the toolset's tool names are fixed, so the second registration conflicts with the first.
     """
-    shipped, _ = shipped_capability_types(HARNESS_CAPABILITY_PACKAGES)
+    shipped = shipped_capabilities
     if name not in shipped:  # pragma: no cover
         pytest.skip(f'{name} needs an optional dependency group that is not installed')
     policy = CASES[name].combine

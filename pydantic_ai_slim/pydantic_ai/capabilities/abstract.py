@@ -376,11 +376,13 @@ _ModelRequestHook: TypeAlias = Literal[
 ]
 _RunHook: TypeAlias = Literal[
     'before_run',
+    'after_run',
     'wrap_run',
     'before_node_run',
     'after_node_run',
     'wrap_node_run',
     'on_node_run_error',
+    'on_run_error',
 ]
 _OutputHook: TypeAlias = Literal[
     'before_output_validate',
