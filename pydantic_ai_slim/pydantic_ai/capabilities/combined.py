@@ -5,7 +5,7 @@ from collections.abc import AsyncIterable, Awaitable, Callable, Generator, Itera
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import copy, deepcopy
-from dataclasses import dataclass, field, fields, replace
+from dataclasses import dataclass, field, fields, is_dataclass, replace
 from datetime import datetime
 from functools import partial
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Self, TypeVar, cast
@@ -1534,12 +1534,23 @@ def _tool_return_content(result: Any) -> tuple[object, object] | None:
     content = cast(ToolReturn[Any], result).content
     if content is None:
         return None
-    return content, _content_items(content)
+    return content, _content_snapshot(content)
 
 
-def _content_items(content: str | Sequence[Any]) -> object:
-    """`content` as a value to compare, whatever kind of sequence holds its items."""
-    return content if isinstance(content, str) else list(content)
+def _content_snapshot(content: str | Sequence[Any]) -> object:
+    """`content` as it is now, to compare with what it is later, whatever kind of sequence holds its items.
+
+    Each item that is a dataclass, such as an `ImageUrl` or a `BinaryContent`, is copied shallowly, so an edit in
+    place to one of its fields shows, without copying a binary payload.
+    """
+    if isinstance(content, str):
+        return content
+    return [copy(item) if is_dataclass(item) else item for item in content]
+
+
+def _content_unchanged(content: str | Sequence[Any], snapshot: object) -> bool:
+    """Whether `content` still has the items `_content_snapshot` recorded, item by item."""
+    return content == snapshot if isinstance(content, str) else list(content) == snapshot
 
 
 def _hook_content_held(result: Any, handed: tuple[object, object] | None, capability_id: str) -> Any:
@@ -1553,7 +1564,7 @@ def _hook_content_held(result: Any, handed: tuple[object, object] | None, capabi
         return result
     tool_return = cast(ToolReturn[Any], result)
     content = tool_return.content
-    if content is None or (handed is not None and content is handed[0] and _content_items(content) == handed[1]):
+    if content is None or (handed is not None and content is handed[0] and _content_unchanged(content, handed[1])):
         return tool_return
     # Imported here: `_tool_execution` imports the capabilities package's dependencies.
     from pydantic_ai._tool_execution import NestedCallContent, NestedCallSegment
