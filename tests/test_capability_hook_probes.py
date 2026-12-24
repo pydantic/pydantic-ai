@@ -676,9 +676,10 @@ class ProbePoint:
     driver: Driver = plain_run
     stores: bool = True
     """Whether the run stores what the hook appends there. After `wrap_run`'s handler, in `after_run`, and in
-    `on_run_error` once the run's first node ran, the hook's `ctx.messages` is the history the run started from, which
+    `on_run_error`, once the run's first node ran, the hook's `ctx.messages` is the history the run started from, which
     the run has replaced, so an append isn't stored, but the stored history shares its messages, so an edit in place
-    is, held like any other (see `stores_the`)."""
+    is, held like any other (see `stores_the`). When `on_run_error` recovers before the first node, the run never
+    replaces it, so what `after_run` appends is stored."""
     retries: bool = False
     """Whether the hook can ask for another model response with `ModelRetry`."""
     returns_content: bool = False
