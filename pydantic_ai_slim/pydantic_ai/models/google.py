@@ -2008,9 +2008,10 @@ class GeminiStreamedResponse(StreamedResponse):
             yield from self._map_part(part)
 
     def _add_chunk_usage(self, chunk: GenerateContentResponse) -> None:
+        metadata = chunk.usage_metadata
         self._add_usage(
             _metadata_as_usage(chunk, self._provider_name, self._provider_url, self._usage),
-            reported=chunk.usage_metadata is not None,
+            reported=metadata is not None and _has_measurable_usage_counts(metadata),
             cumulative=True,
         )
         if (initial_input_tokens := _initial_input_tokens(chunk)) is not None:
@@ -3164,6 +3165,23 @@ def _set_web_search_usage(
         request_usage.web_searches = web_searches  # pyright: ignore[reportAttributeAccessIssue]
 
 
+def _has_measurable_usage_counts(metadata: Any) -> bool:
+    """Whether Gemini usage metadata carries token counts that can be billed."""
+    return any(
+        (
+            metadata.prompt_token_count,
+            metadata.candidates_token_count,
+            metadata.cached_content_token_count,
+            metadata.thoughts_token_count,
+            metadata.tool_use_prompt_token_count,
+            metadata.prompt_tokens_details,
+            metadata.cache_tokens_details,
+            metadata.candidates_tokens_details,
+            metadata.tool_use_prompt_tokens_details,
+        )
+    )
+
+
 def _usage_metadata_as_usage(
     *,
     prompt_token_count: int | None,
@@ -3202,7 +3220,7 @@ def _usage_metadata_as_usage(
             tool_use_prompt_tokens_details,
         )
     ):
-        return existing_usage or usage.RequestUsage()
+        return existing_usage or usage.RequestUsage(unmeasured_requests=1)
 
     details: dict[str, int] = {}
     if cached_content_token_count:
