@@ -103,7 +103,6 @@ from pydantic_ai.messages import (
     _clean_message_history,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
-from pydantic_ai.models.bedrock import BedrockConverseModel
 from pydantic_ai.models.function import (
     AgentInfo,
     BuiltinToolCallsReturns,
@@ -116,7 +115,6 @@ from pydantic_ai.models.function import (
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.native_tools import CodeExecutionTool, WebSearchTool
 from pydantic_ai.profiles import ModelProfile
-from pydantic_ai.providers.bedrock import BedrockProvider
 from pydantic_ai.run import AgentRunResult, AgentRunResultEvent
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDefinition, ToolDenied
@@ -219,6 +217,10 @@ with try_import() as openai_import_successful:
     from pydantic_ai.providers.openai import OpenAIProvider
 
     from .models.mock_openai import MockOpenAI, completion_message, get_mock_chat_completion_kwargs
+
+with try_import() as bedrock_import_successful:
+    from pydantic_ai.models.bedrock import BedrockConverseModel
+    from pydantic_ai.providers.bedrock import BedrockProvider
 
 
 pytestmark = [
@@ -19141,6 +19143,7 @@ def test_dump_load_keeps_each_replayed_provider_details_key(
     assert _UNREAD_KEY not in details, part_id
 
 
+@pytest.mark.skipif(not bedrock_import_successful(), reason='bedrock not installed')
 async def test_bedrock_code_execution_status_survives_vercel_round_trip(
     allow_model_requests: None, bedrock_provider: BedrockProvider
 ):
