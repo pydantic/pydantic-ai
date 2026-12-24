@@ -107,12 +107,13 @@ Add a candidate only when every condition below holds:
 - For an issue you did not already own, it has an obvious fix or maintainer guidance on the acceptable solution.
 - The PR stays within `size: M`, 10 changed files and 5 items.
 
+Set `base` to the merge base of HEAD and the fetched target branch: `base=$(git merge-base <target> HEAD)`.
 Check the size with `git diff --no-renames --numstat "$base" | jq -R -s 'split("\n") | map(select(length > 0) | split("\t") | {filename: .[2], additions: (.[0] | tonumber? // 0), deletions: (.[1] | tonumber? // 0)})' | bash .github/scripts/pr_size.sh "$base"`.
 Claim each added issue as your setup requires.
 Assign yourself to each added issue that has no assignee.
 Write a failing regression test for each runtime item before its fix.
 Move the commits of an added PR onto this branch.
-Close that PR with a link to this PR once this PR opens.
+Close that PR with a link to this PR once this PR opens, when the manager decides to close it.
 Never hold a ready PR to wait for an item.
 Never add another author's open PR.
 
@@ -121,7 +122,7 @@ Write one `Closes #<issue>` line per issue.
 Give each item one short paragraph in the opening explanation.
 
 Split an item into its own PR when it holds the PR more than 24 hours past the other items.
-Split an item into its own PR when decisions.md → "Group new work by topic" calls for it.
+Split an item into its own PR when "Group new work by topic" calls for it.
 Split an item into its own PR when a review finds a regression in it.
 Fix that regression in the split PR.
 When you split an item, remove its commits and its `Closes #` line from this PR, then reopen its original PR or open a new one for it.
