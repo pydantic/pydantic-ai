@@ -45,6 +45,7 @@ from .conversation import Conversation
 from .messages import PendingMessagePlacement as PendingMessagePlacement
 from .output import OutputDataT
 from .tools import AgentDepsT, DeferredToolRequests
+from .toolsets._deferred_capability_loader import host_load_capability, host_unload_capability
 
 if TYPE_CHECKING:
     from ._run_context import RunContext
@@ -1095,6 +1096,90 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
         self._graph_run.state.compaction_requests.request(
             RequestedCompaction.scoped(reason=reason, focus=focus, capability=capability, fallback=fallback)
         )
+
+    def load_capability(self, capability: str | AbstractCapability[AgentDepsT]) -> bool:
+        """Load an [on-demand capability](../capabilities/on-demand.md#loading-and-unloading-from-your-application) from your application.
+
+        Like [`RunContext.load_capability`][pydantic_ai.tools.RunContext.load_capability], from outside the run: between
+        steps of an [`iter()`][pydantic_ai.agent.AbstractAgent.iter] loop, before its first step, or from another
+        thread while a step runs, such as a UI toggle. Safe to call from synchronous or asynchronous code, and from any
+        thread. The load is recorded in message history as a
+        [`CapabilityLoadDeltaPart`][pydantic_ai.messages.CapabilityLoadDeltaPart], so it survives
+        [resuming the conversation](../capabilities/on-demand.md#resumable-across-runs), and it works for a capability
+        with `model_loadable=False` too, which the model itself can't load.
+
+        The run applies it at the first of these points it reaches:
+
+        - before it prepares its next model request, which then gets the capability's instructions and tools;
+        - before it runs the tool calls of the model response it's handling, or of the history's last response when it
+          resumes, so the capability's tool hooks, such as `before_tool_execute`, see those calls.
+
+        A tool call that hasn't started when the load is queued after that second point isn't run: the model is asked to
+        call it again, and its next request has the capability. Calls already running finish as they are. A load that
+        no step reaches, because the run ends first, is dropped.
+
+        Durable execution engines don't support it yet: in a run started inside a durable workflow or flow, it raises
+        `UserError`, from any thread. Load from a capability hook there instead, such as with `ctx.load_capability()` in
+        `before_run`.
+
+        Args:
+            capability: The capability to load: its `id` in this run, or the capability instance itself.
+
+        Returns:
+            `True` if the load was queued, or `False` if the capability was loaded at the run's last step boundary or
+            its load is already queued. Answered against what was loaded at that boundary and what's queued since: a
+            load the model makes with its `load_capability` tool counts once its step ends, not while it runs, but one
+            queued from code, such as by a capability hook, does right away. Loading a capability whose unload is still
+            queued cancels the unload instead, and returns `True`.
+
+        Raises:
+            UserError: If the run has ended, if it was started inside a durable workflow or flow, if the capability
+                isn't registered in this run, or if it isn't deferred (an always-on capability, or a member of a
+                deferred group, which loads with the group).
+        """
+        self._check_capabilities_changeable('load_capability')
+        return host_load_capability(capability, self._graph_run.deps.capabilities, self._queue)
+
+    def unload_capability(self, capability: str | AbstractCapability[AgentDepsT], *, reloadable: bool = True) -> bool:
+        """Unload an [on-demand capability](../capabilities/on-demand.md#loading-and-unloading-from-your-application) from your application.
+
+        The mirror of [`load_capability`][pydantic_ai.run.AgentRun.load_capability], callable from the same places and
+        applied at the same points, and like
+        [`RunContext.unload_capability`][pydantic_ai.tools.RunContext.unload_capability] in what it records: the
+        capability's instructions are withdrawn, its tools are refused, and its model settings and hooks stop applying.
+
+        Args:
+            capability: The capability to unload: its `id` in this run, or the capability instance itself.
+            reloadable: Whether the model can load the capability again. If `False`, only the application can. A
+                capability with `model_loadable=False` is never reloadable by the model.
+
+        Returns:
+            `True` if the unload was queued, or `False` if there's nothing to unload: the capability wasn't loaded at the
+            run's last step boundary or by a load queued since, or its unload is already queued. A load the model makes
+            with its `load_capability` tool counts once its step ends, such as at the `ModelRequestNode` an `iter()`
+            loop gets next, but one queued from code, such as by a capability hook, does right away. Unloading a
+            capability whose load is still queued cancels the load instead, and returns `True`.
+
+        Raises:
+            UserError: If the run has ended, if it was started inside a durable workflow or flow, if the capability
+                isn't registered in this run, or if it isn't deferred (an always-on capability, or a member of a
+                deferred group, which unloads with the group).
+        """
+        self._check_capabilities_changeable('unload_capability')
+        return host_unload_capability(capability, self._graph_run.deps.capabilities, self._queue, reloadable=reloadable)
+
+    def _check_capabilities_changeable(self, method: Literal['load_capability', 'unload_capability']) -> None:
+        if self._result_override is not None or self._graph_run.output is not None:
+            raise exceptions.UserError(f'`AgentRun.{method}()` is not available because the agent run has ended.')
+        # Decided for the whole run, not the calling code: a call from another thread is outside the engine's context
+        # too, but its change would still reach the run without the engine recording it.
+        if self._graph_run.deps.in_durable_context:
+            raise exceptions.UserError(
+                f"`AgentRun.{method}()` isn't supported in a durable run yet: a change made from another thread "
+                "isn't recorded, so a recovered run would replay without it, and one made between steps is only "
+                'replayed if the workflow code repeats it. Change capabilities from a capability hook instead, such '
+                f'as with `ctx.{method}()` in `before_run`.'
+            )
 
     def dequeue(self, enqueue_id: str) -> bool:
         """Remove a message queued with [`enqueue`][pydantic_ai.run.AgentRun.enqueue] before it's delivered.

@@ -539,7 +539,7 @@ def unload_capability(
             'unload it from the next step.'
         )
     if ctx.capabilities[capability_id].defer_loading is not True:
-        raise UserError(_not_deferred_message(ctx, capability_id))
+        raise UserError(_not_deferred_message(ctx.capabilities, capability_id, 'unload'))
     if capability_id not in ctx.loaded_capability_ids and _model_loads(
         ctx, window, capability_id, in_tool_call=in_tool_call
     ):
@@ -557,6 +557,53 @@ def unload_capability(
         # had its say over the step's tools. In the order they were offered in, which the record's hash covers.
         tool_defs=[tool_def for tool_def in ctx.tools.values() if tool_def.capability_id == capability_id],
     )
+
+
+def host_load_capability(
+    capability: str | AbstractCapability[Any],
+    capabilities: Mapping[str, AbstractCapability[Any]],
+    queue: PendingMessageQueue,
+) -> bool:
+    """Load a deferred capability from application code; see [`AgentRun.load_capability`][pydantic_ai.run.AgentRun.load_capability].
+
+    Queued like a load from `ctx.load_capability()`, as a `CapabilityLoadDeltaPart` naming the capability, and marked
+    as the application's, so the run also applies it before the calls of the response it's handling.
+    """
+    capability_id = _host_changeable_capability_id(capability, capabilities, 'load')
+    return queue.append_capability_load(capability_id, [CapabilityLoadDeltaPart(loaded=[capability_id])], host=True)
+
+
+def host_unload_capability(
+    capability: str | AbstractCapability[Any],
+    capabilities: Mapping[str, AbstractCapability[Any]],
+    queue: PendingMessageQueue,
+    *,
+    reloadable: bool,
+) -> bool:
+    """Unload a deferred capability from application code; see [`AgentRun.unload_capability`][pydantic_ai.run.AgentRun.unload_capability].
+
+    Queued without the tool definitions the model was last given, which the run resolves where it records the unload,
+    as for an unload from `before_run`. One only application code can load is never reloadable by the model.
+    """
+    capability_id = _host_changeable_capability_id(capability, capabilities, 'unload')
+    return queue.append_capability_unload(
+        capability_id,
+        loaded=None,
+        reloadable=reloadable and not is_host_only(capabilities[capability_id]),
+        host=True,
+    )
+
+
+def _host_changeable_capability_id(
+    capability: str | AbstractCapability[Any],
+    capabilities: Mapping[str, AbstractCapability[Any]],
+    verb: Literal['load', 'unload'],
+) -> str:
+    """The id of the deferred `capability` the application loads or unloads, or a `UserError` if it can't."""
+    capability_id = _registered_capability_id(capability, capabilities)
+    if capabilities[capability_id].defer_loading is not True:
+        raise UserError(_not_deferred_message(capabilities, capability_id, verb))
+    return capability_id
 
 
 _ChangeMethod = Literal['load_capability', 'unload_capability']
@@ -580,7 +627,7 @@ def _place_for_change(
         window = None
     in_tool_call = window is None and ctx.tool_call_id is not None
     pending_messages = _queue_for_load(ctx, window, in_tool_call=in_tool_call, method=method)
-    return window, in_tool_call, pending_messages, _registered_capability_id(capability, ctx)
+    return window, in_tool_call, pending_messages, _registered_capability_id(capability, ctx.capabilities)
 
 
 def _model_loads(
@@ -630,21 +677,23 @@ def _queue_for_load(
     return pending_messages
 
 
-def _registered_capability_id(capability: str | AbstractCapability[AgentDepsT], ctx: RunContext[AgentDepsT]) -> str:
-    """The id `capability` is registered under in this run, or a `UserError` if it isn't registered."""
+def _registered_capability_id(
+    capability: str | AbstractCapability[Any], capabilities: Mapping[str, AbstractCapability[Any]]
+) -> str:
+    """The id `capability` is registered under in this run's `capabilities`, or a `UserError` if it isn't registered."""
     if isinstance(capability, str):
         capability_id = capability
-    elif capability.id in ctx.capabilities:
+    elif capability.id is not None and capability.id in capabilities:
         # By `id` rather than identity, so a per-run copy made by `for_run` still resolves.
         capability_id = capability.id
     else:
         # A capability without an explicit `id` is registered under a derived one.
-        capability_id = next((key for key, cap in ctx.capabilities.items() if cap is capability), None)
+        capability_id = next((key for key, cap in capabilities.items() if cap is capability), None)
         if capability_id is None:
             raise UserError(
                 f'Capability {type(capability).__name__}(id={capability.id!r}) is not registered in this run.'
             )
-    if capability_id not in ctx.capabilities:
+    if capability_id not in capabilities:
         raise UserError(f'No capability with id {capability_id!r} is registered in this run.')
     return capability_id
 
@@ -663,13 +712,18 @@ def _part_of_unloaded_group_message(capability_id: str, groups: list[str]) -> st
     )
 
 
-def _not_deferred_message(ctx: RunContext[Any], capability_id: str) -> str:
-    """Say why `capability_id` can't be unloaded: it isn't deferred, or it's loaded with the deferred group it's part of."""
-    groups = deferred_groups_holding(ctx.capabilities, ctx.capabilities[capability_id])
+def _not_deferred_message(
+    capabilities: Mapping[str, AbstractCapability[Any]], capability_id: str, verb: Literal['load', 'unload']
+) -> str:
+    """Say why `capability_id` can't be loaded or unloaded: it isn't deferred, or it's part of a deferred group."""
+    groups = deferred_groups_holding(capabilities, capabilities[capability_id])
     if groups:
         names = ' or '.join(repr(group_id) for group_id in groups)
-        return f'Capability {capability_id!r} is part of deferred capability {names} and unloads with it. Unload {names} instead.'
-    return f"Capability {capability_id!r} is not deferred, so it is always active and can't be unloaded."
+        return (
+            f'Capability {capability_id!r} is part of deferred capability {names} and {verb}s with it. '
+            f'{verb.capitalize()} {names} instead.'
+        )
+    return f"Capability {capability_id!r} is not deferred, so it is always active and can't be {verb}ed."
 
 
 def _is_duplicate_load_in_response(ctx: RunContext[Any], capability_id: str) -> bool:

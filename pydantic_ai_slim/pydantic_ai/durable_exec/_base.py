@@ -455,6 +455,16 @@ That's mid-run, so on an engine that takes a patch only when first asked in a ta
 a task that suspended or was retried before that keeps committing the text.
 """
 
+RESUMED_CALLS_SEE_CAPABILITY_CHANGES_PATCH = 'pydantic_ai:resumed_calls_see_capability_changes'
+"""Patch ID marking durable histories in which a resumed run records the loads queued before it ahead of its calls.
+
+That's the calls of the history's last response, which a run resumed with `deferred_tool_results` or from a history
+ending in tool calls runs before its first model request. A history recorded before recorded only the unloads there
+and left the loads for that request, so its next recorded units are the calls', not the tool listing and `on_activate`
+a load brings ahead of them, and the loaded capability's tool hooks didn't see the calls. Asked through
+`replay_patched`, only when a capability load is queued as the run resumes: unloads are recorded the same either way.
+"""
+
 _CONVERSATION_ID_NAMESPACE = uuid.UUID('b4a5470b-7dc5-4744-b6d4-27f7c81a3775')
 """Namespace for the UUID5 a durable run derives its default `conversation_id` from."""
 
