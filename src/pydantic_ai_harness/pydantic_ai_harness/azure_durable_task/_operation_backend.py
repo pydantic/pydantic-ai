@@ -169,6 +169,21 @@ class _BoundOperation(BoundDurableOperation[ParamsT, WireT, ResultT], Generic[Pa
     def operation(self) -> DurableOperation[ParamsT, WireT, ResultT]:
         return self._operation
 
+    def _failed_activity_model_error(self, failed: task.TaskFailedError) -> Exception | None:
+        """The model error a failed model activity raised, if any, else `None` with `failed` carrying what the
+        activity's body enqueued and emitted, for `AzureDurableTaskDurability` to deliver.
+        """
+        side_effects = _take_failed_unit_side_effects(failed)
+        # A model activity raised a `ModelErrorCrossing`, whose message the failure keeps.
+        if (
+            isinstance(self.operation.operation_id, MODEL_OPERATION_IDS)
+            and (model_error := model_error_in(failed)) is not None
+        ):
+            return model_error
+        if side_effects is not None:
+            setattr(failed, FAILED_UNIT_SIDE_EFFECTS_KEY, side_effects)
+        return None
+
     async def __call__(self, params: ParamsT, *, config: object | None = _DEFAULT_CONFIG) -> ResultT:
         loop = current_loop()
         if loop is None:  # pragma: no cover - core only calls bound operations inside a durable context
@@ -190,16 +205,8 @@ class _BoundOperation(BoundDurableOperation[ParamsT, WireT, ResultT], Generic[Pa
                 _JSON.validate_python(self.operation.parameter_transport.dump(params)), config
             )
         except task.TaskFailedError as failed:
-            side_effects = _take_failed_unit_side_effects(failed)
-            # A model activity raised a `ModelErrorCrossing`, whose message the failure keeps.
-            if (
-                isinstance(self.operation.operation_id, MODEL_OPERATION_IDS)
-                and (model_error := model_error_in(failed)) is not None
-            ):
+            if (model_error := self._failed_activity_model_error(failed)) is not None:
                 raise model_error from failed
-            if side_effects is not None:
-                # What the activity's body enqueued and emitted, for `AzureDurableTaskDurability` to deliver.
-                setattr(failed, FAILED_UNIT_SIDE_EFFECTS_KEY, side_effects)
             raise
         if recorded.error is not None:
             raise UserError(recorded.error)

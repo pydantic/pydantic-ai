@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Callable, Generator, Mapping
+from collections.abc import AsyncIterator, Callable, Generator, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -15,8 +15,8 @@ from pydantic import JsonValue
 from pydantic_ai import Agent, CustomEvent, RunContext
 from pydantic_ai.capabilities import Hooks, ValidatedToolArgs
 from pydantic_ai.exceptions import ModelAPIError, RetryModelRequest
-from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart, UserPromptPart
-from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.messages import ModelMessage, ModelRequest, ToolCallPart, UserPromptPart
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.workspaces import WorkspaceTimeoutError
 
@@ -69,10 +69,14 @@ def enqueue_then_raise(
     recovered: list[Exception] = []
     events: list[dict[str, Any]] = []
 
-    def call_then_answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    async def stream_tool_then_text(
+        messages: list[ModelMessage], info: AgentInfo
+    ) -> AsyncIterator[str | DeltaToolCalls]:
+        # The hooks the run is observed through make its model requests streamed.
         if len(messages) == 1:
-            return ModelResponse(parts=[ToolCallPart('act', {}, tool_call_id='call-act')])
-        return ModelResponse(parts=[TextPart('done')])
+            yield {0: DeltaToolCall(name='act', json_args='{}', tool_call_id='call-act')}
+            return
+        yield 'done'
 
     async def on_error(
         ctx: RunContext[None],
@@ -86,7 +90,7 @@ def enqueue_then_raise(
         return f'Recovered from {type(error).__name__}.'
 
     agent = Agent(
-        FunctionModel(call_then_answer),
+        FunctionModel(stream_function=stream_tool_then_text),
         name=name,
         deps_type=type(None),
         capabilities=[
