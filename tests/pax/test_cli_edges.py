@@ -224,7 +224,8 @@ def test_sessions_compact_stores_old_checkpoints_once(
         assert conn.execute('SELECT messages FROM snapshots').fetchall() == [('{"stored_messages": 0}',)]
 
 
-def test_sessions_compact_rewrites_full_reference_snapshots_as_deltas(run_cli: CliRunner) -> None:
+@pytest.mark.parametrize('inline', [False, True], ids=['deltas-only', 'both'])
+def test_sessions_compact_rewrites_full_reference_snapshots_as_deltas(run_cli: CliRunner, inline: bool) -> None:
     """Not a VCR test: local CLI and SQLite state, with no provider request to record."""
     database = config_dir() / 'sessions.db'
     store = SqliteStepStore(database=database, media_store=None)
@@ -243,17 +244,19 @@ def test_sessions_compact_rewrites_full_reference_snapshots_as_deltas(run_cli: C
     asyncio.run(save_whole_history())
     with closing(sqlite3.connect(database)) as conn, conn:
         before = conn.execute('SELECT COUNT(*) FROM snapshot_message_refs').fetchone()[0]
-        # And a checkpoint of another run as Pax saved it before 0.58, so both passes have something to report.
-        conn.execute(
-            'INSERT INTO snapshots (run_id, step_index, timestamp, messages) VALUES (?, ?, ?, ?)',
-            ('r0', 0, '2026-01-01T00:00:00+00:00', '[]'),
-        )
+        if inline:
+            # And a checkpoint of another run as Pax saved it before 0.58, so both passes have something to report.
+            conn.execute(
+                'INSERT INTO snapshots (run_id, step_index, timestamp, messages) VALUES (?, ?, ?, ?)',
+                ('r0', 0, '2026-01-01T00:00:00+00:00', '[]'),
+            )
 
     result = run_cli('sessions', 'compact')
     assert result.returncode == 0
+    stored = 'Stored checkpoints and messages compacted: 1. ' if inline else ''
     assert result.stdout == (
-        'Stored checkpoints and messages compacted: 1. Snapshots rewritten as deltas of later ones: 2. To return the '
-        f"freed space to the disk, close every Pax and run `sqlite3 sessions.db 'VACUUM'` in {database.parent}.\n"
+        f'{stored}Snapshots rewritten as deltas of later ones: 2. To return the freed space to the disk, close every '
+        f"Pax and run `sqlite3 sessions.db 'VACUUM'` in {database.parent}.\n"
     )
     with closing(sqlite3.connect(database)) as conn:
         assert conn.execute('SELECT COUNT(*) FROM snapshot_message_refs').fetchone()[0] < before
