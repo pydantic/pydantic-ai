@@ -1509,7 +1509,8 @@ class TestCDPBrowserProfile:
         assert tool_returns(result.all_messages()) == [{'result': {'type': 'string', 'value': 'Example Domain'}}]
         assert chrome.port_file_at_launch == [False]
         args = chrome.launches[0]
-        assert f'--user-data-dir={profile}' in args and {'--disable-extensions', '--disable-quic'} <= set(args)
+        kept = {'--disable-extensions', '--disable-quic', '--profile-directory=Default'}
+        assert f'--user-data-dir={profile}' in args and kept <= set(args)
         assert args.index('--window-size=1280,900') > args.index(
             '--disable-features=FedCm,Reporting,NetworkErrorLogging,WebPayments'
         )

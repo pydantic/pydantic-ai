@@ -606,7 +606,8 @@ These paths stay outside the policy:
   `--disable-features` list from its installed driver.
 - **Links to desktop apps**, such as `mailto:`, in a browser reached over
   `cdp_url`. In a browser the session launches under an enforced policy, such a
-  link leads to an error page.
+  link leads to an error page, unless the machine's administrator sets Chromium's
+  `URLBlocklist` policy, which replaces the session's.
 
 Where these paths matter, enforce egress outside the browser with a firewall or a
 filtering proxy that also covers UDP.

@@ -5183,6 +5183,14 @@ class TestEnforcedPolicyPageApis:
         assert [page.closed for page in startup.pages] == [True]
         assert own.service_workers == 'block'
 
+    async def test_a_failed_launch_with_a_window_leaves_no_profile(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        cm = _install_fake_driver(monkeypatch, _FakePage(), launch_error=PlaywrightError('no display'))
+        async with PlaywrightBrowserSession(headless=False) as session:
+            with pytest.raises(PlaywrightError, match='no display'):
+                await session.ensure_page()
+            [(profile, _)] = cm.driver.chromium.profiles
+            assert not await anyio.Path(profile).exists()
+
     async def test_a_browser_installed_on_demand_gets_the_launch_switches(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:

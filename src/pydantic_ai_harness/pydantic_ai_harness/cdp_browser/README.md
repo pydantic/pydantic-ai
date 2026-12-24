@@ -237,7 +237,8 @@ A kept profile holds whatever the agent signed in to. Anyone who can read the di
 so keep it private to the user the agent runs as.
 
 Chrome runs with extensions and QUIC turned off, since an extension's proxy setting would take precedence over the
-egress guard's, and a saved HTTP/3 destination would be reached with no request for it to check. Each launch resets
+egress guard's, and a saved HTTP/3 destination would be reached with no request for it to check. It always opens the
+`Default` sub-profile, which holds the guard's settings. Each launch resets
 the profile's site settings: permissions and their defaults, remembered approvals to open desktop apps, and the
 pages to open at startup. It also removes, as a best effort, the stores Chrome is known to send requests from
 outside the egress guard: stored service workers (with the sites' offline data and Background Fetch jobs), pending
@@ -296,7 +297,8 @@ turned-off features, such as a FedCM sign-in or a `PaymentRequest` checkout, do 
 off by a profile preference that `chrome-headless-shell` does not read, so there a page's prefetch or prerender can
 reach a host the policy refuses. Use Chrome or Chromium.
 
-A link to a desktop app, such as `mailto:`, leads to an error page, whatever the policy, so a page cannot open one.
+A link to a desktop app, such as `mailto:`, leads to an error page instead, whatever the egress policy. If the machine's
+administrator sets Chrome's `URLBlocklist` policy, that list applies in place of this block.
 
 What the guard does not cover:
 

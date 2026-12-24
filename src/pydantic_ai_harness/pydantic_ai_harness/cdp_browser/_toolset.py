@@ -193,9 +193,10 @@ def proxy_args(socket_port: int, http_port: int | None) -> list[str]:
     ]
 
 
-KEPT_PROFILE_ARGS = ('--disable-extensions', '--disable-quic')
+KEPT_PROFILE_ARGS = ('--disable-extensions', '--disable-quic', '--profile-directory=Default')
 """Chrome flags added on a kept profile: an extension installed there could set a proxy that wins over `--proxy-server`,
-and a saved `Alt-Svc` host could be reached over QUIC with no request for the egress guard to check."""
+a saved `Alt-Svc` host could be reached over QUIC with no request for the egress guard to check, and Chrome would open
+the sub-profile it used last, which may not be the one `GUARD_PREFERENCES` are written to."""
 
 RESERVED_FLAGS = frozenset(
     {

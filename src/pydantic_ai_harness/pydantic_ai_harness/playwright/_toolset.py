@@ -1984,20 +1984,23 @@ class PlaywrightBrowserSession:
                 args=args,
                 proxy=proxy,
             )
-        profile = await self._launch_stack.enter_async_context(
-            anyio.TemporaryDirectory(prefix='pydantic-ai-chromium-', ignore_cleanup_errors=True)
-        )
-        settings = anyio.Path(profile) / 'Default'
-        await settings.mkdir()
-        await (settings / 'Preferences').write_text(json.dumps(DESKTOP_APP_BLOCK), 'utf-8')
-        context = await pw.chromium.launch_persistent_context(
-            profile,
-            headless=False,
-            chromium_sandbox=self._chromium_sandbox,
-            timeout=self._launch_timeout_ms,
-            args=args,
-            proxy=proxy,
-        )
+        async with AsyncExitStack() as stack:
+            profile = await stack.enter_async_context(
+                anyio.TemporaryDirectory(prefix='pydantic-ai-chromium-', ignore_cleanup_errors=True)
+            )
+            settings = anyio.Path(profile) / 'Default'
+            await settings.mkdir()
+            await (settings / 'Preferences').write_text(json.dumps(DESKTOP_APP_BLOCK), 'utf-8')
+            context = await pw.chromium.launch_persistent_context(
+                profile,
+                headless=False,
+                chromium_sandbox=self._chromium_sandbox,
+                timeout=self._launch_timeout_ms,
+                args=args,
+                proxy=proxy,
+            )
+            # Chromium launched, so its profile is kept until the session ends.
+            self._launch_stack.push_async_exit(stack.pop_all())
         assert context.browser is not None
         return context.browser
 
