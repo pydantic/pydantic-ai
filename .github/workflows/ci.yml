@@ -1840,8 +1840,8 @@ jobs:
           PYDANTIC_AI_HARNESS_RENDER_LOCAL_RUNTIME: '1'
 
   # The harness declares minimum bounds for its own dependencies, so a `pydantic-ai-harness`-only
-  # change still proves them here, running just `tests/harness` and `tests/pax`, in six shards like
-  # the full suite: as one shard, the 3.14 leg took a median 19.5 and up to 24 minutes of its 30.
+  # change still proves them here, running just `tests/harness` and `tests/pax`, in the same
+  # shards as a full run of this job: as one shard, the 3.14 leg took a median 19.5 and up to 24 minutes of its 30.
   test-lowest-versions:
     name: test on ${{ matrix.python-version }} (lowest-versions, shard ${{ matrix.shard }}/6)
     needs: [classify, test-durations-baseline]
@@ -1947,8 +1947,8 @@ jobs:
       # `-n logical` (see note on the `test` job). Split into `SPLITS` shards by test module (see the
       # matching note in `test-all-extras` for why and how). The runner's memory grows through a
       # shard: with 2 shards the 16 GB 3.14 runners were lost late in a shard, and 3 shards still
-      # peaked at 15 GB (https://github.com/pydantic/pydantic-ai/issues/18659). 6 shards keep the slowest
-      # 3.14 leg, which the `coverage` job waits for, close to the other coverage legs. The background
+      # peaked at 15 GB (https://github.com/pydantic/pydantic-ai/issues/18659). 4 fit in
+      # memory; it is 6 because the `coverage` job waits for the slowest 3.14 shard. The background
       # `free`/`df` log below shows how close a shard gets.
       # The durable-execution suites and harness `temporal` tests run in `test-durable-exec`
       # (its `lowest` leg covers this resolution), keeping their grouped xdist chains off this
