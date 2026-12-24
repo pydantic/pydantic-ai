@@ -45,6 +45,7 @@ from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDef
 from pydantic_ai.toolsets import AbstractToolset, ExternalToolset, FunctionToolset
 from pydantic_graph import End
 
+from .durable_exec.test_durable_unit_side_effects import JournalDurability
 from .restart_replay import MODEL_NAME, Cut, SentRequest, Turn, assert_restart_reproduces_every_request, restart_at
 
 T = TypeVar('T')
@@ -1268,3 +1269,93 @@ async def test_a_load_from_before_run_for_resumed_calls_reproduces_on_every_rest
         make_agent, respond, ['Delete it', Turn(deferred_tool_results=DeferredToolResults(approvals={'c1': True}))]
     )
     assert _records(reference.history) == [CapabilityLoadDeltaPart(loaded=['guard'])]
+
+
+_application_thread = threading.local()
+"""Marks a thread as the application's, outside the engine's durable context."""
+
+
+class _ThreadAwareJournal(JournalDurability):
+    """A journaling engine whose durable context excludes the application's threads, as a Temporal workflow's does.
+
+    `workflow.in_workflow()` is `False` on a thread the application starts. With `durable=False`, the agent's
+    durability is used outside a durable container, where it's transparent.
+    """
+
+    def __init__(self, *, durable: bool = True) -> None:
+        super().__init__({})
+        self._durable = durable
+
+    @property
+    def in_durable_context(self) -> bool:
+        return self._durable and not getattr(_application_thread, 'marked', False)
+
+
+def _refusal(action: Callable[[], bool]) -> str | None:
+    """The message of the `UserError` `action` raises, or `None` if it returned."""
+    try:
+        action()
+    except UserError as error:
+        return str(error)
+    return None
+
+
+def _refusal_from_application_thread(action: Callable[[], bool]) -> str | None:
+    def marked() -> str | None:
+        _application_thread.marked = True
+        return _refusal(action)
+
+    return _in_thread(marked)
+
+
+@pytest.mark.parametrize('method', ['load_capability', 'unload_capability'])
+async def test_a_durable_run_refuses_an_application_change_between_steps(method: str) -> None:
+    """The engine doesn't record the call, so a recovered run would replay without the change: it's refused."""
+    model = Model([[_call('work', 'c1')]])
+    async with _agent(model, _guard(), _ThreadAwareJournal()).iter('Hello') as run:
+        change = getattr(run, method)
+        node = run.next_node
+        while not isinstance(node, CallToolsNode):
+            assert not isinstance(node, End)
+            node = await run.next(node)
+        refusal = _refusal(lambda: change('guard'))
+        assert refusal is not None and 'durable run' in refusal and 'capability hook' in refusal
+        async for _ in run:
+            pass
+
+    assert _records(run.all_messages()) == []
+    assert [_states_rules(messages) for messages in model.seen] == [False, False]
+
+
+@pytest.mark.parametrize('method', ['load_capability', 'unload_capability'])
+async def test_a_durable_run_refuses_an_application_change_from_another_thread(method: str) -> None:
+    """A call from the application's thread while a step runs is outside the engine's context, and still refused."""
+    holder: dict[str, AgentRun[None, str]] = {}
+    refusals: list[str | None] = []
+
+    def change_once(index: int) -> None:
+        if index == 0:
+            change = getattr(holder['run'], method)
+            refusals.append(_refusal_from_application_thread(lambda: change('guard')))
+
+    model = Model([[_call('work', 'c1')]], on_request=change_once)
+    async with _agent(model, _guard(), _ThreadAwareJournal()).iter('Hello') as run:
+        holder['run'] = run
+        async for _ in run:
+            pass
+
+    assert len(refusals) == 1 and refusals[0] is not None and 'durable run' in refusals[0]
+    assert _records(run.all_messages()) == []
+    assert _returns(run.all_messages()) == {'c1': 'Worked.'}
+
+
+async def test_a_run_with_durability_outside_a_durable_container_loads_from_the_application() -> None:
+    """Outside its engine's container, the durability is transparent, and so is the application's load."""
+    model = Model([[_call('work', 'c1')]])
+    async with _agent(model, _guard(), _ThreadAwareJournal(durable=False)).iter('Hello') as run:
+        assert run.load_capability('guard') is True
+        async for _ in run:
+            pass
+
+    assert _records(run.all_messages()) == [CapabilityLoadDeltaPart(loaded=['guard'])]
+    assert all(_states_rules(messages) for messages in model.seen)

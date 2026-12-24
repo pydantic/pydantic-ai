@@ -1971,6 +1971,13 @@ class GraphAgentDeps(Generic[DepsT, OutputDataT]):
     enclosing_runs: tuple[RunContext[Any], ...] = ()
     """The contexts of the agent runs this run was started in, outermost first; see `RunContext._enclosing_runs`."""
 
+    in_durable_context: bool = False
+    """Whether the run was started inside a durable workflow or flow, whose engine records and replays it.
+
+    Unlike `RunContext.in_durable_context`, which answers for the code reading it, this holds for the whole run, so it
+    also answers for code outside the engine's context, such as another thread while a step runs.
+    """
+
     pending_immediate_dispatches: dict[int, list[anyio.Event]] = dataclasses.field(
         default_factory=dict[int, list[anyio.Event]], repr=False
     )

@@ -1118,7 +1118,9 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
         call it again, and its next request has the capability. Calls already running finish as they are. A load that
         no step reaches, because the run ends first, is dropped.
 
-        Durable execution engines don't support it yet.
+        Durable execution engines don't support it yet: in a run started inside a durable workflow or flow, it raises
+        `UserError`, from any thread. Load from a capability hook there instead, such as with `ctx.load_capability()` in
+        `before_run`.
 
         Args:
             capability: The capability to load: its `id` in this run, or the capability instance itself.
@@ -1131,8 +1133,9 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
             queued cancels the unload instead, and returns `True`.
 
         Raises:
-            UserError: If the run has ended, if the capability isn't registered in this run, or if it isn't deferred (an
-                always-on capability, or a member of a deferred group, which loads with the group).
+            UserError: If the run has ended, if it was started inside a durable workflow or flow, if the capability
+                isn't registered in this run, or if it isn't deferred (an always-on capability, or a member of a
+                deferred group, which loads with the group).
         """
         self._check_capabilities_changeable('load_capability')
         return host_load_capability(capability, self._graph_run.deps.capabilities, self._queue)
@@ -1158,8 +1161,9 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
             capability whose load is still queued cancels the load instead, and returns `True`.
 
         Raises:
-            UserError: If the run has ended, if the capability isn't registered in this run, or if it isn't deferred (an
-                always-on capability, or a member of a deferred group, which unloads with the group).
+            UserError: If the run has ended, if it was started inside a durable workflow or flow, if the capability
+                isn't registered in this run, or if it isn't deferred (an always-on capability, or a member of a
+                deferred group, which unloads with the group).
         """
         self._check_capabilities_changeable('unload_capability')
         return host_unload_capability(capability, self._graph_run.deps.capabilities, self._queue, reloadable=reloadable)
@@ -1167,6 +1171,14 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
     def _check_capabilities_changeable(self, method: Literal['load_capability', 'unload_capability']) -> None:
         if self._result_override is not None or self._graph_run.output is not None:
             raise exceptions.UserError(f'`AgentRun.{method}()` is not available because the agent run has ended.')
+        # Decided for the whole run, not the calling code: a call from another thread is outside the engine's context
+        # too, but its change would still reach the run without the engine recording it.
+        if self._graph_run.deps.in_durable_context:
+            raise exceptions.UserError(
+                f"`AgentRun.{method}()` isn't supported in a durable run yet: durable execution engines don't record "
+                'the change, so a recovered run would replay without it. Change capabilities from a capability hook '
+                f'instead, such as with `ctx.{method}()` in `before_run`.'
+            )
 
     def dequeue(self, enqueue_id: str) -> bool:
         """Remove a message queued with [`enqueue`][pydantic_ai.run.AgentRun.enqueue] before it's delivered.
