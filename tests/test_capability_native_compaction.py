@@ -756,3 +756,45 @@ async def test_native_compaction_keeps_the_latest_part_that_must_survive():
     assert 'state v2' in repr(seen) and 'state v1' not in repr(seen)
     [record] = result.compactions
     assert (record.messages_before, record.messages_after, record.kept_from) == (5, 3, 2)
+
+
+async def test_keeps_active_tool_turn_when_asap_message_is_enqueued():
+    """A request trailing the active one doesn't move the kept turn off the tool call whose result it sends."""
+    model = CompactingModel('primary')
+    agent = Agent(model, capabilities=[RequestOnce(), NativeCompaction()])
+    messages = [
+        *history()[:2],
+        ModelResponse(parts=[ToolCallPart('look_up', {}, tool_call_id='call')], timestamp=TIMESTAMP),
+        ModelRequest(
+            parts=[ToolReturnPart('look_up', 'Bob', tool_call_id='call', timestamp=TIMESTAMP)], timestamp=TIMESTAMP
+        ),
+        ModelRequest(parts=[UserPromptPart('enqueued before this request')], timestamp=TIMESTAMP),
+    ]
+
+    result = await agent.run('What is my name?', message_history=messages)
+
+    # Only the completed turn before the tool call is summarized; the tool call, its result and the trailing enqueued
+    # request all survive after the compaction part.
+    assert model.compacted == [(history()[:1], None)]
+    [record] = result.compactions
+    assert record.kept_from == 1
+    compacted_after = result.all_messages()
+    assert isinstance(compacted_after[0], ModelResponse) and isinstance(compacted_after[0].parts[0], CompactionPart)
+    kept = [part for message in compacted_after[1:] for part in message.parts]
+    assert any(isinstance(part, ToolCallPart) and part.tool_call_id == 'call' for part in kept)
+    assert any(isinstance(part, ToolReturnPart) and part.content == 'Bob' for part in kept)
+    assert any(isinstance(part, UserPromptPart) and part.content == 'enqueued before this request' for part in kept)
+
+
+async def test_no_compaction_on_opening_turn_with_trailing_enqueued_request():
+    """Enqueued content trailing the opening request leaves nothing before the turn to compact."""
+    model = CompactingModel('primary')
+    agent = Agent(model, capabilities=[RequestOnce(), NativeCompaction()])
+
+    result = await agent.run(
+        'hi',
+        message_history=[ModelRequest(parts=[UserPromptPart('enqueued request')], timestamp=TIMESTAMP)],
+    )
+
+    assert model.compacted == []
+    assert result.compactions == []

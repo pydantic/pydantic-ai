@@ -102,9 +102,12 @@ def _rendered_before(
 def _turn_start(messages: Sequence[ModelMessage]) -> int:
     """Where the turn being answered starts: its request, or the response whose tool calls it answers.
 
-    Kept as it was, since a tool result can't be sent without its call.
+    Kept as it was, since a tool result can't be sent without its call. Content enqueued after the request being
+    answered is part of that turn: it trails the request, so the turn starts at the first of those requests.
     """
     start = len(messages) - 1
+    while start > 0 and isinstance(messages[start - 1], ModelRequest):
+        start -= 1
     if start > 0 and isinstance(previous := messages[start - 1], ModelResponse) and previous.tool_calls:
         start -= 1
     return start
