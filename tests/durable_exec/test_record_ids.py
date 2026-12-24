@@ -129,3 +129,36 @@ async def test_a_statement_the_framework_makes_draws_its_record_id_from_the_sour
     record_id = await recorded_record_id()
     assert await recorded_record_id() == record_id
     assert uuid.UUID(record_id).int >> 80 == int(START.timestamp() * 1000)
+
+
+async def test_a_withdrawal_the_framework_makes_draws_its_record_id_from_the_source():
+    """A key a capability stops stating is withdrawn with a `record_id` drawn as a new part's, so a replay withdraws it
+    alike."""
+    stating = {'note': True}
+
+    @dataclass
+    class States(AbstractCapability[Any]):
+        def get_state(self, ctx: RunContext[Any]) -> Mapping[str, Any] | None:
+            return {'note': 'a note'} if stating['note'] else {}
+
+    agent = Agent(
+        FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('ok')])), capabilities=[States(id='states')]
+    )
+    history = (await agent.run('Hi')).all_messages()
+    stating['note'] = False
+
+    async def withdrawal_record_id() -> str:
+        with override_now_utc(lambda: START), replay_stable_record_ids('run'):
+            result = await agent.run('Again', message_history=history)
+        [withdrawal] = [
+            part
+            for message in result.new_messages()
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, StatePart) and part.withdrawn
+        ]
+        return withdrawal.record_id
+
+    record_id = await withdrawal_record_id()
+    assert await withdrawal_record_id() == record_id
+    assert uuid.UUID(record_id).int >> 80 == int(START.timestamp() * 1000)
