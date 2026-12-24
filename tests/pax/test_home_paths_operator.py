@@ -111,10 +111,7 @@ async def run_in(
 def context_files(messages: list[ModelMessage]) -> list[ContextFilePart | ContextFileState]:
     """Every instruction file sent as data: stated, or as the part an earlier version sent."""
     return [
-        part
-        for message in messages
-        for part in message.parts
-        if isinstance(part, ContextFilePart | ContextFileState)
+        part for message in messages for part in message.parts if isinstance(part, ContextFilePart | ContextFileState)
     ]
 
 
