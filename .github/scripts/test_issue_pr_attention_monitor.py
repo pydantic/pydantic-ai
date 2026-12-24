@@ -3079,9 +3079,22 @@ def test_weekly_digest_workflow_is_monday_or_manual_read_only_and_secret_isolate
     assert 'issue_pr_attention_monitor.py weekly' in build_text
     for job_name in ('notify', 'alert'):
         assert 'environment' not in jobs[job_name]
-        action = jobs[job_name]['steps'][0]
+        action = jobs[job_name]['steps'][-1]
         assert action['uses'] == 'slackapi/slack-github-action@0bc3581177d9a0f8d555e07689384b376528e8fa'
         assert action['with']['webhook'] == '${{ secrets.PYDANTIC_AI_TRIAGE_SLACK_WEBHOOK_URL }}'
+    # A job output that happens to contain a secret's value is dropped, so the payload travels as an artifact.
+    assert 'outputs' not in jobs['build']
+    upload = jobs['build']['steps'][-1]
+    assert upload['uses'].startswith('actions/upload-artifact@')
+    assert upload['with']['name'] == 'weekly-maintainer-digest-payload'
+    assert upload['with']['if-no-files-found'] == 'error'
+    downloads = [
+        step['with']['name']
+        for step in jobs['notify']['steps']
+        if step.get('uses', '').startswith('actions/download-artifact@')
+    ]
+    assert downloads == ['weekly-maintainer-digest-payload'] * 2
+    assert jobs['notify']['steps'][-1]['with']['payload-file-path'] == '${{ runner.temp }}/slack-payload/payload.json'
 
 
 class StubResponse(io.BytesIO):
