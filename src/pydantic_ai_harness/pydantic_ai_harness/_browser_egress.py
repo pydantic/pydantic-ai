@@ -219,11 +219,13 @@ DESKTOP_APP_BLOCK: dict[str, object] = {
         'url_allowlist': ['http://*', 'https://*', 'about:*', 'blob:*', 'data:*'],
     }
 }
-"""Chrome profile preferences that stop a page from opening a desktop app, such as with a `mailto:` link.
+"""Chrome profile preferences that refuse links to desktop apps, such as `mailto:`, and `file:` and `view-source:` pages.
 
 Chrome has no launch switch for this. These are the preferences behind its `URLBlocklist` and `URLAllowlist` enterprise
-policies, which it also reads from a profile's own `Preferences` file. Verified 2026-12-24 against Chromium 159;
-`test_a_page_opens_no_desktop_app` in `tests/harness/playwright/test_playwright_chromium.py` checks it.
+policies, which it also reads from a profile's own `Preferences` file. The wildcard leaves Chrome's own `chrome://`
+pages open. Verified 2026-12-24 against Chromium 159. `test_a_page_opens_no_desktop_app` in
+`tests/harness/playwright/test_playwright_chromium.py` checks it with a window. `CDPBrowser`'s `--headless=new` was
+checked only by hand, against Chrome for Testing 159.0.8154.6.
 """
 
 

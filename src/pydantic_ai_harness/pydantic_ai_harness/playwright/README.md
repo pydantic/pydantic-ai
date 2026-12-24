@@ -601,9 +601,11 @@ These paths stay outside the policy:
   no such reports, unless the session cannot read Playwright's own
   `--disable-features` list from its installed driver.
 - **Links to desktop apps**, such as `mailto:`, in a browser reached over
-  `cdp_url`. In a browser the session launches under an enforced policy, such a
-  link leads to an error page, unless the machine's administrator sets Chromium's
-  `URLBlocklist` policy, which replaces the session's.
+  `cdp_url`. The default headless launch opens no desktop apps. With
+  `headless=False` and an enforced policy, a launched browser opens only `http`,
+  `https`, `about`, `blob` and `data` URLs and its own `chrome://` pages, so such a
+  link, or one to a `file://` page, leads to an error page. If the machine's
+  administrator sets Chromium's `URLBlocklist` policy, that list applies instead.
 
 Where these paths matter, enforce egress outside the browser with a firewall or a
 filtering proxy that also covers UDP.
