@@ -6,6 +6,7 @@ Reverted before the PR is marked ready.
 from __future__ import annotations
 
 import logging
+import time
 from collections.abc import AsyncIterator, Iterator
 from typing import Any
 
@@ -17,14 +18,14 @@ from ..conftest import try_import
 with try_import() as imports_successful:
     from hatchet_sdk import Context, Hatchet, Standalone
 
-    from .hatchet_worker import Prompt, embedded_hatchet_worker
+    from .hatchet_worker import Prompt, embedded_hatchet_worker, finished_in_olap
 
 pytestmark = [
     pytest.mark.skipif(not imports_successful(), reason='hatchet not installed'),
     pytest.mark.xdist_group(name='hatchet'),
 ]
 
-_OPERATIONS = 3000
+_BUDGET_SECONDS = 150
 _CONCURRENCY = 64
 
 
@@ -52,12 +53,20 @@ async def test_replies_decode_under_load(
 ) -> None:
     hatchet, echo = app
     failures: list[str] = []
-    limiter = anyio.Semaphore(_CONCURRENCY)
+    done: list[int] = []
+    deadline = time.monotonic() + _BUDGET_SECONDS
+
+    async def loop(lane: int) -> None:
+        i = lane
+        while time.monotonic() < deadline:
+            await one(i)
+            done.append(i)
+            i += _CONCURRENCY
 
     async def one(i: int) -> None:
-        async with limiter:
+        if True:
             try:
-                kind = i % 4
+                kind = i % 5
                 if kind == 0:
                     event = await hatchet.events.aio_push('grpc-stress', {'i': i, 'pad': 'x' * (i % 512)})
                     assert event is not None
@@ -68,15 +77,19 @@ async def test_replies_decode_under_load(
                     assert event is not None
                 elif kind == 2:
                     await echo.aio_run(Prompt(prompt=f'p{i}'), wait_for_result=False)
-                else:
+                elif kind == 3:
                     assert await echo.aio_run(Prompt(prompt=f'p{i}')) == {'prompt': f'p{i}'}
+                else:
+                    ref = await echo.aio_run(Prompt(prompt=f'p{i}'), wait_for_result=False)
+                    await finished_in_olap(hatchet, ref.workflow_run_id)
             except Exception as error:  # pragma: no cover
-                failures.append(f'{i % 4}: {type(error).__name__}: {error}')
+                failures.append(f'{i % 5}: {type(error).__name__}: {error}')
 
-    with caplog.at_level(logging.ERROR), anyio.move_on_after(200):
+    with caplog.at_level(logging.ERROR), anyio.move_on_after(_BUDGET_SECONDS + 60):
         async with anyio.create_task_group() as group:
-            for i in range(_OPERATIONS):
-                group.start_soon(one, i)
+            for lane in range(_CONCURRENCY):
+                group.start_soon(loop, lane)
+    print(f'grpc stress: {len(done)} operations')
 
     undecodable = [record.getMessage() for record in caplog.records if 'Undecodable gRPC reply' in record.getMessage()]
     assert not undecodable and not failures, '\n'.join([*undecodable, *failures[:20], f'{len(failures)} failures'])
