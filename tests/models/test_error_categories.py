@@ -1747,6 +1747,7 @@ CASES = [
         categories=_CONTEXT_WINDOW,
         attrs={'status_code': 400, 'provider_error_code': None, 'provider_error_type': 'invalid_request_error'},
     ),
+    # The live capture below is Basalt's, as measured in https://github.com/pydantic/pydantic-ai/pull/20218.
     Case(
         id='openai-compatible-context-window-exceeds-live',
         model=_openai,
@@ -1770,7 +1771,7 @@ CASES = [
             400,
             {
                 'error': {
-                    'message': 'This model started without image input (--vision), cannot read images.',
+                    'message': 'this server was started without image input (--vision), so it cannot read images',
                     'type': 'invalid_request_error',
                 }
             },

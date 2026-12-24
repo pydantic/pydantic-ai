@@ -113,7 +113,7 @@ _CONTEXT_WINDOW_MESSAGES = (
     'exceeds the context window',
 )
 """How OpenAI-compatible APIs that send no `context_length_exceeded` code word an overflow
-(OpenRouter, vLLM, Groq, Ollama Cloud)."""
+(OpenRouter, vLLM, Groq, Ollama Cloud, Basalt)."""
 
 
 def openai_compatible_status(code: str | None, error_type: str | None) -> int | None:
