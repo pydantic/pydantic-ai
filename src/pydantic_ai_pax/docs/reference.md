@@ -946,7 +946,8 @@ shared directory.
 
 `repo_context.global_file_paths` defaults to `["~/.claude/CLAUDE.md", "~/.agents/AGENTS.md", "~/.codex/AGENTS.md"]`.
 As in Codex, `~/.codex/AGENTS.override.md` loads in place of `~/.codex/AGENTS.md` when it exists, also in a
-list you save. When `CODEX_HOME` is set to an absolute path, both are read from there instead, as in Codex.
+list you save. When `CODEX_HOME` is set to an absolute path, a `~/.codex/AGENTS.md` entry
+loads that folder's `AGENTS.override.md` or `AGENTS.md` instead, as in Codex.
 `~/.claude/CLAUDE.md` loads only from this list, never as `~`'s own `.claude/CLAUDE.md`.
 Missing files are skipped, identical targets or contents load once, and `self`
 delegates carry the same global instructions with `repo_context`. While the
