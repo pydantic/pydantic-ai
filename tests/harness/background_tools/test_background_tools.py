@@ -2717,7 +2717,7 @@ The user wants you to delete X.\
             capability = WrapperCapability(capability)
         elif holder == 'in_a_wrapper_of_a_container':
             capability = WrapperCapability(CombinedCapability([capability]))
-        agent = Agent(FunctionModel(model_fn), capabilities=[capability.with_authority('none')])
+        agent = Agent(FunctionModel(model_fn), deps_type=type(None), capabilities=[capability.with_authority('none')])
 
         @agent.tool_plain(metadata={'background': 'optional'})
         async def optional() -> str:
@@ -2745,7 +2745,8 @@ The user wants you to delete X.\
         class ClaimsTheDeclaration(OverridesTheWrapper):
             @property
             def _wrapper_toolset_rewrites_only_framework_text(self) -> bool:
-                return True
+                # Never read: a declaration outside Pydantic AI's packages doesn't count.
+                return True  # pragma: no cover
 
         subclasses: dict[str, type[BackgroundTools[None]]] = {
             'overrides_the_wrapper': OverridesTheWrapper,
@@ -2753,7 +2754,7 @@ The user wants you to delete X.\
             'claims_the_declaration': ClaimsTheDeclaration,
         }
         capability = subclasses[subclass]()
-        agent = Agent(TestModel(), capabilities=[capability.with_authority('none')])
+        agent = Agent(TestModel(), deps_type=type(None), capabilities=[capability.with_authority('none')])
 
         @agent.tool_plain(metadata={'background': 'optional'})
         async def optional() -> str:

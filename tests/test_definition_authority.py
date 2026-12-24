@@ -78,7 +78,7 @@ from .function_model_prefix import TOOLS_CHANGE_MID_RUN
 
 def echo(text: str) -> str:
     """Echo `text`."""
-    return text  # pragma: no cover
+    return text
 
 
 def tools_toolset() -> FunctionToolset[None]:
