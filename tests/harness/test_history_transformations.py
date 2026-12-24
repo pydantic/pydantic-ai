@@ -827,9 +827,12 @@ TRANSFORM_EXEMPT: dict[str, str] = {
             'pydantic_ai.messages._close_out_dangling_tool_calls',
             'pydantic_ai.messages._merge_consecutive_messages',
             'pydantic_ai.messages._clean_message_history',
-            'pydantic_ai._agent_graph._history_to_start',
         ],
         _REPAIR,
+    ),
+    'pydantic_ai._agent_graph._history_to_start': (
+        "runs `_clean_message_history` on the history a run starts on, and gives a resumed run's merged trailing "
+        'request the `run_id` its requests share; it adds and drops no content'
     ),
     **dict.fromkeys(
         [
