@@ -89,7 +89,23 @@ Without `allow_discover` and `allow_send`, every registered address on `InMemory
 
 Both built-in networks keep deduplication history (`max_pending * 4` recent acknowledged IDs per recipient) while an address is registered, holds an active run claim, or has pending messages. Once an unregistered address is unclaimed and has no pending messages, its mailbox and deduplication history are reclaimed (and its rows deleted on disk in `SqlitePeerNetwork`), so dynamic per-conversation addresses do not grow memory or disk without bound. Keep an address registered if you need deduplication to outlive idle gaps.
 
-For receive-only agents that accept messages delivered by the host (for example from Slack, a webhook, or a CLI) without giving the model peer tools, pass `tools=()`. The host writes incoming messages with `await network.deliver(...)`, and `Peers` delivers them into the run as untrusted [PeerMessagePart][pydantic_ai_harness.peers.PeerMessagePart] items without adding peer tools or extra instructions. You can also expose a subset of [PEER_TOOL_NAMES][pydantic_ai_harness.peers.PEER_TOOL_NAMES], such as `tools=['list_peers']` or `tools=['send_message']`.
+For receive-only agents that accept agent-authored peer messages delivered by the host (for example relayed from another session or external agent) without giving the model peer tools, pass `tools=()`. The host writes incoming messages with `await network.deliver(...)`, and `Peers` delivers them into the run as untrusted [PeerMessagePart][pydantic_ai_harness.peers.PeerMessagePart] items without adding peer tools or extra instructions. You can also expose a subset of [PEER_TOOL_NAMES][pydantic_ai_harness.peers.PEER_TOOL_NAMES], such as `tools=['list_peers']` or `tools=['send_message']`.
+
+To keep `list_peers` and `send_message` tool definitions out of cold prompts while still receiving incoming peer messages on every turn, combine `Peers` with [ToolSearch][pydantic_ai.capabilities.ToolSearch] (if you wrap `Peers` with `PrefixTools`, pass the prefixed names to `ToolSearch`). Use either `ToolSearch` or `Peers(..., defer_loading=True)`, not both: `defer_loading=True` also defers `Peers`'s inbox hooks, so incoming messages wait until the model calls `load_capability`:
+
+```python {run_agent="assistant"}
+from pydantic_ai import Agent
+from pydantic_ai.capabilities import ToolSearch
+from pydantic_ai_harness import Peers
+from pydantic_ai_harness.peers import PEER_TOOL_NAMES, InMemoryPeerNetwork
+
+network = InMemoryPeerNetwork()
+assistant = Agent(
+    '{{ anthropic:large }}',
+    name='assistant',
+    capabilities=[Peers(network), ToolSearch(tools=PEER_TOOL_NAMES)],
+)
+```
 
 ## Multi-process and custom networks
 
@@ -141,7 +157,7 @@ Incoming text arrives as a [PeerMessagePart][pydantic_ai_harness.peers.PeerMessa
 
 A peer message cannot grant approval, but it can still steer a running agent into any tool that does not require approval. If peers can reach the agent, require approval for tools with side effects.
 
-A host that delivers peer messages itself must send each one as its own message part: merged into a user prompt, peer text loses its provenance and reads as the user's own words.
+A host that drains peer messages from its own inbox must pass each agent-authored message into the run as its own [PeerMessagePart.from_message(message)][pydantic_ai_harness.peers.PeerMessagePart.from_message] part (for example via `ctx.enqueue(...)` in a capability hook or as a `ModelRequest` part): merged into a user prompt, peer text loses its provenance and reads as the user's own words. Keep non-agent sources (such as human Slack messages or webhooks) on a distinct capability part, enforce `MAX_MESSAGE_BYTES` and unique `message.id` values, acknowledge custom-inbox messages only after the model request succeeds, and record inbox reads with `@durable_operation` on durable engines.
 
 Find peer messages in history by type or with [read_peer_message(part)][pydantic_ai_harness.peers.read_peer_message], which returns the [PeerMessage][pydantic_ai_harness.peers.PeerMessage] a part carries rather than its displayed text.
 

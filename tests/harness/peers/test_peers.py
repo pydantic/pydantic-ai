@@ -19,7 +19,7 @@ from inline_snapshot import snapshot
 from pydantic import TypeAdapter
 
 from pydantic_ai import Agent, AgentRunResult, DeferredToolRequests, DeferredToolResults, RunContext
-from pydantic_ai.capabilities import AbstractCapability, WrapRunHandler
+from pydantic_ai.capabilities import AbstractCapability, ToolSearch, WrapRunHandler
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.framing import wrap
 from pydantic_ai.messages import (
@@ -35,8 +35,9 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models import ModelRequestContext
-from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.run import EnqueueContent
 from pydantic_ai.tools import RunDurability
 from pydantic_ai_harness import InputGuardrail, Peers
@@ -44,6 +45,7 @@ from pydantic_ai_harness.guardrails import GuardrailResult
 from pydantic_ai_harness.peers import (
     MAX_MESSAGE_BYTES,
     MAX_PENDING,
+    PEER_TOOL_NAMES,
     InMemoryPeerNetwork,
     PeerDelivery,
     PeerEndpoint,
@@ -1560,3 +1562,85 @@ def _record_endpoint_calls(monkeypatch: pytest.MonkeyPatch, *, fail_release: boo
 
     monkeypatch.setattr(InMemoryPeerNetwork, 'endpoint', recording_endpoint)
     return calls
+
+
+async def test_peer_message_part_from_message_and_round_trip() -> None:
+    """Offline unit test of `PeerMessagePart.from_message` and JSON round trip; no model request to record as VCR."""
+    msg = PeerMessage(
+        id='m1',
+        sender=PeerSender(id='alice-id', handle='alice'),
+        recipient='bob',
+        text='hello from custom inbox',
+        sent_at=datetime(2026, 12, 23, tzinfo=UTC),
+        reply_to='m0',
+    )
+    part = PeerMessagePart.from_message(msg)
+    assert part.content == msg.text
+    assert part.source == ModelSource('peer `alice`')
+    assert part.sender == 'alice'
+    assert part.sender_id == 'alice-id'
+    assert part.id == 'm1'
+    assert part.reply_to == 'm0'
+    assert read_peer_message(part) == msg
+
+    same_id_msg = replace(msg, id='m2', sender=PeerSender(id='alice', handle='alice'), reply_to=None)
+    assert PeerMessagePart.from_message(same_id_msg).sender_id is None
+
+    raw = ModelMessagesTypeAdapter.dump_json([ModelRequest(parts=[part])])
+    reloaded = ModelMessagesTypeAdapter.validate_json(raw)
+    assert isinstance(reloaded[0], ModelRequest)
+    assert read_peer_message(reloaded[0].parts[0]) == msg
+
+
+@pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+async def test_tool_search_defers_peer_tools_while_receiving_messages() -> None:
+    net = InMemoryPeerNetwork()
+    await net.register('bob')
+    await net.deliver(
+        sender=PeerSender(id='bob', handle='bob'),
+        recipient='alice',
+        text='incoming while deferred',
+        idempotency_key='k0',
+    )
+
+    seen_tools: list[set[str]] = []
+    first_request_frames: list[UserPromptPart] = []
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen_tools.append({t.name for t in info.function_tools})
+        step = len(seen_tools)
+        if step == 1:
+            first_request_frames.extend(sent_peer_frames(messages))
+            return ModelResponse(parts=[ToolCallPart('search_tools', {'queries': ['send_message']}, tool_call_id='c1')])
+        if step == 2:
+            return ModelResponse(
+                parts=[ToolCallPart('send_message', {'to': 'bob', 'text': 'got it'}, tool_call_id='c2')]
+            )
+        return ModelResponse(parts=[TextPart('done')])
+
+    async def stream_fn(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        response = model_fn(messages, info)
+        for idx, part in enumerate(response.parts):
+            if isinstance(part, TextPart):
+                yield part.content
+            else:
+                assert isinstance(part, ToolCallPart)
+                yield {
+                    idx: DeltaToolCall(
+                        name=part.tool_name,
+                        json_args=part.args_as_json_str(),
+                        tool_call_id=part.tool_call_id,
+                    )
+                }
+
+    alice = Agent(
+        FunctionModel(model_fn, stream_function=stream_fn, profile=ModelProfile(supported_native_tools=frozenset())),
+        name='alice',
+        capabilities=[Peers(net), ToolSearch(tools=PEER_TOOL_NAMES)],
+    )
+    res = await alice.run('go')
+    assert res.output == 'done'
+    assert seen_tools[0] == {'search_tools'}
+    assert len(first_request_frames) == 1 and 'incoming while deferred' in str(first_request_frames[0].content)
+    assert 'send_message' in seen_tools[1]
+    assert [m.text for m in await net.list_pending('bob')] == ['got it']
