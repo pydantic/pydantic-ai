@@ -13,7 +13,7 @@ from typing import Literal, cast
 
 from pydantic_ai._capability_parts import effective_authority
 from pydantic_ai._genai_prices import best_effort_price
-from pydantic_ai._request_settings import merge_request_settings, resolve_request_settings
+from pydantic_ai._request_settings import sent_request_settings
 from pydantic_ai._unsupported_settings import suppress_warnings as suppress_unsupported_setting_warnings
 from pydantic_ai._usage_reservations import RequestReservation
 from pydantic_ai._utils import has_yaml_structured_suffix, is_text_like_media_type
@@ -400,7 +400,7 @@ class InContextCompaction(MigratesLegacySummaries[AgentDepsT], AbstractCapabilit
             response = await model_request(
                 model,
                 sent,
-                model_settings=await _sent_settings(ctx, model, settings),
+                model_settings=await sent_request_settings(model, settings, ctx),
                 model_request_parameters=parameters,
                 instrument=False,
             )
@@ -442,7 +442,7 @@ async def _counted_over_limit(
     parameters: ModelRequestParameters,
 ) -> UsageLimitExceeded | None:
     """The limit *sent*'s counted input tokens exceed, for this request or added to the run's usage, or `None`."""
-    sent_settings = await _sent_settings(ctx, model, settings)
+    sent_settings = await sent_request_settings(model, settings, ctx)
     # The request sent afterwards warns about settings the model ignores, so counting doesn't warn again, as in core.
     with suppress_unsupported_setting_warnings():
         counted = await model.count_tokens(sent, sent_settings, parameters)
@@ -465,20 +465,6 @@ async def _counted_over_limit(
     except UsageLimitExceeded as error:
         return error
     return None
-
-
-async def _sent_settings(
-    ctx: RunContext[AgentDepsT], model: Model, settings: ModelSettings | None
-) -> ModelSettings | None:
-    """*settings*, plus what the run's capabilities add with `resolve_model_settings`, as core adds them to its requests.
-
-    The record request goes through `pydantic_ai.direct.model_request`, which has no run to ask. A model that hands its
-    requests to a durable unit is sent *settings* alone: the unit adds the capabilities' settings where it sends the
-    request, so they're never recorded with its input.
-    """
-    if model._hands_requests_to_durable_unit():  # pyright: ignore[reportPrivateUsage]
-        return settings
-    return merge_request_settings(settings, await resolve_request_settings(ctx, model))
 
 
 def _count_unused(ctx: RunContext[AgentDepsT], response: ModelResponse) -> None:

@@ -11,7 +11,7 @@ import asyncio
 import json
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
 import httpx2
 import pytest
@@ -199,7 +199,7 @@ async def test_resolved_headers_reach_the_token_count_and_native_compaction(
         deps_type=str,
         capabilities=[TenantCredentials(), RecordedSettings(seen), NativeCompaction(), Instrumentation()],
     )
-    settings: ModelSettings = {'max_tokens': 1000, 'extra_headers': {'X-Request-Id': 'r1'}}
+    settings: ModelSettings = {'max_tokens': 1000, 'timeout': 7, 'extra_headers': {'X-Request-Id': 'r1'}}
 
     result = await agent.run(
         'go',
@@ -214,6 +214,8 @@ async def test_resolved_headers_reach_the_token_count_and_native_compaction(
     assert request_capture.paths == paths
     assert [headers.get_list('authorization') for headers in request_capture.headers] == [[f'Bearer {SECRET}']] * 3
     assert [headers['x-request-id'] for headers in request_capture.headers] == ['r1'] * 3
+    timeouts = [cast(dict[str, float], extensions['timeout'])['read'] for extensions in request_capture.extensions]
+    assert timeouts == [7] * 3
     assert seen == [settings]
     assert SECRET not in json.dumps(capfire.exporter.exported_spans_as_dict(), default=str)
 

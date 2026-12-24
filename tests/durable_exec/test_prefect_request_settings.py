@@ -325,7 +325,11 @@ class CountsAndCompactsInner(AsksInner):
 
 @pytest.mark.parametrize('credential', [True, False], ids=['credential', 'tenant-header'])
 async def test_token_counts_and_native_compactions_are_sent_and_keyed_on_resolved_settings(credential: bool) -> None:
-    """The tasks that count and compact get each tenant's settings, and are keyed on them or run uncached, like the request's."""
+    """The tasks that count and compact get each tenant's settings, and are keyed on them like the request's.
+
+    A repeated run's count and request are served from the cache, or sent again when the settings hold a credential. Its
+    compaction is always sent again (https://github.com/pydantic/pydantic-ai/issues/20189).
+    """
     sent: list[tuple[str, ModelSettings | None]] = []
     models: list[Model] = []
     inner_model = CountingCompactingModel(sent)
@@ -349,18 +353,16 @@ async def test_token_counts_and_native_compactions_are_sent_and_keyed_on_resolve
     @flow
     async def run_flow() -> list[str]:
         flow_run_ids.append(_current_flow_run_id())
-        return [(await outer.run('go', deps=tenant)).output for tenant in ('acme', 'globex')]
+        return [(await outer.run('go', deps=tenant)).output for tenant in ('acme', 'globex', 'acme')]
 
     since = time.time()
-    assert await run_flow() == ['done', 'done']
+    assert await run_flow() == ['done'] * 3
     header = 'Authorization' if credential else 'X-Tenant'
-    values = list(_SECRETS.values()) if credential else list(_SECRETS)
-    assert sent == [
-        (kind, {'extra_headers': {header: value}})
-        for value in values
-        for kind in ('compact_messages', 'count_tokens', 'request')
-    ]
-    assert models == [inner_model] * 6
+    acme, globex = _SECRETS.values() if credential else _SECRETS
+    kinds = ['compact_messages', 'count_tokens', 'request']
+    expected = [(acme, kinds), (globex, kinds), (acme, kinds if credential else kinds[:1])]
+    assert sent == [(kind, {'extra_headers': {header: value}}) for value, sent_kinds in expected for kind in sent_kinds]
+    assert models == [inner_model] * 9
     recorded = await _recorded(flow_run_ids[0], since)
     assert not any(secret in recorded for secret in _SECRETS.values())
 
