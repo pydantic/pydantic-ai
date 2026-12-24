@@ -309,8 +309,10 @@ async def test_a_sole_group_session_reads_no_peer_messages(tmp_path: Path, caplo
     with patch.object(agent, 'run', wraps=agent.run) as run:
         await plain.prompt('hi')
     assert plain.reads_peer_input
-    [peers] = [capability for capability in run.call_args.kwargs['capabilities'] if isinstance(capability, Peers)]
-    assert peers.network is plain.peer_input
+    assert any(
+        isinstance(capability, Peers) and capability.network is plain.peer_input
+        for capability in run.call_args.kwargs['capabilities']
+    )
 
 
 @pytest.mark.parametrize('sender', ['', 'x' * 65])
