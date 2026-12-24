@@ -186,8 +186,7 @@ class E2BSandbox(AbstractCapability[AgentDepsT]):
     async def wake(self, ref: WorkspaceRef) -> None:
         """Resume a paused sandbox by ID without running a command."""
         check_provider(ref, 'e2b')
-        timeout = self.sandbox_timeout if self.idle_timeout is None else min(self.idle_timeout, self.sandbox_timeout)
-        await _backend.wake_sandbox(ref.id, timeout=timeout, client=self.client)
+        await self.backend(ref).get_sandbox()
 
     async def destroy(self, ref: WorkspaceRef) -> None:
         """Kill a sandbox by ID, including paused sandboxes, without attaching."""

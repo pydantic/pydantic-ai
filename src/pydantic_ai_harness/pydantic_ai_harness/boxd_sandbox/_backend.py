@@ -221,18 +221,20 @@ def _check_isolated_for_lifecycle(machine_id: str, machine: Machine, verb: str) 
 
 @asynccontextmanager
 async def _lifecycle_client(client: AsyncBoxd | None, machine_id: str) -> AsyncGenerator[AsyncBoxd]:
-    """Validate `machine_id` and borrow `client` (or open and close a temporary one)."""
+    """Validate `machine_id`, borrow `client` (or open/close a temporary one), and map auth errors."""
     require_asyncio(_ASYNCIO_ONLY)
     if not machine_id.strip():
         raise ValueError('boxd workspace ref id cannot be empty')
-    owned: AsyncBoxd | None = None
-    if client is None:
-        client = owned = _new_client()
+    active = _new_client() if client is None else client
     try:
-        yield client
+        yield active
+    except boxd.BoxdError as error:
+        if _credentials_rejected(error):
+            raise WorkspaceAccessError(_AUTH_MESSAGE) from error
+        raise
     finally:
-        if owned is not None:
-            await _close_quietly(owned)
+        if client is None:
+            await _close_quietly(active)
 
 
 async def destroy_machine(client: AsyncBoxd | None, machine_id: str) -> None:
@@ -255,10 +257,6 @@ async def destroy_machine(client: AsyncBoxd | None, machine_id: str) -> None:
                 await active.machines.delete(machine.id)
             except boxd.NotFoundError:
                 return
-            except boxd.BoxdError as error:
-                if _credentials_rejected(error):
-                    raise WorkspaceAccessError(_AUTH_MESSAGE) from error
-                raise
 
 
 async def machine_status(client: AsyncBoxd | None, machine_id: str) -> SandboxState:
@@ -269,10 +267,6 @@ async def machine_status(client: AsyncBoxd | None, machine_id: str) -> SandboxSt
                 machine = await active.machines.get(machine_id)
             except boxd.NotFoundError:
                 return 'missing'
-            except boxd.BoxdError as error:
-                if _credentials_rejected(error):
-                    raise WorkspaceAccessError(_AUTH_MESSAGE) from error
-                raise
         _check_isolated_for_lifecycle(machine_id, machine, 'inspect')
         return _BOXD_STATES.get(machine.status, 'unknown')
 
@@ -285,9 +279,10 @@ async def sleep_machine(client: AsyncBoxd | None, machine_id: str) -> None:
                 try:
                     machine = await active.machines.get(machine_id)
                     _check_isolated_for_lifecycle(machine_id, machine, 'hibernate')
-                    if machine.status in ('destroyed', 'failed'):
+                    state = _BOXD_STATES.get(machine.status, 'unknown')
+                    if state == 'ended':
                         raise WorkspaceGoneError(_gone_message(machine_id))
-                    if machine.status in ('suspended', 'hibernated', 'stopped'):
+                    if state == 'stopped':
                         return
                     await active.machines.hibernate(machine.id)
                 except boxd.NotFoundError as error:
@@ -302,10 +297,7 @@ async def wake_machine(client: AsyncBoxd | None, machine_id: str) -> None:
                 try:
                     machine = await active.machines.get(machine_id)
                     _check_isolated_for_lifecycle(machine_id, machine, 'wake')
-                    if (refusal := _refusal(machine)) is not None:
-                        raise WorkspaceUnavailableError(refusal)
-                    if machine.status in ('destroyed', 'failed'):
-                        raise WorkspaceGoneError(_gone_message(machine_id))
+                    _check_attachable(machine_id, machine)
                     if machine.status == 'running':
                         return
                     if machine.status == 'stopped':

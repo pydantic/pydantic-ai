@@ -5,6 +5,10 @@ environment and leaves lifetime ownership to the caller holding a
 [`WorkspaceRef`][pydantic_ai.workspaces.WorkspaceRef]. These protocols expose the single-sandbox
 verbs on sandbox capabilities so applications can create, inspect, pause, resume, and destroy
 sandboxes without importing each provider's SDK directly.
+
+Across every protocol below, missing or refused credentials raise
+[`WorkspaceAccessError`][pydantic_ai.workspaces.WorkspaceAccessError] and transient provider
+failures propagate unchanged so callers do not mistake an outage for a deleted sandbox.
 """
 
 from __future__ import annotations
@@ -33,13 +37,13 @@ SandboxState: TypeAlias = Literal[
 """Live state of a sandbox as observed from its provider without waking it.
 
 - `'starting'`: being provisioned, booted, or restored.
-- `'running'`: awake and able to accept work.
+- `'running'`: provider reports the sandbox is running.
 - `'stopping'`: transitioning to a stopped, paused, or archived state.
 - `'stopped'`: paused, suspended, hibernated, archived, or stopped, with identity and files kept.
 - `'deleting'`: being permanently removed.
 - `'ended'`: permanently terminated or failed and cannot be restarted.
 - `'missing'`: provider confirmed this account has no such sandbox.
-- `'unknown'`: provider reported a state outside the categories above; callers must keep the ref.
+- `'unknown'`: provider reported an unclassified state; callers must keep the ref.
 """
 
 
@@ -57,17 +61,16 @@ class SandboxProvider(Protocol):
         Performs no I/O. When `ref` is `None`, the first operation on the returned backend creates
         the sandbox using this provider's configured creation options and sets `backend.ref`.
         Raises `UserError` if this provider is configured to attach only and cannot create one.
-        Backends that open their own SDK client (such as `DaytonaSandboxBackend` and
-        `BoxdSandboxBackend` when no `client=` was passed) should be closed with `aclose()`.
+        For providers whose SDK uses a persistent client (such as `DaytonaSandbox` and
+        `BoxdSandbox`), pass a caller-managed `client=` when sharing the capability through this
+        protocol so callers have no backend client to close.
         """
         ...
 
     async def destroy(self, ref: WorkspaceRef) -> None:
         """Permanently delete the sandbox named by `ref`, whether running or stopped.
 
-        Succeeds quietly when the provider confirms the sandbox is already gone. Raises
-        [`WorkspaceAccessError`][pydantic_ai.workspaces.WorkspaceAccessError] on missing or refused
-        credentials, and lets transient failures propagate.
+        Succeeds quietly when the provider confirms the sandbox is already gone.
         """
         ...
 
@@ -80,9 +83,6 @@ class SupportsSandboxStatus(Protocol):
         """Read the live state of `ref` without waking, attaching, or running commands.
 
         Returns `'missing'` only when the provider confirms this account has no such sandbox.
-        Raises [`WorkspaceAccessError`][pydantic_ai.workspaces.WorkspaceAccessError] on missing or
-        refused credentials, and lets transient provider failures propagate so callers do not
-        mistake an outage for a deleted sandbox.
         """
         ...
 
@@ -93,25 +93,19 @@ class SupportsSandboxSleep(Protocol):
 
     Only providers with an explicit sleep operation implement this protocol. `sleep` requests a
     transition that preserves the sandbox's identity and filesystem for later reuse without
-    promising that running processes survive.
+    promising that running processes survive. Both methods are idempotent when the sandbox is
+    already in the target state and raise
+    [`WorkspaceGoneError`][pydantic_ai.workspaces.WorkspaceGoneError] if it is gone or ended.
     """
 
     async def sleep(self, ref: WorkspaceRef) -> None:
         """Pause or stop the sandbox named by `ref` without waking it first.
 
-        Succeeds quietly when the sandbox is already stopped. Raises
-        [`WorkspaceGoneError`][pydantic_ai.workspaces.WorkspaceGoneError] if it is gone or ended,
-        and [`WorkspaceAccessError`][pydantic_ai.workspaces.WorkspaceAccessError] on refused
-        credentials.
+        Refuses with [`WorkspaceError`][pydantic_ai.workspaces.WorkspaceError] if stopping the
+        sandbox would delete it (for example, Docker `--rm` or an ephemeral Daytona sandbox).
         """
         ...
 
     async def wake(self, ref: WorkspaceRef) -> None:
-        """Resume or start a stopped sandbox named by `ref` without running an agent command.
-
-        Succeeds quietly when the sandbox is already running. Raises
-        [`WorkspaceGoneError`][pydantic_ai.workspaces.WorkspaceGoneError] if it is gone or ended,
-        and [`WorkspaceAccessError`][pydantic_ai.workspaces.WorkspaceAccessError] on refused
-        credentials.
-        """
+        """Resume or start a stopped sandbox named by `ref` without running an agent command."""
         ...

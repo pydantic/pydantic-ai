@@ -178,24 +178,27 @@ class BoxdSandbox(AbstractCapability[AgentDepsT]):
             desktop=desktop,
         )
 
+    def _backend_kwargs(self, ref: WorkspaceRef | None) -> dict[str, Any]:
+        return {
+            'client': self.client,
+            'ref': ref,
+            'org': self.org,
+            'snapshot': self.snapshot,
+            'vcpu': self.vcpu,
+            'auto_suspend_timeout': self.idle_timeout,
+            'working_dir': self.working_dir,
+            'env': self.env,
+            'secrets': self.secrets,
+            'desktop': self.desktop,
+        }
+
     def backend(self, ref: WorkspaceRef | None = None) -> BoxdSandboxBackend:
         """Build a lazy backend for an existing machine (`ref`) or a fresh one (`ref=None`).
 
-        When `self.client` is `None`, the returned backend opens its own `AsyncBoxd` on first use;
-        close it with `await backend.aclose()` when done.
+        Pass a caller-managed `client=` when sharing this capability across provider-neutral code;
+        when `self.client` is `None`, close the returned backend with `await backend.aclose()`.
         """
-        return BoxdSandboxBackend(
-            client=self.client,
-            ref=ref,
-            org=self.org,
-            snapshot=self.snapshot,
-            vcpu=self.vcpu,
-            auto_suspend_timeout=self.idle_timeout,
-            working_dir=self.working_dir,
-            env=self.env,
-            secrets=self.secrets,
-            desktop=self.desktop,
-        )
+        return BoxdSandboxBackend(**self._backend_kwargs(ref))
 
     async def status(self, ref: WorkspaceRef) -> SandboxState:
         """Read an isolated machine's live state without waking or executing on it."""
@@ -243,19 +246,7 @@ class BoxdSandbox(AbstractCapability[AgentDepsT]):
         """Build the backend for this run. No I/O here: it attaches or creates on first use."""
         if ref is not None and ref.provider != 'boxd':
             return None
-        return _SuppliedBackend(
-            run_id=ctx.run_id,
-            client=self.client,
-            ref=ref,
-            org=self.org,
-            snapshot=self.snapshot,
-            vcpu=self.vcpu,
-            auto_suspend_timeout=self.idle_timeout,
-            working_dir=self.working_dir,
-            env=self.env,
-            secrets=self.secrets,
-            desktop=self.desktop,
-        )
+        return _SuppliedBackend(run_id=ctx.run_id, **self._backend_kwargs(ref))
 
     async def wrap_run(self, ctx: RunContext[AgentDepsT], *, handler: WrapRunHandler) -> AgentRunResult[Any]:
         # Only the backend this run built: one passed in as `workspace=`, such as a parent run's

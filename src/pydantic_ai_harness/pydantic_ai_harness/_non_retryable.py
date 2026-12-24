@@ -78,9 +78,9 @@ def failure_record(error: Exception) -> dict[str, str]:
     An error [`is_non_retryable`][pydantic_ai.durable_exec.is_non_retryable] counts without its class being listed,
     like a `FallbackExceptionGroup` whose every error is non-retryable, is recorded with its own class.
     """
-    if _BUILT_FROM_MESSAGE.get(type(error).__name__) is type(error):
-        return {'type': type(error).__name__, 'message': str(error)}
-    error_type = next((cls for cls in type(error).__mro__ if cls in NON_RETRYABLE_ERRORS), type(error))
+    error_type = type(error)
+    if not journals_failure(error):
+        error_type = next((cls for cls in error_type.__mro__ if cls in NON_RETRYABLE_ERRORS), error_type)
     return {'type': error_type.__name__, 'message': str(error)}
 
 

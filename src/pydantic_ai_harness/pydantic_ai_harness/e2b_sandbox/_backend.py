@@ -227,10 +227,6 @@ def _is_lifetime_refusal(error: e2b.SandboxException) -> bool:
     return status is not None and 400 <= status < 500 and 'timeout cannot be greater than' in str(error).lower()
 
 
-# Status whose create refusal no retry can fix: an unknown template (401/403 are handled as access errors).
-_REFUSED_CREATE_STATUSES = frozenset({404})
-
-
 def _is_create_refusal(error: e2b.SandboxException) -> bool:
     """Whether E2B refused the create request itself, so retrying it cannot succeed.
 
@@ -238,7 +234,7 @@ def _is_create_refusal(error: e2b.SandboxException) -> bool:
     i/o timeout` for a transient upstream failure, and ending the run on a status we do not
     recognise costs more than retrying it.
     """
-    return error.status_code in _REFUSED_CREATE_STATUSES or _is_lifetime_refusal(error)
+    return error.status_code == 404 or _is_lifetime_refusal(error)
 
 
 def _refused_message(context: str, error: e2b.SandboxException) -> str:
@@ -326,6 +322,7 @@ class E2BSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesystem, 
     ) -> None:
         if ref is not None:
             check_provider(ref, 'e2b')
+            _check_sandbox_id(ref.id)
         if sandbox is not None and ref is not None:
             raise ValueError('pass either `sandbox` or `ref`, not both')
         check_env_types(env)
@@ -901,77 +898,47 @@ def _check_sandbox_id(sandbox_id: str) -> None:
         raise ValueError('E2B workspace ref id cannot be empty')
 
 
+@asynccontextmanager
+async def _lifecycle_errors(sandbox_id: str) -> AsyncGenerator[None]:
+    """Validate `sandbox_id` and map E2B auth/not-found failures for lifecycle operations."""
+    require_asyncio(_ASYNCIO_ONLY)
+    _check_sandbox_id(sandbox_id)
+    try:
+        yield
+    except e2b.SandboxNotFoundException as error:
+        raise WorkspaceGoneError(_unavailable_message(sandbox_id, found=False)) from error
+    except e2b.AuthenticationException as error:
+        raise _auth_error(error) from error
+    except e2b.SandboxException as error:
+        if _is_forbidden(error):
+            raise _auth_error(error) from error
+        raise
+
+
 async def kill_sandbox(sandbox_id: str, *, client: e2b.E2B | None = None) -> None:
     """Kill a sandbox by ID without connecting: connecting would resume a paused sandbox and bill it.
 
     A sandbox that is already gone returns quietly (E2B's kill answers `False`); rejected
     credentials raise `WorkspaceAccessError`, like any other operation.
     """
-    require_asyncio(_ASYNCIO_ONLY)
-    _check_sandbox_id(sandbox_id)
-    try:
+    async with _lifecycle_errors(sandbox_id):
         await _sandboxes(client).kill(sandbox_id)
-    except e2b.AuthenticationException as error:
-        raise _auth_error(error) from error
-    except e2b.SandboxException as error:
-        if _is_forbidden(error):
-            raise _auth_error(error) from error
-        raise
 
 
 async def sandbox_status(sandbox_id: str, *, client: e2b.E2B | None = None) -> SandboxState:
     """Read the live state of an E2B sandbox without waking or attaching to it."""
-    require_asyncio(_ASYNCIO_ONLY)
-    _check_sandbox_id(sandbox_id)
     try:
-        info = await _sandboxes(client).get_info(sandbox_id)
-    except e2b.SandboxNotFoundException:
+        async with _lifecycle_errors(sandbox_id):
+            info = await _sandboxes(client).get_info(sandbox_id)
+    except WorkspaceGoneError:
         return 'missing'
-    except e2b.AuthenticationException as error:
-        raise _auth_error(error) from error
-    except e2b.SandboxException as error:
-        if _is_forbidden(error):
-            raise _auth_error(error) from error
-        raise
     return _E2B_STATES.get(str(info.state), 'unknown')
 
 
 async def sleep_sandbox(sandbox_id: str, *, client: e2b.E2B | None = None) -> None:
     """Pause an E2B sandbox by ID without connecting to it first."""
-    require_asyncio(_ASYNCIO_ONLY)
-    _check_sandbox_id(sandbox_id)
-    try:
+    async with _lifecycle_errors(sandbox_id):
         await _sandboxes(client).pause(sandbox_id)
-    except e2b.SandboxNotFoundException as error:
-        raise WorkspaceGoneError(_unavailable_message(sandbox_id, found=False)) from error
-    except e2b.AuthenticationException as error:
-        raise _auth_error(error) from error
-    except e2b.SandboxException as error:
-        if _is_forbidden(error):
-            raise _auth_error(error) from error
-        raise
-
-
-async def wake_sandbox(
-    sandbox_id: str, *, timeout: int = DEFAULT_SANDBOX_TIMEOUT, client: e2b.E2B | None = None
-) -> None:
-    """Resume a paused E2B sandbox by ID without running a command."""
-    require_asyncio(_ASYNCIO_ONLY)
-    _check_sandbox_id(sandbox_id)
-    try:
-        await _sandboxes(client).connect(sandbox_id, timeout=timeout)
-    except e2b.SandboxNotFoundException as error:
-        raise WorkspaceGoneError(_unavailable_message(sandbox_id, found=False)) from error
-    except e2b.AuthenticationException as error:
-        raise _auth_error(error) from error
-    except e2b.SandboxException as error:
-        if _is_forbidden(error):
-            raise _auth_error(error) from error
-        if type(error) is e2b.SandboxException and _is_lifetime_refusal(error):
-            raise WorkspaceUnavailableError(
-                _refused_message(f'Could not wake E2B sandbox {sandbox_id!r}', error)
-            ) from error
-        raise
 
 
 async def _is_running(sandbox: e2b.AsyncSandbox) -> bool:

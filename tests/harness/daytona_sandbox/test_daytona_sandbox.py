@@ -24,6 +24,7 @@ from pydantic_ai.workspaces import (
     ReadOnlyWorkspace,
     Workspace,
     WorkspaceAccessError,
+    WorkspaceError,
     WorkspaceGoneError,
     WorkspaceReadOnlyError,
     WorkspaceRef,
@@ -611,9 +612,9 @@ async def test_sleep_and_wake_lifecycle_and_errors(fake_daytona: FakeDaytona) ->
     sandbox = fake_daytona.sandbox('sb-1')
     ref = WorkspaceRef(provider='daytona', id=sandbox.id)
 
-    # Already running wake is a no-op.
+    # Already running wake succeeds quietly.
     await provider.wake(ref)
-    assert sandbox.start_calls == []
+    assert sandbox.state == daytona.SandboxState.STARTED
 
     # Sleep stops a running sandbox, and a second sleep is a no-op without waking.
     await provider.sleep(ref)
@@ -623,9 +624,10 @@ async def test_sleep_and_wake_lifecycle_and_errors(fake_daytona: FakeDaytona) ->
     assert len(sandbox.stop_calls) == 1
 
     # Wake starts a stopped sandbox.
+    starts_before = len(sandbox.start_calls)
     await provider.wake(ref)
     assert sandbox.state == daytona.SandboxState.STARTED
-    assert len(sandbox.start_calls) == 1
+    assert len(sandbox.start_calls) == starts_before + 1
 
     # Missing or deleting sandboxes raise WorkspaceGoneError.
     with pytest.raises(WorkspaceGoneError):
@@ -639,7 +641,7 @@ async def test_sleep_and_wake_lifecycle_and_errors(fake_daytona: FakeDaytona) ->
     with pytest.raises(WorkspaceGoneError):
         await provider.wake(ref)
 
-    # BUILD_FAILED is terminal and raises WorkspaceGoneError on sleep/wake.
+    # BUILD_FAILED is terminal and raises WorkspaceGoneError on sleep, wake, and attach.
     failed = fake_daytona.sandbox('sb-failed')
     failed.state = daytona.SandboxState.BUILD_FAILED
     failed_ref = WorkspaceRef(provider='daytona', id=failed.id)
@@ -647,6 +649,13 @@ async def test_sleep_and_wake_lifecycle_and_errors(fake_daytona: FakeDaytona) ->
         await provider.sleep(failed_ref)
     with pytest.raises(WorkspaceGoneError):
         await provider.wake(failed_ref)
+
+    # Ephemeral sandboxes (auto_delete_interval=0) refuse sleep because stop() would delete them.
+    ephemeral = fake_daytona.sandbox('sb-ephemeral')
+    ephemeral.auto_delete_interval = 0
+    with pytest.raises(WorkspaceError, match='ephemeral'):
+        await provider.sleep(WorkspaceRef(provider='daytona', id=ephemeral.id))
+    assert ephemeral.stop_calls == []
 
     # TOCTOU: deleted between get() and stop()/start() raises WorkspaceGoneError.
     raced = fake_daytona.sandbox('sb-raced')

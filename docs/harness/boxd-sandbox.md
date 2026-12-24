@@ -82,25 +82,26 @@ ref = result.workspace.ref  # or store this, and pass `workspace=ref` to a later
 
 The history records the machine as a `WorkspaceRef`, or "ref": the provider's name and the machine's ID. `result.workspace.ref` is the same ref, for continuing without the history.
 
-If the machine has been deleted, the run raises `WorkspaceUnavailableError`. Pass `workspace='new'` to start over. [Workspaces](../workspace.md#continuing-in-the-same-workspace) covers how runs find their workspace.
+If the machine has been deleted, the run raises `WorkspaceGoneError` (a subclass of `WorkspaceUnavailableError`); rejected or missing credentials raise `WorkspaceAccessError`. Pass `workspace='new'` to start over. [Workspaces](../workspace.md#continuing-in-the-same-workspace) covers how runs find their workspace.
 
 The ref holds no credentials, so the process that reattaches needs `BOXD_API_KEY` or a `client=` too.
 
 ## Prepare a machine before the run
 
-To seed files before the agent starts, build the backend yourself, write through a `Workspace`, and pass the backend to the run:
+To seed files before the agent starts, call `backend()` with no ref on your configured `BoxdSandbox`, write through a `Workspace`, and pass the backend to the run:
 
 ```python {names="defined"}
 from pydantic_ai import Agent
 from pydantic_ai.workspaces import Workspace
-from pydantic_ai_harness.boxd_sandbox import BoxdSandbox, BoxdSandboxBackend
+from pydantic_ai_harness.boxd_sandbox import BoxdSandbox
 from pydantic_ai_harness.coder import Coder
 
-agent = Agent('{{ anthropic:large }}', capabilities=[BoxdSandbox(), Coder()])
+sandbox = BoxdSandbox(working_dir='/home/boxd/project')
+agent = Agent('{{ anthropic:large }}', capabilities=[sandbox, Coder()])
 
 
 async def run_in_prepared_machine() -> str:
-    backend = BoxdSandboxBackend(working_dir='/home/boxd/project')
+    backend = sandbox.backend()
     try:
         await Workspace(backend).write_text('TASK.md', 'Add a `--version` flag to cli.py.\n')
         result = await agent.run('Do the task in TASK.md.', workspace=backend)
@@ -109,12 +110,35 @@ async def run_in_prepared_machine() -> str:
         await backend.aclose()
         ref = backend.ref  # set once the machine exists
         if ref is not None:
-            await BoxdSandbox().destroy(ref)
+            await sandbox.destroy(ref)
 ```
 
-The run leaves a backend you built open, so close it with `aclose()`. That closes the client it opened from the environment, not the machine. A `client=` you passed is never closed. To keep the machine, store `backend.ref` instead of destroying it.
+The run leaves a backend you built open, so close it with `aclose()` when no `client=` was passed. That closes the client it opened from the environment, not the machine. Pass a caller-managed `client=` when sharing `BoxdSandbox` through `SandboxProvider` so generic callers have no backend client to close and avoid repeated session exchanges. To keep the machine, store `backend.ref` instead of destroying it.
 
 For boxd features the workspace API doesn't cover, such as snapshots and public URLs, `await backend.get_sandbox()` returns the machine's `boxd.Machine` record. Use its `id` with your own `boxd.AsyncBoxd`.
+
+## Check status, sleep, and wake
+
+`BoxdSandbox` implements `SupportsSandboxStatus` and `SupportsSandboxSleep`:
+
+```python {names="defined"}
+from pydantic_ai.workspaces import WorkspaceRef
+from pydantic_ai_harness import SupportsSandboxSleep, SupportsSandboxStatus
+from pydantic_ai_harness.boxd_sandbox import BoxdSandbox
+
+
+async def pause_if_running(sandbox: BoxdSandbox[None], ref: WorkspaceRef) -> None:
+    if (
+        isinstance(sandbox, SupportsSandboxStatus)
+        and isinstance(sandbox, SupportsSandboxSleep)
+        and await sandbox.status(ref) == 'running'
+    ):
+        await sandbox.sleep(ref)
+```
+
+- `status(ref)` reads the live state without waking or executing on the machine, unlike the first operation through `backend(ref)`.
+- `sleep(ref)` hibernates a running isolated machine to disk (returning quietly if already suspended, hibernated, or stopped); `wake(ref)` dispatches `start`, `resume`, or `wake` based on the machine's current state without running a command. Both refuse non-isolated machines with `ValueError`, raise `WorkspaceGoneError` if the machine is gone or failed, and raise `WorkspaceAccessError` on missing or refused credentials.
+- See [Workspaces](../workspace.md#sandbox-lifecycle-controls) for provider-neutral lifecycle helpers.
 
 ## Give the agent a desktop
 

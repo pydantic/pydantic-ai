@@ -721,7 +721,6 @@ class FakeAsyncSandboxFactory:
 
     async def get_info(self, id: str) -> types.SimpleNamespace:
         self._control.clients.append(self._client)
-        self._control.get_info_calls.append(id)
         await anyio.lowlevel.checkpoint()
         if self._control.get_info_error is not None:
             raise self._control.get_info_error
@@ -732,7 +731,6 @@ class FakeAsyncSandboxFactory:
 
     async def pause(self, id: str) -> bool:
         self._control.clients.append(self._client)
-        self._control.pause_calls.append(id)
         await anyio.lowlevel.checkpoint()
         if self._control.pause_error is not None:
             raise self._control.pause_error
@@ -781,9 +779,7 @@ class FakeE2B:
     kill_command_error: Exception | None = None
     # Raised by the `AsyncSandbox.kill(id)` class method that `destroy` uses.
     kill_error: Exception | None = None
-    get_info_calls: list[str] = field(default_factory=list[str])
     get_info_error: Exception | None = None
-    pause_calls: list[str] = field(default_factory=list[str])
     pause_error: Exception | None = None
     fs_error: Exception | None = None
     read_error: Exception | None = None

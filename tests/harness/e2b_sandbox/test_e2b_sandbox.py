@@ -14,7 +14,7 @@ from typing import Any
 import anyio
 import pytest
 from e2b import SandboxNetworkOpts
-from e2b.exceptions import AuthenticationException, SandboxException
+from e2b.exceptions import AuthenticationException, RateLimitException, SandboxException
 from inline_snapshot import snapshot
 
 from pydantic_ai import Agent
@@ -769,6 +769,6 @@ async def test_sleep_and_wake_lifecycle_and_errors(fake_e2b: FakeE2B) -> None:
     fake_e2b.connect_error = SandboxException('400: Timeout cannot be greater than 1 hours', status_code=400)
     with pytest.raises(WorkspaceUnavailableError, match='Hobby plans allow at most 3600 seconds'):
         await provider.wake(ref)
-    fake_e2b.connect_error = SandboxException('500: error', status_code=500)
-    with pytest.raises(SandboxException, match='500'):
+    fake_e2b.connect_error = RateLimitException('slow down')
+    with pytest.raises(RateLimitException, match='slow down'):
         await provider.wake(ref)

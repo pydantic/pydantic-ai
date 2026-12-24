@@ -508,7 +508,7 @@ async def turn(conv: Conversation, prompt: str) -> str:
     history = ModelMessagesTypeAdapter.validate_json(conv.history) if conv.history else None
     try:
         result = await agent.run(prompt, deps=conv, message_history=history, workspace=ref)
-    except WorkspaceUnavailableError:  # expired or destroyed: start a new sandbox
+    except WorkspaceGoneError:  # confirmed deleted or expired: start a new sandbox (never catch WorkspaceAccessError here)
         result = await agent.run(prompt, deps=conv, message_history=history, workspace='new')
     if result.workspace.ref is not None:
         conv.sandbox_ref = REF.dump_json(result.workspace.ref)

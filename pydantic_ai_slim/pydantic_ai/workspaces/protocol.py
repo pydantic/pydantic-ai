@@ -98,7 +98,7 @@ class WorkspaceUnavailableError(WorkspaceError):
 
 
 class WorkspaceGoneError(WorkspaceUnavailableError):
-    """The provider confirmed this account has no such environment (deleted, expired, or never existed)."""
+    """The provider confirmed this environment was deleted or can no longer run (deleted, expired, failed, or missing)."""
 
 
 class WorkspaceAccessError(WorkspaceUnavailableError):

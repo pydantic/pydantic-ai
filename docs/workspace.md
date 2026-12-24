@@ -386,6 +386,35 @@ delete it or its provider's lifetime settings stop it. Each sandbox page shows h
 - If you delete the sandbox after each run, pass `workspace='new'` when you continue its history, or the
   next run raises `WorkspaceUnavailableError`.
 
+## Sandbox lifecycle controls
+
+Applications managing sandboxes outside a run can use the harness lifecycle protocols
+(`SandboxProvider`, `SupportsSandboxStatus`, and `SupportsSandboxSleep`) without importing each
+provider's SDK:
+
+```python {names="defined"}
+from pydantic_ai.workspaces import WorkspaceRef
+from pydantic_ai_harness import (
+    SandboxProvider,
+    SupportsSandboxSleep,
+    SupportsSandboxStatus,
+)
+
+
+async def pause_if_running(provider: SandboxProvider, ref: WorkspaceRef) -> None:
+    if (
+        isinstance(provider, SupportsSandboxStatus)
+        and isinstance(provider, SupportsSandboxSleep)
+        and await provider.status(ref) == 'running'
+    ):
+        await provider.sleep(ref)
+```
+
+`status(ref)` inspects the live state without waking a paused sandbox, while the first operation
+through `backend(ref)` may wake it. For providers whose SDK keeps a persistent client (`DaytonaSandbox`
+and `BoxdSandbox`), pass a caller-managed `client=` when sharing the capability through
+`SandboxProvider` so generic callers have no backend client to close.
+
 ## Hand the workspace to another agent
 
 `workspace=` also takes a live workspace. Here the coding agent asks a reviewer to check its work. The

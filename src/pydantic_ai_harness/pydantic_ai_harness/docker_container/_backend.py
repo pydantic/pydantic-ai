@@ -217,6 +217,7 @@ def _is_missing(result: CommandResult) -> bool:
 
 
 _DOCKER_STATES: Mapping[str, SandboxState] = {
+    'missing': 'missing',
     'running': 'running',
     'restarting': 'starting',
     'stopping': 'stopping',
@@ -235,22 +236,27 @@ def _check_name(name: str) -> None:
         raise ValueError('Docker workspace ref id cannot be empty')
 
 
-async def _inspect_owned(runner: LocalWorkspaceBackend, executable: str, name: str, error: type[WorkspaceError]) -> str:
-    """Raw container status (`'missing'` when absent), raising `error` unless this capability created it.
+async def _inspect_owned(
+    runner: LocalWorkspaceBackend, executable: str, name: str, error: type[WorkspaceError]
+) -> tuple[str, bool]:
+    """Raw container status (`'missing'` when absent) and `AutoRemove`, raising `error` unless owned.
 
     A ref can come from message history, and the daemon serves every container on the machine: without this
     check, a crafted ref could inspect, stop, start, run commands in, or remove an unrelated container.
     """
-    template = f'{{{{index .Config.Labels "{_LABEL}"}}}} {{{{.State.Status}}}}'
+    template = f'{{{{index .Config.Labels "{_LABEL}"}}}} {{{{.State.Status}}}} {{{{.HostConfig.AutoRemove}}}}'
     result = await runner.run([executable, 'inspect', '--type', 'container', '--format', template, '--', name])
     if result.exit_code != 0:
         if _is_missing(result):
-            return 'missing'
+            return 'missing', False
         raise error(f'could not inspect container {name}: {result.stderr.strip()}')
-    label, _, status = result.stdout.strip().rpartition(' ')
+    parts = result.stdout.strip().split()
+    label = parts[0] if parts else ''
+    status = parts[1] if len(parts) >= 2 else ''
+    auto_remove = len(parts) >= 3 and parts[2] == 'true'
     if label != 'true':
         raise error(f'container {name} was not created by `DockerContainer`: it lacks the label {_LABEL}=true')
-    return status
+    return status, auto_remove
 
 
 def resolve_executable(executable: str) -> str:
@@ -262,40 +268,61 @@ def resolve_executable(executable: str) -> str:
     return os.path.abspath(path) if path else executable
 
 
+async def _resolve_and_inspect(name: str, executable: str) -> tuple[LocalWorkspaceBackend, str, str, bool]:
+    _check_name(name)
+    resolved = await anyio.to_thread.run_sync(resolve_executable, executable)
+    runner = _runner()
+    raw, auto_remove = await _inspect_owned(runner, resolved, name, WorkspaceError)
+    return runner, resolved, raw, auto_remove
+
+
+async def _start_or_unpause(
+    runner: LocalWorkspaceBackend, executable: str, name: str, raw: str, failure_error: type[WorkspaceError]
+) -> None:
+    """Start or unpause a verified container; raises `WorkspaceGoneError` when gone or terminal."""
+    state = _DOCKER_STATES.get(raw, 'unknown')
+    if state in ('missing', 'deleting', 'ended'):
+        detail = 'no such container' if state == 'missing' else f'status is {state}'
+        raise WorkspaceGoneError(f'Docker workspace {name} is unavailable: {detail}')
+    if state == 'running':
+        return
+    subcommand = 'unpause' if raw == 'paused' else 'start'
+    result = await runner.run([executable, subcommand, '--', name])
+    if result.exit_code != 0:
+        if _is_missing(result):
+            raise WorkspaceGoneError(f'Docker workspace {name} is unavailable: no such container')
+        raise failure_error(f'Docker workspace {name} is unavailable: {result.stderr.strip()}')
+
+
 async def remove_container(name: str, *, executable: str = 'docker') -> None:
     """Remove a container this capability created, with its anonymous volumes; a missing one is fine."""
-    _check_name(name)
-    executable = await anyio.to_thread.run_sync(resolve_executable, executable)
-    runner = _runner()
-    if await _inspect_owned(runner, executable, name, WorkspaceError) == 'missing':
+    runner, resolved, raw, _ = await _resolve_and_inspect(name, executable)
+    if raw == 'missing':
         return
-    result = await runner.run([executable, 'rm', '--force', '--volumes', '--', name])
+    result = await runner.run([resolved, 'rm', '--force', '--volumes', '--', name])
     if result.exit_code != 0 and not _is_missing(result):
         raise WorkspaceError(f'could not remove container {name}: {result.stderr.strip()}')
 
 
 async def container_status(name: str, *, executable: str = 'docker') -> SandboxState:
     """Read the live state of a container this capability created without starting it."""
-    _check_name(name)
-    executable = await anyio.to_thread.run_sync(resolve_executable, executable)
-    raw = await _inspect_owned(_runner(), executable, name, WorkspaceError)
-    if raw == 'missing':
-        return 'missing'
+    _, _, raw, _ = await _resolve_and_inspect(name, executable)
     return _DOCKER_STATES.get(raw, 'unknown')
 
 
 async def stop_container(name: str, *, executable: str = 'docker') -> None:
     """Stop a container this capability created, keeping its filesystem; already stopped returns quietly."""
-    _check_name(name)
-    executable = await anyio.to_thread.run_sync(resolve_executable, executable)
-    runner = _runner()
-    raw = await _inspect_owned(runner, executable, name, WorkspaceError)
-    state: SandboxState = 'missing' if raw == 'missing' else _DOCKER_STATES.get(raw, 'unknown')
+    runner, resolved, raw, auto_remove = await _resolve_and_inspect(name, executable)
+    state = _DOCKER_STATES.get(raw, 'unknown')
     if state in ('missing', 'deleting', 'ended'):
         raise WorkspaceGoneError(f'Docker workspace {name} is gone: status is {state}')
+    if auto_remove:
+        raise WorkspaceError(
+            f'Docker container {name} has AutoRemove (`--rm`) enabled, so stopping it would delete it.'
+        )
     if state == 'stopped':
         return
-    result = await runner.run([executable, 'stop', '--', name])
+    result = await runner.run([resolved, 'stop', '--', name])
     if result.exit_code != 0:
         if _is_missing(result):
             raise WorkspaceGoneError(f'Docker workspace {name} is gone: no such container')
@@ -304,21 +331,8 @@ async def stop_container(name: str, *, executable: str = 'docker') -> None:
 
 async def start_container(name: str, *, executable: str = 'docker') -> None:
     """Start (or unpause) a stopped container this capability created; already running returns quietly."""
-    _check_name(name)
-    executable = await anyio.to_thread.run_sync(resolve_executable, executable)
-    runner = _runner()
-    raw = await _inspect_owned(runner, executable, name, WorkspaceError)
-    state: SandboxState = 'missing' if raw == 'missing' else _DOCKER_STATES.get(raw, 'unknown')
-    if state in ('missing', 'deleting', 'ended'):
-        raise WorkspaceGoneError(f'Docker workspace {name} is gone: status is {state}')
-    if state == 'running':
-        return
-    subcommand = 'unpause' if raw == 'paused' else 'start'
-    result = await runner.run([executable, subcommand, '--', name])
-    if result.exit_code != 0:
-        if _is_missing(result):
-            raise WorkspaceGoneError(f'Docker workspace {name} is gone: no such container')
-        raise WorkspaceError(f'could not {subcommand} container {name}: {result.stderr.strip()}')
+    runner, resolved, raw, _ = await _resolve_and_inspect(name, executable)
+    await _start_or_unpause(runner, resolved, name, raw, WorkspaceError)
 
 
 DESKTOP_DOCKERFILE = files('pydantic_ai_harness.docker_container').joinpath('desktop.Dockerfile').read_text()
@@ -399,6 +413,7 @@ class DockerContainerBackend(WorkspaceBackend, SupportsCommands, SupportsDisplay
             raise ValueError('pass exactly one of `image`, to create a container, or `ref`, to attach to one')
         if ref is not None:
             check_provider(ref, PROVIDER)
+            _check_name(ref.id)
         if image is not None and (not image or image.startswith('-')):
             raise ValueError(f'image must be an image reference, got {image!r}')
         if working_dir is not None and not posixpath.isabs(working_dir):
@@ -508,23 +523,13 @@ class DockerContainerBackend(WorkspaceBackend, SupportsCommands, SupportsDisplay
             raise WorkspaceUnavailableError(error)
 
     async def _start(self) -> None:
-        raw = await _inspect_owned(self._runner, self._executable, self._name, WorkspaceUnavailableError)
+        raw, _ = await _inspect_owned(self._runner, self._executable, self._name, WorkspaceUnavailableError)
         if raw == 'missing' and self._creating:
             # This backend's `docker run` was cancelled before the container existed: run it again under the same
             # name, which Docker refuses if the first one created it after all.
             await self._create()
             return
-        if raw == 'missing':
-            raise WorkspaceGoneError(f'Docker workspace {self._name} is unavailable: no such container')
-        state = _DOCKER_STATES.get(raw, 'unknown')
-        if state in ('deleting', 'ended'):
-            raise WorkspaceGoneError(f'Docker workspace {self._name} is unavailable: status is {state}')
-        if state == 'running':
-            return
-        subcommand = 'unpause' if raw == 'paused' else 'start'
-        result = await self._runner.run([self._executable, subcommand, '--', self._name])
-        if result.exit_code != 0:
-            raise WorkspaceUnavailableError(f'Docker workspace {self._name} is unavailable: {result.stderr.strip()}')
+        await _start_or_unpause(self._runner, self._executable, self._name, raw, WorkspaceUnavailableError)
 
     async def run(
         self,

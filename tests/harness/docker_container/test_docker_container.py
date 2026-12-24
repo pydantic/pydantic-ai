@@ -649,7 +649,7 @@ async def test_sleep_and_wake_lifecycle_and_errors(docker: FakeDocker, container
     assert await DockerContainer(working_dir=str(container_dir)).backend(ref).working_dir() == str(container_dir)
     assert [call for call in docker.calls if call.startswith('unpause')] == ['unpause -- box', 'unpause -- box']
 
-    # TOCTOU: container removed between inspect and stop/start raises WorkspaceGoneError.
+    # TOCTOU: container removed between inspect and stop/start/attach raises WorkspaceGoneError.
     docker.add_container('vanish-stop', container_dir)
     docker.set_status('vanish-stop', 'running')
     with pytest.raises(WorkspaceGoneError):
@@ -657,6 +657,17 @@ async def test_sleep_and_wake_lifecycle_and_errors(docker: FakeDocker, container
     docker.add_container('vanish-start', container_dir)
     with pytest.raises(WorkspaceGoneError):
         await provider.wake(WorkspaceRef(provider='docker', id='vanish-start'))
+    with pytest.raises(WorkspaceGoneError):
+        await provider.backend(WorkspaceRef(provider='docker', id='vanish-start')).working_dir()
+
+    # Containers created with --rm (AutoRemove) refuse sleep because stopping them deletes them.
+    ephemeral = DockerContainer(image='image', working_dir=str(container_dir), docker_args=['--rm'])
+    ephemeral_backend = ephemeral.backend()
+    await ephemeral_backend.working_dir()
+    assert ephemeral_backend.ref is not None
+    with pytest.raises(WorkspaceError, match='AutoRemove'):
+        await ephemeral.sleep(ephemeral_backend.ref)
+    assert await ephemeral.status(ephemeral_backend.ref) == 'running'
 
     # Missing, dead, or removing containers raise WorkspaceGoneError.
     gone = WorkspaceRef(provider='docker', id='missing')
@@ -681,7 +692,7 @@ async def test_sleep_and_wake_lifecycle_and_errors(docker: FakeDocker, container
     with pytest.raises(WorkspaceError, match='could not stop container unstop'):
         await provider.sleep(WorkspaceRef(provider='docker', id='unstop'))
     docker.add_container('broken', container_dir)
-    with pytest.raises(WorkspaceError, match='could not start container broken'):
+    with pytest.raises(WorkspaceError, match='port is already allocated'):
         await provider.wake(WorkspaceRef(provider='docker', id='broken'))
     with pytest.raises(ValueError, match='cannot be empty'):
         await provider.sleep(WorkspaceRef(provider='docker', id=' '))

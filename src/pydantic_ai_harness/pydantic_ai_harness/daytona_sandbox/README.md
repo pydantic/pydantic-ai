@@ -82,7 +82,7 @@ ref = result.workspace.ref  # or store this, and pass `workspace=ref` to a later
 
 The history records the sandbox as a `WorkspaceRef`, or "ref": the provider's name and the sandbox's ID. `result.workspace.ref` is the same ref, for continuing without the history.
 
-If the sandbox has been deleted, the run raises `WorkspaceUnavailableError`. Pass `workspace='new'` to start over. [Workspaces](https://pydantic.dev/docs/ai/core-concepts/workspace/#continuing-in-the-same-workspace) covers how runs find their workspace.
+If the sandbox has been deleted, the run raises `WorkspaceGoneError` (a subclass of `WorkspaceUnavailableError`); rejected or missing credentials raise `WorkspaceAccessError`. Pass `workspace='new'` to start over. [Workspaces](https://pydantic.dev/docs/ai/core-concepts/workspace/#continuing-in-the-same-workspace) covers how runs find their workspace.
 
 The ref holds no credentials, so the process that reattaches needs `DAYTONA_API_KEY` or a `client=` too.
 
@@ -90,19 +90,20 @@ Already have a `daytona.AsyncSandbox`? Pass `workspace=DaytonaSandboxBackend(san
 
 ## Prepare a sandbox before the run
 
-To seed files before the agent starts, build the backend yourself, write through a `Workspace`, and pass the backend to the run:
+To seed files before the agent starts, call `backend()` with no ref on your configured `DaytonaSandbox`, write through a `Workspace`, and pass the backend to the run:
 
 ```python {names="defined"}
 from pydantic_ai import Agent
 from pydantic_ai.workspaces import Workspace
 from pydantic_ai_harness.coder import Coder
-from pydantic_ai_harness.daytona_sandbox import DaytonaSandbox, DaytonaSandboxBackend
+from pydantic_ai_harness.daytona_sandbox import DaytonaSandbox
 
-agent = Agent('anthropic:claude-opus-5-5', capabilities=[DaytonaSandbox(), Coder()])
+sandbox = DaytonaSandbox(working_dir='/home/daytona/project')
+agent = Agent('anthropic:claude-opus-5-5', capabilities=[sandbox, Coder()])
 
 
 async def run_in_prepared_sandbox() -> str:
-    backend = DaytonaSandboxBackend(working_dir='/home/daytona/project')
+    backend = sandbox.backend()
     try:
         await Workspace(backend).write_text('TASK.md', 'Add a `--version` flag to cli.py.\n')
         result = await agent.run('Do the task in TASK.md.', workspace=backend)
@@ -111,10 +112,33 @@ async def run_in_prepared_sandbox() -> str:
         await backend.aclose()
         ref = backend.ref  # set once the sandbox exists
         if ref is not None:
-            await DaytonaSandbox().destroy(ref)
+            await sandbox.destroy(ref)
 ```
 
-The run leaves a backend you built open, so close it with `aclose()`. That closes the client it opened from `DAYTONA_API_KEY`, not the sandbox. A `client=` or `sandbox=` you passed is never closed. To keep the sandbox, store `backend.ref` instead of destroying it.
+The run leaves a backend you built open, so close it with `aclose()` when no `client=` was passed. That closes the client it opened from `DAYTONA_API_KEY`, not the sandbox. Pass a caller-managed `client=` when sharing `DaytonaSandbox` through `SandboxProvider` so generic callers have no backend client to close. To keep the sandbox, store `backend.ref` instead of destroying it.
+
+## Check status, sleep, and wake
+
+`DaytonaSandbox` implements `SupportsSandboxStatus` and `SupportsSandboxSleep`:
+
+```python {names="defined"}
+from pydantic_ai.workspaces import WorkspaceRef
+from pydantic_ai_harness import SupportsSandboxSleep, SupportsSandboxStatus
+from pydantic_ai_harness.daytona_sandbox import DaytonaSandbox
+
+
+async def pause_if_running(sandbox: DaytonaSandbox[None], ref: WorkspaceRef) -> None:
+    if (
+        isinstance(sandbox, SupportsSandboxStatus)
+        and isinstance(sandbox, SupportsSandboxSleep)
+        and await sandbox.status(ref) == 'running'
+    ):
+        await sandbox.sleep(ref)
+```
+
+- `status(ref)` reads the live state without starting a stopped or archived sandbox, unlike the first operation through `backend(ref)`.
+- `sleep(ref)` stops the sandbox without waking it first and refuses ephemeral sandboxes (`auto_delete_interval=0`) where stopping would delete them; `wake(ref)` starts a stopped or archived sandbox without running a command. Both raise `WorkspaceGoneError` if the sandbox is deleted or failed to build and `WorkspaceAccessError` on missing or refused credentials.
+- See [Workspaces](https://pydantic.dev/docs/ai/core-concepts/workspace/#sandbox-lifecycle-controls) for provider-neutral lifecycle helpers.
 
 ## Give the agent a desktop
 
