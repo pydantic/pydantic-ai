@@ -174,16 +174,14 @@ async def test_a_fan_outs_identical_failures_share_a_row_in_a_live_shell(
             expanded = transcript_rows(surface)
             shell.editor.submit('/exit')
     # The children that never answered are listed in the shared row; only the row's first keeps its start row.
-    shown = [row for row in rows if row.startswith(('●', '  └')) or 'failed.' in row]
-    assert [re.sub(r'\[\w+\]', '[ID]', re.sub(r'child [0-2]', 'child N', row)) for row in shown] == [
-        '● general-purpose [ID] · function::stream child N',
-        f'● 6 sub-agents failed: {REASON} · /tasks to inspect · ctrl+o to expand',
-        '● general-purpose [ID] · function::stream child 5',
-        f'● 3 sub-agents · failed: {REASON} · ctrl+o to expand',
-        'Some failed.',
-        f'● 3 sub-agents · failed: {REASON} · ctrl+o to expand',
-        'All six failed.',
-    ]
+    shown = [re.sub(r'\[\w+\]', '[ID]', row) for row in rows if row.startswith(('●', '  └')) or 'failed.' in row]
+    assert re.fullmatch(r'● general-purpose \[ID\] · function::stream child [0-2]', shown[0])
+    assert shown[1] == f'● 6 sub-agents failed: {REASON} · /tasks to inspect · ctrl+o to expand'
+    # A turn reads the reports queued by then, so how many share a row varies; each reply follows a single row.
+    shown.remove('● general-purpose [ID] · function::stream child 5')
+    assert shown[3::2] == [*['Some failed.'] * (len(shown[3::2]) - 1), 'All six failed.']
+    report = re.compile(rf'● (?:(\d) sub-agents|general-purpose \[ID\]) · failed: {re.escape(REASON)}')
+    assert sum(int(match[1] or 1) for row in shown[2::2] if (match := report.match(row))) == 6
     members = [match[1] for row in expanded if (match := re.match(r'  └ general-purpose \[\w+\] (child \d) · ', row))]
     assert sorted(members) == [f'child {i}' for i in range(6)]
     assert sum('Action: Quota is exhausted' in row for row in expanded) == 6
