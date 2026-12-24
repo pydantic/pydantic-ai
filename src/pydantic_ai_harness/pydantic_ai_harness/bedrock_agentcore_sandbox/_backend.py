@@ -573,7 +573,11 @@ class BedrockAgentCoreSandboxBackend(WorkspaceBackend, SupportsCommands, Support
             ) from error
 
     async def _read(self, path: str, limit: int | None = None) -> bytes:
-        """At most `limit` bytes of `path`; without one, the size the file had at the first chunk bounds the read, so a file growing meanwhile can't make it run on."""
+        """At most `limit` bytes of `path`.
+
+        Without one, the size the file had at the first chunk bounds the read, so a file growing meanwhile can't make
+        it run on.
+        """
         chunks: list[bytes] = []
         offset = 0
         while True:

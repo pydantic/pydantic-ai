@@ -432,7 +432,7 @@ async def test_a_read_with_a_negative_reported_size_is_refused(
     fake_agentcore: FakeAgentCore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # An `fstat` size is never negative, so a negative one is a forged reply: refuse it rather than
-    # truncate the read to nothing and return empty bytes.
+    # slice the reply to a truncated read.
     monkeypatch.setattr('pydantic_ai_harness.bedrock_agentcore_sandbox._backend._READ_CHUNK_BYTES', 4)
     backend = BedrockAgentCoreSandboxBackend()
     path = fake_agentcore.home / 'note'
