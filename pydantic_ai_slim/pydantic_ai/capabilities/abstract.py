@@ -1046,10 +1046,11 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         class attribute lowers every instance of a class: for example, one plugin's capability at `'none'` while
         another instance of its class keeps `'operator'`. It only ever lowers: asking for more authority than the
         capability already has leaves it where it is. Like the class attribute, it covers what the capability sends
-        mid-conversation and its instructions, its own and its toolsets', which then never enter the instruction
-        prefix: they're stated in history as framed data at that authority, never in the application's voice. It
-        also covers definitions from `get_toolset`: below `'operator'`, those tools share one gate tool, and their
-        names, descriptions and input schemas are stated in its block as data at that authority (see
+        mid-conversation and its instructions, its own, its toolsets' and its `get_wrapper_toolset` wrapper's, which
+        then never enter the instruction prefix: they're stated in history as framed data at that authority, never in
+        the application's voice. It also covers definitions from `get_toolset`: below `'operator'`, those tools share
+        one gate tool, and their names, descriptions and input schemas are stated in its block as data at that
+        authority (see
         [definitions written below the operator](../toolsets.md#definition-authority)), so they also stay out of
         Code Mode's catalog. The gate tool is named for the capability's `id`, else its toolset's, else its class.
         Tools added through `get_wrapper_toolset` stay native. The ceiling doesn't cover tool return values.
