@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import os
 import shutil
@@ -617,7 +616,7 @@ class _CommandsOnlySandbox(WorkspaceBackend, SupportsCommands):
     ) -> CommandResult:
         self.commands.append(str(command))
         if self._before_append is not None and 'FREEHAND_ADDED' in str(command):
-            await asyncio.to_thread((self._root / 'transcript.json').write_text, self._before_append, encoding='utf-8')
+            await anyio.Path(self._root / 'transcript.json').write_text(self._before_append, encoding='utf-8')
             self._before_append = None
         self.transferred += len(str(command)) + len(str(env))
         if self._missing is not None and self._missing in str(command):
