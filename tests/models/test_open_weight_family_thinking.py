@@ -260,6 +260,15 @@ DASHSCOPE_CASES = [
     DashScopeCase('always-on-level', _ALWAYS_ON, {'thinking': 'high'}, snapshot({'enable_thinking': True})),
     # An always-on model has no off body, so `thinking=False` sends nothing.
     DashScopeCase('always-on-false', _ALWAYS_ON, {'thinking': False}, snapshot({})),
+    # The thinking-only Qwen3.7 Max models are always on too.
+    DashScopeCase(
+        'always-on-max-preview-true', 'qwen3.7-max-preview', {'thinking': True}, snapshot({'enable_thinking': True})
+    ),
+    DashScopeCase('always-on-max-preview-false', 'qwen3.7-max-preview', {'thinking': False}, snapshot({})),
+    DashScopeCase('always-on-max-dated-false', 'qwen3.7-max-2026-05-17', {'thinking': False}, snapshot({})),
+    # An `MMDD` snapshot suffix matches the on-by-default pattern.
+    DashScopeCase('hybrid-mmdd', 'qwen3.8-max-0902', {'thinking': True}, snapshot({'enable_thinking': True})),
+    DashScopeCase('hybrid-mmdd-false', 'qwen3.8-max-0902', {'thinking': False}, snapshot({'enable_thinking': False})),
     DashScopeCase('unset', _HYBRID, {}, snapshot({})),
     # Models DashScope says can't think, or that the profile doesn't map, keep dropping `thinking`.
     DashScopeCase('other-model', 'qwen-max', {'thinking': True}, snapshot({})),
@@ -301,3 +310,63 @@ async def test_dashscope_thinking_wire_shape(
     body = request_capture.body('/chat/completions')
     keys = ('enable_thinking', 'thinking_budget', 'reasoning_effort')
     assert {key: body[key] for key in keys if key in body} == case.expected
+
+
+@pytest.mark.parametrize(
+    ('thinking', 'expected_tool_choice'),
+    [
+        pytest.param(True, 'auto', id='thinking-on'),
+        pytest.param(False, 'required', id='thinking-off'),
+    ],
+)
+async def test_dashscope_forced_tool_choice_with_thinking(
+    allow_model_requests: None,
+    request_capture: RequestCapture,
+    thinking: bool,
+    expected_tool_choice: str,
+):
+    """DashScope documents `tool_choice` `required` as unsupported in thinking mode, so a structured-output run on
+    `qwen-plus` (thinking off by default) sends `auto` with thinking on and `required` with it off. From docs,
+    not probed live."""
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        payload = {
+            'id': '123',
+            'object': 'chat.completion',
+            'created': 1704067200,
+            'model': 'qwen-plus',
+            'choices': [
+                {
+                    'index': 0,
+                    'finish_reason': 'tool_calls',
+                    'message': {
+                        'role': 'assistant',
+                        'content': None,
+                        'tool_calls': [
+                            {
+                                'id': '1',
+                                'type': 'function',
+                                'function': {'name': 'final_result', 'arguments': '{"text": "hello"}'},
+                            }
+                        ],
+                    },
+                }
+            ],
+            'usage': {'prompt_tokens': 1, 'completion_tokens': 1, 'total_tokens': 2},
+        }
+        return httpx2.Response(200, json=payload)
+
+    client = httpx2.AsyncClient(
+        transport=httpx2.MockTransport(handler),
+        event_hooks={'request': list(request_capture.client.event_hooks['request'])},
+    )
+    async with client:
+        model = OpenAIChatModel('qwen-plus', provider=AlibabaProvider(api_key='test', http_client=client))
+        result = await Agent(model, output_type=Answer).run('hello', model_settings={'thinking': thinking})
+
+    assert result.output == Answer(text='hello')
+    body = request_capture.body('/chat/completions')
+    assert {key: body[key] for key in ('enable_thinking', 'tool_choice')} == {
+        'enable_thinking': thinking,
+        'tool_choice': expected_tool_choice,
+    }

@@ -27,7 +27,10 @@ else:
 
 
 # Hybrid models that think by default (https://www.alibabacloud.com/help/en/model-studio/deep-thinking).
-_THINKING_ON_BY_DEFAULT_RE = re.compile(r'qwen3\.[5-8]-(plus|flash|max)(-latest|-\d{4}-\d{2}-\d{2})?')
+# The suffix is `-latest`, a full `YYYY-MM-DD` snapshot, or an `MMDD` snapshot such as `qwen3.8-max-0902`.
+_THINKING_ON_BY_DEFAULT_RE = re.compile(r'qwen3\.[5-8]-(plus|flash|max)(-latest|-\d{4}-\d{2}-\d{2}|-\d{4})?')
+# Qwen3.7 Max models the deep-thinking page lists as thinking-only, beside the `-thinking` models.
+_THINKING_ALWAYS_ON_MODELS = {'qwen3.7-max-preview', 'qwen3.7-max-2026-05-17'}
 # Hybrid models that think only when asked. The docs list `qwen-plus` from the `2025-04-28` snapshot on and
 # `qwen-flash` from `2025-07-28`; older snapshots can't think.
 _THINKING_OFF_BY_DEFAULT_RE = re.compile(r'qwen-(?P<family>plus|flash)(-latest|-(?P<date>\d{4}-\d{2}-\d{2}))?')
@@ -81,7 +84,7 @@ class AlibabaProvider(_OpenAISDKProvider):
         # DashScope switches thinking with `enable_thinking` in the request body, not `reasoning_effort`.
         # This is set here rather than in `qwen_model_profile`, which other gateways inherit.
         # The wire shape comes from the DashScope docs and hasn't been verified live.
-        if '-thinking' in model_name:
+        if '-thinking' in model_name or model_name in _THINKING_ALWAYS_ON_MODELS:
             # Always on, so there is no off body: `thinking=False` sends nothing.
             openai_profile = merge_profile(
                 openai_profile,
@@ -93,15 +96,19 @@ class AlibabaProvider(_OpenAISDKProvider):
                 ),
             )
         elif (on_by_default := _hybrid_thinking_default(model_name)) is not None:
-            openai_profile = merge_profile(
-                openai_profile,
-                OpenAIModelProfile(
-                    supports_thinking=True,
-                    thinking_enabled_by_default=on_by_default,
-                    openai_chat_thinking_on_body={'enable_thinking': True},
-                    openai_chat_thinking_false_body={'enable_thinking': False},
-                ),
+            thinking_profile = OpenAIModelProfile(
+                supports_thinking=True,
+                thinking_enabled_by_default=on_by_default,
+                openai_chat_thinking_on_body={'enable_thinking': True},
+                openai_chat_thinking_false_body={'enable_thinking': False},
             )
+            if on_by_default is False:
+                # Only these models are newly able to think here. DashScope's Chat Completions reference says
+                # `tool_choice` `required` is not currently supported in thinking mode
+                # (https://www.alibabacloud.com/help/en/model-studio/qwen-api-via-openai-chat-completions), and
+                # this hasn't been verified live. Models that already think by default keep main's behavior (#15925).
+                thinking_profile['supports_forced_tool_choice_with_thinking'] = False
+            openai_profile = merge_profile(openai_profile, thinking_profile)
 
         # For Qwen Omni models, force URI audio input encoding
         if 'omni' in model_name.lower():
