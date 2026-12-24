@@ -1921,8 +1921,8 @@ async def test_replay_patch_asked_concurrently_records_one_marker(absurd: AsyncA
     ]
 
 
-def _who_holds(obj: object) -> str:  # pragma: no cover
-    """What keeps `obj` alive, as chains of referrers up to three levels deep, for a failure message.
+def _who_holds(alive: weakref.ref[Any]) -> str:  # pragma: no cover
+    """What keeps the object `alive` points at alive, as chains of referrers three levels deep, for a failure message.
 
     `test_replay_patch_answer_lets_the_attempt_go` fails now and then with the attempt's task context still alive
     (#19288), and doesn't fail when repeated on its own, so the failure says what held it. The suite freezes the
@@ -1955,7 +1955,9 @@ def _who_holds(obj: object) -> str:  # pragma: no cover
 
     gc.unfreeze()
     try:
-        walk(obj, 3, '')
+        # Dereferenced here rather than by the caller, so the test's own frame isn't one of the holders reported.
+        if (target := alive()) is not None:
+            walk(target, 3, '')
     finally:
         # Frozen again, so teardown's collection doesn't reach earlier tests' garbage. This test's own objects are
         # frozen with them, which only matters for a test that has already failed.
@@ -1977,8 +1979,8 @@ async def test_replay_patch_answer_lets_the_attempt_go(absurd: AsyncAbsurd) -> N
     await asyncio.sleep(0)
     gc.collect()
     assert answers == [True]
-    if (held := attempt()) is not None:  # pragma: no cover
-        pytest.fail(_who_holds(held))
+    if attempt() is not None:  # pragma: no cover
+        pytest.fail(_who_holds(attempt))
 
 
 async def test_replay_patch_recording_that_failed_fails_the_attempt(
