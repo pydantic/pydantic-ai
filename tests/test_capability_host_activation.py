@@ -199,6 +199,33 @@ async def test_a_load_between_steps_applies_on_the_next_request() -> None:
     assert not _is_pause_record(second_request)
 
 
+async def test_an_unload_between_steps_undoes_the_model_load_of_the_step_before() -> None:
+    """The model's load counts once the step that made it ends, so an unload at the next `ModelRequestNode` applies.
+
+    Its `load_capability` result only reaches history with the next request, which the application acts before.
+    """
+    guard = _guard(model_loadable=True)
+    model = Model([[ToolCallPart('load_capability', {'id': 'guard'}, tool_call_id='load')], [_call('work', 'c1')]])
+    async with _agent(model, guard).iter('Hello') as run:
+        node = run.next_node
+        while not isinstance(node, CallToolsNode):
+            assert not isinstance(node, End)
+            node = await run.next(node)
+        node = await run.next(node)
+        assert isinstance(node, ModelRequestNode)
+        # Loaded by the model's call in the step that just ended.
+        assert run.load_capability('guard') is False
+        assert run.unload_capability('guard') is True
+        async for _ in run:
+            pass
+
+    assert [part.unloaded for part in _records(run.all_messages())] == [['guard']]
+    # Not stated on the request the unload rides along with, nor after it, and its hook never sees the next call.
+    assert [_states_rules(messages) for messages in model.seen] == [False, False, False]
+    assert guard.seen == []
+    assert _returns(run.all_messages())['c1'] == 'Worked.'
+
+
 async def test_a_load_before_the_first_step_applies_on_the_first_request() -> None:
     guard = _guard()
     model = Model()

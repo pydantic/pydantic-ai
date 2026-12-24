@@ -1126,9 +1126,9 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
         Returns:
             `True` if the load was queued, or `False` if the capability was loaded at the run's last step boundary or
             its load is already queued. Answered against what was loaded at that boundary and what's queued since: a
-            load the model makes with its `load_capability` tool while a step runs doesn't count yet, but one queued
-            from code, such as by a capability hook, does. Loading a capability whose unload is still queued cancels the
-            unload instead, and returns `True`.
+            load the model makes with its `load_capability` tool counts once its step ends, not while it runs, but one
+            queued from code, such as by a capability hook, does right away. Loading a capability whose unload is still
+            queued cancels the unload instead, and returns `True`.
 
         Raises:
             UserError: If the run has ended, if the capability isn't registered in this run, or if it isn't deferred (an
@@ -1153,9 +1153,9 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
         Returns:
             `True` if the unload was queued, or `False` if there's nothing to unload: the capability wasn't loaded at the
             run's last step boundary or by a load queued since, or its unload is already queued. A load the model makes
-            with its `load_capability` tool while a step runs doesn't count yet, but one queued from code, such as by a
-            capability hook, does. Unloading a capability whose load is still queued cancels the load instead, and
-            returns `True`.
+            with its `load_capability` tool counts once its step ends, such as at the `ModelRequestNode` an `iter()`
+            loop gets next, but one queued from code, such as by a capability hook, does right away. Unloading a
+            capability whose load is still queued cancels the load instead, and returns `True`.
 
         Raises:
             UserError: If the run has ended, if the capability isn't registered in this run, or if it isn't deferred (an

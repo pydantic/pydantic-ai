@@ -7914,7 +7914,9 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
             if self.user_prompt is not None:
                 output_parts.append(_messages.UserPromptPart(self.user_prompt))
 
-            self._next_node = ModelRequestNode[DepsT, NodeRunEndT](_messages.ModelRequest(parts=output_parts))
+            next_request = _messages.ModelRequest(parts=output_parts)
+            _set_boundary_before_request(ctx, next_request)
+            self._next_node = ModelRequestNode[DepsT, NodeRunEndT](next_request)
 
     async def _process_response_output(
         self,
@@ -8621,6 +8623,23 @@ def _refresh_loaded_capability_ids(ctx: GraphRunContext[GraphAgentState, GraphAg
     ctx.deps.loaded_capability_ids.update(loaded_capability_ids)
     # What `AgentRun.load_capability` answers against, from another thread than the one mutating the set above.
     _run_queue(ctx).set_loaded_at_boundary(loaded_capability_ids)
+
+
+def _set_boundary_before_request(
+    ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, Any]], request: _messages.ModelRequest
+) -> None:
+    """Answer `AgentRun.load_capability` between this step and the next against what the next request will record.
+
+    That's the step's tool results, among them the model's successful `load_capability` calls, which only reach history
+    when the next request is prepared: an application that unloads a capability the model just loaded, from an `iter()`
+    loop at the `ModelRequestNode` this step returns, would otherwise find nothing to unload.
+    """
+    if not ctx.deps.loaded_capability_ids and not any(
+        capability.defer_loading is True for capability in ctx.deps.capabilities.values()
+    ):
+        return
+    loaded = registered_loaded_capability_ids([*ctx.state.message_history, request], ctx.deps.capabilities)
+    _run_queue(ctx).set_loaded_at_boundary(loaded)
 
 
 def _refresh_discovered_tool_names(ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, Any]]) -> None:
