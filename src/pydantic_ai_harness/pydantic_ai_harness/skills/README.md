@@ -522,6 +522,16 @@ Code's indexed `$0` or `$ARGUMENTS[0]`, are left unchanged, and do not count as
 gets when it loads the skill, including leaving the directory out for a skill
 read from `workspace=` (`in_run_workspace` is `False`).
 
+A prompt speaks as the user, so check that the skill may before sending it as one.
+`await skill_source(workspace, review.path)` returns the
+`WorkspaceSource` `Skills` gives the skill's file in a run, where
+`workspace` is the `Workspace` the skill was
+read from. When its `authority` is below `'operator'`, such as for a skill in a
+cloned repository, send the text with that source in a
+[capability part](https://pydantic.dev/docs/ai/capabilities/custom/#capability-parts) instead, so
+the model gets it as data. The source covers the file only: for a library you
+lowered with `with_authority('none')`, use `source.lowered('none')`.
+
 ## Use an agent spec
 
 `Skills` works with Pydantic AI's

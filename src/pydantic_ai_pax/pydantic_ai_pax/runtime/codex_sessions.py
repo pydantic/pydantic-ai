@@ -1,4 +1,4 @@
-"""Codex sessions: `sessions/YYYY/MM/DD/rollout-<time>-<session-id>.jsonl` under `CODEX_HOME` or `~/.codex`.
+"""Codex sessions: `sessions/YYYY/MM/DD/rollout-<time>-<session-id>.jsonl` under `home()`.
 
 Each line is a `{type, payload}` record: `session_meta` first, then the `response_item`s the model saw,
 `turn_context` with the model in use, and `compacted` where compaction replaced the history. Those
@@ -129,8 +129,9 @@ _COMPACTED_LOCALLY = (
 
 
 def home() -> Path:
-    """Codex's home directory."""
-    return Path(os.environ.get('CODEX_HOME') or Path.home() / '.codex')
+    """Codex's home directory: an absolute `CODEX_HOME`, else `~/.codex`."""
+    root = Path(os.environ.get('CODEX_HOME', ''))
+    return root if root.is_absolute() else Path.home() / '.codex'
 
 
 def files(root: Path) -> list[Path]:
