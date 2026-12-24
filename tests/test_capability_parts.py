@@ -7557,8 +7557,9 @@ def _run_with_tool_hook(
 
     agent = Agent(FunctionModel(respond), capabilities=[capability])
 
+    # Unannotated, so its return schema is the same, unconstrained, whichever result it returns.
     @agent.tool_plain
-    def lookup() -> str | ToolReturn[str]:
+    def lookup():
         return tool_result
 
     return agent.run_sync('Run the tests.').all_messages()
