@@ -899,6 +899,8 @@ embedder = Embedder('{{ openai:embedding }}', instrument=True)
 Embedder.instrument_all()
 ```
 
+The request's settings are recorded on the span as `embedding_settings` only when `include_content` is on, and never with `extra_headers`, `extra_body` or `extra_query`. Operational settings with no content, such as `truncate` (as `pydantic_ai.request.truncate`), are recorded either way.
+
 See the [Debugging and Monitoring guide](logfire.md#using-logfire) for Logfire setup and more details on using it with Pydantic AI.
 
 ## Two-stage retrieval with rerankers

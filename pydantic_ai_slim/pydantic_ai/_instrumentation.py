@@ -120,7 +120,8 @@ _LANGUAGE_CODE = re.compile(r'(?i)[a-z]{2,3}(?:-[a-z]{4})?(?:-(?:[a-z]{2}|\d{3})
 
 Such as `en`, `EN-us`, `zh-Hans`, `zh-Hant-TW`, `es-419` or `en-GB-oxendict`.
 
-Anything else could be free text, which a span without content mustn't carry.
+Anything else could be free text, which a span without content mustn't carry. The shape is a filter, not a proof: a
+short hyphenated string like `my-password` has the shape of a tag with a variant, so it's recorded too.
 """
 
 
