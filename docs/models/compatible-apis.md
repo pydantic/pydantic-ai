@@ -309,6 +309,48 @@ print(result.output)
 
 For a complete list of available models, see the [SambaNova supported models documentation](https://docs.sambanova.ai/docs/en/models/sambacloud-models).
 
+## Sarvam AI
+
+[Sarvam AI](https://www.sarvam.ai/) serves its own Sarvam-105B models, built for Indian languages, and open-weight GLM, DeepSeek, Qwen and Gemma models. Create an [API key](https://docs.sarvam.ai/api-reference/authentication) on the [Sarvam dashboard](https://indus.sarvam.ai/).
+
+You can set the `SARVAM_API_KEY` environment variable and use [`SarvamProvider`][pydantic_ai.providers.sarvam.SarvamProvider] by name:
+
+```python
+from pydantic_ai import Agent
+
+agent = Agent('sarvam:sarvam-105b')
+result = agent.run_sync('What is the capital of France?')
+print(result.output)
+#> The capital of France is Paris.
+```
+
+Or initialise the model and provider directly:
+
+```python
+from pydantic_ai import Agent, ModelSettings
+from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.providers.sarvam import SarvamProvider
+
+model = OpenAIChatModel(
+    'glm5.3',
+    provider=SarvamProvider(api_key='your-sarvam-api-key'),
+)
+agent = Agent(model, model_settings=ModelSettings(thinking='high', max_tokens=16_384))
+result = agent.run_sync('What is the capital of France?')
+print(result.output)
+#> The capital of France is Paris.
+```
+
+Set both [`thinking`](../capabilities/thinking.md) and [`max_tokens`][pydantic_ai.settings.ModelSettings.max_tokens] on `glm5.3`, as above: by default it reasons at `'max'` effort and stops after 2,048 output tokens, reasoning included, so on a longer task it can run out before it answers. `gemma4` only reasons if you set `thinking`, and `sarvam-105b-conversations`, for voice agents, never does.
+
+`sarvam-105b` and `qwen38-27b` skip reasoning when a request forces a tool call or sets a `response_format`, and their answers get worse. So an `output_type` that doesn't pick a mode uses [Prompted Output](../output.md#prompted-output) on them, and [Tool Output](../output.md#tool-output) on the other models. Use [`NativeOutput`][pydantic_ai.output.NativeOutput] on these two for simple extraction, not for answers the model has to work out.
+
+`gemma4`, `glm5.3-flash`, `qwen38-27b` and the `deepseekv4.1-flash-*` models read images. Sarvam doesn't fetch image URLs, so pass a [`BinaryContent`][pydantic_ai.messages.BinaryContent], or set `force_download=True` on an [`ImageUrl`][pydantic_ai.messages.ImageUrl].
+
+For text embeddings, use `sarvam:embeddinggemma-2` with an [`Embedder`][pydantic_ai.embeddings.Embedder], and start each text with the [prefix for its task](https://docs.sarvam.ai/api/token-factory/models/embeddinggemma-2#task-prefixes).
+
+For a complete list of available models, see the [Sarvam models documentation](https://docs.sarvam.ai/api/token-factory/models).
+
 ## Stav
 
 [Stav](https://stav.ai) is a European AI inference gateway: one API key for models from many labs, addressed as `creator/model` (for example `deepseek-ai/deepseek-v4-flash-0731` or `mistral-ai/mistral-large-4`), with the option to keep compute in the EU or EEA. Create an API key on the [API keys page](https://stav.ai/app/connect/api-keys) of your Stav workspace.
@@ -633,10 +675,6 @@ agent = Agent(model)
 ```
 
 If port 8000 is taken, the server listens on the next free port, and its startup banner prints the URL. `GET http://127.0.0.1:8000/v1/models` lists the model the server is serving. Aliases such as `qwen3.5-9b-4bit` have no `<vendor>/` prefix, so each model gets the profile OpenAI-compatible APIs share. The server checks no API key unless you start it with `--api-key` or `RAPID_MLX_API_KEY`; then pass the same key as `api_key`. The [Rapid-MLX guide for Pydantic AI](https://rapidmlx.com/docs/pydantic-ai) has a multi-turn tool example.
-
-### Sarvam AI {#sarvam-ai}
-
-Sarvam AI has its own provider: see [Sarvam AI](sarvam.md).
 
 ### WaveSpeed AI {#wavespeed-ai}
 
