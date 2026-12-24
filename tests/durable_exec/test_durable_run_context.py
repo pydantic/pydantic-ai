@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextvars
 import copy
 import json
+import re
 import warnings
 from collections import OrderedDict
-from collections.abc import AsyncIterable, Callable, Sequence
+from collections.abc import AsyncIterable, Callable, Iterable, Sequence
 from dataclasses import dataclass, field, replace
+from datetime import datetime
 from typing import Annotated, Any, ClassVar, Literal, NamedTuple, cast
 
 import pytest
@@ -29,15 +32,21 @@ from pydantic import (
     Secret,
     SecretBytes,
     SecretStr,
+    SerializationInfo,
     SerializerFunctionWrapHandler,
+    StringConstraints,
+    Tag,
     TypeAdapter,
     ValidationError,
     computed_field,
     field_serializer,
+    field_validator,
     model_serializer,
+    model_validator,
     with_config,
 )
-from pydantic_core import SchemaValidator, core_schema, to_json, to_jsonable_python
+from pydantic.dataclasses import dataclass as pydantic_dataclass
+from pydantic_core import PydanticSerializationError, SchemaValidator, core_schema, to_json, to_jsonable_python
 from typing_extensions import TypeAliasType, TypedDict
 
 from pydantic_ai import Agent, ModelMessage, ModelResponse, RunContext, TextPart, ToolCallPart, ToolReturnPart
@@ -896,6 +905,1434 @@ async def test_dump_json_function_args_sends_secret_values(round_trip: bool):
     params = ToolsetCallToolParams('login', tool_args=shipped, ctx=ctx, tool=tool)
     revalidated = (await revalidate_function_call(toolset, params, engine_spec=SPEC)).tool_args
     assert _revealed(revalidated) == _revealed(validated)
+
+
+class LabelledKeyA(TypedDict):
+    kind: Literal['a']
+    key: SecretBytes
+
+
+class LabelledKeyB(TypedDict):
+    kind: Literal['b']
+    key: SecretBytes
+
+
+def labelled_key(key: Annotated[LabelledKeyA, Tag('a')] | Annotated[LabelledKeyB, Tag('b')]) -> str:
+    return 'ok'  # pragma: no cover
+
+
+async def test_dump_json_function_args_reveals_a_labelled_union_secret_by_default():
+    """The dump Temporal's `temporalize_function_toolset` makes reveals a labelled-union secret.
+
+    That path calls `dump_json_function_args` with no gate answer, reaching `FunctionSchema.dump_json_parameters`
+    at its default, while the shared dispatch's `dump_function_call_args` defaults the other way. Pinning the
+    revealing default here keeps the two from being mixed up. Not a VCR test: no model request is involved.
+    """
+    toolset = FunctionToolset[None]([labelled_key])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['labelled_key']
+    validated = tool.args_validator.validate_python({'key': {'kind': 'b', 'key': b'text'}})
+
+    dumped = dump_json_function_args(toolset, tool, validated, by_alias=True, round_trip=True)
+
+    assert dumped == {'key': {'kind': 'b', 'key': b'text'}}
+
+
+class LabelledSecretA(BaseModel):
+    kind: Literal['a'] = 'a'
+    key: SecretStr
+
+
+class LabelledSecretB(BaseModel):
+    kind: Literal['b'] = 'b'
+    note: str = 'n'
+
+
+LabelledSecretChoice = Annotated[LabelledSecretA, Tag('a')] | Annotated[LabelledSecretB, Tag('b')]
+
+
+def labelled_model_choice(choice: LabelledSecretChoice) -> str:
+    return 'ok'  # pragma: no cover
+
+
+@dataclass
+class LabelledPin:
+    pin: Secret[int]
+
+
+def _revealed_labelled(value: Any) -> Any:
+    """`_revealed` with a dataclass choice shown as its fields, which `_revealed` leaves as the instance."""
+    revealed = _revealed(value)
+    if isinstance(revealed, LabelledPin):
+        return {'pin': revealed.pin.get_secret_value()}
+    if isinstance(revealed, dict):
+        return {key: _revealed_labelled(item) for key, item in revealed.items()}  # pyright: ignore[reportUnknownVariableType]
+    if isinstance(revealed, list):
+        return [_revealed_labelled(item) for item in revealed]  # pyright: ignore[reportUnknownVariableType]
+    return revealed
+
+
+def labelled_dataclass_choice(choice: Annotated[LabelledPin, Tag('pin')] | Annotated[LabelledSecretB, Tag('b')]) -> str:
+    return 'ok'  # pragma: no cover
+
+
+def labelled_in_containers(
+    many: list[LabelledSecretChoice],
+    by_name: dict[str, LabelledSecretChoice],
+    maybe: LabelledSecretChoice | None = None,
+) -> str:
+    return 'ok'  # pragma: no cover
+
+
+def labelled_with_default(choice: LabelledSecretChoice = LabelledSecretA(key=SecretStr('dummy-default'))) -> str:
+    return 'ok'  # pragma: no cover
+
+
+def labelled_in_kwargs(**choices: LabelledSecretChoice) -> str:
+    return 'ok'  # pragma: no cover
+
+
+class LabelledHolder(BaseModel):
+    name: str
+    choice: LabelledSecretChoice
+
+
+def labelled_single_model(holder: LabelledHolder) -> str:
+    return 'ok'  # pragma: no cover
+
+
+class OuterWithLabelled(BaseModel):
+    token: SecretStr
+    choice: LabelledSecretChoice
+
+
+def secret_outside_labelled_too(outer: OuterWithLabelled) -> str:
+    return 'ok'  # pragma: no cover
+
+
+class JsonBesideLabelled(BaseModel):
+    payload: Json[dict[str, int]]
+    choice: LabelledSecretChoice
+
+
+def json_beside_labelled(holder: JsonBesideLabelled) -> str:
+    return 'ok'  # pragma: no cover
+
+
+def labelled_secret_and_plain(token: SecretStr, choice: LabelledSecretChoice) -> str:
+    return 'ok'  # pragma: no cover
+
+
+@pytest.mark.parametrize('round_trip', [False, True])
+@pytest.mark.parametrize(
+    'function,raw',
+    [
+        pytest.param(labelled_key, {'key': {'kind': 'b', 'key': b'text'}}, id='typeddict-secretbytes'),
+        pytest.param(labelled_model_choice, {'choice': {'kind': 'a', 'key': 'dummy-key'}}, id='model-secretstr'),
+        pytest.param(labelled_dataclass_choice, {'choice': {'pin': 1234}}, id='dataclass-secretint'),
+        pytest.param(
+            labelled_in_containers,
+            {
+                'many': [{'kind': 'a', 'key': 'dummy-1'}, {'kind': 'b'}],
+                'by_name': {'x': {'kind': 'a', 'key': 'dummy-2'}},
+                'maybe': {'kind': 'a', 'key': 'dummy-3'},
+            },
+            id='list-dict-optional',
+        ),
+        pytest.param(labelled_with_default, {}, id='default-the-model-never-sent'),
+        pytest.param(labelled_in_kwargs, {'x': {'kind': 'a', 'key': 'dummy-kw'}, 'y': {'kind': 'b'}}, id='kwargs'),
+        pytest.param(
+            labelled_single_model,
+            {'holder': {'name': 'n', 'choice': {'kind': 'a', 'key': 'dummy-single'}}},
+            id='single-model',
+        ),
+    ],
+)
+async def test_dump_json_function_args_reveals_secrets_inside_labelled_union_choices(
+    function: Callable[..., str], raw: dict[str, Any], round_trip: bool
+):
+    """A secret whose parameter takes one only inside labelled-union choices is sent as its value.
+
+    Every shape the search must descend tuples for: a `TypedDict` and a model choice, a dataclass choice, in a
+    list, a dict and an optional, a default the model never sent, in `**kwargs`, and in a single model argument.
+    The dump revalidates to the validated arguments and warns about nothing. Not a VCR test: no model request
+    is involved.
+    """
+    toolset = FunctionToolset[None]([function])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))[function.__name__]
+    validated = tool.args_validator.validate_python(raw)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        dumped = dump_json_function_args(toolset, tool, validated, by_alias=True, round_trip=round_trip)
+
+    assert _revealed_labelled(dumped) == _revealed_labelled(validated)
+    shipped = JSON_CODEC.load(dict[str, Any], JSON_CODEC.dump(dict[str, Any], dumped))
+    params = ToolsetCallToolParams(function.__name__, tool_args=shipped, ctx=ctx, tool=tool)
+    revalidated = (await revalidate_function_call(toolset, params, engine_spec=SPEC)).tool_args
+    assert _revealed_labelled(revalidated) == _revealed_labelled(validated)
+
+
+@pytest.mark.parametrize('round_trip', [False, True])
+async def test_dump_json_function_args_leaves_a_labelled_union_value_without_a_secret_as_it_is(round_trip: bool):
+    """A labelled-union value holding no secret is returned as it is, the same object the validator produced.
+
+    Not a VCR test: no model request is involved.
+    """
+    toolset = FunctionToolset[None]([labelled_in_containers])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['labelled_in_containers']
+    validated = tool.args_validator.validate_python({'many': [{'kind': 'b'}], 'by_name': {}, 'maybe': None})
+
+    dumped = dump_json_function_args(toolset, tool, validated, by_alias=True, round_trip=round_trip)
+
+    assert dumped['many'] is validated['many']
+    assert dumped['by_name'] is validated['by_name']
+    assert dumped == validated
+
+
+class PythonModeRaising(BaseModel):
+    kind: Literal['pmr'] = 'pmr'
+    key: SecretStr
+
+    @model_serializer(mode='wrap')
+    def dump_model(self, handler: SerializerFunctionWrapHandler, info: SerializationInfo) -> Any:
+        if info.mode == 'python':
+            raise RuntimeError('python mode')
+        return handler(self)
+
+
+def python_mode_choice(choice: Annotated[PythonModeRaising, Tag('pmr')] | Annotated[LabelledSecretB, Tag('b')]) -> str:
+    return 'ok'  # pragma: no cover
+
+
+@pytest.mark.parametrize('round_trip', [False, True])
+async def test_dump_json_function_args_gate_off_keeps_labelled_secret_masked_and_reveals_the_plain_one(
+    round_trip: bool,
+):
+    """Where the replay gate is off, a labelled secret stays masked and a plain secret beside it is revealed.
+
+    A `Json` field beside the labelled choice dumps as a JSON string as it does on main, its choice's secret
+    masked in that dump. Not a VCR test: no model request is involved.
+    """
+    toolset = FunctionToolset[None]([labelled_secret_and_plain])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['labelled_secret_and_plain']
+    validated = tool.args_validator.validate_python(
+        {'token': 'dummy-token', 'choice': {'kind': 'a', 'key': 'dummy-key'}}
+    )
+
+    gated_off = toolset.tools['labelled_secret_and_plain'].function_schema.dump_json_parameters(
+        validated, by_alias=True, round_trip=round_trip, reveals_labelled_secrets=False
+    )
+
+    assert gated_off['choice'] is validated['choice']
+    assert gated_off['token'] == 'dummy-token'
+
+    json_toolset = FunctionToolset[None]([json_beside_labelled])
+    json_tool = (await json_toolset.get_tools(ctx))['json_beside_labelled']
+    json_validated = json_tool.args_validator.validate_python(
+        {'holder': {'payload': '{"a": 1}', 'choice': {'kind': 'a', 'key': 'dummy-key'}}}
+    )
+    gated_json = json_toolset.tools['json_beside_labelled'].function_schema.dump_json_parameters(
+        json_validated, by_alias=True, round_trip=round_trip, reveals_labelled_secrets=False
+    )
+    assert gated_json['holder']['payload'] == '{"a":1}'
+    assert gated_json['holder']['choice']['key'] == '**********'
+
+    kwargs_toolset = FunctionToolset[None]([labelled_in_kwargs])
+    kwargs_tool = (await kwargs_toolset.get_tools(ctx))['labelled_in_kwargs']
+    kwargs_validated = kwargs_tool.args_validator.validate_python({'x': {'kind': 'a', 'key': 'dummy-kw'}})
+    gated_kwargs = kwargs_toolset.tools['labelled_in_kwargs'].function_schema.dump_json_parameters(
+        kwargs_validated, by_alias=True, round_trip=round_trip, reveals_labelled_secrets=False
+    )
+    assert gated_kwargs['x'] is kwargs_validated['x']
+
+    # A choice whose model serializer raises in Python mode dumps gated off without running it, as main did.
+    pmr_toolset = FunctionToolset[None]([python_mode_choice])
+    pmr_tool = (await pmr_toolset.get_tools(ctx))['python_mode_choice']
+    pmr_validated = pmr_tool.args_validator.validate_python({'choice': {'kind': 'pmr', 'key': 'dummy-pmr'}})
+    gated_pmr = pmr_toolset.tools['python_mode_choice'].function_schema.dump_json_parameters(
+        pmr_validated, by_alias=True, round_trip=round_trip, reveals_labelled_secrets=False
+    )
+    assert gated_pmr['choice'] is pmr_validated['choice']
+
+
+class JsonModeOnlyChoice(BaseModel):
+    kind: Literal['jmo'] = 'jmo'
+    name: str
+    key: SecretStr | None = None
+
+    @field_serializer('name')
+    def dump_name(self, value: str, info: SerializationInfo) -> str:
+        if info.mode != 'json':
+            raise PydanticSerializationError('`name` serializes only as JSON')
+        return value
+
+
+def json_mode_only_choice(
+    choice: Annotated[JsonModeOnlyChoice, Tag('jmo')] | Annotated[LabelledSecretB, Tag('b')],
+) -> str:
+    return 'ok'  # pragma: no cover
+
+
+@pytest.mark.parametrize('round_trip', [False, True])
+async def test_dump_json_function_args_keeps_a_json_only_serializer_choice_without_a_secret_working(round_trip: bool):
+    """A labelled choice whose serializer fails outside JSON mode dumps as it does on main, secret or not.
+
+    With no secret in the value nothing beyond main's dump runs, so the argument goes out untouched, as main
+    sent it. Not a VCR test: no model request is involved.
+    """
+    toolset = FunctionToolset[None]([json_mode_only_choice])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['json_mode_only_choice']
+    validated = tool.args_validator.validate_python({'choice': {'kind': 'jmo', 'name': 'dummy-name'}})
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        dumped = dump_json_function_args(toolset, tool, validated, by_alias=True, round_trip=round_trip)
+
+    assert dumped['choice'] is validated['choice']
+    assert dumped == validated
+
+
+@pytest.mark.parametrize('round_trip', [False, True])
+async def test_dump_json_function_args_reveals_a_secret_in_a_json_only_serializer_choice(
+    round_trip: bool,
+):
+    """A secret in such a choice is revealed from the one JSON-mode dump, with no warning.
+
+    No Python-mode dump runs, so a serializer that fails outside JSON mode does not stop the reveal.
+    Not a VCR test: no model request is involved.
+    """
+    toolset = FunctionToolset[None]([json_mode_only_choice])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['json_mode_only_choice']
+    validated = tool.args_validator.validate_python(
+        {'choice': {'kind': 'jmo', 'name': 'dummy-name', 'key': 'dummy-key'}}
+    )
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        dumped = dump_json_function_args(toolset, tool, validated, by_alias=True, round_trip=round_trip)
+
+    assert dumped == {'choice': {'kind': 'jmo', 'name': 'dummy-name', 'key': 'dummy-key'}}
+    shipped = JSON_CODEC.load(dict[str, Any], JSON_CODEC.dump(dict[str, Any], dumped))
+    assert shipped['choice']['key'] == 'dummy-key'
+
+
+class Base64LabelledChoice(BaseModel):
+    model_config = ConfigDict(val_json_bytes='base64')
+    kind: Literal['b64'] = 'b64'
+    key: SecretBytes
+    label: SecretStr = SecretStr('dummy-label')
+
+
+class HexLabelledChoice(BaseModel):
+    model_config = ConfigDict(val_json_bytes='hex')
+    kind: Literal['hex'] = 'hex'
+    key: SecretBytes
+
+
+class Utf8LabelledChoice(BaseModel):
+    kind: Literal['utf8'] = 'utf8'
+    key: SecretBytes
+
+
+def base64_labelled_choice(
+    choice: Annotated[Base64LabelledChoice, Tag('b64')] | Annotated[LabelledSecretB, Tag('b')],
+) -> str:
+    return 'ok'  # pragma: no cover
+
+
+def base64_labelled_kwargs(
+    **choices: Annotated[Base64LabelledChoice, Tag('b64')] | Annotated[LabelledSecretB, Tag('b')],
+) -> str:
+    return 'ok'  # pragma: no cover
+
+
+def disagreeing_labelled_choices(
+    choice: Annotated[Base64LabelledChoice, Tag('b64')]
+    | Annotated[HexLabelledChoice, Tag('hex')]
+    | Annotated[Utf8LabelledChoice, Tag('utf8')],
+) -> str:
+    return 'ok'  # pragma: no cover
+
+
+@pytest.mark.parametrize(
+    'function,raw,path,raises',
+    [
+        pytest.param(
+            base64_labelled_choice, {'choice': {'kind': 'b64', 'key': 'ZHVtbXk='}}, '`choice.key`', True, id='base64'
+        ),
+        pytest.param(
+            disagreeing_labelled_choices,
+            {'choice': {'kind': 'hex', 'key': 'cafe'}},
+            '`choice.key`',
+            True,
+            id='hex-disagreeing',
+        ),
+        pytest.param(
+            disagreeing_labelled_choices,
+            {'choice': {'kind': 'utf8', 'key': 'dummy-utf8'}},
+            '`choice.key`',
+            False,
+            id='utf8-disagreeing',
+        ),
+        pytest.param(
+            base64_labelled_kwargs,
+            {'x': {'kind': 'b64', 'key': 'ZHVtbXk='}},
+            '`x.key`',
+            True,
+            id='base64-kwargs',
+        ),
+    ],
+)
+async def test_dump_json_function_args_keeps_labelled_secret_bytes_masked_where_a_config_reads_them_encoded(
+    function: Callable[..., str], raw: dict[str, Any], path: str, raises: bool
+):
+    """Secret bytes a config reads as `base64` or `hex` stay masked in a labelled choice, with the warning.
+
+    A `SecretStr` beside the bytes in the same choice is still revealed. Shipping the dump and revalidating it
+    fails where the config reads base64 or hex, and the error holds the mask, never the secret's bytes. Not a
+    VCR test: no model request is involved.
+    """
+    toolset = FunctionToolset[None]([function])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))[function.__name__]
+    validated = tool.args_validator.validate_python(raw)
+
+    with pytest.warns(UserWarning, match=re.escape(path)):
+        dumped = dump_json_function_args(toolset, tool, validated, by_alias=True)
+
+    choice_dumped = dumped['choice'] if 'choice' in dumped else dumped['x']
+    assert choice_dumped['key'] == '**********'
+    if 'label' in choice_dumped:
+        assert choice_dumped['label'] == 'dummy-label'
+    shipped = JSON_CODEC.load(dict[str, Any], JSON_CODEC.dump(dict[str, Any], dumped))
+    params = ToolsetCallToolParams(function.__name__, tool_args=shipped, ctx=ctx, tool=tool)
+    if raises:
+        # A worker revalidating the shipped dump fails on the mask, which is neither valid base64 nor hex text.
+        with pytest.raises(ValidationError) as raised:
+            await revalidate_function_call(toolset, params, engine_spec=SPEC)
+        assert '**********' in str(raised.value)
+        assert 'dummy' not in str(raised.value)
+        assert 'ZHVtbXk' not in str(raised.value)
+    else:
+        # Read as UTF-8 the mask is valid bytes, so the worker takes it as the secret: the warning is the
+        # only signal, which is why the masked bytes are never silently encodable from the dump.
+        revalidated = (await revalidate_function_call(toolset, params, engine_spec=SPEC)).tool_args
+        assert _revealed(revalidated)['choice']['key'] == b'**********'
+
+
+class ReversingKeys(BaseModel):
+    keys: list[SecretStr]
+
+    @field_serializer('keys', when_used='json')
+    def reverse(self, keys: list[SecretStr]) -> list[SecretStr]:
+        return keys[::-1]
+
+
+def reordering_labelled_choice(
+    choice: Annotated[ReversingKeys, Tag('r')] | Annotated[LabelledSecretB, Tag('b')],
+) -> str:
+    return 'ok'  # pragma: no cover
+
+
+async def test_dump_json_function_args_keeps_a_secret_a_choice_serializer_reorders_masked_with_one_warning():
+    """A choice model whose serializer reorders its secrets keeps the whole argument masked, warned once per tool.
+
+    A serializer function of the argument's own over a secret may move it in JSON mode only, so no place in
+    the dump can be trusted to pair with its value. Not a VCR test: no model request is involved.
+    """
+    toolset = FunctionToolset[None]([reordering_labelled_choice])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['reordering_labelled_choice']
+    validated = tool.args_validator.validate_python({'choice': {'keys': ['dummy-1', 'dummy-2']}})
+
+    with pytest.warns(UserWarning, match=r'`choice`'):
+        dumped = dump_json_function_args(toolset, tool, validated, by_alias=True)
+    assert dumped['choice'] is validated['choice']
+    shipped = JSON_CODEC.load(dict[str, Any], JSON_CODEC.dump(dict[str, Any], dumped))
+    assert shipped == {'choice': {'keys': ['**********', '**********']}}
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        assert dump_json_function_args(toolset, tool, validated, by_alias=True) == dumped
+
+
+class _DrainSecretChoice(BaseModel):
+    kind: Literal['drain'] = 'drain'
+    key: SecretStr
+    items: Iterable[int]
+
+    @field_serializer('items')
+    def dump_items(self, items: Iterable[int]) -> list[int]:
+        return list(items)
+
+
+class _DrainNoteChoice(BaseModel):
+    kind: Literal['drainnote'] = 'drainnote'
+    items: Iterable[int]
+
+    @field_serializer('items')
+    def dump_items(self, items: Iterable[int]) -> list[int]:
+        return list(items)
+
+
+def drain_beside_secret(
+    choice: Annotated[_DrainSecretChoice, Tag('drain')] | Annotated[LabelledSecretB, Tag('b')],
+) -> str:
+    return 'ok'  # pragma: no cover
+
+
+def drain_in_sibling(
+    choices: list[Annotated[_DrainSecretChoice, Tag('drain')] | Annotated[_DrainNoteChoice, Tag('drainnote')]],
+) -> str:
+    return 'ok'  # pragma: no cover
+
+
+@pytest.mark.parametrize(
+    'function,raw,expected',
+    [
+        pytest.param(
+            drain_beside_secret,
+            {'choice': {'kind': 'drain', 'key': 'dummy', 'items': [1, 2, 3]}},
+            {'choice': {'kind': 'drain', 'key': 'dummy', 'items': [1, 2, 3]}},
+            id='beside-the-secret',
+        ),
+        pytest.param(
+            drain_in_sibling,
+            {
+                'choices': [
+                    {'kind': 'drain', 'key': 'dummy', 'items': [1]},
+                    {'kind': 'drainnote', 'items': [1, 2, 3]},
+                ]
+            },
+            {
+                'choices': [
+                    {'kind': 'drain', 'key': 'dummy', 'items': [1]},
+                    {'kind': 'drainnote', 'items': [1, 2, 3]},
+                ]
+            },
+            id='in-the-next-item',
+        ),
+    ],
+)
+@pytest.mark.parametrize('round_trip', [False, True])
+async def test_dump_json_function_args_reveals_a_labelled_secret_beside_a_one_shot_iterator(
+    function: Callable[..., str], raw: dict[str, Any], expected: dict[str, Any], round_trip: bool
+):
+    """A one-shot iterator beside the secret is serialized once, by the engine's dump, and arrives intact.
+
+    Not a VCR test: no model request is involved.
+    """
+    toolset = FunctionToolset[None]([function])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))[function.__name__]
+    validated = tool.args_validator.validate_python(raw)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        dumped = dump_json_function_args(toolset, tool, validated, by_alias=True, round_trip=round_trip)
+
+    shipped = JSON_CODEC.load(dict[str, Any], JSON_CODEC.dump(dict[str, Any], dumped))
+    assert shipped == expected
+
+
+class _FormattedDateChoice(BaseModel):
+    kind: Literal['date'] = 'date'
+    key: SecretStr
+    when: datetime
+
+    @field_serializer('when')
+    def dump_when(self, when: datetime) -> str:
+        return when.strftime('%d/%m/%Y')
+
+
+def formatted_date_beside_secret(
+    choice: Annotated[_FormattedDateChoice, Tag('date')] | Annotated[LabelledSecretB, Tag('b')],
+) -> str:
+    return 'ok'  # pragma: no cover
+
+
+@pytest.mark.parametrize('round_trip', [False, True])
+async def test_dump_json_function_args_reveals_a_labelled_secret_beside_a_formatted_date(round_trip: bool):
+    """A date with a serializer of its own beside the secret keeps the serializer's form, as `main` sends it.
+
+    Not a VCR test: no model request is involved.
+    """
+    toolset = FunctionToolset[None]([formatted_date_beside_secret])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['formatted_date_beside_secret']
+    validated = tool.args_validator.validate_python({'choice': {'kind': 'date', 'key': 'dummy', 'when': '2026-02-01'}})
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        dumped = dump_json_function_args(toolset, tool, validated, by_alias=True, round_trip=round_trip)
+
+    assert dumped == {'choice': {'kind': 'date', 'key': 'dummy', 'when': '01/02/2026'}}
+
+
+class _Base64BytesBesideSecret(BaseModel):
+    model_config = ConfigDict(ser_json_bytes='base64', val_json_bytes='base64')
+    kind: Literal['b64m'] = 'b64m'
+    key: SecretStr
+    blob: bytes
+
+
+def base64_bytes_beside_secret(
+    choice: Annotated[_Base64BytesBesideSecret, Tag('b64m')] | Annotated[LabelledSecretB, Tag('b')],
+) -> str:
+    return 'ok'  # pragma: no cover
+
+
+@pytest.mark.parametrize('round_trip', [False, True])
+async def test_dump_json_function_args_reveals_a_labelled_secret_beside_base64_bytes(round_trip: bool):
+    """Base64 bytes beside the secret keep the model's encoding, as `main` sends them.
+
+    Not a VCR test: no model request is involved.
+    """
+    toolset = FunctionToolset[None]([base64_bytes_beside_secret])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['base64_bytes_beside_secret']
+    validated = tool.args_validator.validate_python({'choice': {'kind': 'b64m', 'key': 'dummy', 'blob': b'\xff\x00'}})
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        dumped = dump_json_function_args(toolset, tool, validated, by_alias=True, round_trip=round_trip)
+
+    shipped = JSON_CODEC.load(dict[str, Any], JSON_CODEC.dump(dict[str, Any], dumped))
+    assert shipped == {
+        'choice': {'kind': 'b64m', 'key': 'dummy', 'blob': base64.urlsafe_b64encode(b'\xff\x00').decode()}
+    }
+
+
+@dataclass(slots=True)
+class _SlotsSecretDataclass:
+    key: SecretStr
+    n: int = 1
+
+
+@dataclass(slots=True)
+class _SlotsNoteDataclass:
+    note: str
+
+
+def slots_secret_choice(
+    choice: Annotated[_SlotsSecretDataclass, Tag('slots')] | Annotated[LabelledSecretB, Tag('b')],
+) -> str:
+    return 'ok'  # pragma: no cover
+
+
+def slots_note_choice(
+    choice: Annotated[LabelledSecretA, Tag('a')] | Annotated[_SlotsNoteDataclass, Tag('slotsnote')],
+) -> str:
+    return 'ok'  # pragma: no cover
+
+
+@pytest.mark.parametrize('round_trip', [False, True])
+async def test_dump_json_function_args_reveals_a_secret_in_a_slots_dataclass(round_trip: bool):
+    """A `slots=True` dataclass choice reveals its secret, read from its declared fields.
+
+    Not a VCR test: no model request is involved.
+    """
+    toolset = FunctionToolset[None]([slots_secret_choice, slots_note_choice])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tools = await toolset.get_tools(ctx)
+
+    validated = tools['slots_secret_choice'].args_validator.validate_python({'choice': {'key': 'dummy'}})
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        dumped = dump_json_function_args(
+            toolset, tools['slots_secret_choice'], validated, by_alias=True, round_trip=round_trip
+        )
+    shipped = JSON_CODEC.load(dict[str, Any], JSON_CODEC.dump(dict[str, Any], dumped))
+    assert shipped == {'choice': {'key': 'dummy', 'n': 1}}
+
+    note_validated = tools['slots_note_choice'].args_validator.validate_python({'choice': {'note': 'q'}})
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        note_dumped = dump_json_function_args(
+            toolset, tools['slots_note_choice'], note_validated, by_alias=True, round_trip=round_trip
+        )
+    assert note_dumped['choice'] is note_validated['choice']
+
+
+class _InfBesideSecret(BaseModel):
+    kind: Literal['infm'] = 'infm'
+    key: SecretStr
+    ratio: float
+
+
+def inf_beside_secret(choice: Annotated[_InfBesideSecret, Tag('infm')] | Annotated[LabelledSecretB, Tag('b')]) -> str:
+    return 'ok'  # pragma: no cover
+
+
+@pytest.mark.parametrize('round_trip', [False, True])
+async def test_dump_json_function_args_keeps_a_labelled_argument_with_a_non_finite_float_masked(round_trip: bool):
+    """A labelled argument holding a float that isn't finite stays as `main` sends it, masked, with the warning.
+
+    Not a VCR test: no model request is involved.
+    """
+    toolset = FunctionToolset[None]([inf_beside_secret])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['inf_beside_secret']
+    validated = tool.args_validator.validate_python({'choice': {'kind': 'infm', 'key': 'dummy', 'ratio': float('inf')}})
+
+    with pytest.warns(UserWarning, match=r'`choice`'):
+        dumped = dump_json_function_args(toolset, tool, validated, by_alias=True, round_trip=round_trip)
+
+    assert dumped['choice'] is validated['choice']
+    shipped = JSON_CODEC.load(dict[str, Any], JSON_CODEC.dump(dict[str, Any], dumped))
+    assert shipped['choice']['key'] == '**********'
+
+
+class _JsonLabelledChoice(BaseModel):
+    kind: Literal['jsonlab'] = 'jsonlab'
+    data: Json[LabelledSecretA]
+
+
+def json_labelled_choice(
+    choice: Annotated[_JsonLabelledChoice, Tag('jsonlab')] | Annotated[LabelledSecretB, Tag('b')],
+) -> str:
+    return 'ok'  # pragma: no cover
+
+
+@pytest.mark.parametrize('round_trip', [False, True])
+async def test_dump_json_function_args_keeps_a_labelled_argument_with_a_json_value_masked(round_trip: bool):
+    """A labelled choice holding a `Json` value keeps the whole argument masked, with the warning.
+
+    Not a VCR test: no model request is involved.
+    """
+    toolset = FunctionToolset[None]([json_labelled_choice])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['json_labelled_choice']
+    validated = tool.args_validator.validate_python(
+        {'choice': {'kind': 'jsonlab', 'data': '{"kind": "a", "key": "dummy-key"}'}}
+    )
+
+    with pytest.warns(UserWarning, match=r'`choice`'):
+        dumped = dump_json_function_args(toolset, tool, validated, by_alias=True, round_trip=round_trip)
+
+    assert dumped['choice'] is validated['choice']
+    shipped = JSON_CODEC.load(dict[str, Any], JSON_CODEC.dump(dict[str, Any], dumped))
+    assert shipped['choice']['data']['key'] == '**********'
+
+
+class _SwappingSecretFields(BaseModel):
+    kind: Literal['swapm'] = 'swapm'
+    first: SecretStr
+    second: SecretStr
+
+    @model_serializer(mode='wrap', when_used='json')
+    def dump_swapped(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        dumped = handler(self)
+        assert isinstance(dumped, dict)
+        return {**dumped, 'first': dumped['second'], 'second': dumped['first']}
+
+
+def swapping_secret_fields(
+    choice: Annotated[_SwappingSecretFields, Tag('swapm')] | Annotated[LabelledSecretB, Tag('b')],
+) -> str:
+    return 'ok'  # pragma: no cover
+
+
+async def test_dump_json_function_args_keeps_swapped_secret_fields_masked():
+    """A serializer that swaps two secret fields keeps the whole argument masked, so no secret changes place.
+
+    Not a VCR test: no model request is involved.
+    """
+    toolset = FunctionToolset[None]([swapping_secret_fields])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['swapping_secret_fields']
+    validated = tool.args_validator.validate_python(
+        {'choice': {'kind': 'swapm', 'first': 'dummy-1', 'second': 'dummy-2'}}
+    )
+
+    with pytest.warns(UserWarning, match=r'`choice`'):
+        dumped = dump_json_function_args(toolset, tool, validated, by_alias=True)
+
+    assert dumped['choice'] is validated['choice']
+    shipped = JSON_CODEC.load(dict[str, Any], JSON_CODEC.dump(dict[str, Any], dumped))
+    assert shipped == {'choice': {'kind': 'swapm', 'first': '**********', 'second': '**********'}}
+
+
+class _NonUtf8SecretChoice(BaseModel):
+    kind: Literal['nonutf8'] = 'nonutf8'
+    key: SecretBytes
+
+
+def non_utf8_secret_choice(
+    choice: Annotated[_NonUtf8SecretChoice, Tag('nonutf8')] | Annotated[LabelledSecretB, Tag('b')],
+) -> str:
+    return 'ok'  # pragma: no cover
+
+
+@pytest.mark.parametrize('round_trip', [False, True])
+async def test_dump_json_function_args_keeps_non_utf8_labelled_secret_bytes_masked(round_trip: bool):
+    """Secret bytes that aren't UTF-8 stay masked at their place, with the warning.
+
+    Not a VCR test: no model request is involved.
+    """
+    toolset = FunctionToolset[None]([non_utf8_secret_choice])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['non_utf8_secret_choice']
+    validated = tool.args_validator.validate_python({'choice': {'kind': 'nonutf8', 'key': b'\xff\xfedummy'}})
+
+    with pytest.warns(UserWarning, match=re.escape('`choice.key`')):
+        dumped = dump_json_function_args(toolset, tool, validated, by_alias=True, round_trip=round_trip)
+
+    assert dumped['choice']['key'] == '**********'
+
+
+class _DeepChoice(BaseModel):
+    kind: Literal['deep'] = 'deep'
+    size: int = 600
+    head: Any = None
+
+    @field_serializer('head', when_used='json')
+    def dump_head(self, head: Any) -> None:
+        return None
+
+    @model_validator(mode='after')
+    def link_head(self) -> _DeepChoice:
+        linked: Any = None
+        for _ in range(self.size):
+            linked = {'next': linked}
+        self.head = linked
+        return self
+
+
+def deep_value_choice(choice: Annotated[_DeepChoice, Tag('deep')] | Annotated[LabelledSecretB, Tag('b')]) -> str:
+    return 'ok'  # pragma: no cover
+
+
+async def test_dump_json_function_args_leaves_a_deep_labelled_value_without_a_secret_as_it_is():
+    """A value 600 deep holding no secret is left as it is, with no dump of its own.
+
+    Not a VCR test: no model request is involved.
+    """
+    toolset = FunctionToolset[None]([deep_value_choice])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['deep_value_choice']
+    validated = tool.args_validator.validate_python({'choice': {'kind': 'deep'}})
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        dumped = dump_json_function_args(toolset, tool, validated, by_alias=True, round_trip=True)
+
+    assert dumped['choice'] is validated['choice']
+
+
+_COUNTING_SERIALIZER_RUNS: list[str] = []
+
+
+class _CountingNoteChoice(BaseModel):
+    kind: Literal['countnote'] = 'countnote'
+    note: str
+
+    @field_serializer('note')
+    def dump_note(self, note: str) -> str:
+        _COUNTING_SERIALIZER_RUNS.append(note)
+        return note
+
+
+def counting_note_choice(
+    choice: Annotated[LabelledSecretA, Tag('a')] | Annotated[_CountingNoteChoice, Tag('countnote')],
+) -> str:
+    return 'ok'  # pragma: no cover
+
+
+async def test_dump_json_function_args_leaves_a_labelled_value_without_a_secret_and_runs_no_serializer():
+    """A labelled value holding no secret is the same object after the dump, and its serializer has not run.
+
+    Not a VCR test: no model request is involved.
+    """
+    _COUNTING_SERIALIZER_RUNS.clear()
+    toolset = FunctionToolset[None]([counting_note_choice])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['counting_note_choice']
+    validated = tool.args_validator.validate_python({'choice': {'kind': 'countnote', 'note': 'quiet'}})
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        dumped = dump_json_function_args(toolset, tool, validated, by_alias=True, round_trip=True)
+
+    assert dumped['choice'] is validated['choice']
+    assert _COUNTING_SERIALIZER_RUNS == []
+
+
+class IssueKeyA(TypedDict):
+    kind: Literal['a']
+    key: SecretBytes
+
+
+class IssueKeyB(TypedDict):
+    kind: Literal['b']
+    key: SecretBytes
+
+
+class IssueModelB(BaseModel):
+    kind: Literal['n'] = 'n'
+    key: SecretStr
+
+
+def issue_typed_dict_choice(
+    labeled: Annotated[IssueKeyA, Tag('a')] | Annotated[IssueKeyB, Tag('b')],
+) -> str:
+    return 'ok'  # pragma: no cover
+
+
+def issue_model_choice(labeled: Annotated[LabelledSecretA, Tag('a')] | Annotated[IssueModelB, Tag('n')]) -> str:
+    return 'ok'  # pragma: no cover
+
+
+@pytest.mark.parametrize(('by_alias', 'round_trip'), [(True, True), (None, False)])
+@pytest.mark.parametrize(
+    'function,raw,expected',
+    [
+        pytest.param(
+            issue_typed_dict_choice, {'labeled': {'kind': 'b', 'key': b'text'}}, 'text', id='typeddict-secretbytes'
+        ),
+        pytest.param(issue_model_choice, {'labeled': {'kind': 'n', 'key': 'text'}}, 'text', id='model-secretstr'),
+    ],
+)
+async def test_dump_json_function_args_reveals_labelled_secrets_without_a_validator_in_both_dump_modes(
+    function: Callable[..., str], raw: dict[str, Any], expected: str, by_alias: bool | None, round_trip: bool
+):
+    """A labelled secret with no validator of its own arrives with its value and no warning, in both dump modes.
+
+    Not a VCR test: no model request is involved.
+    """
+    toolset = FunctionToolset[None]([function])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))[function.__name__]
+    validated = tool.args_validator.validate_python(raw)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        dumped = dump_json_function_args(toolset, tool, validated, by_alias=by_alias, round_trip=round_trip)
+
+    shipped = JSON_CODEC.load(dict[str, Any], JSON_CODEC.dump(dict[str, Any], dumped))
+    assert shipped['labeled']['key'] == expected
+
+
+def _prefix_once(value: str) -> str:
+    if value.startswith('pre-'):
+        raise ValueError('already prefixed')
+    return 'pre-' + value
+
+
+def _prefix_secret(secret: SecretStr) -> SecretStr:
+    return SecretStr(_prefix_once(secret.get_secret_value()))
+
+
+class _AfterValidatorSecret(BaseModel):
+    kind: Literal['afterv'] = 'afterv'
+    key: Annotated[SecretStr, AfterValidator(_prefix_secret)]
+
+
+class _InsideSecretValidator(BaseModel):
+    kind: Literal['insidev'] = 'insidev'
+    key: Secret[Annotated[str, AfterValidator(_prefix_once)]]
+
+
+class _FieldValidatorSecret(BaseModel):
+    kind: Literal['fieldv'] = 'fieldv'
+    key: SecretStr
+
+    @field_validator('key')
+    @classmethod
+    def prefix_key(cls, secret: SecretStr) -> SecretStr:
+        return _prefix_secret(secret)
+
+
+class _ModelValidatorSecret(BaseModel):
+    kind: Literal['modelv'] = 'modelv'
+    key: SecretStr
+
+    @model_validator(mode='after')
+    def prefix_key(self) -> _ModelValidatorSecret:
+        self.key = _prefix_secret(self.key)
+        return self
+
+
+class _PostInitSecret(BaseModel):
+    kind: Literal['postinitv'] = 'postinitv'
+    key: SecretStr
+
+    def model_post_init(self, context: Any) -> None:
+        self.key = _prefix_secret(self.key)
+
+
+class _UpperPatternSecret(BaseModel):
+    kind: Literal['upperv'] = 'upperv'
+    key: Secret[Annotated[str, StringConstraints(to_upper=True, pattern='^[^A-Z]*$')]]
+
+
+def after_validator_secret(
+    choice: Annotated[_AfterValidatorSecret, Tag('afterv')] | Annotated[LabelledSecretB, Tag('b')],
+) -> str:
+    return 'ok'  # pragma: no cover
+
+
+def inside_secret_validator(
+    choice: Annotated[_InsideSecretValidator, Tag('insidev')] | Annotated[LabelledSecretB, Tag('b')],
+) -> str:
+    return 'ok'  # pragma: no cover
+
+
+def field_validator_secret(
+    choice: Annotated[_FieldValidatorSecret, Tag('fieldv')] | Annotated[LabelledSecretB, Tag('b')],
+) -> str:
+    return 'ok'  # pragma: no cover
+
+
+def model_validator_secret(
+    choice: Annotated[_ModelValidatorSecret, Tag('modelv')] | Annotated[LabelledSecretB, Tag('b')],
+) -> str:
+    return 'ok'  # pragma: no cover
+
+
+def post_init_secret(
+    choice: Annotated[_PostInitSecret, Tag('postinitv')] | Annotated[LabelledSecretB, Tag('b')],
+) -> str:
+    return 'ok'  # pragma: no cover
+
+
+def upper_pattern_secret(
+    choice: Annotated[_UpperPatternSecret, Tag('upperv')] | Annotated[LabelledSecretB, Tag('b')],
+) -> str:
+    return 'ok'  # pragma: no cover
+
+
+def plain_after_validator_secret(choice: _AfterValidatorSecret) -> str:
+    return 'ok'  # pragma: no cover
+
+
+@pytest.mark.parametrize(
+    'function,kind',
+    [
+        pytest.param(after_validator_secret, 'afterv', id='after-validator'),
+        pytest.param(inside_secret_validator, 'insidev', id='inside-secret'),
+        pytest.param(field_validator_secret, 'fieldv', id='field-validator'),
+        pytest.param(model_validator_secret, 'modelv', id='model-validator'),
+        pytest.param(post_init_secret, 'postinitv', id='model-post-init'),
+        pytest.param(upper_pattern_secret, 'upperv', id='upper-with-pattern'),
+    ],
+)
+@pytest.mark.parametrize('round_trip', [False, True])
+async def test_dump_json_function_args_masks_a_labelled_secret_where_validating_runs_user_code(
+    function: Callable[..., str], kind: str, round_trip: bool
+):
+    """Such a labelled secret stays masked, with the warning: the argument can't be sent back as the tool would read it.
+
+    Not a VCR test: no model request is involved.
+    """
+    toolset = FunctionToolset[None]([function])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))[function.__name__]
+    validated = tool.args_validator.validate_python({'choice': {'kind': kind, 'key': 'dummy'}})
+
+    with pytest.warns(UserWarning, match=r'`choice`'):
+        dumped = dump_json_function_args(toolset, tool, validated, by_alias=True, round_trip=round_trip)
+
+    assert dumped['choice'] is validated['choice']
+    shipped = JSON_CODEC.load(dict[str, Any], JSON_CODEC.dump(dict[str, Any], dumped))
+    assert shipped['choice']['key'] == '**********'
+
+
+async def test_the_same_validator_on_a_plain_secret_is_unchanged():
+    """A plain secret beside such a validator keeps `main`'s behaviour unchanged.
+
+    Not a VCR test: no model request is involved.
+    """
+    toolset = FunctionToolset[None]([plain_after_validator_secret])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['plain_after_validator_secret']
+    validated = tool.args_validator.validate_python({'choice': {'kind': 'afterv', 'key': 'dummy'}})
+    dumped = dump_json_function_args(toolset, tool, validated, by_alias=True, round_trip=True)
+    assert dumped['choice']['key'] == 'pre-dummy'
+
+    shipped = JSON_CODEC.load(dict[str, Any], JSON_CODEC.dump(dict[str, Any], dumped))
+    params = ToolsetCallToolParams('plain_after_validator_secret', tool_args=shipped, ctx=ctx, tool=tool)
+    with pytest.raises(ValidationError):
+        await revalidate_function_call(toolset, params, engine_spec=SPEC)
+
+
+class _ForbidComputedChoice(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    kind: Literal['forbidm'] = 'forbidm'
+    key: SecretStr
+
+    @computed_field
+    @property
+    def size(self) -> int:
+        return 1
+
+
+def forbid_computed_choice(
+    choice: Annotated[_ForbidComputedChoice, Tag('forbidm')] | Annotated[LabelledSecretB, Tag('b')],
+) -> str:
+    return 'ok'  # pragma: no cover
+
+
+@pytest.mark.parametrize('round_trip', [False, True])
+async def test_dump_json_function_args_keeps_a_forbid_choice_with_a_computed_field_masked(round_trip: bool):
+    """A choice forbidding extras with a computed field keeps the whole argument masked, with the warning.
+
+    The argument can't be sent back as the tool would read it, so it goes out exactly as `main` sends it.
+    Not a VCR test: no model request is involved.
+    """
+    toolset = FunctionToolset[None]([forbid_computed_choice])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['forbid_computed_choice']
+    validated = tool.args_validator.validate_python({'choice': {'kind': 'forbidm', 'key': 'dummy'}})
+
+    with pytest.warns(UserWarning, match=r'`choice`'):
+        dumped = dump_json_function_args(toolset, tool, validated, by_alias=True, round_trip=round_trip)
+
+    assert dumped['choice'] is validated['choice']
+    shipped = JSON_CODEC.load(dict[str, Any], JSON_CODEC.dump(dict[str, Any], dumped))
+    assert shipped == {'choice': {'kind': 'forbidm', 'key': '**********', 'size': 1}}
+
+
+class _UnserializableSecretValue:
+    pass
+
+
+class _ObjectSecretChoice(BaseModel):
+    kind: Literal['objm'] = 'objm'
+    key: Secret[Any]
+
+
+def object_secret_choice(
+    choice: Annotated[_ObjectSecretChoice, Tag('objm')] | Annotated[LabelledSecretB, Tag('b')],
+) -> str:
+    return 'ok'  # pragma: no cover
+
+
+async def test_dump_json_function_args_keeps_a_labelled_secret_the_dump_cannot_write_masked():
+    """A secret whose value the JSON dump cannot write stays masked, with the warning, and the dump does not fail.
+
+    Not a VCR test: no model request is involved.
+    """
+    toolset = FunctionToolset[None]([object_secret_choice])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['object_secret_choice']
+    validated = tool.args_validator.validate_python({'choice': {'kind': 'objm', 'key': _UnserializableSecretValue()}})
+
+    with pytest.warns(UserWarning, match=re.escape('`choice.key`')):
+        dumped = dump_json_function_args(toolset, tool, validated, by_alias=True, round_trip=True)
+
+    assert dumped['choice']['key'] == '**********'
+
+
+class _AliasSwapChoice(BaseModel):
+    first: Annotated[SecretStr, Field(alias='second')]
+    second: Annotated[SecretStr, Field(alias='first')]
+
+
+def alias_swap_choice(
+    choice: Annotated[_AliasSwapChoice, Tag('aliasm')] | Annotated[LabelledSecretB, Tag('b')],
+) -> str:
+    return 'ok'  # pragma: no cover
+
+
+@pytest.mark.parametrize(
+    ('by_alias', 'round_trip', 'reveals'),
+    [(True, True, True), (None, False, False)],
+)
+async def test_dump_json_function_args_reveals_swapped_alias_fields_only_by_alias(
+    by_alias: bool | None, round_trip: bool, reveals: bool
+):
+    """Two fields whose aliases are each other's names reveal by alias, and stay masked by name.
+
+    Not a VCR test: no model request is involved.
+    """
+    toolset = FunctionToolset[None]([alias_swap_choice])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['alias_swap_choice']
+    validated = tool.args_validator.validate_python({'choice': {'second': 'dummy-1', 'first': 'dummy-2'}})
+
+    if reveals:
+        with warnings.catch_warnings():
+            warnings.simplefilter('error')
+            dumped = dump_json_function_args(toolset, tool, validated, by_alias=by_alias, round_trip=round_trip)
+        assert dumped == {'choice': {'second': 'dummy-1', 'first': 'dummy-2'}}
+    else:
+        with pytest.warns(UserWarning, match=r'`choice`'):
+            dumped = dump_json_function_args(toolset, tool, validated, by_alias=by_alias, round_trip=round_trip)
+        shipped = JSON_CODEC.load(dict[str, Any], JSON_CODEC.dump(dict[str, Any], dumped))
+        assert shipped == {'choice': {'first': '**********', 'second': '**********'}}
+
+
+class _ExcludedAliasSecret(BaseModel):
+    kind: Literal['exclalias'] = 'exclalias'
+    token: SecretStr = Field(SecretStr('server-secret'), exclude=True, serialization_alias='note')
+    note: str
+
+
+class _ExcludedIfSecret(BaseModel):
+    kind: Literal['exclif'] = 'exclif'
+    token: SecretStr = Field(SecretStr('server-secret'), exclude_if=lambda value: True, serialization_alias='note')
+    note: str
+
+
+@pydantic_dataclass
+class _ExcludedDataclassSecret:
+    note: str
+    token: SecretStr = Field(SecretStr('server-secret'), exclude=True, serialization_alias='note')
+    kind: Literal['dcx'] = 'dcx'
+
+
+class _ExcludedExtraSecret(BaseModel):
+    model_config = ConfigDict(extra='allow')
+    kind: Literal['extrax'] = 'extrax'
+    token: SecretStr = Field(SecretStr('server-secret'), exclude=True, serialization_alias='x')
+
+
+class _DuplicateKeySecret(BaseModel):
+    kind: Literal['dupk'] = 'dupk'
+    token: SecretStr = Field(SecretStr('server-secret'), serialization_alias='note')
+    note: str
+
+
+class _BesideExcludedPlain(BaseModel):
+    kind: Literal['besidex'] = 'besidex'
+    token: SecretStr
+    drop: str = Field(default='x', exclude=True, serialization_alias='token')
+
+
+def excluded_alias_secret(
+    choice: Annotated[_ExcludedAliasSecret, Tag('exclalias')] | Annotated[LabelledSecretB, Tag('b')],
+) -> str:
+    return 'ok'  # pragma: no cover
+
+
+def excluded_if_secret(
+    choice: Annotated[_ExcludedIfSecret, Tag('exclif')] | Annotated[LabelledSecretB, Tag('b')],
+) -> str:
+    return 'ok'  # pragma: no cover
+
+
+def excluded_dataclass_secret(
+    choice: Annotated[_ExcludedDataclassSecret, Tag('dcx')] | Annotated[LabelledSecretB, Tag('b')],
+) -> str:
+    return 'ok'  # pragma: no cover
+
+
+def excluded_extra_secret(
+    choice: Annotated[_ExcludedExtraSecret, Tag('extrax')] | Annotated[LabelledSecretB, Tag('b')],
+) -> str:
+    return 'ok'  # pragma: no cover
+
+
+def duplicate_key_secret(
+    choice: Annotated[_DuplicateKeySecret, Tag('dupk')] | Annotated[LabelledSecretB, Tag('b')],
+) -> str:
+    return 'ok'  # pragma: no cover
+
+
+def beside_excluded_plain(
+    choice: Annotated[_BesideExcludedPlain, Tag('besidex')] | Annotated[LabelledSecretB, Tag('b')],
+) -> str:
+    return 'ok'  # pragma: no cover
+
+
+@pytest.mark.parametrize(
+    'function,raw,expected,whole_argument',
+    [
+        pytest.param(
+            excluded_alias_secret,
+            {'choice': {'kind': 'exclalias', 'note': '**********'}},
+            {'kind': 'exclalias', 'note': '**********'},
+            False,
+            id='exclude-true-alias',
+        ),
+        pytest.param(
+            excluded_if_secret,
+            {'choice': {'kind': 'exclif', 'note': '**********'}},
+            {'kind': 'exclif', 'note': '**********'},
+            False,
+            id='exclude-if-alias',
+        ),
+        pytest.param(
+            excluded_dataclass_secret,
+            {'choice': {'kind': 'dcx', 'note': '**********'}},
+            {'kind': 'dcx', 'note': '**********'},
+            False,
+            id='dataclass-exclude-alias',
+        ),
+        pytest.param(
+            excluded_extra_secret,
+            {'choice': {'kind': 'extrax', 'x': '**********'}},
+            {'kind': 'extrax', 'x': '**********'},
+            False,
+            id='excluded-alias-extra-key',
+        ),
+        pytest.param(
+            duplicate_key_secret,
+            {'choice': {'kind': 'dupk', 'note': '**********'}},
+            {'kind': 'dupk', 'token': '**********', 'note': '**********'},
+            True,
+            id='two-fields-one-key',
+        ),
+    ],
+)
+@pytest.mark.parametrize(('by_alias', 'round_trip'), [(True, True), (None, False)])
+async def test_dump_json_function_args_keeps_a_secret_masked_at_a_key_it_did_not_write(
+    function: Callable[..., str],
+    raw: dict[str, Any],
+    expected: dict[str, Any],
+    whole_argument: bool,
+    by_alias: bool | None,
+    round_trip: bool,
+):
+    """A secret whose field wrote no key of its own stays masked: the argument can't be sent back as the tool would read it.
+
+    The whole argument goes out as `main` dumps it, in both dump modes. Not a VCR test: no model request is involved.
+    """
+    toolset = FunctionToolset[None]([function])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))[function.__name__]
+    validated = tool.args_validator.validate_python(raw)
+
+    with pytest.warns(UserWarning, match=r'`choice`'):
+        dumped = dump_json_function_args(toolset, tool, validated, by_alias=by_alias, round_trip=round_trip)
+
+    if whole_argument:
+        assert dumped['choice'] is validated['choice']
+    sent = JSON_CODEC.dump(dict[str, Any], dumped)
+    assert b'server-secret' not in sent
+    shipped = JSON_CODEC.load(dict[str, Any], sent)
+    assert shipped == {'choice': expected}
+
+
+@pytest.mark.parametrize(('by_alias', 'round_trip'), [(True, True), (None, False)])
+async def test_dump_json_function_args_reveals_a_secret_beside_an_excluded_plain_field(
+    by_alias: bool | None, round_trip: bool
+):
+    """An excluded plain field sharing the secret's alias does not stop the secret's own key revealing.
+
+    Not a VCR test: no model request is involved.
+    """
+    toolset = FunctionToolset[None]([beside_excluded_plain])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['beside_excluded_plain']
+    validated = tool.args_validator.validate_python({'choice': {'kind': 'besidex', 'token': 'dummy'}})
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        dumped = dump_json_function_args(toolset, tool, validated, by_alias=by_alias, round_trip=round_trip)
+
+    shipped = JSON_CODEC.load(dict[str, Any], JSON_CODEC.dump(dict[str, Any], dumped))
+    assert shipped == {'choice': {'kind': 'besidex', 'token': 'dummy'}}
+
+
+class _CrossedSecretFields(BaseModel):
+    kind: Literal['crossx'] = 'crossx'
+    first: SecretStr = Field(serialization_alias='second')
+    second: SecretStr = Field(serialization_alias='first')
+
+
+def crossed_secret_fields(
+    choice: Annotated[_CrossedSecretFields, Tag('crossx')] | Annotated[LabelledSecretB, Tag('b')],
+) -> str:
+    return 'ok'  # pragma: no cover
+
+
+@pytest.mark.parametrize(
+    ('by_alias', 'round_trip', 'reveals'),
+    [(True, True, False), (None, False, True)],
+)
+async def test_dump_json_function_args_reveals_crossed_secret_fields_only_where_validation_reads_them_back(
+    by_alias: bool | None, round_trip: bool, reveals: bool
+):
+    """Crossed serialization aliases reveal by name only, where validation reads each key back into its field.
+
+    Not a VCR test: no model request is involved.
+    """
+    toolset = FunctionToolset[None]([crossed_secret_fields])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['crossed_secret_fields']
+    validated = tool.args_validator.validate_python(
+        {'choice': {'kind': 'crossx', 'first': 'dummy-1', 'second': 'dummy-2'}}
+    )
+
+    if reveals:
+        with warnings.catch_warnings():
+            warnings.simplefilter('error')
+            dumped = dump_json_function_args(toolset, tool, validated, by_alias=by_alias, round_trip=round_trip)
+        expected = {'kind': 'crossx', 'first': 'dummy-1', 'second': 'dummy-2'}
+    else:
+        with pytest.warns(UserWarning, match=r'`choice`'):
+            dumped = dump_json_function_args(toolset, tool, validated, by_alias=by_alias, round_trip=round_trip)
+        expected = {'kind': 'crossx', 'first': '**********', 'second': '**********'}
+    shipped = JSON_CODEC.load(dict[str, Any], JSON_CODEC.dump(dict[str, Any], dumped))
+    assert shipped == {'choice': expected}
+
+
+class _OtherFieldReadsKeyChoice(BaseModel):
+    kind: Literal['otherread'] = 'otherread'
+    token: SecretStr = Field(SecretStr('server-secret'))
+    note: str = Field(default='x', validation_alias=AliasChoices('public_note', 'token'))
+
+
+def other_field_reads_key(
+    choice: Annotated[_OtherFieldReadsKeyChoice, Tag('otherread')] | Annotated[LabelledSecretB, Tag('b')],
+) -> str:
+    return 'ok'  # pragma: no cover
+
+
+@pytest.mark.parametrize(('by_alias', 'round_trip'), [(True, True), (None, False)])
+async def test_dump_json_function_args_keeps_a_secret_masked_where_another_field_reads_its_key(
+    by_alias: bool | None, round_trip: bool
+):
+    """A secret whose key another field reads back through a validation alias stays masked, with the warning.
+
+    Not a VCR test: no model request is involved.
+    """
+    toolset = FunctionToolset[None]([other_field_reads_key])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['other_field_reads_key']
+    validated = tool.args_validator.validate_python({'choice': {'kind': 'otherread', 'public_note': 'hello'}})
+
+    with pytest.warns(UserWarning, match=r'`choice`'):
+        dumped = dump_json_function_args(toolset, tool, validated, by_alias=by_alias, round_trip=round_trip)
+
+    sent = JSON_CODEC.dump(dict[str, Any], dumped)
+    assert b'server-secret' not in sent
+    shipped = JSON_CODEC.load(dict[str, Any], sent)
+    assert shipped == {'choice': {'kind': 'otherread', 'token': '**********', 'note': 'hello'}}
+
+
+@pytest.mark.parametrize('round_trip', [False, True])
+async def test_dump_json_function_args_is_unchanged_where_a_secret_sits_outside_the_labelled_union_too(
+    round_trip: bool,
+):
+    """A parameter taking a secret outside a labelled union is no labelled parameter at all, and dumps as before.
+
+    Its dump equals main's: token and choice secret both revealed, no warning, and the schema records no
+    labelled parameter for it. Not a VCR test: no model request is involved.
+    """
+    toolset = FunctionToolset[None]([secret_outside_labelled_too])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['secret_outside_labelled_too']
+    function_schema = toolset.tools['secret_outside_labelled_too'].function_schema
+    assert function_schema.labelled_secret_parameters == frozenset()
+    assert function_schema.takes_labelled_secrets is False
+    validated = tool.args_validator.validate_python(
+        {'outer': {'token': 'dummy-token', 'choice': {'kind': 'a', 'key': 'dummy-key'}}}
+    )
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        dumped = dump_json_function_args(toolset, tool, validated, by_alias=True, round_trip=round_trip)
+
+    assert dumped == {'outer': {'token': 'dummy-token', 'choice': {'kind': 'a', 'key': 'dummy-key'}}}
 
 
 class Credential(BaseModel):

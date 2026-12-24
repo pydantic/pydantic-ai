@@ -50,6 +50,7 @@ from pydantic_ai.capabilities.abstract import (
     AbstractCapability,
     AgentNode,
     CapabilityOrdering,
+    DurableTraits,
     ValidatedToolArgs,
     WrapModelRequestHandler,
     WrapRunHandler,
@@ -125,7 +126,7 @@ from ._capability_operation import (
     operation_capability,
     recover_capability,
 )
-from ._engine_support import dump_function_call_args
+from ._engine_support import dump_function_call_args, labelled_secrets_revealed
 from ._operation import (
     CacheIdentity,
     CapabilityOperationId,
@@ -157,6 +158,7 @@ from ._operation_backend import (
     DurableOperationBackend,
     RegisteredOperationBackend,
 )
+from ._patches import LABELLED_UNION_SECRETS_PATCH
 from ._runtime_toolsets import (
     all_tools_opt_out,
     cancellation_token_unsupported_error,
@@ -1446,6 +1448,35 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         """
         self._register_toolsets(agent)
 
+    def durable_traits(self) -> DurableTraits:
+        return DurableTraits(replay_patches=(LABELLED_UNION_SECRETS_PATCH,))
+
+    def _run_start_replay_patches(self, ctx: RunContext[AgentDepsT]) -> tuple[str, ...]:
+        # Collected beside `durable_traits()` at run start, so a subclass overriding the traits without
+        # calling `super()` cannot drop this patch: it declared no traits before this patch existed. The
+        # condition is this base class's own, inlined here rather than asked through `_needs_replay_patch`.
+        transports = self.get_durable_operation_backend().parameter_transports
+        if transports._function_args_checked_on_replay and any(  # pyright: ignore[reportPrivateUsage]
+            tool.function_schema.takes_labelled_secrets
+            for registered in self._toolsets_by_id.values()
+            if isinstance(toolset := registered.wrapped, FunctionToolset)
+            for tool in toolset.tools.values()
+        ):
+            return (LABELLED_UNION_SECRETS_PATCH,)
+        return ()
+
+    def _needs_replay_patch(self, ctx: RunContext[AgentDepsT], patch_id: str) -> bool:
+        if patch_id != LABELLED_UNION_SECRETS_PATCH:
+            return super()._needs_replay_patch(ctx, patch_id)
+        # Asked at the start of a run rather than first at a tool call, which races the calls beside it.
+        transports = self.get_durable_operation_backend().parameter_transports
+        return transports._function_args_checked_on_replay and any(  # pyright: ignore[reportPrivateUsage]
+            tool.function_schema.takes_labelled_secrets
+            for registered in self._toolsets_by_id.values()
+            if isinstance(toolset := registered.wrapped, FunctionToolset)
+            for tool in toolset.tools.values()
+        )
+
     @classmethod
     def from_agent(cls, agent: AbstractAgent[Any, Any]) -> Self | None:
         """Return the bound instance of this durability capability on an agent, if any.
@@ -2537,7 +2568,15 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             tool: ToolsetTool[AgentDepsT],
             config: Any,
         ) -> Any:
-            tool_args = dump_function_call_args(backend.parameter_transports, toolset, tool, tool_args)
+            tool_args = dump_function_call_args(
+                backend.parameter_transports,
+                toolset,
+                tool,
+                tool_args,
+                reveals_labelled_secrets=await labelled_secrets_revealed(
+                    ctx, backend.parameter_transports, toolset, tool
+                ),
+            )
             with self._tool_call_payload_errors(name), unit_bodies_run_here() as run_here:
                 async with self._delivering_failed_unit_side_effects(ctx, run_here):
                     payload = await call_tool(
@@ -2553,7 +2592,15 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             tool: ToolsetTool[AgentDepsT],
             config: Any,
         ) -> None:
-            tool_args = dump_function_call_args(backend.parameter_transports, toolset, tool, tool_args)
+            tool_args = dump_function_call_args(
+                backend.parameter_transports,
+                toolset,
+                tool,
+                tool_args,
+                reveals_labelled_secrets=await labelled_secrets_revealed(
+                    ctx, backend.parameter_transports, toolset, tool
+                ),
+            )
             with self._tool_call_payload_errors(name), unit_bodies_run_here() as run_here:
                 async with self._delivering_failed_unit_side_effects(ctx, run_here):
                     payload = await validate_args(

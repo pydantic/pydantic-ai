@@ -434,6 +434,9 @@ class ParameterTransports:
     # what it records can't break the replay of a run in flight.
     _function_args_by_alias: ClassVar[bool | None] = True
     _function_args_round_trip: ClassVar[bool] = False
+    # Whether a replay checks a function tool call's arguments against the recorded ones, so a change to how
+    # they're dumped has to stay behind a replay patch: see `LABELLED_UNION_SECRETS_PATCH`.
+    _function_args_checked_on_replay: ClassVar[bool] = False
 
     def model_request(self, result_type: object) -> ParameterTransport[ModelRequestParams, Any]:
         """Transport for model requests and the token counts ahead of them; `result_type` is the type the operation returns."""

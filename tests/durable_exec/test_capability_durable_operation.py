@@ -21,11 +21,13 @@ from collections.abc import (
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
 
 import pytest
 from inline_snapshot import snapshot
+from pydantic import SecretStr, Tag
 from pydantic_core import PydanticSerializationError
+from typing_extensions import TypedDict
 
 from pydantic_ai import Agent, AgentStreamEvent, FinalResultEvent, ModelMessage, ModelSettings
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
@@ -62,7 +64,13 @@ from pydantic_ai.durable_exec._capability_operation import (
     recover_capability,
 )
 from pydantic_ai.durable_exec._codec import IDENTITY_CODEC, JSON_CODEC
-from pydantic_ai.durable_exec._operation import CapabilityOperationId, DurableOperationId, OperationConfigRole
+from pydantic_ai.durable_exec._operation import (
+    CapabilityOperationId,
+    DurableOperationId,
+    OperationConfigRole,
+    ParameterTransports,
+    ToolsetCallToolParams,
+)
 from pydantic_ai.durable_exec._operation_backend import CallableOperationBackend, in_durable_unit
 from pydantic_ai.durable_exec._operation_names import JournalOperationNamer
 from pydantic_ai.durable_exec._toolset import ToolConfig
@@ -4448,6 +4456,87 @@ class PatchRecordingDurability(WrapperLeafRecordingDurability):
         return self.patched
 
 
+class _CheckingTransports(ParameterTransports):
+    """Transports that dump function arguments and check them on replay, as Hatchet's do."""
+
+    _function_args_checked_on_replay = True
+
+    async def prepare_function_call(
+        self, toolset: FunctionToolset[Any], params: ToolsetCallToolParams
+    ) -> ToolsetCallToolParams:
+        return params
+
+
+class _CheckingRecordingBackend(_RecordingBackend):
+    parameter_transports = _CheckingTransports()
+
+
+class CheckingPatchDurability(PatchRecordingDurability):
+    """A patch-recording durability whose transports check function arguments on replay.
+
+    Answers each patch once per run, as an engine's recorded marker does, so the run-start ask and a tool
+    call's ask record one patch unit between them.
+    """
+
+    def __init__(self, *, patched: bool = True) -> None:
+        super().__init__(patched=patched)
+        self._patch_answers: dict[str, bool] = {}
+
+    def get_durable_operation_backend(self) -> _CheckingRecordingBackend:
+        return _CheckingRecordingBackend(self)
+
+    async def _patched(self, patch_id: str) -> bool:
+        if patch_id not in self._patch_answers:
+            self._patch_answers[patch_id] = await super()._patched(patch_id)
+        return self._patch_answers[patch_id]
+
+
+class LabelledSecretChoiceA(TypedDict):
+    kind: Literal['a']
+    key: SecretStr
+
+
+class LabelledSecretChoiceB(TypedDict):
+    kind: Literal['b']
+    key: SecretStr
+
+
+def _adds_gated_wrapper_tool(
+    **choice: Annotated[LabelledSecretChoiceA, Tag('a')] | Annotated[LabelledSecretChoiceB, Tag('b')],
+) -> str:
+    return 'ok'  # pragma: no cover
+
+
+class AddsGatedWrapperTool(AddsWrapperTool):
+    """Adds a gated labelled-union secret tool next to the agent's in `get_wrapper_toolset`.
+
+    Holds the one toolset it adds: a rebuilt leaf's schema definitions need not compare equal to the
+    registered one's, so the run's leaf must be the registered toolset itself.
+    """
+
+    def __init__(self, toolset_id: str | None = 'wrapper-tool', tool_name: str = 'wrapper_tool') -> None:
+        super().__init__(toolset_id=toolset_id, tool_name=tool_name)
+        self._held_toolset = FunctionToolset([Tool(_adds_gated_wrapper_tool, name=tool_name)], id=toolset_id)
+
+    def get_wrapper_toolset(self, toolset: AbstractToolset[None]) -> AbstractToolset[None]:
+        self.wrapper_calls += 1
+        return CombinedToolset([toolset, self._held_toolset])
+
+
+class CustomPatchDurability(CheckingPatchDurability):
+    """A durability declaring a patch of its own beside the labelled-secrets one."""
+
+    def durable_traits(self) -> DurableTraits:
+        return DurableTraits(replay_patches=(*super().durable_traits().replay_patches, 'custom:durable_test'))
+
+
+class OwnTraitsDurability(CheckingPatchDurability):
+    """A durability overriding its traits without `super()`, as one written before the labelled patch existed."""
+
+    def durable_traits(self) -> DurableTraits:
+        return DurableTraits(replay_patches=('custom:own_traits',))
+
+
 class RelocatesAgentTools(AbstractCapability[None]):
     """Moves the agent's tools behind a tool of its own, as code mode and a tool bridge do."""
 
@@ -4519,6 +4608,103 @@ async def test_deferred_wrapper_gate_is_asked_only_with_a_deferred_wrapper() -> 
 
     assert result.output == snapshot('agent_tool=unit wrapper_tool=unit')
     assert not any(unit.startswith('patch:') for unit in _units(agent, PatchRecordingDurability))
+
+
+async def test_labelled_union_secrets_patch_asked_once_at_run_start_for_an_own_leaf_gated_tool() -> None:
+    """A run whose own toolset holds a gated tool asks the labelled-secrets patch once, before the model request.
+
+    Not a VCR test: it observes the patch an engine is asked in-process, with no provider exchange to record.
+    """
+    agent = Agent(
+        FunctionModel(_call_every_tool),
+        name='labelled_secrets_patch',
+        deps_type=type(None),
+        toolsets=[FunctionToolset([Tool(_adds_gated_wrapper_tool, name='gated_tool')], id='tools')],
+        capabilities=[CheckingPatchDurability()],
+    )
+
+    result = await agent.run('go')
+
+    assert result.output == 'gated_tool=ok'
+    units = _units(agent, CheckingPatchDurability)
+    assert units[:2] == ['patch:pydantic_ai:labelled_union_secrets', 'labelled_secrets_patch__model.request']
+    assert units.count('patch:pydantic_ai:labelled_union_secrets') == 1
+
+
+async def test_labelled_union_secrets_patch_asked_once_at_run_start_for_a_wrapper_leaf_gated_tool() -> None:
+    """A gated tool in a leaf a capability's wrapper adds also gets the patch asked at run start, once.
+
+    Not a VCR test: it observes the patch an engine is asked in-process, with no provider exchange to record.
+    """
+    agent = _wrapper_tool_agent(AddsGatedWrapperTool(), CheckingPatchDurability())
+
+    result = await agent.run('go')
+
+    assert result.output == snapshot('agent_tool=unit wrapper_tool=ok')
+    units = _units(agent, CheckingPatchDurability)
+    assert units[:2] == ['patch:pydantic_ai:labelled_union_secrets', 'wrapper_leaves__model.request']
+    assert units.count('patch:pydantic_ai:labelled_union_secrets') == 1
+
+
+async def test_labelled_union_secrets_patch_not_asked_without_a_gated_tool_or_checking_transports() -> None:
+    """No patch is asked where no tool is gated, nor where the transports do not check arguments on replay.
+
+    Not a VCR test: it observes the patches an engine is asked in-process, with no provider exchange to record.
+    """
+    ungated = _wrapper_tool_agent(AddsWrapperTool(), CheckingPatchDurability())
+    await ungated.run('go')
+    assert not any(unit.startswith('patch:') for unit in _units(ungated, CheckingPatchDurability))
+
+    unchecked = Agent(
+        FunctionModel(_call_every_tool),
+        name='labelled_secrets_patch_unchecked',
+        deps_type=type(None),
+        toolsets=[FunctionToolset([Tool(_adds_gated_wrapper_tool, name='gated_tool')], id='tools')],
+        capabilities=[PatchRecordingDurability()],
+    )
+    await unchecked.run('go')
+    assert not any(unit.startswith('patch:') for unit in _units(unchecked, PatchRecordingDurability))
+
+
+async def test_a_durability_subclass_patch_is_asked_without_a_gated_tool() -> None:
+    """A durability subclass's own patch is asked at run start even where no tool takes labelled secrets.
+
+    The labelled-secrets condition gates only the labelled-secrets patch; every other patch a durability
+    declares keeps the default answer. Not a VCR test: it observes the patches an engine is asked in-process,
+    with no provider exchange to record.
+    """
+    agent = _wrapper_tool_agent(CustomPatchDurability())
+
+    await agent.run('go')
+
+    units = _units(agent, CustomPatchDurability)
+    assert 'patch:custom:durable_test' in units
+    assert 'patch:pydantic_ai:labelled_union_secrets' not in units
+
+
+async def test_labelled_union_secrets_patch_asked_at_run_start_despite_a_traits_override_without_super() -> None:
+    """A subclass overriding `durable_traits()` without `super()` still asks the labelled-secrets patch at run start.
+
+    It declared no traits before that patch existed, so the run collects the patch from a private place beside
+    the traits it declares. Not a VCR test: it observes the patches an engine is asked in-process.
+    """
+    agent = Agent(
+        FunctionModel(_call_every_tool),
+        name='labelled_secrets_patch_own_traits',
+        deps_type=type(None),
+        toolsets=[FunctionToolset([Tool(_adds_gated_wrapper_tool, name='gated_tool')], id='tools')],
+        capabilities=[OwnTraitsDurability()],
+    )
+
+    result = await agent.run('go')
+
+    assert result.output == 'gated_tool=ok'
+    units = _units(agent, OwnTraitsDurability)
+    assert 'patch:custom:own_traits' in units
+    assert units.count('patch:pydantic_ai:labelled_union_secrets') == 1
+    assert units.index('patch:pydantic_ai:labelled_union_secrets') < units.index(
+        'labelled_secrets_patch_own_traits__model.request'
+    )
 
 
 @pytest.mark.parametrize(

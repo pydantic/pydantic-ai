@@ -6604,6 +6604,8 @@ async def _ask_replay_patches(ctx: RunContext[AgentDepsT], layers: Sequence[Abst
         for patch_id in _declared_replay_patches(leaf, deferred=id(leaf) in deferred)
         if leaf._needs_replay_patch(ctx, patch_id)  # pyright: ignore[reportPrivateUsage]
     ]
+    # Beside the declared traits, collected from a private place a traits override cannot drop.
+    patch_ids += [patch_id for leaf in leaves for patch_id in leaf._run_start_replay_patches(ctx)]  # pyright: ignore[reportPrivateUsage]
     if not patch_ids:
         return
     # Imported here, as `_agent_graph` does, so the agent's import graph stays inside the benchmark inputs.
