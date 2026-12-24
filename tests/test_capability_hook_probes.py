@@ -265,6 +265,14 @@ class _PrepareTools(HookProbe):
         return tool_defs
 
 
+class _PrepareOutputTools(HookProbe):
+    async def prepare_output_tools(
+        self, ctx: RunContext[None], tool_defs: list[ToolDefinition]
+    ) -> list[ToolDefinition]:
+        self.write(ctx)
+        return tool_defs
+
+
 class _BeforeToolValidate(HookProbe):
     async def before_tool_validate(
         self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: RawToolArgs
@@ -748,6 +756,7 @@ HOOK_DRIVERS: dict[str, HookDriver] = {
         (ProbePoint('on_model_request_error', _OnModelRequestError, model_fails_once, retries=True),)
     ),
     'prepare_tools': HookDriver((ProbePoint('prepare_tools', _PrepareTools),)),
+    'prepare_output_tools': HookDriver((ProbePoint('prepare_output_tools', _PrepareOutputTools, output_run),)),
     'before_tool_validate': HookDriver(
         (ProbePoint('before_tool_validate', _BeforeToolValidate, tool_run, retries=True),)
     ),
@@ -836,10 +845,6 @@ PENDING_HOOKS: dict[str, Exempt] = {
         'pending: its result is held to its authority (https://github.com/pydantic/pydantic-ai/pull/19447); its '
         'probe needs a run that compacts'
     ),
-    'prepare_output_tools': Exempt(
-        'pending: the output tools it changes are refused below `operator`, which its own tests check; its probe '
-        'needs a driver for tool definitions'
-    ),
     'for_run': Exempt(
         'pending: runs with a `RunContext` before any hook, under `refusing_state_in_for_run`; its probe is still '
         'to come'
@@ -891,7 +896,7 @@ def test_every_hook_has_a_probe_driver() -> None:
 
 def test_pending_hooks_only_shrink() -> None:
     """The count is pinned, so it moves only on purpose: a PR that probes a pending hook lowers it."""
-    assert len(PENDING_HOOKS) == 18, sorted(PENDING_HOOKS)
+    assert len(PENDING_HOOKS) == 17, sorted(PENDING_HOOKS)
 
 
 async def _sent_after(
