@@ -890,6 +890,67 @@ async def test_cancelling_a_recall_search_stops_waiting_for_the_repository_scan(
                 await scan_done.wait()
 
 
+async def test_cancelling_the_load_of_a_saved_session_stops_waiting_for_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cancelled `run_history` returns while a saved session still loads, so the scan's time limit holds (#20065).
+
+    The store reads the session in a worker thread a cancel waits for, as `SqliteSessionStore.get` does. Not a VCR
+    test: loading a saved session makes no model request.
+    """
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    catalog = _StoreCatalog(store)
+    repo = _init_repo(tmp_path / 'repo')
+    t0 = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+    await store.save(
+        summary=ConversationSummary(
+            id='conv-huge', workspace=str(repo), created_at=t0, updated_at=t0, outcome='completed'
+        ),
+        messages=_exchange('huge-session-detail', 'ok'),
+    )
+    source = RepoHistorySource(
+        step_store=None, sessions=catalog, workspace=lambda: repo, conversation_id=lambda: 'conv-now'
+    )
+    assert [run.run_id for run in await source.list_runs()] == ['session:conv-huge']
+    loading, release, finished = threading.Event(), threading.Event(), threading.Event()
+
+    def read_row() -> None:
+        loading.set()
+        release.wait()
+
+    async def slow_saved(conversation_id: str) -> SavedConversation:
+        try:
+            await anyio.to_thread.run_sync(read_row)
+            return await store.get(conversation_id=conversation_id)
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(catalog, 'saved', slow_saved)
+    scope = anyio.CancelScope()
+    loaded: list[list[ModelMessage]] = []
+    read_done = anyio.Event()
+
+    async def read() -> None:
+        with scope:
+            loaded.append(await source.run_history(run_id='session:conv-huge'))
+        read_done.set()
+
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(read)
+        try:
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await anyio.to_thread.run_sync(loading.wait, abandon_on_cancel=True)
+                scope.cancel()
+                # Without abandoning the load, `run_history` would wait here until the session was read.
+                await read_done.wait()
+            assert scope.cancelled_caught
+            assert loaded == []
+        finally:
+            release.set()
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await anyio.to_thread.run_sync(finished.wait, abandon_on_cancel=True)
+
+
 def _retained_messages(source: RepoHistorySource) -> int:
     """Messages reachable from `source` through its attribute containers."""
     stack: list[object] = [vars(source)]

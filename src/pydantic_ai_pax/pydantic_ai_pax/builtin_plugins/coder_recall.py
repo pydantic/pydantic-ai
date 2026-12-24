@@ -261,10 +261,11 @@ class RepoHistorySource:
                 return cached[1]
             self._saved_cache.pop(entry.id, None)
         try:
-            saved = await self._sessions.saved(entry.id)
+            # In a worker thread a cancel abandons, so the scan's time limit isn't held up by one large session: the
+            # store waits for its own thread to read it, and decoding its messages is CPU work no cancel interrupts.
+            messages = await to_thread.run_sync(_load_saved, self._sessions, entry.id, abandon_on_cancel=True)
         except LookupError:
             return []
-        messages = without_compaction_artifacts(saved.messages)
         if cacheable and _fits(self._saved_cache, messages):
             self._saved_cache[entry.id] = (key, messages)
         return messages
@@ -347,6 +348,16 @@ class RepoHistorySource:
             return []
         cacheable, key = spec
         return list(await self._step_messages(run_id, cacheable=cacheable, key=key))
+
+
+def _load_saved(sessions: SessionCatalog, conversation_id: str) -> list[ModelMessage]:
+    """A saved session's messages, loaded on an event loop of this worker thread's own (#20065).
+
+    So `sessions.saved` must not depend on the caller's event loop, which Pax's own catalog doesn't: its store opens
+    a connection for each read.
+    """
+    saved = anyio.run(sessions.saved, conversation_id)
+    return without_compaction_artifacts(saved.messages)
 
 
 def _fits(cache: Mapping[str, tuple[object, list[ModelMessage]]], messages: list[ModelMessage]) -> bool:
