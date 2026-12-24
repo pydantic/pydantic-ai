@@ -815,8 +815,14 @@ class _ContinuationStreamedResponse(StreamedResponse):
                     self._requested = True
                     self._current_sub = sub
                     self._time_segment(sub)
-                    async for event in sub:
-                        yield self._stitch_event(event, response, sub)
+                    # Closed on the way out, also when this generator is closed early, so the segment's event
+                    # chain isn't left to garbage collection.
+                    events = aiter(sub)
+                    try:
+                        async for event in events:
+                            yield self._stitch_event(event, response, sub)
+                    finally:
+                        await _utils.aclose_if_supported(events)
 
                 self._last_segment_start = self._segment_start or 0
 
@@ -1078,6 +1084,8 @@ class _ContinuationStreamedResponse(StreamedResponse):
             # this cleanup.
             with anyio.CancelScope(shield=True):
                 await self._segment_stream.aclose()
+        if self._event_iterator is not None:
+            await _utils.aclose_if_supported(self._event_iterator)
 
     @property
     def model_name(self) -> str:

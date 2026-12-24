@@ -98,7 +98,7 @@ from pydantic_ai.capabilities import (
 )
 from pydantic_ai.direct import model_request_stream
 from pydantic_ai.exceptions import ApprovalRequired, CallDeferred, ModelRetry
-from pydantic_ai.models import CompletedStreamedResponse
+from pydantic_ai.models import CompletedStreamedResponse, _continuation, test as test_model_module
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel, TestStreamedResponse as ModelTestStreamedResponse
 from pydantic_ai.output import NativeOutput, OutputSpec, PromptedOutput, TextOutput, ToolOutput
@@ -8539,6 +8539,31 @@ async def test_closing_an_agent_stream_iterator_closes_its_event_pull(
                 assert {reader, 'AgentStream._pull_shared'} <= {agen.ag_code.co_qualname for agen in started}
                 assert [agen.ag_code.co_qualname for agen in started if agen.ag_frame is not None] == []
                 break
+
+
+@pytest.mark.parametrize('read', [0, 1])
+async def test_leaving_run_stream_early_closes_the_model_stream(read: int) -> None:
+    """Leaving `run_stream()` before the model's stream ends closes every generator the model stream stacks.
+
+    That is the continuation wrapper every model call goes through, the segment it reads, the timing layer and the
+    model's own event iterator, rather than leaving them for the garbage collector to close on whatever event loop
+    runs next (#20143). Not a VCR test: what it checks is whether in-process generators still have a frame, which no
+    recorded provider exchange shows.
+    """
+    agent = Agent(TestModel(custom_output_text='one two three'))
+    modules = (models.__file__, _continuation.__file__, test_model_module.__file__)
+    with _tracked_async_generators(*modules) as started:
+        async with agent.run_stream('Hello') as result:
+            items = result.stream_text(delta=True, debounce_by=None)
+            for _ in range(read):
+                await anext(items)
+            await items.aclose()
+    assert {
+        'StreamedResponse._timed_provider_events',
+        '_ContinuationStreamedResponse._get_event_iterator',
+        'TestStreamedResponse._get_event_iterator',
+    } <= {agen.ag_code.co_qualname for agen in started}
+    assert [agen.ag_code.co_qualname for agen in started if agen.ag_frame is not None] == []
 
 
 async def test_run_stream_events_break_cleanup():
