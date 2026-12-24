@@ -3183,6 +3183,13 @@ def test_cache_policy_keys_answered_by_only_when_set():
 
 
 def test_cache_policy_keys_a_denials_metadata_only_when_set():
+    """`ToolDenied.metadata` stays out of the key while unset, so keys computed before the field existed are unchanged,
+    and is part of the key when set, so a result cached for one denial isn't replayed for another.
+
+    A unit test, because the claim is what the cache key is made of: no model request carries the metadata, so a
+    recorded run can't show the key forking on it.
+    """
+
     def projected(denied: ToolDenied) -> dict[str, Any]:
         return projected_cache_inputs({'denied': denied})['denied']
 
