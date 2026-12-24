@@ -419,8 +419,10 @@ async def test_a_rejected_string_is_clamped_further_and_sent_again(fallback: str
     assert requests == ['main accepted'] * (1 + call_tool)
 
 
-async def test_a_rejected_string_with_nothing_to_clamp_fails_the_turn() -> None:
-    """Not a VCR test: it counts requests, and the rejected string is one the clamp leaves alone."""
+@pytest.mark.moves_cache_prefix(reason='the rejected request was never cached; the retry sends a clamped call')
+@pytest.mark.parametrize('long_call', [False, True])
+async def test_a_rejected_string_the_clamp_leaves_alone_fails_the_turn_and_keeps_the_history(long_call: bool) -> None:
+    """Not a VCR test: it counts requests, and the rejected string is the user prompt, which is never clamped."""
     requests: list[int] = []
 
     async def reject(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
@@ -428,15 +430,21 @@ async def test_a_rejected_string_with_nothing_to_clamp_fails_the_turn() -> None:
         raise ModelHTTPError(400, 'gpt-6.3-astra', provider_error_code='string_above_max_length')
         yield ''  # pragma: no cover
 
-    session = Session(Agent(FunctionModel(stream_function=reject), deps_type=type(None)), deps=None)
+    history = _history(interrupted=False)
+    if long_call:
+        history[1] = ModelResponse(parts=[RunCodeCallPart('run_code', {'code': 'x' * 20_000}, tool_call_id='call_1')])
+    agent = Agent(FunctionModel(stream_function=reject), deps_type=type(None))
+    session = Session(agent, deps=None, message_history=history)
 
     with pytest.raises(ModelHTTPError):
         await session.prompt('x' * 15_000)
-    assert len(requests) == 1
+    assert len(requests) == 1 + long_call
+    assert session.messages[: len(history)] == history
 
 
 @pytest.mark.usefixtures('small_limit')
-async def test_compact_after_oversized_tool_call_arguments() -> None:
+@pytest.mark.parametrize('rejects', [False, True])
+async def test_compact_after_oversized_tool_call_arguments(rejects: bool, monkeypatch: pytest.MonkeyPatch) -> None:
     """Not a VCR test: it pins the history `/compact` hands the provider's compaction, which no cassette records."""
     sent: list[int] = []
 
@@ -453,13 +461,20 @@ async def test_compact_after_oversized_tool_call_arguments() -> None:
                 for part in message.parts
                 if isinstance(part, ToolCallPart)
             )
+            if sent[-1] > LIMIT:
+                raise ModelHTTPError(400, 'test', provider_error_code='string_above_max_length')
             return ModelResponse(parts=[CompactionPart(content='gist', provider_name='test')])
 
-    session = Session(Agent(NativeCompacting()), deps=None, message_history=_history(interrupted=False))
+    history = _history(interrupted=False)
+    if rejects:
+        # Under the session's own limit, but over the provider's.
+        monkeypatch.setattr('pydantic_ai_pax.runtime.session.ClampOversizedParts', ClampOversizedParts)
+        history[1] = ModelResponse(parts=[RunCodeCallPart('run_code', {'code': 'x' * 20_000}, tool_call_id='call_1')])
+    session = Session(Agent(NativeCompacting()), deps=None, message_history=history)
 
     await session.compact_history(capabilities=[NativeCompaction()])
 
-    assert sent and max(sent) <= LIMIT
+    assert len(sent) == 1 + rejects and sent[-1] <= LIMIT
 
 
 async def test_compact_beside_a_sole_group_adds_no_clamp(tmp_path: Path) -> None:

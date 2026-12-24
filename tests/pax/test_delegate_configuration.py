@@ -49,6 +49,7 @@ from pydantic_ai_pax.runtime.session import (
     ClampOversizedParts,
     InheritedSelectionFallback,
     ModelDefaults,
+    RetryOversizedParts,
     Session,
     SessionModels,
 )
@@ -603,6 +604,7 @@ def test_delegates_clamp_oversized_parts(cache_notices: bool) -> None:
     (coder,) = [cap for cap in capabilities if isinstance(cap, Coder)]
     (delegation,) = [cap for cap in coder.capabilities if isinstance(cap, SubAgents)]
     assert any(isinstance(cap, ClampOversizedParts) for cap in delegation.shared_capabilities)
+    assert any(isinstance(cap, RetryOversizedParts) for cap in delegation.shared_capabilities)
 
 
 async def test_delegation_hides_saved_models_for_signed_out_accounts(

@@ -460,12 +460,19 @@ class RetryOversizedParts(AbstractCapability[DepsT]):
     async def prepare_model_request(
         self, ctx: RunContext[DepsT], request_context: ModelRequestContext
     ) -> ModelRequestContext:
-        """Clamp the request to the lowered limit, and the history too, so a later turn isn't rejected again."""
+        """Clamp the request to the lowered limit."""
         if (limit := self._lowered(ctx).max_part_chars) is not None:
             clamp = ClampOversizedMessages[DepsT](max_part_chars=limit)
             request_context.messages = await clamp.compact(request_context.messages, ctx)
-            ctx.messages[:] = await clamp.compact(ctx.messages, ctx)
         return request_context
+
+    async def after_model_request(
+        self, ctx: RunContext[DepsT], *, request_context: ModelRequestContext, response: ModelResponse
+    ) -> ModelResponse:
+        """Clamp the history too once that worked, so a later turn isn't rejected and a failed retry loses nothing."""
+        if (limit := self._lowered(ctx).max_part_chars) is not None:
+            ctx.messages[:] = await ClampOversizedMessages[DepsT](max_part_chars=limit).compact(ctx.messages, ctx)
+        return response
 
     async def on_model_request_error(
         self, ctx: RunContext[DepsT], *, request_context: ModelRequestContext, error: Exception
@@ -2531,7 +2538,7 @@ class Session(Generic[DepsT, OutputT]):
                 run_capabilities.extend(capabilities)
                 # As in `_bind_prompt`: beside a sole group, an append makes core flatten it (#16708).
                 if not _would_flatten_group(run_capabilities):
-                    run_capabilities.append(ClampOversizedParts[DepsT]())
+                    run_capabilities += [ClampOversizedParts[DepsT](), RetryOversizedParts[DepsT]()]
                 result = await self.agent.compact_history(
                     self._messages,
                     focus=focus,
