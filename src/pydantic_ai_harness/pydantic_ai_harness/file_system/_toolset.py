@@ -1724,7 +1724,8 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         target = '.' if entry.is_dir else scope.paths.basename(resolved)
         prepare, permitted = self._batch_authorizer(scope, cwd)
         prefix = scope.relative(cwd, scope.bounds.root)
-        include_hidden = bool(include_glob and _explicit_hidden(include_glob))
+        # A hidden file the caller names is searched, as the walk searches it (#20128).
+        include_hidden = not entry.is_dir or bool(include_glob and _explicit_hidden(include_glob))
         # `rg --glob` anchors a glob with a `/` in it and its `*` stops at `/`, so `src/*.py` would
         # miss `src/pkg/m.py`. Such a glob is matched with `fnmatch` below instead, as without `rg`,
         # unless it uses syntax only `rg` understands.
@@ -2177,7 +2178,8 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         else:
             cwd, target = scope.paths.dirname(resolved), posixpath.join('.', scope.paths.basename(resolved))
         prepare, permitted = self._batch_authorizer(scope, cwd)
-        include_hidden = bool(glob and _explicit_hidden(glob))
+        # A hidden file the caller names is searched, as the walk searches it (#20128).
+        include_hidden = not entry.is_dir or bool(glob and _explicit_hidden(glob))
         hidden_flag = _ripgrep_hidden(glob)
         regex = _grep_regex(pattern, ignore_case=ignore_case, literal=literal)
         arguments = _grep_arguments(
