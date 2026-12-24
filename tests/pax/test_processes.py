@@ -228,7 +228,9 @@ def test_shadowing_program_is_none_when_the_absolute_entry_wins(
     monkeypatch.setenv('PATH', 'rel')
     assert shadowing_program('kubectl', windows=False) is None
     # Windows finds a bare name in the working directory first, which `working_directory_program` refuses.
-    monkeypatch.setenv('PATH', os.pathsep.join(['rel', str(absolute.parent)]))
+    _make_kubectl(work / 'rel' / 'win')
+    monkeypatch.setenv('PATH', os.pathsep.join([os.path.join('rel', 'win'), str(absolute.parent)]))
+    assert shadowing_program('kubectl', windows=False) == os.path.join('rel', 'win', 'kubectl')
     assert shadowing_program('kubectl', windows=True) is None
 
 
