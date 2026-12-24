@@ -48,11 +48,13 @@ from pydantic_ai.capabilities import (
     Capability,
     DurableTraits,
     DynamicCapability,
+    Hooks,
     Instrumentation,
     LocalWorkspace,
     ModelFallback,
     RetryOnModelErrors,
     Toolset,
+    ValidatedToolArgs,
     WrapModelRequestHandler,
     durable_operation,
 )
@@ -81,6 +83,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.output import StructuredOutputMode
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.settings import ModelSettings
+from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import DynamicToolset, FunctionToolset
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 from pydantic_ai.workspaces import (
@@ -1358,6 +1361,7 @@ def _build_scenarios(hatchet: Hatchet, workspace_dir: Path) -> dict[str, Scenari
         'computed_field_argument': _build_computed_field_argument(hatchet),
         'file_shaped_data': _build_file_shaped_data(hatchet),
         'unencodable_model_error': _build_unencodable_model_error(hatchet),
+        'enqueue_then_raise': _build_enqueue_then_raise(hatchet),
         'strict_deps': _build_strict_deps(hatchet, 'strict_deps', deps_type_on_capability=False),
         'deps_type': _build_strict_deps(hatchet, 'deps_type', deps_type_on_capability=True),
         **{
@@ -1481,8 +1485,14 @@ async def test_replayed_durable_task_reuses_child_results(app: App):
     details = await app.hatchet.runs.aio_get_details(ref.workflow_run_id)
     (task_run,) = details.task_runs.values()
     log = await durable_event_log(app.hatchet, task_run.external_id)
-    # The run's start time, then its two model requests and tool call.
-    assert [entry.kind.value for entry in sorted(log, key=lambda entry: entry.node_id)] == ['MEMO', 'RUN', 'RUN', 'RUN']
+    # The run's start time, the failed-unit patch's marker, then its two model requests and tool call.
+    assert [entry.kind.value for entry in sorted(log, key=lambda entry: entry.node_id)] == [
+        'MEMO',
+        'MEMO',
+        'RUN',
+        'RUN',
+        'RUN',
+    ]
     # Branch from after the last of them, so the durable task runs again and replays every one.
     after_last = max(entry.node_id for entry in log) + 1
     await app.hatchet.runs.aio_reset_durable_task(task_run.external_id, node_id=after_last, branch_id=1)
@@ -1538,8 +1548,9 @@ async def test_replay_patch_taken_by_new_run_and_its_replay(app: App):
     details = await app.hatchet.runs.aio_get_details(ref.workflow_run_id)
     (task_run,) = details.task_runs.values()
     log = sorted(await durable_event_log(app.hatchet, task_run.external_id), key=lambda entry: entry.node_id)
-    # The run's start time, a marker for each new patch, then the model request. The released patch records none.
-    assert [entry.kind.value for entry in log] == ['MEMO', 'MEMO', 'MEMO', 'RUN']
+    # The run's start time, the failed-unit patch's marker, a marker for each new patch, then the model request. The
+    # released patch records none.
+    assert [entry.kind.value for entry in log] == ['MEMO', 'MEMO', 'MEMO', 'MEMO', 'RUN']
 
     await app.hatchet.runs.aio_reset_durable_task(task_run.external_id, node_id=log[-1].node_id + 1, branch_id=1)
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
@@ -1608,8 +1619,8 @@ async def test_replay_patch_added_before_a_recorded_marker_is_not_taken(app: App
     details = await app.hatchet.runs.aio_get_details(ref.workflow_run_id)
     (task_run,) = details.task_runs.values()
     log = sorted(await durable_event_log(app.hatchet, task_run.external_id), key=lambda entry: entry.node_id)
-    # The run's start time, `REPLAY_PATCH`'s marker, then the model request.
-    assert [entry.kind.value for entry in log] == ['MEMO', 'MEMO', 'RUN']
+    # The run's start time, the failed-unit patch's marker, `REPLAY_PATCH`'s marker, then the model request.
+    assert [entry.kind.value for entry in log] == ['MEMO', 'MEMO', 'MEMO', 'RUN']
 
     await app.hatchet.runs.aio_reset_durable_task(task_run.external_id, node_id=log[-1].node_id + 1, branch_id=1)
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
@@ -1622,6 +1633,81 @@ async def test_replay_patch_added_before_a_recorded_marker_is_not_taken(app: App
     assert sorted((entry.node_id, entry.kind.value) for entry in after) == [
         (entry.node_id, entry.kind.value) for entry in log
     ]
+
+
+ENQUEUE_THEN_RAISE_RECOVERED = [
+    'Recovered from RuntimeError: first failed',
+    'Recovered from RuntimeError: second failed',
+]
+
+
+async def _replay_to_the_end(app: App, workflow_run_id: str) -> tuple[list[tuple[int, str]], dict[str, Any]]:
+    """Reset a durable task to after its last entry: its log, which the replay leaves as is, and what it returns."""
+    details = await app.hatchet.runs.aio_get_details(workflow_run_id)
+    (task_run,) = details.task_runs.values()
+    entries = await durable_event_log(app.hatchet, task_run.external_id)
+    log = sorted((entry.node_id, entry.kind.value) for entry in entries)
+    await app.hatchet.runs.aio_reset_durable_task(task_run.external_id, node_id=log[-1][0] + 1, branch_id=1)
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        outputs = await app.hatchet.runs.get_run_ref(workflow_run_id).aio_result()
+    entries = await durable_event_log(app.hatchet, task_run.external_id)
+    assert sorted((entry.node_id, entry.kind.value) for entry in entries) == log
+    return log, outputs
+
+
+async def test_failed_tool_tasks_deliver_what_they_enqueued_on_the_run_and_its_replay(app: App):
+    """Each tool's task fails after its tool enqueued, and the run that recovers gets each message, in call order.
+
+    The replay gets the same from the recorded failures, though the tasks complete in another order. Not a VCR test:
+    it pins what Hatchet records and replays; the model is a `FunctionModel`.
+    """
+    scenario = app.scenarios['enqueue_then_raise']
+    ref = await _trigger(scenario)
+    await finished_in_olap(app.hatchet, ref.workflow_run_id)
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        first = await ref.aio_result()
+    assert first == {
+        'output': 'done',
+        'contents': [*ENQUEUE_THEN_RAISE_RECOVERED, 'The first service is down.', 'The second service is down.'],
+    }
+    assert sorted(scenario.calls) == ['first', 'second']
+
+    log, outputs = await _replay_to_the_end(app, ref.workflow_run_id)
+    # The run's start time, the patch's marker, the model request, both tool calls and the last model request.
+    assert [kind for _, kind in log] == ['MEMO', 'MEMO', 'RUN', 'RUN', 'RUN', 'RUN']
+    assert outputs['pydantic_ai_test_enqueue_then_raise'] == first
+    assert sorted(scenario.calls) == ['first', 'second']
+
+
+async def test_failed_tool_tasks_recorded_before_delivering_replay_without_it(
+    app: App, monkeypatch: pytest.MonkeyPatch
+):
+    """A run recorded on code that didn't deliver a failed task's messages replays without them, without errors.
+
+    As in a rolling deploy, a newer worker ran the tool tasks, whose failures carry the messages: the run ignored them,
+    so its replay does too. Not a VCR test: it pins what Hatchet records and replays; the model is a `FunctionModel`.
+    """
+    real_patched = HatchetDurability._patched  # pyright: ignore[reportPrivateUsage]
+
+    async def before_delivering(self: HatchetDurability[Any], patch_id: str) -> bool:
+        if patch_id == 'pydantic_ai:failed_unit_side_effects':
+            return False
+        return await real_patched(self, patch_id)  # pragma: no cover
+
+    scenario = app.scenarios['enqueue_then_raise']
+    with monkeypatch.context() as old_code:
+        old_code.setattr(HatchetDurability, '_patched', before_delivering)
+        ref = await _trigger(scenario)
+        await finished_in_olap(app.hatchet, ref.workflow_run_id)
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            first = await ref.aio_result()
+    assert first == {'output': 'done', 'contents': ENQUEUE_THEN_RAISE_RECOVERED}
+
+    log, outputs = await _replay_to_the_end(app, ref.workflow_run_id)
+    # No marker: the run's start time, the model request, both tool calls and the last model request.
+    assert [kind for _, kind in log] == ['MEMO', 'RUN', 'RUN', 'RUN', 'RUN']
+    assert outputs['pydantic_ai_test_enqueue_then_raise'] == first
+    assert sorted(scenario.calls) == ['first', 'second']
 
 
 async def test_model_error_keeps_its_type(app: App):
@@ -2705,6 +2791,66 @@ EARLIER_PATCH = 'pydantic_ai_test:earlier_change'
 REPLAY_PATCH = 'pydantic_ai_test:gated_change'
 # Released before Hatchet versioning, so runs recorded before then took it without a marker.
 RELEASED_PATCH = 'pydantic_ai:compacted_size'
+
+
+def _build_enqueue_then_raise(hatchet: Hatchet) -> Scenario:
+    """Two parallel tool calls that each enqueue a message and then raise, with a hook that recovers each error."""
+    calls: list[str] = []
+
+    def call_both(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart('first', {}, tool_call_id='call-first'),
+                    ToolCallPart('second', {}, tool_call_id='call-second'),
+                ]
+            )
+        return ModelResponse(parts=[TextPart('done')])
+
+    async def recover(
+        ctx: RunContext[None],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: ValidatedToolArgs,
+        error: Exception,
+    ) -> str:
+        return f'Recovered from {getattr(error, "exc_type", None)}: {getattr(error, "exc", None)}'
+
+    durability = HatchetDurability[None](hatchet)
+    agent = Agent(
+        FunctionModel(call_both),
+        name='enqueue_then_raise',
+        deps_type=type(None),
+        capabilities=[Hooks[None](tool_execute_error=recover), durability],
+    )
+
+    @agent.tool
+    async def first(ctx: RunContext[None]) -> str:
+        calls.append('first')
+        ctx.enqueue('The first service is down.')
+        raise RuntimeError('first failed')
+
+    @agent.tool
+    async def second(ctx: RunContext[None]) -> str:
+        calls.append('second')
+        ctx.enqueue('The second service is down.')
+        raise RuntimeError('second failed')
+
+    @hatchet.durable_task(
+        name='pydantic_ai_test_enqueue_then_raise', input_validator=Prompt, idempotency=one_run_per_prompt()
+    )
+    async def run(input: Prompt, ctx: DurableContext) -> dict[str, Any]:
+        result = await agent.run(input.prompt)
+        contents = [
+            str(part.content)
+            for message in result.all_messages()
+            for part in message.parts
+            if isinstance(part, UserPromptPart | ToolReturnPart)
+        ]
+        return {'output': result.output, 'contents': contents[1:]}
+
+    return Scenario(run=run, calls=calls, workflows=[run, *durability.workflows])
 
 
 def _build_replay_patch(hatchet: Hatchet) -> Scenario:
