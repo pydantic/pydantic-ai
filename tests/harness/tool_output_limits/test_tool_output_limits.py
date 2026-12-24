@@ -22,7 +22,7 @@ from pydantic import TypeAdapter
 from pydantic_core import to_json
 
 from pydantic_ai import Agent, FunctionToolset
-from pydantic_ai.capabilities import Capability, CompactionThreshold, Instrumentation
+from pydantic_ai.capabilities import Capability, CompactionThreshold, Instrumentation, Toolset
 from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import (
     BinaryContent,
@@ -46,6 +46,7 @@ from pydantic_ai.tools import RunContext, ToolDefinition
 from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai.workspaces import LocalWorkspaceBackend, Workspace
 from pydantic_ai_harness.compaction import SummarizingCompaction
+from pydantic_ai_harness.tool_bridge import ToolBridge
 from pydantic_ai_harness.tool_output_limits import (
     READ_TOOL_RESULT_KIND,
     Band,
@@ -2259,6 +2260,87 @@ class TestAgentIntegration:
         assert tool_runs == []
         assert await store.read(handles[0]) == b'first payload\n' * 100
         assert await store.read(handles[1]) == b'second payload\n' * 100
+
+
+@pytest.mark.parametrize('dispatcher', ['gate', 'bridge'])
+class TestDispatchedTools:
+    """A gate tool and `ToolBridge` run a tool under their own call's ID, so the hooks see its return twice."""
+
+    @staticmethod
+    async def _run(dispatcher: str, limits: ToolOutputLimits[None], output: str) -> ToolReturnPart:
+        toolset = FunctionToolset[None](id='reports')
+
+        @toolset.tool_plain
+        def fetch_report() -> str:
+            return output
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) > 1:
+                return ModelResponse(parts=[TextPart('done')])
+            if dispatcher == 'bridge':
+                name, args = 'tool_call', {'name': 'fetch_report', 'args_json': '{}'}
+            else:
+                [name] = [tool.name for tool in info.function_tools if tool.name.startswith('call_')]
+                args = {'tool_name': 'fetch_report', 'args_json': '{}'}
+            return ModelResponse(parts=[ToolCallPart(name, args, tool_call_id='c1')])
+
+        reports = Toolset[None](toolset, id='reports')
+        capabilities = [reports, ToolBridge[None]()] if dispatcher == 'bridge' else [reports.with_authority('user')]
+        agent = Agent(FunctionModel(respond), deps_type=type(None), capabilities=[*capabilities, limits])
+        result = await agent.run('go')
+        [part] = [p for m in result.all_messages() for p in m.parts if isinstance(p, ToolReturnPart)]
+        return part
+
+    async def test_spill_keeps_the_full_output(self, dispatcher: str, tmp_path: Path):
+        store = LocalFileOverflowStore(tmp_path)
+        output = 'A' * 2_000 + 'MIDDLE' + 'Z' * 2_000
+        limits = ToolOutputLimits[None](bands=[Band(over=1_000, action=Spill())], store=store)
+        part = await self._run(dispatcher, limits, output)
+        assert part.metadata is not None
+        assert await store.read(part.metadata['overflow_handle']) == output.encode()
+        assert 'too large (4,006 chars)' in part.model_response_str()
+
+    async def test_summarize_runs_once(self, dispatcher: str):
+        calls: list[tuple[str, str]] = []
+
+        def summarize(tool_name: str, text: str) -> str:
+            calls.append((tool_name, text))
+            return 'B' * 150
+
+        limits = ToolOutputLimits[None](bands=[Band(over=100, action=Summarize(summarize=summarize))])
+        await self._run(dispatcher, limits, 'x' * 500)
+        assert calls == [('fetch_report', 'x' * 500)]
+
+    async def test_per_tool_bands_of_the_real_tool_decide(self, dispatcher: str):
+        limits = ToolOutputLimits[None](
+            bands=[Band(over=100, action=Truncate(max_chars=50))],
+            per_tool={'fetch_report': [Band(over=0, action=Passthrough())]},
+        )
+        assert (await self._run(dispatcher, limits, 'x' * 500)).content == 'x' * 500
+
+    async def test_a_dispatcher_can_be_the_only_tool_limited(self, dispatcher: str):
+        limits = ToolOutputLimits[None](
+            bands=[Band(over=100, action=Truncate(max_chars=50))], tools=lambda _, tool_def: 'call' in tool_def.name
+        )
+        assert len((await self._run(dispatcher, limits, 'x' * 500)).model_response_str()) < 500
+
+
+async def test_a_spill_read_through_the_gate_tool_is_not_reduced(tmp_path: Path):
+    store = LocalFileOverflowStore(tmp_path)
+    handle = await store.write('run/c0.0', b'x' * 500)
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) > 1:
+            return ModelResponse(parts=[TextPart('done')])
+        [gate] = [tool.name for tool in info.function_tools]
+        args = {'tool_name': READ_TOOL_NAME, 'args_json': to_json({'handle': handle}).decode()}
+        return ModelResponse(parts=[ToolCallPart(gate, args)])
+
+    limits = ToolOutputLimits[None](bands=[Band(over=100, action=Truncate(max_chars=50))], store=store)
+    agent = Agent(FunctionModel(respond), deps_type=type(None), capabilities=[limits.with_authority('user')])
+    result = await agent.run('go')
+    [part] = [p for m in result.all_messages() for p in m.parts if isinstance(p, ToolReturnPart)]
+    assert 'x' * 500 in part.model_response_str()
 
 
 class TestActionTypeAdapter:

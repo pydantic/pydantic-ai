@@ -81,6 +81,9 @@ These returns are never reduced:
 - Core's `load_capability` and `search_tools`: core reads them back from history to know which
   [on-demand capabilities](../capabilities/on-demand.md) are loaded and which tools are revealed.
 
+A tool called through [`ToolBridge`](tool-bridge.md) or a [gate tool](../toolsets.md#definition-authority)
+is reduced once, by the bands for that tool rather than the dispatcher's.
+
 ## Bands: combine the modes
 
 Configure an ordered list of size `bands`. Each band is a `(over, action)` pair: when a
