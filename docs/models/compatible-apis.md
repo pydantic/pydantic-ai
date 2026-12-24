@@ -460,7 +460,7 @@ print(result.output)
 
 [Nebius Serverless AI](https://docs.nebius.com/serverless/overview) runs a vLLM server you deploy as an endpoint, as vLLM's [Nebius Serverless AI guide](https://docs.vllm.ai/en/stable/deployment/frameworks/nebius/) shows. It's separate from [Nebius AI Studio](#nebius-ai-studio), which [`NebiusProvider`][pydantic_ai.providers.nebius.NebiusProvider] connects to. Pass the endpoint's managed HTTPS URL followed by `/v1` as `base_url`, and, if you enabled token authentication on the endpoint, its token as `api_key`; the endpoint token is not your Nebius CLI credentials. If your agent uses tools, add the flags from the tool calling note above to the endpoint's vLLM arguments:
 
-```python
+```python {run_agent="agent"}
 from pydantic_ai import Agent
 from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.providers.vllm import VLLMProvider
@@ -568,7 +568,7 @@ Helmcode [does not stream `/v1/responses`](https://helmcode.com/docs/pydantic-ai
 
 [Inference.net](https://inference.net/) serves open-source and closed-source models through an [OpenAI-compatible Chat Completions API](https://inference.net/docs/api/quickstart/) at `https://api.inference.net/v1`, or at `https://us.api.inference.net/v1` to keep requests on US infrastructure for the models its catalog marks US. Pass your [Inference.net API key](https://inference.net/docs/api-keys/) (`INFERENCE_API_KEY` in their documentation) as `api_key`:
 
-```python
+```python {run_agent="agent"}
 from pydantic_ai import Agent
 from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
@@ -621,7 +621,7 @@ brew install rapid-mlx
 rapid-mlx serve qwen3.5-9b-4bit
 ```
 
-```python
+```python {run_agent="agent"}
 from pydantic_ai import Agent
 from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
@@ -638,7 +638,7 @@ If port 8000 is taken, the server listens on the next free port, and its startup
 
 [Sarvam AI](https://www.sarvam.ai/) serves its own Sarvam-105B models and open-weight models through an [OpenAI-compatible Chat Completions API](https://docs.sarvam.ai/api/token-factory/chat-completions) at `https://api.sarvam.ai/v2`. Pass your [Sarvam API key](https://docs.sarvam.ai/api-reference/authentication) (`SARVAM_API_KEY` in their documentation) as `api_key`: Sarvam's own examples send it in an `api-subscription-key` header, and its API also accepts it in the `Authorization: Bearer` header the OpenAI client sends:
 
-```python
+```python {run_agent="agent"}
 from pydantic_ai import Agent
 from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
