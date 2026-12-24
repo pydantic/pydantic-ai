@@ -149,10 +149,11 @@ everything that transitively imports them, but its fallbacks below can check nea
 prefer targeted runs while iterating. It records what passed under your git directory, so the record
 is per-worktree and never committed. CI runs the same target, and there it checks everything:
 GitHub Actions always sets `CI`, and on seeing it `make typecheck-changed` narrows nothing and hands
-the whole project to `make typecheck-pyright`. On a pull request, CI first runs that target with
-[pyright-rs](https://github.com/dsfaccini/pyright-rs), a Rust port of Pyright's command-line check,
-and runs Pyright whenever pyright-rs fails, cannot be installed, or ports a Pyright version other
-than the one `uv.lock` pins. The `PYRIGHT` variable names the command the target runs, so
+the whole project to `make typecheck-pyright`. On a pull request and in the merge queue, CI first
+runs that target with [pyright-rs](https://github.com/dsfaccini/pyright-rs), a Rust port of
+Pyright's command-line check, and runs Pyright whenever pyright-rs fails, cannot be installed, or
+ports a Pyright version other than the one `uv.lock` pins. A push to `main` or of a tag runs Pyright
+alone. The `PYRIGHT` variable names the command the target runs, so
 `make typecheck-pyright PYRIGHT=path/to/pyright-rs` repeats that check locally.
 
 Locally it follows the imports Pyright resolves statically, and never checks a file under `tests/`
@@ -171,9 +172,9 @@ Only three things hand the whole project to `make typecheck-pyright`: `CI`, an i
 than Python 3.11, which is what it needs to read `pyproject.toml`, and a Pyright configuration it
 cannot reproduce.
 
-A full run is single-process unless `PYRIGHT_THREADS` or `PYRIGHT_PARTS` says otherwise. CI sets
-`PYRIGHT_PARTS` to `2` on merge groups and pushes to `main`, and `PYRIGHT_THREADS` to `3` on pull
-requests.
+A full run is single-process unless `PYRIGHT_THREADS` or `PYRIGHT_PARTS` says otherwise. When CI
+runs Pyright, it sets `PYRIGHT_PARTS` to `2` on merge groups and pushes, and `PYRIGHT_THREADS` to `3`
+on pull requests.
 `PYRIGHT_THREADS` turns on Pyright's parallel check phase, which reaches the same diagnostics in less
 wall time: `auto` is up to one worker per logical core, and a positive integer caps them. Only
 `make typecheck-pyright` reads it, so `make typecheck-changed` picks it up only on a run that hands
@@ -200,7 +201,7 @@ whole type cache and re-evaluates what it still needs, which `--verbose` reports
 cache`. It can do that in the middle of a file, and then reports a used `import a.b` as unused or a
 type as unknown ([#15632](https://github.com/pydantic/pydantic-ai/issues/15632)). CI raises the limit
 with `NODE_OPTIONS`: 6 GB for each of a pull request's three workers, and 12 GB for each of the two
-parts on merge groups and `main`. On CI's runners, one process over the whole project with a 12 GB
+parts on merge groups and pushes. On CI's runners, one process over the whole project with a 12 GB
 limit still emptied its cache 46 to 51 times, two workers with 6 GB each did 11 to 44 times, and
 neither of the two parts ever did: the larger one peaked at 8.4 GB.
 
