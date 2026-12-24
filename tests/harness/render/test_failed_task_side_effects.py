@@ -110,6 +110,10 @@ async def run_prompts(run: EnqueueThenRaise, context: RecordingTaskContext) -> l
     return [part.content for message in messages for part in message.parts if isinstance(part, UserPromptPart)]
 
 
+def _model_api_error(message: str) -> ModelAPIError:
+    return ModelAPIError('primary', message)
+
+
 class TamperingTaskContext(RecordingTaskContext):
     """Fails child tasks as Render does, with the message the caller gets rewritten by `tamper`, as one cut short or
     otherwise changed between the task runs would be."""
@@ -303,7 +307,7 @@ class TestFailedTaskSideEffects:
             pytest.param(RuntimeError, ['go', _ENQUEUED], id='any-error'),
             # Decided on by its class, so what the tool enqueued is dropped, but its message, which can hold a
             # provider's text, is still encoded.
-            pytest.param(lambda message: ModelAPIError('primary', message), ['go'], id='model-api-error'),
+            pytest.param(_model_api_error, ['go'], id='model-api-error'),
         ],
     )
     async def test_a_message_that_looks_encoded_is_not_trusted_with_them(
