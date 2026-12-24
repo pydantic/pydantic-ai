@@ -1348,8 +1348,8 @@ def deprecated_model_warning_filters(record_mode: str | None) -> tuple[str, ...]
     """
     if record_mode not in (None, 'none'):
         return ()
-    joined = '|'.join(map(re.escape, DEPRECATED_MODELS_IN_RECORDINGS))
-    # Avoid literal `:` so the patterns are valid inside pytest's colon-delimited `filterwarnings` lines.
+    # Escape `:` so neither the separator nor model IDs containing colons split pytest's colon-delimited `filterwarnings` lines.
+    joined = '|'.join(re.escape(model_id).replace(':', r'\x3a') for model_id in DEPRECATED_MODELS_IN_RECORDINGS)
     return (
         f"ignore:Model '[^']*\\x3a({joined})' is deprecated:pydantic_ai.DeprecatedModelWarning",
         f"ignore:The model '({joined})' is deprecated:DeprecationWarning",
@@ -1654,9 +1654,11 @@ def fail_cache_prefix_violations(request: pytest.FixtureRequest, vcr: Cassette |
 
 
 @pytest.fixture(scope='session', autouse=True)
-def _install_function_model_recorder() -> Iterator[None]:
+def _install_function_model_recorder(request: pytest.FixtureRequest) -> Iterator[None]:
     """Patch `FunctionModel`, `TestModel`, and `ReplayModel` once per worker session."""
-    if os.getenv('FUNCTION_MODEL_PREFIX_CHECK') == 'false':
+    if os.getenv('FUNCTION_MODEL_PREFIX_CHECK') == 'false' or all(
+        item.get_closest_marker('benchmark') is not None for item in request.session.items
+    ):
         yield
         return
     with install_session_recorder():

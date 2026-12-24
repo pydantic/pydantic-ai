@@ -180,7 +180,7 @@ def test_function_model_prefix_check_disabled_when_explicitly_configured(
     monkeypatch.setattr(conftest, 'install_session_recorder', fake_install)
     monkeypatch.setenv('FUNCTION_MODEL_PREFIX_CHECK', 'false')
 
-    session_fixture = conftest._install_function_model_recorder._fixture_function()  # pyright: ignore[reportPrivateUsage]
+    session_fixture = conftest._install_function_model_recorder._fixture_function(request)  # pyright: ignore[reportPrivateUsage]
     assert next(session_fixture) is None
     with pytest.raises(StopIteration):
         next(session_fixture)
@@ -192,7 +192,17 @@ def test_function_model_prefix_check_disabled_when_explicitly_configured(
         next(fixture)
 
     monkeypatch.delenv('FUNCTION_MODEL_PREFIX_CHECK', raising=False)
-    enabled_fixture = conftest._install_function_model_recorder._fixture_function()  # pyright: ignore[reportPrivateUsage]
+    benchmark_only_request = cast(
+        pytest.FixtureRequest,
+        SimpleNamespace(session=SimpleNamespace(items=[SimpleNamespace(get_closest_marker=lambda name: object())])),
+    )
+    benchmark_fixture = conftest._install_function_model_recorder._fixture_function(benchmark_only_request)  # pyright: ignore[reportPrivateUsage]
+    assert next(benchmark_fixture) is None
+    with pytest.raises(StopIteration):
+        next(benchmark_fixture)
+    assert installed == []
+
+    enabled_fixture = conftest._install_function_model_recorder._fixture_function(request)  # pyright: ignore[reportPrivateUsage]
     assert next(enabled_fixture) is None
     with pytest.raises(StopIteration):
         next(enabled_fixture)

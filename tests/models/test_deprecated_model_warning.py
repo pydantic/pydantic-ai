@@ -427,7 +427,7 @@ def test_recording_a_deprecated_model_fails(monkeypatch: pytest.MonkeyPatch):
 
     Recording a test against one of them fails, so the test moves to a current model before it's re-recorded.
     """
-    monkeypatch.setattr(tests_conftest, 'DEPRECATED_MODELS_IN_RECORDINGS', (GPT,))
+    monkeypatch.setattr(tests_conftest, 'DEPRECATED_MODELS_IN_RECORDINGS', (GPT, 'anthropic.claude-v1:0'))
     model = OpenAIChatModel(GPT, provider=OpenAIProvider(api_key='mock-api-key'))
 
     with warnings.catch_warnings():
@@ -435,6 +435,7 @@ def test_recording_a_deprecated_model_fails(monkeypatch: pytest.MonkeyPatch):
         apply_warning_filters(deprecated_model_warning_filters('none'), ())
         model.prepare_request(None, ModelRequestParameters())
         warnings.warn(f"The model '{GPT}' is deprecated", DeprecationWarning)
+        warnings.warn("The model 'anthropic.claude-v1:0' is deprecated", DeprecationWarning)
 
     with warnings.catch_warnings():
         warnings.simplefilter('error')
