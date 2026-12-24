@@ -924,7 +924,19 @@ def test_state_without_a_capability_has_no_owner_in_telemetry():
     settings = InstrumentationSettings(include_content=False)
     messages = settings.messages_to_otel_messages([ModelRequest(parts=[state])])
     assert messages == [
-        {'role': 'user', 'parts': [{'type': 'text', 'capability_kind': state.kind, 'state_statement': 'baseline'}]}
+        {
+            'role': 'user',
+            'parts': [
+                {
+                    'type': 'text',
+                    'capability_kind': state.kind,
+                    'state_statement': 'baseline',
+                    'state_on_change': 'append',
+                    'state_withdrawn': False,
+                    'record_id': state.record_id,
+                }
+            ],
+        }
     ]
 
 
@@ -1514,7 +1526,15 @@ async def test_custom_state_change_from_manual_history_survives_reload():
     assert 'change="custom">quantity: 2 -> 3' in received.texts()[-2]
     settings = InstrumentationSettings(include_content=False)
     assert settings.messages_to_otel_messages([ModelRequest(parts=[current])])[0]['parts'] == [
-        dict(type='text', capability_id='warehouse', capability_kind=current.kind, state_statement='delta')
+        dict(
+            type='text',
+            capability_id='warehouse',
+            capability_kind=current.kind,
+            state_statement='delta',
+            state_on_change='append',
+            state_withdrawn=False,
+            record_id=current.record_id,
+        )
     ]
     # Without the statement it's against, or against a redacted one, the change isn't sent: the full value is.
     for parts in ([current], [first, replace(current, content='redacted:4')]):
