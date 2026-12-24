@@ -52,7 +52,7 @@ from pydantic_ai_pax.builtin_plugins.coder_folders import edit_agent_folders, is
 from pydantic_ai_pax.builtin_plugins.coder_recall import recall_capabilities, search_index
 from pydantic_ai_pax.builtin_plugins.coder_skill_commands import SkillCommands
 from pydantic_ai_pax.builtin_plugins.coder_skills import edit_skills
-from pydantic_ai_pax.builtin_plugins.repo_context import CODEX_GLOBAL_OVERRIDE_FILE
+from pydantic_ai_pax.builtin_plugins.repo_context import codex_global_override_file
 from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.config import INSTRUCTION_FILENAMES, AccountSettings
 from pydantic_ai_pax.config.project_settings import repository_directories
@@ -325,8 +325,8 @@ def operator_paths(settings: CoderSettings, *, home: Path) -> list[str]:
 
     That is the skill and agent folders `settings` names under `home`, the instruction files in `home` itself
     (`INSTRUCTION_FILENAMES`: `~/AGENTS.override.md`, `~/AGENTS.md`, `~/CLAUDE.md`, `~/.claude/CLAUDE.md`), and
-    Codex's global `~/.codex/AGENTS.override.md`. The folders between the repository and `home` are not on it: they
-    belong to whoever put them there.
+    Codex's global `AGENTS.override.md`, which `codex_sessions.home()` locates, not `home`. The folders between the
+    repository and `home` are not on it: they belong to whoever put them there.
     """
     # The skill and agent folders under `home`, which are yours whatever the folder you work in.
     skills = [_expand_home(value, home=home) for value in settings.skill_folders if _below_home(value, home=home)]
@@ -339,7 +339,7 @@ def operator_paths(settings: CoderSettings, *, home: Path) -> list[str]:
     return [
         *dict.fromkeys([*skills, *agents]),
         *(str(home / name) for name in INSTRUCTION_FILENAMES),
-        str(home / Path(CODEX_GLOBAL_OVERRIDE_FILE).relative_to('~')),
+        str(codex_global_override_file()),
     ]
 
 
