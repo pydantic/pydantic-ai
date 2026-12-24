@@ -6243,6 +6243,10 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             loaded_parts,
             recording_targets,
             history=ctx.state.message_history,
+            # This also skips withdrawing the block of a capability that isn't deferred itself but sits in deferred
+            # groups that are all host-only, when a stale `load_capability` exchange named its own id: a compaction
+            # can then state that block again. Acceptable: uncompacted, the block was in history all along, and the
+            # loader never answered such an id as a load, so no history a run recorded holds that exchange.
             keep_without_parts={
                 capability_id
                 for capability_id, capability in ctx.deps.capabilities.items()
