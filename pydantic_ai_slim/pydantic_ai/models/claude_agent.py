@@ -4,7 +4,7 @@ import json
 import warnings
 from collections.abc import Sequence
 from contextlib import AbstractAsyncContextManager
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import timedelta
 from pathlib import Path
 from typing import Literal, cast
@@ -16,13 +16,18 @@ from .._framing import noting_transport_tags
 from ..exceptions import UnsupportedSettingWarning, UserError
 from ..messages import (
     BinaryContent,
+    CapabilityLoadDeltaPart,
     DocumentUrl,
     ImageUrl,
+    InstructionDeltaPart,
     ModelMessage,
     ModelRequest,
     ModelRequestPart,
     ModelResponse,
+    ModelSettingsDeltaPart,
     MultiModalContent,
+    SystemPromptPart,
+    ToolAvailabilityDeltaPart,
     ToolReturnPart,
     UserContent,
     UserPromptPart,
@@ -30,7 +35,7 @@ from ..messages import (
 from ..native_tools import AbstractNativeTool
 from ..profiles import ModelProfileSpec
 from ..settings import ModelSettings
-from . import ModelRequestParameters
+from . import ModelRequestParameters, _is_framework_added  # pyright: ignore[reportPrivateUsage]
 from ._tool_choice import resolve_tool_choice
 
 try:
@@ -43,6 +48,7 @@ try:
         CONVERSATION_HEADER,
         INHERIT_MCP_SERVERS_HEADER,
         KEEP_TRANSCRIPTS_HEADER,
+        MIDTURN_SYSTEM_TEXT_HEADER,
         PROMPT_CACHE_TTL_MINUTES,
         SERVED_REQUEST_FIELDS,
     )
@@ -111,7 +117,7 @@ class ClaudeAgentModel(AnthropicModel):
 
     Each request goes to a process of Anthropic's official Claude Code, started through the Claude Agent SDK, which
     signs it with the login the user set up with `claude auth login`; this process never sees the credentials, and
-    Pydantic AI has no Claude sign-in flow of its own. The agent's instructions replace Claude Code's own coding-agent
+    this model has no Claude sign-in flow of its own. The agent's instructions replace Claude Code's own coding-agent
     system prompt, after the client metadata for billing and the Agent SDK identity line Claude Code always puts
     first. Its function tools reach Claude Code as tools that Pydantic AI runs, and Claude Code's own tools, settings
     files, skills and MCP servers are turned off.
@@ -195,9 +201,20 @@ class ClaudeAgentModel(AnthropicModel):
     ) -> list[ModelMessage]:
         # Claude Code adds `<system-reminder>` blocks of its own after the request leaves us, and Claude reads them as
         # the client's. A copy in text from a user, a tool or a file gets the standard lookalike note naming its author.
+        trailing_count = _trailing_request_count(messages)
+        system_only_midturn = 0 < trailing_count < len(messages) and _unprepared_trailing_is_tool_returns_and_system(
+            messages
+        )
         with noting_transport_tags(_CLAUDE_CODE_TAGS):
             prepared = super().prepare_messages(messages, model_request_parameters)
-        return [_with_tool_files(message) for message in prepared]
+        prepared = [_with_tool_files(message) for message in prepared]
+        if (
+            system_only_midturn
+            and _trailing_request_count(prepared) == trailing_count
+            and trailing_count < len(prepared)
+        ):
+            prepared = _mark_trailing_system_text(prepared, trailing_count)
+        return prepared
 
     @override
     def prepare_request(
@@ -334,9 +351,95 @@ class ClaudeAgentModel(AnthropicModel):
             prepared.extra_headers = {**prepared.extra_headers, INHERIT_MCP_SERVERS_HEADER: json.dumps(inherit)}
         if claude_agent_settings.get('claude_agent_keep_transcripts'):
             prepared.extra_headers = {**prepared.extra_headers, KEEP_TRANSCRIPTS_HEADER: '1'}
+        # Always set (even `'0'`) so an `ANTHROPIC_CUSTOM_HEADERS` env var cannot override the trusted count.
+        prepared.extra_headers = {
+            **prepared.extra_headers,
+            MIDTURN_SYSTEM_TEXT_HEADER: str(_midturn_system_text_count(messages)),
+        }
         if betas := claude_agent_settings.get('anthropic_betas'):
             prepared.extra_headers = {**prepared.extra_headers, BETAS_HEADER: ','.join(betas)}
         return prepared
+
+
+@dataclass(repr=False)
+class _SystemTextPart(UserPromptPart):
+    """A plain wrapped mid-conversation `SystemPromptPart` beside tool returns (framework notes keep `_FrameworkAdded`)."""
+
+
+def _trailing_request_count(messages: Sequence[ModelMessage]) -> int:
+    """Number of trailing `ModelRequest`s after the last `ModelResponse`."""
+    count = 0
+    for message in reversed(messages):
+        if isinstance(message, ModelResponse):
+            break
+        count += 1
+    return count
+
+
+def _trailing_request_parts(messages: Sequence[ModelMessage]) -> list[ModelRequestPart]:
+    """Parts of the trailing `ModelRequest`(s) after the last `ModelResponse`."""
+    parts: list[ModelRequestPart] = []
+    for message in reversed(messages):
+        if isinstance(message, ModelResponse):
+            break
+        parts.extend(message.parts)
+    return parts
+
+
+def _is_system_text_part(part: ModelRequestPart) -> bool:
+    return isinstance(part, _SystemTextPart) or (isinstance(part, UserPromptPart) and _is_framework_added(part))
+
+
+def _unprepared_trailing_is_tool_returns_and_system(messages: Sequence[ModelMessage]) -> bool:
+    """Whether the unprepared trailing `ModelRequest`(s) contain only tool returns, framework deltas, and system parts.
+
+    `CapabilityLoadDeltaPart`, `ModelSettingsDeltaPart`, and `ToolAvailabilityDeltaPart` are framework-only parts
+    dropped or rendered in operator system voice during `prepare_messages`.
+    """
+    parts = _trailing_request_parts(messages)
+    return any(isinstance(part, ToolReturnPart) for part in parts) and all(
+        (
+            isinstance(
+                part,
+                ToolReturnPart
+                | SystemPromptPart
+                | CapabilityLoadDeltaPart
+                | ModelSettingsDeltaPart
+                | ToolAvailabilityDeltaPart,
+            )
+            or (isinstance(part, InstructionDeltaPart) and part.authority == 'operator')
+            or _is_system_text_part(part)
+        )
+        for part in parts
+    )
+
+
+def _mark_trailing_system_text(messages: list[ModelMessage], count: int) -> list[ModelMessage]:
+    """Tag plain wrapped string `UserPromptPart`s in the trailing `count` `ModelRequest`s, preserving `_FrameworkAdded`."""
+    result = list(messages)
+    for index in range(len(result) - count, len(result)):
+        message = result[index]
+        assert isinstance(message, ModelRequest)
+        result[index] = replace(
+            message,
+            parts=[
+                _SystemTextPart(content=part.content, timestamp=part.timestamp)
+                if type(part) is UserPromptPart and isinstance(part.content, str)
+                else part
+                for part in message.parts
+            ],
+        )
+    return result
+
+
+def _midturn_system_text_count(messages: Sequence[ModelMessage]) -> int:
+    """Count of system-voice text blocks when the trailing `ModelRequest`(s) carry only tool returns and them."""
+    parts = _trailing_request_parts(messages)
+    if not any(isinstance(part, ToolReturnPart) for part in parts) or not all(
+        isinstance(part, ToolReturnPart) or _is_system_text_part(part) for part in parts
+    ):
+        return 0
+    return sum(_is_system_text_part(part) for part in parts)
 
 
 def _has_document(part: ToolReturnPart) -> bool:

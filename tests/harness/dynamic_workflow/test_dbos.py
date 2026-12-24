@@ -23,6 +23,7 @@ with try_import() as imports_successful:
     from dbos import DBOS, DBOSConfig, DBOSContextSetAuth, SetWorkflowID
 
     from pydantic_ai.durable_exec.dbos import DBOSDurability
+    from tests.dbos_utils import launch_dbos
 
 pytestmark = [
     pytest.mark.xdist_group(name='harness-dbos'),
@@ -40,8 +41,7 @@ def dbos(tmp_path: Path) -> Generator[DBOS, None, None]:
         'name': 'dynamic_workflow_dbos',
         'system_database_url': f'sqlite:///{tmp_path / "dbos.sqlite"}',
     }
-    instance = DBOS(config=config)
-    DBOS.launch()
+    instance = launch_dbos(config)
     try:
         yield instance
     finally:

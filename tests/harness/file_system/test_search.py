@@ -681,3 +681,22 @@ async def test_a_glob_naming_a_hidden_directory_searches_it_with_rg(tmp_path: Pa
     assert await tools.search_files('needle', include_glob='.github/**/*.yml', workspace=workspace) == found
     assert await tools.grep('needle', glob='.github/**', workspace=workspace) == found
     assert await tools.list_files(glob='.github/**', workspace=workspace) == '.github/workflows/ci.yml'
+
+
+async def test_a_hidden_file_named_by_path_is_searched_on_every_search_path(
+    tmp_path: Path, no_rg_path: str, no_rg_git_path: str
+) -> None:
+    """A hidden file the caller names is searched by `rg` and the POSIX fallback, as the walker searches it (#20128)."""
+    (tmp_path / '.hidden.txt').write_text('needle\n')
+    tools = FileSystem[None](tools=['grep']).get_toolset()
+    assert isinstance(tools, FileSystemToolset)
+    workspaces = {
+        'rg': LocalWorkspaceBackend(tmp_path),
+        'posix': LocalWorkspaceBackend(tmp_path, env={'PATH': no_rg_path}),
+        'posix without git': LocalWorkspaceBackend(tmp_path, env={'PATH': no_rg_git_path}),
+        'walker': ReadOnlyWorkspace(Workspace(LocalWorkspaceBackend(tmp_path))),
+    }
+    found = f'{ONE}.hidden.txt:1:needle'
+    for name, workspace in workspaces.items():
+        assert await tools.search_files('needle', path='.hidden.txt', workspace=workspace) == found, name
+        assert await tools.grep('needle', path='.hidden.txt', workspace=workspace) == found, name

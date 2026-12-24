@@ -1614,6 +1614,19 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             streamed_response.provider_details = {**(streamed_response.provider_details or {}), 'background': True}
         return streamed_response
 
+    @staticmethod
+    def _has_response_compaction(messages: Sequence[ModelMessage]) -> bool:
+        """Whether the history holds a provider's compaction, which can retain leading items.
+
+        A request-side `CompactionPart` is a local summary, sent as user text.
+        """
+        return any(
+            isinstance(part, CompactionPart)
+            for message in messages
+            if isinstance(message, ModelResponse)
+            for part in message.parts
+        )
+
     def _effort_delta_request(
         self,
         messages: list[ModelRequest | ModelResponse],
@@ -1643,12 +1656,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
                 self._overrides_unified_effort(model_settings)
                 or model_settings.get('openai_truncation') == 'auto'
                 or model_settings.get('openai_context_management')
-                or any(
-                    isinstance(part, CompactionPart)
-                    for message in messages
-                    if isinstance(message, ModelResponse)
-                    for part in message.parts
-                )
+                or self._has_response_compaction(messages)
             )
         ):
             if baseline is not None and isinstance(model_request_parameters.thinking, str):
@@ -1900,7 +1908,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         On a model whose profile sends the instructions that keep the prefix stable as leading input messages, a request
         that starts the chain or resends the history sends them there, and a request that continues it leaves them out.
         Each response's history digest records them, so a request only continues while it would send the same ones.
-        Empty where they stay in the top-level field: see `_instructions_stay_top_level`, and a compacted history,
+        Empty where they stay in the top-level field: see `_instructions_stay_top_level`, and a provider's compaction,
         whose compaction item keeps the window's leading system items.
         """
         profile = self.profile
@@ -1908,7 +1916,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             model_settings.get('openai_previous_response_id') != 'auto'
             or not profile.get('openai_responses_stable_instructions_as_input', False)
             or self._instructions_stay_top_level(profile.get('openai_system_prompt_role', None) or 'system', messages)
-            or any(isinstance(part, CompactionPart) for message in messages for part in message.parts)
+            or self._has_response_compaction(messages)
         ):
             return []
         stable, _ = split_stable_instructions(self._get_instruction_parts(messages, model_request_parameters) or [])
@@ -3402,6 +3410,28 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             return break_special_tokens(text)
         return text
 
+    def _owns_native_tool_part(self, response: ModelResponse, part: NativeToolCallPart | NativeToolReturnPart) -> bool:
+        # A part whose server-side items this endpoint can look up, which `_map_response_part` sends back by their IDs
+        # or leaves out on purpose, as it does without item IDs or for an image generated in an unstored response.
+        return self._from_same_provider(response, part, same_endpoint=self._same_endpoint(response))
+
+    def _replays_native_tool_part(
+        self, response: ModelResponse, part: NativeToolCallPart | NativeToolReturnPart
+    ) -> bool:
+        # Asked only for a part this model doesn't own, whose server-side items this endpoint can't look up: it goes
+        # back where its state travels inline, as a web search with its results or a call a subclass replays itself,
+        # and a result goes back with its call. A subclass's replay that sends nothing for the call doesn't count.
+        if isinstance(part, NativeToolReturnPart):
+            return any(
+                isinstance(call, NativeToolCallPart)
+                and call.tool_call_id == part.tool_call_id
+                and self._replays_native_tool_part(response, call)
+                for call in response.parts
+            )
+        return bool(self._map_native_tool_call_replay(part, response)) or bool(
+            self._web_search_results_sent_back(part, response, from_same_provider=False)
+        )
+
     def _map_response_part(
         self,
         item: ModelResponsePart,
@@ -3693,7 +3723,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             # its ID, so send it as a function call and its output instead (live, 2026-12-21,
             # gpt-5.6-luna and gpt-6.2-sol).
             self._map_code_execution_as_function_call(item, code, response_context, context)
-        elif should_send_item_id:  # pragma: no branch
+        elif should_send_item_id:
             self._map_stateful_native_tool_call(item, response_context, context)
 
     def _map_web_search_with_results(
@@ -3874,7 +3904,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             if should_send_item_id and isinstance(output_id, str):
                 tool_search_output['id'] = output_id
             context.openai_messages.append(tool_search_output)
-        elif should_send_item_id:  # pragma: no branch
+        elif should_send_item_id:
             status = item.content.get('status') if _is_str_dict(item.content) else None
             kind_to_item = {
                 CodeExecutionTool.kind: response_context.code_interpreter_item,

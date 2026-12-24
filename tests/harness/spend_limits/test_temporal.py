@@ -42,7 +42,11 @@ from pydantic_ai_harness.sub_agents import SubAgents
 from tests.harness._temporal import ignore_source_reads_left_open
 from tests.temporal_utils import temporal_dev_server_cache_dir
 
-pytestmark = [pytest.mark.temporal, pytest.mark.xdist_group(name='harness-temporal'), ignore_source_reads_left_open]
+pytestmark = [
+    pytest.mark.temporal,
+    pytest.mark.xdist_group(name='harness-temporal-spend-limits'),
+    ignore_source_reads_left_open,
+]
 
 TEMPORAL_PORT = 7245  # avoid conflict with the code_mode suite
 TASK_QUEUE = 'pydantic-ai-harness-spend-queue'

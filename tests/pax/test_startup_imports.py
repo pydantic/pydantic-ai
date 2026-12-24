@@ -56,6 +56,9 @@ for name in ('pydantic', 'pydantic_ai_pax.config'):
     assert result.returncode == 0, result.stderr
 
 
+@pytest.mark.slow(
+    reason='fresh interpreter builds the Pax app to a ready prompt, then warming imports deferred SDKs and MCP stack'
+)
 def test_prompt_ready_without_provider_or_model_menu_imports(tmp_path: Path) -> None:
     script = """
 import gc
@@ -75,7 +78,7 @@ def hold_warming(modules=warm_imports.FIRST_USE_MODULES):
 warm_imports.start = hold_warming
 async def read(self, *args, **kwargs):
     completions = self.completer.get_completions(Document('/login ', 7), CompleteEvent())
-    assert {item.text for item in completions} == {'openai-codex', 'github-copilot'}
+    assert {item.text for item in completions} == {'openai-codex', 'github-copilot', 'claude-agent'}
     warmed = ('openai', 'anthropic', *warm_imports.FIRST_USE_MODULES)
     for name in (*warmed, 'pydantic_ai_pax.cli.headless'):
         assert name not in sys.modules, name

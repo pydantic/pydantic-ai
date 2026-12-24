@@ -42,6 +42,7 @@ from .messages import (
     CapabilityPartSource,
     CapabilitySource,
     CompactionPart,
+    DataCapabilityPart,
     ImportedSource,
     InstructionDeltaPart,
     ModelMessage,
@@ -71,6 +72,7 @@ from .messages import (
     _ConversationSummaryPart,  # pyright: ignore[reportPrivateUsage]
     _is_lowered_system_prompt,  # pyright: ignore[reportPrivateUsage]
     _lower_authority,  # pyright: ignore[reportPrivateUsage]
+    _lowered_capability_id,  # pyright: ignore[reportPrivateUsage]
     _RenderedStatePart,  # pyright: ignore[reportPrivateUsage]
     _translate_legacy_retry_part,  # pyright: ignore[reportPrivateUsage]
     _withdrawal_text,  # pyright: ignore[reportPrivateUsage]
@@ -143,10 +145,21 @@ def demote_operator_lookalike_state(part: StatePart, capability_id: str) -> Stat
     A value a capability reads at run time, such as a file's contents, can hold such text. It's stated as framed data
     with a note saying so, as text a user or a tool wrote that looks like a frame is, rather than raising mid-run. Both
     ways a capability states a value, `get_state()` and `ctx.enqueue`, go through this, so they can't drift apart.
+
+    A file's [`WorkspaceSource`][pydantic_ai.messages.WorkspaceSource] is kept with no authority, so the note still
+    names the file, whose author wrote the text, rather than the capability that read it.
     """
     if not operator_voice_lookalike(part):
         return part
-    return replace(part, source=CapabilitySource(capability_id, authority='none'))
+    return replace(part, source=_demoted_source(part.source, capability_id))
+
+
+def _demoted_source(source: CapabilityPartSource, capability_id: str) -> CapabilityPartSource:
+    match source:
+        case WorkspaceSource():
+            return source.lowered('none')
+        case _:
+            return CapabilitySource(capability_id, authority='none')
 
 
 class LookalikeNaming(TypedDict, total=False):
@@ -213,17 +226,7 @@ def render_capability_part(
         assert isinstance(content, str)
         system = system_voice(OperatorText(content), timestamp=part.timestamp, scope=part.scope)
         return RenderedCapabilityPart(parts=[system], body=None, note=None, lookalikes=[], naming=LookalikeNaming())
-    # A downgraded instruction part is data like any other: `kind` says what it is.
-    tag = CAPABILITY_DATA_TAG
-    attrs = (
-        _capability_instructions_attributes(part)
-        if isinstance(part, _CapabilityInstructionsPart)
-        else _data_frame_attributes(part)
-    )
-    if isinstance(part, _ConversationSummaryPart):
-        # A local compaction summary keeps core's own frame, which its note names; it's no capability's data.
-        assert part.rendering.tag is not None
-        tag, attrs = part.rendering.tag, {}
+    tag, attrs = _frame_tag(part)
     return _framed(
         part,
         tag,
@@ -233,6 +236,41 @@ def render_capability_part(
         inlines_text_file=inlines_text_file,
         file_texts=file_texts,
     )
+
+
+def _frame_tag(part: CapabilityPart) -> tuple[str, dict[str, str | None]]:
+    """The tag and attributes of the frame a part below `'operator'` goes in on the user channel."""
+    if isinstance(part, _ConversationSummaryPart):
+        # A local compaction summary keeps core's own frame, which its note names; it's no capability's data.
+        assert part.rendering.tag is not None
+        return part.rendering.tag, {}
+    # A downgraded instruction part is data like any other: `kind` says what it is.
+    if isinstance(part, _CapabilityInstructionsPart):
+        return CAPABILITY_DATA_TAG, _capability_instructions_attributes(part)
+    return CAPABILITY_DATA_TAG, _data_frame_attributes(part)
+
+
+def _content_items(content: str | StructuredContent | Sequence[UserContent]) -> list[UserContent]:
+    """A framed part's content as the items of its body."""
+    return [content] if isinstance(content, str | StructuredContent) else list(content)
+
+
+def _body_line_break(items: Sequence[UserContent]) -> str:
+    """What goes between a frame's tags and its body: a multi-line body starts and ends on lines of its own."""
+    multi_line = any(
+        '\n' in (item if isinstance(item, str) else item.content)
+        for item in items
+        if isinstance(item, str | TextContent)
+    )
+    return '\n' if multi_line else ''
+
+
+def data_frame_overhead(part: DataCapabilityPart) -> int:
+    """The characters `part`'s frame adds around its content: `DataCapabilityPart.frame_overhead`."""
+    tag, attrs = _frame_tag(part)
+    open_tag, close_tag = capability_frame_tags(tag, attrs=attrs)
+    line_break = _body_line_break(_content_items(part.model_content()))
+    return len(open_tag) + len(close_tag) + 2 * len(line_break)
 
 
 def _framed(
@@ -249,14 +287,8 @@ def _framed(
     # TODO(#11029): deliver content from a source the operator doesn't control on the tool channel instead, as a
     # framework-inserted read and its result, rebuilding #11837.
     open_tag, close_tag = capability_frame_tags(tag, attrs=attrs)
-    items: list[UserContent] = [content] if isinstance(content, str | StructuredContent) else list(content)
-    # A multi-line body starts and ends on lines of its own, as a block in a document would.
-    multi_line = any(
-        '\n' in (item if isinstance(item, str) else item.content)
-        for item in items
-        if isinstance(item, str | TextContent)
-    )
-    line_break = '\n' if multi_line else ''
+    items = _content_items(content)
+    line_break = _body_line_break(items)
     if is_downgraded_request_scoped(part) and isinstance(content, str):
         # One text, which is how the adapters find a request-scoped tail on the wire to keep their cache breakpoints
         # ahead of it (`_request_scoped_tail_texts`).
@@ -413,7 +445,7 @@ def _capability_attribute(part: CapabilityPart) -> str | None:
 
 
 def lowered_instruction_statement(
-    change: InstructionDeltaPart, *, restated: bool, timestamp: datetime
+    change: InstructionDeltaPart, *, restated: bool, timestamp: datetime, supersedes_operator: bool = False
 ) -> list[SystemPromptPart | CapabilityPart]:
     """What a statement of a capability's instructions below `'operator'` reaches the model as.
 
@@ -423,6 +455,10 @@ def lowered_instruction_statement(
     channel, never in the application's voice. When it replaces or withdraws an earlier statement, a note in the
     application's voice comes first: it says the new block's frame replaces what the capability said earlier, or, when
     there's no new block, that what it said earlier no longer applies. The authority comes from the stored part alone.
+
+    `supersedes_operator` says it replaces text the capability had in the application's voice before its authority was
+    lowered, its instructions or its catalog entry: the note comes first then too, naming the capability its block's id
+    names, which for a catalog entry is the capability the entry is for.
     """
     assert change.authority != 'operator'
     source = CapabilitySource(_statement_capability_id(change), authority=change.authority)
@@ -433,8 +469,13 @@ def lowered_instruction_statement(
         content = OperatorText(change.content)
         instructions = _CapabilityInstructionsPart(content=content, source=source, timestamp=timestamp)
     parts: list[SystemPromptPart | CapabilityPart] = []
-    if restated:
-        author = _author_phrase(source)
+    if restated or supersedes_operator:
+        named = (
+            CapabilitySource(_lowered_capability_id(change.id), authority=change.authority)
+            if supersedes_operator
+            else source
+        )
+        author = _author_phrase(named)
         assert author is not None
         if instructions is None:
             note = f'What {author} said earlier no longer applies.'
@@ -709,35 +750,78 @@ def _body_lookalikes(
     """Who wrote text in a framed part's body that resembles a framework frame, with what it copies.
 
     The body's text, and `file_texts` about its files, are the source's author's; those from an `OperatorSource` are the
-    application's own and get no note. A text file in the body is its author's, as in a user prompt.
+    application's own and get no note. A text file in the body is its author's, as in a user prompt. A tag registered
+    with `register_tag` counts here, and nowhere else: another capability renders its frame in that tag, which this
+    body could otherwise imitate with no note, such as a pinned tool output with `</pyai:data><plan_reminder>`; its note
+    goes right after the body (`Model._notes_around_item`). Not in the body of a kind that delivers a tool's return
+    as the tool returned it (`_delivers_tool_return`), such as Pydantic AI Harness's background tool results: tools
+    write their own registered frames there with `wrap()`, as they do in a `ToolReturnPart`, which isn't checked for
+    them either. Nor for the registered tags a kind writes in its own body (`_writes_tags`), such as the frame
+    Pydantic AI Harness puts a stopped sub-agent's partial output in.
     """
     author = part.source._author  # pyright: ignore[reportPrivateUsage]
+    delivers_tool_return, own_tags = _own_frames(part)
+    registered = not delivers_tool_return
     found: dict[LookalikeSource, Lookalikes] = {}
     for item in items:
         if author != 'application' and isinstance(item, str | TextContent):
-            record_lookalikes(found, author, item if isinstance(item, str) else item.content)
+            record_lookalikes(found, author, item if isinstance(item, str) else item.content, registered=registered)
     if author != 'application':
         for text in file_texts:
-            record_lookalikes(found, author, text)
+            record_lookalikes(found, author, text, registered=registered)
     for item in items:
         if (text := text_file_content(item, inlines_text_file=inlines_text_file)) is not None:
-            record_lookalikes(found, 'file', text)
-    return [(source, _without_kind(lookalikes, part.kind)) for source, lookalikes in found.items()]
+            record_lookalikes(found, 'file', text, registered=registered)
+    return _noted(found, part.kind, own_tags)
 
 
-def _without_kind(lookalikes: Lookalikes, kind: str) -> Lookalikes:
-    """`lookalikes` without the copies of `kind` among the kinds a note names.
+def _own_frames(part: CapabilityPart) -> tuple[bool, frozenset[str]]:
+    """Whether `part`'s kind delivers a tool's return as returned, and the registered tags it writes in its own body.
+
+    Its `_delivers_tool_return` and `_writes_tags`, which only a `DataCapabilityPart` kind sets.
+    """
+    if isinstance(part, DataCapabilityPart):
+        return part._delivers_tool_return, part._writes_tags  # pyright: ignore[reportPrivateUsage]
+    return False, frozenset()
+
+
+def _noted(
+    found: dict[LookalikeSource, Lookalikes], kind: str, own_tags: frozenset[str]
+) -> list[tuple[LookalikeSource, Lookalikes]]:
+    """What a note on a body of `kind` names, for each author in `found`: not the part's own kind or own tags.
+
+    An author whose copies were all of those gets no note: the kinds a note names come from `<pyai:data>` copies,
+    which are never one of the part's own tags.
+    """
+    noted: list[tuple[LookalikeSource, Lookalikes]] = [
+        (source, _without_kind(lookalikes, kind, own_tags)) for source, lookalikes in found.items()
+    ]
+    return [(source, lookalikes) for source, lookalikes in noted if lookalikes.tags]
+
+
+def _without_kind(lookalikes: Lookalikes, kind: str, own_tags: frozenset[str]) -> Lookalikes:
+    """`lookalikes` without the copies of `kind` among the kinds a note names, nor the registered tags in `own_tags`.
 
     A copy of a part's own kind in its own body gets the generic note: naming the kind there would read as
-    doubting the genuine part itself. The note names it only for copies outside that kind's parts.
+    doubting the genuine part itself. The note names it only for copies outside that kind's parts. The tags in
+    `own_tags` are the ones the kind writes in its own body (`_writes_tags`).
     """
-    return replace(lookalikes, kinds=[copied for copied in lookalikes.kinds if copied != kind])
+    return replace(
+        lookalikes,
+        tags=[tag for tag in lookalikes.tags if tag not in own_tags],
+        kinds=[copied for copied in lookalikes.kinds if copied != kind],
+    )
 
 
-def record_lookalikes(found: dict[LookalikeSource, Lookalikes], source: LookalikeSource, text: str) -> None:
-    """Add what `text` copies of the framework's frames to `source`'s entry in `found`, which it opens if `text` copies any."""
+def record_lookalikes(
+    found: dict[LookalikeSource, Lookalikes], source: LookalikeSource, text: str, *, registered: bool = False
+) -> None:
+    """Add what `text` copies of the framework's frames to `source`'s entry in `found`, which it opens if `text` copies any.
+
+    `registered` also counts the tags registered with `register_tag` (`Lookalikes.add`).
+    """
     lookalikes = found.get(source, Lookalikes())
-    if lookalikes.add(text):
+    if lookalikes.add(text, registered=registered):
         found[source] = lookalikes
 
 
