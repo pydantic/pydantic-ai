@@ -167,6 +167,13 @@ _RETRY_AFTER_MAXIMUM = 60.0
 _ERROR_PREFIX = 'pydantic_ai_error:'
 """Marks a task failure message that holds an encoded error, which the durable task rebuilds."""
 
+_FAILED_UNIT_MESSAGE_LIMIT = 32 * 1024
+"""The longest failure message that carries what a failed unit's body enqueued and emitted, in characters.
+
+Hatchet shows the message wherever the task's error shows, like its dashboard and the worker's logs, so a larger one,
+like that of a tool that enqueued a file, crosses without them, as one that can't be dumped as JSON does.
+"""
+
 _response_adapter: TypeAdapter[ModelResponse] = TypeAdapter(ModelResponse)
 
 _attempt_timing_adapter: TypeAdapter[AttemptTiming] = TypeAdapter(AttemptTiming)
@@ -253,7 +260,8 @@ def _rebuild_error(error: TaskRunError) -> BaseException | None:
     if kind == 'user_error':
         return UserError(str(encoded.get('message', '')))
     # Only a `_FailedUnitError` carries side effects: any other error's message, which can hold text from outside,
-    # such as an upstream response's, isn't trusted to.
+    # such as an upstream response's, isn't trusted to. Hatchet records the raised class by its name alone, so an
+    # application class of that name would be trusted too.
     if kind == 'failed_unit' and error.exc_type == _FailedUnitError.__name__ and isinstance(payload, dict):
         return _rebuild_failed_unit_error(error, str(encoded.get('message', '')), cast(dict[str, Any], payload))
     return None
@@ -340,7 +348,11 @@ def _failed_unit_side_effects_in_message() -> Iterator[None]:
         if (side_effects := failed_unit_side_effects(error)) is None:
             raise
         failed_unit: JsonValue = {'type': type(error).__name__, 'side_effects': side_effects}
-        raise _FailedUnitError(_encoded_error_message('failed_unit', failed_unit, str(error))) from error
+        message = _encoded_error_message('failed_unit', failed_unit, str(error))
+        if len(message) > _FAILED_UNIT_MESSAGE_LIMIT:
+            # Taken off the error, so the first run drops them as a replay of the recorded failure does.
+            raise
+        raise _FailedUnitError(message) from error
 
 
 _ESCAPED_NAME_CHARACTERS = re.compile(r'[^a-zA-Z0-9._]')

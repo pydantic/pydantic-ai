@@ -60,6 +60,7 @@ from pydantic_ai.capabilities import (
 )
 from pydantic_ai.capabilities.abstract import AbstractCapability, leaf_capabilities
 from pydantic_ai.durable_exec._patches import replay_patched
+from pydantic_ai.durable_exec._toolset import FAILED_UNIT_SIDE_EFFECTS_KEY
 from pydantic_ai.durable_exec._utils import (
     mark_resolved_output_mode,
     mark_streamed_before_failing,
@@ -138,6 +139,7 @@ with try_import() as imports_successful:
     )
     from pydantic_ai.durable_exec.hatchet._event_stream import task_event_stream_handler
     from pydantic_ai.durable_exec.hatchet._operation_backend import (
+        _failed_unit_side_effects_in_message,  # pyright: ignore[reportPrivateUsage]
         _model_error_message,  # pyright: ignore[reportPrivateUsage]
         _rebuild_error,  # pyright: ignore[reportPrivateUsage]
         _summary_metadata,  # pyright: ignore[reportPrivateUsage]
@@ -2660,6 +2662,36 @@ def test_cancel_without_run_context_crosses_without_one(app: App):
     params = ModelCancelSuspendedResponseParams('model', response=response, run_context=None)
     loaded = transport.load(transport.dump(params), runtime=None)
     assert (loaded.model_id, loaded.response, loaded.run_context) == ('model', response, None)
+
+
+@pytest.mark.parametrize('size', [100, 40_000], ids=['carried', 'too-large'])
+def test_failed_unit_side_effects_cross_in_the_task_failure_up_to_a_size(size: int):
+    """A task's error carries what its unit enqueued and emitted in its message, unless that makes it too large.
+
+    A larger one crosses as the error itself, without them, on the first run as on a replay of the recorded failure.
+    A unit test: what it checks is the message the task fails with, which Hatchet records.
+    """
+    error = RuntimeError('failed')
+    side_effects = {'enqueued': [], 'emitted': [], 'padding': 'x' * size}
+    setattr(error, FAILED_UNIT_SIDE_EFFECTS_KEY, side_effects)
+
+    def fail() -> None:
+        with _failed_unit_side_effects_in_message():
+            raise error
+
+    with pytest.raises(Exception) as raised:
+        fail()
+
+    # Taken off the error either way, so an enclosing unit doesn't carry them again.
+    assert error.__dict__ == {}
+    if size > 1000:
+        assert raised.value is error
+        return
+    assert type(raised.value).__name__ == '_FailedUnitError'
+    rebuilt = _rebuild_error(TaskRunError(str(raised.value), '_FailedUnitError', 'trace', None))
+    assert isinstance(rebuilt, TaskRunError)
+    assert (rebuilt.exc, rebuilt.exc_type, rebuilt.trace) == ('failed', 'RuntimeError', 'trace')
+    assert getattr(rebuilt, FAILED_UNIT_SIDE_EFFECTS_KEY) == side_effects
 
 
 @pytest.mark.parametrize(
