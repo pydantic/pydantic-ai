@@ -308,8 +308,9 @@ A backend whose shell and paths aren't POSIX says so with
 
 A backend whose provider can read part of a file can implement
 [`SupportsReadRange`][pydantic_ai.workspaces.SupportsReadRange]. Without it,
-[`Workspace.read_range`][pydantic_ai.workspaces.Workspace.read_range] uses the backend's POSIX shell. On a backend
-without one it reads the whole file, so implement it there to bound the read.
+[`Workspace.read_range`][pydantic_ai.workspaces.Workspace.read_range] uses the backend's POSIX shell, not its
+`read_bytes`, so a subclass that overrides `read_bytes` must override both. On a backend
+without a shell it reads the whole file, so implement it there to bound the read.
 
 A backend whose provider can move or copy files itself can also implement
 [`SupportsMove`][pydantic_ai.workspaces.SupportsMove] and [`SupportsCopy`][pydantic_ai.workspaces.SupportsCopy].

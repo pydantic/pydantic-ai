@@ -971,8 +971,9 @@ class Workspace(WorkspaceBackend):
         call and even while the file grows.
 
         Uses the backend's [`SupportsReadRange`][pydantic_ai.workspaces.SupportsReadRange], else `tail` and `head -c`
-        in its POSIX shell, with one command per 64 KiB. Without either, or through a wrapper that overrides `read_bytes`
-        but not `read_range`, the whole file is read and only the part returned, so memory isn't bounded.
+        in its POSIX shell (not its `read_bytes`), with one command per 64 KiB. Without either, or
+        through a wrapper that overrides `read_bytes` but not `read_range`, the whole file is read and only the part
+        returned, so memory isn't bounded.
         """
         if offset < 0:
             raise ValueError('offset must not be negative')

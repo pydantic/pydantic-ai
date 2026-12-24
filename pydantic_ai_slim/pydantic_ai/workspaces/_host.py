@@ -371,8 +371,9 @@ class HostWorkspaceBackend(
                 with open(fd, 'rb', closefd=False) as file:
                     if length is None:
                         return file.read()
-                    # A huge offset can't be sought. Files such as those in `/proc` have contents but report no size.
-                    if 0 < status.st_size <= offset:
+                    # A huge offset can't be sought. A file in `/proc` can report no size and have contents, though
+                    # never this many.
+                    if offset >= (status.st_size or 2**40):
                         return b''
                     file.seek(offset)
                     data = bytearray()

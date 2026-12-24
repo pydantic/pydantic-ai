@@ -2597,6 +2597,9 @@ async def test_shell_read_names_a_missing_utility(tmp_path: Path) -> None:
         await workspace.read_text('a.txt')
 
 
+# The `read_range` tests run on local and fake workspaces: no provider request, so nothing to record.
+
+
 @posix_only
 async def test_shell_read_range_transfers_only_the_range(tmp_path: Path) -> None:
     """One command that returns the range alone, whatever the size of the file."""
@@ -2689,15 +2692,17 @@ async def test_read_range_refuses_what_read_bytes_refuses(tmp_path: Path, run_on
 @posix_only
 @pytest.mark.parametrize('run_only', [False, True])
 async def test_read_range_at_the_edges(tmp_path: Path, run_only: bool) -> None:
-    """Around the end of the file, and offsets past what a file can hold."""
+    """Around the end of the file and, where no `tail` has to accept them, offsets no file can reach."""
     (tmp_path / 'a.txt').write_bytes(b'x' * 50)
+    (tmp_path / 'empty').touch()
     backend = LocalWorkspaceBackend(tmp_path)
     workspace = Workspace(RunOnlyWorkspaceBackend(backend) if run_only else backend)
     # The shell read's 32-byte end marker is cut off for the lengths between 18 and 50.
     for length in (1, 17, 18, 19, 49, 50, 51):
         assert await workspace.read_range('a.txt', length=length) == b'x' * min(length, 50)
-    for offset in (50, sys.maxsize, 2**64):
+    for offset in (50, 51) if run_only else (50, 51, sys.maxsize, 2**64):
         assert await workspace.read_range('a.txt', offset=offset, length=5) == b''
+        assert await workspace.read_range('empty', offset=offset, length=5) == b''
 
 
 @posix_only
@@ -2714,6 +2719,7 @@ async def test_shell_read_range_reports_a_failed_read(tmp_path: Path) -> None:
         await workspace.read_range('a.txt', length=100)
 
 
+@posix_only
 async def test_read_range_applies_a_host_subclass_read_bytes(tmp_path: Path) -> None:
     class UppercaseBackend(LocalWorkspaceBackend):
         async def read_bytes(self, path: str) -> bytes:
