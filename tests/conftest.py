@@ -2647,3 +2647,37 @@ class StreamCountingModel(WrapperModel):
                 yield stream
             finally:
                 self.open_streams -= 1
+
+
+# --- DIAGNOSTIC ONLY (never merged): name the tests that abandon a pydantic_ai stream generator. ---
+# Enabled on the 3.14 lowest-versions shards only. An async generator the event loop's finalizer hook is
+# asked to close was garbage-collected while still suspended, i.e. nobody called `aclose()` on it. Each such
+# generator is recorded against the test running when it was collected (after a `gc.collect()` at each
+# teardown, so a cycle is attributed to the test that made it), and the teardown errors with the list.
+_DIAG_ASYNCGEN = os.environ.get('DURATIONS_PREFIX', '').startswith('test-durations-3.14-lowest-versions-')
+_diag_abandoned: list[str] = []
+
+if _DIAG_ASYNCGEN:
+    import gc as _diag_gc
+
+    _diag_original_finalizer = asyncio.BaseEventLoop._asyncgen_finalizer_hook  # pyright: ignore[reportAttributeAccessIssue,reportPrivateUsage]
+
+    def _diag_finalizer(self: Any, agen: Any) -> None:
+        code = getattr(agen, 'ag_code', None)
+        frame = getattr(agen, 'ag_frame', None)
+        if code is not None and 'pydantic_ai' in code.co_filename:
+            line = frame.f_lineno if frame is not None else '?'
+            _diag_abandoned.append(f'{code.co_qualname} ({code.co_filename.rsplit("/", 1)[-1]}:{line})')
+        _diag_original_finalizer(self, agen)
+
+    asyncio.BaseEventLoop._asyncgen_finalizer_hook = _diag_finalizer  # pyright: ignore[reportAttributeAccessIssue,reportPrivateUsage]
+
+    @pytest.hookimpl(wrapper=True, tryfirst=True)
+    def pytest_runtest_teardown(item: pytest.Item, nextitem: pytest.Item | None) -> Generator[None, None, None]:
+        result = yield
+        _diag_gc.collect()
+        if _diag_abandoned:
+            found = sorted(set(_diag_abandoned))
+            _diag_abandoned.clear()
+            raise AssertionError(f'DIAG-ASYNCGEN {item.nodeid} abandoned: {found}')
+        return result
