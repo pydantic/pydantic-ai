@@ -3,18 +3,20 @@
 import json
 import re
 import subprocess
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
 from anyio.from_thread import start_blocking_portal
 from playwright.async_api import Browser, Page, async_playwright, expect
+from pydantic import TypeAdapter
 
 from pydantic_ai import Agent, Tool, models
 from pydantic_ai.messages import ModelMessage, ToolReturnPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai_pax.builtin_plugins.web.app import create_app
+from pydantic_ai_pax.builtin_plugins.web.protocol import Snapshot
 from pydantic_ai_pax.builtin_plugins.web.server import WebServer
 from pydantic_ai_pax.runtime.permissions import PROTECTED
 from tests.pax.test_web import TOKEN
@@ -47,14 +49,19 @@ def shell_tool(folder: Path) -> Tool[None]:
     return Tool(run_command, metadata={'code_arg_name': 'command', 'code_arg_language': 'shell'})
 
 
+_SNAPSHOT = TypeAdapter(Snapshot)
+
+
 @dataclass
 class Approvals:
     url: str
     session: str
     folder: Path
+    state: Callable[[], Snapshot]
+    """The session snapshot as the server holds it, for diagnosing a card that never appeared."""
 
 
-@pytest.fixture(scope='module')
+@pytest.fixture
 def approvals(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Approvals]:
     root = tmp_path_factory.mktemp('browser-approvals')
     folder = (root / 'held').resolve()
@@ -86,7 +93,12 @@ def approvals(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Approvals]:
                 )
             )
             try:
-                yield Approvals(url=f'http://127.0.0.1:{server.port}', session=session, folder=folder)
+                yield Approvals(
+                    url=f'http://127.0.0.1:{server.port}',
+                    session=session,
+                    folder=folder,
+                    state=lambda: _SNAPSHOT.validate_python(fleet.get(f'/api/sessions/{session}/state').json()),
+                )
             finally:
                 portal.call(server.stop)
         finally:
@@ -120,6 +132,17 @@ async def send(page: Page, approvals: Approvals, text: str) -> None:
     assert (await sent.value).ok
 
 
+def _card_diagnostic(approvals: Approvals) -> str:
+    """Server-side state for a card that never appeared: open questions, run state, last transcript items."""
+    snapshot = approvals.state()
+    subjects = [q.approval.subject if q.approval else None for q in snapshot.questions]
+    kinds = [item.kind for item in snapshot.items[-3:]]
+    return (
+        f'approval card never appeared; server open questions for this session: {subjects}; '
+        f'running={snapshot.running}; last item kinds: {kinds}'
+    )
+
+
 async def test_auto_mode_holds_rm_rf_for_approval(page: Page, approvals: Approvals) -> None:
     doomed = approvals.folder / 'doomed'
     doomed.mkdir()
@@ -136,7 +159,10 @@ async def test_auto_mode_holds_rm_rf_for_approval(page: Page, approvals: Approva
 
     await send(page, approvals, 'Clean up')
     card = page.locator('.approval-card')
-    await expect(card).to_be_visible()
+    try:
+        await expect(card).to_be_visible()
+    except AssertionError as error:
+        raise AssertionError(f'{_card_diagnostic(approvals)}\n{error}') from error
     await expect(card.locator('.approval-subject')).to_have_text(COMMAND)
     await expect(card).to_contain_text('run_command')
     await expect(card.get_by_role('button', name='Approve for this session', exact=True)).to_be_visible()
