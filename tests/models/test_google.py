@@ -3674,6 +3674,62 @@ def test_map_usage():
         provider_url='',
     ) == RequestUsage(input_text_tokens=5, details={'text_prompt_tokens': 5})
 
+    # Each remaining count source on its own is also a reported count: dropping any one field from
+    # the gate would leave these responses priced at the measured $0-plus-cost of the other fields.
+    for metadata, expected in [
+        (
+            GenerateContentResponseUsageMetadata(cached_content_token_count=9100),
+            RequestUsage(cache_read_tokens=9100, details={'cached_content_tokens': 9100}),
+        ),
+        (
+            GenerateContentResponseUsageMetadata(tool_use_prompt_token_count=7),
+            RequestUsage(input_tokens=7, input_tool_tokens=7, details={'tool_use_prompt_tokens': 7}),
+        ),
+        (
+            GenerateContentResponseUsageMetadata(thoughts_token_count=70),
+            RequestUsage(output_tokens=70, output_reasoning_tokens=70, details={'thoughts_tokens': 70}),
+        ),
+        (
+            GenerateContentResponseUsageMetadata(
+                cache_tokens_details=[ModalityTokenCount(modality=MediaModality.TEXT, token_count=5)]
+            ),
+            RequestUsage(cache_text_read_tokens=5, details={'text_cache_tokens': 5}),
+        ),
+        (
+            GenerateContentResponseUsageMetadata(
+                candidates_tokens_details=[ModalityTokenCount(modality=MediaModality.TEXT, token_count=5)]
+            ),
+            RequestUsage(output_text_tokens=5, details={'text_candidates_tokens': 5}),
+        ),
+        (
+            GenerateContentResponseUsageMetadata(
+                tool_use_prompt_tokens_details=[ModalityTokenCount(modality=MediaModality.TEXT, token_count=5)]
+            ),
+            RequestUsage(
+                input_text_tokens=5,
+                input_text_tool_tokens=5,
+                details={'text_tool_use_prompt_tokens': 5},
+            ),
+        ),
+    ]:
+        assert (
+            _metadata_as_usage(GenerateContentResponse(usage_metadata=metadata), provider='', provider_url='')
+            == expected
+        )
+
+    # A detail entry reporting zero is measured, like a reported scalar zero.
+    zero_detail_usage = _metadata_as_usage(
+        GenerateContentResponse(
+            usage_metadata=GenerateContentResponseUsageMetadata(
+                prompt_tokens_details=[ModalityTokenCount(modality=MediaModality.TEXT, token_count=0)]
+            )
+        ),
+        provider='',
+        provider_url='',
+    )
+    assert zero_detail_usage.unmeasured_requests == 0
+    assert zero_detail_usage.total_tokens == 0
+
     response = GenerateContentResponse(
         usage_metadata=GenerateContentResponseUsageMetadata(
             prompt_token_count=1,
@@ -3705,8 +3761,11 @@ def test_map_usage():
     )
 
 
-def test_google_image_model_tokenless_usage_is_unmeasured(google_provider: GoogleProvider):
-    """`GoogleImageGenerationModel._map_response` shares `_metadata_as_usage`, so it inherits the tokenless rule."""
+async def test_google_image_model_tokenless_usage_is_unmeasured(
+    allow_model_requests: None, google_provider: GoogleProvider, mocker: MockerFixture
+):
+    """`GoogleImageGenerationModel.generate` shares `_metadata_as_usage`, so it inherits the tokenless rule.
+    Mocked at the SDK client because the tokenless shape is driven by the response, not the request."""
     model = GoogleImageGenerationModel('gemini-3.1-flash-image', provider=google_provider)
     response = GenerateContentResponse(
         candidates=[
@@ -3721,8 +3780,11 @@ def test_google_image_model_tokenless_usage_is_unmeasured(google_provider: Googl
         model_version='gemini-3.1-flash-image',
         usage_metadata=GenerateContentResponseUsageMetadata(total_token_count=4200),
     )
+    mocker.patch.object(
+        google_provider.client.aio.models, 'generate_content', new_callable=mocker.AsyncMock, return_value=response
+    )
 
-    result = model._map_response('a robot', response)  # pyright: ignore[reportPrivateUsage]
+    result = await model.generate('a robot')
 
     assert result.usage == RequestUsage(unmeasured_requests=1)
 
