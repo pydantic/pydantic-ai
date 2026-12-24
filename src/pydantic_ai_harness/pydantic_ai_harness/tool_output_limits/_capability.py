@@ -496,15 +496,16 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
         A dispatcher returns what the tool it ran returned, so once that tool's bands decided, it has none.
         """
         handled = self._handled_calls(ctx)
-        if handled.get(call.tool_call_id) == (ctx.run_step, _dispatched_tool(tool_def, args)):
-            return []
-        exempt = tool_def.tool_kind in _EXEMPT_KINDS or await _reads_a_spill(ctx, tool_def, args)
+        exempt = (
+            handled.get(call.tool_call_id) == (ctx.run_step, _dispatched_tool(tool_def, args))
+            or tool_def.tool_kind in _EXEMPT_KINDS
+            or await _reads_a_spill(ctx, tool_def, args)
+        )
         if not exempt and not await matches_tool_selector(self.tools, ctx, tool_def):
             return []
-        bands = [] if exempt else self._per_tool.get(call.tool_name, self._bands)
-        if exempt or bands:
+        if exempt or call.tool_name in self._per_tool or self._bands:
             handled[call.tool_call_id] = (ctx.run_step, call.tool_name)
-        return bands
+        return [] if exempt else self._per_tool.get(call.tool_name, self._bands)
 
     async def _reduce_data_beside_files(
         self,

@@ -77,7 +77,8 @@ These returns are never reduced:
   [on-demand capabilities](https://pydantic.dev/docs/ai/capabilities/on-demand/) are loaded and which tools are revealed.
 
 A tool called through [`ToolBridge`](../tool_bridge/) or a [gate tool](https://pydantic.dev/docs/ai/tools-toolsets/toolsets/#definition-authority)
-is reduced once, by the bands for that tool rather than the dispatcher's.
+is reduced once, by the bands for that tool. The dispatcher's own bands apply only when `tools`
+leaves that tool out, or no bands are set for it.
 
 ## Bands: combine the modes
 

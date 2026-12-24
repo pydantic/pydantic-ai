@@ -46,7 +46,7 @@ from pydantic_ai.tools import RunContext, ToolDefinition
 from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai.workspaces import LocalWorkspaceBackend, Workspace
 from pydantic_ai_harness.compaction import SummarizingCompaction
-from pydantic_ai_harness.tool_bridge import ToolBridge
+from pydantic_ai_harness.tool_bridge import ToolBridgeToolset
 from pydantic_ai_harness.tool_output_limits import (
     READ_TOOL_RESULT_KIND,
     Band,
@@ -2262,7 +2262,7 @@ class TestAgentIntegration:
         assert await store.read(handles[1]) == b'second payload\n' * 100
 
 
-@pytest.mark.parametrize('dispatcher', ['gate', 'bridge'])
+@pytest.mark.parametrize('dispatcher', ['gate', 'bridge', 'gated bridge'])
 class TestDispatchedTools:
     """A gate tool and `ToolBridge` run a tool under their own call's ID, so the hooks see its return twice."""
 
@@ -2277,16 +2277,18 @@ class TestDispatchedTools:
         def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             if len(messages) > 1:
                 return ModelResponse(parts=[TextPart('done')])
-            if dispatcher == 'bridge':
-                name, args = 'tool_call', {'name': 'fetch_report', 'args_json': '{}'}
-            else:
+            name, args = 'fetch_report', dict[str, str]()
+            if 'bridge' in dispatcher:
+                name, args = 'tool_call', {'name': name, 'args_json': to_json(args).decode()}
+            if 'gate' in dispatcher:
+                args = {'tool_name': name, 'args_json': to_json(args).decode()}
                 [name] = [tool.name for tool in info.function_tools if tool.name.startswith('call_')]
-                args = {'tool_name': 'fetch_report', 'args_json': '{}'}
             return ModelResponse(parts=[ToolCallPart(name, args, tool_call_id='c1')])
 
-        reports = Toolset[None](toolset, id='reports')
-        capabilities = [reports, ToolBridge[None]()] if dispatcher == 'bridge' else [reports.with_authority('user')]
-        agent = Agent(FunctionModel(respond), deps_type=type(None), capabilities=[*capabilities, limits])
+        reports = Toolset[None](ToolBridgeToolset(toolset) if 'bridge' in dispatcher else toolset, id='reports')
+        if 'gate' in dispatcher:
+            reports = reports.with_authority('user')
+        agent = Agent(FunctionModel(respond), deps_type=type(None), capabilities=[reports, limits])
         result = await agent.run('go')
         [part] = [p for m in result.all_messages() for p in m.parts if isinstance(p, ToolReturnPart)]
         return part
@@ -2311,10 +2313,11 @@ class TestDispatchedTools:
         await self._run(dispatcher, limits, 'x' * 500)
         assert calls == [('fetch_report', 'x' * 500)]
 
-    async def test_per_tool_bands_of_the_real_tool_decide(self, dispatcher: str):
+    @pytest.mark.parametrize('bands', [[], [Band(over=0, action=Passthrough())]])
+    async def test_per_tool_bands_of_the_real_tool_decide(self, dispatcher: str, bands: list[Band]):
         limits = ToolOutputLimits[None](
             bands=[Band(over=100, action=Truncate(max_chars=50))],
-            per_tool={'fetch_report': [Band(over=0, action=Passthrough())]},
+            per_tool={'fetch_report': bands},
         )
         assert (await self._run(dispatcher, limits, 'x' * 500)).content == 'x' * 500
 
