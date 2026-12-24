@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import warnings
-from collections.abc import Awaitable, Callable, Coroutine, Iterator, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Generator, Sequence
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -1165,7 +1165,7 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
     @contextmanager
     def _moving_automatically(
         self, ctx: RunContext[AgentDepsT], entry: _TrackedCall, *, enabled: bool
-    ) -> Iterator[None]:
+    ) -> Generator[None]:
         """Request that `entry` move to the background once it has run too long or content is queued, while open."""
         if not enabled:
             yield
@@ -1178,14 +1178,26 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
                 if self.background_on_queued_work:
                     queue = run_queue(ctx)
 
+                    check_scheduled = False
+
                     def move_if_queued() -> None:
+                        nonlocal check_scheduled
+                        check_scheduled = False
+                        if entry.backgrounded or entry.move_when_ready:
+                            return
                         # Only content for the next request: `when_idle` content waits until the agent would stop.
                         if any(pending.priority == 'asap' for pending in list(queue)):
                             _move_when_ready(entry)
 
                     # `enqueue` may be called from another thread. Watched before checking, so content queued in
-                    # between isn't missed.
-                    stack.enter_context(queue.watch_append(lambda: loop.call_soon_threadsafe(move_if_queued)))
+                    # between isn't missed. A burst of appends schedules one check, not one each.
+                    def schedule_check() -> None:
+                        nonlocal check_scheduled
+                        if not check_scheduled:
+                            check_scheduled = True
+                            loop.call_soon_threadsafe(move_if_queued)
+
+                    stack.enter_context(queue.watch_append(schedule_check))
                     move_if_queued()
                 yield
         finally:

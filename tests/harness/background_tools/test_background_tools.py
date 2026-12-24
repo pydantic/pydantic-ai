@@ -5722,7 +5722,11 @@ class TestAutoBackground:
             release.set()
             return ModelResponse(parts=[TextPart(f'answer {requests}')])
 
-        agent = Agent(FunctionModel(model_fn), capabilities=[BackgroundTools(background_on_queued_work=True)])
+        agent = Agent(
+            FunctionModel(model_fn),
+            deps_type=type(None),
+            capabilities=[BackgroundTools(background_on_queued_work=True)],
+        )
 
         @agent.tool_plain
         async def wait_for_build() -> str:
@@ -5732,8 +5736,11 @@ class TestAutoBackground:
         @agent.tool
         async def notify(ctx: RunContext[None]) -> str:
             ctx.enqueue('The user asked a question.')
-            # A second message finds the build already moving.
+            # A second message in the same step is checked with the first.
             ctx.enqueue('And another one.')
+            await asyncio.sleep(0)
+            # By now the build has moved, so a later message isn't checked again.
+            ctx.enqueue('And a third.')
             return 'notified'
 
         result = await agent.run('go')
@@ -5750,6 +5757,7 @@ class TestAutoBackground:
                 'ToolReturnPart:notified',
                 'UserPromptPart:The user asked a question.',
                 'UserPromptPart:And another one.',
+                'UserPromptPart:And a third.',
                 'TextPart:answer 2',
                 'BackgroundToolResultPart:build-value',
                 'TextPart:answer 3',
@@ -5778,6 +5786,7 @@ class TestAutoBackground:
 
         agent = Agent(
             FunctionModel(model_fn),
+            deps_type=type(None),
             capabilities=[BackgroundTools(background_on_queued_work=True, auto_background_after=3600), QueuesANote()],
         )
 
@@ -5798,7 +5807,11 @@ class TestAutoBackground:
                 return ModelResponse(parts=[TextPart('done')])
             return ModelResponse(parts=[ToolCallPart('build', {}, tool_call_id='call_build')])
 
-        agent = Agent(FunctionModel(model_fn), capabilities=[BackgroundTools(background_on_queued_work=True)])
+        agent = Agent(
+            FunctionModel(model_fn),
+            deps_type=type(None),
+            capabilities=[BackgroundTools(background_on_queued_work=True)],
+        )
 
         @agent.tool
         async def build(ctx: RunContext[None]) -> str:
@@ -5826,6 +5839,7 @@ class TestAutoBackground:
         agent = Agent(
             _model_calling('guarded', tool_call_id='call_guarded'),
             output_type=[str, DeferredToolRequests],
+            deps_type=type(None),
             capabilities=[ApprovalGate(), BackgroundTools(auto_background_after=0)],
         )
 
@@ -5856,6 +5870,7 @@ class TestAutoBackground:
         agent = Agent(
             _model_calling('deploy', tool_call_id='call_deploy'),
             output_type=[str, DeferredToolRequests],
+            deps_type=type(None),
             toolsets=[FunctionToolset([deploy]).approval_required()],
             capabilities=[BackgroundTools(background_on_queued_work=True), QueuesANote()],
         )
