@@ -792,6 +792,33 @@ def test_delegate_model_credentials_follow_pooling_and_plugin_logins(tmp_path: P
     assert model_has_credentials(store, 'openai-codex@plugin:gpt-x')
 
 
+def test_delegate_pool_follows_each_members_saved_settings(tmp_path: Path) -> None:
+    """A pool is offered only while the resolver would keep a member, given each one's own saved `base_url` or `api_key`.
+
+    The resolver skips a plugin account it refuses and fails on any other. Not a VCR test: checks the local
+    credential predicate without provider requests.
+    """
+    store = SettingsStore(tmp_path / 'config.db')
+    store.add_account(StoredAccount(provider='claude-code', profile='work', plugin_login='claude'))
+    assert model_has_credentials(store, 'claude-code@*:sonnet')
+    store.save_model_settings('claude-code@work:sonnet', {'base_url': 'https://llm.test/v1'})
+    assert not model_has_credentials(store, 'claude-code@*:sonnet')
+    store.add_account(StoredAccount(provider='claude-code', profile='home', plugin_login='claude'))
+    assert model_has_credentials(store, 'claude-code@*:sonnet')
+    store.save_model_settings('claude-code@home:sonnet', {'api_key': 'WORK_KEY'})
+    assert not model_has_credentials(store, 'claude-code@*:sonnet')
+    # A plain name's saved key is the default account's, not the pooled ones'.
+    store.save_model_settings('claude-code:opus', {'api_key': 'WORK_KEY'})
+    assert not model_has_credentials(store, 'claude-code:opus')
+    assert model_has_credentials(store, 'claude-code:opus', pool_accounts=True)
+
+    credential_store.save_credentials(account='openai-codex@one', value='tok')
+    credential_store.save_credentials(account='openai-codex@two', value='tok')
+    assert model_has_credentials(store, 'openai-codex@*:gpt-x')
+    store.save_model_settings('openai-codex@one:gpt-x', {'api_key': 'WORK_KEY'})
+    assert not model_has_credentials(store, 'openai-codex@*:gpt-x')
+
+
 async def _async_value(value: str | None) -> str | None:
     return value
 

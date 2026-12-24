@@ -331,6 +331,7 @@ def with_cleared_note(messages: list[ModelMessage], cleared: int) -> tuple[list[
             kind=previous.kind,
             metadata=metadata,
             replaced_authority=previous.replaced_authority,
+            own_model=previous.own_model,
         )
     else:
         part = replace(previous)

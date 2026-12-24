@@ -1570,6 +1570,7 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
             allowed_file_url_schemes=self.allowed_file_url_schemes,
             allowed_file_url_force_download=self.allowed_file_url_force_download,
             allow_uploaded_files=self.allow_uploaded_files,
+            rejected_files='drop',
             strip_workspace_refs=self.strip_workspace_refs,
             strip_provider_part_state=True,
             resolved_tool_call_ids=resolved_tool_call_ids,

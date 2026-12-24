@@ -653,6 +653,23 @@ async def test_a_note_added_to_a_summary_keeps_what_the_summary_replaced():
     assert summary.replaced_authority == 'user'
 
 
+async def test_a_note_added_to_a_summary_keeps_who_wrote_the_summary():
+    """The cleared note joins a summary the conversation's own model wrote, which stays marked as its."""
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[CompactionPart('Earlier, the user asked for a grep.', own_model=True)]),
+        _call('grep', 'g1'),
+        _return('grep', 'g1', 'g1 result'),
+        _call('grep', 'g2'),
+        _return('grep', 'g2', 'g2 result'),
+    ]
+
+    cleared = await compacted(ClearToolResults[None](keep_pairs=1), messages)
+
+    [summary] = [part for message in cleared for part in message.parts if isinstance(part, CompactionPart)]
+    assert summary.content is not None and summary.content.startswith('Earlier, the user asked for a grep.')
+    assert summary.own_model
+
+
 @pytest.mark.parametrize('placeholder', [CLEARED, _call_id_placeholder])
 async def test_clearing_again_clears_nested_returns_an_older_clear_left(
     placeholder: str | Callable[[ToolReturnPart], str],
