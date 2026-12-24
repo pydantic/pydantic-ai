@@ -1066,6 +1066,9 @@ class TestCompactSnapshotDeltas:
         assert len(newest) == 2
         # A build that predates deltas reads the newest `complete` snapshot through `latest_snapshot`: it stays whole.
         assert all(_whole_snapshots(full_db)[seq] for seq in newest)
+        # But marked as a delta of the interrupted one, as an incremental save leaves it, so a later save trims it.
+        complete_seq, interrupted_seq = sorted(newest)
+        assert _delta_rows(full_db)[complete_seq][0] == interrupted_seq
         await _assert_reads_match(full, await _whole([*saved, interrupted]))
 
     async def test_every_run_is_rewritten_including_one_with_an_empty_id(self, tmp_path: Path) -> None:

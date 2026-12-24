@@ -645,8 +645,9 @@ def _rewrite_run_deltas(conn: sqlite3.Connection, run_id: str) -> int:
     """Rewrite `run_id`'s full-reference snapshots as deltas of the next one sharing a prefix; how many it did.
 
     Reproduces the layout `_share_prefix` leaves when a run is saved incrementally, for rows a build that
-    predates deltas wrote whole: each snapshot but the newest and the newest `complete` one becomes a delta
-    of its immediate successor, keeping references only for the messages the successor doesn't share. A
+    predates deltas wrote whole: each snapshot but the newest becomes a delta of its immediate successor,
+    keeping references only for the messages the successor doesn't share. The newest `complete` one keeps
+    them all, marked as a delta so the next `complete` save trims it, as `_share_prefix` would. A
     snapshot already stored as a delta, or one sharing no prefix with its successor (after a mid-run
     compaction, say), is left as it is. The full histories are read once, before any row changes, so the
     shared prefixes don't depend on the rewrite order.
@@ -659,13 +660,16 @@ def _rewrite_run_deltas(conn: sqlite3.Connection, run_id: str) -> int:
     histories = snapshot_references(conn, seqs)
     rewritten = 0
     for index, (seq, _state, base_seq) in enumerate(rows[:-1]):
-        if seq in keep or base_seq is not None:
+        if base_seq is not None:
             continue
         successor = seqs[index + 1]
         shared = _shared_prefix(histories.get(seq, []), histories.get(successor, []))
         if not shared:
             continue
         conn.execute('UPDATE snapshots SET base_seq = ?, prefix_len = ? WHERE seq = ?', (successor, shared, seq))
+        if seq in keep:
+            # Marked as a delta but whole, as `_share_prefix` leaves it, so the next `complete` save trims it.
+            continue
         conn.execute('DELETE FROM snapshot_message_refs WHERE snapshot_seq = ? AND position < ?', (seq, shared))
         rewritten += 1
     return rewritten
@@ -2071,7 +2075,6 @@ class SqliteStepStore:
         next_sql = (
             'SELECT run_id FROM snapshots s WHERE (?1 IS NULL OR run_id > ?1) AND base_seq IS NULL '
             'AND seq <> (SELECT MAX(seq) FROM snapshots WHERE run_id = s.run_id) '
-            "AND seq <> COALESCE((SELECT MAX(seq) FROM snapshots WHERE run_id = s.run_id AND state = 'complete'), -1) "
             'ORDER BY run_id LIMIT 1'
         )
         with self._connect() as conn:
