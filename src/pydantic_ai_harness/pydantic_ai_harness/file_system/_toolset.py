@@ -1858,7 +1858,8 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
 
         `rg` does not name what it skips, so what it lists with those filters is compared with what it lists
         under the limit too. Both listings are in the same order and cut at the same output cap, and the
-        second holds a subset of the first, so it holds every file under the limit that the first one does.
+        second holds a subset of the first, so it holds every file under the limit that the first one does. A file
+        over the limit past the first listing's cut is still skipped, but not named.
         """
         listing = ['--files', '--sort', 'path', *arguments]
         every, _, _ = await run_ripgrep(
