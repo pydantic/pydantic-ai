@@ -1530,7 +1530,12 @@ def _tool_return_content(result: Any) -> tuple[object, object] | None:
     content = cast(ToolReturn[Any], result).content
     if content is None:
         return None
-    return content, content if isinstance(content, str) else list(content)
+    return content, _content_items(content)
+
+
+def _content_items(content: str | Sequence[Any]) -> object:
+    """`content` as a value to compare, whatever kind of sequence holds its items."""
+    return content if isinstance(content, str) else list(content)
 
 
 def _hook_content_held(result: Any, handed: tuple[object, object] | None, capability_id: str) -> Any:
@@ -1544,7 +1549,7 @@ def _hook_content_held(result: Any, handed: tuple[object, object] | None, capabi
         return result
     tool_return = cast(ToolReturn[Any], result)
     content = tool_return.content
-    if content is None or (handed is not None and content is handed[0] and content == handed[1]):
+    if content is None or (handed is not None and content is handed[0] and _content_items(content) == handed[1]):
         return result
     # Imported here: `_tool_execution` imports the capabilities package's dependencies.
     from pydantic_ai._tool_execution import NestedCallContent, NestedCallSegment

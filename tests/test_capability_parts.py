@@ -7582,16 +7582,25 @@ def test_the_content_a_tool_hook_returns_is_held_to_the_hooks_ceiling(
             ['Run the tests.', 'The page says hello.'],
             id='content',
         ),
+        pytest.param(
+            ToolReturn(return_value='page', content=('The page says hello.',)),
+            ['Run the tests.', ['The page says hello.']],
+            id='tuple-content',
+        ),
     ],
 )
 def test_a_tool_hook_that_passes_the_tools_content_on_keeps_the_tools_ceiling(
-    tool_result: Any, user_texts: list[str]
+    tool_result: Any, user_texts: list[Any]
 ) -> None:
     """Content the tool returned, which a hook at `'none'` hands on unchanged, is held to the tool's owner alone."""
     history = _run_with_tool_hook(_RewritesToolResults(id='plugin', hook='neither').with_authority('none'), tool_result)
 
     parts = [part for message in history if isinstance(message, ModelRequest) for part in message.parts]
-    assert [part.content for part in parts if isinstance(part, UserPromptPart)] == user_texts
+    assert [
+        part.content if isinstance(part.content, str) else list(part.content)
+        for part in parts
+        if isinstance(part, UserPromptPart)
+    ] == user_texts
     assert [part for part in parts if isinstance(part, CapabilityPart)] == []
 
 
