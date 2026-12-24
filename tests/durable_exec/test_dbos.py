@@ -4997,19 +4997,22 @@ async def test_dbos_tool_that_enqueues_then_raises_delivers_its_message_when_the
     )
     crash = threading.Event()
     crash.set()
+    first_run: list[list[str]] = []
 
     @DBOS.workflow(name=f'enqueue_then_raise_workflow_{label}')
     async def run_workflow() -> list[str]:
         result = await agent.run('Look it up')
-        if crash.is_set():
-            crash.clear()
-            raise _ProcessCrash
-        return [
+        contents = [
             str(part.content)
             for message in result.all_messages()
             for part in message.parts
             if isinstance(part, UserPromptPart | ToolReturnPart)
         ]
+        if crash.is_set():
+            crash.clear()
+            first_run.append(contents)
+            raise _ProcessCrash
+        return contents
 
     workflow_id = f'enqueue-then-raise-{uuid.uuid4()}'
     with SetWorkflowID(workflow_id), pytest.raises(_ProcessCrash):
@@ -5024,6 +5027,8 @@ async def test_dbos_tool_that_enqueues_then_raises_delivers_its_message_when_the
     error_name = 'DBOSMaxStepRetriesExceeded' if retries else 'RuntimeError'
     delivered = [f'Attempt {first_attempts} found the service down.'] if serializer == 'default' else []
     assert contents == ['Look it up', f'Recovered from {error_name}.', *delivered]
+    # The first run delivered the same, so a recovery never delivers less than it did.
+    assert first_run == [contents]
     # The recovered run emits the event the last attempt emitted, from the recorded error, as the body doesn't run.
     assert observed == ([f'attempt {first_attempts}'] if serializer == 'default' else [])
 
