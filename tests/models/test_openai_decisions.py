@@ -2923,7 +2923,7 @@ def assert_background_only_in_developer_message(bodies: list[dict[str, Any]], pr
         assert body['input'] == [DEVELOPER_MESSAGE, {'role': 'user', 'content': prompt}]
         for question in body['questions']:
             assert BACKGROUND not in question['instructions']
-            assert '"background"' not in question['instructions']
+            assert 'Background:' not in question['instructions']
 
 
 class Report(BaseModel):
