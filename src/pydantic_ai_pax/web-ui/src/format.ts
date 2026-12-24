@@ -1,3 +1,8 @@
+/** What a thrown value says: an `Error`'s message, anything else as a string. */
+export function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
 /** `1234` as `1.2k`, `56789` as `57k`, `1500000` as `1.5M`; `?` when unknown. */
 export function compact(tokens: number | null | undefined): string {
   if (tokens === null || tokens === undefined) return '?'

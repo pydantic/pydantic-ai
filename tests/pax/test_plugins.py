@@ -28,7 +28,6 @@ from pydantic_ai import (
     ToolDefinition,
 )
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability, Capability, Hooks, ValidatedToolArgs, on_event
-from pydantic_ai.exceptions import PydanticAIDeprecationWarning
 from pydantic_ai.models import Model
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RunUsage
@@ -59,6 +58,7 @@ from pydantic_ai_pax.plugins import (
     prepare_plugin,
     sign_in,
 )
+from pydantic_ai_pax.plugins.keys import KeySlot
 from pydantic_ai_pax.plugins.loader import plugin_handles, plugin_summary
 from pydantic_ai_pax.runtime.session import WorkspacelessCapability
 from pydantic_ai_pax.ui.rendering.spinners import Spinner
@@ -170,6 +170,14 @@ def test_a_generic_settings_model_is_specialized_by_the_plugin(plugin: type[Plug
 def test_an_unknown_scope_is_refused(scope: str) -> None:
     with pytest.raises(ValueError, match=rf"^Bad.scope must be 'session' or 'process', not '{scope}'.$"):
         type('Bad', (Plugin,), {'scope': scope})
+
+
+@pytest.mark.parametrize(
+    'credentials', [KeySlot('bad', default_name='BAD', service='Bad', setup='Run /bad.'), ['token'], 'x']
+)
+def test_credentials_that_are_not_key_slots_or_sign_ins_are_refused(credentials: object) -> None:
+    with pytest.raises(TypeError, match=r'^Bad.credentials must be a tuple of `KeySlot`s and sign-ins'):
+        type('Bad', (Plugin,), {'credentials': credentials})
 
 
 def test_settings_that_are_not_a_model_are_refused() -> None:
@@ -292,19 +300,6 @@ def progress_events() -> tuple[TaskProgress, InstallProgress]:
     return TaskProgress(task=task), InstallProgress(stage='installing', target='1.2.3')
 
 
-MENU_INTERNAL = r'` is a `/plugins` menu internal and will be removed in 1\.0'
-
-
-def test_host_workspace_is_a_deprecated_alias_of_directory(tmp_path: Path) -> None:
-    """A local `PluginHost` property check; no model request, so no VCR."""
-    plugin_host = PluginHost(name='test', console=Console(file=io.StringIO()), settings={}, directory=lambda: tmp_path)
-    assert plugin_host.directory == tmp_path
-    with pytest.warns(
-        PydanticAIDeprecationWarning, match=r'`PluginHost\.workspace` is deprecated, use `PluginHost\.directory`'
-    ):
-        assert plugin_host.workspace == tmp_path  # pyright: ignore[reportDeprecated]
-
-
 async def test_task_and_install_progress_dispatch_to_their_on_hooks() -> None:
     seen: list[str] = []
 
@@ -318,12 +313,6 @@ async def test_task_and_install_progress_dispatch_to_their_on_hooks() -> None:
     loaded = load_plugin(Progress, host())
     assert plugin_handles(loaded, TaskProgress)
     assert plugin_handles(loaded, InstallProgress)
-    with pytest.warns(PydanticAIDeprecationWarning, match=rf'LoadedPlugin\.handles\(\){MENU_INTERNAL}'):
-        assert loaded.handles(TaskProgress)  # pyright: ignore[reportDeprecated]
-    with pytest.warns(PydanticAIDeprecationWarning, match=rf'LoadedPlugin\.summary\(\){MENU_INTERNAL}'):
-        assert loaded.summary() == '2 hooks'  # pyright: ignore[reportDeprecated]
-    with pytest.warns(PydanticAIDeprecationWarning, match=rf'LoadedPlugin\.tool_names\(\){MENU_INTERNAL}'):
-        assert loaded.tool_names() == []  # pyright: ignore[reportDeprecated]
     for event in progress_events():
         await loaded.dispatch(event)
     assert seen == ['task:t1', 'install:installing:1.2.3']
@@ -345,7 +334,6 @@ def test_plugins_all_exports_curated_public_surface() -> None:
         'PluginSettingsError': loader.PluginSettingsError,
         'SIGNING_IN': sign_in.SIGNING_IN,
         'SUBCOMMANDS': sign_in.SUBCOMMANDS,
-        'prompt_api_key': api_keys.prompt_api_key,
         'save_key': api_keys.save_key,
     }
     assert documented.keys() <= set(plugins_module.__all__)

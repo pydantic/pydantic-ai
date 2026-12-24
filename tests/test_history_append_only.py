@@ -34,9 +34,11 @@ from pydantic_ai.capabilities import (
     NativeTool,
     PrepareTools,
     ProcessHistory,
+    Toolset,
     WrapModelRequestHandler,
 )
 from pydantic_ai.messages import (
+    Authority,
     CapabilityInstructionSource,
     InstructionCapabilityPart,
     InstructionId,
@@ -51,6 +53,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.toolsets import FunctionToolset
 
 from ._inline_snapshot import snapshot
 from .append_only import (
@@ -67,6 +70,7 @@ from .append_only import (
     Turn,
     build_capabilities,
     check_conversation,
+    collect_provider_xfails,
     discover_capabilities,
     inject_clock,
     provider_imports_successful,
@@ -134,6 +138,13 @@ ALLOWED: dict[str, Allowed] = {
         'docs/capabilities/on-demand.md: Chat Completions has no deferred-tool channel, so a load adds the '
         "capability's tools to `tools`, like #9405's mid-run newcomers",
         tuple(('tools', f'tool:{name}') for name in ('write_note', 'read_note', 'delete_note')),
+        providers=('openai-chat',),
+    ),
+    'Capability(defer_loading=True)+second-run': Allowed(
+        'docs/capabilities/on-demand.md: Chat Completions has no deferred-tool channel, so a load adds the '
+        "capability's tools to `tools`, like #9405's mid-run newcomers",
+        tuple(('tools', f'tool:{name}') for name in ('write_note', 'read_note', 'delete_note', 'look_up_archive')),
+        max_moves=2,
         providers=('openai-chat',),
     ),
     'deferred:loaded_from_code': Allowed(
@@ -244,10 +255,54 @@ def delete_note() -> str:
 
 def look_up_archive(topic: str) -> str:
     """Look a topic up in the archive."""
-    return 'Nothing archived.'  # pragma: no cover
+    return 'Nothing archived.'
 
+
+def _changing_cart(authority: Authority, *, items: int = 15) -> Fixture:
+    """`@capability.state` over a cart the conversation's tool calls add to, big enough that a change is a patch.
+
+    With `items=0` the cart is empty, so there's no state until the first tool call adds to it.
+    """
+
+    def build(_: Path) -> list[AbstractCapability[Any]]:
+        cart: dict[str, list[str]] = {'items': [f'item {i}' for i in range(items)]}
+
+        def add_to_cart(item: str) -> str:
+            """Add an item to the cart."""
+            cart['items'].append(item)
+            return 'Added.'
+
+        state = Capability[Any]()
+
+        @state.state(authority=authority, key='cart')
+        def cart_state() -> dict[str, list[str]] | None:
+            return cart if cart['items'] else None
+
+        return [
+            state,
+            Toolset(FunctionToolset([add_to_cart], id='cart_tools')),
+        ]
+
+    return build
+
+
+_CART_SCENARIO = Scenario(
+    state_calls=(('add_to_cart', {'item': 'eggs'}), ('add_to_cart', {'item': 'bread'})), serialize_history=True
+)
 
 VARIANTS: dict[str, tuple[Fixture, Scenario]] = {
+    # State that changes mid-conversation is stated after the tool result that changed it, as a change when that's
+    # shorter: at every authority, the earlier requests are repeated exactly.
+    **{
+        f'@capability.state(authority={authority!r})': (_changing_cart(authority), _CART_SCENARIO)
+        for authority in ('operator', 'user', 'none')
+    },
+    # Operator state first stated mid-run, after a tool result: its `<system>` block in the user turn brings the
+    # announcement of what those blocks mean, on every model, and the earlier requests are still repeated.
+    "@capability.state(authority='operator', first stated mid-run)": (
+        _changing_cart('operator', items=0),
+        _CART_SCENARIO,
+    ),
     # Two deferred capabilities, the first loaded, with tools declared out of name order: the loaded tools
     # must keep the order their deferred entries were sent in, ahead of the other capability's.
     'Capability(defer_loading=True)': (
@@ -258,6 +313,28 @@ VARIANTS: dict[str, tuple[Fixture, Scenario]] = {
             Capability(id='archive', description='The archive.', tools=[look_up_archive], defer_loading=True),
         ],
         Scenario(state_calls=(('load_capability', {'id': 'notes'}), ('write_note', {'content': 'Sports too.'}))),
+    ),
+    # The second run starts from a history that loaded `notes`, so its toolsets are entered at the first step and
+    # listed from the first request, with the tools a second capability reveals mid-run after them.
+    'Capability(defer_loading=True)+second-run': (
+        lambda _: [
+            Capability(
+                id='notes', description='Notes.', tools=[write_note, read_note, delete_note], defer_loading=True
+            ),
+            Capability(id='archive', description='The archive.', tools=[look_up_archive], defer_loading=True),
+        ],
+        Scenario(
+            turns=(
+                Turn(calls=(('load_capability', {'id': 'notes'}),)),
+                Turn(calls=(('write_note', {'content': 'Weather is sunny.'}),)),
+                Turn(text='Noted.'),
+                Turn(calls=(('write_note', {'content': 'Sports too.'}),)),
+                Turn(calls=(('load_capability', {'id': 'archive'}),)),
+                Turn(calls=(('look_up_archive', {'topic': 'sports'}),)),
+                Turn(text='Here is more.'),
+            ),
+            serialize_history=True,
+        ),
     ),
 }
 """Capabilities in a configuration their defaults don't reach, with a scenario that exercises it."""
@@ -474,41 +551,56 @@ def test_every_table_entry_names_a_capability():
     assert not stale, f'entries for capabilities that no longer exist: {sorted(stale)}'
 
 
-@pytest.mark.parametrize('provider', PROVIDERS)
-@pytest.mark.parametrize(
-    'name',
+_ALL_CASE_NAMES: list[str] = (
     sorted(CAPABILITIES.keys() - UNBUILDABLE)
     + sorted(AGENT_FEATURES)
     + sorted(RETRY_CASES)
     + sorted(VARIANTS)
-    + sorted(LOADED_CAPABILITY_CASES),
+    + sorted(LOADED_CAPABILITY_CASES)
 )
+
+
+@pytest.mark.parametrize('name', _ALL_CASE_NAMES)
 async def test_conversation_only_appends(
-    name: str, provider: Provider, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, allow_model_requests: None
+    name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, allow_model_requests: None
 ):
-    if reason := UNSUPPORTED.get((name, provider)):
-        pytest.skip(reason)
     if name.startswith('ui:') and not ui_imports_successful():  # pragma: lax no cover
         pytest.skip('ag-ui-protocol not installed')
-    if name in AGENT_FEATURES:
-        capabilities, scenario = [], AGENT_FEATURES[name]
-    elif name in LOADED_CAPABILITY_CASES:
-        build, scenario = LOADED_CAPABILITY_CASES[name]
-        capabilities = build()
-    elif name in RETRY_CASES:
-        scenario, nudged = RETRY_CASES[name]
-        capabilities = [_RequestScopedNudge()] if nudged else []
-    elif name in VARIANTS:
-        fixture, scenario = VARIANTS[name]
-        capabilities = build_capabilities(name, lambda: AbstractCapability, fixture, tmp_path)
-    else:
-        case = CASES[name]
-        skip_unless_installed(name, case.requires)
-        capabilities = build_capabilities(name, CAPABILITIES[name].load, case.fixture, tmp_path)
-        scenario = Scenario()
-    clock = inject_clock(monkeypatch)
-    result = await run_conversation(provider, capabilities, scenario, clock)
-    check_conversation(name, result, known=KNOWN.get(name, ()), allowed=ALLOWED.get(name), check_ids=scenario.check_ids)
+    if (
+        name not in AGENT_FEATURES
+        and name not in LOADED_CAPABILITY_CASES
+        and name not in RETRY_CASES
+        and name not in VARIANTS
+    ):
+        skip_unless_installed(name, CASES[name].requires)
+    with collect_provider_xfails() as check_provider:
+        for provider in PROVIDERS:
+            if UNSUPPORTED.get((name, provider)):
+                continue
+            provider_dir = tmp_path / provider
+            provider_dir.mkdir()
+            if name in AGENT_FEATURES:
+                capabilities, scenario = [], AGENT_FEATURES[name]
+            elif name in LOADED_CAPABILITY_CASES:
+                build, scenario = LOADED_CAPABILITY_CASES[name]
+                capabilities = build()
+            elif name in RETRY_CASES:
+                scenario, nudged = RETRY_CASES[name]
+                capabilities = [_RequestScopedNudge()] if nudged else []
+            elif name in VARIANTS:
+                fixture, scenario = VARIANTS[name]
+                capabilities = build_capabilities(name, lambda: AbstractCapability, fixture, provider_dir)
+            else:
+                case = CASES[name]
+                capabilities = build_capabilities(name, CAPABILITIES[name].load, case.fixture, provider_dir)
+                scenario = Scenario()
+            with monkeypatch.context() as mp:
+                clock = inject_clock(mp)
+                result = await run_conversation(provider, capabilities, scenario, clock)
+            with check_provider(provider):
+                check_conversation(
+                    name, result, known=KNOWN.get(name, ()), allowed=ALLOWED.get(name), check_ids=scenario.check_ids
+                )
 
 
 def _chat_tool(name: str) -> dict[str, Any]:
@@ -1011,6 +1103,43 @@ def test_a_request_scoped_prompt_left_visible_fails():
     result = ConversationResult('anthropic', bodies, (b'', b''), [])
     with pytest.raises(pytest.fail.Exception, match=re.escape('request 1 still shows')):
         check_conversation('example', result)
+
+
+def test_collect_provider_xfails_runs_all_providers():
+    """An xfail on one provider does not skip later providers or hide a later failure.
+
+    A unit test of `collect_provider_xfails` because `KNOWN` is currently empty in both append-only suites.
+    """
+    seen: list[Provider] = []
+    with collect_provider_xfails() as check_provider:
+        for provider in PROVIDERS:
+            with check_provider(provider):
+                seen.append(provider)
+    assert seen == list(PROVIDERS)
+
+    seen.clear()
+    with pytest.raises(pytest.xfail.Exception, match='anthropic: known-a; openai-chat: known-c'):
+        with collect_provider_xfails() as check_provider:
+            with check_provider('anthropic'):
+                seen.append('anthropic')
+                pytest.xfail('known-a')
+            with check_provider('openai-responses'):
+                seen.append('openai-responses')
+            with check_provider('openai-chat'):
+                seen.append('openai-chat')
+                pytest.xfail('known-c')
+    assert seen == list(PROVIDERS)
+
+    seen.clear()
+    with pytest.raises(pytest.fail.Exception, match='unexpected-regression'):
+        with collect_provider_xfails() as check_provider:
+            with check_provider('anthropic'):
+                seen.append('anthropic')
+                pytest.xfail('known-a')
+            with check_provider('openai-responses'):
+                seen.append('openai-responses')
+                pytest.fail('unexpected-regression')
+    assert seen == ['anthropic', 'openai-responses']
 
 
 @pytest.mark.parametrize('protocol', ['vercel', 'agui'])

@@ -368,6 +368,14 @@ def test_tool_history(outcome: Literal['success', 'failed']):
             ],
         },
         {'role': 'user', 'content': {'type': 'text', 'text': 'Thanks'}},
+        # The history shows the model calling `weather`, which this agent doesn't define.
+        {
+            'role': 'user',
+            'content': {
+                'type': 'text',
+                'text': '<system>The following tool(s) are no longer available: `weather`</system>',
+            },
+        },
     ]
     assert payload == expected
 
@@ -451,6 +459,13 @@ def test_framework_tool_history():
                 ],
             },
             {'role': 'user', 'content': {'type': 'text', 'text': 'Continue'}},
+            {
+                'role': 'user',
+                'content': {
+                    'type': 'text',
+                    'text': '<system>The following tool(s) are no longer available: `load_capability`, `search_tools`, `weather`</system>',
+                },
+            },
             {
                 'role': 'user',
                 'content': {

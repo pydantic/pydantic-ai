@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any, Generic
 
 import anyio
@@ -14,8 +15,8 @@ from opentelemetry import context as otel_context, propagate
 from pydantic_ai import AgentStreamEvent, CancellationToken, RunContext
 from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.capabilities import WrapRunHandler
-from pydantic_ai.exceptions import RunCancelled, UsageLimitExceeded, UserError
-from pydantic_ai.messages import ModelMessage, UserPromptPart
+from pydantic_ai.exceptions import RunCancelled, RunTimedOut, UsageLimitExceeded, UserError
+from pydantic_ai.messages import ModelMessage
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness._report_delivery import enqueue_while_open
@@ -44,6 +45,7 @@ from pydantic_ai_harness.sub_agents._events import (
     agent_mailbox,
     task_mailbox,
 )
+from pydantic_ai_harness.sub_agents._parent_message import DelegatedTask, task_message
 from pydantic_ai_harness.sub_agents._tasks import CANCELLED_ANSWER
 from pydantic_ai_harness.sub_agents._toolset import delegation_level
 from pydantic_ai_harness.sub_agents._transport import SubAgentTransport
@@ -52,14 +54,6 @@ _STOP_REPORT_SECONDS = 5.0
 """How long a stopping worker tries to report each task it was running."""
 
 _logger = logging.getLogger(__name__)
-
-
-def _steer(ctx: RunContext[Any], message: str) -> None:
-    """Queue the delegating agent's message on the task's run, as it was sent.
-
-    A run that has read its last queued messages drops it, as a local task does.
-    """
-    enqueue_while_open(ctx, UserPromptPart(message), priority='asap')
 
 
 class _WorkerLink(TaskLink):
@@ -73,7 +67,7 @@ class _WorkerLink(TaskLink):
         self.forced = False
         self._ctx: RunContext[Any] | None = None
         self._stop_requested = False
-        self._pending_messages: list[str] = []
+        self._pending_messages: list[TaskSteeredEvent] = []
         self._answers: dict[str, tuple[anyio.Event, list[str]]] = {}
 
     def stopping(self) -> bool:
@@ -91,10 +85,17 @@ class _WorkerLink(TaskLink):
         await answered.wait()
         return answer[0]
 
+    def steer(self, ctx: RunContext[Any], message: TaskSteeredEvent) -> None:
+        """Queue the delegating agent's message on the task's run, with the authority the message carries.
+
+        A run that has read its last queued messages drops it, as a local task does.
+        """
+        enqueue_while_open(ctx, task_message(message.message, message.task_authority), priority='asap')
+
     async def wrap_run(self, ctx: RunContext[Any], *, handler: WrapRunHandler) -> Any:
         self._ctx = ctx
         for message in self._pending_messages:
-            _steer(ctx, message)
+            self.steer(ctx, message)
         self._pending_messages.clear()
         try:
             return await handler()
@@ -120,9 +121,9 @@ class _WorkerLink(TaskLink):
 
     def _handle_message(self, message: TaskSteeredEvent) -> None:
         if self._ctx is None:
-            self._pending_messages.append(message.message)
+            self._pending_messages.append(message)
         else:
-            _steer(self._ctx, message.message)
+            self.steer(self._ctx, message)
 
     def _handle_answer(self, message: TaskAnsweredEvent) -> None:
         if (waiter := self._answers.pop(message.question_id, None)) is not None:
@@ -150,6 +151,11 @@ class _ForwardingWorkerLink(_WorkerLink):
         )
 
 
+def _seconds_until(deadline: datetime | None) -> float | None:
+    """The seconds left until the delegating run's `deadline`, as the sub-agent run's `timeout`, or `None` without one."""
+    return None if deadline is None else (deadline - datetime.now(UTC)).total_seconds()
+
+
 @dataclass(kw_only=True)
 class SubAgentWorker(Generic[AgentDepsT]):
     """Serves sub-agents to delegating agents in other processes, over a transport.
@@ -164,8 +170,9 @@ class SubAgentWorker(Generic[AgentDepsT]):
     agents: Mapping[str, AbstractAgent[AgentDepsT, object]]
     """The agents this worker serves, by the name delegating agents reach them by.
 
-    Run controls such as usage limits or timeouts belong to the agent, or to the delegating run's
-    `SubAgents`, which applies its own to the task.
+    The delegating run sends its usage limits, what's left of them when its usage is forwarded, and its
+    deadline with each task, and the worker applies them to the task's run. `RemoteSubAgent` has no
+    per-delegate run controls, so a remote task runs under the delegating run's limits and deadline alone.
     """
 
     transport: SubAgentTransport
@@ -200,13 +207,16 @@ class SubAgentWorker(Generic[AgentDepsT]):
         """Receive and run tasks for every agent, until cancelled."""
         async with anyio.create_task_group() as group:
             for name, agent in self.agents.items():
-                group.start_soon(self._serve_agent, group, name, agent)
+                # Serving the task authority mailbox is how this worker declares that it applies task authority.
+                for applies_task_authority in (False, True):
+                    mailbox = agent_mailbox(name, applies_task_authority=applies_task_authority)
+                    group.start_soon(self._serve_agent, group, name, agent, mailbox)
 
     async def _serve_agent(
-        self, group: anyio.abc.TaskGroup, name: str, agent: AbstractAgent[AgentDepsT, object]
+        self, group: anyio.abc.TaskGroup, name: str, agent: AbstractAgent[AgentDepsT, object], mailbox: str
     ) -> None:
         while True:
-            start = await self.transport.receive(agent_mailbox(name))
+            start = await self.transport.receive(mailbox)
             if isinstance(start, TaskRequestEvent):
                 group.start_soon(self._run, agent, start)
             else:
@@ -294,6 +304,7 @@ class SubAgentWorker(Generic[AgentDepsT]):
                 return TaskFailedEvent(
                     task_id=task_id, agent_name=agent_name, error='This worker has no conversation to resume.'
                 )
+        delegated = DelegatedTask(start.prompt, task_authority=start.task_authority)
         # Every attempt adds to one usage, so the usage limits and the reported usage cover them all.
         usage = RunUsage()
         attempt = 0
@@ -307,12 +318,13 @@ class SubAgentWorker(Generic[AgentDepsT]):
                     deps=self.deps,
                     usage=usage,
                     usage_limits=start.usage_limits,
-                    capabilities=[link, serving_model],
+                    timeout=_seconds_until(start.deadline),
+                    capabilities=[delegated, link, serving_model],
                     cancellation_token=link.token,
                 )
             except RunCancelled as exc:
                 self._keep(task_id, exc.all_messages())
-                return TaskCancelledEvent(task_id=task_id, agent_name=agent_name, forced=link.forced, usage=usage)
+                return _stopped_report(start, exc, forced=link.forced, usage=usage)
             except UserError:
                 raise
             except UsageLimitExceeded as exc:
@@ -332,6 +344,20 @@ class SubAgentWorker(Generic[AgentDepsT]):
         # Re-inserted, so the dict stays ordered from least to most recently used.
         self._histories.pop(task_id, None)
         self._histories[task_id] = messages
+
+
+def _stopped_report(start: TaskRequestEvent, exc: RunCancelled, *, forced: bool, usage: RunUsage) -> TaskSettledEvent:
+    """The report of a task whose run was stopped by `exc`."""
+    if isinstance(exc, RunTimedOut):
+        # Not stopped by the delegating model, which would otherwise read the task as one it stopped: with clock
+        # skew, this worker can reach the deadline before the delegating run does.
+        return TaskFailedEvent(
+            task_id=start.task_id,
+            agent_name=start.agent_name,
+            error="The delegating run's deadline passed before the task finished.",
+            usage=usage,
+        )
+    return TaskCancelledEvent(task_id=start.task_id, agent_name=start.agent_name, forced=forced, usage=usage)
 
 
 async def _report_result(

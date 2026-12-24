@@ -1,5 +1,6 @@
 import { createContext } from 'react'
 import type { Snapshot } from './state'
+import { errorMessage } from './format'
 import { PROTOCOL } from './protocol'
 import type {
   AddedWorktree,
@@ -210,7 +211,6 @@ export const api = {
   plugin: (name: string, action: PluginAction) => call<void>('POST', `/api/plugins/${encodeURIComponent(name)}/${action}`),
   pluginSettings: (name: string, changes: Record<string, JsonValue>, reset: string[] = []) =>
     call<void>('POST', `/api/plugins/${encodeURIComponent(name)}/settings`, { changes, reset }),
-  pluginMenu: (name: string) => call<void>('POST', `/api/plugins/${encodeURIComponent(name)}/menu`),
   task: (id: string) => call<TaskTranscript>('GET', `/api/tasks/${encodeURIComponent(id)}`),
   taskAction: (id: string, action: 'stop' | 'background' | 'resume') =>
     call<void>('POST', `/api/tasks/${encodeURIComponent(id)}/${action}`),
@@ -235,7 +235,7 @@ export async function interrupt(onError: (message: string) => void, stop: () => 
   try {
     await stop()
   } catch (error) {
-    onError(error instanceof Error ? error.message : String(error))
+    onError(errorMessage(error))
   }
 }
 

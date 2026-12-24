@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import heapq
 from collections.abc import Iterator, Sequence
 from graphlib import CycleError, TopologicalSorter
 from typing import TYPE_CHECKING, Any, TypeVar
@@ -59,15 +60,16 @@ def _topo_sort(
     leaf_types: list[set[type]],
     cap_leaves: list[list[AbstractCapability[Any]]],
 ) -> list[AbstractCapability[Any]]:
-    """Topological sort using graphlib.TopologicalSorter.
+    """Topological sort that keeps the original order wherever the constraints allow.
 
-    Edges go from outer (earlier) to inner (later). TopologicalSorter
-    preserves insertion order as tiebreaker for unconstrained nodes.
+    Edges go from outer (earlier) to inner (later). Of the capabilities whose constraints are met, the one listed
+    first comes next. `TopologicalSorter.static_order()` doesn't do that: it releases every ready node as a batch, so
+    it would move a constrained capability behind unconstrained ones listed after it, even when the original order
+    already satisfied every constraint.
     """
     n = len(caps)
     ts: TopologicalSorter[int] = TopologicalSorter()
 
-    # Add all nodes in original order (establishes tiebreaker)
     for i in range(n):
         ts.add(i)
 
@@ -75,9 +77,18 @@ def _topo_sort(
     _add_relative_edges(ts, n, orderings, leaf_types, cap_leaves)
 
     try:
-        sorted_indices = list(ts.static_order())
+        ts.prepare()
     except CycleError:
         raise UserError('Circular ordering constraints among capabilities')
+
+    ready: list[int] = []
+    sorted_indices: list[int] = []
+    while ts.is_active():
+        for i in ts.get_ready():
+            heapq.heappush(ready, i)
+        i = heapq.heappop(ready)
+        sorted_indices.append(i)
+        ts.done(i)
 
     return [caps[i] for i in sorted_indices]
 

@@ -73,7 +73,7 @@ agent = Agent(
 )
 ```
 
-`replace_existing=True` is important for untrusted history: it removes client-supplied system prompts before adding the server policy. This solves prompt authority, not general message conversion. Keep a fail-closed converter for the exact LangChain message subset the application retains; reject tool, reasoning, multimodal, or provider metadata until their round-trip is tested.
+`replace_existing=True` is important for untrusted history: it removes client-supplied system prompts (or, with `forward_foreign_prompts=True`, lowers them to framed user-level data), and replaces the agent's own copies, before adding the server policy. This solves prompt authority, not general message conversion. Keep a fail-closed converter for the exact LangChain message subset the application retains; reject tool, reasoning, multimodal, or provider metadata until their round-trip is tested.
 
 ## Middleware and local tool retry
 

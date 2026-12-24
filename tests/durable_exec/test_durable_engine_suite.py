@@ -9,6 +9,7 @@ the `EngineRun`s and recoveries a test scripts, and the `support` and `recovery`
 
 from __future__ import annotations
 
+import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -27,6 +28,7 @@ from pydantic_ai.durable_exec import (
     JournalOperationNamer,
     OperationConfigRole,
 )
+from pydantic_ai.durable_exec._support import fell_back, ran_in_foreground
 from pydantic_ai.durable_exec.conformance import (
     ANSWER,
     PROMPT,
@@ -168,9 +170,12 @@ async def _judge(
     directory: Path,
     can_fork_mid_run: bool = True,
     name: str = 'case',
+    foreground: bool = False,
 ) -> None:
     """Run the cell `name` of `suite`, a case unless the suite has it as a scenario, under `engine`."""
     test = suite.test_scenario if name in suite.scenarios else suite.test_case
+    # What the suite's autouse fixture keeps from `runs_background_in_foreground` when pytest runs the test.
+    suite._runs_background_in_foreground = foreground  # pyright: ignore[reportPrivateUsage]
     await test(name, engine, can_fork_mid_run, _counted(*counts), directory)
 
 
@@ -181,11 +186,14 @@ async def _breaks(
     script: Calls | None = None,
     can_fork_mid_run: bool = True,
     overrides: Mapping[str, object] | None = None,
+    foreground: bool = False,
 ) -> list[str]:
     """How the run and its recovery break a `supported` cell: what its failure message lists, or nothing."""
     suite = _suite(cases={'case': script or _script()}, **(overrides or {}))
     try:
-        await _judge(suite, engine, *counts, directory=directory, can_fork_mid_run=can_fork_mid_run)
+        await _judge(
+            suite, engine, *counts, directory=directory, can_fork_mid_run=can_fork_mid_run, foreground=foreground
+        )
     except AssertionError as error:
         return str(error).partition('\nassert')[0].removeprefix('case under stand-in: ').split('; ')
     return []
@@ -248,6 +256,23 @@ async def test_a_broken_cell_must_still_show_its_symptom(tmp_path: Path) -> None
     await _judge(suite, _Engine([run, EngineRun('', ANSWER)]), {}, {}, {}, directory=tmp_path)
     with pytest.raises(AssertionError, match='it now passes'):
         await _judge(suite, _Engine([run, run]), {}, {}, {}, directory=tmp_path)
+    other = EngineRun('', 'other')
+    with pytest.raises(AssertionError, match=r"no longer shows 'lost': update its cell \(the run returned 'other'"):
+        await _judge(suite, _Engine([other, other]), {}, {}, {}, directory=tmp_path)
+
+
+async def test_a_broken_cell_fails_on_a_break_its_symptom_does_not_explain(tmp_path: Path) -> None:
+    """A `broken` cell's other checks still apply: a break its `match` doesn't explain fails it, naming that break.
+
+    It judges synthetic runs from a stand-in engine, with no provider exchange to record, so it isn't a VCR test.
+    """
+    suite = _suite({'case': Support('broken', 'loses an event', match='lost', issue=1)}, cases={'case': _script()})
+    run = EngineRun('', 'other', observed=['event:a'])
+    with pytest.raises(AssertionError) as error:
+        await _judge(suite, _Engine([run, EngineRun('', 'other')]), {}, {}, {}, directory=tmp_path)
+    assert str(error.value).partition('\nassert')[0] == (
+        f"case under stand-in breaks beyond 'lost': the run returned 'other', not {ANSWER!r}"
+    )
 
 
 async def test_an_untested_cell_fails(tmp_path: Path) -> None:
@@ -305,6 +330,113 @@ async def test_the_first_run_must_answer_once_and_record_the_pinned_units(tmp_pa
         "the calls record ('other',), not ('tool',). A recorded name is what a run from an earlier release recovers "
         'by: change it only with a compatibility note',
     ]
+
+
+@dataclass
+class _AsksTimes(_Engine):
+    """Runs the agent `asks` times for the first run, each run asking the model once more."""
+
+    asks: int = 1
+
+    async def run(self, agent: Agent[None, str], prompt: str) -> EngineRun:
+        for _ in range(self.asks):
+            await agent.run(prompt)
+        return self.runs.pop(0)
+
+
+async def test_a_backgrounded_call_follows_up_unless_the_engine_runs_it_in_the_foreground(tmp_path: Path) -> None:
+    """A case whose calls cause a follow-up asks the model once more for it, and not with
+    `runs_background_in_foreground`; a count that matches the other setting says which to use.
+
+    The case makes no call and declares one follow-up, so each time the stand-in runs the agent, it asks the model once:
+    once is a run in the foreground, and twice one in the background.
+
+    It judges synthetic runs from a stand-in engine, with no provider exchange to record, so it isn't a VCR test.
+    """
+    script = Calls((), build=_builds_nothing, follow_ups=1)
+    run = EngineRun('', ANSWER)
+
+    async def breaks(asks: int, *, foreground: bool, overrides: Mapping[str, object] | None = None) -> list[str]:
+        engine = _AsksTimes([run, run], asks=asks)
+        return await _breaks(
+            engine, {}, {}, {}, directory=tmp_path, script=script, foreground=foreground, overrides=overrides
+        )
+
+    assert await breaks(2, foreground=False) == []
+    assert await breaks(1, foreground=True) == []
+    assert await breaks(1, foreground=False) == [
+        'the run asked its model 1 times, not 2: once per call, per follow-up and to answer. No follow-up came, as '
+        'when the engine runs a backgrounded call in the foreground: if it does, return `True` from the '
+        '`runs_background_in_foreground` fixture'
+    ]
+    assert await breaks(2, foreground=True) == [
+        'the run asked its model 2 times, not 1: once per call, per follow-up and to answer. A follow-up came, so the '
+        'engine ran a backgrounded call in the background, but the `runs_background_in_foreground` fixture returns '
+        '`True`'
+    ]
+    assert await breaks(3, foreground=False) == [
+        'the run asked its model 3 times, not 2: once per call, per follow-up and to answer'
+    ]
+    # A `limited` cell owns its model request count.
+    limited = {'support': {'case': Support('limited', 'asks once', check=lambda run: None, issue=1)}}
+    assert await breaks(1, foreground=False, overrides=limited) == []
+    # It does with the fixture too.
+    assert await breaks(1, foreground=True, overrides=limited) == []
+
+
+@pytest.mark.parametrize('cell_name', ['case', 'case.scenario'])
+@pytest.mark.parametrize(
+    ('foreground', 'cell', 'error'),
+    [
+        (True, Support('supported'), r'returns `True` under stand-in, but `support` declares them `supported`'),
+        (
+            False,
+            Support('limited', 'runs inline', check=ran_in_foreground, issue=1),
+            r'returns `False` under stand-in, but `support` limits them by `ran_in_foreground`',
+        ),
+    ],
+)
+async def test_runs_background_in_foreground_agrees_with_the_cells(
+    foreground: bool, cell: Support, error: str, cell_name: str, tmp_path: Path
+) -> None:
+    """A case whose calls cause follow-ups fails while `runs_background_in_foreground` disagrees with its
+    capability's cells, its own or its scenarios'.
+
+    It judges synthetic runs from a stand-in engine, with no provider exchange to record, so it isn't a VCR test.
+    """
+    cases = {'case': Calls((), build=_builds_nothing, follow_ups=1), 'other': _script()}
+    support = {cell_name: cell, 'other.scenario': cell}
+    with pytest.raises(pytest.fail.Exception, match=rf'{error}: {re.escape(cell_name)}$'):
+        await _judge(_suite(support, cases=cases), _Engine([]), directory=tmp_path, foreground=foreground)
+    other = EngineRun('', ANSWER)
+    # The fixture itself declares the limit: a suite that lists no cell of the capability agrees with it either way.
+    await _judge(_suite(cases=cases), _Engine([other, other]), {}, {}, {}, directory=tmp_path, foreground=foreground)
+    # A case without follow-ups isn't judged by its cells.
+    suite = _suite(support, cases=cases)
+    await _judge(suite, _Engine([other, other]), {}, {}, {}, directory=tmp_path, name='other', foreground=foreground)
+
+
+async def test_a_limited_cell_owns_its_model_request_count(tmp_path: Path) -> None:
+    """A `limited` cell's run may record fewer model request units than the suite counts: its `check` asserts them.
+
+    It judges synthetic runs from a stand-in engine, with no provider exchange to record, so it isn't a VCR test.
+    """
+
+    def expected_units(self: DurableEngineSuite, name: str) -> tuple[str, ...]:
+        return ('fallback', 'tool')
+
+    def model_request_unit(self: DurableEngineSuite, name: str) -> str:
+        return 'model'
+
+    cell = Support('limited', 'the fallback replaces a request', check=fell_back('model', 'fallback'), issue=1)
+    suite = _suite(
+        {'case': cell}, cases={'case': _script()}, model_request_unit=model_request_unit, expected_units=expected_units
+    )
+    fallback = EngineRun('', ANSWER, ['fallback', 'tool', 'model'])
+    await _judge(suite, _Engine([fallback, fallback, fallback]), {}, {}, {}, directory=tmp_path)
+    twice = EngineRun('', ANSWER, ['fallback', 'tool', 'model', 'model'])
+    with pytest.raises(AssertionError, match='the run recorded 2 `model` and 1 `fallback` units'):
+        await _judge(suite, _Engine([twice, twice, twice]), {}, {}, {}, directory=tmp_path)
 
 
 async def test_a_unit_named_after_the_model_request_unit_counts_as_a_model_request(tmp_path: Path) -> None:

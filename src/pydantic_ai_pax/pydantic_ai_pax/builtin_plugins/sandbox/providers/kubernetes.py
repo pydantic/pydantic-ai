@@ -12,19 +12,19 @@ The claim has no time limit, so the sandbox lives until `/workspace delete`.
 import shutil
 import sys
 from dataclasses import dataclass
-from importlib.util import find_spec
 from typing import TYPE_CHECKING
 
-import anyio
+from anyio import to_thread
 
 from pydantic_ai.workspaces import WorkspaceRef
 from pydantic_ai_pax.builtin_plugins.sandbox.providers.base import (
     SANDBOX_ENV,
     GitHubCredential,
+    not_installed,
     saved_key,
+    undo,
 )
 from pydantic_ai_pax.builtin_plugins.sandbox.seed import SandboxBackend
-from pydantic_ai_pax.cli.install import install_hint
 from pydantic_ai_pax.runtime.processes import working_directory_program
 
 if TYPE_CHECKING:
@@ -40,6 +40,13 @@ def _saved_key(name: str, legacy: str) -> str | None:
     return saved_key(name) or saved_key(legacy)
 
 
+def _claim_keys() -> tuple[str | None, str]:
+    """The warm pool and namespace to claim from, read from `/keys`."""
+    return _saved_key(WARM_POOL_NAME, _LEGACY_WARM_POOL_NAME), (
+        _saved_key(NAMESPACE_NAME, _LEGACY_NAMESPACE_NAME) or 'default'
+    )
+
+
 @dataclass(frozen=True)
 class KubernetesProvider:
     """Pods from an [agent-sandbox](https://agent-sandbox.sigs.k8s.io) warm pool, named by `PAX_KUBERNETES_WARM_POOL`."""
@@ -53,8 +60,10 @@ class KubernetesProvider:
 
     def missing(self, *, desktop: bool = False) -> str | None:
         del desktop
-        if find_spec('k8s_agent_sandbox') is None or find_spec('grpc') is None:
-            return f'Kubernetes support is not installed. Install Pax with it: {install_hint("kubernetes")}.'
+        if (
+            missing := not_installed(title=self.title, extra='kubernetes', modules=['k8s_agent_sandbox', 'grpc'])
+        ) is not None:
+            return missing
         if sys.platform == 'win32' and (kubectl := working_directory_program('kubectl')) is not None:
             return (
                 f'The folder Pax runs in holds {kubectl}, which Windows would run instead of the kubectl on PATH. '
@@ -74,9 +83,10 @@ class KubernetesProvider:
     ) -> tuple[WorkspaceRef, SandboxBackend]:
         from pydantic_ai_harness.kubernetes_sandbox import KubernetesSandboxBackend
 
+        warm_pool, namespace = await to_thread.run_sync(_claim_keys)
         backend = KubernetesSandboxBackend(
-            warm_pool=_saved_key(WARM_POOL_NAME, _LEGACY_WARM_POOL_NAME),
-            namespace=_saved_key(NAMESPACE_NAME, _LEGACY_NAMESPACE_NAME) or 'default',
+            warm_pool=warm_pool,
+            namespace=namespace,
             sandbox_timeout=None,
             working_dir=self.working_dir,
             env=SANDBOX_ENV,
@@ -86,8 +96,7 @@ class KubernetesProvider:
             # A claim that fails is rolled back by the backend, so only its `kubectl port-forward` is left to stop.
             await backend.get_sandbox()
         except BaseException:
-            with anyio.CancelScope(shield=True):
-                await backend.aclose()
+            await undo(backend.aclose)
             raise
         assert backend.ref is not None
         return backend.ref, backend

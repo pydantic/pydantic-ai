@@ -24,7 +24,6 @@ from pydantic_ai_pax.builtin_plugins.web.channel import SessionChannel
 from pydantic_ai_pax.builtin_plugins.web.dialogs import BrowserDialogs
 from pydantic_ai_pax.builtin_plugins.web.files import WorkspaceFiles
 from pydantic_ai_pax.builtin_plugins.web.framing import FrameCheck
-from pydantic_ai_pax.builtin_plugins.web.host_session import HostSessions
 from pydantic_ai_pax.builtin_plugins.web.live import BrowserAnswerer, Client, Hub
 from pydantic_ai_pax.builtin_plugins.web.locks import KeyedLocks
 from pydantic_ai_pax.builtin_plugins.web.menu_forms import menu_info, plugin_form, run_action, set_row
@@ -80,7 +79,7 @@ from pydantic_ai_pax.plugins import (
     TaskProgress,
 )
 from pydantic_ai_pax.plugins.menus import SettingsMenu
-from pydantic_ai_pax.plugins.process_plugins import LiveRuntime, handling
+from pydantic_ai_pax.plugins.process_plugins import JoinedSessions, LiveRuntime, handling
 from pydantic_ai_pax.runtime.live_runtimes import LiveRuntimes
 from pydantic_ai_pax.runtime.monty_cells import is_monty_cell
 from pydantic_ai_pax.runtime.project_identity import (
@@ -116,7 +115,10 @@ class WebService:
     def __init__(self, *, host: PluginHost[None], terminal: TerminalAnswerer | None = None) -> None:
         """`terminal` races the browser to answer the model's questions and approvals, where Pax has a terminal."""
         self.host = host
-        self.live: LiveSessions = host.live if host.live is not None else HostSessions(host)
+        if (live := host.live) is None:
+            own = LiveRuntime(live_id='host', host=host, idle=lambda: host.idle)
+            live = JoinedSessions(lambda: [own])
+        self.live: LiveSessions = live
         """The process's live sessions; a host built outside Pax's loader is its own one."""
         self.hub = Hub(default=self._default_id)
         self.answerer = BrowserAnswerer(
@@ -213,7 +215,9 @@ class WebService:
         return LiveChanged(
             sessions=[
                 LiveEntry(
-                    id=channel.id,
+                    # By the conversation browsers were last shown, as `_wanted` is: a session that switched
+                    # conversation keeps the old ID until `conversation_changed` sends the snapshot replacing it.
+                    id=channel.shown,
                     state=self._state(channel),
                     busy=channel.session.busy,
                     title=channel.session.conversation.title,
@@ -233,7 +237,7 @@ class WebService:
         return (
             channel.session.id == self._focused()
             or channel.id in (self.host.session_id, self._default_id())
-            or any(client.shown == channel.id for client in self.hub.connected())
+            or any(client.shown == channel.shown for client in self.hub.connected())
         )
 
     def _state(self, channel: SessionChannel) -> LiveState:
@@ -490,9 +494,7 @@ class WebService:
             error=info.error,
             notice=info.notice,
             provides=info.provides,
-            has_menu=info.has_menu,
             settings_menu=info.settings_menu,
-            terminal=self.host.console.is_terminal,
             form=None if info.settings_menu else plugin_form(info),
             serving=info.name == self.host.name,
         )
@@ -539,20 +541,11 @@ class WebService:
         finally:
             self.hub.publish(PluginsChanged())
 
-    def open_plugin_menu(self, name: str) -> None:
-        """Open a plugin's own settings menu in the terminal, as `/plugins configure NAME` typed there does.
-
-        It goes to the session the terminal shows; the default one runs without a terminal once the page opened another.
-        """
-        focused = self._focused()
-        shown = next((channel for channel in self.channels() if channel.session.id == focused), None)
-        (shown or self.default()).session.send_input(f'/plugins configure {self._plugin(name).name}')
-
     async def plugin_menu(self, name: str, *, path: Sequence[str] = ()) -> MenuInfo:
         """A plugin's declared settings menu, or the one `path`'s rows open from it, with every row's current value."""
         menu = self.plugin_catalog.settings_menu(self._plugin(name).name)
         if menu is None:
-            raise LookupError(f'{name} declares no settings menu here; open its own in the terminal.')
+            raise LookupError(f'{name} declares no settings menu.')
         # Its source may read the keyring or files, so it runs off the loop, as the terminal's menu does.
         return await to_thread.run_sync(menu_info, menu, path)
 

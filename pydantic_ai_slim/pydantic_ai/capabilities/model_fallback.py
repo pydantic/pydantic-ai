@@ -44,6 +44,13 @@ if TYPE_CHECKING:
 
 __all__ = ('ModelFallback',)
 
+_STREAMED_JUDGING_PATCH = 'pydantic_ai:model_fallback_judges_streamed_responses'
+"""Patch ID marking durable histories in which `ModelFallback`'s response handlers judge a streamed response.
+
+A streamed response they reject is followed by another attempt in a durable unit that a history recorded while
+`ModelFallback` accepted streamed responses as is doesn't have, so a run recorded before replays without it.
+"""
+
 
 def _is_transient(error: BaseException) -> bool:
     """Whether `error` is one that waiting may fix, as `RetryOnModelErrors` treats it by default."""
@@ -194,18 +201,20 @@ class ModelFallback(AbstractCapability[AgentDepsT]):
                 If the first parameter is hinted as `ModelResponse`, it's a response handler.
                 Otherwise (including untyped handlers and lambdas), it's an exception handler.
 
-                Response handlers only apply to non-streamed requests: a streamed response has
-                already reached the consumer by the time it could be judged, so it's accepted as
-                is, with a `UserWarning`. A stream that fails to open, or whose provider reports
-                an error before its first event, still falls back. A streamed refusal or cut-off response is
-                accepted too, as is an empty `finish_reason='error'` one, without a warning: a stream's finish
-                reason is only known once it was streamed.
+                Response handlers judge a streamed response once the consumer has read it to the end, and
+                the next model's response streams after the rejected one. A stream the consumer stopped
+                reading or cancelled before it ended, or that [`run_stream()`][pydantic_ai.agent.AbstractAgent.run_stream]
+                is streaming, is accepted as is, with a `UserWarning`. A stream that fails to open, or whose provider
+                reports an error before its first event, still falls back. A streamed refusal or cut-off
+                response is accepted, as is an empty `finish_reason='error'` one: only response handlers judge a
+                streamed response.
             sticky: Whether a conversation that fell back keeps using the candidate that answered,
                 instead of starting each request step from the model selected for it. The agent records
                 the model that answered as the response's `model_id`, and the attempts that failed before
                 it as `failed_attempts`, so this also holds for a later run continuing that history. Only a
-                fallback makes the conversation sticky: an answer from a candidate chosen for its run, with
-                no attempt failing before it, doesn't. It only replaces the agent's default model: a model passed to
+                fallback makes the conversation sticky: an answer from a candidate chosen for its run doesn't,
+                whether it came on the first attempt or after attempts of `kind='retry'`, like those
+                `RetryOnModelErrors` makes. It only replaces the agent's default model: a model passed to
                 `run(model=...)` or `override(model=...)`, or selected by another capability, such as
                 `SelectModel`, is still attempted first. If the sticky candidate fails, the chain moves on
                 to the models after it, then the step's own model and the models before it.
@@ -401,13 +410,23 @@ class ModelFallback(AbstractCapability[AgentDepsT]):
         request_context: ModelRequestContext,
         response: ModelResponse,
     ) -> ModelResponse:
-        if request_context.streaming:
-            # A streamed response has already reached the consumer, so it's accepted without consulting
-            # the response handlers, with a warning when there are any, as `FallbackModel` does.
+        if request_context.streaming and not request_context._stream_reattemptable:  # pyright: ignore[reportPrivateUsage]
+            # The consumer stopped reading the stream, cancelled it before it ended, or reads it with `run_stream()`,
+            # so no other attempt can be streamed to it.
             self._chain.warn_if_streamed_responses_unjudged()
-        if request_context.streaming or not await self._chain.falls_back(response):
+            return response
+        # A streamed response is judged once the consumer has read it, and the next model's response streams after it.
+        if not await self._chain.falls_back(response, streamed=request_context.streaming):
             # A suspended response's continuation, in this run or a later one that resumes it, goes back to the
             # model that started the provider-side job, which the agent records as the response's `model_id`.
+            return response
+        # Imported when asked: the module loads `durable_exec`, which the benchmark classifier doesn't track.
+        from pydantic_ai.durable_exec._patches import replay_patched
+
+        if request_context.streaming and not await replay_patched(ctx, _STREAMED_JUDGING_PATCH):
+            # A durable run recorded while streamed responses were accepted as is replays that way.
+            self._chain.rejected_responses.pop()
+            self._chain.warn_if_streamed_responses_unjudged()
             return response
         # The core records a rejected response's tokens and cost before the next attempt, so a
         # rejected generation is still paid for in `RunUsage` even though it never enters history,
@@ -624,7 +643,9 @@ def _fallen_back_to(messages: Sequence[ModelMessage]) -> str | None:
 
     That's the `model_id` of the latest responses, as long as one of them was reached by falling back, as the
     attempts that failed before it record. Answers from a model chosen for its run, like with `run(model=...)`, with
-    no attempt failing before them, don't make the conversation stick to it.
+    no attempt failing before them, don't make the conversation stick to it. Neither does an answer from a model that
+    failed and then answered on a retry of its own, which `RetryOnModelErrors` records as a `'retry'` attempt: the
+    conversation never moved on to another model, so there is nothing to stick to.
     """
     model_id: str | None = None
     for message in reversed(messages):
@@ -634,7 +655,7 @@ def _fallen_back_to(messages: Sequence[ModelMessage]) -> str | None:
             model_id = message.model_id
         if message.model_id is None or message.model_id != model_id:
             return None
-        if message.failed_attempts:
+        if any(attempt.kind == 'fallback' for attempt in message.failed_attempts or []):
             return model_id
     return None
 

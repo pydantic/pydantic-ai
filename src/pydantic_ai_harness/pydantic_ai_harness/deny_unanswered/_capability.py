@@ -2,16 +2,16 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Sequence
+from dataclasses import dataclass, field
 
+from pydantic_ai._utils import replace_no_init
 from pydantic_ai.capabilities import (
     AbstractCapability,
     CapabilityOrdering,
     DurableTraits,
     HandleDeferredToolCalls,
-    WrapperCapability,
 )
-from pydantic_ai.exceptions import UserError
 from pydantic_ai.tools import (
     AgentDepsT,
     DeferredToolApprovalResult,
@@ -20,12 +20,14 @@ from pydantic_ai.tools import (
     RunContext,
     ToolDenied,
 )
+from pydantic_ai_harness._run_capability import find_capabilities
 from pydantic_ai_harness.ask_user._toolset import OWNER_METADATA_KEY
 
 __all__ = ['DEFAULT_MESSAGE', 'DEFAULT_QUESTION_MESSAGE', 'DenyUnanswered']
 
 DEFAULT_MESSAGE = 'No one was available to approve it, so it did not run.'
 DEFAULT_QUESTION_MESSAGE = 'No one is available to answer in this run; continue without the answer.'
+_ANSWERED_BY = 'deny_unanswered'
 
 
 @dataclass(kw_only=True)
@@ -37,8 +39,11 @@ class DenyUnanswered(AbstractCapability[AgentDepsT]):
     so the run finishes instead of pausing on `DeferredToolRequests`. Any other deferred call
     stays deferred for its own handler. Without this capability nothing changes.
 
-    Emits nothing into telemetry.
+    Marks each result it gives with `answered_by='deny_unanswered'`, and records a
+    `deny_unanswered answered deferred calls` decision naming the calls it denied and answered.
     """
+
+    telemetry_namespace = 'deny_unanswered'
 
     # It contributes no toolsets or durable operations and its handler is deterministic, so `SubAgents` and
     # `DynamicWorkflow` can add it to a child run under durable execution.
@@ -50,6 +55,33 @@ class DenyUnanswered(AbstractCapability[AgentDepsT]):
 
     question_message: str = DEFAULT_QUESTION_MESSAGE
     """The tool result for an unanswered `AskUser` question."""
+
+    id: str | None = field(default='deny_unanswered', kw_only=True)
+    """Fixed, so two `DenyUnanswered` on one agent combine into one and a run-level instance replaces the agent's.
+
+    The first to run already denies every call it can, so a second could only repeat it. Pass a distinct `id` to keep
+    them apart.
+    """
+
+    @classmethod
+    def combine(cls, capabilities: Sequence[AbstractCapability[AgentDepsT]]) -> AbstractCapability[AgentDepsT]:
+        """Combine `DenyUnanswered` sharing an id: the later custom `message` and `question_message` win.
+
+        A custom message survives a later plain `DenyUnanswered()`, falling back to the default only when no instance
+        changed it. The merge's other state, such as the lowest authority ceiling, is kept.
+        """
+        merged = super().combine(capabilities)
+        assert isinstance(merged, DenyUnanswered)
+        denies = [capability for capability in capabilities if isinstance(capability, DenyUnanswered)]
+        messages = [deny.message for deny in denies if deny.message != DEFAULT_MESSAGE]
+        question_messages = [
+            deny.question_message for deny in denies if deny.question_message != DEFAULT_QUESTION_MESSAGE
+        ]
+        return replace_no_init(
+            merged,
+            message=messages[-1] if messages else DEFAULT_MESSAGE,
+            question_message=question_messages[-1] if question_messages else DEFAULT_QUESTION_MESSAGE,
+        )
 
     def get_ordering(self) -> CapabilityOrdering:
         """After every handler that may ask the user, including any `HandleDeferredToolCalls` subclass."""
@@ -70,23 +102,20 @@ class DenyUnanswered(AbstractCapability[AgentDepsT]):
         ]
         if not approvals and not questions:
             return None
+        ctx.instrumentation.record_decision(
+            'deny_unanswered answered deferred calls',
+            attributes={
+                'pydantic_ai.deny_unanswered.denied_tool_call_ids': list(approvals),
+                'pydantic_ai.deny_unanswered.answered_tool_call_ids': questions,
+            },
+        )
         return DeferredToolResults(
-            approvals=approvals, calls={tool_call_id: self.question_message for tool_call_id in questions}
+            approvals=approvals,
+            calls={tool_call_id: self.question_message for tool_call_id in questions},
+            answered_by=dict.fromkeys([*approvals, *questions], _ANSWERED_BY),
         )
 
 
 def find_deny_unanswered(ctx: RunContext[AgentDepsT]) -> DenyUnanswered[AgentDepsT] | None:
     """Return the run's `DenyUnanswered`, unwrapped from any `WrapperCapability` chain so a child gets the inner one."""
-    try:
-        capabilities = ctx.capabilities
-    except UserError:
-        # A durable-run context does not carry capabilities across the engine
-        # boundary, so there is nothing to forward inside a durable unit.
-        return None
-    candidate: AbstractCapability[AgentDepsT] | None
-    for candidate in capabilities.values():
-        while candidate is not None:
-            if isinstance(candidate, DenyUnanswered):
-                return candidate
-            candidate = candidate.wrapped if isinstance(candidate, WrapperCapability) else None
-    return None
+    return next(iter(find_capabilities(ctx, DenyUnanswered)), None)

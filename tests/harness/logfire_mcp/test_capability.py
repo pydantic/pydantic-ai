@@ -32,7 +32,7 @@ with try_import() as anthropic_available:
     from pydantic_ai.models.anthropic import AnthropicModel
     from pydantic_ai.providers.anthropic import AnthropicProvider
 
-    from ...models.test_anthropic import MockAnthropic, completion_message, get_mock_chat_completion_kwargs
+    from ...models.mock_anthropic import MockAnthropic, completion_message, get_mock_chat_completion_kwargs
 
 from .._mcp_server import NOT_READ_ONLY, READ_ONLY, MCPServer
 

@@ -7,34 +7,31 @@ stand-in in responses. Proven live with a dummy token: Basic with the stand-in g
 basic-auth check, a wrong password 401.
 """
 
-import uuid
-from dataclasses import dataclass, field
-from importlib.util import find_spec
+from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING
-from weakref import WeakKeyDictionary
 
-import anyio
 from anyio import to_thread
 
 from pydantic_ai.workspaces import WorkspaceRef
 from pydantic_ai_pax.builtin_plugins.sandbox.providers.base import (
+    FORMER_SECRET_PREFIX,
     GITHUB_HOSTS,
     SANDBOX_ENV,
+    SECRET_PREFIX,
+    ClientProvider,
     GitHubCredential,
+    check_extra_or_key,
+    github_secret_name,
     saved_key,
+    verify_github_stand_in,
 )
 from pydantic_ai_pax.builtin_plugins.sandbox.seed import SandboxBackend
-from pydantic_ai_pax.cli.install import install_hint
 
 if TYPE_CHECKING:
     import daytona
 
 KEY_NAME = 'DAYTONA_API_KEY'
-
-SECRET_PREFIX = 'PAX_GITHUB_'
-"""The start of the name of each GitHub secret Pax makes."""
-FORMER_SECRET_PREFIX = 'CLAI_GITHUB_'
-"""`SECRET_PREFIX` of secrets made before the `pax` name."""
 
 SECRET_LABEL = 'pax-github-secret'
 """The sandbox label naming its GitHub secret, so `delete` deletes the secret too."""
@@ -49,7 +46,7 @@ DESKTOP_LINK_SECONDS = 60 * 60
 
 
 @dataclass(frozen=True)
-class DaytonaProvider:
+class DaytonaProvider(ClientProvider['daytona.AsyncDaytona']):
     """[Daytona](https://www.daytona.io) sandboxes, with the key from `/keys` or the `DAYTONA_API_KEY` environment variable."""
 
     name: str = 'daytona'
@@ -58,29 +55,24 @@ class DaytonaProvider:
     token_in_sandbox: bool = False
     desktop_at_create: bool = False
     desktop_link_seconds: int | None = DESKTOP_LINK_SECONDS
-    _clients: 'WeakKeyDictionary[SandboxBackend, daytona.AsyncDaytona]' = field(
-        default_factory=WeakKeyDictionary['SandboxBackend', 'daytona.AsyncDaytona'],
-        init=False,
-        compare=False,
-        repr=False,
-    )
-    """The client made for each backend: `DaytonaSandboxBackend` leaves a client it was given open, so `close` closes it."""
 
     def missing(self, *, desktop: bool = False) -> str | None:
         del desktop
-        if find_spec('daytona') is None:
-            return f'Daytona support is not installed. Install Pax with it: {install_hint("daytona")}.'
-        if saved_key(KEY_NAME) is None:
-            return (
-                f'Add your Daytona API key in /keys as {KEY_NAME}. Make one at https://app.daytona.io/dashboard/keys.'
-            )
-        return None
+        return check_extra_or_key(
+            title=self.title,
+            extra='daytona',
+            add_keys=f'Add your Daytona API key in /keys as {KEY_NAME}. Make one at https://app.daytona.io/dashboard/keys.',
+            keys=[KEY_NAME],
+        )
 
     def _client(self) -> 'daytona.AsyncDaytona':
         import daytona
 
         # The constructor reads `.env` and `.env.local` in the working folder, so async callers run it in a thread.
         return daytona.AsyncDaytona(daytona.DaytonaConfig(api_key=saved_key(KEY_NAME)))
+
+    async def _aclose(self, client: 'daytona.AsyncDaytona') -> None:
+        await client.close()
 
     async def create(
         self, *, github: GitHubCredential | None, desktop: bool = False
@@ -96,9 +88,7 @@ class DaytonaProvider:
             if github is not None:
                 # Daytona refuses a sandbox naming a secret that does not exist yet, so the secret comes first.
                 secret = await client.secret.create(
-                    daytona.CreateSecretParams(
-                        name=f'{SECRET_PREFIX}{uuid.uuid4().hex.upper()}', value=github.token, hosts=list(GITHUB_HOSTS)
-                    )
+                    daytona.CreateSecretParams(name=github_secret_name(), value=github.token, hosts=list(GITHUB_HOSTS))
                 )
             backend = DaytonaSandboxBackend(
                 client=client,
@@ -109,28 +99,17 @@ class DaytonaProvider:
             )
             sandbox = await backend.get_sandbox()
             if github is not None and secret is not None:
-                stand_in = (await backend.run(['printenv', 'GH_TOKEN'])).stdout.strip()
-                if not stand_in or stand_in == github.token:
-                    # The token would sit in every command's environment.
-                    raise RuntimeError('Daytona did not give the sandbox a stand-in for the GitHub token')
+                await verify_github_stand_in(backend, variable='GH_TOKEN', github=github, title=self.title)
                 # The label finds the secret while the sandbox exists; the description, once Daytona deleted it.
                 await client.secret.update(secret.id, daytona.UpdateSecretParams(description=sandbox.id))
                 # `set_labels` replaces them all, so the harness's own label is kept.
                 await sandbox.set_labels({**sandbox.labels, SECRET_LABEL: secret.id})
         except BaseException:
-            with anyio.CancelScope(shield=True):
-                # The secret, which holds the token, first, so it goes even if deleting the sandbox fails.
-                try:
-                    if secret is not None:
-                        await _delete_secret(client, secret.id)
-                finally:
-                    try:
-                        if backend is not None and backend.ref is not None:
-                            await self._destroy(client, backend.ref)
-                    finally:
-                        await client.close()
+            await self._rollback(
+                client, backend, delete_secret=None if secret is None else partial(_delete_secret, client, secret.id)
+            )
             raise
-        self._clients[backend] = client
+        self._track(backend, client)
         return WorkspaceRef(provider=self.name, id=sandbox.id), backend
 
     def reopen(self, ref: WorkspaceRef, *, desktop: bool = False) -> SandboxBackend:
@@ -142,7 +121,7 @@ class DaytonaProvider:
         backend = DaytonaSandboxBackend(
             client=client, ref=ref, working_dir=self.working_dir, env=SANDBOX_ENV, desktop=desktop
         )
-        self._clients[backend] = client
+        self._track(backend, client)
         return backend
 
     async def desktop_url(self, backend: SandboxBackend) -> str | None:
@@ -159,15 +138,10 @@ class DaytonaProvider:
         signed = await sandbox.create_signed_preview_url(DESKTOP_PORT, expires_in_seconds=self.desktop_link_seconds)
         return f'{signed.url.rstrip("/")}/vnc.html?autoconnect=1'
 
-    async def close(self, backend: SandboxBackend) -> None:
-        if (client := self._clients.pop(backend, None)) is not None:
-            await client.close()
-
     async def delete(self, ref: WorkspaceRef) -> None:
         import daytona
 
-        client = await to_thread.run_sync(self._client)
-        try:
+        async with self._open_client() as client:
             try:
                 labels = (await client.get(ref.id)).labels
                 secret = labels.get(SECRET_LABEL, labels.get(FORMER_SECRET_LABEL))
@@ -178,8 +152,6 @@ class DaytonaProvider:
             if secret is not None:
                 await _delete_secret(client, secret)
             await self._destroy(client, ref)
-        finally:
-            await client.close()
 
     async def _destroy(self, client: 'daytona.AsyncDaytona', ref: WorkspaceRef) -> None:
         from pydantic_ai_harness.daytona_sandbox import DaytonaSandbox

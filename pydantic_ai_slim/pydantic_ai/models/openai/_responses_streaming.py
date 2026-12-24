@@ -44,6 +44,7 @@ from ._computer import block_computer_calls, map_computer_call
 from ._errors import map_api_errors, response_error, response_error_type
 from ._model_names import OpenAIModelName
 from ._native_tools import (
+    image_generation_media_type,
     map_code_interpreter_tool_call,
     map_file_search_tool_call,
     map_image_generation_tool_call,
@@ -158,6 +159,14 @@ class OpenAIResponsesStreamedResponse(StreamedResponse):
         if response.background:
             self.provider_details = {**(self.provider_details or {}), 'background': True}
 
+    def _track_background_completion(self, response: responses.Response) -> None:
+        """Record when a background job completed, as the non-streamed path does, for replay age."""
+        if response.background and response.completed_at:
+            self.provider_details = {
+                **(self.provider_details or {}),
+                'completed_at': number_to_datetime(response.completed_at),
+            }
+
     def _handle_terminal_response(self, response: responses.Response) -> None:
         """Take what the complete response that ends the stream reports as `_process_response` does."""
         self._status = response.status
@@ -169,20 +178,9 @@ class OpenAIResponsesStreamedResponse(StreamedResponse):
                 **(self.provider_details or {}),
                 'timestamp': number_to_datetime(response.created_at),
             }
-        # Only terminal events report the tier that served the request; earlier ones echo the requested tier.
-        if service_tier := response.service_tier:
-            self.provider_details = {**(self.provider_details or {}), 'service_tier': service_tier}
-        # Likewise, earlier events can report prompt cache diagnostics as `unavailable` before the comparison has finished.
-        if (diagnostics := response.prompt_cache_diagnostics) is not None:
-            self.provider_details = {
-                **(self.provider_details or {}),
-                'prompt_cache_diagnostics': diagnostics.model_dump(mode='json'),
-            }
-        if response.input_transformations:
-            self.provider_details = {
-                **(self.provider_details or {}),
-                'input_transformations': report_input_transformations(response.input_transformations),
-            }
+        self._track_background_completion(response)
+        if terminal_details := _terminal_provider_details(response):
+            self.provider_details = {**(self.provider_details or {}), **terminal_details}
         if (store := echoed_store(response, self._model_settings)) is not None:
             self.provider_details = {**(self.provider_details or {}), 'store': store}
         # Merged last so built-in provider details win on collisions, as in `_process_response`; those set later in
@@ -378,12 +376,6 @@ class OpenAIResponsesStreamedResponse(StreamedResponse):
                 }
                 self.finish_reason = RESPONSES_FINISH_REASON_MAP.get(raw_finish_reason)
 
-        if chunk.response.moderation:
-            self.provider_details = {
-                **(self.provider_details or {}),
-                'moderation': chunk.response.moderation.model_dump(),
-            }
-
     def _map_created(self, chunk: responses.ResponseCreatedEvent) -> None:
         self._set_state(chunk.response.status)
         # OpenAI sends `in_progress` here, so a stream that ends before its final event doesn't count as completed.
@@ -507,6 +499,14 @@ class OpenAIResponsesStreamedResponse(StreamedResponse):
             case responses.ResponseComputerToolCall() | responses.ResponseReasoningItem():
                 # A computer call's actions all arrive in its `done` event, so it is mapped there.
                 pass
+            case (
+                responses.ResponseReasoningDeadline()
+                | responses.ResponseCurrentTimeReminder()
+                | responses.ResponseClockCall()
+                | responses.ResponseClockCallOutput()
+            ):
+                # The persistent reasoning timing items are mapped from their `done` event, by `timing_part`.
+                pass
             case responses.ResponseOutputMessage():
                 if item.phase is not None:
                     self._phase_by_item[item.id] = item.phase
@@ -534,9 +534,9 @@ class OpenAIResponsesStreamedResponse(StreamedResponse):
                     vendor_part_id=item.id,
                     part=map_compaction_item(item, self.provider_name),
                 )
-            case _:  # pragma: no cover
+            case _:
                 warnings.warn(
-                    f'Handling of this item type is not yet implemented. Please report on our GitHub: {chunk}',
+                    f'Handling of this item type is not yet implemented. Please report on our GitHub: {item.type}',
                     UserWarning,
                 )
 
@@ -822,13 +822,11 @@ class OpenAIResponsesStreamedResponse(StreamedResponse):
         )
 
     def _map_partial_image(self, chunk: responses.ResponseImageGenCallPartialImageEvent) -> ModelResponseStreamEvent:
-        # Not present on the type, but present on the actual object.
-        # See https://github.com/openai/openai-python/issues/2649
-        output_format = getattr(chunk, 'output_format', 'png')
+        image_data = base64.b64decode(chunk.partial_image_b64)
         file_part = FilePart(
             content=BinaryImage(
-                data=base64.b64decode(chunk.partial_image_b64),
-                media_type=f'image/{output_format}',
+                data=image_data,
+                media_type=image_generation_media_type(chunk.output_format, image_data),
             ),
             id=chunk.item_id,
         )
@@ -954,6 +952,23 @@ class OpenAIResponsesStreamedResponse(StreamedResponse):
     def timestamp(self) -> datetime:
         """Get the timestamp of the response."""
         return self._timestamp
+
+
+def _terminal_provider_details(response: responses.Response) -> dict[str, Any]:
+    """The provider details only the response that ends a stream reports reliably, read as `_process_response` does."""
+    details: dict[str, Any] = {}
+    # Only terminal events report the tier that served the request; earlier ones echo the requested tier.
+    if service_tier := response.service_tier:
+        details['service_tier'] = service_tier
+    # OpenAI reports moderation results on whichever terminal event ends the stream, `incomplete` included.
+    if response.moderation:
+        details['moderation'] = response.moderation.model_dump()
+    # Earlier events can report prompt cache diagnostics as `unavailable` before the comparison has finished.
+    if (diagnostics := response.prompt_cache_diagnostics) is not None:
+        details['prompt_cache_diagnostics'] = diagnostics.model_dump(mode='json')
+    if response.input_transformations:
+        details['input_transformations'] = report_input_transformations(response.input_transformations)
+    return details
 
 
 def make_raw_content_updater(delta: str, entry: int) -> Callable[[dict[str, Any] | None], dict[str, Any]]:

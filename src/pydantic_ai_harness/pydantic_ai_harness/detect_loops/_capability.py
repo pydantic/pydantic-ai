@@ -7,17 +7,18 @@ import inspect
 import json
 import re
 from collections import Counter
-from collections.abc import AsyncIterable, Awaitable, Callable, Sequence
+from collections.abc import AsyncIterable, Awaitable, Callable, Collection, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from hashlib import sha256
 from itertools import takewhile
-from typing import TYPE_CHECKING, Literal, TypeAlias
+from typing import TYPE_CHECKING, ClassVar, Literal, TypeAlias
 
 import anyio
+from opentelemetry.util.types import AttributeValue
 
 from pydantic_ai._utils import ScopedTask
-from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, WrapModelRequestHandler
+from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, CapabilityState, WrapModelRequestHandler
 from pydantic_ai.exceptions import AgentRunError, ModelRetry
 from pydantic_ai.messages import (
     AgentStreamEvent,
@@ -89,6 +90,9 @@ _IN_RESPONSE_PATTERNS: dict[StreamChannel, LoopPattern] = {
 }
 
 _UNSAFE_NAME_CHARACTERS = re.compile(r'[^A-Za-z0-9_]')
+
+_UNOFFERED_TOOL = "a tool this run doesn't offer"
+"""How a nudge refers to a tool the run never offered, since the name is the model's own output."""
 
 _CHANGE_APPROACH = 'Change your approach, or explain what is blocking you.'
 
@@ -163,8 +167,8 @@ class LoopNudgePart(InstructionCapabilityPart, namespace='detect_loops', name='n
     """Which kind of loop it is. Never sent to the model."""
 
     tool_names: tuple[str, ...] = ()
-    """The real names of the tools involved, which the message spells with only letters, digits and `_`. Never
-    sent to the model."""
+    """The real names of the tools involved. The message names only the ones the run offered, spelled with only
+    letters, digits and `_`. Never sent to the model."""
 
 
 LoopHandler: TypeAlias = Callable[[RunContext[AgentDepsT], DetectedLoop], Awaitable[None] | None]
@@ -193,6 +197,27 @@ class _Step:
     calls: tuple[_Call, ...]
     text: str | None
     """The normalized text of a response without tool calls, or `None`."""
+
+
+@dataclass
+class _Record:
+    """What a run's model responses did, and how much of it reported loops used up."""
+
+    steps: list[_Step] = field(default_factory=list[_Step])
+    """What each of the run's model responses did, in order."""
+
+    results_pending: bool = False
+    """Whether the last recorded response's results are still to be read."""
+
+    counted_steps: int = 0
+    """How many of `steps` a reported loop already used up."""
+
+    offered_tool_names: set[str] = field(default_factory=set[str])
+    """Tool names offered by any model request in the run."""
+
+    reported_in_stream: bool = False
+    """Whether a loop was reported in the response being streamed, which then went on, so the response
+    `after_model_request` records next isn't counted again across responses."""
 
 
 @dataclass
@@ -280,6 +305,8 @@ class DetectLoops(AbstractCapability[AgentDepsT]):
     was recorded.
     """
 
+    telemetry_namespace = 'detect_loops'
+
     window: int = 10
     """How many of the most recent tool calls the call-based checks look at."""
 
@@ -328,21 +355,17 @@ class DetectLoops(AbstractCapability[AgentDepsT]):
       request again.
     """
 
-    _steps: list[_Step] = field(default_factory=list[_Step], init=False, repr=False, compare=False)
-    """What each of this run's model responses did, in order."""
-
-    _results_pending: bool = field(default=False, init=False, repr=False, compare=False)
-    """Whether the last recorded response's results are still to be read."""
-
-    _counted_steps: int = field(default=0, init=False, repr=False, compare=False)
-    """How many of `_steps` a reported loop already used up."""
+    # Only hooks read and change it, in the run's own code, which a durable engine replays, so the default
+    # `tool_access='refuse'` keeps it out of every durable unit's payload.
+    _record: ClassVar[CapabilityState[_Record]] = CapabilityState(_Record)
 
     _streaming: _ResponseCheck | None = field(default=None, init=False, repr=False, compare=False)
-    """The checks on the response being streamed, while one is."""
+    """The checks on the response being streamed, while one is, on the instance `for_run` creates for the run.
 
-    _reported_in_stream: bool = field(default=False, init=False, repr=False, compare=False)
-    """Whether a loop was reported in the response being streamed, which then went on, so the response
-    `after_model_request` records next isn't counted again across responses."""
+    Not capability state: `wrap_run_event_stream` reads and changes it, and under durable execution that hook runs in
+    the model request's durable unit, which can't read capability state. It holds nothing there: a durable run's
+    responses are checked whole, in workflow code.
+    """
 
     def __post_init__(self) -> None:
         if self.window < 2:
@@ -379,7 +402,11 @@ class DetectLoops(AbstractCapability[AgentDepsT]):
         return CapabilityOrdering(position='outermost')
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> DetectLoops[AgentDepsT]:
-        """Return a fresh instance, so runs don't share what they recorded."""
+        """Return a fresh instance, so runs don't share the response being streamed.
+
+        It also keeps a record for each registration of an instance registered more than once: what a run recorded is
+        per-run capability state, kept for each `for_run` copy apart from the others.
+        """
         return replace(self)
 
     async def after_model_request(
@@ -391,22 +418,25 @@ class DetectLoops(AbstractCapability[AgentDepsT]):
             for tool_name, tool_call_id, fingerprint in _call_keys(response)
         )
         text = None if calls else ' '.join((response.text or '').split()).lower() or None
-        self._steps.append(_Step(timestamp=response.timestamp, calls=calls, text=text))
-        self._results_pending = True
-        if self._reported_in_stream:
-            self._counted_steps = len(self._steps)
+        record = self._record(ctx)
+        record.steps.append(_Step(timestamp=response.timestamp, calls=calls, text=text))
+        record.results_pending = True
+        if record.reported_in_stream:
+            record.counted_steps = len(record.steps)
         return response
 
     async def before_model_request(
         self, ctx: RunContext[AgentDepsT], request_context: ModelRequestContext
     ) -> ModelRequestContext:
         """Record the results of the previous response's tool calls, then act on the first loop found."""
-        if self._results_pending:
-            _record_results(self._steps[-1], request_context.messages)
-            self._results_pending = False
-        loop = self._detect(self._steps[self._counted_steps :])
+        record = self._record(ctx)
+        record.offered_tool_names.update(ctx.tools)
+        if record.results_pending:
+            _record_results(record.steps[-1], request_context.messages)
+            record.results_pending = False
+        loop = self._detect(record.steps[record.counted_steps :], record.offered_tool_names)
         if loop is not None:
-            self._counted_steps = len(self._steps)
+            record.counted_steps = len(record.steps)
             await self._act(ctx, loop)
         return request_context
 
@@ -445,12 +475,13 @@ class DetectLoops(AbstractCapability[AgentDepsT]):
                 response = await self._watch_stream(ctx, check, request_context, handler)
             finally:
                 self._streaming = None
-                self._reported_in_stream = False
+                self._record(ctx).reported_in_stream = False
         else:
             response = await handler(request_context)
         if not check.streamed and (loops := await self._whole_response_loops(ctx, check, response)):
             # `after_model_request` already recorded the response; it isn't counted again across responses.
-            self._counted_steps = len(self._steps)
+            record = self._record(ctx)
+            record.counted_steps = len(record.steps)
             for loop in loops:
                 await self._act(ctx, loop, in_response=True)
         return response
@@ -485,7 +516,7 @@ class DetectLoops(AbstractCapability[AgentDepsT]):
                     errors.append(error)
                     stop.cancel()
                     return
-                self._reported_in_stream = True
+                self._record(ctx).reported_in_stream = True
                 check.release(stopped=False)
 
         response: ModelResponse | None = None
@@ -590,6 +621,7 @@ class DetectLoops(AbstractCapability[AgentDepsT]):
         count = check.calls[fingerprint]
         if count >= threshold:
             check.calls[fingerprint] = 0
+            tool = _tool_reference(part.tool_name, self._record(ctx).offered_tool_names)
             loops.append(
                 DetectedLoop(
                     pattern='repeated_parallel_call',
@@ -598,8 +630,8 @@ class DetectLoops(AbstractCapability[AgentDepsT]):
                     window=check.call_count,
                     fingerprints=(fingerprint,),
                     message=(
-                        f'You called `{_model_facing(part.tool_name)}` with the same arguments {count} times in one '
-                        f'response, which is not making progress. {_CHANGE_APPROACH}'
+                        f'You called {tool} with the same arguments {count} times '
+                        f'in one response, which is not making progress. {_CHANGE_APPROACH}'
                     ),
                 )
             )
@@ -621,18 +653,21 @@ class DetectLoops(AbstractCapability[AgentDepsT]):
             return None
         # The passages that formed the loop are not counted again.
         part.text = ''
-        return _in_part_loop(part, repetition, window=len(sample.text))
+        offered = self._record(ctx).offered_tool_names
+        tool = None if part.tool_name is None else _tool_reference(part.tool_name, offered)
+        return _in_part_loop(part, repetition, tool=tool, window=len(sample.text))
 
-    def _detect(self, steps: Sequence[_Step]) -> DetectedLoop | None:
+    def _detect(self, steps: Sequence[_Step], offered: Collection[str]) -> DetectedLoop | None:
+        """The first loop across `steps`, naming only the tools in `offered`, the ones the run offered."""
         recent = [call for step in steps for call in step.calls][-self.window :]
         return (
-            self._repeated_result(recent)
-            or self._alternating_calls(recent)
-            or self._repeated_call(recent)
+            self._repeated_result(recent, offered)
+            or self._alternating_calls(recent, offered)
+            or self._repeated_call(recent, offered)
             or self._repeated_text(steps)
         )
 
-    def _repeated_result(self, recent: Sequence[_Call]) -> DetectedLoop | None:
+    def _repeated_result(self, recent: Sequence[_Call], offered: Collection[str]) -> DetectedLoop | None:
         threshold = self.repeated_result_threshold
         if threshold is None:
             return None
@@ -651,14 +686,14 @@ class DetectLoops(AbstractCapability[AgentDepsT]):
                     window=len(recent),
                     fingerprints=(call.fingerprint,),
                     message=(
-                        f'Your last {streak} calls to `{_model_facing(call.tool_name)}` used the same arguments '
-                        f'and returned the same result, so calling it again will not change the outcome. '
+                        f'Your last {streak} calls to {_tool_reference(call.tool_name, offered)} used the same '
+                        f'arguments and returned the same result, so calling it again will not change the outcome. '
                         f'{_CHANGE_APPROACH}'
                     ),
                 )
         return None
 
-    def _alternating_calls(self, recent: Sequence[_Call]) -> DetectedLoop | None:
+    def _alternating_calls(self, recent: Sequence[_Call], offered: Collection[str]) -> DetectedLoop | None:
         cycles = self.alternating_calls_threshold
         if cycles is None or len(recent) < cycles * 2:
             return None
@@ -669,12 +704,13 @@ class DetectLoops(AbstractCapability[AgentDepsT]):
             call.fingerprint != expected[index % 2] for index, call in enumerate(tail)
         ):
             return None
-        first_name, second_name = _model_facing(first.tool_name), _model_facing(second.tool_name)
-        calls = (
-            f'alternated between two calls to `{first_name}` with different arguments'
-            if first_name == second_name
-            else f'alternated between the same calls to `{first_name}` and `{second_name}`'
-        )
+        first_name, second_name = _tool_reference(first.tool_name, offered), _tool_reference(second.tool_name, offered)
+        if first_name == second_name == _UNOFFERED_TOOL and first.tool_name != second.tool_name:
+            calls = "alternated between the same calls to two tools this run doesn't offer"
+        elif first_name == second_name:
+            calls = f'alternated between two calls to {first_name} with different arguments'
+        else:
+            calls = f'alternated between the same calls to {first_name} and {second_name}'
         return DetectedLoop(
             pattern='alternating_calls',
             tool_names=(first.tool_name, second.tool_name),
@@ -684,7 +720,7 @@ class DetectLoops(AbstractCapability[AgentDepsT]):
             message=f'You have {calls} {cycles} times without making progress. {_CHANGE_APPROACH}',
         )
 
-    def _repeated_call(self, recent: Sequence[_Call]) -> DetectedLoop | None:
+    def _repeated_call(self, recent: Sequence[_Call], offered: Collection[str]) -> DetectedLoop | None:
         threshold = self.repeated_call_threshold
         if threshold is None or not recent:
             return None
@@ -699,8 +735,8 @@ class DetectLoops(AbstractCapability[AgentDepsT]):
             window=len(recent),
             fingerprints=(fingerprint,),
             message=(
-                f'You have called `{_model_facing(tool_name)}` with the same arguments {count} times in your last '
-                f'{len(recent)} tool calls, which is not making progress. {_CHANGE_APPROACH}'
+                f'You have called {_tool_reference(tool_name, offered)} with the same arguments {count} times in your '
+                f'last {len(recent)} tool calls, which is not making progress. {_CHANGE_APPROACH}'
             ),
         )
 
@@ -741,7 +777,7 @@ class DetectLoops(AbstractCapability[AgentDepsT]):
             raise LoopDetectedError(loop)
         else:
             nudge = LoopNudgePart(
-                # The capability's own wording, with tool names reduced to letters, digits and `_`.
+                # The capability's own wording, naming only offered tools, reduced to letters, digits and `_`.
                 content=OperatorText(loop.message),
                 source=OperatorSource(),
                 pattern=loop.pattern,
@@ -757,30 +793,39 @@ class DetectLoops(AbstractCapability[AgentDepsT]):
 
     def _trace(self, ctx: RunContext[AgentDepsT], loop: DetectedLoop) -> None:
         action = self.action
-        attributes: dict[str, str | int | tuple[str, ...]] = {
-            'detect_loops.pattern': loop.pattern,
-            'detect_loops.action': action if isinstance(action, str) else 'handler',
-            'detect_loops.count': loop.count,
-            'detect_loops.window': loop.window,
-            'detect_loops.tool_names': loop.tool_names,
+        # The names come from the model's tool calls, so one the run never offered is model output: the full
+        # list is content, and replaces the offered ones when content is recorded.
+        offered = tuple(name for name in loop.tool_names if name in self._record(ctx).offered_tool_names)
+        # Hashes of short arguments, such as a user id, can be reversed by trying candidate values.
+        content: dict[str, AttributeValue] = {
+            'pydantic_ai.detect_loops.tool_names': loop.tool_names,
+            'pydantic_ai.detect_loops.fingerprints': loop.fingerprints,
         }
-        if ctx.trace_include_content:
-            # Hashes of short arguments, such as a user id, can be reversed by trying candidate values.
-            attributes['detect_loops.fingerprints'] = loop.fingerprints
-            if loop.passage is not None:
-                attributes['detect_loops.passage'] = loop.passage
-        ctx.tracer.start_span('loop detected', attributes=attributes).end()
+        if loop.passage is not None:
+            content['pydantic_ai.detect_loops.passage'] = loop.passage
+        ctx.instrumentation.record_decision(
+            'loop detected',
+            attributes={
+                'pydantic_ai.detect_loops.pattern': loop.pattern,
+                'pydantic_ai.detect_loops.action': action if isinstance(action, str) else 'handler',
+                'pydantic_ai.detect_loops.count': loop.count,
+                'pydantic_ai.detect_loops.window': loop.window,
+                'pydantic_ai.detect_loops.tool_names': offered,
+            },
+            content=content,
+        )
 
 
-def _in_part_loop(part: _Part, repetition: Repetition, *, window: int) -> DetectedLoop:
+def _in_part_loop(part: _Part, repetition: Repetition, *, tool: str | None, window: int) -> DetectedLoop:
+    """The loop a repeating passage in `part` forms, with `tool` how the nudge refers to the part's tool."""
     count = repetition.count
     if part.channel == 'thinking':
         what = 'Your thinking'
     elif part.channel == 'text':
         what = 'Your response'
     else:
-        assert part.tool_name is not None
-        what = f'The arguments of your call to `{_model_facing(part.tool_name)}`'
+        assert tool is not None
+        what = f'The arguments of your call to {tool}'
     return DetectedLoop(
         pattern=_IN_RESPONSE_PATTERNS[part.channel],
         tool_names=() if part.tool_name is None else (part.tool_name,),
@@ -814,6 +859,13 @@ def _call_keys(response: ModelResponse) -> list[tuple[str, str, str]]:
 def _call_fingerprint(part: ToolCallPart) -> str:
     """A hash of a tool call's name and canonical arguments."""
     return _digest(_canonical([part.tool_name, part.args_as_dict()]))
+
+
+def _tool_reference(tool_name: str, offered: Collection[str]) -> str:
+    """How a nudge refers to a tool: by name if the run `offered` it, otherwise generically, as it's model output."""
+    if tool_name in offered:
+        return f'`{_model_facing(tool_name)}`'
+    return _UNOFFERED_TOOL
 
 
 def _record_results(step: _Step, messages: Sequence[ModelMessage]) -> None:

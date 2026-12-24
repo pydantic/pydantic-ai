@@ -1912,6 +1912,7 @@ async def test_openrouter_anthropic_system_message_moves_past_tool_results(allow
             ('system', 'Answer in French.'),
             ('assistant', 'Trouvé.'),
             ('user', 'Thanks.'),
+            ('system', 'The following tool(s) are no longer available: `lookup`'),
         ]
     )
 
@@ -3647,6 +3648,33 @@ async def test_eager_input_streaming_sent_to_openrouter(
     assert ('eager_input_streaming' in tool_param) is expected_eager_key
     if expected_eager_key:
         assert tool_param['eager_input_streaming'] is True
+
+
+@pytest.mark.parametrize(
+    'model_name,expected_eager_key',
+    [('~anthropic/claude-haiku-latest', True), ('~openai/gpt-sol-latest', False)],
+    ids=['anthropic-alias', 'non-anthropic-alias'],
+)
+async def test_eager_input_streaming_sent_for_latest_alias(
+    allow_model_requests: None, model_name: str, expected_eager_key: bool
+) -> None:
+    """A `~provider/...` latest alias gets `eager_input_streaming` as its provider's pinned ids do.
+
+    A mock: the request is what's checked, and OpenRouter answers an alias as it does the model it routes to.
+    """
+    mock_client = MockOpenAI.create_mock(_openrouter_completion('ok'))
+    model = OpenRouterModel(model_name, provider=OpenRouterProvider(openai_client=mock_client))
+    my_tool = ToolDefinition(name='get_weather', description='Get weather for a city')
+
+    await model_request(
+        model,
+        [ModelRequest(parts=[UserPromptPart(content='hello')])],
+        model_settings=AnthropicModelSettings(anthropic_eager_input_streaming=True),
+        model_request_parameters=ModelRequestParameters(function_tools=[my_tool], allow_text_output=True),
+    )
+
+    tool_param = get_mock_chat_completion_kwargs(mock_client)[0]['tools'][0]
+    assert ('eager_input_streaming' in tool_param) is expected_eager_key
 
 
 @pytest.mark.parametrize(

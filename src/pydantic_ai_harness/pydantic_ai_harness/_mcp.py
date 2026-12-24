@@ -35,15 +35,18 @@ def credential(auth: str | None, *, env: str | None, service: str) -> str:
     return auth
 
 
-def check_url(url: str, *, owner: str, secret: str) -> None:
-    """Require an `https://` `url`, warning for a plain `http://` one, since `secret` travels in a header."""
+def check_url(url: str, *, owner: str, secret: str, allow_http: bool = False) -> None:
+    """Require an `https://` `url`, since `secret` travels in a header; a plain `http://` one raises unless `allow_http`.
+
+    With `allow_http`, a plain `http://` URL warns instead.
+    """
     # The URL is left out of both messages, as it may carry credentials.
     try:
         parts = urlsplit(url)
         scheme, hostname = parts.scheme, parts.hostname
     except ValueError:
         scheme = hostname = None
-    if scheme not in ('https', 'http') or not hostname:
+    if scheme not in ('https', 'http') or (scheme == 'http' and not allow_http) or not hostname:
         raise UserError('`url` must be an `https://` URL. Pass `client` to connect another way.')
     if scheme == 'http':
         # Plain `http://` sends the secret unencrypted, even to a loopback host when an `HTTP_PROXY` is set.
@@ -95,10 +98,25 @@ def hosted_toolset(
     if client is not None:
         from pydantic_ai.mcp import MCPToolset
 
-        return MCPToolset(client, id=id, include_instructions=include_instructions)
+        return MCPToolset(own_session(client), id=id, include_instructions=include_instructions)
     if callable(auth):
         return per_run_connection(auth, connect, id=id, expects=expects)
     return connect(auth)
+
+
+def own_session(client: MCPToolsetClient) -> MCPToolsetClient:
+    """A fresh copy of a `fastmcp.Client` on an HTTP or in-memory transport, so each toolset opens its own session.
+
+    Toolsets sharing one `Client` share its session: once it drops, none can reconnect until all have exited.
+    A connected client, or one on a transport that keeps one connection for all its clients (stdio), is kept.
+    """
+    from fastmcp import Client
+    from fastmcp.client.transports import FastMCPTransport, SSETransport, StreamableHttpTransport
+
+    per_session = (StreamableHttpTransport, SSETransport, FastMCPTransport)
+    if isinstance(client, Client) and isinstance(client.transport, per_session) and not client.is_connected():
+        return client.new()
+    return client
 
 
 def prefixed_toolset(toolset: AbstractToolset[AgentDepsT], prefix: str | None) -> AbstractToolset[AgentDepsT]:

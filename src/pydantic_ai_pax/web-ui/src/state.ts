@@ -54,7 +54,7 @@ export interface Chat {
   queue: QueuedItem[]
 }
 
-export const initialChat: Chat = {
+const initialChat: Chat = {
   session: null,
   entries: [],
   running: false,
@@ -182,7 +182,7 @@ function update(entries: Entry[], id: string, change: (item: Item) => Item): Ent
 }
 
 /** Apply one message to a transcript's entries, the session's or a delegated task's. */
-export function applyItem(entries: Entry[], message: ItemMessage): Entry[] {
+function applyItem(entries: Entry[], message: ItemMessage): Entry[] {
   if (message.type === 'item') return [...entries, message.item]
   const change = (edit: (item: Item) => Item) => update(entries, message.id, edit)
   switch (message.type) {
@@ -214,6 +214,10 @@ export function applyItem(entries: Entry[], message: ItemMessage): Entry[] {
       return change((item) => ({ ...item, exit_code: message.exit_code }))
     case 'diff':
       return change((item) => ({ ...item, diffs: [...item.diffs, message.diff] }))
+    case 'compaction_done':
+      return change((item) => ({ ...item, name: message.name, text: message.text, state: 'done' }))
+    case 'compaction_skipped':
+      return entries.filter((entry) => entry.id !== message.id)
   }
 }
 
@@ -242,7 +246,7 @@ function taskChanged(chat: Chat, task: TaskEntry): Chat {
  * Apply one message about a conversation; every change makes new objects, so memoized rows re-render only when theirs
  * changed.
  */
-export function reduceChat(chat: Chat, message: SessionMessage): Chat {
+function reduceChat(chat: Chat, message: SessionMessage): Chat {
   switch (message.type) {
     case 'item':
     case 'text_delta':
@@ -255,6 +259,8 @@ export function reduceChat(chat: Chat, message: SessionMessage): Chat {
     case 'sub_call_done':
     case 'shell_done':
     case 'diff':
+    case 'compaction_done':
+    case 'compaction_skipped':
       return { ...chat, entries: applyItem(chat.entries, message) }
     case 'task':
       return taskChanged(chat, message.task)
@@ -272,15 +278,17 @@ export function reduceChat(chat: Chat, message: SessionMessage): Chat {
         entries: message.item ? [...chat.entries, message.item] : chat.entries,
       }
     case 'turn_ended': {
-      const entries = chat.entries.map((entry) =>
-        entry.kind === 'tool' && (entry.state === 'running' || entry.calls.some((call) => call.state === 'running'))
-          ? {
-              ...entry,
-              state: entry.state === 'running' ? ('interrupted' as const) : entry.state,
-              calls: entry.calls.map((call) => (call.state === 'running' ? { ...call, state: 'interrupted' as const } : call)),
-            }
-          : entry,
-      )
+      const entries = chat.entries
+        .filter((entry) => !(entry.kind === 'compaction' && entry.state === 'running'))
+        .map((entry) =>
+          entry.kind === 'tool' && (entry.state === 'running' || entry.calls.some((call) => call.state === 'running'))
+            ? {
+                ...entry,
+                state: entry.state === 'running' ? ('interrupted' as const) : entry.state,
+                calls: entry.calls.map((call) => (call.state === 'running' ? { ...call, state: 'interrupted' as const } : call)),
+              }
+            : entry,
+        )
       const summary: TurnSummary = {
         id: nextId('turn'),
         kind: 'turn',

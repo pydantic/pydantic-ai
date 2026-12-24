@@ -151,6 +151,12 @@ MAPS: dict[str, Case | Exempt] = {
         source='anthropic.types.beta.BetaStopReason',
         sdk_values=lambda: literal_values(BetaStopReason),
         map_items=lambda: anthropic_map.items(),
+        unlisted={
+            'schema_enforcement_failed': Exempt(
+                'Claude 5.6 structured outputs end with it; the SDK literal lists it from a later release, '
+                'and the map keys it by string so an earlier release maps it.'
+            )
+        },
         marks=requires(anthropic_available, 'anthropic'),
     ),
     'pydantic_ai.models.bedrock._FINISH_REASON_MAP': Case(
@@ -213,12 +219,6 @@ MAPS: dict[str, Case | Exempt] = {
             literal_values(IncompleteDetails.model_fields['reason'].annotation) | literal_values(ResponseStatus)
         ),
         map_items=lambda: RESPONSES_FINISH_REASON_MAP.items(),
-        unlisted={
-            'reasoning_deadline_exceeded': Exempt(
-                'Sent by the persistent reasoning beta, which openai-python does not type yet: '
-                'https://developers.openai.com/api/docs/guides/persistent-reasoning'
-            ),
-        },
         unmapped={
             'in_progress': _PENDING,
             'queued': _PENDING,

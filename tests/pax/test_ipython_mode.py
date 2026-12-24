@@ -14,7 +14,7 @@ from pydantic import TypeAdapter
 from rich.console import Console
 
 from pydantic_ai import Agent, AgentRunResultEvent, RunContext, Tool
-from pydantic_ai.capabilities import AbstractCapability, DynamicCapability, Hooks, LocalWorkspace
+from pydantic_ai.capabilities import AbstractCapability, DynamicCapability, Hooks, LocalWorkspace, PrefixTools
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     ModelMessage,
@@ -28,11 +28,18 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RunUsage
-from pydantic_ai.workspaces import LocalWorkspaceBackend, Workspace, WorkspaceBackend, WorkspaceRef
+from pydantic_ai.workspaces import (
+    LocalWorkspaceBackend,
+    ReadOnlyWorkspace,
+    UnavailableWorkspace,
+    Workspace,
+    WorkspaceBackend,
+    WorkspaceRef,
+)
 from pydantic_ai_harness.bubblewrap_sandbox import BubblewrapWorkspace
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.guardrails import ToolGuardrail
-from pydantic_ai_harness.permissions import Permissions
+from pydantic_ai_harness.permissions import PermissionRule, Permissions
 from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.config import PluginSettings, Settings, resolve_settings
 from pydantic_ai_pax.config.builtins import STOCK_PLUGINS
@@ -135,6 +142,23 @@ class _BubblewrapWorkspacePlugin(AbstractCapability[object]):
 
     def get_workspace(self, ctx: RunContext[object], *, ref: WorkspaceRef | None) -> Workspace:
         return BubblewrapWorkspace(Workspace(LocalWorkspaceBackend(self.root)))
+
+
+class _ReadOnlyBubblewrapPlugin(AbstractCapability[object]):
+    """A capability that wraps a read-only local workspace in `BubblewrapWorkspace`."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+
+    def get_workspace(self, ctx: RunContext[object], *, ref: WorkspaceRef | None) -> Workspace:
+        return BubblewrapWorkspace(ReadOnlyWorkspace(Workspace(LocalWorkspaceBackend(self.root))))
+
+
+class _UnavailableWorkspacePlugin(AbstractCapability[object]):
+    """A capability that refuses workspace access with a reason."""
+
+    def get_workspace(self, ctx: RunContext[object], *, ref: WorkspaceRef | None) -> WorkspaceBackend:
+        return UnavailableWorkspace('No workspace for this run.')
 
 
 def _guidance(messages: list[ModelMessage], info: AgentInfo) -> str:
@@ -545,6 +569,39 @@ class TestIPythonCodeModeBehavior:
         finally:
             await shell.close('exit')
 
+    async def test_managed_rules_refuse_ipython_backend_under_full_permissions(self, tmp_path: Path) -> None:
+        """A cell runs on the host unchecked, so it could get past a managed deny: the backend is refused."""
+        script = _ScriptedRunner({'go': ['1 + 1']})
+        shell = _make_shell(
+            tmp_path,
+            Agent(script.model()),
+            code_mode=True,
+            backend='ipython',
+            permissions='full',
+            plugins=(Permissions[None]('full', managed_rules=[PermissionRule('deny', command='rm')]),),
+        )
+        try:
+            ended = await shell.run_turn(TurnStart(text='go'), headless=True)
+            assert ended.outcome == 'failed'
+            assert isinstance(ended.error, UserError)
+            assert 'managed permission rules' in str(ended.error)
+        finally:
+            await shell.close('exit')
+
+    async def test_a_managed_layer_added_to_the_run_refuses_ipython(self) -> None:
+        """Like the layer a `SubAgents` delegate inherits for its run, one the granted capabilities didn't list."""
+        agent = Agent(
+            _ScriptedRunner({'go': ['1 + 1']}).model(),
+            deps_type=type(None),
+            capabilities=ipython_capabilities([Permissions[None]('full')]),
+        )
+        managed = Permissions[None]('full', managed_rules=[PermissionRule('deny', command='rm')])
+        for layer in (managed, PrefixTools[None](wrapped=managed, prefix='x')):
+            with pytest.raises(UserError, match='managed permission rules'):
+                await agent.run('go', capabilities=[layer])
+        with pytest.raises(UserError, match='current mode: `auto`'):
+            await agent.run('go', capabilities=[Permissions[None]('full', max_mode='auto')])
+
     async def test_plan_mode_denies_ipython_cell_under_full_permissions(self, tmp_path: Path) -> None:
         script = _ScriptedRunner({'go': ['1 + 1']})
         shell = _make_shell(tmp_path, Agent(script.model()), code_mode=True, backend='ipython', permissions='full')
@@ -677,6 +734,52 @@ class TestIPythonCodeModeBehavior:
             assert isinstance(ended.error, UserError)
             assert 'read-only workspace' in str(ended.error)
             assert 'run.code_mode_backend monty' in str(ended.error)
+        finally:
+            await shell.close('exit')
+
+    async def test_a_read_only_bubblewrapped_workspace_is_refused_as_read_only_first(self, tmp_path: Path) -> None:
+        """Pax refuses a workspace for the same reason, in the same order, as the harness's own check (#19749)."""
+        script = _ScriptedRunner({'go': ['1 + 1']})
+        shell = _make_shell(
+            tmp_path,
+            Agent(script.model()),
+            code_mode=True,
+            backend='ipython',
+            permissions='full',
+            plugins=(_ReadOnlyBubblewrapPlugin(tmp_path),),
+        )
+        try:
+            ended = await shell.run_turn(TurnStart(text='go'), headless=True)
+            assert ended.outcome == 'failed'
+            assert isinstance(ended.error, UserError)
+            assert 'read-only workspace' in str(ended.error)
+            assert 'bubblewrap' not in str(ended.error)
+        finally:
+            await shell.close('exit')
+
+    async def test_a_workspace_the_harness_refuses_starts_no_kernel(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An explicit `UnavailableWorkspace` is refused before any kernel is created for the run (#19749)."""
+
+        def no_kernel(**kwargs: object) -> IPythonKernel:  # pragma: no cover -- called only if the refusal regresses
+            raise AssertionError('a kernel was created for a refused workspace')
+
+        monkeypatch.setattr('pydantic_ai_pax.runtime.ipython_mode.IPythonKernel', no_kernel)
+        script = _ScriptedRunner({'go': ['1 + 1']})
+        shell = _make_shell(
+            tmp_path,
+            Agent(script.model()),
+            code_mode=True,
+            backend='ipython',
+            permissions='full',
+            plugins=(_UnavailableWorkspacePlugin(),),
+        )
+        try:
+            ended = await shell.run_turn(TurnStart(text='go'), headless=True)
+            assert ended.outcome == 'failed'
+            assert isinstance(ended.error, UserError)
+            assert 'No workspace for this run.' in str(ended.error)
         finally:
             await shell.close('exit')
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import importlib
 import re
 import weakref
@@ -27,6 +28,18 @@ except (ImportError, KeyError) as _error:  # pragma: no cover
 
 StepT = TypeVar('StepT')
 
+
+class RecordingFailed:
+    """Stands in for a replay patch answer whose recording failed in this attempt."""
+
+
+PatchAnswers = dict[str, 'asyncio.Task[bool] | bool | RecordingFailed']
+"""Each replay patch's answer in an attempt, per patch ID, shared by the agent runs in it.
+
+While it's being recorded, the recording task stands in for it, so a run that asks meanwhile waits for it rather than
+recording a second marker. Once done it's replaced by its answer, or by a `RecordingFailed`.
+"""
+
 _UNSUPPORTED_STEP_NAME_CHAR = re.compile(r'[^A-Za-z0-9._:-]')
 
 
@@ -42,11 +55,12 @@ class TaskSteps:
     task: Task
     occurrences: Counter[str]
     run_counts: Counter[str]
+    patch_answers: PatchAnswers
 
-    async def step(self, name: str, operation: Callable[[], Awaitable[StepT]]) -> StepT:
+    async def step(self, name: str, operation: Callable[[], Awaitable[StepT]], *, scoped: bool = True) -> StepT:
         # Step names are built from the agent, toolset, and tool names, which can hold characters
         # pgtask rejects (the agent's own toolset has the id `<agent>`).
-        name, occurrence = self._occurrence(name)
+        name, occurrence = self._occurrence(name, scoped)
         return await self.task.step(name, operation, occurrence=occurrence)
 
     async def sleep_for(self, name: str, seconds: float) -> None:
@@ -68,8 +82,8 @@ class TaskSteps:
         self.run_counts[agent_name] += 1
         return f'{self.task.id}:{agent_name}:{index}'
 
-    def _occurrence(self, name: str) -> tuple[str, int]:
-        name = _UNSUPPORTED_STEP_NAME_CHAR.sub('_', scoped_step_name(name))
+    def _occurrence(self, name: str, scoped: bool = True) -> tuple[str, int]:
+        name = _UNSUPPORTED_STEP_NAME_CHAR.sub('_', scoped_step_name(name) if scoped else name)
         occurrence = self.occurrences[name]
         self.occurrences[name] += 1
         return name, occurrence
@@ -81,6 +95,7 @@ class TaskSteps:
 # so is unhashable, which rules out a `WeakKeyDictionary`; the entry is dropped when the task is.
 _occurrences: dict[int, Counter[str]] = {}
 _run_counts: dict[int, Counter[str]] = {}
+_patch_answers: dict[int, PatchAnswers] = {}
 
 
 def current_task_steps() -> TaskSteps | None:
@@ -93,6 +108,8 @@ def current_task_steps() -> TaskSteps | None:
     if occurrences is None:
         occurrences = _occurrences[key] = Counter[str]()
         _run_counts[key] = Counter[str]()
+        _patch_answers[key] = {}
         weakref.finalize(task, _occurrences.pop, key, None)
         weakref.finalize(task, _run_counts.pop, key, None)
-    return TaskSteps(task, occurrences, _run_counts[key])
+        weakref.finalize(task, _patch_answers.pop, key, None)
+    return TaskSteps(task, occurrences, _run_counts[key], _patch_answers[key])

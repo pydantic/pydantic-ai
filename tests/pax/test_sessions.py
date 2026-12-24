@@ -1,9 +1,11 @@
 """Saved sessions restore context, never tool execution or executable configuration."""
 
+import asyncio
 import json
 import logging
 import os
 import sqlite3
+import threading
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import replace
 from io import StringIO
@@ -49,6 +51,8 @@ from pydantic_ai_harness.step_persistence import (
     SqliteStepStore,
     StepEvent,
     StepPersistence,
+    ToolEffectRecord,
+    ToolEffectStatus,
     conversations as conversations_store,
 )
 from pydantic_ai_harness.step_persistence.conversations import (
@@ -65,6 +69,7 @@ from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import ConversationChanged, ConversationDeleted, PluginHost, load_plugin
 from pydantic_ai_pax.runtime.session import (
+    UNKNOWN_OUTCOME_TOOL_RETURN,
     Continuation,
     ConversationWorkspace,
     SelectionFallback,
@@ -74,8 +79,11 @@ from pydantic_ai_pax.runtime.session import (
 from pydantic_ai_pax.runtime.sessions import PersistencePlugin, Sessions
 from pydantic_ai_pax.runtime.tasks import TaskRouter, Tasks
 from pydantic_ai_pax.runtime.write_diffs import SqliteWriteDiffs
+from pydantic_ai_pax.ui.prompt.interrupts import Interrupts
 from pydantic_ai_pax.ui.rendering.status import Status
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.harness.step_persistence._histories import CountingMediaStore, lookup_twice
+from tests.harness.sub_agents._sent import sent_texts
 from tests.pax.test_session_browser import repository
 
 
@@ -183,9 +191,108 @@ async def test_recover_latest_frontier_without_replaying_tools(tmp_path: Path) -
     )
     second = saved_session(tmp_path)
     notice = await second.resume(head.id)
-    assert second.messages == [*frontier[:-1], replace(frontier[-1], state='interrupted')]
+    # The crash may have come while `dangerous` ran, so it gets a result saying its outcome is unknown.
+    assert second.messages[:-1] == frontier
+    assert unknown_results(second.messages[-1]) == [('dangerous', 't1', UNKNOWN_OUTCOME_TOOL_RETURN, 'interrupted')]
     await second.prompt('continue without replaying tools')
     assert 'No tools were replayed' in notice
+    assert notice.endswith('Outcome unknown, not run again: dangerous. Check their effects before continuing.')
+
+
+def unknown_results(message: ModelMessage) -> list[tuple[str, str, object, str]]:
+    """The tool results of an `'interrupted'` request Pax closed a stopped turn's calls with."""
+    assert isinstance(message, ModelRequest) and message.state == 'interrupted'
+    return [
+        (part.tool_name, part.tool_call_id, part.content, part.outcome)
+        for part in message.parts
+        if isinstance(part, ToolReturnPart)
+    ]
+
+
+@pytest.mark.parametrize('readable', [True, False])
+async def test_a_crashed_turn_resumes_with_its_recorded_tool_effects_and_never_runs_its_calls_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, readable: bool
+) -> None:
+    """A turn that crashed while its tools ran resumes with what their tool effects recorded, and runs none again.
+
+    A call whose effect was `started`, or that has none, has an unknown outcome; one the store can't read is unknown too.
+    """
+    calls: list[str] = []
+    seen: list[list[tuple[str, object, str]]] = []
+
+    async def model(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        seen.append(
+            [
+                (part.tool_name, part.content, part.outcome)
+                for message in messages
+                for part in message.parts
+                if isinstance(part, ToolReturnPart)
+            ]
+        )
+        yield 'done'
+
+    def make() -> Session[None, str]:
+        agent = Agent(FunctionModel(stream_function=model))
+
+        # No call ever runs again.
+        @agent.tool_plain
+        def tool(name: str) -> str:  # pragma: no cover
+            calls.append(name)
+            return name
+
+        return Session(
+            agent, deps=None, conversations=SqliteSessionStore(database=tmp_path / 'sessions.db'), workspace=tmp_path
+        )
+
+    first = make()
+    await first.prompt('first')
+    store, steps = first.conversations, first.step_store
+    assert store is not None and steps is not None
+    head = await store.save(
+        summary=replace(first.summary, outcome='running', run_id='crashed', owner_pid=None), messages=first.messages
+    )
+    names = ('push', 'send', 'post', 'idle')
+    frontier = [
+        *first.messages,
+        ModelResponse(parts=[ToolCallPart('tool', {'name': name}, tool_call_id=name) for name in names]),
+    ]
+    await steps.save_snapshot(
+        ContinuableSnapshot(
+            run_id='crashed', step_index=2, messages=frontier, state='interrupted', conversation_id=head.id
+        )
+    )
+    effects: list[tuple[str, ToolEffectStatus]] = [('push', 'completed'), ('send', 'started'), ('post', 'failed')]
+    for name, status in effects:
+        await steps.record_tool_effect(
+            ToolEffectRecord(tool_call_id=name, tool_name='tool', run_id='crashed', status=status)
+        )
+
+    second = make()
+    if not readable:
+
+        async def locked(*, run_id: str, tool_call_id: str) -> None:
+            raise sqlite3.OperationalError('database is locked')
+
+        assert second.step_store is not None
+        monkeypatch.setattr(second.step_store, 'get_tool_effect', locked)
+    notice = await second.resume(head.id)
+    count = 2 if readable else 4
+    assert notice.endswith(
+        f'Outcome unknown, not run again: tool ({count} calls). Check their effects before continuing.'
+    )
+
+    # A wake-up turn with no prompt continues from the closed calls instead of running them.
+    result = await second.prompt(None)
+    assert result.output == 'done'
+    assert calls == []
+    completed = 'This tool call completed, but the turn stopped before its result was recorded. It was not run again.'
+    failed = 'This tool call failed, and the turn stopped before its error was recorded. It was not run again.'
+    unknown_result = ('tool', UNKNOWN_OUTCOME_TOOL_RETURN, 'interrupted')
+    assert seen[-1] == (
+        [('tool', completed, 'interrupted'), unknown_result, ('tool', failed, 'failed'), unknown_result]
+        if readable
+        else [unknown_result] * 4
+    )
 
 
 async def test_busy_session_resumes_as_a_fork_of_its_latest_step(tmp_path: Path) -> None:
@@ -212,7 +319,9 @@ async def test_busy_session_resumes_as_a_fork_of_its_latest_step(tmp_path: Path)
     )
     assert fork.id != head.id
     assert (fork.workspace, fork.outcome, fork.owner_pid, fork.run_id) == (head.workspace, 'ready', None, None)
-    assert second.messages == [*frontier[:-1], replace(frontier[-1], state='interrupted')]
+    # `slow` may still be running in the original, so the fork never runs it.
+    assert second.messages[:-1] == frontier
+    assert unknown_results(second.messages[-1]) == [('slow', 't1', UNKNOWN_OUTCOME_TOOL_RETURN, 'interrupted')]
     assert (await store.get(conversation_id=fork.id)).messages == second.messages
     await second.prompt('continue in the fork')
     original = await store.get(conversation_id=head.id)
@@ -330,6 +439,125 @@ async def test_cancellation_persists_and_live_session_resumes_as_a_fork(tmp_path
     assert loaded.summary.owner_pid is None
 
 
+@pytest.mark.parametrize(
+    ('outcome', 'saved_as'), [('running', 'cancelled'), ('completed', 'cancelled'), ('failed', 'failed')]
+)
+async def test_esc_while_a_turn_save_commits_keeps_the_conversation_saveable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, outcome: str, saved_as: str
+) -> None:
+    """#19353: Esc lands once the store's thread committed a turn's save, so the session must keep that revision.
+
+    Esc cancels the turn's task with `Task.cancel`, which the thread's shield doesn't stop.
+
+    Not a VCR test: a cassette can't press Esc while the store's worker thread writes; local SQLite state only.
+    """
+    interrupts = Interrupts(signals=False)
+    loop = asyncio.get_running_loop()
+    commit = SqliteSessionStore._save  # pyright: ignore[reportPrivateUsage]
+
+    def esc_once_committed(
+        store: SqliteSessionStore,
+        expected: int,
+        summary: ConversationSummary,
+        prefix: tuple[int, int],
+        messages: str,
+        text: str,
+        kept_token: str | None,
+        token: str,
+    ) -> ConversationSummary | None:
+        saved = commit(store, expected, summary, prefix, messages, text, kept_token, token)
+        if summary.outcome == outcome:
+            pressed = threading.Event()
+            loop.call_soon_threadsafe(lambda: (interrupts.cancel(), pressed.set()))
+            pressed.wait()
+        return saved
+
+    async def fail(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        raise RuntimeError('the model failed')
+        yield 'never'  # pragma: no cover
+
+    monkeypatch.setattr(SqliteSessionStore, '_save', esc_once_committed)
+    session = Session(
+        Agent(FunctionModel(stream_function=fail) if outcome == 'failed' else TestModel()),
+        deps=None,
+        conversations=SqliteSessionStore(database=tmp_path / 'sessions.db'),
+        workspace=tmp_path,
+    )
+    assert session.conversations is not None
+
+    async def turn() -> None:
+        await session.prompt('hello')
+
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        assert not await interrupts.run(turn())
+    assert 'Could not save cancelled turn' not in caplog.text
+    loaded = await session.conversations.get(conversation_id=session.summary.id)
+    assert loaded.summary.revision == session.summary.revision
+    assert loaded.summary.outcome == saved_as
+    await session.commit_messages([*session.messages, ModelRequest(parts=[UserPromptPart('next')])])
+    loaded = await session.conversations.get(conversation_id=session.summary.id)
+    assert loaded.messages == session.messages
+    last = loaded.messages[-1]
+    assert isinstance(last, ModelRequest)
+    assert [part.content for part in last.parts if isinstance(part, UserPromptPart)] == ['next']
+
+
+async def test_esc_while_a_history_replacement_saves_keeps_the_conversation_saveable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#19745: Esc lands once the store's thread committed a `commit_messages` save, as `/compact` makes.
+
+    The session keeps that revision, so its next save isn't refused as changed in another process.
+
+    Not a VCR test: a cassette can't press Esc while the store's worker thread writes; local SQLite state only.
+    """
+    interrupts = Interrupts(signals=False)
+    loop = asyncio.get_running_loop()
+    commit = SqliteSessionStore._save  # pyright: ignore[reportPrivateUsage]
+    armed: list[bool] = []
+
+    def esc_once_committed(
+        store: SqliteSessionStore,
+        expected: int,
+        summary: ConversationSummary,
+        prefix: tuple[int, int],
+        messages: str,
+        text: str,
+        kept_token: str | None,
+        token: str,
+    ) -> ConversationSummary | None:
+        saved = commit(store, expected, summary, prefix, messages, text, kept_token, token)
+        if armed:
+            armed.clear()
+            pressed = threading.Event()
+            loop.call_soon_threadsafe(lambda: (interrupts.cancel(), pressed.set()))
+            pressed.wait()
+        return saved
+
+    monkeypatch.setattr(SqliteSessionStore, '_save', esc_once_committed)
+    session = Session(
+        Agent(TestModel()),
+        deps=None,
+        conversations=SqliteSessionStore(database=tmp_path / 'sessions.db'),
+        workspace=tmp_path,
+    )
+    assert session.conversations is not None
+    await session.prompt('hello')
+    replaced = [*session.messages, ModelRequest(parts=[UserPromptPart('compacted')])]
+
+    async def replace_history() -> None:
+        await session.commit_messages(replaced)
+
+    armed.append(True)
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        assert not await interrupts.run(replace_history())
+    loaded = await session.conversations.get(conversation_id=session.summary.id)
+    assert loaded.summary.revision == session.summary.revision
+    await session.prompt('next')
+    loaded = await session.conversations.get(conversation_id=session.summary.id)
+    assert loaded.messages == session.messages
+
+
 async def test_persistence_plugin_uses_session_store(tmp_path: Path) -> None:
     session = saved_session(tmp_path)
     host = PluginHost(name='persistence', console=Console(file=StringIO()), settings={}, conversation=session)
@@ -344,6 +572,92 @@ async def test_persistence_plugin_uses_session_store(tmp_path: Path) -> None:
     assert snapshot.conversation_id == session.summary.id
     bare = PluginHost(name='persistence', console=Console(file=StringIO()), settings={})
     assert not load_plugin(PersistencePlugin, bare).capabilities
+
+
+@pytest.mark.parametrize('released', [True, False])
+async def test_a_locked_save_as_a_turn_starts_is_tried_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, released: bool
+) -> None:
+    """Other Pax sessions holding `sessions.db` past the busy timeout as a turn starts delay it, not fail it (#15367).
+
+    The running head marks the conversation busy, so the turn only fails, without running, once every attempt is locked.
+    """
+    database = tmp_path / 'sessions.db'
+    monkeypatch.setattr(conversations_store, '_BUSY_TIMEOUT_SECONDS', 0.01)
+    caplog.set_level(logging.INFO, logger='pydantic_ai_pax.runtime.session')
+    requests: list[str] = []
+
+    async def model(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        requests.append('request')
+        yield 'done'
+
+    conversations = SqliteSessionStore(database=database)
+    session = Session(
+        Agent(FunctionModel(stream_function=model)), deps=None, conversations=conversations, workspace=tmp_path
+    )
+    await session.prompt('earlier')
+    earlier = session.messages
+
+    other = sqlite3.connect(database, isolation_level=None, check_same_thread=False)
+    other.execute('BEGIN IMMEDIATE')
+    save = conversations.save
+    attempts = 0
+
+    async def save_then_release(
+        *, summary: ConversationSummary, messages: Sequence[ModelMessage]
+    ) -> ConversationSummary:
+        nonlocal attempts
+        attempts += 1
+        try:
+            return await save(summary=summary, messages=messages)
+        finally:
+            if released and other.in_transaction:
+                await anyio.to_thread.run_sync(other.execute, 'COMMIT')
+
+    monkeypatch.setattr(conversations, 'save', save_then_release)
+    try:
+        if released:
+            result = await session.prompt('hello')
+            assert result.output == 'done'
+        else:
+            with pytest.raises(sqlite3.OperationalError, match='database is locked'):
+                await session.prompt('hello')
+    finally:
+        if other.in_transaction:
+            other.execute('COMMIT')
+        other.close()
+
+    retried = [r.getMessage() for r in caplog.records if r.getMessage().startswith('Could not save the running turn')]
+    saved = await conversations.get(conversation_id=session.summary.id)
+    if released:
+        # The locked running save, its retry, and the completed save.
+        assert attempts == 3 and len(requests) == 2
+        assert retried == ['Could not save the running turn yet; trying again: database is locked']
+        assert saved.summary.outcome == 'completed' and saved.messages == session.messages
+    else:
+        # Every running save locked, then the turn never ran and nothing else was saved.
+        assert attempts == 3 and len(requests) == 1
+        assert len(retried) == 2
+        assert saved.summary.outcome == 'completed' and saved.messages == earlier
+
+
+async def test_a_save_error_as_a_turn_starts_that_is_no_lock_is_not_tried_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only lock contention is worth waiting out; any other error fails the turn at its first save, as before."""
+    conversations = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    attempts = 0
+
+    async def fail(*, summary: ConversationSummary, messages: Sequence[ModelMessage]) -> ConversationSummary:
+        nonlocal attempts
+        attempts += 1
+        raise sqlite3.OperationalError('disk I/O error')
+
+    monkeypatch.setattr(conversations, 'save', fail)
+    session = Session(Agent(TestModel()), deps=None, conversations=conversations, workspace=tmp_path)
+    with pytest.raises(sqlite3.OperationalError, match='disk I/O error'):
+        await session.prompt('hello')
+    assert attempts == 1
 
 
 async def test_a_locked_save_of_a_finished_turn_does_not_fail_it(
@@ -936,20 +1250,18 @@ async def test_stock_agent_delegates_with_plugin_tools_instructions_and_guardrai
         assert 'Follow the plugin guardrail.' in (info.instructions or '')
         assert (info.instructions or '').count('Dynamic plugin instructions.') == 1
         assert {'delegate_task', 'plugin_tool', 'read_file'} <= {tool.name for tool in info.function_tools}
-        first = messages[0]
-        assert isinstance(first, ModelRequest)
-        [prompt] = first.parts
-        assert isinstance(prompt, UserPromptPart)
+        # The child reads its task as the delegating agent's message.
+        [prompt] = sent_texts(messages[:1])
         if len(messages) == 1:
-            if prompt.content == 'parent task':
+            if prompt == 'parent task':
                 return ModelResponse(
                     parts=[ToolCallPart('delegate_task', {'agent_name': 'self', 'task': 'child task'})]
                 )
-            assert prompt.content == 'child task'
+            assert prompt == 'child task'
             return ModelResponse(
                 parts=[ToolCallPart('plugin_tool', {}), ToolCallPart('read_file', {'path': 'note.txt'})]
             )
-        if prompt.content == 'child task':
+        if prompt == 'child task':
             returns = [
                 part
                 for message in messages

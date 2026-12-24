@@ -1,7 +1,8 @@
-"""Atomically replace a private state file, and lock one across processes."""
+"""Atomically replace a private state file, lock one across processes, and read a regular file without blocking."""
 
 import os
 import sqlite3
+import stat
 from collections.abc import Generator
 from contextlib import closing, contextmanager
 from pathlib import Path
@@ -36,3 +37,16 @@ def file_lock(path: Path) -> Generator[None]:
     with closing(sqlite3.connect(path, timeout=20)) as connection, connection:
         connection.execute('BEGIN IMMEDIATE')
         yield
+
+
+_OPEN_FLAGS = os.O_RDONLY | getattr(os, 'O_BINARY', 0) | getattr(os, 'O_NONBLOCK', 0)
+"""`O_NONBLOCK` so opening a FIFO a repository ships returns at once instead of waiting for a writer."""
+
+
+def read_regular_file(path: Path, *, follow_symlinks: bool = True) -> bytes:
+    """The bytes of the regular file at `path`; an `OSError` for anything else, or for a symlink unless `follow_symlinks`."""
+    flags = _OPEN_FLAGS if follow_symlinks else _OPEN_FLAGS | getattr(os, 'O_NOFOLLOW', 0)
+    with os.fdopen(os.open(path, flags), 'rb') as file:
+        if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+            raise OSError(f'{path} is not a regular file')
+        return file.read()

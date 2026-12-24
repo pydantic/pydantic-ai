@@ -20,6 +20,7 @@ from rich.console import Console
 from pydantic_ai import Agent, AgentRunResultEvent, ModelRetry, PartStartEvent, RunContext, Tool
 from pydantic_ai.agent import AbstractAgent, WrapperAgent
 from pydantic_ai.capabilities import (
+    MCP,
     AbstractCapability,
     AgentCapability,
     CombinedCapability,
@@ -43,7 +44,6 @@ from pydantic_ai.messages import (
     ToolCallPart,
     ToolReturn,
     ToolReturnPart,
-    UserPromptPart,
 )
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
@@ -94,6 +94,7 @@ from pydantic_ai_pax.runtime.speculative_mode import (
     speculative_capabilities,
 )
 from tests._timeouts import READINESS_WAIT_TIMEOUT
+from tests.harness.sub_agents._sent import sent_texts
 from tests.pax.function_models import streamed
 
 
@@ -199,11 +200,7 @@ async def test_stock_delegates_keep_speculative_plugins_and_workspace(tmp_path: 
         assert {tool.name for tool in info.function_tools} == {'run_code', 'write_file', 'edit_file', 'load_capability'}
         assert guidance('read-only').strip() in (info.instructions or '')
         if len(messages) == 1:
-            [request] = messages
-            assert isinstance(request, ModelRequest)
-            [part] = request.parts
-            assert isinstance(part, UserPromptPart) and isinstance(part.content, str)
-            prompt = part.content
+            [prompt] = sent_texts(messages)
             prompts.append(prompt)
             code = (
                 'await delegate_task(agent_name="self", task="child task")'
@@ -554,8 +551,8 @@ def is_a(kind: type[AbstractCapability[None]]) -> Callable[[AbstractCapability[N
 
 
 def on_demand_docs(leaf: AbstractCapability[None]) -> bool:
-    """The on-demand `docs` server's own deferred `Toolset`, not `MCPPlugin`'s static one."""
-    return isinstance(leaf, Toolset) and leaf.id == 'mcp_docs' and leaf.defer_loading
+    """The on-demand `docs` server's own deferred `MCP`, not `MCPPlugin`'s static one."""
+    return isinstance(leaf, MCP) and leaf.id == 'mcp_docs' and leaf.defer_loading
 
 
 def mount(granted: Sequence[AgentCapability[None]]) -> str | None:

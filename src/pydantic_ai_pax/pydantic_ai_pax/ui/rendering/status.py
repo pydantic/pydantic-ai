@@ -13,11 +13,11 @@ from typing import ClassVar, Literal, Self, cast
 import anyio
 from rich.cells import cell_len, set_cell_size
 from rich.console import Console
-from typing_extensions import deprecated
 
 from pydantic_ai import AgentStreamEvent, FunctionToolCallEvent, FunctionToolResultEvent, PartDeltaEvent, PartStartEvent
-from pydantic_ai.exceptions import PydanticAIDeprecationWarning
 from pydantic_ai.messages import (
+    CompactionEndEvent,
+    CompactionStartEvent,
     ModelMessage,
     ModelResponse,
     ModelResponsePart,
@@ -31,6 +31,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai_pax.config import DEFAULT_FOOTER_FIELDS, FooterField, PermissionMode, TrustLevel
 from pydantic_ai_pax.runtime.saved_metadata import saved_metadata
+from pydantic_ai_pax.ui.prompt.interrupts import InterruptStage
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.duration import format_duration
 from pydantic_ai_pax.ui.rendering.native_tool_calls import native_call, native_stream_event
@@ -100,6 +101,8 @@ class Status:
     """Whether commands run straight in the session's directory, with no sandbox around them; `auto` says so."""
     plan_mode: Callable[[], bool] = lambda: False
     """Whether plan mode is active, painted in the permissions slot while on."""
+    permissions_managed: Callable[[], bool] = lambda: False
+    """Whether the managed settings file holds `permissions` to a stricter mode than the stored one; painted `(managed)`."""
     context_tokens: int | None = None
     context_estimated: bool = False
     """`context_tokens` is a character estimate, made before any response reported usage; painted with `~`."""
@@ -116,6 +119,8 @@ class Status:
     """Whether omitted response usage makes the retained-history cost a lower bound."""
     streamed_chars: int = 0
     activity: str = 'ready'
+    interrupting: InterruptStage | None = None
+    """The cleanup stage while a turn stops after Esc, `''` before one is named; `None` otherwise."""
     status_segments: tuple[StatusSegment, ...] = ()
     """Fragments in the main footer's configurable `plugins` group; the shell fills this in each turn."""
     agent: str = ''
@@ -190,18 +195,6 @@ class Status:
         else:
             self.last_text_at = response.timestamp.timestamp()
 
-    # TODO(1.0): remove.
-    @property
-    @deprecated('`Status.subagent` is deprecated, use `Status.sub_agent`.', category=PydanticAIDeprecationWarning)
-    def subagent(self) -> 'Callable[[], Status | None]':
-        """Deprecated alias of `sub_agent`."""
-        return self.sub_agent
-
-    @subagent.setter
-    @deprecated('`Status.subagent` is deprecated, use `Status.sub_agent`.', category=PydanticAIDeprecationWarning)
-    def subagent(self, value: 'Callable[[], Status | None]') -> None:
-        self.sub_agent = value
-
     @property
     def agent_activity(self) -> str:
         """`activity`, followed by the sub-agent it belongs to, such as `running: grep (Explore [abcd1234])`."""
@@ -221,13 +214,22 @@ class Status:
             self.text_updates += 1
             self._streamed_text = True
 
+    def set_interrupting(self, stage: InterruptStage | None) -> None:
+        """Hold `activity` on the interrupt and its cleanup `stage`, or release it with `None`."""
+        self.interrupting = stage
+        self.activity = 'ready' if stage is None else f'interrupting: {stage}' if stage else 'interrupting'
+
+    def _set_live_activity(self, activity: str) -> None:
+        if self.interrupting is None:
+            self.activity = activity
+
     def _observe_part_start(self, part: ModelResponsePart) -> None:
         if isinstance(part, (TextPart, ThinkingPart)):
             self.streamed_chars += len(part.content)
-            self.activity = 'thinking' if isinstance(part, ThinkingPart) else 'responding'
+            self._set_live_activity('thinking' if isinstance(part, ThinkingPart) else 'responding')
         elif isinstance(part, ToolCallPart):
             self.streamed_chars += len(part.args_as_json_str())
-            self.activity = f'tool: {part.tool_name}'
+            self._set_live_activity(f'tool: {part.tool_name}')
         elif isinstance(part, NativeToolCallPart):
             if part.tool_call_id not in self._seen_native_calls:
                 self._seen_native_calls.add(part.tool_call_id)
@@ -235,7 +237,7 @@ class Status:
                     self.streamed_chars += len(part.args)
                 elif part.args is not None:
                     self.streamed_chars += len(part.args_as_json_str())
-            self.activity = f'tool: {native_call(part).tool_name}'
+            self._set_live_activity(f'tool: {native_call(part).tool_name}')
 
     def _settle_native_replacement(self, event: AgentStreamEvent) -> None:
         if self._native_replacement is None:
@@ -264,9 +266,13 @@ class Status:
         elif isinstance(event, FunctionToolCallEvent):
             if event.part.tool_call_id in self._seen_native_calls:
                 self._native_replacement = event.part.tool_call_id
-            self.activity = f'running: {event.part.tool_name}'
+            self._set_live_activity(f'running: {event.part.tool_name}')
         elif isinstance(event, FunctionToolResultEvent):
-            self.activity = 'working'
+            self._set_live_activity('working')
+        elif isinstance(event, CompactionStartEvent) and not event.cancelled:
+            self._set_live_activity('compacting')
+        elif isinstance(event, CompactionEndEvent):
+            self._set_live_activity('working')
 
     def segments(self, frame: str = '') -> tuple[str, ...]:
         """The configured visible fields, sharing the toolbar's boundaries and conditional visibility."""
@@ -278,7 +284,8 @@ class Status:
 
         Also returns the shorter form of each field a `FIT_STEPS` step shortens.
         """
-        shown = self.sub_agent() or self
+        # A stopping turn speaks for itself, even while a sub-agent it waited on still settles.
+        shown = self if self.interrupting is not None else (self.sub_agent() or self)
         estimated = '~' if shown.context_estimated else ''
         context = f'{estimated}{_compact_tokens(shown.context_tokens)}/{_compact_tokens(shown.window)}'
         output = f'~{math.ceil(shown.streamed_chars / 4):,}'
@@ -322,7 +329,10 @@ class Status:
             'queued': [(theme.MUTED, self._queued_text())],
             'assistant_age': [(theme.MUTED, age)],
             'permissions': _permission_fragments(
-                self.permissions(), plan_mode=self.plan_mode(), unwrapped=self.unwrapped
+                self.permissions(),
+                plan_mode=self.plan_mode(),
+                unwrapped=self.unwrapped,
+                managed=self.permissions_managed(),
             ),
         }, shorter
 
@@ -478,20 +488,24 @@ _PERMISSION_LABELS: dict[PermissionMode, str] = {'full': 'full access', 'auto': 
 
 
 def _permission_fragments(
-    mode: PermissionMode | None, *, unwrapped: Callable[[], bool], plan_mode: bool = False
+    mode: PermissionMode | None, *, unwrapped: Callable[[], bool], plan_mode: bool = False, managed: bool = False
 ) -> list[tuple[str, str]]:
     """The mode's label; `plan mode` takes the slot in accent colour while active, and `full access` uses warning.
 
     `auto` adds `(no sandbox)` while commands run straight in the session's directory: the commands it runs
-    without asking then reach the whole machine.
+    without asking then reach the whole machine. A mode your organization's managed settings hold you to is marked
+    `(managed)`.
     """
     if plan_mode:
         return [(theme.ACCENT, 'plan mode')]
     if mode is None:
         return []
+    label = _PERMISSION_LABELS[mode]
     if mode == 'auto' and unwrapped():
-        return [(theme.MUTED, f'{_PERMISSION_LABELS[mode]} (no sandbox)')]
-    return [(theme.WARNING if mode == 'full' else theme.MUTED, _PERMISSION_LABELS[mode])]
+        label = f'{label} (no sandbox)'
+    if managed:
+        label = f'{label} (managed)'
+    return [(theme.WARNING if mode == 'full' else theme.MUTED, label)]
 
 
 def _workspace_with_trust(path: str, trust: list[tuple[str, str]]) -> list[tuple[str, str]]:

@@ -4,6 +4,7 @@ import { MOD } from '../platform'
 import type { ChangeScope, Changes, FileChange } from '../protocol'
 import { DiffView } from './DiffView'
 import { ChevronIcon, CloseIcon, DiffIcon } from './icons'
+import { errorMessage } from '../format'
 
 const SCOPES: { scope: ChangeScope; label: string; empty: string }[] = [
   { scope: 'turn', label: 'Last turn', empty: 'The last turn changed no files.' },
@@ -64,7 +65,7 @@ export function useChanges(
       asked === request.current && setFound({ owner, scope, version, edits: turnEdits, changes, error })
     session.changes(scope, diffs).then(
       (changes) => settle(changes, null),
-      (error: unknown) => settle(null, error instanceof Error ? error.message : String(error)),
+      (error: unknown) => settle(null, errorMessage(error)),
     )
   }, [session, scope, owner, active, ask, diffs, version, turnEdits, saved])
   const refresh = useCallback(() => setVersion((value) => value + 1), [])

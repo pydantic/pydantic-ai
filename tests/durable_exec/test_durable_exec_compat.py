@@ -139,6 +139,7 @@ from pydantic_ai.messages import (
     SpeechPart,
     SpeechPartDelta,
     SystemPromptPart,
+    TextContent,
     TextPartDelta,
     ThinkingPart,
     ThinkingPartDelta,
@@ -843,6 +844,7 @@ def test_call_tool_result_carries_every_tool_manager_control_flow_exception() ->
         'ToolRetryError',  # core's own wrapper, raised once an unwrapped `ModelRetry` or `ValidationError` is handled
         'ToolFailedError',  # core's own wrapper, raised once an unwrapped `ToolFailed` is handled
         '_ValidationDeferral',  # core's own wrapper for a deferral its argument validator raised
+        '_ToolWithdrawn',  # raised and handled while resolving the called tool, before any durable unit runs
     }
     core_handled = _caught_exception_names(_source_tree(ToolManager)) | _caught_exception_names(
         _source_tree(_ToolCallProcessor[Any, Any]._call_tool)  # pyright: ignore[reportPrivateUsage]
@@ -1068,6 +1070,12 @@ def test_model_request_context_projection_is_exhaustive() -> None:
         # The request's messages as the hooks left them, set caller-side after every hook has run, for readers of
         # the request (such as `TrajectoryJudge`) in `after_model_request`; a durable hook never sees it.
         '_hooked_messages',
+        # The messages every attempt starts from, set caller-side for each attempt, where a lowered
+        # `on_model_request_error`'s edits to their shared parts are held; a durable hook never sees it.
+        '_attempt_messages',
+        # Whether the consumer read a streamed response to its end, set caller-side just before `after_model_request`
+        # judges it, for `ModelFallback` and the agent's own re-attempt check; a durable hook never sees it.
+        '_stream_reattemptable',
         # Set by `ModelFallback.prepare_model_request` for the first attempt of a new pass and read by
         # `RetryOnModelErrors.prepare_model_request` right after it, both caller-side; a durable hook never sees it.
         '_new_fallback_pass',
@@ -1617,6 +1625,12 @@ def test_run_durability_answers_from_the_engine_spec_and_is_neutral_outside_it()
         durability.keeps_tasks_across_waits,
     ) == (True, False, False, True, True, (Diverged,), 'Unusual journal stub', 'ledger', True, False)
 
+    assert not outside.is_suspension_error(Suspended())
+    assert not inactive.is_suspension_error(Suspended())
+    assert not plain.is_suspension_error(Suspended())
+    assert durability.is_suspension_error(Suspended())
+    assert not durability.is_suspension_error(RuntimeError('ordinary'))
+
 
 async def test_run_durability_patched_asks_the_engine_only_in_its_container() -> None:
     """`RunDurability._patched` is `True` where nothing replays the code, and the engine's answer in its container.
@@ -1935,6 +1949,32 @@ async def test_tool_return_with_raw_content_rebuilds_only_files_its_return_value
     assert unwrap_recorded_tool_call_result(JSON_CODEC.load(CallToolResult, payload)) == ToolReturn(
         file_shaped, content=[file, cast(Any, {'x': 1})], metadata={'file': file_shaped}
     )
+
+
+async def test_tool_return_private_tools_survive_serialization() -> None:
+    """A `ToolReturn`'s private reveal names survive the durable serialize-and-rebuild, on both record shapes.
+
+    An empty list serializes exactly as before the field existed, so older workers' payloads are unchanged.
+    Not a VCR test: the recorded `CallToolResult` is internal to the durable journal and never reaches a
+    provider request, so no cassette could catch a change to it.
+    """
+    stamped = ToolReturn(return_value='ok', tools=['secret_tool', 'gadget'], _private_tools=['secret_tool'])
+    payload = JSON_CODEC.dump(CallToolResult, await wrap_tool_call_result(_async_value(stamped)))
+    assert unwrap_recorded_tool_call_result(JSON_CODEC.load(CallToolResult, payload)) == stamped
+
+    raw = ToolReturn(
+        return_value='ok',
+        tools=['secret_tool'],
+        content=[TextContent(content='hi'), cast(Any, {'raw': 1})],
+        _private_tools=['secret_tool'],
+    )
+    raw_payload = JSON_CODEC.dump(CallToolResult, await wrap_tool_call_result(_async_value(raw)))
+    assert raw_payload['kind'] == 'tool_return_with_raw_content'
+    assert unwrap_recorded_tool_call_result(JSON_CODEC.load(CallToolResult, raw_payload)) == raw
+
+    empty = ToolReturn(return_value='ok', tools=['secret_tool'])
+    empty_payload = JSON_CODEC.dump(CallToolResult, await wrap_tool_call_result(_async_value(empty)))
+    assert '_private_tools' not in empty_payload['result']
 
 
 async def _async_value(value: Any) -> Any:

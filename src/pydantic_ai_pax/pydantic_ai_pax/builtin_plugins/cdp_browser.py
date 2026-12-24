@@ -1,14 +1,16 @@
-"""Drive a local Chrome or Chromium tab with raw Chrome DevTools Protocol commands (`browser_cdp`), loaded on demand.
+"""Drive a local Chrome or Chromium tab with Chrome DevTools Protocol commands (`browser_cdp`), loaded on demand.
 
-The built-in `cdp_browser` plugin, off by default so the agent never drives a browser you didn't turn on: harness `CDPBrowser` registered with `defer_loading=True`, so its tool schema
-stays out of context and no browser starts until the model loads the capability and calls `browser_cdp`. If Chrome
-or Chromium is unavailable, loading the capability returns a clear, actionable error instead of failing Pax startup.
+The built-in `browser` plugin (stored on disk under its former `cdp_browser` id so older builds keep sharing
+preferences), off by default so the agent never drives a browser you didn't turn on: harness `CDPBrowser` registered
+with `defer_loading=True`, so its tool schema stays out of context and no browser starts until the model loads the
+capability and calls `browser_cdp`. If Chrome or Chromium is unavailable, loading the capability returns a clear,
+actionable error instead of failing Pax startup.
 """
 
 import shutil
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Generic, TypeVar
+from typing import Generic
 
 import anyio
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator
@@ -24,20 +26,31 @@ from pydantic_ai_harness.cdp_browser import (
 from pydantic_ai_harness.cdp_browser._client import find_chrome
 from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost, SessionEnd
 from pydantic_ai_pax.plugins.menus import FieldRow, ModelFieldSource, SettingsMenu
-from pydantic_ai_pax.runtime.permissions import ToolHoldGuard, host_permission_mode
+from pydantic_ai_pax.runtime.permissions import ToolHoldGuard
 from pydantic_ai_pax.runtime.session import latest_workspace_ref, local_workspace_provider
 
-CAPABILITY_ID = 'cdp_browser'
-_DESCRIPTION = 'Drive a Chrome tab with raw Chrome DevTools Protocol commands (`browser_cdp`).'
+CAPABILITY_ID = 'browser'
+_DESCRIPTION = 'Drive a Chrome tab with Chrome DevTools Protocol commands (`browser_cdp`).'
 
 
 class CDPBrowserSettings(BaseModel):
-    """The JSON a `cdp_browser` declaration may carry: `CDPBrowser`'s configurable options."""
+    """The JSON a `browser` declaration may carry: `CDPBrowser`'s configurable options."""
 
     model_config = ConfigDict(extra='forbid', frozen=True, strict=True)
     headless: bool = Field(
         default=True,
-        description='Run Chrome without a window; a visible window lets the model paste from your desktop clipboard.',
+        description='Run the browser without a window; a visible window lets the model paste from your desktop clipboard.',
+    )
+    allowed_domains: list[str] | None = Field(
+        default=None,
+        description=(
+            'Domains, with their subdomains, that navigation and page data requests (`fetch`, XHR, WebSocket, '
+            '`sendBeacon`) may reach; images and other subresources are not limited. Unset allows every public host.'
+        ),
+    )
+    block_private_addresses: bool = Field(
+        default=True,
+        description='Refuse loopback, private, and link-local addresses. Turn off to reach a local dev server.',
     )
     chrome_path: str | None = Field(
         default=None,
@@ -47,27 +60,6 @@ class CDPBrowserSettings(BaseModel):
         default=True,
         description='Run Chrome with its renderer sandbox. Turn off only where the sandbox cannot start.',
     )
-    allowed_domains: list[str] | None = Field(
-        default=None,
-        description=(
-            'Domains that navigation and page data requests (`fetch`, XHR, WebSocket) may reach; images and other '
-            'subresources are not limited. `None` allows every public host.'
-        ),
-    )
-    block_private_addresses: bool = Field(
-        default=True,
-        description='Refuse loopback, private, and link-local addresses. Turn off to reach a local dev server.',
-    )
-
-    @field_validator('chrome_path')
-    @classmethod
-    def _non_blank_path(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        stripped = value.strip()
-        if not stripped:
-            raise ValueError('Enter a path to Chrome or Chromium, or reset to auto-detect.')
-        return stripped
 
     @field_validator('allowed_domains')
     @classmethod
@@ -78,6 +70,16 @@ class CDPBrowserSettings(BaseModel):
         if not cleaned:
             raise ValueError('Name at least one domain, or reset to allow every public host.')
         return cleaned
+
+    @field_validator('chrome_path')
+    @classmethod
+    def _non_blank_path(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError('Enter a path to Chrome or Chromium, or reset to auto-detect.')
+        return stripped
 
 
 def _executable_exists(path: str) -> bool:
@@ -90,7 +92,7 @@ def _check_chrome_available(chrome_path: str | None) -> None:
         if not _executable_exists(chrome_path):
             raise FileNotFoundError(
                 f'Chrome or Chromium was not found at {chrome_path!r}. '
-                'Install Google Chrome or Chromium, or update `chrome_path` with `/plugins configure cdp_browser` '
+                'Install Google Chrome or Chromium, or update `chrome_path` with `/plugins configure browser` '
                 '(or reset it to auto-detect).'
             )
         return
@@ -100,13 +102,13 @@ def _check_chrome_available(chrome_path: str | None) -> None:
         raise FileNotFoundError(
             'Chrome or Chromium is not available: no browser binary was found. '
             'Install Google Chrome or Chromium, set `CHROME_PATH`, or configure `chrome_path` with '
-            '`/plugins configure cdp_browser`.'
+            '`/plugins configure browser`.'
         ) from None
     if not _executable_exists(found):
         raise FileNotFoundError(
             f'Chrome or Chromium was not found at {found!r} (from `CHROME_PATH`). '
             'Install Google Chrome or Chromium, update `CHROME_PATH`, or configure `chrome_path` with '
-            '`/plugins configure cdp_browser`.'
+            '`/plugins configure browser`.'
         )
 
 
@@ -133,9 +135,6 @@ class CDPBrowserPlugin(Plugin[CDPBrowserSettings, DepsT]):
             allowed_methods=(*DEFAULT_ALLOWED_CDP_METHODS, *FILE_UPLOAD_CDP_METHODS),
         )
 
-    def _permission_mode(self) -> str:
-        return host_permission_mode(self.host.setting)
-
     async def _check_available(self) -> str | None:
         try:
             await anyio.to_thread.run_sync(_check_chrome_available, self.settings.chrome_path)
@@ -161,9 +160,9 @@ class CDPBrowserPlugin(Plugin[CDPBrowserSettings, DepsT]):
     def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
         return (
             self._browser,
-            ToolHoldGuard[DepsT](
+            ToolHoldGuard[DepsT].for_host(
+                self.host,
                 capability_id=CAPABILITY_ID,
-                permission_mode=self._permission_mode,
                 reason='Browser access can reach external hosts.',
                 check_available=self._check_available,
                 upload_hold=self._upload_hold,
@@ -178,7 +177,6 @@ class CDPBrowserPlugin(Plugin[CDPBrowserSettings, DepsT]):
 
 
 _BOOL_CHOICES = ('true', 'false')
-_SettingsT = TypeVar('_SettingsT', bound=BaseModel)
 
 _ROWS: tuple[FieldRow, ...] = (
     FieldRow(
@@ -226,24 +224,20 @@ _ROWS: tuple[FieldRow, ...] = (
 )
 
 
-class DomainsFieldSource(ModelFieldSource[_SettingsT]):
-    """A browser settings menu whose `allowed_domains` row is typed and shown comma-separated."""
+class CDPBrowserSource(ModelFieldSource[CDPBrowserSettings], Generic[DepsT]):
+    """The settings menu's rows, read from and saved straight to the plugin's settings."""
+
+    title = 'Browser'
+
+    def __init__(self, host: PluginHost[DepsT]) -> None:
+        super().__init__(host, CDPBrowserSettings, title=self.title, rows=_ROWS)
 
     def current(self, row: FieldRow) -> str:
-        if row.key == 'allowed_domains' and (domains := getattr(self.settings, row.key)) is not None:
-            return ', '.join(domains)
+        if row.key == 'allowed_domains' and self.settings.allowed_domains is not None:
+            return ', '.join(self.settings.allowed_domains)
         return super().current(row)
 
     def parse(self, row: FieldRow, raw: str) -> JsonValue:
         if row.key == 'allowed_domains':
             return [part.strip() for part in raw.split(',')]
         return super().parse(row, raw)
-
-
-class CDPBrowserSource(DomainsFieldSource[CDPBrowserSettings], Generic[DepsT]):
-    """The settings menu's rows, read from and saved straight to the plugin's settings."""
-
-    title = 'CDP Browser'
-
-    def __init__(self, host: PluginHost[DepsT]) -> None:
-        super().__init__(host, CDPBrowserSettings, title=self.title, rows=_ROWS)

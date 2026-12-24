@@ -99,7 +99,8 @@ async def test_default_agent_lists_docs_without_reading_them(monkeypatch: pytest
     params = model.last_model_request_parameters
     assert params is not None
     assert [tool.name for tool in params.declared_function_tools] == ['load_capability']
-    assert {tool.name for tool in params.function_tools if tool.defer_loading} == DOC_TOOLS
+    # The docs capability's toolset is entered at the load, so its tools are not declared before then.
+    assert {tool.name for tool in params.function_tools} == {'load_capability'}
     instructions = '\n'.join(part.content for part in params.instruction_parts or ())
     assert 'clai_customization' not in instructions
     assert CATALOG_LINE in instructions

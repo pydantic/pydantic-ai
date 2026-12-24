@@ -1329,8 +1329,8 @@ class PlaywrightBrowserSession:
                         # fix a capability that was never started, so this one ends
                         # the run rather than becoming a tool result.
                         raise RuntimeError(
-                            'PlaywrightBrowser is not running: PlaywrightBrowser.wrap_run must be active before any '
-                            'browser tool.'
+                            'PlaywrightBrowser is not running: browser tools need a run with PlaywrightBrowser active, '
+                            'or an entered PlaywrightBrowserSession.'
                         )
                     await self._launch()
             if self.launch_error is not None:

@@ -15,6 +15,7 @@ from rich.color import ColorSystem
 from rich.console import Console
 from rich.style import Style
 from rich.text import Text
+from termflow.ansi.utils import visible_length
 
 from pydantic_ai.messages import TextPart
 from pydantic_ai_pax.ui.rendering import theme
@@ -88,10 +89,19 @@ def render_ansi(*, text: str, style: Style) -> str:
     return fresh.render(text, color_system=ColorSystem.TRUECOLOR)
 
 
+JOINERS_AND_MARKS = '\u200c\u200d\u200e\u200f\u061c'
+"""Zero-width non-joiner and joiner, and the direction marks LRM, RLM and ALM, which emoji and many scripts need.
+
+The marks act only as one invisible strong character (Unicode's bidi algorithm, UAX #9 section 2.6), unlike the
+embeddings, overrides and isolates (U+202A-202E, U+2066-2069), which reorder whole spans and stay unprintable.
+"""
+
+
 def _clean(line: Text) -> Text:
-    """A copy safe to replay: control characters shown as `?`, tabs expanded."""
+    """A copy safe to replay: control characters shown as `?`, tabs expanded, and `JOINERS_AND_MARKS` kept."""
     text = line.copy()
-    text.plain = ''.join(char if char.isprintable() or char == '\t' else '?' for char in text.plain)
+    keep = '\t' + JOINERS_AND_MARKS
+    text.plain = ''.join(char if char.isprintable() or char in keep else '?' for char in text.plain)
     text.expand_tabs(8)
     return text
 
@@ -105,11 +115,12 @@ def _encode(text: Text) -> str:
 
 
 def wrap(line: Text, *, width: int) -> tuple[str, ...]:
-    """Split a styled line into rows of at most `width` cells, counting wide characters as two."""
+    """Split a styled line into rows of at most `width` cells, breaking only between grapheme clusters."""
     text = _clean(line)
     rows: list[str] = []
     for piece in text.divide(cell_breaks(text.plain, width)):
-        piece.truncate(width, overflow='crop')
+        if visible_length(piece.plain) > width:  # a lone cluster wider than the row; Rich may measure others apart
+            piece.truncate(width, overflow='crop')
         rows.append(_encode(piece))
     return tuple(rows)
 
@@ -489,8 +500,10 @@ class MarkdownBlock(io.StringIO):
         if self.streaming:
             self._resized_while_streaming |= key != self._key
             return self._stream.all()
-        # A block that can expand renders from its source each time, as its source arrives after its row.
-        unchanged = key == self._key and not self._resized_while_streaming and self.expanded is None
+        # A block that can expand or was invalidated renders from its source each time, as its state arrives after its row.
+        unchanged = (
+            key == self._key and not self._resized_while_streaming and self.expanded is None and self._revision == 0
+        )
         if self.source is None or unchanged:
             return self._stream.all()
         rendered = _Lines(max_chars=self._stream.max_chars, max_lines=self._stream.max_lines)
