@@ -462,6 +462,7 @@ jobs:
           UV_NO_SYNC: "1"
         run: make typecheck-changed
 
+      # Run inside `quality checks`, which finishes several minutes before the test/coverage critical path.
       - name: Check public API compatibility with the latest release
         env:
           GH_TOKEN: ${{ github.token }}
