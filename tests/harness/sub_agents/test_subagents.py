@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterable, AsyncIterator
 from dataclasses import dataclass, field, replace
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal
 
@@ -1049,6 +1050,31 @@ class TestRunControls:
             await parent.run('go', usage=usage, usage_limits=UsageLimits(request_limit=6))
         assert usage.requests == 6
 
+    async def test_parallel_children_with_no_request_limit_count_each_others_requests_in_flight(self) -> None:
+        # A child under the parent's limit reserves its request even when its own budget has no `request_limit`, so
+        # its sibling counts it in flight: together they send the five requests the parent's limit leaves, not six.
+        sent: list[str] = []
+        budget = UsageLimits(request_limit=None, total_tokens_limit=1_000_000)
+        parent = Agent(
+            _delegate_in_parallel('a', 'b'),
+            deps_type=type(None),
+            capabilities=[
+                SubAgents(
+                    agents=[
+                        SubAgent(_endless_worker('a', sent=sent), usage_limits=budget),
+                        SubAgent(_endless_worker('b', sent=sent), usage_limits=budget),
+                    ]
+                )
+            ],
+        )
+        usage = RunUsage()
+        with pytest.raises(UsageLimitExceeded, match='request_limit of 6'):
+            await parent.run('go', usage=usage, usage_limits=UsageLimits(request_limit=6))
+        # A request still in flight when the limit stopped the run isn't counted.
+        assert set(sent) == {'a', 'b'}
+        assert len(sent) == 5
+        assert usage.requests <= 6
+
     async def test_child_with_own_budget_stops_at_the_parent_token_limit(self) -> None:
         # The parent's token ceiling counts the child's tokens while it runs, not only once its usage is added.
         def parent_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -1069,8 +1095,104 @@ class TestRunControls:
         usage = RunUsage()
         with pytest.raises(UsageLimitExceeded, match='total_tokens_limit of 35'):
             await parent.run('go', usage=usage, usage_limits=UsageLimits(total_tokens_limit=35))
-        # The parent's request and three of the child's: a fourth would start past the ceiling.
+        # The parent's request and three of the child's: the third's response takes the tree past the ceiling.
         assert (usage.requests, usage.total_tokens) == (4, 40)
+
+    @pytest.mark.parametrize(
+        ('limits', 'child_usage', 'match'),
+        [
+            (UsageLimits(total_tokens_limit=25), RequestUsage(input_tokens=30), 'total_tokens_limit of 25'),
+            (UsageLimits(cost_limit=Decimal('0.5')), RequestUsage(input_tokens=1, cost=Decimal(1)), 'cost_limit'),
+        ],
+        ids=['tokens', 'cost'],
+    )
+    async def test_child_with_own_budget_stops_once_a_response_passes_the_parent_spend_limit(
+        self, limits: UsageLimits, child_usage: RequestUsage, match: str
+    ) -> None:
+        # Checked once the child's response is committed, not only before its next request, so the tool call the
+        # response makes doesn't run.
+        ran: list[str] = []
+
+        def worker_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(parts=[ToolCallPart('act', {})], usage=child_usage)
+
+        worker = Agent(FunctionModel(worker_fn), name='worker')
+
+        # The parent's spend limit, on tokens or cost, stops the child before this runs.
+        @worker.tool_plain
+        def act() -> str:  # pragma: no cover
+            ran.append('act')
+            return 'ok'
+
+        def parent_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(
+                parts=[ToolCallPart('delegate_task', {'agent_name': 'worker', 'task': 't'})],
+                usage=RequestUsage(input_tokens=1),
+            )
+
+        parent = Agent(
+            FunctionModel(parent_fn),
+            deps_type=type(None),
+            capabilities=[SubAgents(agents=[SubAgent(worker, usage_limits=UsageLimits(request_limit=50))])],
+        )
+        with pytest.raises(UsageLimitExceeded, match=match):
+            await parent.run('go', usage_limits=limits)
+        assert ran == []
+
+    async def test_child_with_own_budget_stops_at_the_parent_tool_calls_limit(self) -> None:
+        # The parent's `tool_calls_limit` applies before each of the child's tool calls, counting the child's whole
+        # batch and the parent's own `delegate_task` call in flight, not only once the child's usage is added.
+        ran: list[str] = []
+
+        def worker_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            step = len([message for message in messages if isinstance(message, ModelResponse)])
+            return ModelResponse(parts=[ToolCallPart('act', {}, tool_call_id=f'act-{step}')])
+
+        worker = Agent(FunctionModel(worker_fn), name='worker')
+
+        @worker.tool_plain
+        def act() -> str:
+            ran.append('act')
+            return 'ok'
+
+        parent = Agent(
+            _delegate_then_finish('worker'),
+            deps_type=type(None),
+            capabilities=[SubAgents(agents=[SubAgent(worker, usage_limits=UsageLimits(request_limit=50))])],
+        )
+        usage = RunUsage()
+        with pytest.raises(UsageLimitExceeded, match='tool_calls_limit of 2'):
+            await parent.run('go', usage=usage, usage_limits=UsageLimits(tool_calls_limit=2))
+        # The `delegate_task` call, reserved while it runs, and the child's first: its second would pass the limit,
+        # which it would leave room for if the delegating call didn't count.
+        assert ran == ['act']
+
+    async def test_child_batch_that_does_not_fit_under_the_parent_tool_calls_limit_runs_no_call(self) -> None:
+        # The child's batch is reserved before any of its calls runs, so a batch that doesn't fit under the parent's
+        # `tool_calls_limit` runs none of its calls, as core does for a run's own limit.
+        ran: list[str] = []
+
+        def worker_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(
+                parts=[ToolCallPart('act', {}, tool_call_id='a'), ToolCallPart('act', {}, tool_call_id='b')]
+            )
+
+        worker = Agent(FunctionModel(worker_fn), name='worker')
+
+        @worker.tool_plain
+        def act() -> str:  # pragma: no cover
+            ran.append('act')
+            return 'ok'
+
+        parent = Agent(
+            _delegate_then_finish('worker'),
+            deps_type=type(None),
+            capabilities=[SubAgents(agents=[SubAgent(worker, usage_limits=UsageLimits(request_limit=50))])],
+        )
+        with pytest.raises(UsageLimitExceeded, match='tool_calls_limit of 2'):
+            await parent.run('go', usage=RunUsage(), usage_limits=UsageLimits(tool_calls_limit=2))
+        # The `delegate_task` call leaves room for one of the batch's two calls, not both.
+        assert ran == []
 
     async def test_nested_child_with_own_budget_stops_at_the_top_level_limit(self) -> None:
         # The limit of every run above a child applies to it, not only its parent's own budget.

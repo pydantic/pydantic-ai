@@ -354,9 +354,10 @@ alone (without keeping a browser process alive), a `browser_profile` with a
 
 `'agent'` scope is not compatible with durable execution capabilities such as
 Temporal, DBOS, or Prefect: its live browser session and lock cannot survive an
-activity, process, or replay boundary. If composing this capability with
-durable execution, use the default `'call'` scope so each tool invocation owns
-its browser. Under an engine that runs tools in another process, such as
+activity, process, or replay boundary, so the capability refuses any durable
+engine in that scope with a `UserError` when the agent is built. If composing
+this capability with durable execution, use the default `'call'` scope so each
+tool invocation owns its browser. Under an engine that runs tools in another process, such as
 Temporal or Hatchet, also set `llm`: the tool's unit has no run's model for the
 browser agent, so the capability refuses it otherwise. Under DBOS,
 `browse_web` runs outside a recorded step, so recovering a workflow runs the

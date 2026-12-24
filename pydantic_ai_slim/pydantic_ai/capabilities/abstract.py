@@ -376,11 +376,13 @@ _ModelRequestHook: TypeAlias = Literal[
 ]
 _RunHook: TypeAlias = Literal[
     'before_run',
+    'after_run',
     'wrap_run',
     'before_node_run',
     'after_node_run',
     'wrap_node_run',
     'on_node_run_error',
+    'on_run_error',
 ]
 _OutputHook: TypeAlias = Literal[
     'before_output_validate',
@@ -392,7 +394,11 @@ _OutputHook: TypeAlias = Literal[
     'wrap_output_process',
     'on_output_process_error',
 ]
-_HeldHook: TypeAlias = _ModelRequestHook | _RunHook | _OutputHook
+_DeferredCallHook: TypeAlias = Literal[
+    # The content of a result it supplies for a call reaches the model as the handler's own text.
+    'handle_deferred_tool_calls',
+]
+_HeldHook: TypeAlias = _ModelRequestHook | _RunHook | _OutputHook | _DeferredCallHook
 """A hook in which what a capability below `'operator'` adds to the run's history, or the retry it asks for, is held to
 its authority."""
 

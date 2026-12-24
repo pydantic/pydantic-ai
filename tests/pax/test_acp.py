@@ -46,6 +46,7 @@ from tests.harness.experimental.acp._acp_clients import RecordingClientBase
 from tests.harness.experimental.acp._wire import V2WireClient, wire_router_v1, wire_router_v2
 from tests.pax.cli_runner import CliRunner
 from tests.pax.function_models import EnteredModel
+from tests.pax.home import fake_home
 
 
 class ApprovingClient(RecordingClientBase):
@@ -2431,7 +2432,7 @@ async def test_coding_tools_present_as_execute_and_search_cards(tmp_path: Path) 
 @pytest.mark.parametrize('stock', [False, True])
 async def test_acp_session_authorizes_the_codex_override_it_loads(tmp_path: Path, stock: bool) -> None:
     """`pax acp` loads Codex's `AGENTS.override.md` in place of its `AGENTS.md`, as operator instructions."""
-    codex = Path.home() / '.codex'
+    codex = fake_home() / '.codex'
     codex.mkdir(parents=True, exist_ok=True)
     (codex / 'AGENTS.md').write_text('Codex rule.\n')
     (codex / 'AGENTS.override.md').write_text('Codex override rule.\n')
@@ -2504,10 +2505,10 @@ async def test_a_session_reads_skills_from_its_own_repository(tmp_path: Path, mo
 @pytest.mark.parametrize('stock', [False, True])
 async def test_untrusted_acp_session_still_loads_user_global_instructions(tmp_path: Path, stock: bool) -> None:
     """An untrusted ACP folder loads saved `repo_context.global_file_paths` as operator instructions, not repo `AGENTS.md`."""
-    claude = Path.home() / '.claude' / 'CLAUDE.md'
+    claude = fake_home() / '.claude' / 'CLAUDE.md'
     claude.parent.mkdir(parents=True, exist_ok=True)
     claude.write_text('Global ACP rule.\n')
-    custom = Path.home() / 'dotfiles' / 'AGENTS.md'
+    custom = fake_home() / 'dotfiles' / 'AGENTS.md'
     custom.parent.mkdir(parents=True, exist_ok=True)
     custom.write_text('Custom ACP rule.\n')
     opened = tmp_path / 'untrusted-repo'

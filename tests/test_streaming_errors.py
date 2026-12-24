@@ -30,7 +30,7 @@ with try_import() as anthropic_imports:
     from pydantic_ai.models.anthropic import AnthropicModel
     from pydantic_ai.providers.anthropic import AnthropicProvider
 
-    from .models.test_anthropic import MockAnthropic
+    from .models.mock_anthropic import MockAnthropic
 
 with try_import() as openai_imports:
     from openai import APIConnectionError as OpenAIConnectionError, APIStatusError as OpenAIStatusError

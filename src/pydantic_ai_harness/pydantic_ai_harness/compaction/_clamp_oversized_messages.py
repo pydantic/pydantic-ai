@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import KW_ONLY, dataclass, replace
-from typing import TYPE_CHECKING
 
 from pydantic import JsonValue
 from pydantic_core import to_json
@@ -18,10 +17,7 @@ from pydantic_ai.messages import (
     ToolCallPart,
 )
 from pydantic_ai.tools import AgentDepsT, RunContext
-from pydantic_ai_harness.compaction._shared import compact_with_span, context_for_request, estimate_text_tokens
-
-if TYPE_CHECKING:
-    from pydantic_ai.models import ModelRequestContext
+from pydantic_ai_harness.compaction._shared import compact_with_span, estimate_text_tokens
 
 _CLAMP_MARKER = '\n[clamped: removed {removed} of {original} characters]\n'
 """Inserted between the head and tail slices of a clamped part. `{removed}` and `{original}`
@@ -219,30 +215,13 @@ class ClampOversizedMessages(AbstractCapability[AgentDepsT]):
             out.append(replace(message, parts=new_parts) if changed else message)
         return out
 
-    async def before_model_request(
-        self,
-        ctx: RunContext[AgentDepsT],
-        request_context: ModelRequestContext,
-    ) -> ModelRequestContext:
-        """Clamp any oversized response part of the request and of the run's history before the request is sent.
-
-        The request is clamped as earlier hooks left it, so their request-only edits are kept; the history is
-        clamped on its own, so it never takes those edits on and needn't share message objects with the request.
-        """
-        messages: list[ModelMessage] = list(request_context.messages)
-        request_ctx = context_for_request(ctx, request_context)
-        compacted = await compact_with_span(
-            request_ctx,
+    async def process_history(self, ctx: RunContext[AgentDepsT], messages: list[ModelMessage]) -> list[ModelMessage]:
+        """Clamp any oversized response part; the clamped history is sent and kept."""
+        # Not recorded: clamping's own reclaim has never fed the usage-reporter correction.
+        return await compact_with_span(
+            ctx,
             strategy=self.strategy_id,
             messages=messages,
-            compact=lambda: self.compact(messages, request_ctx),
+            compact=lambda: self.compact(messages, ctx),
             tokenizer=self.tokenizer,
         )
-        history = list(ctx.messages)
-        clamped_history = await self.compact(history, ctx)
-        if any(new is not old for new, old in zip(clamped_history, history)):
-            ctx.messages[:] = clamped_history
-        if compacted is messages:
-            return request_context
-        # Not recorded: clamping's own reclaim has never fed the usage-reporter correction.
-        return replace(request_context, messages=compacted)

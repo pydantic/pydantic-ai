@@ -46,7 +46,7 @@ from ._tool_status import (
     TOOL_SKIPPED_FINAL_ALREADY_PROCESSED,
     pending_output_refusal,
 )
-from ._usage_reservations import ToolCallReservation, reserved_tool_calls
+from ._usage_reservations import ToolCallReservation, reserved_tool_calls, reserves
 from .exceptions import ToolFailedError, ToolRetryError
 from .tools import (
     DeferredToolRequests,
@@ -202,6 +202,12 @@ class NestedCallSegment:
     content: str | Sequence[_messages.UserContent]
     """The called tool's `ToolReturn.content`."""
 
+    outer_capability_ids: tuple[str | None, ...] = ()
+    """The run ids of the capabilities the content passed through after `capability_id`'s, innermost first.
+
+    Such as the called tool's, when the content is what a deferred-call handler supplied for the tool's call.
+    """
+
 
 class NestedCallContent(list[_messages.UserContent]):
     """The `ToolReturn.content` of the tools a tool called, keeping the capability each of those tools came from.
@@ -235,12 +241,15 @@ class NestedCallContent(list[_messages.UserContent]):
         """
         if not self.matches_segments():
             contributors = dict.fromkeys(
-                segment.capability_id for segment in self.segments if segment.capability_id is not None
+                capability_id
+                for segment in self.segments
+                for capability_id in (segment.capability_id, *segment.outer_capability_ids)
+                if capability_id is not None
             )
             yield tuple(contributors), list(self)
             return
         for segment in self.segments:
-            yield (segment.capability_id,), segment.content
+            yield (segment.capability_id, *segment.outer_capability_ids), segment.content
 
 
 def tool_user_parts(
@@ -934,7 +943,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         The check also counts the calls other runs sharing this usage (delegates, or the run that delegated to
         this one) have reserved but not finished. A gate call counts as two, as it does once it has run.
         """
-        if self.ctx.deps.usage_limits.tool_calls_limit is None or not calls:
+        if not calls or not reserves(self.ctx.deps.usage_limits.tool_calls_limit):
             return
         usage = self.ctx.state.usage
         if self.tool_call_reservation is None:
@@ -1588,18 +1597,21 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
                 try:
                     # Even a barrier (or sole) call runs as a task, so events it emits
                     # surface to stream consumers while it is still executing.
-                    async for item in _iter_completed_or_buffered(
-                        list(tasks_by_index.values()), self.ctx.state.event_stream_buffer
-                    ):
-                        if not isinstance(item, asyncio.Task):
-                            # A buffered run event; `parallel_ordered_events` only defers
-                            # function-tool result events, so this streams live in both modes
-                            # (same split as the exhaustive path).
-                            yield item
-                        elif not ordered_events and (
-                            event := self._settle_call(item, index_by_task[item], tool_calls, results)
-                        ):
-                            yield event
+                    # Closed on the way out, also when the body raises or is cancelled, so its waiter is removed
+                    # now rather than whenever the generator is garbage collected.
+                    async with aclosing(
+                        _iter_completed_or_buffered(list(tasks_by_index.values()), self.ctx.state.event_stream_buffer)
+                    ) as items:
+                        async for item in items:
+                            if not isinstance(item, asyncio.Task):
+                                # A buffered run event; `parallel_ordered_events` only defers
+                                # function-tool result events, so this streams live in both modes
+                                # (same split as the exhaustive path).
+                                yield item
+                            elif not ordered_events and (
+                                event := self._settle_call(item, index_by_task[item], tool_calls, results)
+                            ):
+                                yield event
                     # Under `parallel_ordered_events`, settle the segment in emission order once every task is
                     # done; in the other modes nothing is left unsettled here. Ordering the results here rather
                     # than as tasks complete is the whole point of the mode: it also pins which sibling's
@@ -2286,13 +2298,17 @@ class _ExhaustiveProcessor(_ToolCallProcessor[DepsT, NodeRunEndT]):
                     for i in segment
                 ]
                 try:
-                    async for item in _iter_completed_or_buffered(tasks, self.ctx.state.event_stream_buffer):
-                        if not isinstance(item, asyncio.Task):
-                            # A buffered run event; `parallel_ordered_events` only defers
-                            # function-tool result events, so this streams live in both modes.
-                            yield item
-                        elif event := self._settle_payload(*item.result(), results, ordered_events=ordered_events):
-                            yield event
+                    # Closed on the way out, as in the graceful path.
+                    async with aclosing(
+                        _iter_completed_or_buffered(tasks, self.ctx.state.event_stream_buffer)
+                    ) as items:
+                        async for item in items:
+                            if not isinstance(item, asyncio.Task):
+                                # A buffered run event; `parallel_ordered_events` only defers
+                                # function-tool result events, so this streams live in both modes.
+                                yield item
+                            elif event := self._settle_payload(*item.result(), results, ordered_events=ordered_events):
+                                yield event
                 except BaseException as e:
                     await cancel_and_drain(
                         *tasks,

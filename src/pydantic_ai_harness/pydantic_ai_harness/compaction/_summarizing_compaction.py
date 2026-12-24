@@ -106,6 +106,7 @@ from pydantic_ai_harness.compaction._shared import (
 )
 from pydantic_ai_harness.compaction._summary import (
     SUMMARY_PREFIX,
+    MigratesLegacySummaries,
     WrittenSummary,
     is_legacy_summary,
     is_summary_part,
@@ -530,7 +531,7 @@ def _is_valid_summary_prompt(prompt: str) -> bool:
     },
 )
 @dataclass
-class SummarizingCompaction(AbstractCapability[AgentDepsT]):
+class SummarizingCompaction(MigratesLegacySummaries[AgentDepsT], AbstractCapability[AgentDepsT]):
     """Compact the conversation by summarizing older messages with a model call.
 
     When compaction is requested, older messages are replaced with a structured summary,
