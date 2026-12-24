@@ -16,7 +16,7 @@ from __future__ import annotations as _annotations
 
 import json
 import os
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any, Literal, cast
@@ -29,6 +29,7 @@ from pydantic import BaseModel, JsonValue
 
 from pydantic_ai import Agent, AgentRunResult, BinaryContent, CachePoint, ImageUrl, PromptedOutput, RunContext
 from pydantic_ai._framing import lookalike_note_announcement
+from pydantic_ai.capabilities import AbstractCapability, Capability, CompactionThreshold, NativeCompaction
 from pydantic_ai.computer_use import COMPUTER_KIND
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
@@ -36,12 +37,16 @@ from pydantic_ai.messages import (
     BinaryImage,
     CapabilityLoadDeltaPart,
     CompactionPart,
+    CompactionSurvival,
+    DataCapabilityPart,
+    InstructionDeltaPart,
     InstructionId,
     InstructionPart,
     ModelMessage,
     ModelMessagesTypeAdapter,
     ModelRequest,
     ModelResponse,
+    OperatorSource,
     SystemPromptPart,
     TextPart,
     ToolAvailabilityDeltaPart,
@@ -2321,6 +2326,196 @@ async def test_openai_responses_auto_chain_continues_after_a_generated_notice(
         [{'role': 'user', 'content': 'When?'}],
         [{'role': 'user', 'content': 'Which carrier?'}],
     ]
+
+
+@dataclass
+class _CompactionSurvivingNotePart(
+    DataCapabilityPart[str],
+    namespace='demo',
+    name='note',
+    tag='note',
+    compaction_survival=CompactionSurvival(keep_latest_by=()),
+):
+    pass
+
+
+class _EmitNoteOnce(AbstractCapability[Any]):
+    emitted: bool = False
+
+    async def before_model_request(
+        self, ctx: RunContext[Any], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        if not self.emitted:
+            self.emitted = True
+            ctx.enqueue(_CompactionSurvivingNotePart(content='Persistent context.', source=OperatorSource()))
+        return request_context
+
+
+class _LoweredRule(AbstractCapability[Any]):
+    def get_instructions(self):
+        return 'Lowered rule.'
+
+
+def _compaction_chain_payload(n: int, *, load_first: bool) -> dict[str, Any]:
+    if load_first and n == 1:
+        output: list[dict[str, Any]] = [
+            {
+                'id': 'fc_1',
+                'type': 'function_call',
+                'call_id': 'call_1',
+                'name': 'load_capability',
+                'arguments': '{"id": "deferred"}',
+            }
+        ]
+        in_tok = 100
+    elif n <= (3 if load_first else 2):
+        output = [{'id': f'fc_{n}', 'type': 'function_call', 'call_id': f'call_{n}', 'name': 'ping', 'arguments': '{}'}]
+        in_tok = 500 if n == (2 if load_first else 1) else 100
+    else:
+        output = [
+            {
+                'id': f'msg_{n}',
+                'type': 'message',
+                'role': 'assistant',
+                'status': 'completed',
+                'content': [{'type': 'output_text', 'text': 'done', 'annotations': []}],
+            }
+        ]
+        in_tok = 100
+    return {
+        'id': f'resp_{n}',
+        'object': 'response',
+        'created_at': 1700000000,
+        'model': 'gpt-5.5',
+        'status': 'completed',
+        'output': output,
+        'usage': {
+            'input_tokens': in_tok,
+            'input_tokens_details': {'cached_tokens': 0},
+            'output_tokens': 10,
+            'output_tokens_details': {'reasoning_tokens': 0},
+            'total_tokens': in_tok + 10,
+        },
+    }
+
+
+@pytest.mark.moves_cache_prefix(reason='compaction replaces the history the next request is built on')
+@pytest.mark.parametrize(
+    ('case', 'expected_previous'),
+    [
+        pytest.param('surviving-part', 'resp_2', id='surviving-part'),
+        pytest.param('surviving-part-with-instructions', 'resp_2', id='surviving-part-with-instructions'),
+        pytest.param('lowered-instructions', 'resp_2', id='lowered-instructions'),
+        pytest.param('lost-capability-load', 'resp_3', id='lost-capability-load'),
+    ],
+)
+async def test_openai_responses_auto_chain_continues_after_compaction_generated_content(
+    allow_model_requests: None,
+    monkeypatch: pytest.MonkeyPatch,
+    case: Literal['surviving-part', 'surviving-part-with-instructions', 'lowered-instructions', 'lost-capability-load'],
+    expected_previous: str,
+):
+    """After a mid-run native compaction, the content rendered onto the undated request it leaves behind renders
+    the same on every later request, so the last request continues the `'auto'` chain with one new input item
+    instead of resending the post-compaction history. The clock advances on every read, so any wall-clock stamp
+    on that content breaks the chain. A mocked wire transport is used because the chain's continuation is a
+    property of the requests sent, which no cassette asserts."""
+    bodies: list[dict[str, Any]] = []
+    count = 0
+    load_first = case == 'lost-capability-load'
+
+    def handler(req: httpx2.Request) -> httpx2.Response:
+        nonlocal count
+        bodies.append(json.loads(req.content))
+        if req.url.path.endswith('/compact'):
+            return httpx2.Response(
+                200,
+                json={
+                    'id': 'cmp_1',
+                    'object': 'response.compaction',
+                    'created_at': 1700000000,
+                    'output': [{'id': 'ci_1', 'type': 'compaction', 'encrypted_content': 'enc_blob'}],
+                    'usage': {'input_tokens': 500, 'output_tokens': 50, 'total_tokens': 550},
+                },
+            )
+        count += 1
+        return httpx2.Response(200, json=_compaction_chain_payload(count, load_first=load_first))
+
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+
+    def fake_now() -> datetime:
+        nonlocal now
+        now += timedelta(seconds=1)
+        return now
+
+    monkeypatch.setattr('pydantic_ai._utils.now_utc', fake_now)
+
+    if case == 'lowered-instructions':
+        capabilities: list[AbstractCapability[Any]] = [_LoweredRule().with_authority('user')]
+    elif load_first:
+        capabilities = [
+            Capability[Any](
+                id='deferred', description='Deferred.', instructions='Deferred instructions.', defer_loading=True
+            )
+        ]
+    else:
+        capabilities = [_EmitNoteOnce()]
+    capabilities += [CompactionThreshold(tokens=200), NativeCompaction()]
+
+    client = AsyncOpenAI(api_key='test', http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)))
+    model = OpenAIResponsesModel('gpt-5.5', provider=OpenAIProvider(openai_client=client))
+    agent = Agent(
+        model,
+        instructions='Be brief.' if case == 'surviving-part-with-instructions' else None,
+        model_settings=OpenAIResponsesModelSettings(openai_previous_response_id='auto'),
+        capabilities=capabilities,
+    )
+
+    @agent.tool_plain
+    async def ping() -> str:
+        return 'pong'
+
+    await agent.run('start')
+
+    assert bodies[-1].get('previous_response_id') == expected_previous
+    assert len(bodies[-1].get('input', [])) == 1
+
+
+async def test_openai_responses_auto_chain_continues_after_an_undated_operator_instruction_change(
+    allow_model_requests: None, monkeypatch: pytest.MonkeyPatch
+):
+    """An operator instruction change on an undated request renders the same on every request, so the follow-up
+    continues the `'auto'` chain with one new input item instead of resending the history. The clock advances on
+    every read, so any wall-clock stamp on the rendered statement breaks the chain."""
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+
+    def fake_now() -> datetime:
+        nonlocal now
+        now += timedelta(seconds=1)
+        return now
+
+    monkeypatch.setattr('pydantic_ai._utils.now_utc', fake_now)
+
+    mock_client = MockOpenAIResponses.create_mock([responses_completion('first'), responses_completion('second')])
+    model = OpenAIResponsesModel('gpt-6.2-sol', provider=OpenAIProvider(openai_client=mock_client))
+    agent = Agent(model, model_settings=OpenAIResponsesModelSettings(openai_previous_response_id='auto'))
+    history: list[ModelMessage] = [
+        ModelRequest(
+            timestamp=None,
+            parts=[
+                UserPromptPart('First.'),
+                InstructionDeltaPart(id=InstructionId(AgentInstructionSource()), content='Changed rule.'),
+            ],
+        ),
+        ModelResponse(parts=[TextPart('Hello.')], provider_name='openai', provider_response_id='resp_0'),
+    ]
+
+    first = await agent.run('Second?', message_history=history)
+    await agent.run('Third?', message_history=first.all_messages())
+
+    second_request = get_mock_responses_kwargs(mock_client)[1]
+    assert second_request['previous_response_id'] == first.response.provider_response_id
+    assert second_request['input'] == [{'role': 'user', 'content': 'Third?'}]
 
 
 async def test_openai_responses_auto_chain_with_cache_instructions(allow_model_requests: None):

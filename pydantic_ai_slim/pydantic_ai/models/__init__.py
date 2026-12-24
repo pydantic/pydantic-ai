@@ -5955,7 +5955,7 @@ def _insert_instruction_restatement(
         return messages
     request_index, request = found
     # The instruction prefix the run already sends at operator authority, restated as it is.
-    restatement = system_voice(OperatorText(instructions), timestamp=request.timestamp or _utils.now_utc())
+    restatement = system_voice(OperatorText(instructions), timestamp=request.timestamp or _UNDATED_REQUEST_TIME)
     at = next(
         (index for index, part in enumerate(request.parts) if isinstance(part, InstructionDeltaPart)),
         len(request.parts),
@@ -6935,7 +6935,7 @@ def _project_instruction_state(
                 # effect until the compaction that ends the load.
                 # A block below operator authority went to `_project_lowered_statement` above: this one is operator's.
                 text = OperatorText(part.render(inline_system=inline_system, previous=loaded.apply(part)))
-                parts.append(system_voice(text, timestamp=message.timestamp or _utils.now_utc()))
+                parts.append(system_voice(text, timestamp=message.timestamp or _UNDATED_REQUEST_TIME))
             elif not isinstance(part, InstructionDeltaPart):
                 if in_loads_window:
                     loaded.observe(part)
@@ -6946,7 +6946,7 @@ def _project_instruction_state(
             elif index >= current_start and part_index > opened_at and part.id is not None:
                 # As above: a change below operator authority was projected as a lowered statement.
                 text = OperatorText(part.render(inline_system=inline_system, previous=values.apply(part)))
-                parts.append(system_voice(text, timestamp=message.timestamp or _utils.now_utc()))
+                parts.append(system_voice(text, timestamp=message.timestamp or _UNDATED_REQUEST_TIME))
         instructions = message.instructions
         if (
             window is not None
@@ -6985,7 +6985,7 @@ def _project_lowered_statement(
     return lowered_instruction_statement(
         part,
         restated=restated,
-        timestamp=message.timestamp or _utils.now_utc(),
+        timestamp=message.timestamp or _UNDATED_REQUEST_TIME,
         supersedes_operator=supersedes_operator or statement_capability_id(part) in superseded,
     )
 
