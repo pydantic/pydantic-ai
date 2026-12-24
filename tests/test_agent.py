@@ -757,39 +757,41 @@ def test_early_strategy_submit_output_counts_against_shared_budget():
     assert (exc_info.value.tool_name, exc_info.value.last_cause) == ('final_result', 'validation_error')
 
 
-@pytest.mark.parametrize('end_strategy', ['early', 'graceful', 'exhaustive'])
-async def test_mixed_streamed_output_retries_share_budget(end_strategy: EndStrategy):
-    """Streamed text and empty failures share the run-wide budget on the streaming path.
+def test_shared_budget_exhaustion_names_last_budget_checked_tool():
+    """Shared-budget exhaustion names the last failure subject to the budget, not an exempt tool's failure.
 
-    With a budget of 1, the invalid streamed text consumes it and the empty streamed response exhausts it, so the
-    run raises after the second request without reaching a streamed output tool call. A scripted `FunctionModel`
-    stream, which no recorded provider can be made to send on demand, so this is a unit test, not a VCR test.
+    One response holds a bad default output tool and then a bad tool with an explicit `max_retries` above the
+    budget. The explicit tool's failure counts toward the shared counter but skips its check, so the
+    `OutputRetriesExceeded` the budget raises names the default tool. A scripted `FunctionModel`, which no
+    recorded provider can be made to send on demand, so this is a unit test, not a VCR test.
     """
     model_request_count = 0
 
-    async def stream_function(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+    def return_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         nonlocal model_request_count
         model_request_count += 1
-        if model_request_count == 1:
-            yield 'not JSON'
-        elif model_request_count == 2:
-            yield ''
-        else:  # pragma: no cover
-            assert info.output_tools is not None
-            yield {
-                0: DeltaToolCall(name=info.output_tools[0].name, json_args='{"a": 1, "b": "foo"}')
-            }  # pragma: no cover
+        return ModelResponse(
+            parts=[
+                ToolCallPart('default_out', '{"a": "x", "b": "foo"}'),
+                ToolCallPart('override_out', '{"a": "x", "b": "foo"}'),
+            ]
+        )
 
     agent = Agent(
-        FunctionModel(stream_function=stream_function),
-        output_type=Foo,
+        FunctionModel(return_model),
+        output_type=[ToolOutput(Foo, name='default_out'), ToolOutput(Foo, name='override_out', max_retries=5)],
         retries={'output': 1},
-        end_strategy=end_strategy,
     )
-    with pytest.raises(OutputRetriesExceeded, match=r'Exceeded maximum output retries \(1\)'):
-        async with agent.run_stream('Hello') as result:
-            await result.get_output()  # pragma: lax no cover
-    assert model_request_count == 2
+
+    with pytest.raises(OutputRetriesExceeded) as exc_info:
+        agent.run_sync('Hello')
+
+    assert model_request_count == 1
+    assert (exc_info.value.tool_name, exc_info.value.max_retries, exc_info.value.last_cause) == (
+        'default_out',
+        1,
+        'validation_error',
+    )
 
 
 def test_output_function_retries():

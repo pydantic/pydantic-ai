@@ -1023,23 +1023,17 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         if self.final_result is None and self.submission_exhausted is not None:
             raise self.submission_exhausted
 
-    def _output_tool_max_retries(self, tool: ToolsetTool[DepsT] | None) -> int | None:
-        return tool.max_retries if tool is not None else None
-
-    def _output_tool_by_name(self, tool_name: str) -> ToolsetTool[DepsT] | None:
-        tools = self.tool_manager.tools
-        return tools.get(tool_name) if tools else None
-
     def _note_counted_output_retry(
-        self, tool_name: str, cause: _messages.ToolRetryCause, tool_max_retries: int | None
+        self, tool_name: str, cause: _messages.ToolRetryCause, tool: ToolsetTool[DepsT] | None
     ) -> None:
         """Record a counted output failure for the shared-budget check on commit.
 
         A tool whose effective limit is above the run's output budget — an explicit
-        `ToolOutput(max_retries=N)` with `N` over the budget — skips that check for that tool only.
+        `ToolOutput(max_retries=N)` with `N` over the budget — skips that check for that tool only,
+        so its failure is not the one the shared budget names when it raises.
         """
-        self.last_counted_output_retry = (tool_name, cause)
-        if tool_max_retries is None or tool_max_retries <= self.ctx.deps.max_output_retries:
+        if tool is None or tool.max_retries <= self.ctx.deps.max_output_retries:
+            self.last_counted_output_retry = (tool_name, cause)
             self.counted_output_retry_checked = True
 
     def _commit_output_retry_increments(self) -> None:
@@ -1141,9 +1135,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             retry_part = tool_bound_retry_part(validated.validation_error)
             self.output_retries_increment += 1
             assert retry_part.retry is not None
-            self._note_counted_output_retry(
-                call.tool_name, retry_part.retry.cause, self._output_tool_max_retries(validated.tool)
-            )
+            self._note_counted_output_retry(call.tool_name, retry_part.retry.cause, validated.tool)
             return _OutputCallResult(call=call, args_valid=False, retry_part=retry_part)
 
         try:
@@ -1156,9 +1148,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             retry_part = tool_bound_retry_part(e)
             self.output_retries_increment += 1
             assert retry_part.retry is not None
-            self._note_counted_output_retry(
-                call.tool_name, retry_part.retry.cause, self._output_tool_max_retries(validated.tool)
-            )
+            self._note_counted_output_retry(call.tool_name, retry_part.retry.cause, validated.tool)
             return _OutputCallResult(call=call, args_valid=True, retry_part=retry_part)
 
         final_result = result.FinalResult(result_data, call.tool_name, call.tool_call_id)
@@ -1235,9 +1225,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         if submission.counted_retry is not None:
             counted_tool_name, counted_cause = submission.counted_retry
             self._note_counted_output_retry(
-                counted_tool_name,
-                counted_cause,
-                self._output_tool_max_retries(self._output_tool_by_name(counted_tool_name)),
+                counted_tool_name, counted_cause, (self.tool_manager.tools or {}).get(counted_tool_name)
             )
         if submission.exhausted is not None and self.submission_exhausted is None:
             self.submission_exhausted = submission.exhausted
