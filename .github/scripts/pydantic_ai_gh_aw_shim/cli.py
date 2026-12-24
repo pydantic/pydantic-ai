@@ -359,32 +359,52 @@ def request_budget_notice(ctx: RunContext[object]) -> str | None:
     return REQUEST_BUDGET_NOTICE
 
 
-def as_request_limit(error: BaseException, usage: RunUsage, request_limit: int | None) -> BaseException:
-    """`error` as the request limit it stands for, when the model spent the request reserve calling withdrawn tools.
+def as_reserve_limit(error: BaseException, usage: RunUsage, request_limit: int | None) -> BaseException:
+    """`error` as the limit it stands for, when the model spent a reserve calling withdrawn tools.
 
-    The last tenth of the run's requests offers only the safe-output tools. A call to another tool is refused
-    without running, and a model that keeps calling one runs out of that tool's retries before the limit. That ends
-    the run inside its reserve as surely as reaching the limit would, so it is reported, and once the safe output is
-    written succeeds, the same way.
+    The last tenth of the run's requests, and the run's time reserve, offer only the safe-output tools. A call to
+    another tool is refused without running, and a model that keeps calling one runs out of that tool's retries
+    before the limit. That ends the run inside its reserve as surely as reaching the limit would, so it is reported,
+    and once the safe output is written succeeds, the same way: as `UsageLimitExceeded` in the request reserve, and
+    as `RunTimeLimitExceeded` in the time reserve.
     """
     # Read as attributes of `ToolRetriesExceeded`, not by importing it: the workflow installs a released
     # pydantic-ai, which can predate it. On such a release the refused calls end in a plain
-    # `UnexpectedModelBehavior`, which this leaves as it is, so a shim run reports `request_limit` for them, and
+    # `UnexpectedModelBehavior`, which this leaves as it is, so a shim run reports the limit for them, and
     # succeeds once its safe output is written, only from the release that ships `ToolRetriesExceeded`.
-    if (
-        getattr(error, 'last_cause', None) != 'unavailable_tool'
-        or request_limit is None
-        # The reserve was in force for the request that made the call, as `request_budget_notice` decided before it.
-        or request_limit - (usage.requests - 1) > request_limit // 10
-    ):
+    if getattr(error, 'last_cause', None) != 'unavailable_tool':
         return error
     tool_name = getattr(error, 'tool_name', None)
-    limit_error = UsageLimitExceeded(
-        f'The model kept calling {tool_name!r} in the last tenth of the request_limit of {request_limit}, '
-        'where only the safe-output tools are offered'
-    )
+    limit_error: Exception
+    # The reserve was in force for the request that made the call, as `request_budget_notice` decided before it.
+    if request_limit is not None and request_limit - (usage.requests - 1) <= request_limit // 10:
+        limit_error = UsageLimitExceeded(
+            f'The model kept calling {tool_name!r} in the last tenth of the request_limit of {request_limit}, '
+            'where only the safe-output tools are offered'
+        )
+    elif time_budget_notice() is not None:
+        limit_error = RunTimeLimitExceeded(
+            f"The model kept calling {tool_name!r} in the run's time reserve, where only the safe-output tools are "
+            'offered'
+        )
+    else:
+        return error
     limit_error.__cause__ = error
     return limit_error
+
+
+def reserve_limit_reached(caught: BaseException, limit_or_error: BaseException) -> str | None:
+    """The limit a run reached, `'request limit'` or `'time limit'`, when reaching it can still mean success.
+
+    A run that reaches its request limit after writing its safe output has done its task. So has one whose model
+    spent a reserve calling withdrawn tools (`as_reserve_limit`). A run cut off at its deadline has not: that's a
+    `RunTimeLimitExceeded` it raised itself, not one `as_reserve_limit` made.
+    """
+    if isinstance(limit_or_error, UsageLimitExceeded):
+        return 'request limit'
+    if limit_or_error is not caught and isinstance(limit_or_error, RunTimeLimitExceeded):
+        return 'time limit'
+    return None
 
 
 # `output_type=str` ends the run on any text-only response, even when the model
@@ -1772,13 +1792,13 @@ async def run(
         async with agent:
             result = await agent.run(RUN_TRIGGER, usage_limits=limits, usage=run_usage)
     except Exception as caught:
-        exc = as_request_limit(caught, run_usage, limits.request_limit)
+        exc = as_reserve_limit(caught, run_usage, limits.request_limit)
         # The limit is checked before a request, so a safe-output tool called on the
         # last one has already run: the task is done, only the closing turn is lost.
-        if isinstance(exc, UsageLimitExceeded) and not safe_output_pending():
-            logger.warning('request limit reached after the safe output was emitted: %s', exc)
+        if (limit := reserve_limit_reached(caught, exc)) is not None and not safe_output_pending():
+            logger.warning('%s reached after the safe output was emitted: %s', limit, exc)
             emit_result(
-                'request limit reached after the safe output was emitted',
+                f'{limit} reached after the safe output was emitted',
                 usage=run_usage,
                 session_id=session_id,
                 num_turns=run_usage.requests,

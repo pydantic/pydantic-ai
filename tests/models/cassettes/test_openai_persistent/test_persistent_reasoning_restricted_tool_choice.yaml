@@ -1,0 +1,206 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: https://api.openai.com/v1/responses
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br
+      connection:
+      - keep-alive
+      content-length:
+      - "845"
+      content-type:
+      - application/json
+      host:
+      - api.openai.com
+    body:
+      type: json
+      content:
+        model: gpt-6.3-astra
+        stream: false
+        include:
+        - reasoning.encrypted_content
+        input:
+        - role: user
+          content: Check the clock, then report the current UTC time.
+        reasoning:
+          experimental:
+            persistent:
+              deadline: 24h
+          context: all_turns
+        store: false
+        tool_choice:
+          type: function
+          name: final_result
+        tools:
+        - name: get_weather
+          parameters:
+            additionalProperties: false
+            properties:
+              city:
+                type: string
+            required:
+            - city
+            type: object
+          type: function
+          description: null
+          strict: true
+        - name: final_result
+          parameters:
+            properties:
+              utc_time:
+                description: The current UTC time as HH:MM:SS.
+                type: string
+            required:
+            - utc_time
+            type: object
+            additionalProperties: false
+          type: function
+          description: The final response which ends this conversation
+          strict: true
+        - type: clock
+  response:
+    status: 200
+    headers:
+      access-control-expose-headers:
+      - X-Request-ID, Server-Timing-Total, X-OpenAI-Inference-Capacity-Reason
+      - CF-Ray
+      - CF-Ray
+      alt-svc:
+      - h3=":443"; ma=86400
+      connection:
+      - keep-alive
+      content-type:
+      - application/json
+      openai-processing-ms:
+      - "1590"
+      openai-version:
+      - 2020-10-01
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        access_programs: null
+        background: false
+        billing:
+          payer: developer
+        completed_at: 1798123539
+        created_at: 1798123537
+        error: null
+        frequency_penalty: 0.0
+        id: resp_086803d3e9ace339016b2d3011add487d298e3135517429e59
+        image:
+          context_compression: disabled
+        incomplete_details: null
+        input_transformations: []
+        instructions: null
+        max_output_tokens: null
+        max_tool_calls: null
+        model: gpt-6.3-astra
+        moderation: null
+        object: response
+        output:
+        - deadline: 2026-12-25T14:45:37.679250058Z
+          id: rd_086803d3e9ace339016b2d3011f81087d2a90edb8facefd808
+          reason: activated
+          type: reasoning_deadline
+        - current_time: 2026-12-24T14:45:37.969469425Z
+          id: ctr_086803d3e9ace339016b2d3011ffb887d2946adff0e920b41a
+          type: current_time_reminder
+        - arguments: "{\"utc_time\":\"14:45:37\"}"
+          call_id: call_39284d2318f945a6a9775ceab28101de
+          id: fc_086803d3e9ace339016b2d3012ec6887d2a084495c0ad1d2f9
+          name: final_result
+          status: completed
+          type: function_call
+        parallel_tool_calls: true
+        presence_penalty: 0.0
+        previous_response_id: null
+        prompt_cache_key: null
+        prompt_cache_retention: 24h
+        reasoning:
+          context: all_turns
+          effort: null
+          experimental:
+            persistent:
+              deadline: 24h
+          mode: standard
+          summary: null
+        safety_identifier: null
+        service_tier: default
+        status: completed
+        store: false
+        temperature: 1.0
+        text:
+          format:
+            type: text
+          verbosity: medium
+        tool_choice:
+          name: final_result
+          type: function
+        tool_usage:
+          image_gen:
+            input_tokens: 0
+            input_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            output_tokens: 0
+            output_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            total_tokens: 0
+          web_search:
+            num_requests: 0
+        tools:
+        - description: null
+          name: get_weather
+          output_schema: null
+          parameters:
+            additionalProperties: false
+            properties:
+              city:
+                type: string
+            required:
+            - city
+            type: object
+          strict: true
+          type: function
+        - description: The final response which ends this conversation
+          name: final_result
+          output_schema: null
+          parameters:
+            additionalProperties: false
+            properties:
+              utc_time:
+                description: The current UTC time as HH:MM:SS.
+                type: string
+            required:
+            - utc_time
+            type: object
+          strict: true
+          type: function
+        - type: clock
+        top_logprobs: 0
+        top_p: 1.0
+        truncation: disabled
+        usage:
+          input_tokens: 340
+          input_tokens_details:
+            cache_write_tokens: 0
+            cache_write_tokens_details:
+              ttl_12h_tokens: 0
+              ttl_30m_tokens: 0
+            cached_tokens: 0
+          output_tokens: 23
+          output_tokens_details:
+            reasoning_tokens: 0
+          total_tokens: 363
+        user: null
+        metadata: {}
+  recorded_at: 2026-12-24T14:45:39.282712+00:00

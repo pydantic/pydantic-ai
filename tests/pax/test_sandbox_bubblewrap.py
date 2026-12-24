@@ -790,7 +790,8 @@ def test_what_this_machine_lacks(
     def fake_which(name: str) -> str | None:
         return which if name == 'bwrap' else None
 
-    monkeypatch.setattr(bubblewrap.shutil, 'which', fake_which)
+    # `absolute_program`, not `shutil.which`, so a `bwrap` reachable only through a relative `PATH` entry is skipped.
+    monkeypatch.setattr(bubblewrap, 'absolute_program', fake_which)
     assert bubblewrap.bubblewrap_missing() == missing
     assert bubblewrap.bubblewrap_unsupported() == (None if platform == 'linux' else missing)
 

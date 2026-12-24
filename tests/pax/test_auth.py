@@ -162,15 +162,17 @@ async def test_login_runs_a_plugin_sign_in_and_lists_it_in_usage() -> None:
     auth = CodexAuth(Console(file=io.StringIO()), read_line=never_pasted)
     plugins = {'claude': PluginLogin(name='claude', handler=claude)}
     assert await login_command(['claude'], codex=auth, plugins=plugins) == 'Signed in to Claude Code.'
-    with pytest.raises(ValueError, match=r'^Usage: /login \[openai-codex\|github-copilot\|claude\]\[@PROFILE\]$'):
+    with pytest.raises(
+        ValueError, match=r'^Usage: /login \[openai-codex\|github-copilot\|claude-agent\|claude\]\[@PROFILE\]$'
+    ):
         await login_command(['grok'], codex=auth, plugins=plugins)
-    with pytest.raises(ValueError, match=r'^Usage: /login \[openai-codex\|github-copilot\]\[@PROFILE\]$'):
+    with pytest.raises(ValueError, match=r'^Usage: /login \[openai-codex\|github-copilot\|claude-agent\]\[@PROFILE\]$'):
         await login_command(['codex', 'extra'], codex=auth)
 
 
 async def test_bare_login_asks_which_sign_in() -> None:
-    async def claude() -> str:
-        return 'Signed in to Claude Code.'
+    async def acme() -> str:
+        return 'Signed in to Acme.'
 
     offered: list[object] = []
 
@@ -183,9 +185,9 @@ async def test_bare_login_asks_which_sign_in() -> None:
         return Runners(run_list=run_list)
 
     auth = CodexAuth(Console(file=io.StringIO()), read_line=never_pasted)
-    plugins = {'claude-code': PluginLogin(name='claude-code', handler=claude)}
-    picked = await login_command([], codex=auth, plugins=plugins, runners=pick('claude-code'))
-    assert picked == 'Signed in to Claude Code.'
+    plugins = {'acme': PluginLogin(name='acme', handler=acme)}
+    picked = await login_command([], codex=auth, plugins=plugins, runners=pick('acme'))
+    assert picked == 'Signed in to Acme.'
     assert offered == ['openai-codex']
     assert await login_command([], codex=auth, plugins=plugins, runners=pick(None)) == ''
     assert await login_command([], codex=auth, plugins=plugins, runners=pick(42)) == ''

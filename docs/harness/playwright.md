@@ -200,6 +200,10 @@ share it are one browser stated twice: they become one when they agree, and the 
 `UserError` when it's built if they differ. Merging them instead could widen the egress one of them was given. To keep two, give each its own `id` and wrap them
 in [PrefixTools](../capabilities/prefix-tools.md), since both register the same browser tools.
 
+With `defer_loading=True`, a browser the model loads mid-run is closed when it's unloaded, or at run end, and loading
+it again starts a new session. One loaded in an earlier run, and so in the history from the start of this one, stays
+open until run end even if it's unloaded, and loading it again resumes the same session.
+
 ## Authenticated sites
 
 Pass `storage_state` to start the browser already logged in. It is a Playwright
@@ -380,6 +384,9 @@ above. A spec cannot carry a function, so `from_spec` takes only an endpoint
 string.
 
 ## Lifecycle
+
+`PlaywrightBrowser` always uses one session per run (it has no `session_scope` parameter); see
+[session scopes](browser-use.md#session-reuse) to compare with `CDPBrowser` and `BrowserUse`.
 
 Each run gets a
 [`PlaywrightBrowserSession`][pydantic_ai_harness.playwright.PlaywrightBrowserSession]
@@ -597,6 +604,16 @@ These paths stay outside the policy:
   over `cdp_url`. A browser the session launches under an enforced policy sends
   no such reports, unless the session cannot read Playwright's own
   `--disable-features` list from its installed driver.
+- **Links to desktop apps**, such as `mailto:`, in a browser reached over
+  `cdp_url`. The default headless launch opens no desktop apps. With
+  `headless=False` and an enforced policy, a launched browser opens only `http`,
+  `https`, `about`, `blob` and `data` URLs and its own `chrome://` pages, so such a
+  link, or one to a `file://` page, leads to an error page. An administrator's
+  `URLBlocklist` and `URLAllowlist` policies each replace only the session's list of
+  the same name, so set both on a machine that has either. With only `URLBlocklist`,
+  entries such as `*` or `http://*` no longer block web pages, while an entry naming
+  a host does, and links to desktop apps open unless that list blocks them. With only
+  `URLAllowlist`, every other URL is refused.
 
 Where these paths matter, enforce egress outside the browser with a firewall or a
 filtering proxy that also covers UDP.

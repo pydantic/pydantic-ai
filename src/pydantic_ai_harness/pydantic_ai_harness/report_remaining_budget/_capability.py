@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import ROUND_DOWN, Decimal
 from typing import TYPE_CHECKING
 
@@ -111,6 +111,13 @@ class ReportRemainingBudget(AbstractCapability[AgentDepsT]):
     """The agent's `SpendLimits`, whose budgets to report alongside the run's limits.
 
     Its store is read on every model request.
+    """
+
+    id: str | None = field(default='report_remaining_budget', kw_only=True)
+    """Fixed, so two `ReportRemainingBudget` on one agent combine into one report per request.
+
+    A `spend_limits` only one of them passes is kept, and a run-level instance replaces the agent's. Pass a distinct
+    `id` to keep them apart.
     """
 
     async def before_model_request(

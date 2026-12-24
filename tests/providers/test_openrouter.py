@@ -473,7 +473,9 @@ def test_openrouter_google_resolves_contains_ref():
 @pytest.mark.parametrize(
     'model_name',
     [
+        'anthropic/claude-opus-5.6',
         'anthropic/claude-sonnet-5.5',
+        'anthropic/claude-sonnet-5.6',
         'google/gemini-3.5-flash',
         'google/gemini-3.5-flash-lite',
         'google/gemini-3.6-flash',
@@ -542,8 +544,14 @@ def test_openrouter_mandatory_reasoning_routes_are_always_on(model_name: str):
     profile = OpenRouterProvider.model_profile(model_name)
     assert profile is not None
     assert profile.get('thinking_always_enabled', False) is True
-    # Every route accepted `minimal` live, except Sonar Deep Research, which wasn't probed.
-    expected_floor = 'low' if model_name == 'perplexity/sonar-deep-research' else 'minimal'
+    # Every route accepted `minimal` live, except Sonar Deep Research, which wasn't probed, and the
+    # Claude 5.6 routes, whose lowest effort OpenRouter lists as `low`.
+    expected_floor = (
+        'low'
+        if model_name == 'perplexity/sonar-deep-research'
+        or model_name.endswith(('claude-opus-5.6', 'claude-sonnet-5.6'))
+        else 'minimal'
+    )
     assert profile.get('openrouter_lowest_reasoning_effort') == expected_floor
 
 

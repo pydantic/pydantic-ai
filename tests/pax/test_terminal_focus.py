@@ -367,8 +367,9 @@ async def test_a_hidden_session_lists_the_input_it_drops_in_the_terminal(tmp_pat
     await desk.home.close('exit')
 
 
-async def test_a_hidden_session_reports_its_unread_steering_in_the_terminal(tmp_path: Path) -> None:
-    """Steering a hidden session's run never read is reported on the terminal shown, naming the session.
+async def test_a_hidden_session_lists_its_held_steering_in_the_terminal(tmp_path: Path) -> None:
+    """Steering a hidden session's run never read, held for a next prompt that never comes, is listed on the
+    terminal shown when the session closes, naming the session.
 
     Not a VCR test: it checks in-process session and terminal state with a blocked fake agent, and makes no provider
     request.
@@ -384,8 +385,10 @@ async def test_a_hidden_session_reports_its_unread_steering_in_the_terminal(tmp_
         assert desk.runtimes[b.id].steer('also the parser')
         conversation = b.conversation.conversation_id
     shown = desk.shown()
-    assert shown.count(f'Steering not delivered in session {conversation}: also the parser') == 1
-    assert 'Steering not delivered' not in desk.outputs['b'].getvalue()
+    listing = f'Input that never ran in session {conversation} is dropped:\n  also the parser (steering)\n'
+    assert shown.count(listing) == 1
+    # The hidden session's own output only echoes the steering as sent.
+    assert 'never ran' not in desk.outputs['b'].getvalue()
     await desk.home.close('exit')
 
 

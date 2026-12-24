@@ -109,21 +109,19 @@ async def _replace(name: str, dialogs: Dialogs) -> bool:
 
 
 async def ask_key(
-    *, label: str, dialogs: Dialogs, placeholder: str = '', optional: bool = False, saved_as: str = ''
+    *, label: str, dialogs: Dialogs, saved_as: str, placeholder: str = '', optional: bool = False
 ) -> KeyReference | str | None:
     """A saved key's name, a typed value, or `''` for "No API key" when `optional`; nothing is saved.
 
     The picker shows only names. A required key goes straight to typing when `/keys` is empty.
-    `saved_as` is the name the caller saves a typed key under, if it does.
+    `saved_as` is the name the caller saves a typed key under.
     """
     keys = await to_thread.run_sync(load_keys, abandon_on_cancel=True)
     if keys or optional:
         if keys:
             description = 'Choose a saved key for this connection. Only key names are displayed.'
         else:
-            description = '/keys is empty.'
-            if saved_as:
-                description += f' A key entered here is saved there for reuse, as {saved_as}.'
+            description = f'/keys is empty. A key entered here is saved there for reuse, as {saved_as}.'
             description = '\n'.join(wrap(description, preview_width()))
         picked = await dialogs.choose(
             title=label,

@@ -72,6 +72,7 @@ with try_import() as imports_successful:
         FakeClaudeCode,
         FakeResponse,
         FakeSession,
+        claude_agent,
         frame_shape,
         restart,
         structured_output,
@@ -84,14 +85,6 @@ pytestmark = [
     pytest.mark.skipif(not imports_successful(), reason='claude-agent-sdk not installed'),
     pytest.mark.usefixtures('allow_model_requests'),
 ]
-
-
-def claude_agent(*responses: FakeResponse) -> tuple[ClaudeAgentModel, FakeClaudeCode]:
-    fake = FakeClaudeCode(list(responses))
-    provider = ClaudeAgentProvider()
-    provider._sessions.transport_factory = fake  # pyright: ignore[reportPrivateUsage]
-    # Each test scripts every request it expects; `test_a_failed_request_is_retried` covers the default retries.
-    return ClaudeAgentModel('claude-sonnet-5-5', provider=provider, settings={'max_retries': 0}), fake
 
 
 def test_infer_model():
@@ -398,6 +391,28 @@ async def test_a_task_budgets_remaining_warns():
         await Agent(model).run('Hi', model_settings=budget)
 
     assert fake.sessions[0].options.task_budget == {'total': 50_000}
+
+
+async def test_temperature_does_not_warn_about_the_api_version(monkeypatch: pytest.MonkeyPatch):
+    """`temperature` doesn't warn about the `anthropic-version` header here, as it does on `anthropic>=2`.
+
+    `anthropic>=2` defaults to an API version that rejects sampling settings, which `AnthropicModel` warns about
+    on real API calls. This provider's client only reaches Claude Code, so that warning must not fire here. The
+    model named takes sampling settings on the older API version, unlike the newer models this file otherwise
+    runs, which reject them themselves and still warn.
+    """
+    monkeypatch.setattr('anthropic._client.ANTHROPIC_API_VERSION', '2026-10-21')
+    fake = FakeClaudeCode([FakeResponse([text('Ok.')])])
+    provider = ClaudeAgentProvider()
+    provider._sessions.transport_factory = fake  # pyright: ignore[reportPrivateUsage]
+    model = ClaudeAgentModel('claude-sonnet-4-6', provider=provider, settings={'max_retries': 0})
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        result = await Agent(model).run('Hi', model_settings={'temperature': 0.5})
+
+    assert result.output == 'Ok.'
+    assert fake.sessions
 
 
 class Place(BaseModel):
@@ -842,9 +857,12 @@ async def test_tool_url_identifier_lookalikes(url: DocumentUrl | ImageUrl):
         return url
 
     await agent.run('Read it.')
-    blocks = fake.sessions[1].frames[2]['message']['content']
-    assert blocks[0]['type'] == 'tool_result' and 'not sent' in str(blocks[0])
-    assert 'preceding tool result' in blocks[1]['text'] and 'report' in blocks[1]['text']
+    [session] = fake.sessions
+    assert 'not sent' in str(session.tool_results[0]['content'])
+    [(hook_event, context)] = session.post_tool_context
+    assert hook_event == 'PostToolUse'
+    assert 'preceding tool result' in context
+    assert 'report' in context
 
 
 def test_tool_documents_follow_all_results_without_downloading_urls():
@@ -950,7 +968,8 @@ async def test_edited_history_replays_into_a_new_session(edit: str):
 
 async def test_a_run_ended_by_an_output_tool_replays_the_next_run():
     """A run that ends on an output tool call leaves Claude Code waiting for its result, which the next run's
-    history sends together with a new prompt; that can't continue the waiting turn, so it's replayed."""
+    history sends together with a new user prompt; attaching user text via `PostToolUse` `additionalContext` would
+    give it system voice, so it replays into a new session."""
     model, fake = claude_agent(
         FakeResponse([tool_use('toolu_1', 'final_result', {'city': 'Lisbon'})], stop_reason='tool_use'),
         FakeResponse([tool_use('toolu_2', 'final_result', {'city': 'Porto'})], stop_reason='tool_use'),
@@ -962,6 +981,7 @@ async def test_a_run_ended_by_an_output_tool_replays_the_next_run():
         second = await agent.run('Another one?', message_history=first.all_messages())
 
     assert (first.output, second.output) == (City(city='Lisbon'), City(city='Porto'))
+    assert not fake.sessions[0].post_tool_context
     assert frame_shape(fake.sessions[1]) == snapshot(
         [('user', ['text'], False), ('assistant', ['tool_use'], True), ('user', ['tool_result', 'text'], True)]
     )
@@ -1477,7 +1497,7 @@ async def test_a_session_that_fails_to_continue_is_closed(monkeypatch: pytest.Mo
     model, fake = claude_agent(FakeResponse([text('One.')]), FakeResponse([text('Two.')]))
     agent = Agent(model)
 
-    async def fail(self: object, message: object) -> bool:
+    async def fail(self: object, message: object, *, midturn_system_text_count: int) -> bool:
         raise RuntimeError('unexpected')
 
     async with agent:

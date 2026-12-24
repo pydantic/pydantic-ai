@@ -88,15 +88,26 @@ class LocalClient:
                 service.unwatch(client)
 
     async def _received(self, client: Client) -> AsyncIterator[ServerMessage]:
+        # Watching can publish `LiveChanged` before the snapshot; this stream promises the snapshot first.
+        early: list[LiveChanged] | None = []
         while True:
             text = await client.queue.get()
             if text == RESYNC:
                 return
             message = _MESSAGE.validate_json(text)
-            if isinstance(message, DialogOpened | DialogClosed):
-                continue
-            # Asked by live ID, which `/new` and `/resume` keep: a `LiveChanged` queued before a switch names the
-            # old conversation, which the client no longer watches.
-            if isinstance(message, LiveChanged) and self._closed():
-                return
-            yield replace(message, dialogs=[]) if isinstance(message, Snapshot) else message
+            match message:
+                case DialogOpened() | DialogClosed():
+                    continue
+                # Asked by live ID, which `/new` and `/resume` keep: a `LiveChanged` queued before a switch names
+                # the old conversation, which the client no longer watches.
+                case LiveChanged() if self._closed():
+                    return
+                case LiveChanged() if early is not None:
+                    early.append(message)
+                case Snapshot():
+                    yield replace(message, dialogs=[])
+                    for held in early or ():
+                        yield held
+                    early = None
+                case _:
+                    yield message

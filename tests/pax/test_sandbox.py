@@ -128,7 +128,6 @@ from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.shell_parts import ShellOutputPart
 from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, trust_scope
 from tests._timeouts import READINESS_WAIT_TIMEOUT
-from tests.function_model_prefix import REQUEST_SCOPED_PROMPT_DROPPED
 from tests.pax.dialog_script import Back, Pick, ScriptedDialogs, Type
 
 if TYPE_CHECKING:
@@ -1048,7 +1047,6 @@ async def test_runs_use_the_sandbox(checkout: Path, provider: FakeProvider) -> N
     assert result.response.workspace_ref == WorkspaceRef(provider='fake', id='sbx-1')
 
 
-@pytest.mark.moves_cache_prefix(reason=REQUEST_SCOPED_PROMPT_DROPPED)
 async def test_stale_file_notices_check_the_sandbox(checkout: Path, provider: FakeProvider) -> None:
     """`coder`'s `report_stale_files` reads a sandboxed conversation's files in the sandbox, not the checkout."""
     from tests.pax.test_coder_plugin import coder_capabilities, notices, reads_then_answers
@@ -1066,12 +1064,9 @@ async def test_stale_file_notices_check_the_sandbox(checkout: Path, provider: Fa
     readme = anyio.Path(provider.folder(WorkspaceRef(provider='fake', id='sbx-1'))) / 'README.md'
     await readme.write_text('edited in the sandbox\n')
     await session.prompt('and now?')
-    changed = (
-        'These files changed in the workspace after you last read or wrote them, so what you saw of them is out of '
-        'date. Read them again before relying on them or editing them:\n- `README.md`'
-    )
-    # The first exchange is the sandbox's own note; each prompt then reads and answers.
-    assert notices(session.messages) == [[], [], [], [], [], [changed], []]
+    # The first exchange is the sandbox's own note; each prompt then reads and answers. The re-read withdraws the
+    # statement, which reaches the model in the user turn, so the model reads once more before it answers.
+    assert notices(session.messages) == [[], [], [], [], [], ['Changed:\n- `README.md`'], [None], []]
 
 
 def sandboxed_shell(
@@ -2823,7 +2818,8 @@ class TestKubernetes:
     def test_missing(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv('PAX_KUBERNETES_WARM_POOL', raising=False)
         monkeypatch.delenv('CLAI_KUBERNETES_WARM_POOL', raising=False)
-        monkeypatch.setattr(kubernetes_provider.shutil, 'which', installed)
+        monkeypatch.setattr(kubernetes_provider, 'absolute_program', installed)
+        monkeypatch.setattr(kubernetes_provider, 'shadowing_program', not_installed)
         provider = kubernetes_provider.KubernetesProvider()
         assert provider.missing() == (
             'Add the agent-sandbox warm pool to claim sandboxes from in /keys as PAX_KUBERNETES_WARM_POOL, '
@@ -2835,7 +2831,7 @@ class TestKubernetes:
         monkeypatch.delenv('CLAI_KUBERNETES_WARM_POOL', raising=False)
         monkeypatch.setenv('PAX_KUBERNETES_WARM_POOL', 'pool')
         assert provider.missing() is None
-        monkeypatch.setattr(kubernetes_provider.shutil, 'which', not_installed)
+        monkeypatch.setattr(kubernetes_provider, 'absolute_program', not_installed)
         assert provider.missing() == 'Install kubectl: Pax reaches the sandbox pods through kubectl port-forward.'
         monkeypatch.setattr(base_provider, 'find_spec', not_installed)
         assert provider.missing() == (
@@ -2856,7 +2852,8 @@ class TestKubernetes:
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, platform: str, filename: str, refused: bool
     ) -> None:
         """Windows would start it instead of the `kubectl` on `PATH`, and the SDK takes no path to `kubectl`."""
-        monkeypatch.setattr(kubernetes_provider.shutil, 'which', installed)
+        monkeypatch.setattr(kubernetes_provider, 'absolute_program', installed)
+        monkeypatch.setattr(kubernetes_provider, 'shadowing_program', not_installed)
         monkeypatch.setattr(kubernetes_provider, 'sys', SimpleNamespace(platform=platform))
         monkeypatch.setenv('PAX_KUBERNETES_WARM_POOL', 'pool')
         monkeypatch.chdir(tmp_path)
@@ -2867,6 +2864,58 @@ class TestKubernetes:
         )
         # On the event loop, where `/workspace` asks.
         assert kubernetes_provider.KubernetesProvider().missing() == (message if refused else None)
+
+    def _plant_kubectl(self, directory: Path) -> Path:
+        directory.mkdir(parents=True)
+        kubectl = directory / 'kubectl'
+        kubectl.write_text('#!/bin/sh\n')
+        kubectl.chmod(0o755)
+        return kubectl
+
+    @pytest.mark.skipif(os.name == 'nt', reason='Windows is handled by the working-directory check above')
+    def test_a_kubectl_shadowed_by_an_earlier_relative_path_entry_is_refused(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """`k8s_agent_sandbox` runs `kubectl` by bare name, so an entry the working directory controls would win.
+
+        Not a VCR test: checking for `kubectl` reads local `PATH` and files, with no provider request.
+        """
+        work = tmp_path / 'work'
+        self._plant_kubectl(work / 'rel')
+        inside = self._plant_kubectl(work / 'bin')
+        absolute = self._plant_kubectl(tmp_path / 'bin')
+        monkeypatch.setattr(kubernetes_provider, 'sys', SimpleNamespace(platform='linux'))
+        monkeypatch.setenv('PAX_KUBERNETES_WARM_POOL', 'pool')
+        monkeypatch.chdir(work)
+        for entry, shadow in (('rel', os.path.join('rel', 'kubectl')), (str(inside.parent), str(inside))):
+            monkeypatch.setenv('PATH', os.pathsep.join([entry, str(absolute.parent)]))
+            assert kubernetes_provider.KubernetesProvider().missing() == (
+                f'A PATH entry inside the folder Pax runs in, or a relative one, would run {shadow} instead of an '
+                'installed kubectl. Remove that entry from PATH, or start Pax from another folder.'
+            )
+
+    @pytest.mark.skipif(os.name == 'nt', reason='Windows is handled by the working-directory check above')
+    @pytest.mark.parametrize('order', ['relative-after', 'relative-without-kubectl'])
+    def test_a_kubectl_not_shadowed_is_allowed(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, order: str
+    ) -> None:
+        """A relative entry after the absolute one, or one without `kubectl`, doesn't shadow the real `kubectl`.
+
+        Not a VCR test: checking for `kubectl` reads local `PATH` and files, with no provider request.
+        """
+        work = tmp_path / 'work'
+        absolute = self._plant_kubectl(tmp_path / 'bin')
+        if order == 'relative-after':
+            self._plant_kubectl(work / 'rel')
+            path = [str(absolute.parent), 'rel']
+        else:
+            (work / 'rel').mkdir(parents=True)
+            path = ['rel', str(absolute.parent)]
+        monkeypatch.setattr(kubernetes_provider, 'sys', SimpleNamespace(platform='linux'))
+        monkeypatch.setenv('PAX_KUBERNETES_WARM_POOL', 'pool')
+        monkeypatch.chdir(work)
+        monkeypatch.setenv('PATH', os.pathsep.join(path))
+        assert kubernetes_provider.KubernetesProvider().missing() is None
 
     async def test_create_reopen_delete(self, fake_cluster: 'FakeCluster', monkeypatch: pytest.MonkeyPatch) -> None:
         fake_cluster.pools.add('pax-pool')

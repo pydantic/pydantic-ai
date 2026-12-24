@@ -500,7 +500,6 @@ async def test_background_subagent_render_task_prints_and_releases_held_start_ro
         truncated=False,
         model=None,
         task_id=record.id,
-        inherits_tools=False,
     )
     bust = CacheBustDetectedEvent(
         step=2,
@@ -625,7 +624,6 @@ async def test_task_renderers_skip_part_deltas_and_emit_on_held_start(
         truncated=False,
         model=None,
         task_id=record.id,
-        inherits_tools=False,
     )
     await tasks.deliver(DelegationTaskEvent(task=record, event=started))
     assert info_calls == 1

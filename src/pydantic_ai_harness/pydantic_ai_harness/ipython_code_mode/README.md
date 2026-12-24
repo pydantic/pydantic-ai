@@ -155,6 +155,8 @@ The model can pass `restart: true` with its code to restart the kernel and clear
 
 Each agent run starts its own kernel when the model first calls `run_code`, and shuts it down when the run ends. A run that never calls `run_code` starts no kernel. The kernel is a separate `ipykernel` process, launched from the `python3` kernelspec with the agent's own Python interpreter, so the code can import whatever the agent's environment has installed. The agent talks to it over Unix sockets in a private temporary directory that only the user running the agent can access. Windows has no such transport, so there the kernel listens on local TCP ports without transport encryption, and other users of the same machine can connect to them and read the code and its output.
 
+With a `LocalWorkspace`, or `WindowsWorkspace` on Windows, the kernel a run starts runs in the workspace's working directory with the environment the workspace gives commands, as [`Shell`](../shell/)'s commands get: the few host variables the workspace passes on, such as `PATH` and `HOME`, plus the workspace's own `env`. Model code then opens the workspace's files by relative path, and does not see the agent process's other environment variables, such as API keys. With no workspace, the kernel runs in the agent process's working directory with its full environment. A kernel you pass in with `kernel=` keeps the `cwd` and `env` you give it, whatever the run's workspace.
+
 ### Keep the kernel across runs
 
 To keep variables, imports, and loaded data across the runs of a conversation, create an `IPythonKernel` and pass it to `IPythonCodeMode(kernel=...)`. You own its lifecycle: use it as an async context manager, or call `shutdown()`.
@@ -191,6 +193,10 @@ A shared kernel runs one cell at a time, so runs that use it wait for each other
 - **`mount`, `os_access`, `resource_limits`**: not needed. The kernel has the host's filesystem, environment, and clock, and `timeout` is its one execution limit.
 
 Deferred like Code Mode, with `IPythonCodeMode(id='code', defer_loading=True)`, its wrapper is skipped until the model loads it: the agent's tools are offered and called directly, and move behind `run_code` on the request after the load. See [Wrapper toolsets](https://pydantic.dev/docs/ai/capabilities/on-demand/#wrapper-toolsets).
+
+## Two of them
+
+`IPythonCodeMode` declares the default `id` `'ipython_code_mode'`. Two on one agent that share it are one configuration stated twice: they become one when they agree, and the agent raises a `UserError` when it's built if they differ, since merging them would keep one of two kernels and widen what one of them moves behind `run_code`. To keep two, give each its own `id` and wrap them in [PrefixTools](https://pydantic.dev/docs/ai/capabilities/prefix-tools/), since both register `run_code`.
 
 ## Telemetry
 

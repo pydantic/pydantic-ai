@@ -3,6 +3,7 @@
 import hashlib
 import io
 import stat
+import sys
 import warnings
 from collections.abc import AsyncIterable, AsyncIterator, Callable, Sequence
 from dataclasses import dataclass, replace
@@ -10,6 +11,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from functools import partial
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 from opentelemetry.sdk.trace import TracerProvider
@@ -28,7 +30,7 @@ from pydantic_ai.capabilities import (
     CompactionThreshold,
     ResolveModelId,
 )
-from pydantic_ai.exceptions import UnexpectedModelBehavior, UsageLimitExceeded
+from pydantic_ai.exceptions import UnexpectedModelBehavior, UsageLimitExceeded, UserError
 from pydantic_ai.messages import (
     AgentStreamEvent,
     CompactionPart,
@@ -52,6 +54,7 @@ from pydantic_ai.usage import RequestUsage, RunUsage
 from pydantic_ai.workspaces import WorkspaceRef
 from pydantic_ai_harness.compaction import (
     FallbackCompaction,
+    InContextCompaction,
     RelevanceCompaction,
     ResetCompaction,
     ResetNoticePart,
@@ -79,6 +82,7 @@ from pydantic_ai_pax.commands import Command, Commands
 from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.models import claude_code
 from pydantic_ai_pax.models.context_window import saved_context_window
 from pydantic_ai_pax.models.resolver import ModelResolver
 from pydantic_ai_pax.plugins import (
@@ -940,6 +944,78 @@ async def test_automatic_compaction_is_native_first(
     assert model.summaries == int(contents == ['the gist'])
 
 
+class RecordModel(NativeModel):
+    """Writes an in-context compaction record when asked for one, `the gist` for any other summary."""
+
+    def __init__(self, *, record: str = '<summary>the record</summary>') -> None:
+        super().__init__(native=False)
+        self.record = record
+        self.records = 0
+
+    def _summarize(self, messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        last = messages[-1]
+        if isinstance(last, ModelRequest) and '<summary>' in str(last.parts):
+            self.records += 1
+            return ModelResponse(parts=[TextPart(self.record)])
+        return super()._summarize(messages, info)
+
+
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+@pytest.mark.parametrize(
+    ('model', 'settings', 'summary', 'records', 'summaries'),
+    [
+        pytest.param(RecordModel(), {'in_context': True}, 'the record', 1, 0, id='in-context'),
+        pytest.param(RecordModel(record='no record'), {'in_context': True}, 'the gist', 1, 1, id='unusable-record'),
+        pytest.param(RecordModel(), {}, 'the gist', 0, 1, id='off'),
+    ],
+)
+async def test_in_context_compaction_writes_the_summary_with_the_conversations_model_first(
+    model: RecordModel, settings: dict[str, JsonValue], summary: str, records: int, summaries: int
+) -> None:
+    """With `in_context`, the conversation's model writes the record; an unusable one falls back (#19165)."""
+    session = Session(Agent(model), deps=None)
+    plugin = make_plugin(session, context_window=1000, protected_tokens=0, **settings)
+    session.plugins = plugin.capabilities
+    session.replace_messages(
+        [
+            ModelRequest.user_text_prompt('first'),
+            ModelResponse(parts=[TextPart('reply')]),
+            ModelRequest.user_text_prompt('old ' * 1000),
+            ModelResponse(parts=[TextPart('reply')]),
+        ]
+    )
+    await session.prompt('new')
+    assert any(summary in (content or '') for content in compaction_contents(session.messages))
+    assert (model.records, model.summaries) == (records, summaries)
+    # The record request that compacted, or else the summary, counts as `compaction` usage; an unusable record doesn't.
+    assert [entry.source for entry in session.auxiliary_usage] == ['compaction']
+    assert session.auxiliary_usage[0].usage.requests == 1
+
+
+def test_in_context_compaction_stays_when_the_summarization_model_is_dropped() -> None:
+    """It doesn't use `summarization_model`, so a `claude-agent:` one that couldn't be built leaves it in the chain.
+
+    Not a VCR test: it checks which strategies the chain is built from, before any model request.
+    """
+    built = build_chain(CompactionSettings(in_context=True, native=False), drop_summarizer=True)
+    assert [type(strategy) for strategy in built.fallback_chain] == [InContextCompaction, SlidingWindowCompaction]
+
+
+def test_relevance_compaction_runs_before_the_in_context_record() -> None:
+    """With `run.decision_model` set, relevance compaction comes after native compaction and before the record.
+
+    Not a VCR test: it checks which strategies the chain is built from, before any model request.
+    """
+    built = build_chain(CompactionSettings(in_context=True), judge=StubDecisionModel())
+    assert [type(strategy) for strategy in built.fallback_chain] == [
+        NativeFirst,
+        RelevanceCompaction,
+        InContextCompaction,
+        SummarizingCompaction,
+        SlidingWindowCompaction,
+    ]
+
+
 @pytest.mark.parametrize(
     ('model', 'command', 'settings', 'contents'),
     [
@@ -1007,6 +1083,18 @@ async def test_compact_falls_to_the_chain_when_native_compaction_has_nothing_to_
         ({}, True, [SummarizingCompaction, SlidingWindowCompaction]),
         ({'native': False}, False, [SummarizingCompaction, SlidingWindowCompaction]),
         ({'strategy': 'sliding_window'}, False, [SlidingWindowCompaction]),
+        (
+            {'in_context': True},
+            False,
+            [NativeFirst, InContextCompaction, SummarizingCompaction, SlidingWindowCompaction],
+        ),
+        ({'in_context': True}, True, [SummarizingCompaction, SlidingWindowCompaction]),
+        (
+            {'in_context': True, 'native': False},
+            False,
+            [InContextCompaction, SummarizingCompaction, SlidingWindowCompaction],
+        ),
+        ({'in_context': True, 'strategy': 'sliding_window'}, False, [SlidingWindowCompaction]),
     ],
 )
 def test_native_compaction_leads_only_the_automatic_summarizing_chain(
@@ -1367,7 +1455,7 @@ def test_settings_source_shows_validates_saves_and_resets() -> None:
         save_settings=saved.append,
     )
     source = CompactionSource(host)
-    compact_at, strategy, protected, window, summarizer, search, native = source.rows()
+    compact_at, strategy, protected, window, summarizer, search, native, in_context = source.rows()
     assert [source.current(row) for row in source.rows()] == [
         '85%',
         'summarization',
@@ -1376,6 +1464,7 @@ def test_settings_source_shows_validates_saves_and_resets() -> None:
         '(not set)',
         'false',
         'true',
+        'false',
     ]
     assert [row.default for row in source.rows()] == [
         '85%',
@@ -1385,9 +1474,12 @@ def test_settings_source_shows_validates_saves_and_resets() -> None:
         '(not set)',
         'false',
         'true',
+        'false',
     ]
     assert search.choices == ('true', 'false') and not search.allow_custom
     assert native.choices == ('true', 'false') and not native.allow_custom
+    assert in_context.choices == ('true', 'false') and not in_context.allow_custom
+    assert 'Inactive' not in in_context.description
     assert strategy.choices == ('summarization', 'sliding_window', 'reset') and not strategy.allow_custom
     assert source.problem(protected, '2.5') == 'Input should be a valid integer'
     assert source.apply(window, '200000') == 'Saved Context window.'
@@ -1395,6 +1487,7 @@ def test_settings_source_shows_validates_saves_and_resets() -> None:
     assert source.apply(strategy, 'sliding_window') == 'Saved Strategy.'
     assert source.apply(search, 'true') == 'Saved Search history.'
     assert source.apply(native, 'false') == 'Saved Native compaction.'
+    assert source.apply(in_context, 'true') == 'Saved In-context compaction.'
     assert source.apply(compact_at, '70%') == 'Saved Compact at.'
     assert saved[-1] == {
         'protected_tokens': 0,
@@ -1403,11 +1496,20 @@ def test_settings_source_shows_validates_saves_and_resets() -> None:
         'strategy': 'truncation',
         'search_history': True,
         'native': False,
+        'in_context': True,
         'threshold': 0.7,
     }, 'only chosen settings are saved, so later default changes still apply'
     assert source.current(window) == '200000'
     assert source.reset(window) == 'Reset Context window.'
     assert 'context_window' not in saved[-1] and source.current(window) == '(not set)'
+
+
+@pytest.mark.parametrize('strategy', ['sliding_window', 'reset'])
+def test_the_in_context_row_says_it_applies_only_to_summarization(strategy: str) -> None:
+    """Not a VCR test: the settings menu row is built from saved settings, with no model request."""
+    host = PluginHost[None](name='compaction', console=Console(file=io.StringIO()), settings={'strategy': strategy})
+    [row] = [row for row in CompactionSource(host).rows() if row.key == 'in_context']
+    assert row.description.endswith('Inactive: it applies only to the summarization strategy.')
 
 
 def test_compact_at_row_steps_through_shares_or_takes_a_token_count() -> None:
@@ -1748,12 +1850,14 @@ async def test_feature_settings_are_tagged_for_older_builds(tmp_path: Path) -> N
                 threshold_tokens=150_000,
                 search_history=True,
                 native=False,
+                in_context=True,
             )
         )
         assert store.plugin_requirements('compaction') == {
             'threshold_tokens': ['compaction-threshold-tokens'],
             'search_history': ['compaction-search-history'],
             'native': ['compaction-native'],
+            'in_context': ['compaction-in-context'],
         }
     finally:
         await plugins.close('exit')
@@ -2079,6 +2183,201 @@ async def test_a_decision_model_leaves_the_reset_strategy_alone() -> None:
     compaction = (await load_prepared(CompactionPlugin, plugin_host)).plugin
     assert isinstance(compaction, CompactionPlugin)
     assert [type(strategy) for strategy in compaction.chain.fallback_chain] == [ResetCompaction]
+
+
+def summarization_host(
+    name: str,
+    resolved: Model | str | UserError,
+    *,
+    calls: list[str],
+    console: Console | None = None,
+    conversation: Transcript | None = None,
+    strategy: str = 'summarization',
+) -> PluginHost[None]:
+    """A host whose resolver records calls and returns (or raises) `resolved` for the summarization model.
+
+    Not a VCR test: a `claude-agent:` summarizer runs through the Claude Agent SDK's local
+    `claude` process, so there is no provider exchange to record.
+    """
+
+    async def resolve(model: str) -> Model | str:
+        calls.append(model)
+        if isinstance(resolved, UserError):
+            raise resolved
+        return resolved
+
+    return PluginHost[None](
+        name='compaction',
+        console=console or Console(file=io.StringIO()),
+        settings={'summarization_model': name, 'protected_tokens': 0, 'strategy': strategy},
+        conversation=conversation,
+        setting=lambda key: {'run.decision_model': None}[key],
+        resolve_model=resolve,
+    )
+
+
+@pytest.mark.usefixtures('allow_model_requests')  # The sentinel summary model sends nothing.
+async def test_a_claude_agent_summarization_model_resolves_for_both_chains() -> None:
+    """Not a VCR test: the summarizer is a local stub; a real `claude-agent:` one runs through the
+    Claude Agent SDK's local `claude` process, which has no provider exchange to record."""
+    sentinel, requests = summariser('the gist')
+    calls: list[str] = []
+    transcript = Transcript(messages=two_turns(), model=TestModel(custom_output_text='the gist'))
+    host = summarization_host('claude-agent:claude-opus-5-5', sentinel, calls=calls, conversation=transcript)
+    loaded = await load_prepared(CompactionPlugin, host)
+    compaction = loaded.plugin
+    assert isinstance(compaction, CompactionPlugin)
+    summarizer = next(s for s in compaction.chain.fallback_chain if isinstance(s, SummarizingCompaction))
+    assert summarizer.model is sentinel
+    assert calls == ['claude-agent:claude-opus-5-5']
+    notice = await loaded.commands.execute_async('/compact')
+    assert notice is not None and notice.startswith('Compacted 4 messages down to 2')
+    assert requests, 'the resolved model wrote the `/compact` summary'
+    assert any(
+        isinstance(part, CompactionPart) and 'the gist' in (part.content or '')
+        for message in transcript.messages
+        for part in message.parts
+    )
+
+
+@pytest.mark.parametrize(
+    'name',
+    [
+        'openai:gpt-5-mini',
+        'claude-agent@work:claude-opus-5-5',
+        'claude-agent@bad profile:claude-opus-5-5',
+        'chain:deep',
+    ],
+)
+async def test_other_summarization_names_stay_raw_strings(name: str) -> None:
+    """Only a plain `claude-agent:NAME` resolves; every other name keeps today's raw-string path.
+
+    Not a VCR test: no model request is made; the claim is which string reaches the summarizer,
+    and a `claude-agent:` summarizer would run through the SDK's local `claude` process anyway.
+    """
+    calls: list[str] = []
+    host = summarization_host(name, TestModel(), calls=calls)
+    compaction = (await load_prepared(CompactionPlugin, host)).plugin
+    assert isinstance(compaction, CompactionPlugin)
+    summarizer = next(s for s in compaction.chain.fallback_chain if isinstance(s, SummarizingCompaction))
+    assert summarizer.model == name
+    assert calls == []
+
+
+async def test_a_summarization_model_the_resolver_leaves_as_a_string_stays_a_string() -> None:
+    """Not a VCR test: no model request is made; the claim is the string handed to the summarizer."""
+    calls: list[str] = []
+    host = summarization_host('claude-agent:claude-opus-5-5', 'claude-agent:claude-opus-5-5', calls=calls)
+    compaction = (await load_prepared(CompactionPlugin, host)).plugin
+    assert isinstance(compaction, CompactionPlugin)
+    summarizer = next(s for s in compaction.chain.fallback_chain if isinstance(s, SummarizingCompaction))
+    assert summarizer.model == 'claude-agent:claude-opus-5-5'
+    assert calls == ['claude-agent:claude-opus-5-5']
+
+
+async def test_an_unresolvable_claude_agent_summarization_model_drops_the_summarizer() -> None:
+    """Not a VCR test: resolution fails before any model request, which is the path under test."""
+    output = io.StringIO()
+    host = summarization_host(
+        'claude-agent:claude-opus-5-5',
+        UserError('Claude Code is not installed.'),
+        calls=[],
+        console=Console(file=output, width=500),
+    )
+    compaction = (await load_prepared(CompactionPlugin, host)).plugin
+    assert isinstance(compaction, CompactionPlugin)
+    assert [type(strategy) for strategy in compaction.chain.fallback_chain] == [
+        NativeFirst,
+        SlidingWindowCompaction,
+    ]
+    assert 'Summarization is off: Claude Code is not installed.' in output.getvalue()
+
+
+async def test_a_claude_agent_summarization_model_resolves_through_the_real_resolver(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The production resolver builds the summarizer, and its provider carries the resolved `cli_path`.
+
+    Not a VCR test: the Claude Agent SDK starts a local `claude` process, so there is no
+    provider exchange to record; the claim is the executable handed to that process.
+    """
+    captured: dict[str, object] = {}
+
+    class FakeProvider:
+        def __init__(self, *, cli_path: object = None) -> None:
+            captured['cli_path'] = cli_path
+
+    class FakeModel(TestModel):
+        def __init__(self, name: str, *, provider: object = None, settings: object = None) -> None:
+            super().__init__()
+            captured.update(model_name=name, provider=provider, settings=settings)
+
+    models_mod = ModuleType('pydantic_ai.models.claude_agent')
+    vars(models_mod).update(ClaudeAgentModel=FakeModel, ClaudeAgentModelSettings=dict)
+    providers_mod = ModuleType('pydantic_ai.providers.claude_agent')
+    vars(providers_mod).update(ClaudeAgentProvider=FakeProvider)
+    monkeypatch.setitem(sys.modules, 'pydantic_ai.models.claude_agent', models_mod)
+    monkeypatch.setitem(sys.modules, 'pydantic_ai.providers.claude_agent', providers_mod)
+    monkeypatch.setattr(claude_code, 'claude_command', lambda: ['/trusted/claude'])
+    monkeypatch.setattr(claude_code, 'add_sdk_path', lambda: None)
+    resolver = ModelResolver(console=Console(file=io.StringIO()))
+    host = PluginHost[None](
+        name='compaction',
+        console=Console(file=io.StringIO()),
+        settings={'summarization_model': 'claude-agent:claude-opus-5-5', 'protected_tokens': 0},
+        setting=lambda key: {'run.decision_model': None}[key],
+        resolve_model=resolver.resolve,
+    )
+    compaction = (await load_prepared(CompactionPlugin, host)).plugin
+    assert isinstance(compaction, CompactionPlugin)
+    summarizer = next(s for s in compaction.chain.fallback_chain if isinstance(s, SummarizingCompaction))
+    assert isinstance(summarizer.model, FakeModel)
+    assert captured['model_name'] == 'claude-opus-5-5'
+    assert captured['cli_path'] == '/trusted/claude'
+
+
+async def test_the_summarization_models_client_closes_at_session_end() -> None:
+    """Not a VCR test: a cassette records requests, not whether the summarization model's client is closed."""
+    judge = http_judge()
+    host = summarization_host('claude-agent:claude-opus-5-5', judge, calls=[])
+    loaded = await load_prepared(CompactionPlugin, host)
+    assert not judge.client.is_closed
+    await loaded.dispatch(SessionEnd(reason='exit'))
+    assert judge.client.is_closed
+
+
+@pytest.mark.usefixtures('allow_model_requests')  # The sliding window calls no model.
+async def test_compact_after_a_failed_summarization_resolve_truncates_without_a_summary() -> None:
+    """Not a VCR test: with the summarizer dropped, `/compact` truncates locally and calls no model."""
+    transcript = Transcript(messages=two_turns(), model=TestModel(custom_output_text='the gist'))
+    host = summarization_host(
+        'claude-agent:claude-opus-5-5',
+        UserError('Claude Code is not installed.'),
+        calls=[],
+        conversation=transcript,
+    )
+    loaded = await load_prepared(CompactionPlugin, host)
+    notice = await loaded.commands.execute_async('/compact')
+    assert notice is not None and notice.startswith('Compacted 4 messages down to')
+    assert not _has_summary(transcript.messages)
+
+
+async def test_a_sliding_window_strategy_never_resolves_the_summarization_model() -> None:
+    """Not a VCR test: the claim is that no resolution (and so no model request) happens at all."""
+    calls: list[str] = []
+    output = io.StringIO()
+    host = summarization_host(
+        'claude-agent:claude-opus-5-5',
+        UserError('Claude Code is not installed.'),
+        calls=calls,
+        console=Console(file=output, width=500),
+        strategy='sliding_window',
+    )
+    compaction = (await load_prepared(CompactionPlugin, host)).plugin
+    assert isinstance(compaction, CompactionPlugin)
+    assert [type(strategy) for strategy in compaction.chain.fallback_chain] == [SlidingWindowCompaction]
+    assert calls == []
+    assert 'Summarization is off' not in output.getvalue()
 
 
 @pytest.mark.parametrize('strategy', ['summarization', 'sliding_window'])

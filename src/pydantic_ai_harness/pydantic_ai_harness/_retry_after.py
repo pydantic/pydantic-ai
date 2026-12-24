@@ -30,7 +30,7 @@ MINIMUM_RETRY_AFTER_CAP = 60.0
 
 _WAIT_KEY = '__pydantic_ai_harness_retry_after__'
 
-_waits_before_attempt: ContextVar[int] = ContextVar('_pydantic_ai_harness_waits_before_attempt', default=0)
+_waits_before_attempt: ContextVar[int] = ContextVar('pydantic_ai_harness.retry_after.waits_before_attempt', default=0)
 """How many waits the model step has made before the run of its body now going, `0` outside a step that waited."""
 
 Step = Callable[[str, Callable[[], Awaitable[object]]], Awaitable[object]]

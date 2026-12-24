@@ -18,6 +18,11 @@ from pydantic_ai.profiles import merge_profile
 from pydantic_ai.profiles.anthropic import (
     _COUNTING_STRICT_SCHEMAS,  # pyright: ignore[reportPrivateUsage]
     _INLINE_SYSTEM_PROMPT_MODEL_PREFIXES,  # pyright: ignore[reportPrivateUsage]
+    _RAISED_MAX_STRICT_TOOLS,  # pyright: ignore[reportPrivateUsage]
+    _RAISED_STRICT_SCHEMA_LIMIT_MODEL_PREFIXES,  # pyright: ignore[reportPrivateUsage]
+    _STANDARD_MAX_STRICT_OPTIONAL_PARAMETERS,  # pyright: ignore[reportPrivateUsage]
+    _STANDARD_MAX_STRICT_TOOLS,  # pyright: ignore[reportPrivateUsage]
+    _STANDARD_MAX_STRICT_UNION_PARAMETERS,  # pyright: ignore[reportPrivateUsage]
     AnthropicComputerToolVersion,
     AnthropicModelProfile,
     anthropic_model_profile,
@@ -59,6 +64,7 @@ _TOOL_AVAILABILITY_DELTA_MODEL_PREFIXES = (
     'claude-opus-4-8',
     'claude-opus-5',
     'claude-sonnet-5-5',
+    'claude-sonnet-5-6',
     'claude-haiku-5-5',
 )
 """Models that accept `tool_addition` / `tool_removal` blocks on a `{'role': 'system'}` entry.
@@ -80,6 +86,7 @@ _REQUEST_SCOPED_SYSTEM_PROMPT_MODEL_PREFIXES = (
     'claude-opus-4-8',
     'claude-opus-5',
     'claude-sonnet-5-5',
+    'claude-sonnet-5-6',
     'claude-haiku-5-5',
 )
 """Models that take a request-scoped `{'role': 'system'}` entry with `clear_at`.
@@ -100,12 +107,14 @@ _MID_CONVERSATION_EFFORT_MODEL_PREFIXES = (
     'claude-mythos-5-2',
     'claude-opus-5',
     'claude-sonnet-5-5',
+    'claude-sonnet-5-6',
     'claude-haiku-5-5',
 )
 """Models that accept an effort-only `{'role': 'system'}` entry with a per-message `output_config`.
 
 The list Anthropic publishes for the `mid-conversation-output-config-2026-07-01` beta on the Claude API and
-Google Cloud: Claude Fable 5.1 and 5.2, Mythos 5.1 and 5.2, Opus 5.5, Opus 5, Sonnet 5.5 and Haiku 5.5. `claude-fable-5`
+Google Cloud: Claude Fable 5.1 and 5.2, Mythos 5.1 and 5.2, Opus 5.5, Opus 5, Sonnet 5.5 and Haiku 5.5, and
+Claude Sonnet 5.6, verified live alongside Opus 5.6, which matches `claude-opus-5`. `claude-fable-5`
 (5.0) rejects it with `requires a model that supports per-turn effort`. Amazon Bedrock serves fewer, which
 `AnthropicModel.profile` narrows per client. https://platform.claude.com/docs/en/build-with-claude/effort
 """
@@ -214,6 +223,7 @@ class AnthropicProvider(Provider[AsyncAnthropicClient]):
         if bedrock_provider == 'anthropic':
             model_name = base_model_name
         profile = anthropic_model_profile(model_name)
+        raised_strict_schema_limits = model_name.startswith(_RAISED_STRICT_SCHEMA_LIMIT_MODEL_PREFIXES)
         return merge_profile(
             AnthropicModelProfile(json_schema_transformer=AnthropicJsonSchemaTransformer),
             profile,
@@ -223,7 +233,22 @@ class AnthropicProvider(Provider[AsyncAnthropicClient]):
             # same models. Only the transport verified to serve the role opts in; everywhere else the
             # flag stays `False` and `Model.prepare_messages` keeps applying the `<system>`-tagged
             # rendering, as it did before this was supported anywhere.
+            # Claude 5.6's raised strict-schema limits are a fact about Anthropic's hosted Messages API
+            # (https://platform.claude.com/docs/en/build-with-claude/structured-outputs/schema-rules#explicit-limits),
+            # so they are set here rather than in the shared profile. `AnthropicModel` resets the limits to
+            # the standard values per client, keeping the raised ones only on the plain `AsyncAnthropic`
+            # client the recording verified; the Google Cloud, Bedrock, Bedrock Mantle, and Claude Platform
+            # on AWS clients keep the standard limits, as does Bedrock Converse.
             AnthropicModelProfile(
+                anthropic_max_strict_tools=_RAISED_MAX_STRICT_TOOLS
+                if raised_strict_schema_limits
+                else _STANDARD_MAX_STRICT_TOOLS,
+                anthropic_max_strict_optional_parameters=None
+                if raised_strict_schema_limits
+                else _STANDARD_MAX_STRICT_OPTIONAL_PARAMETERS,
+                anthropic_max_strict_union_parameters=None
+                if raised_strict_schema_limits
+                else _STANDARD_MAX_STRICT_UNION_PARAMETERS,
                 supports_inline_system_prompts=model_name.startswith(_INLINE_SYSTEM_PROMPT_MODEL_PREFIXES),
                 supports_request_scoped_system_prompts=model_name.startswith(
                     _REQUEST_SCOPED_SYSTEM_PROMPT_MODEL_PREFIXES

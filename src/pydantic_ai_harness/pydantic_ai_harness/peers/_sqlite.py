@@ -18,6 +18,7 @@ from uuid import NAMESPACE_URL, uuid5
 from anyio.to_thread import run_sync
 
 from pydantic_ai.exceptions import UserError
+from pydantic_ai.run import PendingMessagePriority
 from pydantic_ai_harness.peers._types import (
     MAX_MESSAGE_BYTES,
     MAX_PENDING,
@@ -75,6 +76,7 @@ CREATE TABLE IF NOT EXISTS peer_messages (
     taken_by TEXT,
     taken_key TEXT,
     acked_at TEXT,
+    priority TEXT NOT NULL DEFAULT 'asap',
     UNIQUE(recipient, message_id)
 );
 CREATE INDEX IF NOT EXISTS peer_messages_pending
@@ -111,7 +113,8 @@ def _check_parent_dir(parent: Path) -> None:
     if geteuid is None:  # pragma: no cover
         return
     st = parent.lstat()
-    if (stat.S_IMODE(st.st_mode) & 0o022) and not (st.st_mode & stat.S_ISVTX):
+    # A sticky bit doesn't make a shared directory private: other users can still create files in it.
+    if stat.S_IMODE(st.st_mode) & 0o022:
         raise UserError(f'Refusing group- or world-writable directory for SqlitePeerNetwork: {parent}')
 
 
@@ -154,11 +157,16 @@ def _verify_private_file(path: Path) -> None:
 
 
 def _chmod_sidecars(path: Path) -> None:
-    """Restrict WAL/SHM sidecar files to `0o600` if SQLite created them."""
+    """Restrict WAL/SHM sidecar files to `0o600` if SQLite created them, refusing ones another user owns."""
+    geteuid = getattr(os, 'geteuid', None)
     for suffix in ('-wal', '-shm'):
         sidecar = Path(f'{path}{suffix}')
-        if sidecar.exists() and not sidecar.is_symlink():  # pragma: no branch
-            os.chmod(sidecar, 0o600)
+        # SQLite creates both in WAL mode, as regular files.
+        if not sidecar.exists() or sidecar.is_symlink():  # pragma: no cover
+            continue
+        if geteuid is not None and os.lstat(sidecar).st_uid != geteuid():
+            raise UserError(f'Refusing SqlitePeerNetwork file not owned by current user: {sidecar}')
+        os.chmod(sidecar, 0o600)
 
 
 def _connect(path: Path, *, init_wal: bool = False) -> sqlite3.Connection:
@@ -169,6 +177,14 @@ def _connect(path: Path, *, init_wal: bool = False) -> sqlite3.Connection:
         conn.execute('PRAGMA journal_mode=WAL')
         conn.execute('PRAGMA synchronous=NORMAL')
     return conn
+
+
+def _add_priority_column(conn: sqlite3.Connection) -> None:
+    """Upgrade a 1.0 database in place; the default keeps it usable by 1.0 processes, so the version stays 1."""
+    conn.execute('BEGIN IMMEDIATE')
+    if 'priority' not in {row['name'] for row in conn.execute('PRAGMA table_info(peer_messages)')}:
+        conn.execute("ALTER TABLE peer_messages ADD COLUMN priority TEXT NOT NULL DEFAULT 'asap'")
+    conn.execute('COMMIT')
 
 
 def _row_to_message(row: sqlite3.Row) -> PeerMessage:
@@ -183,6 +199,7 @@ def _row_to_message(row: sqlite3.Row) -> PeerMessage:
         text=str(row['text']),
         sent_at=datetime.fromisoformat(str(row['sent_at'])),
         reply_to=None if row['reply_to'] is None else str(row['reply_to']),
+        priority=row['priority'],
     )
 
 
@@ -274,6 +291,7 @@ class SqlitePeerNetwork:
                         f'Unsupported SqlitePeerNetwork schema version {version}; upgrade pydantic-ai-harness.'
                     )
                 conn.executescript(_SCHEMA)
+                _add_priority_column(conn)
                 if version == 0:
                     conn.execute('PRAGMA user_version=1')
                 _chmod_sidecars(self._path)
@@ -577,6 +595,7 @@ class SqlitePeerNetwork:
         text: str,
         idempotency_key: str,
         reply_to: str | None = None,
+        priority: PendingMessagePriority = 'asap',
     ) -> PeerDelivery:
         """Deliver a host-authenticated message (e.g. from Slack, a webhook, or CLI) to `recipient`.
 
@@ -584,7 +603,7 @@ class SqlitePeerNetwork:
         can queue messages before the recipient's first run without exposing unregistered addresses
         in `list_peers`.
         """
-        return await run_sync(self._deliver_sync, sender, recipient, text, idempotency_key, reply_to)
+        return await run_sync(self._deliver_sync, sender, recipient, text, idempotency_key, reply_to, priority)
 
     def _deliver_sync(
         self,
@@ -593,6 +612,7 @@ class SqlitePeerNetwork:
         text: str,
         key: str,
         reply_to: str | None,
+        priority: PendingMessagePriority,
     ) -> PeerDelivery:
         msg_id = _message_id(sender.id, key)
         sent_at = datetime.now(UTC).isoformat()
@@ -609,6 +629,7 @@ class SqlitePeerNetwork:
                 text=text,
                 sent_at=sent_at,
                 reply_to=reply_to,
+                priority=priority,
             )
             if delivery.status == 'refused':
                 self._prune_idle_unregistered_locked(conn, recipient)
@@ -624,6 +645,7 @@ class SqlitePeerNetwork:
         text: str,
         sent_at: str,
         reply_to: str | None,
+        priority: PendingMessagePriority = 'asap',
     ) -> PeerDelivery:
         state = conn.execute(
             'SELECT accepting, owner_run_id FROM peer_addresses WHERE address = ?',
@@ -660,10 +682,10 @@ class SqlitePeerNetwork:
         conn.execute(
             """
             INSERT INTO peer_messages
-                (recipient, message_id, sender_id, sender_handle, sender_workspace, text, sent_at, reply_to)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                (recipient, message_id, sender_id, sender_handle, sender_workspace, text, sent_at, reply_to, priority)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (recipient, msg_id, sender.id, sender.handle, sender.workspace, text, sent_at, reply_to),
+            (recipient, msg_id, sender.id, sender.handle, sender.workspace, text, sent_at, reply_to, priority),
         )
         status = 'delivered' if state['owner_run_id'] is not None else 'queued'
         return PeerDelivery(message_id=msg_id, status=status, pending=pending_count + 1)

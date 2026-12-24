@@ -496,6 +496,8 @@ except HookTimeoutError as e:
 
 Timeouts are set via the decorator parameter (`@hooks.on.before_model_request(timeout=5.0)`) or via the constructor when using kwargs.
 
+On a [wrap hook](#wrap-hooks), the timeout bounds only the hook's own work, before and after it calls `handler`: the deadline is paused while the handler runs, so a slow model request, tool call or run doesn't count against it. A `TimeoutError` the handler raises, such as an inner wrap hook's `HookTimeoutError`, propagates unchanged instead of being reported as this hook's timeout. To bound the wrapped stage itself, use the timeouts in [Timeouts](timeouts.md), such as `request_timeout` for a model request or `tool_timeout` for a tool call.
+
 ## Wrap hooks
 
 Wrap hooks are the outermost layer of a stage, so they can surround the complete lifecycle with setup and teardown logic. Calling the supplied `handler` runs the `before_*` chain, the core operation with `on_*_error` recovery, and the `after_*` chain. Returning without calling the handler skips that inner lifecycle.
@@ -536,6 +538,49 @@ For every stage, the `wrap_*` hooks enclose the rest of the [hook lifecycle](#ho
 Within a single [`Hooks`][pydantic_ai.capabilities.Hooks] instance, `before_*`, `after_*`, and `on_*_error` functions fire in **registration order** (the order they were defined or passed to the constructor). Registered `wrap_*` functions nest as middleware, with the first registered wrapper outermost.
 
 Across multiple capabilities, the [composition rules](capabilities/custom.md#composition-and-middleware-semantics) apply: `before_*` fires in capability order, `after_*` and `on_*_error` fire in reverse capability order, and `wrap_*` nests with the first capability outermost. These families do not interleave capability by capability: all wrappers are entered before any `before_*` hook, so even the innermost capability's wrapper runs before the outermost capability's `before_*` hook.
+
+So `after_*` hooks keep registration order inside each `Hooks` instance, while the instances themselves run innermost first:
+
+```python {title="hooks_ordering.py"}
+from pydantic_ai import Agent, ModelRequestContext, RunContext
+from pydantic_ai.capabilities import Hooks
+from pydantic_ai.messages import ModelResponse
+
+order: list[str] = []
+
+
+def ordered_hooks(name: str) -> Hooks:
+    hooks = Hooks()
+
+    @hooks.on.before_model_request
+    async def before(ctx: RunContext, request_context: ModelRequestContext) -> ModelRequestContext:
+        order.append(f'{name}.before')
+        return request_context
+
+    @hooks.on.after_model_request
+    async def after_first(
+        ctx: RunContext, *, request_context: ModelRequestContext, response: ModelResponse
+    ) -> ModelResponse:
+        order.append(f'{name}.after1')
+        return response
+
+    @hooks.on.after_model_request
+    async def after_second(
+        ctx: RunContext, *, request_context: ModelRequestContext, response: ModelResponse
+    ) -> ModelResponse:
+        order.append(f'{name}.after2')
+        return response
+
+    return hooks
+
+
+agent = Agent('test', capabilities=[ordered_hooks('outer'), ordered_hooks('inner')])
+agent.run_sync('Hello!')
+print(order[:2])
+#> ['outer.before', 'inner.before']
+print(order[2:])
+#> ['inner.after1', 'inner.after2', 'outer.after1', 'outer.after2']
+```
 
 Hook timing also affects what is populated on [`RunContext`][pydantic_ai.tools.RunContext]. Early run and node hooks can fire before the current step's tool manager and model request parameters have been assembled. At that point `ctx.available_tool_names` can still include tool-search discoveries reconstructed from history, but `ctx.tools` and current request parameters may be empty or reflect the previous step. `before_model_request` and later model-request hooks see the request about to be sent, including the current function tools, native tools, and model settings. Tool and output hooks see the state for the call or output currently being processed.
 

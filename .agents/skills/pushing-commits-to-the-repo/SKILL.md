@@ -54,6 +54,9 @@ Clean means douwebot's latest non-dismissed completed verdict on the current hea
 It also means no douwebot findings on that head except settled optional findings.
 A settled optional finding is an inline comment on that approval that starts with `Optional:` and whose review thread is resolved.
 Blocking findings and review-body findings block, resolved or not. An unresolved optional finding blocks.
+A maintainer's dismissal of a douwebot review, made directly or by an agent with the helper's `--decision-url` flag (step 4), sets aside that review's body findings. Its inline findings still block.
+A resolved `Optional:` finding is settled only on a non-dismissed approval, so dismissing an approval makes its resolved `Optional:` findings block again.
+The head still needs a clean douwebot approval of its own.
 Address every douwebot comment, including `Optional:` comments.
 After addressing comments, obtain a clean approval on the resulting head.
 Resolve every review thread.
@@ -569,6 +572,7 @@ before every push: the merge queue tests the PR against the current target branc
    douwebot review is only a note, since only you can judge it obviously trivial. A bot's standing request for
    changes (`bot_changes`) clears once you have handled every finding and dismissed it with
    [`dismiss-addressed-bot-review`](dismiss-addressed-bot-review) (step 4).
+   A douwebot change request clears only through a maintainer's dismissal, an agent's dismissal with the helper's `--decision-url` flag (step 4), or a new head with a clean douwebot approval.
    It lists every review body and top-level comment with content, APPROVED reviews included, until you
    acknowledge each one after handling it: `pr-readiness ack <pr> <id>...`. Acknowledgements are local, not GitHub replies,
    and are bound to the body read: an edited body is listed again.
@@ -648,6 +652,7 @@ before every push: the merge queue tests the PR against the current target branc
      A new commit, an outdated thread, or zero unresolved threads alone is insufficient.
      Leave the verdict active while a finding or decision remains open.
      Dismiss the fully addressed bot `REQUEST_CHANGES` with the tracked helper below.
+     Leave a douwebot review on the current head for a maintainer to dismiss. An agent dismisses one only with the helper's `--decision-url` flag, linking the public comment that records the maintainer's decision.
      Dismissal is not approval and never satisfies a required fresh review.
    - A human `REQUEST_CHANGES` remains blocking until that human re-reviews or a maintainer
      dismisses it. Do not dismiss a human request.
@@ -692,7 +697,7 @@ before every push: the merge queue tests the PR against the current target branc
    ```
 
    The final flag attests that you assessed every blocker, including review-body findings.
-   The helper rejects human verdicts, unresolved threads involving that bot, and changed or closed heads.
+   The helper rejects human verdicts, unresolved threads involving that bot, a douwebot verdict without `--decision-url`, and changed or closed heads.
    Multiple workflows share a bot account; identify the review by its body and originating run.
    Read the resulting PR review state; another active request may still block review eligibility.
    If dismissal fails, report the actual error and leave that close-out item pending.

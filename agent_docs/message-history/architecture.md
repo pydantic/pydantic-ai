@@ -79,4 +79,4 @@ The history stores what happened, typed; everything the model reads is computed 
 
 ## Sources
 
-The decisions behind this design are recorded in the PRs that made them: `CapabilityPart` #11935; lookalike notes instead of escaping #11813; `framing_announcement` #12661; `on_change='append'` #8188; request-scoped system prompts #9711; unified caching #7560; cache health #6534; `compact_history` #11454; `canonical_system` #11504; lowered instructions #14457; model-gated instructions on a switch #13764, #14438.
+The decisions behind this design are recorded in the PRs that made them: `CapabilityPart` #11935; lookalike notes instead of escaping #11813; lookalike notes, not escaping, for `register_tag` tags in a capability part's body #17191, #17212; `framing_announcement` #12661; `on_change='append'` #8188; request-scoped system prompts #9711; unified caching #7560; cache health #6534; `compact_history` #11454; `canonical_system` #11504; lowered instructions #14457; model-gated instructions on a switch #13764, #14438.

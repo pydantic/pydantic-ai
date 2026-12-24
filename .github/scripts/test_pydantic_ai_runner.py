@@ -1709,6 +1709,48 @@ def test_withdrawn_calls_in_the_last_tenth_end_the_run_at_its_request_limit(
         assert result.get('provider_health') == {**shim.provider_health(), 'failure': {'kind': 'request_limit'}}
 
 
+@pytest.mark.parametrize('safe_output_emitted', [False, True])
+def test_withdrawn_calls_in_the_time_reserve_end_the_run_at_its_time_limit(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, safe_output_emitted: bool
+):
+    """A model that keeps calling a withdrawn tool runs out of retries inside the time reserve: that is its time limit."""
+    sink = tmp_path / 'outputs.jsonl'
+    monkeypatch.setenv('GH_AW_SAFE_OUTPUTS', str(sink))
+    monkeypatch.setenv('GITHUB_WORKSPACE', str(tmp_path))
+    monkeypatch.setattr(shim, 'run_deadline', time.monotonic() + shim.RUN_TIME_RESERVE_SECS + 60)
+    emitted: list[dict[str, object]] = []
+    monkeypatch.setattr(shim, 'emit', lambda obj: emitted.append(dict(obj)))  # pyright: ignore[reportUnknownArgumentType, reportUnknownLambdaType]
+    requests = 0
+
+    def _respond(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        nonlocal requests
+        requests += 1
+        if requests == 1:
+            # The reserve starts while this request is in flight, so `Glob` is withdrawn from the next one.
+            monkeypatch.setattr(shim, 'run_deadline', time.monotonic() + shim.RUN_TIME_RESERVE_SECS - 1)
+        elif safe_output_emitted and requests == 2:
+            return ModelResponse(
+                parts=[ToolCallPart('mcp__safeoutputs__submit_pull_request_review', {'body': 'posted'})]
+            )
+        # Keeps calling `Glob` in the reserve, where it is refused without running.
+        return ModelResponse(parts=[ToolCallPart('Glob', {'pattern': '*'})])
+
+    exit_code = _run_shim(_respond, sink, mcp_tool_names=True)
+    # The refused calls ran out of retries: the first refusal is free and the default budget is one.
+    assert requests == (5 if safe_output_emitted else 4)
+    [result] = [e for e in emitted if e.get('type') == 'result']
+    if safe_output_emitted:
+        assert exit_code == 0
+        assert (result.get('is_error'), result.get('result')) == (
+            False,
+            'time limit reached after the safe output was emitted',
+        )
+    else:
+        assert exit_code == 1
+        assert result.get('is_error') is True
+        assert result.get('provider_health') == {**shim.provider_health(), 'failure': {'kind': 'time_limit'}}
+
+
 def test_safe_output_past_its_limit_does_not_spend_the_tool_retry(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     """A sweep that called `noop` three times died on the second rejection with `exceeded max retries count of 1`."""
     monkeypatch.setenv('GITHUB_WORKFLOW', 'Pydantic AI Streaming Resilience Sweep')

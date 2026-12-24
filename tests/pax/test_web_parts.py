@@ -1080,7 +1080,11 @@ async def test_run_web_reports_an_unknown_session(tmp_path: Path) -> None:
         await run_web(
             settings_for=lambda project: Settings(model='test'),
             store=SettingsStore(tmp_path / 'c.db'),
-            project=ProjectSettings(path=tmp_path / '.clai' / 'settings.json', pending={'run.permissions': 'full'}),
+            project=ProjectSettings(
+                path=tmp_path / '.clai' / 'settings.json',
+                pending={'run.permissions': 'full'},
+                locked=('run.request_limit',),
+            ),
             console=Console(file=output, width=200),
             resume='00000000-0000-0000-0000-000000000000',
         )
@@ -1088,6 +1092,7 @@ async def test_run_web_reports_an_unknown_session(tmp_path: Path) -> None:
     assert 'not applied until you approve them with /project approve in a Pax session: permissions' in (
         output.getvalue()
     ), 'the launch names the project settings it leaves out'
+    assert "locked by your organization's managed settings: request_limit" in output.getvalue()
 
 
 async def test_run_web_needs_a_session_id_to_resume(tmp_path: Path) -> None:

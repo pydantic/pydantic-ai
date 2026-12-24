@@ -31,7 +31,7 @@ from pydantic_ai import Agent, _display as display, _version_check as version_ch
 from pydantic_ai._version_check import VERSION_CHECK_URL
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStore
-from pydantic_ai_pax import app, chat, cli, paths
+from pydantic_ai_pax import app, chat, cli, paths, warm_imports
 from pydantic_ai_pax.cli import cli as cli_module, self_update
 from pydantic_ai_pax.cli.cli import relaunch_argv
 from pydantic_ai_pax.cli.self_update import (
@@ -1301,8 +1301,19 @@ class _NewBuild(MetaPathFinder):
         return None
 
 
+def _disable_import_warming(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep background import warming from racing with `_NewBuild` on shards that haven't imported `FIRST_USE_MODULES`."""
+    start = warm_imports.start
+
+    def no_warming(modules: Sequence[str] = ()) -> warm_imports.Warming:
+        return start(())
+
+    monkeypatch.setattr(warm_imports, 'start', no_warming)
+
+
 async def test_restart_imports_nothing_after_the_install(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The new build's modules may need names the old build's, already in memory, lack: restarting imports none."""
+    _disable_import_warming(monkeypatch)
     new_build = _NewBuild()
     monkeypatch.setattr(sys, 'meta_path', [new_build, *sys.meta_path])
     # A session that never served the web UI has not imported its module.
@@ -1329,6 +1340,7 @@ async def test_update_after_another_process_replaced_the_install_imports_nothing
     """Another process updated the install under this Pax: `/update` says to restart, with the resume command
     once the conversation is saved, rather than import the web UI's module from the new files and fail on it.
     """
+    _disable_import_warming(monkeypatch)
     new_build = _NewBuild()
     new_build.installed = True
     monkeypatch.setattr(sys, 'meta_path', [new_build, *sys.meta_path])

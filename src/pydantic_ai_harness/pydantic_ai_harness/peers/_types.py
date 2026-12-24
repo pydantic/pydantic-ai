@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal, Protocol, runtime_checkable
 
-from typing_extensions import deprecated
+from pydantic_ai.run import PendingMessagePriority
 
 PeerStatus = Literal['idle', 'running', 'waiting']
 """Host-reported activity: no run, an active run, or a run waiting for user input or approval."""
@@ -75,6 +75,8 @@ class PeerMessage:
     """The sending host's timestamp."""
     reply_to: str | None = None
     """Identifier of an earlier message this one answers, if any."""
+    priority: PendingMessagePriority = 'asap'
+    """When a run already in progress reads it: at its next request, or once it would end. One waiting when a run starts is read at its first request either way."""
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -156,48 +158,4 @@ class PeerNetwork(Protocol):
 
     def endpoint(self, address: str) -> PeerEndpoint:
         """Return a `PeerEndpoint` bound to `address` (sender identity, discovery, send, and inbox)."""
-        ...
-
-
-@deprecated(
-    '`PeerConnection` is deprecated; implement `PeerNetwork` (`endpoint(address) -> PeerEndpoint`) and '
-    'pass `Peers(network, address=...)` instead. It will be removed in a future major release.',
-    category=None,
-)
-class PeerConnection(Protocol):
-    """Deprecated: implement `PeerNetwork` and `PeerEndpoint` instead.
-
-    One peer's connection to a network: it lists the other peers and sends as this peer.
-    """
-
-    async def peers(self) -> Sequence[PeerInfo]:
-        """Other reachable peers, never this one, most relevant first."""
-        ...
-
-    async def send(self, recipient: str, text: str, *, key: str, reply_to: str | None = None) -> PeerDelivery:
-        """Build a message from this peer to `PeerInfo.id` and deliver it."""
-        ...
-
-
-@deprecated(
-    '`PeerInbox` is deprecated; implement `PeerNetwork` (`endpoint(address) -> PeerEndpoint`) and '
-    'pass `Peers(network, address=...)` instead. It will be removed in a future major release.',
-    category=None,
-)
-class PeerInbox(Protocol):
-    """Deprecated: implement `PeerNetwork` and `PeerEndpoint` instead.
-
-    A recipient's held messages, as `Peers` reads them during a run.
-    """
-
-    async def take(self, run_id: str) -> Sequence[PeerMessage]:
-        """Messages held for the reading run that it has not taken yet, oldest first."""
-        ...
-
-    async def acknowledge(self, message_id: str) -> None:
-        """Stop holding a message: it entered the reading run's conversation history."""
-        ...
-
-    async def release(self, run_id: str) -> None:
-        """End `run_id`'s claim. Messages it took without acknowledging are held for the next run."""
         ...

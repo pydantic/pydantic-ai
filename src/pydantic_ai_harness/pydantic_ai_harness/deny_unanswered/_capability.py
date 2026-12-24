@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Sequence
+from dataclasses import dataclass, field
 
+from pydantic_ai._utils import replace_no_init
 from pydantic_ai.capabilities import (
     AbstractCapability,
     CapabilityOrdering,
@@ -53,6 +55,33 @@ class DenyUnanswered(AbstractCapability[AgentDepsT]):
 
     question_message: str = DEFAULT_QUESTION_MESSAGE
     """The tool result for an unanswered `AskUser` question."""
+
+    id: str | None = field(default='deny_unanswered', kw_only=True)
+    """Fixed, so two `DenyUnanswered` on one agent combine into one and a run-level instance replaces the agent's.
+
+    The first to run already denies every call it can, so a second could only repeat it. Pass a distinct `id` to keep
+    them apart.
+    """
+
+    @classmethod
+    def combine(cls, capabilities: Sequence[AbstractCapability[AgentDepsT]]) -> AbstractCapability[AgentDepsT]:
+        """Combine `DenyUnanswered` sharing an id: the later custom `message` and `question_message` win.
+
+        A custom message survives a later plain `DenyUnanswered()`, falling back to the default only when no instance
+        changed it. The merge's other state, such as the lowest authority ceiling, is kept.
+        """
+        merged = super().combine(capabilities)
+        assert isinstance(merged, DenyUnanswered)
+        denies = [capability for capability in capabilities if isinstance(capability, DenyUnanswered)]
+        messages = [deny.message for deny in denies if deny.message != DEFAULT_MESSAGE]
+        question_messages = [
+            deny.question_message for deny in denies if deny.question_message != DEFAULT_QUESTION_MESSAGE
+        ]
+        return replace_no_init(
+            merged,
+            message=messages[-1] if messages else DEFAULT_MESSAGE,
+            question_message=question_messages[-1] if question_messages else DEFAULT_QUESTION_MESSAGE,
+        )
 
     def get_ordering(self) -> CapabilityOrdering:
         """After every handler that may ask the user, including any `HandleDeferredToolCalls` subclass."""

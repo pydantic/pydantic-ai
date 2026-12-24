@@ -88,7 +88,8 @@ _REHYDRATORS: tuple[tuple[str, type[Any], TypeAdapter[Any]], ...] = (
 # `_dispatched_tool_name` names a tool in `tool_manager`, so it has nothing to name inside a unit, and
 # `_dispatched_capability` is the live capability that owned it, which a unit doesn't carry either.
 # `_answered_by` is read only by the `Instrumentation` capability's workflow-side `wrap_tool_execute` span, and
-# `_tool_call` only by the engine where the call is dispatched, as `args_as_sent`.
+# `_tool_call` only by the engine where the call is dispatched, as `args_as_sent`. `_run_error` is set only on the
+# context `on_deactivate` gets when the run ends, which runs in workflow code, never inside a unit.
 _NONE_UNLESS_ATTACHED = (
     'agent',
     'root_capability',
@@ -103,6 +104,7 @@ _NONE_UNLESS_ATTACHED = (
     '_dispatched_capability',
     '_answered_by',
     '_tool_call',
+    '_run_error',
 )
 
 # Reading any other omitted field raises instead of returning the `RunContext` dataclass default,
@@ -226,6 +228,18 @@ class DurableRunContext(RunContext[AgentDepsT]):
         # unit. Without one (an older payload, a custom serializer, a unit that isn't for a tool), `attributed_to`
         # fails closed.
         return '_tool_capability_id' not in self.__dict__
+
+    def _enqueue_attribution(self) -> tuple[str | None, _messages.Authority]:
+        # The unit names who's enqueuing only by what it carries: the capability its durable operation runs as, or
+        # the tool's capability. Without either, it can't tell a capability's code from the application's, so it
+        # refuses rather than taking what it enqueues as the application's.
+        if self._own_capability() is None and '_tool_capability_id' not in self.__dict__:
+            raise UserError(
+                'Enqueuing here is not supported: this durable unit was dispatched without the capability or tool '
+                "it runs for, so what it enqueues can't be attributed. Enqueue from a capability hook, a capability "
+                'durable operation or a tool instead.'
+            )
+        return super()._enqueue_attribution()
 
     def _dispatched_tool_capability_id(self) -> str | None:
         # Keyed on presence, not value: `None` names an application tool, which may attribute its context.

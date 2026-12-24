@@ -47,7 +47,7 @@ from pydantic_ai._instrumentation import (
     serialize_any,
     tool_result_otel_value,
     track_top_level_conversation,
-    unowned_state_capability_ids,
+    unowned_part_capability_ids,
 )
 from pydantic_ai._output import build_retried_tool_return
 from pydantic_ai._telemetry import bind_run_span, bind_tool_call_span
@@ -465,7 +465,7 @@ class Instrumentation(AbstractCapability[Any]):
                 else None
             ),
         )
-        history_ids = mcp_telemetry_history_ids(message_history, mcp_url_ids) | unowned_state_capability_ids(
+        history_ids = mcp_telemetry_history_ids(message_history, mcp_url_ids) | unowned_part_capability_ids(
             message_history,
             ctx.capabilities,
             include_content=settings.include_content,
@@ -571,6 +571,7 @@ class Instrumentation(AbstractCapability[Any]):
             # A durable engine suspending this run mid-request (a polling or Retry-After wait) is
             # control flow: like the parent run span, the chat span stays UNSET.
             is_control_flow=lambda error: suspends_run(ctx, error),
+            capabilities=ctx.capabilities,
         ) as (finish, _):
             self._record_step_composition(ctx, request_context)
             captured_response: ModelResponse | None = None

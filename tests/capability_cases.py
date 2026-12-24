@@ -10,8 +10,9 @@ whose `calls` run its tools is also run by the `CONTRACTS` at the end of this mo
 `tests/harness/test_capability_contracts.py` checks, and under each durable engine, by
 `tests/harness/test_durable_tool_io.py` (DBOS), `tests/harness/test_durable_temporal_replay.py` (Temporal),
 `tests/harness/test_durable_prefect.py` (Prefect), `tests/harness/test_durable_aws_lambda.py` (AWS Lambda),
-`tests/harness/test_durable_absurd.py` (Absurd) and `tests/harness/test_durable_pgtask.py` (pgtask), which check the
-units its calls record against its `durable_steps`. A case whose capability contributes a toolset or a tool hook
+`tests/harness/test_durable_absurd.py` (Absurd), `tests/harness/test_durable_pgtask.py` (pgtask) and
+`tests/harness/test_durable_azure_durable_task.py` (Azure Durable Task), which check the units its calls record against
+its `durable_steps`. A case whose capability contributes a toolset or a tool hook
 declares `calls`, or an exemption from `DECLARES_CALLS` with its reason. A public capability's calls
 are defined once, in `pydantic_ai.capabilities.conformance.CALLS` (`pydantic_ai_harness.conformance.CALLS` for
 Pydantic AI Harness), which a third-party durable engine's suite runs, and its case refers to them; only a case
@@ -35,7 +36,7 @@ from dataclasses import dataclass, field, replace
 from functools import cached_property
 from pathlib import Path
 from types import ModuleType
-from typing import Any, Literal, TypeGuard, assert_never, cast, get_args
+from typing import TYPE_CHECKING, Any, Literal, TypeGuard, assert_never, cast, get_args
 from unittest.mock import patch
 
 import httpx2
@@ -104,13 +105,10 @@ from pydantic_ai.native_tools import CodeExecutionTool, WebFetchTool, WebSearchT
 from pydantic_ai.toolsets import FunctionToolset
 
 from .append_only import Fixture, drain_events
-from .conftest import try_import
 from .manifests import Exempt
 
-with try_import():
+if TYPE_CHECKING:
     from fastmcp.server import FastMCP
-
-    from pydantic_ai.mcp import MCPToolset
 
 
 CORE_CAPABILITY_PACKAGES = ('pydantic_ai.capabilities', 'pydantic_ai.models')
@@ -211,10 +209,10 @@ class DurableSteps:
     """The durable units a case's calls record under each engine, in the order they record them.
 
     The names are persisted: a workflow recorded by one release replays by them in the next, so `DURABLE_DBOS`,
-    `DURABLE_TEMPORAL`, `DURABLE_PREFECT`, `DURABLE_AWS_LAMBDA`, `DURABLE_ABSURD` and `DURABLE_PGTASK` fail when a case
-    records anything else. The run's own model requests are left out, as every case makes one per call, one per
-    follow-up its calls' `follow_ups` counts, and one to answer. A case whose tools do no I/O through a durable unit
-    records nothing, which is checked too.
+    `DURABLE_TEMPORAL`, `DURABLE_PREFECT`, `DURABLE_AWS_LAMBDA`, `DURABLE_ABSURD`, `DURABLE_PGTASK` and
+    `DURABLE_AZURE_DURABLE_TASK` fail when a case records anything else. The run's own model requests are left out,
+    as every case makes one per call, one per follow-up its calls' `follow_ups` counts, and one to answer. A case whose
+    tools do no I/O through a durable unit records nothing, which is checked too.
     """
 
     dbos: tuple[str, ...] = ()
@@ -241,6 +239,12 @@ class DurableSteps:
     """pgtask step names, without the `<agent name>__` prefix or the occurrence that tells a step's repeats apart:
     `function_toolset__<toolset id>.call_tool:<tool name>` for a function tool, `capability__<id>.<operation>` for a
     `durable_operation` or a workspace call, and `mcp_server__<toolset id>.<operation>` for an MCP server."""
+    azure_durable_task: tuple[str, ...] = ()
+    """Azure Durable Task activity names, without the `<agent name>__` prefix, escaped as an activity name is, with each
+    `-` doubled and any other character an activity name can't hold as `-x<hex>-`.
+
+    Only activities are units: unlike pgtask's, they don't name the tool a toolset's call ran, and a patch or an
+    external event isn't an activity, so neither is listed."""
     streams: bool = False
     """Whether the run's model requests are streamed units (`model.request_stream`, `model_request_stream`), as they
     are when a capability listens for events. The unit's name is persisted like the others, so a case whose model
@@ -250,7 +254,7 @@ class DurableSteps:
     a case's stand-in that stops making its request then fails its cells, instead of passing with nothing to repeat."""
 
     def for_engine(
-        self, engine: Literal['dbos', 'temporal', 'prefect', 'aws_lambda', 'absurd', 'pgtask']
+        self, engine: Literal['dbos', 'temporal', 'prefect', 'aws_lambda', 'absurd', 'pgtask', 'azure_durable_task']
     ) -> tuple[str, ...]:
         """The units the calls record under `engine`."""
         match engine:
@@ -266,6 +270,8 @@ class DurableSteps:
                 return self.absurd
             case 'pgtask':
                 return self.pgtask
+            case 'azure_durable_task':
+                return self.azure_durable_task
             case _:
                 assert_never(engine)
 
@@ -317,9 +323,6 @@ class CapabilityCase:
     streams are undeclared, which `DECLARES_STREAMS` exempts until they are."""
     durable_steps: DurableSteps = DurableSteps()
     """What the calls record under each durable engine, run one per response."""
-    foreground_under: tuple[Engine, ...] = ()
-    """The durable engines that run the calls in the foreground, with a `UserWarning` saying so: their results
-    arrive inline, so the calls cause no follow-up there, whatever `calls.follow_ups` says."""
     moves_cache_prefix: str | None = None
     """Why running the calls rewrites earlier history by design, which moves the prompt-cache prefix: a suite
     that runs them one per response marks the run `moves_cache_prefix` with it."""
@@ -332,11 +335,6 @@ class CapabilityCase:
     def reason(self) -> str:
         """Why two of it mean what `combine` says, which is what classifies the capability."""
         return self.combine.reason
-
-    def follow_ups_under(self, engine: Engine) -> int:
-        """How many follow-up requests the calls cause under `engine`."""
-        assert self.calls is not None, 'only a case with calls causes follow-ups'
-        return 0 if engine in self.foreground_under else self.calls.follow_ups
 
     @property
     def fixture(self) -> Fixture | None:
@@ -440,6 +438,8 @@ def shipped_capability_types(packages: Sequence[str]) -> tuple[dict[str, type[Ab
 
 
 def _mcp_server() -> FastMCP[None]:
+    from fastmcp.server import FastMCP
+
     server: FastMCP[None] = FastMCP('extra', instructions='Extra server instructions.')
 
     @server.tool()
@@ -448,6 +448,12 @@ def _mcp_server() -> FastMCP[None]:
         return 'extra'  # pragma: no cover
 
     return server
+
+
+def _mcp_capability(_: Path) -> MCP[Any]:
+    from pydantic_ai.mcp import MCPToolset
+
+    return MCP(local=MCPToolset(_mcp_server()))
 
 
 def lowered(calls: Calls) -> Calls:
@@ -460,6 +466,10 @@ def lowered(calls: Calls) -> Calls:
 
 def _lowerable_mcp(_: Path) -> list[AbstractCapability[None]]:
     """`CALLS['MCP']`'s server, with the capability `id` that names its bridge tool at `'none'`."""
+    from fastmcp.server import FastMCP
+
+    from pydantic_ai.mcp import MCPToolset
+
     server: FastMCP[None] = FastMCP('extra', instructions='Extra server instructions.')
 
     @server.tool()
@@ -491,9 +501,11 @@ ECHO_STEPS = DurableSteps(
     aws_lambda=('function_toolset__echo.call_tool:echo',),
     absurd=('function_toolset__echo.call_tool:echo',),
     pgtask=('function_toolset__echo.call_tool:echo',),
+    azure_durable_task=('function_toolset__echo.call_tool',),
 )
 """What a call to the `echo` tool records under each durable engine: `echo` does no I/O, so only the activity Temporal
-runs it in, the task Prefect does, and the step AWS Lambda, Absurd and pgtask do."""
+runs it in, the task Prefect does, the step AWS Lambda, Absurd and pgtask do, and the activity Azure Durable Task
+does."""
 
 
 def _keep_history(messages: list[ModelMessage]) -> list[ModelMessage]:
@@ -783,7 +795,7 @@ CASES: dict[str, CapabilityCase] = {
         Anonymous(
             'several servers per agent is the normal case; the URL derives its *toolset* id, not a capability id'
         ),
-        build=lambda _: MCP(local=MCPToolset(_mcp_server())),
+        build=_mcp_capability,
         requires='fastmcp',
         calls=CALLS['MCP'],
         # The server's instructions are left out, as `include_instructions` is off by default.
@@ -794,6 +806,7 @@ CASES: dict[str, CapabilityCase] = {
             aws_lambda=('mcp_server__extra.get_tools', 'mcp_server__extra.call_tool'),
             absurd=('mcp_server__extra.get_tools', 'mcp_server__extra.call_tool'),
             pgtask=('mcp_server__extra.get_tools', 'mcp_server__extra.call_tool'),
+            azure_durable_task=('mcp_server__extra.get_tools', 'mcp_server__extra.call_tool'),
         ),
     ),
     'ContextState': CapabilityCase(
@@ -845,13 +858,14 @@ CASES: dict[str, CapabilityCase] = {
         build=lambda _: ModelFallback(TestModel()),
         calls=CALLS['ModelFallback'],
         # Prefect, AWS Lambda, Absurd and pgtask name a model request's unit after its model, so the fallback model's
-        # request is a unit of its own.
+        # request is a unit of its own. Temporal and Azure Durable Task count it as one of the step's model requests.
         durable_steps=DurableSteps(
             temporal=ECHO_STEPS.temporal,
             prefect=('Model Request: conformance:fallback', *ECHO_STEPS.prefect),
             aws_lambda=('model.request.conformance:fallback', *ECHO_STEPS.aws_lambda),
             absurd=('model.request.conformance:fallback', *ECHO_STEPS.absurd),
             pgtask=('model.request.conformance:fallback', *ECHO_STEPS.pgtask),
+            azure_durable_task=ECHO_STEPS.azure_durable_task,
         ),
     ),
     'RetryOnModelErrors': CapabilityCase(
@@ -1202,7 +1216,7 @@ generator (`scripts/durable_exec_support.py`) read them. An engine that doesn't 
 measured elsewhere. Importing a table imports its engine's SDK, through its package.
 """
 
-PENDING_ENGINES: tuple[Engine, ...] = ('azure_durable_task', 'render', 'hatchet')
+PENDING_ENGINES: tuple[Engine, ...] = ('render', 'hatchet')
 """The engines that don't run `DurableEngineSuite` yet, whose tables list only what is measured elsewhere.
 
 It may only shrink, which `test_every_durability_capability_has_a_suite` pins: a new engine joins with a suite.
@@ -1507,6 +1521,21 @@ pgtask runs a function tool in a step named after its toolset's `id`, so the too
 retry runs again is the task handler's code around the steps: hooks, instructions and event handlers.
 """
 
+DURABLE_AZURE_DURABLE_TASK = Contract(
+    'durable_azure_durable_task',
+    applies=lambda _, case: case.calls is not None,
+    exempt=_EngineExemptions('azure_durable_task'),
+)
+"""D1: in a Durable Task orchestration, a case's calls record the activities its `durable_steps.azure_durable_task`
+lists, and a replay of the orchestration from its history serves their results without a request.
+`TestAzureDurableTask` (`tests/harness/test_durable_azure_durable_task.py`) checks it. Its exemptions are the cases
+Azure Durable Task's support table marks `refused` or `broken`.
+
+Azure Durable Task runs a function tool in an activity named after its toolset's `id`, so the tool's own I/O is
+recorded, and what a replay runs again is the orchestrator's code around the activities: hooks, instructions and event
+handlers.
+"""
+
 DEFAULT_ID_MATCHES_COMBINE = Contract('default_id_matches_combine', applies=lambda _name, _case: True)
 """A capability's class declares a default `id`, as `_declares_default_id` reads it, exactly when its `combine`
 policy says two of it are one: `Combines` and `Narrows` declare one, so two meet and `combine` resolves them;
@@ -1531,6 +1560,7 @@ CONTRACTS = (
     DURABLE_AWS_LAMBDA,
     DURABLE_ABSURD,
     DURABLE_PGTASK,
+    DURABLE_AZURE_DURABLE_TASK,
     DEFAULT_ID_MATCHES_COMBINE,
     DECLARES_STREAMS,
     SENDS_ONLY_ITS_STREAMS,

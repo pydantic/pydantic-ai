@@ -178,3 +178,5 @@ Additionally, always read the directory-specific instructions when working in th
 - [src/pydantic_ai_harness/AGENTS.md](src/pydantic_ai_harness/AGENTS.md)
 - [tests/AGENTS.md](tests/AGENTS.md)
 - [tests/harness/AGENTS.md](tests/harness/AGENTS.md)
+
+Before changing how instructions, system prompts or untrusted content reach the model, read [Provenance and authority: design decisions](docs/authority.md#design-decisions-and-rejected-alternatives).
