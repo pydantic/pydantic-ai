@@ -8495,7 +8495,7 @@ async def _record_changes_before_resumed_calls(
 
 
 async def _resumed_calls_see_loads(ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, Any]]) -> bool:
-    """Whether the loads queued before a resumed run's calls are recorded ahead of them, unlike in runs recorded before."""
+    """Whether a resumed run records the loads queued before its calls ahead of them, as runs recorded before didn't."""
     from .durable_exec._base import RESUMED_CALLS_SEE_CAPABILITY_CHANGES_PATCH
     from .durable_exec._patches import replay_patched
 
