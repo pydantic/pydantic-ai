@@ -2508,14 +2508,20 @@ class BedrockConverseModel(Model[BaseClient]):
         try:
             format = item.format
         except ValueError as e:
-            raise UserError(f'Unsupported media type for Bedrock UploadedFile: {item.media_type}') from e
+            raise ModelFeatureUnsupportedError(
+                self.model_name,
+                file_input_feature(item),
+                f'Unsupported media type for Bedrock UploadedFile: {item.media_type}',
+            ) from e
 
         if item.media_type.startswith('image/'):
             return _make_image_block(format, source)
         elif item.media_type.startswith('video/'):
             return _make_video_block(format, source)
         elif item.media_type.startswith('audio/'):
-            raise UserError('Audio files are not supported for Bedrock UploadedFile')
+            raise ModelFeatureUnsupportedError(
+                self.model_name, 'audio_input', 'Audio files are not supported for Bedrock UploadedFile'
+            )
         else:
             return _make_document_block(
                 f'Document {next(document_count)}',

@@ -1712,9 +1712,11 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
             if item.media_type.startswith('image/'):
                 # Chat Completions can only reference an uploaded file as a document `file` part;
                 # `image_url` parts take a URL/data URI, not a `file_id`, so images can't be referenced by id.
-                raise UserError(
+                raise ModelFeatureUnsupportedError(
+                    self.model_name,
+                    file_input_feature(item),
                     'Referencing an uploaded image by `file_id` is not supported by OpenAIChatModel. '
-                    'Use `ImageUrl` or `BinaryContent` for images, or use `OpenAIResponsesModel`.'
+                    'Use `ImageUrl` or `BinaryContent` for images, or use `OpenAIResponsesModel`.',
                 )
             return File(
                 file=FileFile(file_id=item.file_id),
