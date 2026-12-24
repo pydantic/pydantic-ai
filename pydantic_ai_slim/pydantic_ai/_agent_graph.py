@@ -1576,13 +1576,12 @@ def _keep_capability_loads(
     compaction dropped are stated after it: the step's own were recorded before the attempt compacted, so the request
     would otherwise go without them (#16742).
     """
-    host_only = host_only_capability_ids(run_context.capabilities)
     messages = keep_loaded_state(
         original,
         compacted,
         kept_from=kept_from,
         deferred_ids=deferred_capability_ids(run_context),
-        host_only=host_only,
+        host_only=host_only_capability_ids(run_context.capabilities),
     )
     messages = keep_lowered_instructions(original, messages, kept_from=kept_from)
     messages = keep_surviving_parts(original, messages, kept_from=kept_from, run_id=run_context.run_id)
@@ -1593,7 +1592,7 @@ def _keep_capability_loads(
             len(compacted),
         )
         kept_from = kept_from + inserted if index <= kept_from else index + inserted
-    return restate_loaded_instructions(original, messages, host_only=host_only), kept_from
+    return restate_loaded_instructions(original, messages), kept_from
 
 
 def _can_serve(root: AbstractCapability[Any], ctx: RunContext[Any], requested: RequestedCompaction) -> bool:
