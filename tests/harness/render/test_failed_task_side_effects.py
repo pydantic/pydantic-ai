@@ -4,7 +4,7 @@ the message Render reports for the task run."""
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from typing import ParamSpec, TypeVar
 
@@ -15,8 +15,8 @@ from render.workflows import TaskDefinition, Workflows
 from pydantic_ai import Agent, RunContext, capture_run_messages
 from pydantic_ai.capabilities import Hooks, ValidatedToolArgs
 from pydantic_ai.exceptions import ModelAPIError, RetryModelRequest
-from pydantic_ai.messages import CustomEvent, ModelMessage, ModelResponse, TextPart, ToolCallPart, UserPromptPart
-from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.messages import CustomEvent, ModelMessage, ToolCallPart, UserPromptPart
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.workspaces import WorkspaceTimeoutError
 from pydantic_ai_harness import RenderWorkflows
@@ -58,10 +58,14 @@ def enqueue_then_raise(
     recovered: list[Exception] = []
     events: list[int] = []
 
-    def call_then_answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    async def stream_tool_then_text(
+        messages: list[ModelMessage], info: AgentInfo
+    ) -> AsyncIterator[str | DeltaToolCalls]:
+        # The hooks the run is observed through make its model requests streamed.
         if len(messages) == 1:
-            return ModelResponse(parts=[ToolCallPart('act', {}, tool_call_id='call-act')])
-        return ModelResponse(parts=[TextPart('done')])
+            yield {0: DeltaToolCall(name='act', json_args='{}', tool_call_id='call-act')}
+            return
+        yield 'done'
 
     async def recover(
         ctx: RunContext[None],
@@ -82,7 +86,10 @@ def enqueue_then_raise(
 
     runtime = RenderWorkflows[None](Workflows(), deps_type=type(None))
     agent = Agent[None, str](
-        FunctionModel(call_then_answer), name='a', deps_type=type(None), capabilities=[hooks, runtime]
+        FunctionModel(stream_function=stream_tool_then_text),
+        name='a',
+        deps_type=type(None),
+        capabilities=[hooks, runtime],
     )
 
     @agent.tool

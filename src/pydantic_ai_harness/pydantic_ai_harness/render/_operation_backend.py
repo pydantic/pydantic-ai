@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Generic, NotRequired, TypeVar
+from typing import TYPE_CHECKING, Any, Generic, NoReturn, NotRequired, TypeVar
 
 from pydantic import JsonValue, TypeAdapter, ValidationError
 from render import Options, Retry, TaskContext, Workflows
@@ -177,6 +177,14 @@ def _failed_unit_error(error: Exception, recorder: EffectRecorder) -> Exception:
     if message.startswith(_FAILED_UNIT_MARKER):
         return _FailedUnitError(_encoded_failed_unit({'message': message}))
     return error
+
+
+def _raise_failed_unit(error: Exception, recorder: EffectRecorder) -> NoReturn:
+    """Fail a task run with its operation's `error`, as `_failed_unit_error` encodes it."""
+    failure = _failed_unit_error(error, recorder)
+    if failure is error:
+        raise error
+    raise failure from error
 
 
 def _encoded_failed_unit(failed_unit: _FailedUnit) -> str:
@@ -396,10 +404,7 @@ class RenderOperationBackend(RegisteredOperationBackend[Options | None], Generic
                 if (recorded := _recorded_failure(exc, crossing)) is not None:
                     return recorded
                 if crossing is None:
-                    failure = _failed_unit_error(exc, recorder)
-                    if failure is exc:
-                        raise
-                    raise failure from exc
+                    _raise_failed_unit(exc, recorder)
                 # Render retries the task, and reports its last failure to the caller with the encoded error.
                 raise crossing from exc
 
