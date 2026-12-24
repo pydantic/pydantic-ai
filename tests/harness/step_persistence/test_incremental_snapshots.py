@@ -1068,17 +1068,21 @@ class TestCompactSnapshotDeltas:
         assert all(_whole_snapshots(full_db)[seq] for seq in newest)
         await _assert_reads_match(full, await _whole([*saved, interrupted]))
 
-    async def test_a_run_with_an_empty_id_is_rewritten(self, tmp_path: Path) -> None:
-        incremental = _mirrored(tmp_path / 'incremental.db')
+    async def test_every_run_is_rewritten_including_one_with_an_empty_id(self, tmp_path: Path) -> None:
+        incremental_db = tmp_path / 'incremental.db'
+        incremental = _mirrored(incremental_db)
         await _run(incremental, steps=4)
-        saved = [replace(snapshot, run_id='') for snapshot in await _saved(incremental)]
+        saved = await _saved(incremental)
+        # The same run under an empty ID, which sorts first, and under its own: both are found and rewritten.
+        empty = [replace(snapshot, run_id='') for snapshot in saved]
 
         full_db = tmp_path / 'full.db'
-        full = await _full(full_db, saved)
-        assert await full.compact_snapshot_deltas() == sum(
-            not whole for whole in _whole_snapshots(tmp_path / 'incremental.db').values()
-        )
-        assert _ref_count(full_db) == _ref_count(tmp_path / 'incremental.db')
+        full = await _full(full_db, [*empty, *saved])
+        per_run = sum(not whole for whole in _whole_snapshots(incremental_db).values())
+        assert await full.compact_snapshot_deltas() == 2 * per_run
+        assert _ref_count(full_db) == 2 * _ref_count(incremental_db)
+        await _assert_reads_match(full, incremental.mirror)
+        await _assert_reads_match(full, await _whole(empty), run_id='')
 
     @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
     async def test_a_snapshot_sharing_no_prefix_with_its_successor_stays_whole(self, tmp_path: Path) -> None:
