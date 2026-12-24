@@ -114,6 +114,11 @@ from pydantic_ai_pax.ui.rendering.command_syntax import Segment, command_segment
             id='after-hashes-inside-words',
         ),
         pytest.param("echo $'it\\'s <<SQL\n'\nls", [("echo $'it\\'s <<SQL\n'\nls", 'bash')], id='in-ansi-c-quotes'),
+        pytest.param(
+            'python\u0663 <<EOF\nx\nEOF',
+            [('python\u0663 <<EOF\n', 'bash'), ('x\n', 'python'), ('EOF', 'bash')],
+            id='version-in-non-ascii-digits',
+        ),
         pytest.param('', [], id='empty'),
     ],
 )

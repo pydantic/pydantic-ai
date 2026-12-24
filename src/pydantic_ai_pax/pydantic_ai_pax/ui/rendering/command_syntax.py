@@ -65,6 +65,8 @@ _LITERAL = re.compile(
 """Quotes, comments, and escaped characters, in which `<<` is text; `open` when the text ends inside one.
 
 A `#` right after an escaped character is mid-word, so it starts no comment."""
+_VERSION = re.compile(r'(?<![\d.])[\d.]+$')
+"""A version suffix on a command name: `python3.12`, `sqlite3`."""
 _SEPARATOR = re.compile(r'[;&|(){}`]|\$\(')
 _TARGET = re.compile(r'(?:>{1,2}|\btee(?:[ \t]+-\w+)*)[ \t]*([^\s<>;&|]+)')
 _INLINE = re.compile(
@@ -140,9 +142,10 @@ def _opened_heredocs(line: str, *, shell: str, start: int) -> Iterator[tuple[str
 
 def _opens_heredoc(before: str) -> bool:
     """Whether a `<<` after `before`, the Bash run so far, is an operator: not in quotes, a comment, or `$((1<<n))`."""
-    if any(literal['open'] is not None for literal in _LITERAL.finditer(before)):
+    parts = _LITERAL.split(before)  # The code between literals, alternating with each literal's `open`.
+    if any(is_open is not None for is_open in parts[1::2]):
         return False
-    code = _LITERAL.sub('', before)
+    code = ''.join(parts[::2])
     return code.count('((') <= code.count('))')
 
 
@@ -181,8 +184,7 @@ def _reader_language(before: str) -> str | None:
 
 
 def _command_name(word: str) -> str:
-    """`word` without a path or a version suffix: `/usr/bin/python3.12` is `python`."""
-    return word.rpartition('/')[2].rstrip('0123456789.')
+    return _VERSION.sub('', word.rpartition('/')[2])
 
 
 def _extension_language(path: str) -> str | None:
