@@ -419,6 +419,24 @@ def _held_to_ceiling(cap_ctx: RunContext[Any], hook: _HeldHook) -> tuple[str, Au
     return capability_id, ceiling
 
 
+def _held_inside(cap_ctx: RunContext[Any]) -> frozenset[str]:
+    """The run ids of the capabilities the one `cap_ctx` is attributed to holds, through wrappers and containers.
+
+    A container a wrapper holds runs each child's hooks on its own, so a child below `'operator'` has what its hook adds
+    held, and attributed to it, before the wrapper's hold sees the part: the wrapper's keeps that attribution. Each id
+    is the one the child's own context names it by, as `_calling_capability_id` finds it.
+    """
+    capability = cap_ctx._capability  # pyright: ignore[reportPrivateUsage]
+    # Only read for a held hook, which `_held_to_ceiling` finds only on a context attributed to its capability.
+    assert capability is not None
+    run_ids = {id(registered): run_id for run_id, registered in cap_ctx.capabilities.items()}
+    return frozenset(
+        run_id
+        for held in _held_capabilities(capability)
+        if held is not capability and (run_id := run_ids.get(id(held), held.id)) is not None
+    )
+
+
 async def _process_history_held(
     capability: AbstractCapability[AgentDepsT], ctx: RunContext[AgentDepsT], messages: list[ModelMessage]
 ) -> list[ModelMessage]:
@@ -432,7 +450,7 @@ async def _process_history_held(
         return await capability.process_history(ctx, messages)
     snapshot = snapshot_messages(messages)
     processed = await capability.process_history(ctx, messages)
-    hold_added_messages(processed, snapshot, *held)
+    hold_added_messages(processed, snapshot, *held, inside=_held_inside(ctx))
     return processed
 
 
@@ -457,13 +475,13 @@ async def _compact_history_held(  # pyright: ignore[reportUnusedFunction]
     if result is None:
         # Declining commits nothing, but the messages it was given are the run's history objects, and the next
         # capability is given them too: what it changed there in place, or added, is held as if it had compacted.
-        hold_added_messages(request.messages, snapshot, *held)
+        hold_added_messages(request.messages, snapshot, *held, inside=_held_inside(ctx))
     else:
         from pydantic_ai.models import _leading_standing_system_prompt  # pyright: ignore[reportPrivateUsage]
 
         standing = _leading_standing_system_prompt(result.messages)
         allowed = [result.part, *emptied_standing_statements(standing, snapshot)]
-        hold_added_messages(result.messages, snapshot, *held, allowed=allowed)
+        hold_added_messages(result.messages, snapshot, *held, allowed=allowed, inside=_held_inside(ctx))
     return result
 
 

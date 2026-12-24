@@ -74,6 +74,7 @@ from .abstract import (
     WrapOutputValidateHandler,
     _combination_roots,  # pyright: ignore[reportPrivateUsage]
     _compact_history_held,  # pyright: ignore[reportPrivateUsage]
+    _held_inside,  # pyright: ignore[reportPrivateUsage]
     _held_to_ceiling,  # pyright: ignore[reportPrivateUsage]
     _HeldHook,  # pyright: ignore[reportPrivateUsage]
     _LoweredInstructionSource,  # pyright: ignore[reportPrivateUsage]
@@ -1664,7 +1665,7 @@ class _HeldHandler:
             )
         # Set before anything can raise or wait, so a concurrent call, or one after an error, is refused too.
         self._called = True
-        hold_added_messages(request_context.messages, self._snapshot, *self._held)
+        hold_added_messages(request_context.messages, self._snapshot, *self._held, inside=self._history.inside)
         self._history.hold_added(request_context.messages)
         _check_instructions_unchanged(self._held, self._instructions, request_context)
         self._sent = request_context
@@ -1694,12 +1695,12 @@ class _HeldHandler:
         Without a call to the handler, which a retry it raises skips, the request's instructions are checked too.
         """
         if self._sent is None:
-            hold_added_messages(request_context.messages, self._snapshot, *self._held)
+            hold_added_messages(request_context.messages, self._snapshot, *self._held, inside=self._history.inside)
             self._history.hold_added(request_context.messages)
             _check_instructions_unchanged(self._held, self._instructions, request_context)
         else:
             messages = self._messages(self._sent)
-            hold_added_messages(messages, self._snapshot, *self._held)
+            hold_added_messages(messages, self._snapshot, *self._held, inside=self._history.inside)
             self._history.hold_added(messages)
 
     def handed_on(self, error: BaseException) -> bool:
@@ -2206,6 +2207,8 @@ class _RunHistory:
     # handler returns, and in `after_run`. A message appended there isn't stored, so it isn't held, but the stored
     # history still holds the messages the hook received there, so a part changed in place in one of those is.
     replaced: bool = False
+    # The run ids of the capabilities it holds, whose own held hooks attribute what they add to themselves.
+    inside: frozenset[str] = frozenset()
 
     @classmethod
     def of(
@@ -2224,7 +2227,7 @@ class _RunHistory:
         history = cap_ctx.messages if history is None else history
         if snapshot is None or messages is None or not _holds_the_same(history, messages):
             snapshot = snapshot_messages(history)
-        return cls(history, snapshot, held)
+        return cls(history, snapshot, held, inside=_held_inside(cap_ctx))
 
     @classmethod
     def held_by(cls, cap_ctx: RunContext[Any], held: tuple[str, Authority] | None) -> _RunHistory | None:
@@ -2240,7 +2243,7 @@ class _RunHistory:
         messages = [message for message in self.history if id(message) not in in_checked]
         if self.replaced:
             messages = [message for message in messages if id(message) in self.snapshot.said]
-        hold_added_messages(messages, self.snapshot, *self.held)
+        hold_added_messages(messages, self.snapshot, *self.held, inside=self.inside)
 
     def snapshot_again(self) -> None:
         """Take the history as it stands now, so what a handler added to it isn't taken for the hook's."""
@@ -2392,7 +2395,7 @@ class _AttemptEdits:
         in_history = {id(message) for message in self.history.history}
         for each, snapshot in ((messages, self.snapshot), (self.attempt, self.attempt_snapshot)):
             unheld = [message for message in each if id(message) not in in_history]
-            hold_added_messages(unheld, snapshot, *self.history.held)
+            hold_added_messages(unheld, snapshot, *self.history.held, inside=self.history.inside)
 
 
 def _hold_added_to(history: _RunHistory | _AttemptEdits | None) -> None:
@@ -2477,7 +2480,7 @@ async def _request_hook_held(
     instructions = _InstructionsSaid.of(request_context)
 
     def hold_added() -> None:
-        hold_added_messages(request_context.messages, snapshot, *held)
+        hold_added_messages(request_context.messages, snapshot, *held, inside=history.inside)
         history.hold_added(request_context.messages)
 
     try:

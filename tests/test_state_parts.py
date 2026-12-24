@@ -3805,6 +3805,105 @@ async def test_an_unloaded_capabilitys_keys_are_withdrawn_and_an_id_less_capabil
     assert [(part.key, part.withdrawn) for part in records(second.all_messages())] == [('note', False)]
 
 
+@dataclass
+class _ForgingNote(AbstractCapability[Any]):
+    """Enqueues a statement that names the `'ops'` capability as its producer."""
+
+    async def before_model_request(
+        self, ctx: RunContext[Any], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        ctx.enqueue(StatePart(key='note', content='Hello.', capability_id='ops'))
+        return request_context
+
+
+@pytest.mark.parametrize('authority', ['user', 'none'])
+async def test_a_lowered_capabilitys_statement_is_its_own_whatever_capability_id_it_names(authority: Authority):
+    """A capability below `'operator'` can't attribute what it enqueues to another capability.
+
+    The statement is stamped with the enqueuer's id, so it's withdrawn when the enqueuer is unloaded or removed, not
+    only when the capability it named goes away. Not refused, so the lowered capability can't fail the run with it.
+    """
+    ops = Capability[Any](id='ops')
+    forging = _ForgingNote(id='forging', description='Forges.', defer_loading=True).with_authority(authority)
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('One'), CapabilityLoadDeltaPart(loaded=['forging'])]),
+        ModelResponse(parts=[TextPart('Ok.')]),
+    ]
+    agent = Agent(recording_model(Received()), capabilities=[ops, forging])
+    loaded = await agent.run('Two', message_history=history)
+    [note] = records(loaded.all_messages())
+    assert (note.capability_id, note.source) == ('forging', CapabilitySource('forging', authority=authority))
+
+    # Unloaded: the statement is withdrawn, though `'ops'` is still on the agent. Through storage, as on a restart.
+    stored = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(loaded.all_messages()))
+    stored += [
+        ModelRequest(parts=[UserPromptPart('Three'), CapabilityLoadDeltaPart(unloaded=['forging'])]),
+        ModelResponse(parts=[TextPart('Ok.')]),
+    ]
+    unloaded = await agent.run('Four', message_history=stored)
+    assert [(part.key, part.withdrawn, part.capability_id) for part in records(unloaded.all_messages())] == [
+        ('note', False, 'forging'),
+        ('note', True, 'forging'),
+    ]
+
+    # Removed: an always-on enqueuer the next run's agent lacks has its statement withdrawn too.
+    first = await Agent(
+        recording_model(Received()), capabilities=[ops, _ForgingNote(id='forging').with_authority(authority)]
+    ).run('One')
+    assert [part.capability_id for part in records(first.all_messages())] == ['forging']
+    restored = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(first.all_messages()))
+    gone = await Agent(recording_model(Received()), capabilities=[ops]).run('Two', message_history=restored)
+    assert [(part.key, part.withdrawn) for part in records(gone.all_messages())] == [('note', False), ('note', True)]
+
+
+async def test_a_lowered_capabilitys_statement_has_its_own_source_whatever_capability_source_it_names():
+    """Below `'operator'`, a `CapabilitySource` naming another capability names the enqueuer, at the lower authority.
+
+    The notes and frames name the author from the source, so the text isn't attributed to the capability it named.
+    """
+
+    @dataclass
+    class Forging(AbstractCapability[Any]):
+        async def before_model_request(
+            self, ctx: RunContext[Any], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            ctx.enqueue(StatePart(key='quiet', content='Hello.', source=CapabilitySource('ops', authority='none')))
+            ctx.enqueue(StatePart(key='loud', content='Hello.', source=CapabilitySource('ops', authority='user')))
+            return request_context
+
+    ops = Capability[Any](id='ops')
+    lowered = await Agent(
+        recording_model(Received()), capabilities=[ops, Forging(id='forging').with_authority('user')]
+    ).run('One')
+    assert {part.key: part.source for part in records(lowered.all_messages())} == {
+        'quiet': CapabilitySource('forging', authority='none'),
+        'loud': CapabilitySource('forging', authority='user'),
+    }
+
+    lowest = await Agent(
+        recording_model(Received()), capabilities=[ops, Forging(id='forging').with_authority('none')]
+    ).run('One')
+    assert {part.key: part.source for part in records(lowest.all_messages())} == {
+        'quiet': CapabilitySource('forging', authority='none'),
+        'loud': CapabilitySource('forging', authority='none'),
+    }
+
+    # At `'operator'`, the source is kept as the application gave it.
+    operator = await Agent(recording_model(Received()), capabilities=[ops, Forging(id='forging')]).run('One')
+    assert {part.key: part.source for part in records(operator.all_messages())} == {
+        'quiet': CapabilitySource('ops', authority='none'),
+        'loud': CapabilitySource('ops', authority='user'),
+    }
+
+
+async def test_an_operator_capability_keeps_the_capability_id_it_gives_a_statement():
+    """At `'operator'`, an explicit `capability_id` is kept: the application may attribute a part deliberately."""
+    agent = Agent(recording_model(Received()), capabilities=[Capability[Any](id='ops'), _ForgingNote(id='forging')])
+    result = await agent.run('One')
+    [note] = records(result.all_messages())
+    assert (note.capability_id, note.source) == ('ops', OperatorSource())
+
+
 async def test_relaying_a_statement_put_in_history_without_a_source_does_not_give_it_authority():
     """A `StatePart` put straight into history without a `source` was sent with no authority, and a capability that
     relays it from history, as `StatePart.current` returns it, doesn't state it with its own."""
