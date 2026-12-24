@@ -1921,13 +1921,13 @@ async def test_replay_patch_asked_concurrently_records_one_marker(absurd: AsyncA
     ]
 
 
-def _who_holds(alive: weakref.ref[Any]) -> str:  # pragma: no cover
+def _who_holds(alive: weakref.ref[AsyncTaskContext]) -> str:  # pragma: no cover
     """What keeps the object `alive` points at alive, as chains of referrers three levels deep, for a failure message.
 
     `test_replay_patch_answer_lets_the_attempt_go` fails now and then with the attempt's task context still alive
     (#19288), and doesn't fail when repeated on its own, so the failure says what held it. The suite freezes the
     objects that existed before each test (`tests/gc_isolation.py`), which hides them from `gc.get_referrers()`, so
-    they're unfrozen for the walk: the holder may well be one of them.
+    they're unfrozen for the walk, which runs only once the test has failed: the holder may well be one of them.
     """
     skipped: set[int] = set()
     lines: list[str] = []
@@ -1953,15 +1953,11 @@ def _who_holds(alive: weakref.ref[Any]) -> str:  # pragma: no cover
                 skipped.add(id(ref))
                 walk(ref, depth - 1, indent + '  ')
 
+    # Only on a test that has already failed. `tests/gc_isolation.py` freezes every object again before the next test.
     gc.unfreeze()
-    try:
-        # Dereferenced here rather than by the caller, so the test's own frame isn't one of the holders reported.
-        if (target := alive()) is not None:
-            walk(target, 3, '')
-    finally:
-        # Frozen again, so teardown's collection doesn't reach earlier tests' garbage. This test's own objects are
-        # frozen with them, which only matters for a test that has already failed.
-        gc.freeze()
+    # Dereferenced here rather than by the caller, so the test's own frame isn't one of the holders reported.
+    if (target := alive()) is not None:
+        walk(target, 3, '')
     return "The attempt's task context is still alive, held by:\n" + '\n'.join(lines)
 
 
