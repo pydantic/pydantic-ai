@@ -1813,6 +1813,28 @@ class TestIPythonCodeModeKernelLifecycle:
         await kernel.shutdown()
         _assert_process_gone(pid)
 
+    async def test_shutdown_waits_for_a_killed_process_jupyter_client_gave_up_on(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """jupyter-client waits 5 seconds for the process it killed, then returns whether or not it has exited."""
+        is_alive = KernelManager._async_is_alive  # pyright: ignore[reportPrivateUsage]
+        polls = 0
+
+        async def give_up(manager: KernelManager, pollinterval: float = 0.1) -> None:
+            raise TimeoutError
+
+        async def exiting_on_the_first_poll(manager: AsyncKernelManager) -> bool:
+            nonlocal polls
+            polls += 1
+            return await is_alive(manager) or polls == 1
+
+        kernel = IPythonKernel()
+        [pid] = await _run(IPythonCodeMode(kernel=kernel), 'import os\nos.getpid()')
+        monkeypatch.setattr(KernelManager, '_async_wait', give_up)
+        monkeypatch.setattr(AsyncKernelManager, 'is_alive', exiting_on_the_first_poll)
+        await kernel.shutdown()
+        _assert_process_gone(pid)
+
     async def test_shutdown_returns_while_another_run_waits_on_a_tool(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr('pydantic_ai_harness.ipython_code_mode._kernel._SHUTDOWN_WAIT_SECONDS', 0.2)
         pids: list[int] = []
