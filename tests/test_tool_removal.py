@@ -639,7 +639,9 @@ async def test_a_later_run_records_the_removal_of_a_tool_an_earlier_run_revealed
 async def test_a_run_resumed_on_merged_requests_records_the_removal_of_a_tool_an_earlier_run_revealed():
     """Run 1's history ends in two requests, which a run resumed without a prompt merges into the one it sends.
 
-    The merged request keeps run 1's id, so the reveal in it still counts as an earlier run's (#20061).
+    The merged request keeps run 1's id, so the reveal in it still counts as an earlier run's (#20061). An in-process
+    `FunctionModel` test, as the rest of this module is: what's checked is the recorded history's `run_id`, which no
+    provider request carries.
     """
     history = await _run_that_reveals_extra()
     assert isinstance(history[-1], ModelResponse)
