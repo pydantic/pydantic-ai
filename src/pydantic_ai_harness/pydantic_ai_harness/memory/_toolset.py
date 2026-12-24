@@ -17,7 +17,7 @@ from typing_extensions import TypedDict
 
 from pydantic_ai import ModelRetry
 from pydantic_ai.exceptions import ToolFailed, UserError
-from pydantic_ai.messages import InstructionChangePolicy, InstructionPart
+from pydantic_ai.messages import InstructionChangePolicy, InstructionPart, StatePart
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
 from pydantic_ai.toolsets import FunctionToolset, ToolsetTool
 from pydantic_ai.workspaces import (
@@ -68,8 +68,24 @@ _READ_TRUNCATION_MARKER = (
 WITHHELD_SNIPPET = '[withheld: an artifact scan flagged this file]'
 
 
-MEMORY_DATA_PREFIX = '<pyai:data kind="memory.snapshot">\n'
-MEMORY_DATA_SUFFIX = '\n</pyai:data>'
+_MEMORY_FRAME = '<pyai:data kind="memory.state" key="">\n\n</pyai:data>'
+"""The frame a `MemoryState` is sent in, without its key, which the snapshot's budget counts."""
+
+_DIGEST_KEY_PREFIX = 'memory:sha256:'
+"""What a `MemoryState` key starts with, before a digest of the capability's `id`, when no key can hold the `id`."""
+
+
+def memory_state_key(capability_id: str | None) -> str:
+    """The `MemoryState` key of the `Memory` with this `id`: the `id` itself, or a digest of one no key can hold.
+
+    Not the scope, which can hold a tenant's `namespace` and the `agent_name`, neither of which the model is shown.
+    """
+    key = capability_id or 'memory'
+    try:
+        StatePart(key=key, content='')
+    except UserError:
+        return _DIGEST_KEY_PREFIX + hashlib.sha256(key.encode()).hexdigest()
+    return key
 
 
 MEMORY_ORIGIN = 'pydantic-ai-harness.memory.v1'
@@ -108,13 +124,15 @@ def directory_instruction(capability: Memory[AgentDepsT], store: MemoryStore, sc
         return None
     text = f'Memory files are in `{directory}/` in the workspace; read them with the file-reading tool.'
     guidance = capability.get_instructions()
-    budget = snapshot_content_budget(capability.max_tokens, guidance if isinstance(guidance, str) else None)
+    budget = snapshot_content_budget(
+        capability.max_tokens, guidance if isinstance(guidance, str) else None, memory_state_key(capability.id)
+    )
     return text if budget - len(text) > 0 else None
 
 
-def snapshot_content_budget(max_tokens: int, guidance: str | None) -> int:
-    """Characters left for the injected snapshot once the guidance and its delimiters are counted."""
-    return max_tokens * 4 - len(guidance or '') - len(MEMORY_DATA_PREFIX) - len(MEMORY_DATA_SUFFIX)
+def snapshot_content_budget(max_tokens: int, guidance: str | None, key: str) -> int:
+    """Characters left for the injected snapshot once the guidance and its frame, with the state `key`, are counted."""
+    return max_tokens * 4 - len(guidance or '') - len(_MEMORY_FRAME) - len(key)
 
 
 def run_workspace_directory(store: MemoryStore, scope: str) -> str | None:

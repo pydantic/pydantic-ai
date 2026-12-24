@@ -1940,6 +1940,31 @@ class TestSearchFiles:
             '[1 files skipped (too large or unreadable): large.txt]'
         )
 
+    async def test_skips_a_large_file_whose_size_is_not_reported(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A workspace that reports no file sizes, as `FileEntry.size` allows, has its large files measured once read,
+        so they are skipped and reported as a sized one is (#13532)."""
+        monkeypatch.setattr('pydantic_ai_harness.file_system._toolset._MAX_SEARCH_FILE_BYTES', 10)
+        (tmp_path / 'large.txt').write_text('needle' * 2)
+        (tmp_path / 'small.txt').write_text('needle')
+
+        class SizelessWorkspace(FilesystemOnlyWorkspace):
+            async def stat(self, path: str) -> FileEntry:
+                return replace(await super().stat(path), size=None)
+
+        toolset = FileSystem[None](root_dir=tmp_path).get_toolset()
+        assert isinstance(toolset, FileSystemToolset)
+        workspace = SizelessWorkspace(tmp_path)
+        assert (await toolset.search_files('needle', workspace=workspace)).splitlines() == [
+            '[1 matching line in 1 file]',
+            'small.txt:1:needle',
+            '[1 files skipped (too large or unreadable): large.txt]',
+        ]
+        assert await toolset.search_files('needle', path='large.txt', workspace=workspace) == (
+            '[1 files skipped (too large or unreadable): large.txt]'
+        )
+
     @pytest.mark.parametrize(
         ('pattern', 'line'),
         [
