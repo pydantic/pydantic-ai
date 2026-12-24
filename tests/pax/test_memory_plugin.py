@@ -81,7 +81,8 @@ class Requests:
             for message in dumped:
                 for key in VOLATILE:
                     message.pop(key, None)
-                (message.get('metadata') or {}).pop(PROCESS, None)
+                if message.get('metadata'):
+                    message['metadata'].pop(PROCESS, None)
                 for part in message['parts']:
                     part.pop('timestamp', None)
             self.sent.append(json.dumps(dumped))
