@@ -11,6 +11,7 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import Authority
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
+from pydantic_ai_harness._sandbox_lifecycle import SandboxState
 from pydantic_ai_harness._workspace import authority_workspace, innermost_backend
 from pydantic_ai_harness._workspace_provider import (
     check_env,
@@ -20,7 +21,13 @@ from pydantic_ai_harness._workspace_provider import (
     reject_defer_loading,
     workspace_authority,
 )
-from pydantic_ai_harness.boxd_sandbox._backend import BoxdSandboxBackend, destroy_machine
+from pydantic_ai_harness.boxd_sandbox._backend import (
+    BoxdSandboxBackend,
+    destroy_machine,
+    machine_status,
+    sleep_machine,
+    wake_machine,
+)
 from pydantic_ai_harness.computer_use._display import checked_desktop_size
 
 if TYPE_CHECKING:
@@ -171,11 +178,39 @@ class BoxdSandbox(AbstractCapability[AgentDepsT]):
             desktop=desktop,
         )
 
-    def backend(self, ref: WorkspaceRef) -> BoxdSandboxBackend:
-        """Construct a lazy backend for an existing machine."""
+    def backend(self, ref: WorkspaceRef | None = None) -> BoxdSandboxBackend:
+        """Build a lazy backend for an existing machine (`ref`) or a fresh one (`ref=None`).
+
+        When `self.client` is `None`, the returned backend opens its own `AsyncBoxd` on first use;
+        close it with `await backend.aclose()` when done.
+        """
         return BoxdSandboxBackend(
-            client=self.client, ref=ref, working_dir=self.working_dir, env=self.env, desktop=self.desktop
+            client=self.client,
+            ref=ref,
+            org=self.org,
+            snapshot=self.snapshot,
+            vcpu=self.vcpu,
+            auto_suspend_timeout=self.idle_timeout,
+            working_dir=self.working_dir,
+            env=self.env,
+            secrets=self.secrets,
+            desktop=self.desktop,
         )
+
+    async def status(self, ref: WorkspaceRef) -> SandboxState:
+        """Read an isolated machine's live state without waking or executing on it."""
+        check_provider(ref, 'boxd')
+        return await machine_status(self.client, ref.id)
+
+    async def sleep(self, ref: WorkspaceRef) -> None:
+        """Hibernate an isolated machine to disk without waking it first."""
+        check_provider(ref, 'boxd')
+        await sleep_machine(self.client, ref.id)
+
+    async def wake(self, ref: WorkspaceRef) -> None:
+        """Wake, resume, or start an isolated machine without running a command."""
+        check_provider(ref, 'boxd')
+        await wake_machine(self.client, ref.id)
 
     async def destroy(self, ref: WorkspaceRef) -> None:
         """Delete a machine by id, whatever state it is in.

@@ -26,13 +26,16 @@ from pydantic_ai.workspaces import (
     SupportsCommands,
     SupportsFilesystem,
     SupportsRealpath,
+    WorkspaceAccessError,
     WorkspaceBackend,
     WorkspaceError,
+    WorkspaceGoneError,
     WorkspaceOutputLimitError,
     WorkspaceRef,
     WorkspaceTimeoutError,
     WorkspaceUnavailableError,
 )
+from pydantic_ai_harness._sandbox_lifecycle import SandboxState
 from pydantic_ai_harness._typeguards import is_mapping
 from pydantic_ai_harness._workspace_provider import (
     absolute_path,
@@ -109,19 +112,12 @@ async def _new_client() -> AsyncDaytona:
         return await anyio.to_thread.run_sync(daytona.AsyncDaytona)
     except daytona.DaytonaAuthenticationError as error:
         # The SDK reads the credentials here, so this is a missing key rather than a rejected one.
-        raise WorkspaceUnavailableError(_MISSING_CREDENTIALS_MESSAGE) from error
+        raise WorkspaceAccessError(_MISSING_CREDENTIALS_MESSAGE) from error
 
 
-async def destroy_sandbox(client: AsyncDaytona | None, sandbox_id: str) -> None:
-    """Delete a sandbox by ID without starting it, including one Daytona has stopped or archived.
-
-    A sandbox that no longer exists returns quietly; rejected credentials raise
-    `WorkspaceUnavailableError`, like any other operation. Without `client`, one is opened from
-    the environment and closed afterwards.
-
-    Raises:
-        UserError: The event loop is not asyncio.
-    """
+@asynccontextmanager
+async def _lifecycle_client(client: AsyncDaytona | None, sandbox_id: str) -> AsyncGenerator[AsyncDaytona]:
+    """Validate `sandbox_id` and borrow `client` (or open and close a temporary one)."""
     require_asyncio(_ASYNCIO_ONLY)
     if not sandbox_id.strip():
         raise ValueError('Daytona workspace ref id cannot be empty')
@@ -129,16 +125,100 @@ async def destroy_sandbox(client: AsyncDaytona | None, sandbox_id: str) -> None:
     if client is None:
         client = owned = await _new_client()
     try:
-        sandbox = await client.get(sandbox_id, request_timeout=_REQUEST_TIMEOUT)
-        if not _in_deleted_state(sandbox):
-            await sandbox.delete(timeout=_LIFECYCLE_TIMEOUT)
-    except daytona.DaytonaNotFoundError:
-        return
-    except (daytona.DaytonaAuthenticationError, daytona.DaytonaForbiddenError) as error:
-        raise WorkspaceUnavailableError(f'{safe_credential_reason(error)}. {_AUTH_MESSAGE}') from error
+        yield client
     finally:
         if owned is not None:
             await _close_quietly(owned)
+
+
+_DAYTONA_STATES: Mapping[str, SandboxState] = {
+    'started': 'running',
+    'creating': 'starting',
+    'starting': 'starting',
+    'restoring': 'starting',
+    'resuming': 'starting',
+    'pending_build': 'starting',
+    'building_snapshot': 'starting',
+    'pulling_snapshot': 'starting',
+    'stopping': 'stopping',
+    'archiving': 'stopping',
+    'pausing': 'stopping',
+    'stopped': 'stopped',
+    'archived': 'stopped',
+    'paused': 'stopped',
+    'destroying': 'deleting',
+    'destroyed': 'ended',
+    'build_failed': 'ended',
+}
+
+
+def _is_terminal_state(sandbox: AsyncSandbox) -> bool:
+    return _in_deleted_state(sandbox) or sandbox.state == daytona.SandboxState.BUILD_FAILED
+
+
+async def destroy_sandbox(client: AsyncDaytona | None, sandbox_id: str) -> None:
+    """Delete a sandbox by ID without starting it, including one Daytona has stopped or archived.
+
+    A sandbox that no longer exists returns quietly; rejected credentials raise
+    `WorkspaceAccessError`, like any other operation. Without `client`, one is opened from
+    the environment and closed afterwards.
+
+    Raises:
+        UserError: The event loop is not asyncio.
+    """
+    async with _lifecycle_client(client, sandbox_id) as active:
+        try:
+            sandbox = await active.get(sandbox_id, request_timeout=_REQUEST_TIMEOUT)
+            if not _in_deleted_state(sandbox):
+                await sandbox.delete(timeout=_LIFECYCLE_TIMEOUT)
+        except daytona.DaytonaNotFoundError:
+            return
+        except (daytona.DaytonaAuthenticationError, daytona.DaytonaForbiddenError) as error:
+            raise WorkspaceAccessError(f'{safe_credential_reason(error)}. {_AUTH_MESSAGE}') from error
+
+
+async def sandbox_status(client: AsyncDaytona | None, sandbox_id: str) -> SandboxState:
+    """Read a Daytona sandbox's live state without waking or starting it."""
+    async with _lifecycle_client(client, sandbox_id) as active:
+        try:
+            sandbox = await active.get(sandbox_id, request_timeout=_REQUEST_TIMEOUT)
+        except daytona.DaytonaNotFoundError:
+            return 'missing'
+        except (daytona.DaytonaAuthenticationError, daytona.DaytonaForbiddenError) as error:
+            raise WorkspaceAccessError(f'{safe_credential_reason(error)}. {_AUTH_MESSAGE}') from error
+    if sandbox.state is None:
+        return 'unknown'
+    return _DAYTONA_STATES.get(sandbox.state.value, 'unknown')
+
+
+async def sleep_sandbox(client: AsyncDaytona | None, sandbox_id: str) -> None:
+    """Stop a Daytona sandbox by ID without starting it first; already stopped returns quietly."""
+    async with _lifecycle_client(client, sandbox_id) as active:
+        async with _mapped_errors(f'Could not sleep Daytona sandbox {sandbox_id!r}'):
+            try:
+                sandbox = await active.get(sandbox_id, request_timeout=_REQUEST_TIMEOUT)
+                if _is_terminal_state(sandbox):
+                    raise WorkspaceGoneError(_unavailable_message(sandbox.id))
+                if _in_idle_state(sandbox):
+                    return
+                await sandbox.stop(timeout=_LIFECYCLE_TIMEOUT)
+            except daytona.DaytonaNotFoundError as error:
+                raise WorkspaceGoneError(_unavailable_message(sandbox_id)) from error
+
+
+async def wake_sandbox(client: AsyncDaytona | None, sandbox_id: str) -> None:
+    """Start a stopped or archived Daytona sandbox by ID without running a command."""
+    async with _lifecycle_client(client, sandbox_id) as active:
+        async with _mapped_errors(f'Could not wake Daytona sandbox {sandbox_id!r}'):
+            try:
+                sandbox = await active.get(sandbox_id, request_timeout=_REQUEST_TIMEOUT)
+                if _is_terminal_state(sandbox):
+                    raise WorkspaceGoneError(_unavailable_message(sandbox.id))
+                if sandbox.state == daytona.SandboxState.STARTED:
+                    return
+                await sandbox.start(timeout=_LIFECYCLE_TIMEOUT)
+            except daytona.DaytonaNotFoundError as error:
+                raise WorkspaceGoneError(_unavailable_message(sandbox_id)) from error
 
 
 def secrets_error(secrets: Mapping[str, str] | None, env: Mapping[str, str] | None) -> TypeError | ValueError | None:
@@ -202,7 +282,7 @@ def _translate(error: Exception, context: str, *, path: str | None = None) -> Ex
         # Toolbox authorization is about the requested file, not the API credentials.
         return PermissionError(f'Permission denied in the Daytona sandbox: {path!r}')
     if isinstance(error, (daytona.DaytonaAuthenticationError, daytona.DaytonaForbiddenError)):
-        return WorkspaceUnavailableError(f'{safe_credential_reason(error)}. {_AUTH_MESSAGE}')
+        return WorkspaceAccessError(f'{safe_credential_reason(error)}. {_AUTH_MESSAGE}')
     if path is not None and isinstance(error, daytona.DaytonaNotFoundError):
         return FileNotFoundError(f'No such file or directory in the Daytona sandbox: {path!r}')
     if isinstance(error, (daytona.DaytonaNotFoundError, daytona.DaytonaBadRequestError, daytona.DaytonaConflictError)):
@@ -240,11 +320,11 @@ async def _probe(sandbox: AsyncSandbox) -> WorkspaceUnavailableError | None:
         with anyio.fail_after(_REQUEST_TIMEOUT):
             await sandbox.refresh_data(request_timeout=_REQUEST_TIMEOUT)
     except daytona.DaytonaNotFoundError:
-        return WorkspaceUnavailableError(_unavailable_message(sandbox.id))
+        return WorkspaceGoneError(_unavailable_message(sandbox.id))
     except Exception:
         return None
     if _in_deleted_state(sandbox):
-        return WorkspaceUnavailableError(_unavailable_message(sandbox.id))
+        return WorkspaceGoneError(_unavailable_message(sandbox.id))
     if _in_idle_state(sandbox):
         return WorkspaceUnavailableError(
             f'The Daytona sandbox {sandbox.id!r} was stopped while idle; a later run that attaches to it '
@@ -699,12 +779,12 @@ class DaytonaSandboxBackend(
                     if not _in_deleted_state(sandbox):
                         await sandbox.start(timeout=_LIFECYCLE_TIMEOUT)
                 except daytona.DaytonaNotFoundError as error:
-                    raise WorkspaceUnavailableError(
+                    raise WorkspaceGoneError(
                         f'The Daytona sandbox {sandbox_id!r} was not found (it was deleted, or never existed '
                         "in this Daytona organization). Pass `workspace='new'` to start a fresh sandbox."
                     ) from error
             if _in_deleted_state(sandbox):
-                raise WorkspaceUnavailableError(_unavailable_message(sandbox.id))
+                raise WorkspaceGoneError(_unavailable_message(sandbox.id))
             return sandbox
         raise TimeoutError(f'Connecting to Daytona sandbox {sandbox_id!r} did not complete within {_CREATE_TIMEOUT}s.')
 

@@ -534,13 +534,16 @@ class FakeSandbox:
         self.client: FakeClient | None = None
         self.id = sandbox_id
         self.name: str | None = None
-        self.state = SandboxState.STARTED
+        self.state: SandboxState | None = SandboxState.STARTED
         self.purged = False
         self.refresh_error: Exception | None = None
         # What a toolbox call to a deleted sandbox raises, when not the default 404.
         self.gone_error: Exception | None = None
         self.download_error: Exception | None = None
         self.start_calls: list[float | None] = []
+        self.stop_calls: list[float | None] = []
+        self.stop_error: Exception | None = None
+        self.start_error: Exception | None = None
         self.files: dict[str, bytes] = {}
         self.directories: set[str] = set()
         self.exec_error: Exception | None = None
@@ -584,7 +587,16 @@ class FakeSandbox:
 
     async def start(self, timeout: float | None = 60) -> None:
         self.start_calls.append(timeout)
+        if self.start_error is not None:
+            raise self.start_error
         self.state = SandboxState.STARTED
+
+    async def stop(self, timeout: float | None = 60, force: bool = False) -> None:
+        del force
+        self.stop_calls.append(timeout)
+        if self.stop_error is not None:
+            raise self.stop_error
+        self.state = SandboxState.STOPPED
 
     async def wait_for_sandbox_start(self, timeout: float | None = 60) -> None:
         self.state = SandboxState.STARTED

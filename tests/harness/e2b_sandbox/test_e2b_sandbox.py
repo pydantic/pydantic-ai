@@ -13,6 +13,7 @@ from typing import Any
 
 import anyio
 import pytest
+from e2b import SandboxNetworkOpts
 from e2b.exceptions import AuthenticationException, SandboxException
 from inline_snapshot import snapshot
 
@@ -28,12 +29,15 @@ from pydantic_ai.usage import RunUsage
 from pydantic_ai.workspaces import (
     ReadOnlyWorkspace,
     Workspace,
+    WorkspaceAccessError,
     WorkspaceBackend,
     WorkspaceError,
+    WorkspaceGoneError,
     WorkspaceReadOnlyError,
     WorkspaceRef,
     WorkspaceUnavailableError,
 )
+from pydantic_ai_harness import SupportsSandboxSleep, SupportsSandboxStatus
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.e2b_sandbox import E2BSandbox, E2BSandboxBackend
 from tests.conftest import Instrumented
@@ -650,3 +654,121 @@ async def test_creating_and_attaching_are_traced_under_the_call_that_needed_them
     ]
     assert 'sensitive-template-name' not in repr(exported)
     assert all('sensitive-template-name' not in (span.status.description or '') for span in spans)
+
+
+async def test_backend_without_ref_creates_a_fresh_sandbox_with_capability_options(fake_e2b: FakeE2B) -> None:
+    network: SandboxNetworkOpts = {'allow_public_traffic': False}
+    capability = E2BSandbox(
+        client=fake_e2b.client('a'),
+        template='coding',
+        allow_internet_access=False,
+        sandbox_timeout=1800,
+        working_dir='/work',
+        env={'A': 'b'},
+        network_options=network,
+    )
+    assert isinstance(capability, SupportsSandboxStatus)
+    assert isinstance(capability, SupportsSandboxSleep)
+    backend = capability.backend()
+    assert backend.ref is None
+    assert not fake_e2b.create_calls
+
+    await backend.get_sandbox()
+    assert backend.ref == WorkspaceRef(provider='e2b', id='sbx-1')
+    assert fake_e2b.clients == ['a']
+    assert fake_e2b.create_calls[0].template == 'coding'
+    assert fake_e2b.create_calls[0].allow_internet_access is False
+    assert fake_e2b.create_calls[0].timeout == 1800
+    assert fake_e2b.create_calls[0].envs == {'A': 'b'}
+    assert fake_e2b.create_calls[0].network == network
+
+
+async def test_status_reads_state_without_waking_and_maps_errors(fake_e2b: FakeE2B) -> None:
+    provider = E2BSandbox(client=fake_e2b.client('a'))
+    sandbox = fake_e2b.new_sandbox('sbx-1')
+    ref = WorkspaceRef(provider='e2b', id=sandbox.sandbox_id)
+
+    assert await provider.status(ref) == 'running'
+    sandbox.state = 'paused'
+    assert await provider.status(ref) == 'stopped'
+    sandbox.state = 'weird-provider-state'
+    assert await provider.status(ref) == 'unknown'
+    assert not fake_e2b.connect_calls
+
+    await provider.destroy(ref)
+    assert await provider.status(ref) == 'missing'
+    assert await provider.status(WorkspaceRef(provider='e2b', id='never-existed')) == 'missing'
+
+    fake_e2b.get_info_error = AuthenticationException('bad key')
+    with pytest.raises(WorkspaceAccessError):
+        await provider.status(ref)
+    fake_e2b.get_info_error = SandboxException('403: forbidden', status_code=403)
+    with pytest.raises(WorkspaceAccessError):
+        await provider.status(ref)
+    fake_e2b.get_info_error = SandboxException('502: bad gateway', status_code=502)
+    with pytest.raises(SandboxException, match='502'):
+        await provider.status(ref)
+    fake_e2b.get_info_error = None
+
+    with pytest.raises(ValueError, match="expected 'e2b'"):
+        await provider.status(WorkspaceRef(provider='other', id='sbx-1'))
+    with pytest.raises(ValueError, match='cannot be empty'):
+        await provider.status(WorkspaceRef(provider='e2b', id=' '))
+    with pytest.raises(ValueError, match='cannot be empty'):
+        await provider.destroy(WorkspaceRef(provider='e2b', id=' '))
+
+
+async def test_sleep_and_wake_lifecycle_and_errors(fake_e2b: FakeE2B) -> None:
+    provider = E2BSandbox(client=fake_e2b.client('a'), sandbox_timeout=3600, idle_timeout=600)
+    sandbox = fake_e2b.new_sandbox('sbx-1')
+    ref = WorkspaceRef(provider='e2b', id=sandbox.sandbox_id)
+
+    await provider.sleep(ref)
+    assert sandbox.state == 'paused'
+    assert not fake_e2b.connect_calls
+    # Already paused succeeds quietly without connecting.
+    await provider.sleep(ref)
+    assert not fake_e2b.connect_calls
+
+    await provider.wake(ref)
+    assert sandbox.state == 'running'
+    assert fake_e2b.connect_calls == [('sbx-1', 600)]
+
+    # Destroy maps 403 to WorkspaceAccessError and propagates transient errors.
+    fake_e2b.kill_error = SandboxException('403: forbidden', status_code=403)
+    with pytest.raises(WorkspaceAccessError):
+        await provider.destroy(ref)
+    fake_e2b.kill_error = SandboxException('502: bad gateway', status_code=502)
+    with pytest.raises(SandboxException, match='502'):
+        await provider.destroy(ref)
+    fake_e2b.kill_error = None
+
+    await provider.destroy(ref)
+    with pytest.raises(WorkspaceGoneError):
+        await provider.sleep(ref)
+    with pytest.raises(WorkspaceGoneError):
+        await provider.wake(ref)
+
+    fake_e2b.pause_error = AuthenticationException('bad key')
+    with pytest.raises(WorkspaceAccessError):
+        await provider.sleep(ref)
+    fake_e2b.pause_error = SandboxException('403: forbidden', status_code=403)
+    with pytest.raises(WorkspaceAccessError):
+        await provider.sleep(ref)
+    fake_e2b.pause_error = SandboxException('500: error', status_code=500)
+    with pytest.raises(SandboxException, match='500'):
+        await provider.sleep(ref)
+    fake_e2b.pause_error = None
+
+    fake_e2b.connect_error = AuthenticationException('bad key')
+    with pytest.raises(WorkspaceAccessError):
+        await provider.wake(ref)
+    fake_e2b.connect_error = SandboxException('403: forbidden', status_code=403)
+    with pytest.raises(WorkspaceAccessError):
+        await provider.wake(ref)
+    fake_e2b.connect_error = SandboxException('400: Timeout cannot be greater than 1 hours', status_code=400)
+    with pytest.raises(WorkspaceUnavailableError, match='Hobby plans allow at most 3600 seconds'):
+        await provider.wake(ref)
+    fake_e2b.connect_error = SandboxException('500: error', status_code=500)
+    with pytest.raises(SandboxException, match='500'):
+        await provider.wake(ref)

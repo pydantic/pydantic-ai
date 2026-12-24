@@ -11262,6 +11262,17 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/_workspace.py::<module>"
       ]
     },
+    "WorkspaceAccessError": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "import"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_workspace.py::<module>"
+      ]
+    },
     "WorkspaceBackend": {
       "engines": [
         "dbos",
@@ -11323,6 +11334,17 @@
       "sites": [
         "pydantic_ai_slim/pydantic_ai/durable_exec/_workspace.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/__init__.py::<module>"
+      ]
+    },
+    "WorkspaceGoneError": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "import"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_workspace.py::<module>"
       ]
     },
     "WorkspaceOutputLimitError": {

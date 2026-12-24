@@ -16,6 +16,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.workspaces import (
     LocalWorkspaceBackend,
     WorkspaceError,
+    WorkspaceGoneError,
     WorkspaceOutputLimitError,
     WorkspaceRef,
     WorkspaceTimeoutError,
@@ -557,3 +558,134 @@ async def test_a_failed_removal_raises(docker: FakeDocker, container_dir: Path) 
 def test_invalid_capability_configuration_is_rejected_at_construction(kwargs: dict[str, object], match: str) -> None:
     with pytest.raises(UserError, match=match):
         DockerContainer(**kwargs)  # pyright: ignore[reportArgumentType]
+
+
+async def test_backend_without_ref_creates_a_container_or_requires_image(
+    docker: FakeDocker, container_dir: Path
+) -> None:
+    with pytest.raises(UserError, match='needs `image` or `desktop=True`'):
+        DockerContainer().backend()
+
+    capability = DockerContainer(image='image', working_dir=str(container_dir))
+    backend = capability.backend()
+    assert backend.ref is None
+    assert not docker.calls
+
+    assert await backend.working_dir() == str(container_dir)
+    assert backend.ref is not None
+    assert backend.ref.provider == 'docker'
+    assert await capability.status(backend.ref) == 'running'
+
+
+@pytest.mark.parametrize(
+    ('docker_status', 'expected'),
+    [
+        ('running', 'running'),
+        ('restarting', 'starting'),
+        ('stopping', 'stopping'),
+        ('created', 'stopped'),
+        ('configured', 'stopped'),
+        ('initialized', 'stopped'),
+        ('exited', 'stopped'),
+        ('paused', 'stopped'),
+        ('removing', 'deleting'),
+        ('dead', 'ended'),
+        ('custom', 'unknown'),
+    ],
+)
+async def test_status_reads_container_state_without_starting(
+    docker: FakeDocker, container_dir: Path, docker_status: str, expected: str
+) -> None:
+    docker.add_container('box', container_dir)
+    docker.set_status('box', docker_status)
+    ref = WorkspaceRef(provider='docker', id='box')
+
+    assert await DockerContainer().status(ref) == expected
+    assert not any(call.startswith('start') for call in docker.calls)
+
+
+async def test_status_missing_refuses_unowned_and_validates_ref(docker: FakeDocker, container_dir: Path) -> None:
+    provider = DockerContainer()
+    assert await provider.status(WorkspaceRef(provider='docker', id='gone')) == 'missing'
+
+    docker.add_container('other-app', container_dir, labeled=False)
+    with pytest.raises(WorkspaceError, match='other-app was not created by `DockerContainer`'):
+        await provider.status(WorkspaceRef(provider='docker', id='other-app'))
+
+    with pytest.raises(ValueError, match="expected 'docker'"):
+        await provider.status(WorkspaceRef(provider='other', id='box'))
+    with pytest.raises(ValueError, match='cannot be empty'):
+        await provider.status(WorkspaceRef(provider='docker', id=' '))
+
+
+async def test_sleep_and_wake_lifecycle_and_errors(docker: FakeDocker, container_dir: Path) -> None:
+    provider = DockerContainer()
+    docker.add_container('box', container_dir)
+    docker.set_status('box', 'running')
+    ref = WorkspaceRef(provider='docker', id='box')
+
+    # Already running wake is a no-op.
+    await provider.wake(ref)
+    assert not any(call.startswith('start') for call in docker.calls)
+
+    # Sleep stops a running container and is idempotent when already stopped.
+    await provider.sleep(ref)
+    assert await provider.status(ref) == 'stopped'
+    assert [call for call in docker.calls if call.startswith('stop')] == ['stop -- box']
+    await provider.sleep(ref)
+    assert [call for call in docker.calls if call.startswith('stop')] == ['stop -- box']
+
+    # Wake starts the stopped container.
+    await provider.wake(ref)
+    assert await provider.status(ref) == 'running'
+    assert [call for call in docker.calls if call.startswith('start')] == ['start -- box']
+
+    # Paused containers use `unpause` rather than `start` (both on `wake` and on attach).
+    docker.set_status('box', 'paused')
+    await provider.wake(ref)
+    assert await provider.status(ref) == 'running'
+    assert [call for call in docker.calls if call.startswith('unpause')] == ['unpause -- box']
+    docker.set_status('box', 'paused')
+    assert await DockerContainer(working_dir=str(container_dir)).backend(ref).working_dir() == str(container_dir)
+    assert [call for call in docker.calls if call.startswith('unpause')] == ['unpause -- box', 'unpause -- box']
+
+    # TOCTOU: container removed between inspect and stop/start raises WorkspaceGoneError.
+    docker.add_container('vanish-stop', container_dir)
+    docker.set_status('vanish-stop', 'running')
+    with pytest.raises(WorkspaceGoneError):
+        await provider.sleep(WorkspaceRef(provider='docker', id='vanish-stop'))
+    docker.add_container('vanish-start', container_dir)
+    with pytest.raises(WorkspaceGoneError):
+        await provider.wake(WorkspaceRef(provider='docker', id='vanish-start'))
+
+    # Missing, dead, or removing containers raise WorkspaceGoneError.
+    gone = WorkspaceRef(provider='docker', id='missing')
+    with pytest.raises(WorkspaceGoneError):
+        await provider.sleep(gone)
+    with pytest.raises(WorkspaceGoneError):
+        await provider.wake(gone)
+    with pytest.raises(WorkspaceGoneError):
+        await provider.backend(gone).working_dir()
+
+    docker.set_status('box', 'dead')
+    with pytest.raises(WorkspaceGoneError):
+        await provider.sleep(ref)
+    with pytest.raises(WorkspaceGoneError):
+        await provider.wake(ref)
+    with pytest.raises(WorkspaceGoneError):
+        await provider.backend(ref).working_dir()
+
+    # Failed stop / start surface as WorkspaceError, and blank refs raise ValueError.
+    docker.add_container('unstop', container_dir)
+    docker.set_status('unstop', 'running')
+    with pytest.raises(WorkspaceError, match='could not stop container unstop'):
+        await provider.sleep(WorkspaceRef(provider='docker', id='unstop'))
+    docker.add_container('broken', container_dir)
+    with pytest.raises(WorkspaceError, match='could not start container broken'):
+        await provider.wake(WorkspaceRef(provider='docker', id='broken'))
+    with pytest.raises(ValueError, match='cannot be empty'):
+        await provider.sleep(WorkspaceRef(provider='docker', id=' '))
+    with pytest.raises(ValueError, match='cannot be empty'):
+        await provider.wake(WorkspaceRef(provider='docker', id=' '))
+    with pytest.raises(ValueError, match='cannot be empty'):
+        await provider.destroy(WorkspaceRef(provider='docker', id=' '))

@@ -20,7 +20,15 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import RunUsage
-from pydantic_ai.workspaces import ReadOnlyWorkspace, Workspace, WorkspaceReadOnlyError, WorkspaceRef
+from pydantic_ai.workspaces import (
+    ReadOnlyWorkspace,
+    Workspace,
+    WorkspaceAccessError,
+    WorkspaceGoneError,
+    WorkspaceReadOnlyError,
+    WorkspaceRef,
+)
+from pydantic_ai_harness import SupportsSandboxSleep, SupportsSandboxStatus
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.daytona_sandbox import DaytonaSandbox, DaytonaSandboxBackend
 from tests._timeouts import READINESS_WAIT_TIMEOUT
@@ -515,3 +523,148 @@ async def test_a_run_outside_durable_execution_names_its_sandbox_at_random(fake_
     names = [params.name for params in fake_daytona.create_params]
     assert len(set(names)) == 2
     assert all(re.fullmatch(r'pydantic-ai-[0-9a-f]{32}', name or '') for name in names)
+
+
+async def test_backend_without_ref_creates_a_fresh_sandbox_with_capability_options(fake_daytona: FakeDaytona) -> None:
+    capability = DaytonaSandbox[None](
+        snapshot='py313',
+        idle_timeout=1800,
+        allow_internet_access=False,
+        working_dir='/work',
+        env={'A': 'b'},
+        secrets={'GH_TOKEN': 'github'},
+    )
+    assert isinstance(capability, SupportsSandboxStatus)
+    assert isinstance(capability, SupportsSandboxSleep)
+    backend = capability.backend()
+    assert backend.ref is None
+    assert not fake_daytona.create_params
+
+    await backend.get_sandbox()
+    try:
+        assert backend.ref == WorkspaceRef(provider='daytona', id='sb-1')
+        assert fake_daytona.create_params[0].snapshot == 'py313'
+        assert fake_daytona.create_params[0].auto_stop_interval == 30
+        assert fake_daytona.create_params[0].network_block_all is True
+        assert fake_daytona.create_params[0].env_vars == {'A': 'b'}
+        assert fake_daytona.create_params[0].secrets == {'GH_TOKEN': 'github'}
+    finally:
+        await backend.aclose()
+    assert fake_daytona.closed_clients == 1
+
+
+@pytest.mark.parametrize(
+    ('sdk_state', 'expected'),
+    [
+        (daytona.SandboxState.STARTED, 'running'),
+        (daytona.SandboxState.STARTING, 'starting'),
+        (daytona.SandboxState.RESTORING, 'starting'),
+        (daytona.SandboxState.STOPPING, 'stopping'),
+        (daytona.SandboxState.ARCHIVING, 'stopping'),
+        (daytona.SandboxState.STOPPED, 'stopped'),
+        (daytona.SandboxState.ARCHIVED, 'stopped'),
+        (daytona.SandboxState.PAUSED, 'stopped'),
+        (daytona.SandboxState.DESTROYING, 'deleting'),
+        (daytona.SandboxState.DESTROYED, 'ended'),
+        (daytona.SandboxState.BUILD_FAILED, 'ended'),
+        (daytona.SandboxState.ERROR, 'unknown'),
+        (daytona.SandboxState.RESIZING, 'unknown'),
+        (None, 'unknown'),
+    ],
+)
+async def test_status_reads_state_without_waking(
+    fake_daytona: FakeDaytona, sdk_state: daytona.SandboxState | None, expected: str
+) -> None:
+    sandbox = fake_daytona.sandbox('sb-1')
+    sandbox.state = sdk_state
+    ref = WorkspaceRef(provider='daytona', id=sandbox.id)
+
+    assert await DaytonaSandbox().status(ref) == expected
+    assert sandbox.start_calls == []
+    assert (fake_daytona.opened_clients, fake_daytona.closed_clients) == (1, 1)
+
+
+async def test_status_missing_and_error_classification(fake_daytona: FakeDaytona) -> None:
+    provider = DaytonaSandbox()
+    missing = WorkspaceRef(provider='daytona', id='missing-1')
+    assert await provider.status(missing) == 'missing'
+
+    fake_daytona.get_error = daytona.DaytonaAuthenticationError('bad key', status_code=401)
+    with pytest.raises(WorkspaceAccessError):
+        await provider.status(missing)
+    fake_daytona.get_error = daytona.DaytonaForbiddenError('forbidden', status_code=403)
+    with pytest.raises(WorkspaceAccessError):
+        await provider.status(missing)
+    fake_daytona.get_error = daytona.DaytonaError('bad gateway', status_code=502)
+    with pytest.raises(daytona.DaytonaError, match='bad gateway'):
+        await provider.status(missing)
+    fake_daytona.get_error = None
+
+    with pytest.raises(ValueError, match="expected 'daytona'"):
+        await provider.status(WorkspaceRef(provider='other', id='x'))
+    with pytest.raises(ValueError, match='cannot be empty'):
+        await provider.status(WorkspaceRef(provider='daytona', id=' '))
+
+
+async def test_sleep_and_wake_lifecycle_and_errors(fake_daytona: FakeDaytona) -> None:
+    provider = DaytonaSandbox[None](client=daytona.AsyncDaytona())
+    sandbox = fake_daytona.sandbox('sb-1')
+    ref = WorkspaceRef(provider='daytona', id=sandbox.id)
+
+    # Already running wake is a no-op.
+    await provider.wake(ref)
+    assert sandbox.start_calls == []
+
+    # Sleep stops a running sandbox, and a second sleep is a no-op without waking.
+    await provider.sleep(ref)
+    assert sandbox.state == daytona.SandboxState.STOPPED
+    assert len(sandbox.stop_calls) == 1
+    await provider.sleep(ref)
+    assert len(sandbox.stop_calls) == 1
+
+    # Wake starts a stopped sandbox.
+    await provider.wake(ref)
+    assert sandbox.state == daytona.SandboxState.STARTED
+    assert len(sandbox.start_calls) == 1
+
+    # Missing or deleting sandboxes raise WorkspaceGoneError.
+    with pytest.raises(WorkspaceGoneError):
+        await provider.sleep(WorkspaceRef(provider='daytona', id='missing'))
+    with pytest.raises(WorkspaceGoneError):
+        await provider.wake(WorkspaceRef(provider='daytona', id='missing'))
+
+    await provider.destroy(ref)
+    with pytest.raises(WorkspaceGoneError):
+        await provider.sleep(ref)
+    with pytest.raises(WorkspaceGoneError):
+        await provider.wake(ref)
+
+    # BUILD_FAILED is terminal and raises WorkspaceGoneError on sleep/wake.
+    failed = fake_daytona.sandbox('sb-failed')
+    failed.state = daytona.SandboxState.BUILD_FAILED
+    failed_ref = WorkspaceRef(provider='daytona', id=failed.id)
+    with pytest.raises(WorkspaceGoneError):
+        await provider.sleep(failed_ref)
+    with pytest.raises(WorkspaceGoneError):
+        await provider.wake(failed_ref)
+
+    # TOCTOU: deleted between get() and stop()/start() raises WorkspaceGoneError.
+    raced = fake_daytona.sandbox('sb-raced')
+    raced_ref = WorkspaceRef(provider='daytona', id=raced.id)
+    raced.stop_error = daytona.DaytonaNotFoundError('gone mid-stop', status_code=404)
+    with pytest.raises(WorkspaceGoneError):
+        await provider.sleep(raced_ref)
+    raced.stop_error = None
+    raced.state = daytona.SandboxState.STOPPED
+    raced.start_error = daytona.DaytonaNotFoundError('gone mid-start', status_code=404)
+    with pytest.raises(WorkspaceGoneError):
+        await provider.wake(raced_ref)
+
+    # Transient stop/start errors propagate and close a temporary owned client.
+    raced.start_error = daytona.DaytonaError('502', status_code=502)
+    with pytest.raises(daytona.DaytonaError, match='502'):
+        await DaytonaSandbox().wake(raced_ref)
+    assert (fake_daytona.opened_clients, fake_daytona.closed_clients) == (2, 1)
+
+    # Supplied client was never closed.
+    assert fake_daytona.opened_clients - fake_daytona.closed_clients == 1

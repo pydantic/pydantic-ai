@@ -30,7 +30,13 @@ from pydantic_ai.exceptions import (
     UsageLimitExceeded,
     UserError,
 )
-from pydantic_ai.workspaces import WorkspaceReadOnlyError, WorkspaceTimeoutError, WorkspaceUnavailableError
+from pydantic_ai.workspaces import (
+    WorkspaceAccessError,
+    WorkspaceGoneError,
+    WorkspaceReadOnlyError,
+    WorkspaceTimeoutError,
+    WorkspaceUnavailableError,
+)
 
 from ._retry_after import Step
 
@@ -58,6 +64,8 @@ _BUILT_FROM_MESSAGE: dict[str, Callable[[str], Exception]] = {
         SuspendedResponseExpired,
         WorkspaceTimeoutError,
         WorkspaceReadOnlyError,
+        WorkspaceGoneError,
+        WorkspaceAccessError,
         WorkspaceUnavailableError,
     )
 }
@@ -70,6 +78,8 @@ def failure_record(error: Exception) -> dict[str, str]:
     An error [`is_non_retryable`][pydantic_ai.durable_exec.is_non_retryable] counts without its class being listed,
     like a `FallbackExceptionGroup` whose every error is non-retryable, is recorded with its own class.
     """
+    if _BUILT_FROM_MESSAGE.get(type(error).__name__) is type(error):
+        return {'type': type(error).__name__, 'message': str(error)}
     error_type = next((cls for cls in type(error).__mro__ if cls in NON_RETRYABLE_ERRORS), type(error))
     return {'type': error_type.__name__, 'message': str(error)}
 

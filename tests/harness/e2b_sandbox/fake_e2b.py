@@ -640,6 +640,7 @@ class FakeSandbox:
             self.files = _HostFilesystem(self, control)
             self.commands = _HostCommands(self, control)
         self.killed = False
+        self.state: str = 'running'
 
     async def kill(self) -> bool:
         # Real `kill` is a DELETE on the control plane that returns once E2B has removed the
@@ -718,6 +719,31 @@ class FakeAsyncSandboxFactory:
         existing = next((sandbox for sandbox in self._control.sandboxes if sandbox.sandbox_id == id), None)
         return await existing.kill() if existing is not None else False
 
+    async def get_info(self, id: str) -> types.SimpleNamespace:
+        self._control.clients.append(self._client)
+        self._control.get_info_calls.append(id)
+        await anyio.lowlevel.checkpoint()
+        if self._control.get_info_error is not None:
+            raise self._control.get_info_error
+        existing = next((sandbox for sandbox in self._control.sandboxes if sandbox.sandbox_id == id), None)
+        if existing is None or existing.killed:
+            raise SandboxNotFoundException(f'Sandbox {id} not found')
+        return types.SimpleNamespace(sandbox_id=existing.sandbox_id, state=existing.state)
+
+    async def pause(self, id: str) -> bool:
+        self._control.clients.append(self._client)
+        self._control.pause_calls.append(id)
+        await anyio.lowlevel.checkpoint()
+        if self._control.pause_error is not None:
+            raise self._control.pause_error
+        existing = next((sandbox for sandbox in self._control.sandboxes if sandbox.sandbox_id == id), None)
+        if existing is None or existing.killed:
+            raise SandboxNotFoundException(f'Sandbox {id} not found')
+        if existing.state == 'paused':
+            return False
+        existing.state = 'paused'
+        return True
+
     async def connect(self, id: str, timeout: int | None = None) -> FakeSandbox:
         self._control.connect_calls.append((id, timeout))
         self._control.clients.append(self._client)
@@ -729,6 +755,7 @@ class FakeAsyncSandboxFactory:
             # The connect endpoint 404s for a killed sandbox, which the SDK raises like this.
             raise SandboxNotFoundException(f'Paused sandbox {id} not found')
         if existing is not None:
+            existing.state = 'running'
             return existing
         return self._control.new_sandbox(id)
 
@@ -754,6 +781,10 @@ class FakeE2B:
     kill_command_error: Exception | None = None
     # Raised by the `AsyncSandbox.kill(id)` class method that `destroy` uses.
     kill_error: Exception | None = None
+    get_info_calls: list[str] = field(default_factory=list[str])
+    get_info_error: Exception | None = None
+    pause_calls: list[str] = field(default_factory=list[str])
+    pause_error: Exception | None = None
     fs_error: Exception | None = None
     read_error: Exception | None = None
     is_running_error: Exception | None = None

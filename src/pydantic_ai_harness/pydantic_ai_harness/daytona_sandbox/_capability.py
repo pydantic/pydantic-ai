@@ -11,6 +11,7 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import Authority
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
+from pydantic_ai_harness._sandbox_lifecycle import SandboxState
 from pydantic_ai_harness._workspace import authority_workspace, innermost_backend
 from pydantic_ai_harness._workspace_provider import (
     check_integer,
@@ -20,7 +21,14 @@ from pydantic_ai_harness._workspace_provider import (
     workspace_authority,
 )
 from pydantic_ai_harness.computer_use._display import checked_desktop_size
-from pydantic_ai_harness.daytona_sandbox._backend import DaytonaSandboxBackend, destroy_sandbox, secrets_error
+from pydantic_ai_harness.daytona_sandbox._backend import (
+    DaytonaSandboxBackend,
+    destroy_sandbox,
+    sandbox_status,
+    secrets_error,
+    sleep_sandbox,
+    wake_sandbox,
+)
 
 if TYPE_CHECKING:
     from daytona import AsyncDaytona
@@ -155,11 +163,38 @@ class DaytonaSandbox(AbstractCapability[AgentDepsT]):
             desktop=desktop,
         )
 
-    def backend(self, ref: WorkspaceRef) -> DaytonaSandboxBackend:
-        """Construct a lazy backend for an existing sandbox."""
+    def backend(self, ref: WorkspaceRef | None = None) -> DaytonaSandboxBackend:
+        """Build a lazy backend for an existing sandbox (`ref`) or a fresh one (`ref=None`).
+
+        When `self.client` is `None`, the returned backend opens its own `AsyncDaytona` on first use;
+        close it with `await backend.aclose()` when done.
+        """
         return DaytonaSandboxBackend(
-            client=self.client, ref=ref, working_dir=self.working_dir, env=self.env, desktop=self.desktop
+            client=self.client,
+            ref=ref,
+            snapshot=self.snapshot,
+            auto_stop_interval=None if self.idle_timeout is None else self.idle_timeout // 60,
+            allow_internet_access=self.allow_internet_access,
+            working_dir=self.working_dir,
+            env=self.env,
+            secrets=self.secrets,
+            desktop=self.desktop,
         )
+
+    async def status(self, ref: WorkspaceRef) -> SandboxState:
+        """Read the sandbox's live state without waking or starting it."""
+        check_provider(ref, 'daytona')
+        return await sandbox_status(self.client, ref.id)
+
+    async def sleep(self, ref: WorkspaceRef) -> None:
+        """Stop a sandbox by ID without starting it first."""
+        check_provider(ref, 'daytona')
+        await sleep_sandbox(self.client, ref.id)
+
+    async def wake(self, ref: WorkspaceRef) -> None:
+        """Start a stopped or archived sandbox by ID without running a command."""
+        check_provider(ref, 'daytona')
+        await wake_sandbox(self.client, ref.id)
 
     async def destroy(self, ref: WorkspaceRef) -> None:
         """Delete a sandbox by ID without starting it, including one Daytona has stopped.
