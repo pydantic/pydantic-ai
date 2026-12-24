@@ -23,6 +23,9 @@ def persistent_reasoning(deadline: str) -> Reasoning:
 
 def add_clock(tools: list[responses.ToolParam]) -> None:
     """Add the hosted clock, which a persistent turn reads the time from."""
+    # A restricted `tool_choice` leaves the clock out: the API rejects it in `allowed_tools`, and the turn still gets
+    # the time from a `current_time_reminder`. `test_persistent_reasoning_restricted_tool_choice` and
+    # `test_openai_rejects_clock_in_allowed_tools` pin both.
     tools.append({'type': 'clock'})
 
 

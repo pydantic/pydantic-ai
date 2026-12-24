@@ -2660,6 +2660,63 @@ async def test_stopping_foreground_tasks_shows_their_stage(tmp_path: Path, monke
     await shell.close('eof')
 
 
+async def test_foreground_tasks_stop_concurrently(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """An interrupted turn starts stopping its second foreground task while the first still cleans up, and a failure stays its own.
+
+    Not a VCR test: a local `FunctionModel` turn, with the task records and their cancels set up in place.
+    """
+    streaming = anyio.Event()
+    children = [task(task_id=letter * 32) for letter in 'cde']
+    started = {child.id: anyio.Event() for child in children}
+    release = anyio.Event()
+    stopped: list[str] = []
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'first '
+        streaming.set()
+        await anyio.sleep_forever()
+
+    shell = _shell(Agent(FunctionModel(stream_function=stream)), tmp_path, StringIO())
+
+    async def slow_cancel(task_id: str, *, user: bool = True) -> None:
+        assert user
+        started[task_id].set()
+        if task_id == children[1].id:
+            raise RuntimeError('stuck')
+        await release.wait()
+        stopped.append(task_id)
+
+    monkeypatch.setattr(shell.tasks.owner, 'cancel', slow_cancel)
+    async with _bound_editor(shell) as live:
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(shell.loop)
+            _queue(live, 'start')
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await streaming.wait()
+            for child in children:
+                child.conversation_id = shell.session.summary.id
+                child.outcome = 'cancelled'
+                shell.tasks.owner.records[child.id] = child
+            live.feed('escape')
+            try:
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    for event in started.values():
+                        await event.wait()
+                assert stopped == []
+            finally:
+                release.set()  # The cancel is shielded: a failed check must still let it end.
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                while shell.interrupts.interrupting:  # pragma: lax no cover
+                    await anyio.lowlevel.checkpoint()
+            await _turn_settled(shell)
+            live.submit(EOFError())
+    await shell.close('eof')
+    assert sorted(stopped) == [children[0].id, children[2].id]
+    assert f'Delegated task {children[1].id} did not cancel cleanly' in caplog.text
+
+
 def _notes(messages: Sequence[ModelMessage]) -> list[int]:
     """Where the interrupt note sits among the request parts the model is sent, as it renders them."""
     parts = [part for message in messages if isinstance(message, ModelRequest) for part in message.parts]

@@ -70,6 +70,7 @@ from pydantic_ai import (
     UserError,
     UserPromptPart,
     _run_context,
+    _special_tokens,
     _tool_execution,
     _utils,
     capture_run_messages,
@@ -99,7 +100,13 @@ from pydantic_ai.capabilities import (
 from pydantic_ai.direct import model_request_stream
 from pydantic_ai.exceptions import ApprovalRequired, CallDeferred, ModelRetry
 from pydantic_ai.messages import ModelMessagesTypeAdapter
-from pydantic_ai.models import CompletedStreamedResponse
+from pydantic_ai.models import (
+    CompletedStreamedResponse,
+    _continuation,
+    _request_timeout,  # pyright: ignore[reportPrivateUsage]
+    test as test_model_module,
+)
+from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel, TestStreamedResponse as ModelTestStreamedResponse
 from pydantic_ai.output import NativeOutput, OutputSpec, PromptedOutput, TextOutput, ToolOutput
@@ -8640,6 +8647,49 @@ async def test_closing_an_agent_stream_iterator_closes_its_event_pull(
                 assert {reader, 'AgentStream._pull_shared'} <= {agen.ag_code.co_qualname for agen in started}
                 assert [agen.ag_code.co_qualname for agen in started if agen.ag_frame is not None] == []
                 break
+
+
+@pytest.mark.parametrize('layer', [None, 'request_timeout', 'fallback_request_timeout', 'special_tokens'])
+@pytest.mark.parametrize('read', [0, 1])
+async def test_leaving_run_stream_early_closes_the_model_stream(
+    read: int, layer: Literal['request_timeout', 'fallback_request_timeout', 'special_tokens'] | None
+) -> None:
+    """Leaving `run_stream()` before the model's stream ends closes every generator the model stream stacks.
+
+    That is the continuation wrapper every model call goes through, the segment it reads, the timing layer and the
+    model's own event iterator, rather than leaving them for the garbage collector to close on whatever event loop
+    runs next (#20143). A request deadline and special-token restoring each add a layer that has to close what it
+    reads too; behind a `FallbackModel`, the deadline wraps the segment's own stream rather than the continuation.
+    Not a VCR test: what it checks is whether in-process generators still have a frame, which no recorded
+    provider exchange shows.
+    """
+    profile = ModelProfile(may_tokenize_special_tokens_in_content=True) if layer == 'special_tokens' else None
+    model = TestModel(custom_output_text='one two three', profile=profile)
+    agent = Agent(FallbackModel(model) if layer == 'fallback_request_timeout' else model)
+    deadline = layer in ('request_timeout', 'fallback_request_timeout')
+    settings: models.ModelSettings = {'request_timeout': 60.0} if deadline else {}
+    modules = (
+        models.__file__,
+        _continuation.__file__,
+        _request_timeout.__file__,
+        _special_tokens.__file__,
+        test_model_module.__file__,
+    )
+    with _tracked_async_generators(*modules) as started:
+        async with agent.run_stream('Hello', model_settings=settings) as result:
+            items = result.stream_text(delta=True, debounce_by=None)
+            for _ in range(read):
+                await anext(items)
+            await _utils.aclose_if_supported(items)
+    names = {agen.ag_code.co_qualname for agen in started}
+    assert {
+        'StreamedResponse._timed_provider_events',
+        '_ContinuationStreamedResponse._get_event_iterator',
+        'TestStreamedResponse._get_event_iterator',
+    } <= names
+    assert ('RequestDeadline.iterate' in names) == deadline
+    assert ('_restored_events' in names) == (layer == 'special_tokens')
+    assert [agen.ag_code.co_qualname for agen in started if agen.ag_frame is not None] == []
 
 
 async def test_run_stream_events_break_cleanup():
