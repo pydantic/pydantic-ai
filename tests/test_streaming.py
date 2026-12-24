@@ -8449,7 +8449,11 @@ def _tracked_async_generators(*modules: str) -> Generator[list[AsyncGeneratorTyp
 
 @pytest.mark.parametrize('end_strategy', ['early', 'graceful', 'exhaustive'])
 async def test_a_tool_error_closes_the_tool_call_event_stream(end_strategy: EndStrategy) -> None:
-    """A tool error ending the run closes the generator that yields the parallel calls' events, rather than the GC."""
+    """A tool error ending the run closes the generator that yields the parallel calls' events, rather than the GC.
+
+    Not a VCR test: what it checks is whether an in-process generator still has a frame, which no recorded provider
+    exchange shows.
+    """
 
     def call_tools(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         return ModelResponse(
@@ -8478,7 +8482,14 @@ async def test_a_tool_error_closes_the_tool_call_event_stream(end_strategy: EndS
 async def test_closing_a_run_stream_iterator_closes_what_it_reads(
     method: Literal['stream_text', 'stream_output', 'stream_response'],
 ) -> None:
-    """Closing one of `StreamedRunResult`'s iterators early closes the generators beneath it, down to the event pull."""
+    """Closing one of `StreamedRunResult`'s iterators early closes the generators beneath it.
+
+    That includes the event pull `run_stream()` read up to the final result and cut there. The first item each
+    iterator yields comes from what that pull already read, so
+    `test_closing_an_agent_stream_iterator_closes_its_event_pull` covers a pull an iterator opens itself. Not a VCR
+    test: what it checks is whether in-process generators still have a frame, which no recorded provider exchange
+    shows.
+    """
 
     async def stream_function(_messages: list[ModelMessage], _: AgentInfo) -> AsyncIterator[str]:
         for piece in ('aa', 'bb', 'cc'):  # pragma: no branch
@@ -8496,8 +8507,21 @@ async def test_closing_a_run_stream_iterator_closes_what_it_reads(
     assert [agen.ag_code.co_qualname for agen in started if agen.ag_frame is not None] == []
 
 
-async def test_closing_stream_response_closes_the_shared_event_pull() -> None:
-    """Closing an `AgentStream`'s `stream_response()` early closes the event pull beneath its model-event filter."""
+@pytest.mark.parametrize(
+    ('method', 'reader'),
+    [
+        ('stream_text', 'AgentStream._stream_text_deltas_ungrouped'),
+        ('stream_response', 'AgentStream._model_response_events'),
+    ],
+)
+async def test_closing_an_agent_stream_iterator_closes_its_event_pull(
+    method: Literal['stream_text', 'stream_response'], reader: str
+) -> None:
+    """Closing an `AgentStream` iterator mid-stream closes the event pull its reader opened.
+
+    Not a VCR test: what it checks is whether in-process generators still have a frame, which no recorded provider
+    exchange shows.
+    """
 
     async def stream_function(_messages: list[ModelMessage], _: AgentInfo) -> AsyncIterator[str]:
         for piece in ('aa', 'bb', 'cc'):  # pragma: no branch
@@ -8509,10 +8533,10 @@ async def test_closing_stream_response_closes_the_shared_event_pull() -> None:
             if agent.is_model_request_node(node):
                 with _tracked_async_generators(result_module.__file__) as started:
                     async with node.stream(run.ctx) as stream:
-                        responses = stream.stream_response(debounce_by=None)
-                        await anext(responses)
-                        await _utils.aclose_if_supported(responses)
-                assert {'AgentStream._model_response_events', 'AgentStream._pull_shared'} <= {
+                        items = getattr(stream, method)(debounce_by=None)
+                        await anext(items)
+                        await items.aclose()
+                assert {reader, 'AgentStream._pull_shared'} <= {
                     agen.ag_code.co_qualname for agen in started
                 }
                 assert [agen.ag_code.co_qualname for agen in started if agen.ag_frame is not None] == []
