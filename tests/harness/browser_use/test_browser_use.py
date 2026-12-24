@@ -2411,8 +2411,11 @@ class TestPerRunCallables:
     async def test_callables_fail_closed_on_invalid_values(
         self, kill_calls: list[BrowserSession], field_name: str, bad_value: object, match: str
     ) -> None:
+        def bad_fn(ctx: RunContext[None]) -> object:
+            return bad_value
+
         factory = _success_factory()
-        kwargs: dict[str, object] = {field_name: lambda ctx: bad_value, 'browser_agent': factory}
+        kwargs: dict[str, object] = {field_name: bad_fn, 'browser_agent': factory}
         toolset = BrowserUse[None](**kwargs).get_toolset()  # type: ignore[arg-type]
         with pytest.raises(UserError, match=match):
             await toolset.browse_web(_ctx(), 'task')
@@ -2431,18 +2434,24 @@ class TestPerRunCallables:
             )
 
         # Flat secrets with missing or wildcard allowlist fail at resolution before session creation.
-        for kwargs in (
-            {'allowed_domains': lambda ctx: ['*.example.com'], 'sensitive_data': {'x': 'v'}},
-            {'sensitive_data': lambda ctx: {'x': 'v'}},
-            {'browser_profile': lambda ctx: BrowserProfile(allowed_domains=None), 'sensitive_data': {'x': 'v'}},
-            {
-                'browser_profile': lambda ctx: BrowserProfile(allowed_domains=['*.example.com']),
-                'sensitive_data': {'x': 'v'},
-            },
+        for cap in (
+            BrowserUse[None](
+                allowed_domains=lambda ctx: ['*.example.com'], sensitive_data={'x': 'v'}, browser_agent=factory
+            ),
+            BrowserUse[None](sensitive_data=lambda ctx: {'x': 'v'}, browser_agent=factory),
+            BrowserUse[None](
+                browser_profile=lambda ctx: BrowserProfile(allowed_domains=None),
+                sensitive_data={'x': 'v'},
+                browser_agent=factory,
+            ),
+            BrowserUse[None](
+                browser_profile=lambda ctx: BrowserProfile(allowed_domains=['*.example.com']),
+                sensitive_data={'x': 'v'},
+                browser_agent=factory,
+            ),
         ):
-            ts = BrowserUse[None](browser_agent=factory, **kwargs).get_toolset()  # type: ignore[arg-type]
             with pytest.raises(ValueError, match='Flat `sensitive_data` values require'):
-                await ts.browse_web(_ctx(), 'task')
+                await cap.get_toolset().browse_web(_ctx(), 'task')
         assert factory.requests == []
 
         # Prohibited-domains threshold enforced on callable profile.
