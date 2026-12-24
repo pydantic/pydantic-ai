@@ -451,6 +451,44 @@ async def test_model_fallback_moves_past_an_unsupported_file():
     _assert_skipped_openai_for_video(result, seen)
 
 
+@needs_openai
+async def test_fallback_model_moves_past_a_chat_model_that_cannot_take_a_document():
+    """A Chat model configured without document input rejects the document while mapping, so the chain falls past it.
+
+    Not a VCR test: the first model rejects the document before any request is sent, and the backup is a
+    `FunctionModel`.
+    """
+    seen: list[ModelMessage] = []
+
+    def answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.extend(messages)
+        return ModelResponse(parts=[TextPart('saw the document')])
+
+    document = BinaryContent(b'%PDF-1.4 test', media_type='application/pdf')
+    first = OpenAIChatModel(
+        'gpt-4o',
+        provider=OpenAIProvider(api_key='test', base_url=LOCAL_BASE_URL),
+        profile=OpenAIModelProfile(openai_chat_supports_document_input=False),
+    )
+    model = FallbackModel(first, FunctionModel(answer, model_name='backup'))
+    result = await Agent(model).run(['Summarize this document', document])
+
+    assert result.output == 'saw the document'
+    assert any(
+        isinstance(part, UserPromptPart) and not isinstance(part.content, str) and document in part.content
+        for message in seen
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+    )
+    response = result.all_messages()[-1]
+    assert isinstance(response, ModelResponse)
+    assert response.failed_attempts is not None
+    [attempt] = response.failed_attempts
+    assert attempt.model_name == 'gpt-4o'
+    assert attempt.error is not None
+    assert 'does not support document input via the Chat Completions API' in attempt.error
+
+
 @needs_cohere
 @pytest.mark.parametrize(
     'item, feature',

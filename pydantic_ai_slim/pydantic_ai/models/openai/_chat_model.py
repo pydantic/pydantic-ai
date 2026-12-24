@@ -39,7 +39,7 @@ from openai.types.shared import ReasoningEffort
 from pydantic import JsonValue, ValidationError
 
 from ... import _utils, usage
-from ..._file_input import KNOWN_DOCUMENT_MEDIA_TYPES, TEXT_DOCUMENT_MEDIA_TYPES
+from ..._file_input import KNOWN_DOCUMENT_MEDIA_TYPES, TEXT_DOCUMENT_MEDIA_TYPES, file_input_feature
 from ..._http import to_httpx2_timeout
 from ..._run_context import RunContext
 from ..._thinking_part import render_replayed_thinking
@@ -54,6 +54,7 @@ from ..._utils import (
 from ..._warnings import alias_deprecated_hooks
 from ...exceptions import (
     ModelEmptyResponseError,
+    ModelFeatureUnsupportedError,
     ModelInvalidResponseError,
     ModelRequestRejectedError,
     UserError,
@@ -1591,7 +1592,9 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
         elif item.is_audio:
             audio_format = _CHAT_AUDIO_FORMATS.get(item.media_type)
             if audio_format is None:
-                raise UserError(_chat_audio_format_error(item.media_type))
+                raise ModelFeatureUnsupportedError(
+                    self.model_name, file_input_feature(item), _chat_audio_format_error(item.media_type)
+                )
             if profile.get('openai_chat_audio_input_encoding', 'base64') == 'uri':
                 audio = InputAudio(data=item.data_uri, format=audio_format)
             else:
@@ -1620,7 +1623,9 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
         # without fetching it.
         audio_format = _CHAT_AUDIO_FORMATS.get(item.media_type)
         if audio_format is None:
-            raise UserError(_chat_audio_format_error(item.media_type))
+            raise ModelFeatureUnsupportedError(
+                self.model_name, file_input_feature(item), _chat_audio_format_error(item.media_type)
+            )
         profile = self.profile
         data_format = 'base64_uri' if profile.get('openai_chat_audio_input_encoding', 'base64') == 'uri' else 'base64'
         downloaded_item = await _download_item(item, data_format=data_format, type_format='extension')
@@ -1751,12 +1756,16 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
 
     def _raise_document_input_not_supported_error(self) -> Never:
         if is_azure(self.client, self.system):
-            raise UserError(
+            raise ModelFeatureUnsupportedError(
+                self.model_name,
+                'document_input',
                 "Azure's Chat Completions API does not support document input. "
-                'Use `OpenAIResponsesModel` with `AzureProvider` instead.'
+                'Use `OpenAIResponsesModel` with `AzureProvider` instead.',
             )
-        raise UserError(
-            f'The {self._provider.name!r} provider does not support document input via the Chat Completions API.'
+        raise ModelFeatureUnsupportedError(
+            self.model_name,
+            'document_input',
+            f'The {self._provider.name!r} provider does not support document input via the Chat Completions API.',
         )
 
     def _inline_text_file_part(
