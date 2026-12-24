@@ -91,7 +91,14 @@ def no_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         'pydantic_ai.capabilities.model_from_credentials.infer_provider_class', _declared_provider_class
     )
-    gateway_env_vars = ('PYDANTIC_AI_GATEWAY_API_KEY', 'PAIG_API_KEY')
+    gateway_env_vars = (
+        'PYDANTIC_AI_GATEWAY_API_KEY',
+        'PAIG_API_KEY',
+        'LOGFIRE_API_KEY',
+        'LOGFIRE_BASE_URL',
+        'PYDANTIC_AI_GATEWAY_BASE_URL',
+        'PAIG_BASE_URL',
+    )
     test_env_vars = (
         'ALPHA_API_KEY',
         'BETA_API_KEY',
@@ -307,6 +314,42 @@ async def test_gateway_model_ids_use_the_gateway_credentials(monkeypatch: pytest
     )
     monkeypatch.setenv('PAIG_API_KEY', 'secret')
     assert answered_by(await agent.run('x')) == ['gateway']
+
+
+@pytest.mark.parametrize(
+    ('variables', 'usable'),
+    [
+        pytest.param({'LOGFIRE_API_KEY': 'pylf_v1_us_secret'}, True, id='logfire-key-own-region'),
+        pytest.param(
+            {'LOGFIRE_API_KEY': 'pylf_v1_us_secret', 'PYDANTIC_AI_GATEWAY_BASE_URL': 'https://proxy.example.com'},
+            False,
+            id='custom-base-url',
+        ),
+        pytest.param(
+            {'LOGFIRE_API_KEY': 'pylf_v1_us_secret', 'LOGFIRE_BASE_URL': 'https://logfire.example.com'},
+            False,
+            id='self-hosted-logfire',
+        ),
+        pytest.param({'LOGFIRE_API_KEY': 'logfire-key'}, False, id='key-without-region'),
+    ],
+)
+async def test_gateway_logfire_key_counts_on_gateway_terms(
+    monkeypatch: pytest.MonkeyPatch, variables: dict[str, str], usable: bool
+):
+    # Detection reads the Gateway key as `gateway_provider()` does: `LOGFIRE_API_KEY` counts only when it would
+    # be used as a Gateway key (its own region, no custom base URL, no self-hosted Logfire).
+    gateway = FunctionModel(_answer, model_name='gateway')
+    anthropic = FunctionModel(_answer, model_name='anthropic')
+    agent = Agent(
+        capabilities=[
+            ModelFromCredentials('gateway/anthropic:claude-sonnet-5-5', 'anthropic:claude-sonnet-5-5'),
+            ResolveModelId(lambda ctx, model_id: gateway if model_id.startswith('gateway/') else anthropic),
+        ]
+    )
+    for name, value in variables.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv('ANTHROPIC_API_KEY', 'secret')
+    assert answered_by(await agent.run('x')) == (['gateway'] if usable else ['anthropic'])
 
 
 async def test_first_set_variable_decides(monkeypatch: pytest.MonkeyPatch):

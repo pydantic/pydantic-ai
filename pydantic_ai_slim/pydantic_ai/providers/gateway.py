@@ -6,7 +6,7 @@ import os
 import re
 import weakref
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any, Literal, overload
+from typing import TYPE_CHECKING, Any, Literal, NoReturn, overload
 
 import httpx2
 from pydantic import SecretStr
@@ -36,15 +36,23 @@ _HTTPClientT = TypeVar('_HTTPClientT', bound=AsyncHTTPClient)
 
 
 API_KEY_ENV_VARS = ('PYDANTIC_AI_GATEWAY_API_KEY', 'PAIG_API_KEY')
-"""The environment variables `gateway_provider()` reads its API key from, in order."""
+"""The Gateway-specific environment variables `gateway_provider()` reads its API key from, in order.
+
+`LOGFIRE_API_KEY` is not one of them: it counts only under `_logfire_api_key`'s conditions (the Gateway of its
+own region, no custom base URL, no self-hosted Logfire), which `api_key_from_env` applies as `gateway_provider()`
+does.
+"""
 
 
 def api_key_from_env() -> str | None:
     """The Gateway API key in the environment, as `gateway_provider()` reads it.
 
-    The first of `API_KEY_ENV_VARS` that's set decides, even when it's empty.
+    The first of `API_KEY_ENV_VARS` that's set decides, even when it's empty. When neither is set,
+    `LOGFIRE_API_KEY` counts under `_logfire_api_key`'s conditions, as in `gateway_provider()` — except that
+    this never raises for a custom base URL: the key simply doesn't count.
     """
-    return os.getenv(API_KEY_ENV_VARS[0], os.getenv(API_KEY_ENV_VARS[1]))
+    key = os.getenv(API_KEY_ENV_VARS[0], os.getenv(API_KEY_ENV_VARS[1]))
+    return key if key is not None else _logfire_api_key()
 
 
 @overload
@@ -167,13 +175,9 @@ def gateway_provider(
     """
     base_url = base_url or os.getenv('PYDANTIC_AI_GATEWAY_BASE_URL', os.getenv('PAIG_BASE_URL'))
     api_key = secret_value(api_key)
-    api_key = api_key or api_key_from_env() or _logfire_api_key(base_url)
+    api_key = api_key or os.getenv(API_KEY_ENV_VARS[0], os.getenv(API_KEY_ENV_VARS[1])) or _logfire_api_key(base_url)
     if not api_key:
-        raise UserError(
-            'Set the `PYDANTIC_AI_GATEWAY_API_KEY` environment variable (or `LOGFIRE_API_KEY`, for a Logfire API key'
-            ' with Gateway access) or pass it via `gateway_provider(..., api_key=...)`'
-            ' to use the Pydantic AI Gateway provider.'
-        )
+        _raise_for_missing_gateway_key(base_url)
 
     base_url = base_url or _infer_base_url(api_key)
 
@@ -473,26 +477,53 @@ def normalize_gateway_provider(provider: str) -> str:
 _PYDANTIC_TOKEN_PATTERN = re.compile(r'^pylf_v(?P<version>[0-9]+)_(?P<region>[a-z]+)_[a-zA-Z0-9-_]+$')
 
 
-def _logfire_api_key(base_url: str | None) -> str | None:
-    """`LOGFIRE_API_KEY`, used as the Gateway key only when the request goes to the Gateway of the key's own region.
-
-    A Logfire key may be set for observability alone, so it isn't sent to a custom Gateway base URL. A key for a
-    self-hosted Logfire (`LOGFIRE_BASE_URL` set) isn't a Gateway key, even when it names a region.
-    """
-    api_key = os.getenv('LOGFIRE_API_KEY')
-    if not api_key or os.getenv('LOGFIRE_BASE_URL'):
-        return None
-    has_region = _PYDANTIC_TOKEN_PATTERN.match(api_key) is not None
-    if not base_url:
-        # Without a region the key can't name a Gateway, so it isn't a Gateway credential at all.
-        return api_key if has_region else None
-    if has_region and base_url.rstrip('/') == _infer_base_url(api_key):
-        return api_key
+def _raise_for_missing_gateway_key(base_url: str | None) -> NoReturn:
+    """Raise for a missing Gateway key: the custom-base-URL error when a Logfire key is rejected by it, else the missing-key error."""
+    if _logfire_key_rejected_by_base_url(base_url):
+        raise UserError(
+            'A custom Pydantic AI Gateway base URL needs the `PYDANTIC_AI_GATEWAY_API_KEY` environment variable or'
+            ' `gateway_provider(..., api_key=...)`: a key from `LOGFIRE_API_KEY` is only sent to the Gateway of its'
+            ' own region.'
+        )
     raise UserError(
-        'A custom Pydantic AI Gateway base URL needs the `PYDANTIC_AI_GATEWAY_API_KEY` environment variable or'
-        ' `gateway_provider(..., api_key=...)`: a key from `LOGFIRE_API_KEY` is only sent to the Gateway of its'
-        ' own region.'
+        'Set the `PYDANTIC_AI_GATEWAY_API_KEY` environment variable (or `LOGFIRE_API_KEY`, for a Logfire API key'
+        ' with Gateway access) or pass it via `gateway_provider(..., api_key=...)`'
+        ' to use the Pydantic AI Gateway provider.'
     )
+
+
+def _logfire_key_rejected_by_base_url(base_url: str | None) -> bool:
+    """Whether `LOGFIRE_API_KEY` is set as a Gateway key but the configured base URL rejects it.
+
+    That is the one case where `gateway_provider()` raises instead of reporting the key missing: a custom base
+    URL is configured and `_logfire_api_key` returns `None` only because of it. A self-hosted Logfire key
+    (`LOGFIRE_BASE_URL` set) reports missing, as it was never a Gateway credential.
+    """
+    logfire_key = os.getenv('LOGFIRE_API_KEY')
+    return bool(
+        base_url
+        and logfire_key
+        and not os.getenv('LOGFIRE_BASE_URL')
+        and not (_PYDANTIC_TOKEN_PATTERN.match(logfire_key) and base_url.rstrip('/') == _infer_base_url(logfire_key))
+    )
+
+
+def _logfire_api_key(base_url: str | None = None) -> str | None:
+    """`LOGFIRE_API_KEY` as a Gateway key, or `None` when it doesn't count as one. Never raises.
+
+    A Logfire key may be set for observability alone, so it counts only when the configured base URL is the
+    Gateway of its own region: with no base URL it must encode a region, and with a custom base URL only that
+    region's Gateway counts. A key for a self-hosted Logfire (`LOGFIRE_BASE_URL` set) never counts, even when
+    it names a region. `gateway_provider()` raises for the custom-base-URL case instead of returning `None`.
+    """
+    if base_url is None:
+        base_url = os.getenv('PYDANTIC_AI_GATEWAY_BASE_URL', os.getenv('PAIG_BASE_URL'))
+    api_key = os.getenv('LOGFIRE_API_KEY')
+    if not api_key or os.getenv('LOGFIRE_BASE_URL') or not _PYDANTIC_TOKEN_PATTERN.match(api_key):
+        return None
+    if not base_url:
+        return api_key
+    return api_key if base_url.rstrip('/') == _infer_base_url(api_key) else None
 
 
 def _infer_base_url(api_key: str) -> str:
