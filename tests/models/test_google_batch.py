@@ -44,6 +44,7 @@ from ..batch_utils import FAST_BATCH_SETTINGS, FAST_POLLING, UNRUN_MESSAGES
 from ..conftest import caller_client_api_version, try_import
 
 with try_import() as imports_successful:
+    import httpx
     from google.genai import Client, errors
     from google.genai.types import BatchJob, BatchJobDestination, File, HttpOptions, JobError, JobState
 
@@ -641,8 +642,32 @@ async def test_gemini_batch_results_dont_delete_a_file_another_project_uploaded_
             ),
             False,
         ),
+        # The same, on a deprecated legacy `httpx.AsyncClient`, whose errors `google-genai` lets through too.
+        (
+            lambda: httpx.HTTPStatusError(
+                'Client error 429',
+                request=httpx.Request('POST', 'https://generativelanguage.googleapis.com/v1beta/batches'),
+                response=httpx.Response(429),
+            ),
+            True,
+        ),
+        (
+            lambda: httpx.HTTPStatusError(
+                'Server error 503',
+                request=httpx.Request('POST', 'https://generativelanguage.googleapis.com/v1beta/batches'),
+                response=httpx.Response(503),
+            ),
+            False,
+        ),
     ],
-    ids=['refused', 'server-error', 'transport-gave-up-on-refusal', 'transport-gave-up-on-server-error'],
+    ids=[
+        'refused',
+        'server-error',
+        'transport-gave-up-on-refusal',
+        'transport-gave-up-on-server-error',
+        'legacy-transport-gave-up-on-refusal',
+        'legacy-transport-gave-up-on-server-error',
+    ],
 )
 async def test_gemini_refused_job_deletes_its_input_file(
     allow_model_requests: None, monkeypatch: pytest.MonkeyPatch, make_error: Callable[[], Exception], deleted: bool
@@ -733,8 +758,15 @@ async def test_gemini_succeeded_job_whose_rows_all_failed(
             request=httpx2.Request('DELETE', 'https://generativelanguage.googleapis.com/v1beta/files/input'),
             response=httpx2.Response(503),
         ),
+        # The same, on a deprecated legacy `httpx.AsyncClient`, whose errors `google-genai` lets through too.
+        lambda: httpx.ConnectError('Connection refused'),
+        lambda: httpx.HTTPStatusError(
+            'Server error 503',
+            request=httpx.Request('DELETE', 'https://generativelanguage.googleapis.com/v1beta/files/input'),
+            response=httpx.Response(503),
+        ),
     ],
-    ids=['not-found', 'connect-error', 'transport-gave-up'],
+    ids=['not-found', 'connect-error', 'transport-gave-up', 'legacy-connect-error', 'legacy-transport-gave-up'],
 )
 async def test_gemini_batch_results_survive_failing_to_delete_the_input_file(
     allow_model_requests: None, monkeypatch: pytest.MonkeyPatch, make_error: Callable[[], Exception]

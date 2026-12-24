@@ -43,6 +43,7 @@ from tests.conftest import try_import
 from tests.models.mock_openai import with_history_digests
 
 with try_import() as imports_successful:
+    import httpx
     import httpx2
     from openai import AsyncAzureOpenAI, AsyncOpenAI
     from openai.auth import WorkloadIdentity
@@ -550,9 +551,33 @@ def _batch_json(status: str, **fields: Any) -> dict[str, Any]:
     }
 
 
-def _fake_model(api: _FakeBatchAPI) -> OpenAIResponsesModel:
-    client = AsyncOpenAI(api_key='test-key', http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(api.handle)))
+def _fake_model(api: _FakeBatchAPI, *, legacy: bool = False) -> OpenAIResponsesModel:
+    """A model on `api`; with `legacy`, through a deprecated legacy `httpx.AsyncClient`, which `openai` takes too."""
+    if legacy:
+        legacy_client = httpx.AsyncClient(transport=httpx.MockTransport(_legacy_handler(api)))
+        client = AsyncOpenAI(api_key='test-key', http_client=legacy_client)  # pyright: ignore[reportArgumentType]
+    else:
+        http_client = httpx2.AsyncClient(transport=httpx2.MockTransport(api.handle))
+        client = AsyncOpenAI(api_key='test-key', http_client=http_client)
     return OpenAIResponsesModel('gpt-4.1-nano', provider=OpenAIProvider(openai_client=client))
+
+
+def _legacy_handler(api: _FakeBatchAPI) -> Callable[[httpx.Request], httpx.Response]:
+    """`api.handle` on a legacy `httpx` transport, raising its `HTTPStatusError` for a status it gave up on."""
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        headers = list(request.headers.items())
+        sent = httpx2.Request(request.method, str(request.url), headers=headers, content=request.read())
+        try:
+            response = api.handle(sent)
+        except httpx2.HTTPStatusError as error:
+            gave_up = httpx.Response(error.response.status_code, content=error.response.content, request=request)
+            raise httpx.HTTPStatusError(str(error), request=request, response=gave_up) from None
+        return httpx.Response(
+            response.status_code, headers=list(response.headers.items()), content=response.content, request=request
+        )
+
+    return handle
 
 
 def _line(custom_id: str, response: dict[str, Any] | None = None, error: dict[str, Any] | None = None) -> str:
@@ -954,18 +979,25 @@ async def test_cancelled_batch_returns_what_it_ran(allow_model_requests: None) -
 
 
 @pytest.mark.parametrize(
-    'delete_status, delete_gave_up',
-    [(200, False), (404, False), (500, False), pytest.param(503, True, id='transport-gave-up')],
+    'delete_status, delete_gave_up, legacy',
+    [
+        (200, False, False),
+        (404, False, False),
+        (500, False, False),
+        pytest.param(503, True, False, id='transport-gave-up'),
+        pytest.param(503, True, True, id='legacy-transport-gave-up'),
+    ],
 )
 async def test_completed_batch_deletes_its_input_file(
-    allow_model_requests: None, delete_status: int, delete_gave_up: bool
+    allow_model_requests: None, delete_status: int, delete_gave_up: bool, legacy: bool
 ) -> None:
     """Once every request has run, the input file isn't needed; deleting it is best effort, so failing to is fine.
 
-    That includes a status a retrying transport gave up on, which `openai` lets through unwrapped.
+    That includes a status a retrying transport gave up on, which `openai` lets through unwrapped, on a legacy `httpx`
+    client too.
     """
     api = _FakeBatchAPI(batch=_batch_json('in_progress'), delete_status=delete_status, delete_gave_up=delete_gave_up)
-    model = _fake_model(api)
+    model = _fake_model(api, legacy=legacy)
     batch = await model.batch_create([await model.batch_encode(_request('ok'))])
     api.files['file-output'] = _line('ok', {'status_code': 200, 'body': _RESPONSE_BODY})
     api.batch = _batch_json('completed', output_file_id='file-output')
@@ -1150,11 +1182,19 @@ async def test_batch_usage_has_cached_and_reasoning_tokens(allow_model_requests:
 
 
 @pytest.mark.parametrize(
-    'status_code, gave_up, deleted',
-    [(429, False, True), (400, False, True), (500, False, False), (429, True, True), (503, True, False)],
+    'status_code, gave_up, deleted, legacy',
+    [
+        (429, False, True, False),
+        (400, False, True, False),
+        (500, False, False, False),
+        (429, True, True, False),
+        (503, True, False, False),
+        pytest.param(429, True, True, True, id='legacy-gave-up-on-refusal'),
+        pytest.param(503, True, False, True, id='legacy-gave-up-on-server-error'),
+    ],
 )
 async def test_a_refused_batch_deletes_its_input_file(
-    allow_model_requests: None, status_code: int, gave_up: bool, deleted: bool
+    allow_model_requests: None, status_code: int, gave_up: bool, deleted: bool, legacy: bool
 ) -> None:
     """Nothing reads the file of a batch OpenAI refused; after a server error, the batch may exist and read it.
 
@@ -1162,7 +1202,7 @@ async def test_a_refused_batch_deletes_its_input_file(
     """
     error = {'error': {'message': 'Refused', 'type': 'invalid_request_error'}}
     api = _FakeBatchAPI(batch=_batch_json('validating'), create_error=(status_code, error), create_gave_up=gave_up)
-    model = _fake_model(api)
+    model = _fake_model(api, legacy=legacy)
     with pytest.raises(ModelHTTPError):
         await model.batch_create([await model.batch_encode(_request())])
     assert (('DELETE', '/files/file-input') in api.requests) is deleted
