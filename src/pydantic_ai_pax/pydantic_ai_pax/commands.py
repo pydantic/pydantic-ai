@@ -10,7 +10,7 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Self, Unpack, get_args, get_origin
 
-from pydantic import JsonValue, TypeAdapter
+from pydantic import JsonValue, TypeAdapter, ValidationError
 from termflow.tui.completion import (
     CompleteEvent,
     Completer,
@@ -29,6 +29,7 @@ from pydantic_ai_pax.config import (
     Settings,
     parse_setting_text,
     resolve_settings,
+    validation_reason,
 )
 from pydantic_ai_pax.config.managed import LoadedManaged
 from pydantic_ai_pax.config.project_settings import SAFE_PROJECT_KEYS, widens
@@ -405,10 +406,26 @@ def config_command(store: SettingsStore, args: list[str], *, managed: LoadedMana
     if len(args) == 2 and args[0] == 'reset':
         store.reset(args[1])
     elif len(args) == 3 and args[0] == 'set':
-        store.set(args[1], parse_setting_text(args[1], args[2]))
+        if args[1] not in SETTING_FIELDS:
+            raise ValueError(f'Unknown setting: {args[1]}')
+        store.set(args[1], _typed_value(args[1], args[2]))
     else:
         raise ValueError('Usage: config show|get KEY|set KEY VALUE|reset KEY')
     return 'Saved. Applies when you restart Pax or run /reload.'
+
+
+def _typed_value(key: str, raw: str) -> JsonValue:
+    """`raw` typed in a shell for `key`, checked as a setting, or an error that names the key."""
+    try:
+        value = parse_setting_text(key, raw)
+    except ValidationError as exc:
+        raise ValueError(f'{key}: {validation_reason(exc)}') from None
+    # `store.set` checks again, but would show Pydantic's raw error text; this check gives the one-line reason first.
+    try:
+        resolve_settings({key: value})
+    except ValidationError as exc:
+        raise ValueError(validation_reason(exc)) from None
+    return value
 
 
 def with_managed_listing(managed: LoadedManaged | None, shown: str) -> str:
@@ -424,8 +441,7 @@ def refuse_widening(store: SettingsStore, args: list[str]) -> None:
     """Refuse a `pax config` change that could widen what the agent may do: only `/config` in a session makes it."""
     match args:
         case ['set', key, raw] if key in SETTING_FIELDS:
-            value = parse_setting_text(key, raw)
-            resolve_settings({key: value})
+            value = _typed_value(key, raw)
         case ['reset', key] if key in SETTING_FIELDS:
             value = Settings().model_dump()[SETTING_FIELDS[key]]
         case _:
