@@ -1,4 +1,4 @@
-"""Cancelling a Bedrock request whose botocore call or stream read is blocked in a worker thread.
+"""Bedrock worker threads: cancelling a request blocked in a botocore call or stream read, and how many requests a client's pool lets run at once.
 
 botocore blocks its thread until the endpoint answers or its `read_timeout` passes. These offline tests stand in for a
 stalled endpoint with a client whose call, or its stream's first read, blocks until the test releases it, so they can
@@ -637,9 +637,10 @@ async def test_concurrent_requests_use_pool_sized_limiter(allow_model_requests: 
         else:
             texts.append((await model_request(model, messages)).text)
 
-    async with anyio.create_task_group() as tg:
-        for _ in range(parties):
-            tg.start_soon(request)
+    with _default_thread_tokens(40):
+        async with anyio.create_task_group() as tg:
+            for _ in range(parties):
+                tg.start_soon(request)
     assert texts == ['hi'] * parties
 
 
@@ -658,9 +659,10 @@ async def test_concurrent_embeddings_use_pool_sized_limiter(allow_model_requests
         assert (await model.embed('hi', input_type='query')).embeddings == [[0.1, 0.2]]
         embeddings.append([0.1, 0.2])
 
-    async with anyio.create_task_group() as tg:
-        for _ in range(parties):
-            tg.start_soon(embed)
+    with _default_thread_tokens(40):
+        async with anyio.create_task_group() as tg:
+            for _ in range(parties):
+                tg.start_soon(embed)
     assert len(embeddings) == parties
 
 
