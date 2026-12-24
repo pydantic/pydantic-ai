@@ -5667,6 +5667,24 @@ class TestAutoBackground:
         [delivered] = _results(result.all_messages())
         assert delivered.content == 'slow-value'
 
+    async def test_a_call_that_finishes_before_the_threshold_stays_in_the_foreground(self) -> None:
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+                return ModelResponse(parts=[TextPart('done')])
+            return ModelResponse(parts=[ToolCallPart('quick', {}, tool_call_id='call_quick')])
+
+        agent = Agent(FunctionModel(model_fn), capabilities=[BackgroundTools(auto_background_after=60)])
+
+        @agent.tool_plain
+        async def quick() -> str:
+            await asyncio.sleep(0)
+            return 'quick-value'
+
+        result = await agent.run('go')
+
+        assert 'ToolReturnPart:quick-value' in _parts(result.all_messages())
+        assert _results(result.all_messages()) == []
+
     async def test_a_tool_marked_foreground_is_never_moved(self) -> None:
         def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
@@ -5913,6 +5931,7 @@ class TestAutoBackground:
         assert (completion.call_id, completion.outcome, completion.part.content) == ('call_slow', 'ok', 'slow-value')
 
     def test_combined_instances_take_the_earliest_threshold(self) -> None:
+        """Not a VCR test: combining is capability configuration, settled before any model request."""
         combined = BackgroundTools.combine(
             [BackgroundTools(auto_background_after=30), BackgroundTools(auto_background_after=5, tools=[])]
         )
@@ -5930,6 +5949,7 @@ class TestAutoBackground:
         assert combined.background_on_queued_work is True
 
     def test_from_spec_takes_both_options(self) -> None:
+        """Not a VCR test: building from a spec makes no model request."""
         capability = BackgroundTools.from_spec(auto_background_after=5, background_on_queued_work=True)
 
         assert capability.auto_background_after == 5
