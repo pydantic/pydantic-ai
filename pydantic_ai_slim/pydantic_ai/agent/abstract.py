@@ -432,6 +432,11 @@ class _ConsumerError:
     ) -> None:
         self.error = exc_value
 
+    def raise_suppressed(self) -> None:
+        """Raise the block's exception again, once the run has ended without raising it."""
+        if self.error is not None:
+            raise self.error
+
 
 @dataclass
 class _FinalResultCut:
@@ -1519,11 +1524,10 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
                     'A model request hook rejected the streamed response with `ModelRetry`, and retries are not supported in `run_stream()`'
                 )
 
-        if consumer.error is not None:
-            # The run's recovery suppressed an exception raised in the caller's block, which can't get the recovered
-            # result any more, so it's raised as it would be without the recovering capability, and as
-            # `run_stream_sync()` raises it.
-            raise consumer.error
+        # A recovery that suppressed an exception raised in the caller's block can't hand it the recovered result any
+        # more, so the exception is raised as it would be without the recovering capability, and as
+        # `run_stream_sync()` raises it.
+        consumer.raise_suppressed()
         if not yielded:
             # The loop above only ends without yielding by raising, so the run failed before it streamed a final
             # result, and `wrap_run` or `on_run_error` recovered it with a result, which `iter()` sets on the run as

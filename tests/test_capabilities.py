@@ -1718,7 +1718,10 @@ class TestHooksCapability:
     async def test_run_error_recovery_does_not_swallow_an_error_raised_after_run_stream_yields(self, recovery: str):
         """Once `run_stream` has yielded its result, a recovery can't hand the block a recovered result, so an error
         raised in the block, by the stream failing mid-response or by the caller's own code, still reaches the caller
-        (#11573), as it does from `run_stream_sync`. The recovering hook still sees it."""
+        (#11573), as it does from `run_stream_sync`. The recovering hook still sees it.
+
+        Not a VCR test: the mid-stream failure and the caller's exception are raised in-process by the test's
+        `FunctionModel` and `async with` block, so there is no provider exchange to record."""
         seen: list[str] = []
         hooks = Hooks()
         if recovery == 'on_run_error':
