@@ -1208,11 +1208,12 @@ async def test_a_refused_batch_deletes_its_input_file(
     assert (('DELETE', '/files/file-input') in api.requests) is deleted
 
 
+@pytest.mark.parametrize('legacy', [False, True], ids=['httpx2', 'legacy'])
 async def test_a_refused_batch_raises_its_refusal_when_deleting_its_input_file_fails(
-    allow_model_requests: None,
+    allow_model_requests: None, legacy: bool
 ) -> None:
     """Deleting the input file of a refused batch is best effort, so a status a retrying transport gave up on doesn't
-    replace the refusal.
+    replace the refusal, on a legacy `httpx` client too.
 
     Not a VCR test: the transport raises `HTTPStatusError` itself, so there is no response to record.
     """
@@ -1220,7 +1221,7 @@ async def test_a_refused_batch_raises_its_refusal_when_deleting_its_input_file_f
     api = _FakeBatchAPI(
         batch=_batch_json('validating'), create_error=(400, error), delete_status=503, delete_gave_up=True
     )
-    model = _fake_model(api)
+    model = _fake_model(api, legacy=legacy)
     with pytest.raises(ModelHTTPError) as exc_info:
         await model.batch_create([await model.batch_encode(_request())])
     assert isinstance(exc_info.value, ModelRequestRejectedError)

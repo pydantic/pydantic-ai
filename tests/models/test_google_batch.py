@@ -689,23 +689,40 @@ async def test_gemini_refused_job_deletes_its_input_file(
     assert deleted_files == (['files/input'] if deleted else [])
 
 
+_DELETE_URL = 'https://generativelanguage.googleapis.com/v1beta/files/input'
+
+
+@pytest.mark.parametrize(
+    'make_error',
+    [
+        lambda: httpx2.HTTPStatusError(
+            'Server error 503', request=httpx2.Request('DELETE', _DELETE_URL), response=httpx2.Response(503)
+        ),
+        # The same, and a failed connection, on a deprecated legacy `httpx.AsyncClient`.
+        lambda: httpx.HTTPStatusError(
+            'Server error 503', request=httpx.Request('DELETE', _DELETE_URL), response=httpx.Response(503)
+        ),
+        lambda: httpx.ConnectError('Connection refused'),
+    ],
+    ids=['transport-gave-up', 'legacy-transport-gave-up', 'legacy-connect-error'],
+)
 async def test_gemini_refused_job_raises_its_refusal_when_deleting_its_input_file_fails(
-    allow_model_requests: None, monkeypatch: pytest.MonkeyPatch
+    allow_model_requests: None, monkeypatch: pytest.MonkeyPatch, make_error: Callable[[], Exception]
 ) -> None:
     """Deleting the input file of a refused job is best effort, so a status a retrying transport gave up on doesn't
-    replace the refusal.
+    replace the refusal, on a legacy `httpx` client either.
 
     Not a VCR test: the transport raises `HTTPStatusError` itself, so there is no response to record.
     """
     model = GoogleModel('gemini-2.5-flash-lite', provider=GoogleProvider(api_key='test-key'))
     _fake_jobs(monkeypatch, model, {'state': 'JOB_STATE_PENDING'})
+    error = make_error()
 
     async def create(*, model: str, src: str, config: Any = None) -> BatchJob:
         raise errors.ClientError(429, {'error': {'code': 429, 'status': 'RESOURCE_EXHAUSTED'}})
 
     async def delete(*, name: str, config: Any = None) -> None:
-        request = httpx2.Request('DELETE', f'https://generativelanguage.googleapis.com/v1beta/{name}')
-        raise httpx2.HTTPStatusError('Server error 503', request=request, response=httpx2.Response(503))
+        raise error
 
     monkeypatch.setattr(model.client.aio.batches, 'create', create)
     monkeypatch.setattr(model.client.aio.files, 'delete', delete)
