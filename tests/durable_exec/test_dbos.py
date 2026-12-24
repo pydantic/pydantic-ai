@@ -163,6 +163,7 @@ from dbos._error import (
     DBOSUnexpectedStepError,
     DBOSWorkflowCancelledError,
 )
+from dbos._serialization import DefaultSerializer, Serializer
 
 from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.durable_exec._toolset import unwrap_recorded_tool_call_result, wrap_tool_call_result
@@ -4909,6 +4910,127 @@ async def test_dbos_dynamic_tool_model_retry_crosses_step_without_engine_retries
     # The step recorded the `ModelRetry` as a value, so DBOS never re-ran it: exactly one
     # retry, driven by the model, not `max_attempts=3`.
     assert calls == 2
+
+
+class _CustomSerializer(Serializer):
+    """A serializer other than DBOS's default, pickling like it, as the default's stand-in for one that doesn't."""
+
+    def serialize(self, data: Any) -> str:
+        return DefaultSerializer().serialize(data)
+
+    def deserialize(self, serialized_data: str) -> Any:
+        return DefaultSerializer().deserialize(serialized_data)
+
+
+@pytest.mark.parametrize(
+    ('where', 'retries', 'serializer'),
+    [
+        pytest.param('step', False, 'default', id='no retries'),
+        pytest.param('step', True, 'default', id='retries used up'),
+        pytest.param('step', False, 'custom', id='custom serializer'),
+        pytest.param('child_workflow', False, 'default', id='child workflow'),
+    ],
+)
+async def test_dbos_tool_that_enqueues_then_raises_delivers_its_message_when_the_run_recovers(
+    dbos: DBOS, monkeypatch: pytest.MonkeyPatch, where: str, retries: bool, serializer: str
+) -> None:
+    """A step or child workflow that raised after its tool enqueued delivers the message, as a run without DBOS does.
+
+    Fixes #19681. A `DynamicToolset` tool runs in a step, and a tool with `child_workflow` metadata in a child workflow.
+
+    With retries, DBOS raises its own `DBOSMaxStepRetriesExceeded` once they're used up: only the last attempt's
+    message is delivered, as the earlier attempts' are dropped with them. DBOS's default serializer records the
+    step's error with what it carries, so a recovery delivers the message too. Another serializer, such as the
+    portable JSON one, records only the error's message, name, code and data, so the message is dropped on the
+    first run too, as a recovery couldn't deliver it.
+    Not a VCR test: it reads the history a `TestModel` run records, before and after a recovery.
+    """
+    if serializer == 'custom':
+        custom = _CustomSerializer()
+        monkeypatch.setattr(dbos, '_serializer', custom)
+        monkeypatch.setattr(dbos._sys_db, 'serializer', custom)  # pyright: ignore[reportPrivateUsage]
+    attempts = 0
+
+    async def look_up(ctx: RunContext[None]) -> str:
+        nonlocal attempts
+        attempts += 1
+        await ctx.emit(DBOSStepProgressEvent(label=f'attempt {attempts}'))
+        ctx.enqueue(f'Attempt {attempts} found the service down.')
+        raise RuntimeError('lookup failed')
+
+    async def recover(
+        ctx: RunContext[None],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: ValidatedToolArgs,
+        error: Exception,
+    ) -> str:
+        return f'Recovered from {type(error).__name__}.'
+
+    observed: list[str] = []
+
+    async def observe(ctx: RunContext[None], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        async for event in stream:
+            if isinstance(event, DBOSStepProgressEvent):
+                observed.append(event.label)
+
+    step_config = StepConfig(retries_allowed=True, max_attempts=2, interval_seconds=0.01) if retries else StepConfig()
+    toolset: AbstractToolset[None] = DynamicToolset(
+        lambda ctx: FunctionToolset([look_up]), id='enqueue_then_raise_dynamic'
+    )
+    if where == 'child_workflow':
+        toolset = FunctionToolset(
+            [Tool(look_up, metadata={'dbos': {'child_workflow': {}}})], id='enqueue_then_raise_child_workflow'
+        )
+    label = f'{where}_{"retries" if retries else "once"}_{serializer}'
+    agent = Agent(
+        TestModel(call_tools='all'),
+        name=f'enqueue_then_raise_{label}',
+        deps_type=type(None),
+        toolsets=[toolset],
+        capabilities=[
+            Hooks[None](tool_execute_error=recover),
+            ProcessEventStream(observe),
+            DBOSDurability(mcp_step_config=step_config),
+        ],
+    )
+    crash = threading.Event()
+    crash.set()
+    first_run: list[list[str]] = []
+
+    @DBOS.workflow(name=f'enqueue_then_raise_workflow_{label}')
+    async def run_workflow() -> list[str]:
+        result = await agent.run('Look it up')
+        contents = [
+            str(part.content)
+            for message in result.all_messages()
+            for part in message.parts
+            if isinstance(part, UserPromptPart | ToolReturnPart)
+        ]
+        if crash.is_set():
+            crash.clear()
+            first_run.append(contents)
+            raise _ProcessCrash
+        return contents
+
+    workflow_id = f'enqueue-then-raise-{uuid.uuid4()}'
+    with SetWorkflowID(workflow_id), pytest.raises(_ProcessCrash):
+        await run_workflow()
+    first_attempts = attempts
+    assert first_attempts == (2 if retries else 1)
+
+    # The recovery replays the failed step's recorded error without running the tool again.
+    observed.clear()
+    contents = await (await DBOS.resume_workflow_async(workflow_id)).get_result()
+    assert attempts == first_attempts
+    error_name = 'DBOSMaxStepRetriesExceeded' if retries else 'RuntimeError'
+    delivered = [f'Attempt {first_attempts} found the service down.'] if serializer == 'default' else []
+    assert contents == ['Look it up', f'Recovered from {error_name}.', *delivered]
+    # The first run delivered the same, so a recovery never delivers less than it did.
+    assert first_run == [contents]
+    # The recovered run emits the event the last attempt emitted, from the recorded error, as the body doesn't run.
+    assert observed == ([f'attempt {first_attempts}'] if serializer == 'default' else [])
 
 
 @pytest.mark.parametrize(

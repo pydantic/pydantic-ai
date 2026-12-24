@@ -605,7 +605,8 @@ handler after `InContextCompaction` for what it leaves to the next one, such as 
 `'context_overflow'`.
 
 The summary goes in a request-side `CompactionPart`, sent as historical context, and the quotes
-follow it as unverified data in `<compaction_quote>` tags. Under tool output the request no longer
+follow it as unverified data in `<compaction_quote>` tags. The part sets `own_model=True`, so its
+`source` records that the conversation's own model wrote it; its authority stays `'none'`. Under tool output the request no longer
 forces a tool call, which Anthropic counts as a cache miss on the history; native and prompted
 output are dropped. The compacted history is the standing system prompt, the `CompactionPart`,
 pinned parts and the turn being answered: the summary carries the first user message.
@@ -1217,9 +1218,16 @@ capabilities across compaction" below). `WarnOnCacheBusts` reports its cache dro
 
 The strategy marks its own summaries, and their write time, in the part's model-invisible
 `metadata`, so a `CompactionPart` your application wrote is left alone. A history from an older
-release whose opening request holds summaries as system prompt parts starting `Summary of previous
-conversation:` keeps them in the standing system prompt, which every request still sends, until a
-reset drops them; the next summary is written fresh, not as an update of them.
+release holds its summaries as system prompt parts starting `Summary of previous conversation:`,
+which a model wrote but which went out as the application's own words. Every compaction strategy
+in this package rewrites them before the first request of a run: the newest becomes today's summary
+`CompactionPart`, sent as data from the summarization model, in its request after that request's
+leading system prompts, and the older ones, which it folded in, are left out. The rewrite is stored,
+so it happens once, and the next summary extends it. That changes the bytes the history opens with,
+so the prompt cache is written again on that request. An agent with none of these strategies, or
+with only strategies lowered below `'operator'` (which can't add a `CompactionPart` their compaction
+didn't write), still sends such a summary as a system prompt; a system prompt your application wrote
+that happens to open with the same sentence is rewritten too.
 
 `summary_prompt` is the user-turn template and must contain a `{messages}` placeholder and no other
 replacement field (otherwise it raises `ValueError`). `instructions` sets the internal agent's static instructions, sent in the system

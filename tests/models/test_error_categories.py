@@ -8,7 +8,9 @@ Mock transports use `localhost` base URLs, which VCR ignores.
 
 from __future__ import annotations as _annotations
 
+import binascii
 import json
+import struct
 import sys
 from collections.abc import AsyncIterator, Callable
 from contextlib import nullcontext
@@ -217,6 +219,26 @@ def _bedrock_invoke_error(status_code: int, code: str, message: str) -> Handler:
         {'message': message},
         headers={'X-Amzn-ErrorType': f'{code}:http://internal.amazon.com/coral/com.amazon.bedrock/'},
     )
+
+
+def _bedrock_invoke_stream_exception(code: str, message: str) -> Handler:
+    """A Bedrock InvokeModel stream that fails with an AWS event stream `exception` message, as Bedrock documents one.
+
+    `AsyncAnthropicBedrock` raises it as a stream `error` event whose `type` is the code.
+    """
+    headers = b''
+    header_values = {':exception-type': code, ':content-type': 'application/json', ':message-type': 'exception'}
+    for name, value in header_values.items():
+        headers += struct.pack('>B', len(name)) + name.encode() + struct.pack('>BH', 7, len(value)) + value.encode()
+    payload = json.dumps({'message': message}).encode()
+    prelude = struct.pack('>II', 16 + len(headers) + len(payload), len(headers))
+    frame = prelude + struct.pack('>I', binascii.crc32(prelude)) + headers + payload
+    content = frame + struct.pack('>I', binascii.crc32(frame))
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, content=content, headers={'content-type': 'application/vnd.amazon.eventstream'})
+
+    return handler
 
 
 def _groq(handler: Handler) -> Model:
@@ -527,6 +549,28 @@ _DEEPLY_NESTED_RAW = '[' * 1_000 + ']' * 1_000
 def _openrouter_metadata_raw_error(raw: object, code: int | str = 400, **metadata: object) -> dict[str, object]:
     """An OpenRouter error that forwards the upstream provider's error in `metadata.raw`."""
     return {'error': {'code': code, 'message': 'Provider returned error', 'metadata': {'raw': raw, **metadata}}}
+
+
+_BEDROCK_STREAM_EXCEPTIONS: list[tuple[str, str, str, set[type[ModelAPIError]], int]] = [
+    ('rate-limit', 'throttlingException', 'Too many tokens, please wait.', {ModelHTTPError, ModelRateLimitError}, 429),
+    ('unavailable', 'serviceUnavailableException', 'Unavailable.', {ModelHTTPError, ModelUnavailableError}, 503),
+    ('internal', 'internalServerException', 'Internal server error.', {ModelHTTPError, ModelServerError}, 500),
+    ('validation', 'validationException', 'Malformed input request.', _REJECTED, 400),
+    ('context-window', 'validationException', 'Input is too long for requested model.', _CONTEXT_WINDOW, 400),
+    ('model-stream-error', 'modelStreamErrorException', 'Stream failed.', {ModelHTTPError, ModelServerError}, 424),
+    (
+        'model-timeout',
+        'modelTimeoutException',
+        'The model took too long.',
+        {ModelHTTPError, ModelConnectionError, ModelTimeoutError},
+        408,
+    ),
+]
+"""Each exception Bedrock documents inside an InvokeModel stream, with the error it raises on `AsyncAnthropicBedrock`.
+
+That's the status and category Bedrock documents for it, as `BedrockConverseModel` raises it (see
+`test_bedrock_error_category`), not a bare `ModelAPIError`.
+"""
 
 
 CASES = [
@@ -1129,6 +1173,17 @@ CASES = [
         handler=_bedrock_invoke_error(400, 'ValidationException', 'Malformed input request, please reformat.'),
         categories=_REJECTED,
         attrs={'status_code': 400, 'provider_error_code': 'ValidationException'},
+    ),
+    *(
+        Case(
+            id=f'anthropic-bedrock-stream-{case_id}',
+            model=_anthropic_bedrock,
+            handler=_bedrock_invoke_stream_exception(code, message),
+            categories=categories,
+            attrs={'status_code': status_code, 'in_stream': True, 'provider_error_code': code},
+            stream=True,
+        )
+        for case_id, code, message, categories, status_code in _BEDROCK_STREAM_EXCEPTIONS
     ),
     Case(
         id='anthropic-stream-overloaded',
