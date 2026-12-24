@@ -9,12 +9,19 @@ from pathlib import Path
 import pytest
 
 from pydantic_ai import Agent
-from pydantic_ai.messages import ModelMessage, ModelRequest, UserPromptPart
+from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai_harness.compaction import SlidingWindowCompaction
 from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStore
 from pydantic_ai_pax import Session
-from pydantic_ai_pax.runtime.session_notices import NEW_PROCESS_NOTICE, ModelSwitchPart, NewProcessPart, SessionNotices
+from pydantic_ai_pax.runtime.session_notices import (
+    MODEL,
+    NEW_PROCESS_NOTICE,
+    PROCESS,
+    ModelSwitchPart,
+    NewProcessPart,
+    SessionNotices,
+)
 
 A = 'anthropic:claude-opus-5-5'
 B = 'openai-codex:gpt-5.4'
@@ -134,6 +141,9 @@ async def test_compacting_between_turns_keeps_what_the_model_was_last_told(back:
     session.model = B
     await session.prompt('b')
     assert (await session.compact_history(capabilities=[SlidingWindowCompaction[None](keep_tokens=2)])).compactions
+    # Requests carry the marks; the response has them because the request marked with `B` was dropped.
+    assert isinstance(session.messages[-1], ModelResponse)
+    assert session.messages[-1].metadata == {MODEL: B, PROCESS: ''}
     if back:
         session.model = A
     await session.prompt('c')
