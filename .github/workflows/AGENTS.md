@@ -964,12 +964,12 @@ Give a new uv cache key only to an environment that no job caches yet. A job tha
 job's environment, or all but a few packages of it, restores that job's key with
 `save-cache: false`. Only the job whose environment holds the others' saves the shared key, because
 the first save fixes the key's contents. `test-all-extras` saves the `all-extras` key at each
-Python, about 3 GB each below Python 3.14, and `quality`, `workflow-checks`, `docs-only`,
+Python, and `quality`, `workflow-checks`, `docs-only`,
 `test-examples` and `test-harness-browser-use` restore it.
 
 setup-uv puts the runner's OS in the key, so a job that restores another job's key must run on that
 job's image: on another one it never finds the key and downloads the whole environment again. For
-`all-extras` that means torch's CUDA wheels, which outlast `test-examples`'s 10-minute limit.
+`all-extras`, that download can outlast `test-examples`'s 10-minute limit.
 `test_ci_matrix.py` checks that every job using the `all-extras` key shares `test-all-extras`'s
 `runs-on`, so moving `test-all-extras` to another image moves them all.
 

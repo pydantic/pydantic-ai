@@ -319,8 +319,8 @@ def test_ci_runs_on_the_merge_queue_without_cancelling_it():
 def test_jobs_sharing_the_all_extras_cache_run_on_the_image_that_saves_it():
     """setup-uv keys the cache by the runner's OS: a restoring job on another image misses it every time.
 
-    Then it downloads the whole environment, torch's CUDA wheels included, which outlasts `test-examples`'s
-    10-minute limit and, in a merge group, cancels the run.
+    Then it downloads the whole environment, which can outlast `test-examples`'s 10-minute limit and, in a
+    merge group, cancel the run.
     """
     jobs = {name: _mapping(job) for name, job in _mapping(_workflow()['jobs']).items()}
     sharing = {
