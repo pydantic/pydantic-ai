@@ -4852,6 +4852,30 @@ class TestCompactionSpan:
         assert 'summarizing_compaction' in agent_run_names(capfire)
         assert not [span['name'] for span in spans if 'the secret plan' in repr(span['attributes'])]
 
+    async def test_a_summary_s_usage_is_counted_once_across_chat_spans(self, capfire: CaptureLogfire) -> None:
+        """The `chat` spans add up to the run's usage, a summary's included, so a cost dashboard counts it once (#20069)."""
+        history: list[ModelMessage] = []
+        for i in range(5):
+            history += [_user(f'q{i}'), _assistant(f'a{i}')]
+        summarizer = FunctionModel(lambda _messages, _info: ModelResponse(parts=[TextPart(content='the summary')]))
+        agent = Agent(
+            TestModel(),
+            name='outer',
+            capabilities=[
+                CompactionThreshold(tokens=1),
+                SummarizingCompaction(summarizer, keep_messages=1),
+                Instrumentation(),
+            ],
+        )
+
+        result = await agent.run('next', message_history=history)
+
+        chat_spans = [s for s in capfire.exporter.exported_spans_as_dict() if s['name'].startswith('chat ')]
+        assert sum(s['attributes'].get('gen_ai.usage.input_tokens', 0) for s in chat_spans) == result.usage.input_tokens
+        assert (
+            sum(s['attributes'].get('gen_ai.usage.output_tokens', 0) for s in chat_spans) == result.usage.output_tokens
+        )
+
     async def test_span_emitted_when_a_threshold_compacts(self, capfire: CaptureLogfire) -> None:
 
         agent: Agent[None, str] = Agent(
