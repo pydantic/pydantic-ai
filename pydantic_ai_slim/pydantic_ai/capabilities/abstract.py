@@ -1052,8 +1052,8 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         names, descriptions and input schemas are stated in its block as data at that authority (see
         [definitions written below the operator](../toolsets.md#definition-authority)), so they also stay out of
         Code Mode's catalog. The gate tool is named for the capability's `id`, else its toolset's, else its class.
-        The tools it adds through `get_wrapper_toolset` are offered through the gate tool too. The ceiling doesn't
-        cover tool return values.
+        The tools it adds through `get_wrapper_toolset` are offered through the gate tool too; a tool the wrapper only
+        renamed keeps its own definition. The ceiling doesn't cover tool return values.
         To keep all of a capability's tools native, leave it at `'operator'`.
         On a container or wrapper, it lowers the whole subtree: each capability inside keeps the lower of its own
         authority and `authority`.

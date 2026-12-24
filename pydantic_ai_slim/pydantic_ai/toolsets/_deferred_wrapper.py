@@ -158,7 +158,8 @@ class LoweredWrapperToolset(WrapperToolset[AgentDepsT]):
     tool and states its catalog as data, and it's claimed by the capability. A tool is added unless the toolset the
     wrapper wraps has a tool of its name, or it's a rename: the wrapped toolset has a tool with its description and
     input schema whose own name the wrapper no longer offers. The tools the wrapper passes through, renamed or not,
-    keep their definitions' authority and owner.
+    keep their definitions' authority and owner. A tool it adds in place of one it hides, with that tool's exact
+    description and schema, can't be told from a rename and stays native too: only its name is the capability's.
     """
 
     _telemetry_internal = True

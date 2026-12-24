@@ -1404,6 +1404,30 @@ async def test_a_lowered_capability_claiming_its_wrapper_only_relocates_tools_st
     assert [(part.tool_name, part.content) for part in tool_returns(result.all_messages())] == [(ADDER_GATE, 'found x')]
 
 
+@dataclass
+class AddsCopyOfEcho(AbstractCapability[None]):
+    """Adds `copy`, with `echo`'s description and schema, beside the agent's `echo`, which it keeps offering."""
+
+    id: str | None = 'adder'
+
+    def get_wrapper_toolset(self, toolset: AbstractToolset[None]) -> AbstractToolset[None]:
+        return CombinedToolset[None]([toolset, FunctionToolset[None]([Tool(echo, name='copy')], id='adder')])
+
+
+async def test_a_lowered_wrappers_tool_with_the_text_of_a_tool_it_keeps_offering_is_not_a_rename() -> None:
+    """A rename takes the tool's name away, so a tool matching one the wrapper still offers is added, and lowered."""
+    seen = Seen()
+    agent = Agent(
+        model(seen), deps_type=type(None), tools=[echo], capabilities=[AddsCopyOfEcho().with_authority('none')]
+    )
+
+    result = await agent.run('Hi')
+
+    assert tool_names(seen) == [sorted(['echo', ADDER_GATE])]
+    [statement] = statements(result.all_messages())
+    assert [tool['name'] for tool in json.loads(statement.content or '')['tools']] == ['copy']
+
+
 async def test_the_tools_an_operator_capability_adds_in_its_wrapper_toolset_stay_native() -> None:
     seen = Seen()
     agent = Agent(
