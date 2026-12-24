@@ -5615,3 +5615,132 @@ class TestRunningCalls:
         assert delivered.tool_call_id == 'call_req'
         assert delivered.content == 'approved-value'
         assert calls.live() == ()
+
+
+
+def _parts(messages: Sequence[ModelMessage]) -> list[str]:
+    """Each part of a history as `<type>:<tool name or content>`, so a test can read its shape."""
+    return [
+        f'{type(part).__name__}:{part.tool_name if isinstance(part, ToolCallPart) else part.content}'
+        for message in messages
+        for part in message.parts
+        if isinstance(part, (ToolCallPart, ToolReturnPart, BackgroundToolResultPart, TextPart, UserPromptPart))
+    ]
+
+
+class TestAutoBackground:
+    """`auto_background_after` and `background_on_queued_work` move a running foreground call to the background."""
+
+    async def test_a_call_still_running_after_the_threshold_moves_to_the_background(self) -> None:
+        release = asyncio.Event()
+        requests = 0
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal requests
+            requests += 1
+            if requests == 1:
+                return ModelResponse(parts=[ToolCallPart('slow', {}, tool_call_id='call_slow')])
+            # The model is answered while the call still runs.
+            release.set()
+            return ModelResponse(parts=[TextPart(f'answer {requests}')])
+
+        agent = Agent(FunctionModel(model_fn), capabilities=[BackgroundTools(auto_background_after=0)])
+
+        @agent.tool_plain
+        async def slow() -> str:
+            await release.wait()
+            return 'slow-value'
+
+        result = await agent.run('go')
+
+        assert _parts(result.all_messages()) == snapshot(
+            [
+                'UserPromptPart:go',
+                'ToolCallPart:slow',
+                "ToolReturnPart:Tool 'slow' is running in background (task call_slow). This call is pending. "
+                "Do not repeat or poll it; its result will arrive automatically. "
+                "Continue independent work, or end your response.",
+                'TextPart:answer 2',
+                'BackgroundToolResultPart:slow-value',
+                'TextPart:answer 3',
+            ]
+        )
+        [delivered] = _results(result.all_messages())
+        assert delivered.content == 'slow-value'
+
+    async def test_a_tool_marked_foreground_is_never_moved(self) -> None:
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+                return ModelResponse(parts=[TextPart('done')])
+            return ModelResponse(parts=[ToolCallPart('pinned', {}, tool_call_id='call_pinned')])
+
+        agent = Agent(FunctionModel(model_fn), capabilities=[BackgroundTools(auto_background_after=0)])
+
+        @agent.tool_plain(metadata={'background': False})
+        async def pinned() -> str:
+            await asyncio.sleep(0)
+            return 'pinned-value'
+
+        result = await agent.run('go')
+
+        assert _parts(result.all_messages()) == snapshot(
+            ['UserPromptPart:go', 'ToolCallPart:pinned', 'ToolReturnPart:pinned-value', 'TextPart:done']
+        )
+        assert _results(result.all_messages()) == []
+
+    async def test_queued_content_moves_a_running_call_to_the_background(self) -> None:
+        release = asyncio.Event()
+        requests = 0
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal requests
+            requests += 1
+            if requests == 1:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart('wait_for_build', {}, tool_call_id='call_wait'),
+                        ToolCallPart('notify', {}, tool_call_id='call_notify'),
+                    ]
+                )
+            release.set()
+            return ModelResponse(parts=[TextPart(f'answer {requests}')])
+
+        agent = Agent(FunctionModel(model_fn), capabilities=[BackgroundTools(background_on_queued_work=True)])
+
+        @agent.tool_plain
+        async def wait_for_build() -> str:
+            await release.wait()
+            return 'build-value'
+
+        @agent.tool
+        async def notify(ctx: RunContext[None]) -> str:
+            ctx.enqueue('The user asked a question.')
+            return 'notified'
+
+        result = await agent.run('go')
+
+        # The queued content reaches the model while the build still runs, and the build's result arrives after.
+        assert _parts(result.all_messages()) == snapshot(
+            [
+                'UserPromptPart:go',
+                'ToolCallPart:wait_for_build',
+                'ToolCallPart:notify',
+                "ToolReturnPart:Tool 'wait_for_build' is running in background (task call_wait). This call is pending. "
+                "Do not repeat or poll it; its result will arrive automatically. "
+                "Continue independent work, or end your response.",
+                'ToolReturnPart:notified',
+                'UserPromptPart:The user asked a question.',
+                'TextPart:answer 2',
+                'BackgroundToolResultPart:build-value',
+                'TextPart:answer 3',
+            ]
+        )
+
+    def test_combined_instances_take_the_earliest_threshold(self) -> None:
+        combined = BackgroundTools.combine(
+            [BackgroundTools(auto_background_after=30), BackgroundTools(auto_background_after=5, tools=[])]
+        )
+
+        assert isinstance(combined, BackgroundTools)
+        assert combined.auto_background_after == 5
+        assert combined.background_on_queued_work is False

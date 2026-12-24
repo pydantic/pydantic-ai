@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import warnings
-from collections.abc import Awaitable, Callable, Coroutine, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Iterator, Sequence
+from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -15,6 +16,7 @@ import anyio.lowlevel
 import pydantic_core
 from pydantic import ValidationError
 
+from pydantic_ai._enqueue import PendingMessageQueue
 from pydantic_ai._instrumentation import exception_type_name, record_exception, set_error_status
 from pydantic_ai._usage_attribution import record_tool_call
 from pydantic_ai._utils import ScopedTask, cancel_and_drain, in_cancelled_anyio_scope
@@ -821,6 +823,24 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
     calls: RunningCalls | None = field(default=None, kw_only=True)
     """Optional handle for inspecting foreground calls and moving one to the background mid-execution."""
 
+    auto_background_after: float | None = field(default=None, kw_only=True)
+    """Move a foreground call still running after this many seconds to the background, without restarting it.
+
+    The model gets the same started message as for a call that ran in the background from the start, and the
+    result when the call finishes. Applies to every call that can move to the background mid-execution (not
+    output tools, sequential tools or runs, realtime sessions, durable runs, or calls code mode's `run_code` makes),
+    except tools with `metadata={'background': False}`. Off by default.
+    """
+
+    background_on_queued_work: bool = field(default=False, kw_only=True)
+    """Move a running foreground call to the background as soon as content is queued for the run.
+
+    Queued content, such as a user message sent while the call runs or what `ctx.enqueue()` added, is only
+    delivered at the next model request, which waits for the call. Moving the call to the background lets the
+    model address that content while the call keeps running. Applies to the same calls as
+    `auto_background_after`. Off by default.
+    """
+
     id: str | None = 'background_tools'
 
     @classmethod
@@ -829,12 +849,22 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
         tools: ToolSelector[AgentDepsT] = _marked_or_long_running,
         *,
         model_facing: bool = True,
+        auto_background_after: float | None = None,
+        background_on_queued_work: bool = False,
         id: str | None = 'background_tools',
         description: str | None = None,
         defer_loading: bool = False,
     ) -> BackgroundTools[AgentDepsT]:
         """Build from an agent spec, where `calls` stays unset."""
-        return cls(tools=tools, model_facing=model_facing, id=id, description=description, defer_loading=defer_loading)
+        return cls(
+            tools=tools,
+            model_facing=model_facing,
+            auto_background_after=auto_background_after,
+            background_on_queued_work=background_on_queued_work,
+            id=id,
+            description=description,
+            defer_loading=defer_loading,
+        )
 
     @classmethod
     def combine(cls, capabilities: Sequence[AbstractCapability[AgentDepsT]]) -> AbstractCapability[AgentDepsT]:
@@ -847,6 +877,11 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
             assert isinstance(capability, cls)
             typed.append(capability)
         model_facing = any(capability.model_facing for capability in typed)
+        # The earliest threshold wins, so no instance's calls wait longer than it asked for.
+        auto_background_after = min(
+            (c.auto_background_after for c in typed if c.auto_background_after is not None), default=None
+        )
+        background_on_queued_work = any(capability.background_on_queued_work for capability in typed)
 
         async def matches_any(ctx: RunContext[AgentDepsT], tool_def: ToolDefinition) -> bool:
             for capability in typed:
@@ -854,7 +889,13 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
                     return True
             return False
 
-        return replace(merged, tools=matches_any, model_facing=model_facing)
+        return replace(
+            merged,
+            tools=matches_any,
+            model_facing=model_facing,
+            auto_background_after=auto_background_after,
+            background_on_queued_work=background_on_queued_work,
+        )
 
     _receipts: set[str] = field(default_factory=set[str], init=False, repr=False, compare=False)
     """Tools whose started message core counted as a success since the last node boundary."""
@@ -899,6 +940,8 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
     """Whether a call has failed with an error that ends the run, which the registry raises after the step."""
     _warned_foreground: bool = field(default=False, init=False, repr=False, compare=False)
     """Whether this run has warned that its tools run in the foreground, because it can't run them in the background."""
+    _auto_calls: RunningCalls = field(default_factory=RunningCalls, init=False, repr=False, compare=False)
+    """Tracks foreground calls for `auto_background_after` and `background_on_queued_work` when `calls` is unset."""
 
     def get_instructions(self) -> Callable[[RunContext[AgentDepsT]], str | None] | None:
         return _instructions if self.model_facing else None
@@ -1033,9 +1076,11 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
         mode = await self._prepared_mode(ctx, tool_def)
         # The flag was removed before validation, so it is read from the call as the model sent it.
         if mode is None or (mode == 'optional' and call.args_as_dict().get(_RUN_IN_BACKGROUND) is not True):
-            if self.calls is not None and self._can_background_live(ctx, tool_def):
-                entry = _track_call(self.calls, ctx.run_id, ctx.conversation_id, call, handler, args)
-                return await self._run_with_background_handle(ctx, call, args, handler, entry)
+            auto = self._auto_backgrounds(tool_def)
+            handle = self.calls if self.calls is not None else self._auto_calls if auto else None
+            if handle is not None and self._can_background_live(ctx, tool_def):
+                entry = _track_call(handle, ctx.run_id, ctx.conversation_id, call, handler, args)
+                return await self._run_with_background_handle(ctx, call, args, handler, entry, handle, auto=auto)
             return await handler(args)
 
         return self._start_background(ctx, call, args, handler)
@@ -1047,14 +1092,16 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
         args: dict[str, Any],
         handler: WrapToolExecuteHandler,
         entry: _TrackedCall,
+        calls: RunningCalls,
+        *,
+        auto: bool,
     ) -> Any:
-        calls = self.calls
-        assert calls is not None
         scoped = entry.scoped
         request_task = asyncio.create_task(entry.request.wait())
         adopted = False
         try:
-            await asyncio.wait((scoped.task, request_task), return_when=asyncio.FIRST_COMPLETED)
+            with self._moving_automatically(ctx, entry, enabled=auto):
+                await asyncio.wait((scoped.task, request_task), return_when=asyncio.FIRST_COMPLETED)
             if entry.backgrounded:
                 receipt = self._start_background(ctx, call, args, handler, adopted=entry)
                 adopted = True
@@ -1070,6 +1117,43 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
                         await scoped.wait()
                     else:
                         await cancel_and_drain(scoped.task)
+
+    def _auto_backgrounds(self, tool_def: ToolDefinition) -> bool:
+        """Whether a foreground call of `tool_def` moves to the background on its own, by time or queued content."""
+        enabled = self.auto_background_after is not None or self.background_on_queued_work
+        return enabled and (tool_def.metadata or {}).get('background') is not False
+
+    @contextmanager
+    def _moving_automatically(
+        self, ctx: RunContext[AgentDepsT], entry: _TrackedCall, *, enabled: bool
+    ) -> Iterator[None]:
+        """Request that `entry` move to the background once it has run too long or content is queued, while open."""
+        if not enabled:
+            yield
+            return
+        loop = asyncio.get_running_loop()
+
+        def move() -> None:
+            # Like `RunningCalls.background`, without waiting for the call to be marked ready: core has already run
+            # its approval checks and `before_tool_execute` hooks when `wrap_tool_execute` tracks it.
+            if not entry.backgrounded and not entry.scoped.task.done():
+                entry.backgrounded = True
+                entry.request.set()
+
+        timer = None if self.auto_background_after is None else loop.call_later(self.auto_background_after, move)
+        try:
+            with ExitStack() as stack:
+                queue = ctx.pending_messages
+                if self.background_on_queued_work and isinstance(queue, PendingMessageQueue):
+                    if queue:
+                        move()
+                    else:
+                        # `enqueue` may be called from another thread.
+                        stack.enter_context(queue.watch_append(lambda: loop.call_soon_threadsafe(move)))
+                yield
+        finally:
+            if timer is not None:
+                timer.cancel()
 
     def _start_background(
         self,
@@ -1157,8 +1241,7 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
             ctx.usage.tool_calls -= 1
             del self._dispatched[work_id]
         if (adopted := self._adopted.pop(work_id, None)) is not None and not adopted.scoped.task.done():
-            if self.calls is not None:  # pragma: no branch
-                _untrack_call(self.calls, adopted)
+            _untrack_call(self.calls if self.calls is not None else self._auto_calls, adopted)
             adopted.scoped.task.cancel()
             self._cancelled_adopted.append(adopted.scoped.task)
 
