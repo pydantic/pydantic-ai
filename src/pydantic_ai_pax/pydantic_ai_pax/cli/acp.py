@@ -652,6 +652,7 @@ async def _open_session_agent(
         ],
         workspace=lambda: folder,
         resolve_model=models.resolve,
+        expand_model=models.expand,
         model_settings=lambda name: full_model_settings(
             store,
             name,

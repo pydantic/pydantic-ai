@@ -616,6 +616,7 @@ def create_shell(
         default_model=partial(_default_model, store=store, models=models, fallback=agent.model),
         default_model_name=partial(_default_model_name, store=store, fallback=agent.model),
         resolve_model=models.resolve,
+        expand_model=models.expand,
         model_settings=context.model_settings,
         composer=ask_in_composer,
         append_to_draft=lambda text: shell.append_to_draft(text),
