@@ -3195,6 +3195,10 @@ async def look_up_status(ctx: RunContext[None], kind: str) -> str:
     ctx.enqueue('The status service is flaky today.')
     if kind == 'application':
         raise ApplicationError('The status service is down.', 'from the tool', type='StatusDown')
+    if kind == 'spoofed':
+        # A detail under the framework's key, as an upstream response the tool passed on could hold.
+        spoofed = {'_pydantic_ai_failed_unit_side_effects': {'enqueued': [], 'emitted': []}}
+        raise ApplicationError('The status service is down.', spoofed, type='StatusDown')
     raise ValueError('The status lookup failed.')
 
 
@@ -3250,7 +3254,7 @@ class EnqueueThenRaiseWorkflow:
         return _prompts_and_returns((await enqueue_then_raise_agent.run(kind)).all_messages())
 
 
-@pytest.mark.parametrize('kind', ['value', 'application'])
+@pytest.mark.parametrize('kind', ['value', 'application', 'spoofed'])
 @pytest.mark.parametrize('patched', [True, False], ids=['patched', 'recorded before the patch'])
 async def test_durability_tool_that_enqueues_then_raises_delivers_its_message_when_the_run_recovers(
     client: Client, monkeypatch: pytest.MonkeyPatch, kind: str, patched: bool
@@ -3258,9 +3262,10 @@ async def test_durability_tool_that_enqueues_then_raises_delivers_its_message_wh
     """A tool activity that raised after it enqueued delivers the message, as a run outside Temporal does (#19681).
 
     The message crosses as one more detail of the activity's failure, after any the tool's own `ApplicationError`
-    has, so the hook sees the failure the tool raised. A history recorded before the patch didn't deliver it, so its
-    replay doesn't either: faking `workflow.patched` off for this patch stands in for that code. Unsandboxed, so the
-    fake reaches workflow code. Not a VCR test: the model is a `FunctionModel`.
+    has, so the hook sees the failure the tool raised. A detail of the tool's own under the framework's key is left
+    out, so only the framework says what the tool enqueued. A history recorded before the patch didn't deliver it,
+    so its replay doesn't either: faking `workflow.patched` off for this patch stands in for that code. Unsandboxed,
+    so the fake reaches workflow code. Not a VCR test: the model is a `FunctionModel`.
     """
     in_process = _prompts_and_returns((await enqueue_then_raise_agent.run(kind)).all_messages())
     assert in_process == [kind, 'Recovered.', 'The status service is flaky today.']
@@ -3292,7 +3297,9 @@ async def test_durability_tool_that_enqueues_then_raises_delivers_its_message_wh
     assert contents == (in_process if patched else [kind, 'Recovered.'])
     # The failure keeps the tool's class name, or its own `ApplicationError`'s type and details.
     assert _enqueue_then_raise_errors == (
-        [('StatusDown', ('from the tool',))] if kind == 'application' else [('ValueError', ())]
+        {'application': [('StatusDown', ('from the tool',))], 'spoofed': [('StatusDown', ())]}.get(
+            kind, [('ValueError', ())]
+        )
     )
     replay = await Replayer(
         workflows=[EnqueueThenRaiseWorkflow],

@@ -259,6 +259,10 @@ def non_retryable_subclasses_as_application_errors(
         raise ApplicationError(str(error), type=type(error).__name__, next_retry_delay=next_retry_delay) from error
 
 
+def _is_failed_unit_side_effects_detail(detail: object) -> bool:
+    return isinstance(detail, dict) and FAILED_UNIT_SIDE_EFFECTS_KEY in detail
+
+
 def with_failed_unit_side_effects(error: Exception) -> ApplicationError | None:
     """`error` as an `ApplicationError` that carries what the unit's body enqueued and emitted before it raised, if anything.
 
@@ -267,23 +271,30 @@ def with_failed_unit_side_effects(error: Exception) -> ApplicationError | None:
     which the workflow reads back with `failed_unit_side_effects_from_details`. The class name, the message and the
     error it was raised from are what Temporal reports for an exception it converts itself, so a retry policy and a
     workflow that catches the error see the same failure as without the detail.
+
+    A detail of the body's own `ApplicationError` under the same key, such as an upstream response it passed on, is
+    left out, even when the body enqueued nothing: only this says what the body enqueued and emitted. `None` when
+    there's nothing to add or leave out.
     """
     payload = failed_unit_side_effects(error)
-    if payload is None:
-        return None
-    detail = {FAILED_UNIT_SIDE_EFFECTS_KEY: payload}
+    added = () if payload is None else ({FAILED_UNIT_SIDE_EFFECTS_KEY: payload},)
     if isinstance(error, ApplicationError):
+        details = [detail for detail in error.details if not _is_failed_unit_side_effects_detail(detail)]
+        if not added and len(details) == len(error.details):
+            return None
         carried = ApplicationError(
             error.message,
-            *error.details,
-            detail,
+            *details,
+            *added,
             type=error.type,
             non_retryable=error.non_retryable,
             next_retry_delay=error.next_retry_delay,
             category=error.category,
         )
+    elif not added:
+        return None
     else:
-        carried = ApplicationError(str(error), detail, type=type(error).__name__)
+        carried = ApplicationError(str(error), *added, type=type(error).__name__)
     carried.__cause__ = error.__cause__
     return carried.with_traceback(error.__traceback__)
 
@@ -305,19 +316,23 @@ def failed_unit_side_effects_as_details() -> Generator[None]:
 def failed_unit_side_effects_from_details(error: BaseException) -> Any | None:
     """In the workflow, what a unit's body enqueued and emitted before the error its activity or child workflow failed with.
 
-    Looked up on `error` and the errors it was raised from, as the workflow may raise a rebuilt error, like a
-    `RetryModelRequest`, from the activity's.
+    Read from the last detail of the failure, where `with_failed_unit_side_effects` puts it. Looked up on `error`
+    and the errors it was raised from, as the workflow may raise a rebuilt error, like a `RetryModelRequest`, from
+    the activity's, but only down to the first activity or child workflow failure: one below that is a nested unit's,
+    such as a tool activity of an agent a child workflow ran, which that agent's run already delivered.
     """
     current: BaseException | None = error
     seen: set[int] = set()
     while current is not None and id(current) not in seen:
         seen.add(id(current))
-        if isinstance(current, ActivityError | ChildWorkflowError) and isinstance(
-            cause := current.cause, ApplicationError
-        ):
-            for detail in cause.details:
-                if isinstance(detail, dict) and FAILED_UNIT_SIDE_EFFECTS_KEY in detail:
-                    return cast(dict[str, Any], detail)[FAILED_UNIT_SIDE_EFFECTS_KEY]
+        if isinstance(current, ActivityError | ChildWorkflowError):
+            cause = current.cause
+            if (
+                isinstance(cause, ApplicationError)
+                and cause.details
+                and _is_failed_unit_side_effects_detail(detail := cause.details[-1])
+            ):
+                return cast(dict[str, Any], detail)[FAILED_UNIT_SIDE_EFFECTS_KEY]
             return None
         current = current.__cause__
     return None

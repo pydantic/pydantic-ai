@@ -764,8 +764,11 @@ def failed_unit_side_effects(error: BaseException, *, take: bool = True) -> Any 
 
 
 def load_failed_unit_side_effects(payload: Any) -> UnitSideEffects:
-    """The side effects a `failed_unit_side_effects` payload holds."""
-    return JSON_CODEC.load(UnitSideEffects, payload)
+    """The messages and events a `failed_unit_side_effects` payload holds.
+
+    Never capability state: a failed body's changes to it are dropped (see `carrying_unit_side_effects`).
+    """
+    return replace(JSON_CODEC.load(UnitSideEffects, payload), capability_state={})
 
 
 async def record_tool_call_result(coro: Awaitable[Any]) -> CallToolResult:

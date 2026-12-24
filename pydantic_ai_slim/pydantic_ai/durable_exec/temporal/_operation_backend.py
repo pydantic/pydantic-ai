@@ -366,7 +366,8 @@ class TemporalOperationBackend(RegisteredOperationBackend[TemporalOperationConfi
                     result = cast(Awaitable[CallToolResult], operation.handler(semantic_params))
                     return cast(ResultT, await record_child_workflow_usage(call.ctx, result))
                 except TemporalError as e:
-                    # A tool's own `ApplicationError` carries what it enqueued and emitted as one more detail.
+                    # A tool's own `ApplicationError` carries what it enqueued and emitted as one more detail, and
+                    # loses a detail of its own under that key (see `with_failed_unit_side_effects`).
                     if isinstance(e, ApplicationError) and (carried := with_failed_unit_side_effects(e)) is not None:
                         raise carried from e.__cause__
                     raise
