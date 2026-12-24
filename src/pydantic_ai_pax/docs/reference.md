@@ -658,11 +658,11 @@ there, never in the runs above nor through `/trust`, and the notice says so. To 
 example by sourcing the `.env` in your shell's startup file.
 
 The trust decision, and where Pax keeps its settings and state, are read before the `.env` loads. A
-`.env` never moves Pax's own folders, picks its browser, sets its telemetry endpoint or picks the port and token
-of the web UI `/update` serves again: values it sets for `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `HOME`,
-`USERPROFILE`, `HOMEDRIVE`, `HOMEPATH`, `CHROME_PATH`, `LOGFIRE_BASE_URL`, `PAX_RELAUNCH_WEB`,
-`CLAI_RELAUNCH_WEB` and every variable starting with `LOGFIRE_TOKEN` or `OTEL_EXPORTER_` (such as `LOGFIRE_TOKEN`
-and `OTEL_EXPORTER_OTLP_ENDPOINT`) are ignored, with a notice on stderr. Set them in your environment instead. `PAX_NO_SPLASH` is read before the `.env` loads, too.
+`.env` never moves Pax's own folders, picks its browser, sets its telemetry endpoint or sets what `/update`
+hands to the build it starts, such as the port and token of the web UI it serves again: values it sets for
+`XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `HOME`, `USERPROFILE`, `HOMEDRIVE`, `HOMEPATH`, `CHROME_PATH`,
+`LOGFIRE_BASE_URL` and every variable starting with `LOGFIRE_TOKEN`, `OTEL_EXPORTER_`, `PAX_RELAUNCH_` or
+`CLAI_RELAUNCH_` (such as `LOGFIRE_TOKEN`, `OTEL_EXPORTER_OTLP_ENDPOINT` and `PAX_RELAUNCH_WEB`) are ignored, with a notice on stderr. Set them in your environment instead. `PAX_NO_SPLASH` is read before the `.env` loads, too.
 
 Existing environment variables take precedence, including empty values, and
 `PYTHON_DOTENV_DISABLED=1` skips `.env` files entirely. Keep `.env` files containing credentials out

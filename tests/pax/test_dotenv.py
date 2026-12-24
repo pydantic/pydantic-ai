@@ -146,8 +146,19 @@ def test_real_environment_can_still_move_pax_folders(tmp_path: Path, monkeypatch
     [
         ('CHROME_PATH', 'a `.env` cannot pick the browser Pax launches'),
         ('LOGFIRE_BASE_URL', 'a `.env` cannot pick where Pax sends telemetry'),
-        ('PAX_RELAUNCH_WEB', 'a `.env` cannot pick the port and token Pax serves the web UI on'),
-        ('CLAI_RELAUNCH_WEB', 'a `.env` cannot pick the port and token Pax serves the web UI on'),
+        *(
+            (name, 'a `.env` cannot set what `/update` hands to the new build')
+            for name in (
+                'PAX_RELAUNCH_WEB',
+                'CLAI_RELAUNCH_WEB',
+                'PAX_RELAUNCH_WORKSPACE',
+                'CLAI_RELAUNCH_WORKTREE',
+                'PAX_RELAUNCH_ONLY',
+                'PAX_RELAUNCH_LAUNCH_FOLDER',
+                'PAX_RELAUNCH_DATABASE_AS_TYPED',
+                'PAX_RELAUNCH_ADDED_LATER',
+            )
+        ),
     ],
 )
 def test_dotenv_cannot_set_browser_telemetry_or_web_handoff(
@@ -414,18 +425,31 @@ def test_trusted_local_workspace_dotenv_loads_at_startup(
 
 
 @pytest.mark.parametrize('argv', [(), ('-p', 'hello'), ('--web',)], ids=['pax', 'prompt', 'web'])
-def test_a_trusted_dotenv_leaves_no_web_ui_for_update_to_hand_over(
+def test_a_trusted_dotenv_leaves_nothing_for_update_to_hand_over(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], argv: tuple[str, ...]
 ) -> None:
-    """`/update` would hand a `PAX_RELAUNCH_WEB` the `.env` set to the new build, which serves on it (#19182)."""
+    """`/update` would hand what the `.env` set to the new build, which serves the web UI or moves there (#19182).
+
+    The startup reads most of these before the `.env` loads, so a value it set would stay in the environment.
+    """
+    handoff = {
+        'PAX_RELAUNCH_WEB': f'4321 {"t" * 43}',
+        'CLAI_RELAUNCH_WORKSPACE': str(tmp_path),
+        'PAX_RELAUNCH_WORKTREE': str(tmp_path),
+        'PAX_RELAUNCH_LAUNCH_FOLDER': str(tmp_path),
+        'PAX_RELAUNCH_DATABASE_AS_TYPED': '[]',
+    }
+    for name in handoff:
+        monkeypatch.delenv(name, raising=False)
     project = tmp_path / 'project'
     project.mkdir()
-    (project / '.env').write_text(f'CLAI_DOTENV_TEST=from dotenv\nPAX_RELAUNCH_WEB=4321 {"t" * 43}\n')
+    lines = ''.join(f'{name}={value}\n' for name, value in handoff.items())
+    (project / '.env').write_text(f'CLAI_DOTENV_TEST=from dotenv\n{lines}')
     database = tmp_path / 'config.db'
     SettingsStore(database).set_workspace_trust(trust_scope(project).key, trusted=True)
     assert launch(monkeypatch, project, database, *argv) == ['from dotenv']
-    assert 'PAX_RELAUNCH_WEB' not in os.environ
-    assert 'Ignoring PAX_RELAUNCH_WEB in the `.env`' in capsys.readouterr().err
+    assert not set(handoff) & set(os.environ)
+    assert f'Ignoring {", ".join(sorted(handoff))} in the `.env`' in capsys.readouterr().err
 
 
 @pytest.mark.parametrize('argv', [(), ('-p', 'hello'), ('--web',)], ids=['pax', 'prompt', 'web'])
