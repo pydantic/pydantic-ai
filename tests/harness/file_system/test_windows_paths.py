@@ -160,6 +160,9 @@ class TestFileSystemOnWindows:
             '[1 matching line in 1 file]\nsrc/app.py:4:def main():\n'
             "[files over 1 MiB aren't searched on this workspace and aren't named]"
         )
+        # A search without matches still says so before the caveat.
+        search = await call_tool([tools], 'search_files', {'pattern': 'absent'}, workspace=DriveBackend(drive))
+        assert search == "No matches found.\n[files over 1 MiB aren't searched on this workspace and aren't named]"
         # A file named outright is checked by its size, and named.
         search = await call_tool(
             [tools], 'search_files', {'pattern': 'def main', 'path': 'src\\large.py'}, workspace=DriveBackend(drive)

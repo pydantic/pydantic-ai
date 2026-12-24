@@ -1773,6 +1773,7 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
             # Neither `rg --max-filesize` nor the POSIX search skips a file named outright, so it is skipped here.
             return await self._search_named_file_over_limit(scope, ctx, resolved, pattern, include_glob, prefix)
         size_notes: list[str] = []
+        caveats: list[str] = []
         try:
             if scope.bounds.lacks_ripgrep:
                 raise RipgrepNotFoundError
@@ -1806,7 +1807,7 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
                     ),
                     prepare=prepare,
                 )
-                size_notes = await self._ripgrep_too_large_notes(
+                size_notes, caveats = await self._ripgrep_too_large_notes(
                     scope,
                     entry,
                     cwd,
@@ -1846,7 +1847,9 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         results = await self._finish_content_search(
             scope, ctx, resolved, pattern, hits, capped=capped, unit='lines or search output byte limit'
         )
-        return self._with_unreadable(scope, cwd, [*results, *size_notes] or ['No matches found.'], unreadable)
+        # A caveat states the limit rather than a result, so a search without matches still says so.
+        lines = [*([*results, *size_notes] or ['No matches found.']), *caveats]
+        return self._with_unreadable(scope, cwd, lines, unreadable)
 
     async def _ripgrep_targets(
         self,
@@ -1904,14 +1907,17 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         fnmatch_only: bool,
         hidden_flag: list[str],
         include_hidden: bool,
-    ) -> list[str]:
-        """The note naming the files an `rg` search left out for being over the size limit, if it left any out."""
+    ) -> tuple[list[str], list[str]]:
+        """The note naming the files an `rg` search left out for being over the size limit, if it left any out.
+
+        And, where they can't be named, a caveat stating the limit instead.
+        """
         if not entry.is_dir:  # A file named outright that is over the limit is not searched at all.
-            return []
+            return [], []
         if scope.workspace.platform == 'windows':
             # Without a shell, the files' sizes cannot be checked in the workspace, so the files are not named.
             limit = f'{_MAX_SEARCH_FILE_BYTES / (1 << 20):g} MiB'
-            return [f"[files over {limit} aren't searched on this workspace and aren't named]"]
+            return [], [f"[files over {limit} aren't searched on this workspace and aren't named]"]
         records, incomplete = await ripgrep_files_over(
             scope.workspace,
             _search_files_filters(include_glob, prefix=prefix, fnmatch_only=fnmatch_only, hidden_flag=hidden_flag),
@@ -1920,7 +1926,7 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
             max_bytes=_MAX_SEARCH_FILE_BYTES,
             limit=_MAX_SKIPPED_LISTED,
         )
-        return await self._too_large_notes(
+        notes = await self._too_large_notes(
             scope,
             cwd,
             records,
@@ -1930,6 +1936,7 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
             prefix=prefix,
             include_hidden=include_hidden or bool(hidden_flag),
         )
+        return notes, []
 
     async def _posix_too_large_notes(
         self,
