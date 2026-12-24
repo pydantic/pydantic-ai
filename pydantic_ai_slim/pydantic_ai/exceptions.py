@@ -313,8 +313,7 @@ class SkipToolValidation(Exception):
 class SkipToolExecution(Exception):
     """Exception to raise in before/wrap tool execute hooks to skip execution.
 
-    The provided result will be used as the tool result. A tool that calls another tool can also raise it with
-    [`ToolDenied`][pydantic_ai.tools.ToolDenied], when that call is denied, to deny its own.
+    The provided result will be used as the tool result.
     """
 
     result: Any

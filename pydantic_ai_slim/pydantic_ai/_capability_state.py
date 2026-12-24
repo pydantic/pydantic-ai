@@ -597,7 +597,8 @@ class CapabilityStateValues:
         try:
             yield
         except (*TOOL_CALL_OUTCOMES, SkipToolExecution):
-            # A tool that calls another ends with `SkipToolExecution` when that call is denied.
+            # Internal: a gate tool, `ToolBridge`'s `tool_call` and `message_task` raise `SkipToolExecution` when the
+            # call they dispatch is denied. They run outside durable units, which can't record it.
             _TOOL_CALL_SCOPE.set(previous)
             scope.closed = True
             self._merge_copies(copies)
