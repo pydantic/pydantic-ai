@@ -1920,7 +1920,37 @@ async def test_replay_patch_asked_concurrently_records_one_marker(absurd: AsyncA
     ]
 
 
-async def test_replay_patch_answer_lets_the_attempt_go(absurd: AsyncAbsurd) -> None:
+def _who_holds(obj: object) -> str:  # pragma: no cover
+    """Diagnostic for #19288: what keeps `obj` alive, as chains of referrers by type, up to three levels deep."""
+    import inspect
+    import sys
+
+    own = sys._getframe()  # pyright: ignore[reportPrivateUsage]
+    skipped: set[int] = {id(own)}
+    lines: list[str] = []
+
+    def describe(ref: object) -> str:
+        if inspect.isframe(ref):
+            return f'frame {ref.f_code.co_qualname} ({ref.f_code.co_filename}:{ref.f_lineno})'
+        return f'{type(ref).__qualname__}: {repr(ref)[:160]}'
+
+    def walk(target: object, depth: int, indent: str) -> None:
+        referrers = gc.get_referrers(target)
+        skipped.add(id(referrers))
+        for ref in referrers:
+            if id(ref) in skipped or (inspect.isframe(ref) and ref.f_code.co_name in {'walk', '_who_holds'}):
+                continue
+            lines.append(f'{indent}{describe(ref)}')
+            if depth > 1:
+                skipped.add(id(ref))
+                walk(ref, depth - 1, indent + '  ')
+
+    walk(obj, 3, '')
+    return "The attempt's task context is still alive, held by:\n" + '\n'.join(lines)
+
+
+@pytest.mark.parametrize('repeat', range(400))
+async def test_replay_patch_answer_lets_the_attempt_go(absurd: AsyncAbsurd, repeat: int) -> None:
     """Once recorded, the answer replaces the recording, which would keep the attempt's task context alive."""
     answers: list[bool] = []
     agent = _replay_patch_agent(_AsksReplayPatch(answers=answers))
@@ -1934,7 +1964,8 @@ async def test_replay_patch_answer_lets_the_attempt_go(absurd: AsyncAbsurd) -> N
     await asyncio.sleep(0)
     gc.collect()
     assert answers == [True]
-    assert attempt() is None
+    if (held := attempt()) is not None:  # pragma: no cover
+        pytest.fail(_who_holds(held))
 
 
 async def test_replay_patch_recording_that_failed_fails_the_attempt(
