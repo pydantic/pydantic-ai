@@ -2066,9 +2066,10 @@ class SqliteStepStore:
 
     def _sync_compact_snapshot_deltas(self) -> int:
         compacted = 0
-        run_id = ''
+        # `None` until the first run is found, so a run whose ID is empty isn't skipped.
+        run_id: str | None = None
         next_sql = (
-            'SELECT run_id FROM snapshots s WHERE run_id > ? AND base_seq IS NULL '
+            'SELECT run_id FROM snapshots s WHERE (?1 IS NULL OR run_id > ?1) AND base_seq IS NULL '
             'AND seq <> (SELECT MAX(seq) FROM snapshots WHERE run_id = s.run_id) '
             "AND seq <> COALESCE((SELECT MAX(seq) FROM snapshots WHERE run_id = s.run_id AND state = 'complete'), -1) "
             'ORDER BY run_id LIMIT 1'

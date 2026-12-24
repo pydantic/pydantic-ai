@@ -1046,6 +1046,18 @@ class TestCompactSnapshotDeltas:
         await _assert_reads_match(full, incremental.mirror)
         assert await full.compact_snapshot_deltas() == 0
 
+    async def test_a_run_with_an_empty_id_is_rewritten(self, tmp_path: Path) -> None:
+        incremental = _mirrored(tmp_path / 'incremental.db')
+        await _run(incremental, steps=4)
+        saved = [replace(snapshot, run_id='') for snapshot in await _saved(incremental)]
+
+        full_db = tmp_path / 'full.db'
+        full = await _full(full_db, saved)
+        assert await full.compact_snapshot_deltas() == sum(
+            not whole for whole in _whole_snapshots(tmp_path / 'incremental.db').values()
+        )
+        assert _ref_count(full_db) == _ref_count(tmp_path / 'incremental.db')
+
     @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
     async def test_a_snapshot_sharing_no_prefix_with_its_successor_stays_whole(self, tmp_path: Path) -> None:
         incremental_db = tmp_path / 'incremental.db'
