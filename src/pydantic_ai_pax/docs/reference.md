@@ -103,7 +103,7 @@ Plugins add their own commands, such as `/notion login` or `/google-workspace`. 
 | `pax sessions --json` | On Unix, print every live session's status as one versioned JSON record; see [Sessions](#sessions) |
 | `pax sessions send TARGET TEXT` | On Unix, message a live session as a peer; see [Sessions](#sessions) |
 | `pax sessions prune --older-than DAYS` | Delete the step data of runs that finished more than DAYS ago, in the sessions beside the settings database (`--database`, before or after `prune`, picks another); see [Sessions](#sessions) |
-| `pax sessions compact` | Shrink the step checkpoints saved in `sessions.db` before Pax 0.81, in the sessions beside the settings database (`--database`, before or after `compact`, picks another); see [Storage and recovery limits](#storage-and-recovery-limits) |
+| `pax sessions compact` | Shrink the step checkpoints saved in `sessions.db` before they were stored compactly, in the sessions beside the settings database (`--database`, before or after `compact`, picks another); see [Storage and recovery limits](#storage-and-recovery-limits) |
 | `pax acp` | Serve Pax's coding agent to an editor or another Agent Client Protocol client on stdin and stdout; takes `-m`, `--request-limit`, `--database`, `-x`/`--plugin`, and `--stock`; see [Serving it over ACP](#serving-it-over-acp) |
 
 ### Settings
@@ -4513,11 +4513,15 @@ that holds it. `VACUUM` locks the database until it finishes, minutes for a larg
 and can need free disk of up to twice the file's size.
 
 Step checkpoints saved before Pax 0.58 each hold their whole conversation, and those saved before
-0.81 repeat the full instructions in every request. `pax sessions compact` stores those messages and
-instructions once, as newer checkpoints do, while sessions keep running; run `VACUUM` afterwards to
-shrink the file.
-Pax builds before 0.81 can't read the compacted checkpoints, so outside `full` the agent asks before
-running it from its shell.
+0.81 repeat the full instructions in every request. Checkpoints saved before deltas also keep one
+reference per message for every snapshot of a run, so a run stored about as many references as its
+snapshot count times its history. `pax sessions compact` stores those messages and instructions once,
+as newer checkpoints do, and rewrites a run's earlier snapshots into deltas of later ones, keeping the
+newest and the newest completed checkpoint whole so older Pax builds still resume from them. It works
+while sessions keep running; run `VACUUM` afterwards to shrink the file.
+Pax builds before 0.81 can't read the compacted checkpoints, and builds before 0.83 read a run's earlier
+checkpoints cut short (rewinding, forking at an earlier step and search see partial histories), so
+outside `full` the agent asks before running it from its shell.
 
 ### Forking a conversation: `/fork`
 
