@@ -1251,6 +1251,68 @@ CASES = [
         },
     ),
     Case(
+        id='basalt-wording-500-stays-server-error',
+        model=_openai,
+        handler=_json(
+            500,
+            {
+                'error': {
+                    'message': 'request exceeds the context window: prompt (864058 tokens) leaves no room to '
+                    'answer in the context (212144); requests are never truncated',
+                    'type': 'server_error',
+                }
+            },
+        ),
+        categories={ModelHTTPError, ModelServerError},
+        attrs={'status_code': 500, 'provider_error_code': None, 'provider_error_type': 'server_error'},
+    ),
+    Case(
+        id='vision-rejection-400-stays-rejected',
+        model=_openai,
+        handler=_json(
+            400,
+            {
+                'error': {
+                    'message': 'this server was started without image input (--vision), so it cannot read images',
+                    'type': 'invalid_request_error',
+                }
+            },
+        ),
+        categories=_REJECTED,
+        attrs={'status_code': 400, 'provider_error_code': None, 'provider_error_type': 'invalid_request_error'},
+    ),
+    Case(
+        id='exceed-context-in-separate-clauses-stays-rejected',
+        model=_openai,
+        handler=_json(
+            400,
+            {
+                'error': {
+                    'message': 'The context is fine here. The server exceeded its disk quota yesterday.',
+                    'type': 'invalid_request_error',
+                }
+            },
+        ),
+        categories=_REJECTED,
+        attrs={'status_code': 400, 'provider_error_code': None, 'provider_error_type': 'invalid_request_error'},
+    ),
+    Case(
+        id='exceed-context-far-apart-stays-rejected',
+        model=_openai,
+        handler=_json(
+            400,
+            {
+                'error': {
+                    'message': 'the request exceeded the limit after processing a very large amount of content '
+                    'that had been accumulated in the conversation context over many turns',
+                    'type': 'invalid_request_error',
+                }
+            },
+        ),
+        categories=_REJECTED,
+        attrs={'status_code': 400, 'provider_error_code': None, 'provider_error_type': 'invalid_request_error'},
+    ),
+    Case(
         id='groq-rate-limit',
         model=_groq,
         handler=_json(
