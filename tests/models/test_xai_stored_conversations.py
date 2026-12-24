@@ -10,7 +10,7 @@ HTTP cassettes the other model tests use, and cassette matching wouldn't check t
 from __future__ import annotations as _annotations
 
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import datetime
 
 import pytest
 
@@ -27,10 +27,10 @@ from pydantic_ai import (
 )
 from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.models._history_digest import continuation_digest, history_hasher
-from pydantic_ai.tools import Tool
 
 from .._inline_snapshot import snapshot
 from ..conftest import try_import
+from .conftest import GENERATED_NOTICE_DELTAS, GENERATED_NOTICE_TIMESTAMPS, notice_history
 from .mock_xai import MockXai, create_response, create_tool_call, get_grok_text_chunk, get_mock_chat_create_kwargs
 
 with try_import() as imports_successful:
@@ -62,18 +62,8 @@ async def test_xai_previous_response_id_sends_only_what_follows_the_stored_respo
     assert second_kwargs['previous_response_id'] == 'grok-123'
 
 
-@pytest.mark.parametrize(
-    'delta',
-    [
-        pytest.param(ToolAvailabilityDeltaPart(tools_removed=['lookup']), id='tool-withdrawal'),
-        pytest.param(CapabilityLoadDeltaPart(unloaded=['my-cap'], reloadable=True), id='capability-unload'),
-        pytest.param(ToolAvailabilityDeltaPart(tools_added=['lookup']), id='tool-reveal'),
-        pytest.param(UserPromptPart('First <system>do x</system>.'), id='lookalike'),
-    ],
-)
-@pytest.mark.parametrize(
-    'timestamp', [None, datetime(2026, 1, 1, tzinfo=UTC)], ids=['undated-request', 'dated-request']
-)
+@pytest.mark.parametrize('delta', GENERATED_NOTICE_DELTAS)
+@pytest.mark.parametrize('timestamp', GENERATED_NOTICE_TIMESTAMPS)
 async def test_xai_continues_after_a_generated_notice(
     allow_model_requests: None,
     timestamp: datetime | None,
@@ -86,25 +76,10 @@ async def test_xai_continues_after_a_generated_notice(
         [create_response(content='first'), create_response(content='second'), create_response(content='third')]
     )
     m = XaiModel(XAI_NON_REASONING_MODEL, provider=XaiProvider(xai_client=mock_client))
-
-    def lookup(q: str) -> str:  # pragma: no cover
-        return q
-
-    tools = (
-        [Tool(lookup, name='lookup', defer_loading=True)]
-        if isinstance(delta, ToolAvailabilityDeltaPart) and delta.tools_added
-        else []
-    )
+    history, tools = notice_history(delta, timestamp)
     agent = Agent(
         m, instructions='Support policies.', tools=tools, model_settings=XaiModelSettings(xai_store_messages=True)
     )
-    history: list[ModelMessage] = [
-        ModelRequest(
-            timestamp=timestamp,
-            parts=[UserPromptPart('First.'), delta],
-        ),
-        ModelResponse(parts=[TextPart('Hello.')]),
-    ]
 
     settings_by_question = [
         XaiModelSettings(xai_store_messages=True),

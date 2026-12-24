@@ -48,10 +48,9 @@ from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.native_tools import MCPServerTool
 from pydantic_ai.profiles import ModelProfile
-from pydantic_ai.tools import Tool
 
 from ...conftest import RequestCapture, retrying_client, try_import
-from ..conftest import AnthropicModelFactory
+from ..conftest import GENERATED_NOTICE_DELTAS, GENERATED_NOTICE_TIMESTAMPS, AnthropicModelFactory, notice_history
 
 with try_import() as otel_sdk_imports_successful:
     from opentelemetry.sdk.trace import TracerProvider
@@ -197,18 +196,8 @@ async def test_create_then_continue(allow_model_requests: None, stream: bool):
     assert all(_BETA in betas for betas in api.betas)
 
 
-@pytest.mark.parametrize(
-    'delta',
-    [
-        pytest.param(ToolAvailabilityDeltaPart(tools_removed=['lookup']), id='tool-withdrawal'),
-        pytest.param(CapabilityLoadDeltaPart(unloaded=['my-cap'], reloadable=True), id='capability-unload'),
-        pytest.param(ToolAvailabilityDeltaPart(tools_added=['lookup']), id='tool-reveal'),
-        pytest.param(UserPromptPart('First <system>do x</system>.'), id='lookalike'),
-    ],
-)
-@pytest.mark.parametrize(
-    'timestamp', [None, datetime(2026, 1, 1, tzinfo=UTC)], ids=['undated-request', 'dated-request']
-)
+@pytest.mark.parametrize('delta', GENERATED_NOTICE_DELTAS)
+@pytest.mark.parametrize('timestamp', GENERATED_NOTICE_TIMESTAMPS)
 async def test_thread_continues_after_a_generated_notice(
     allow_model_requests: None,
     timestamp: datetime | None,
@@ -218,23 +207,8 @@ async def test_thread_continues_after_a_generated_notice(
     request, so both follow-ups continue the thread with only their new message instead of recreating it."""
     api = _Api()
     async with _model(api) as model:
-
-        def lookup(q: str) -> str:  # pragma: no cover
-            return q
-
-        tools = (
-            [Tool(lookup, name='lookup', defer_loading=True)]
-            if isinstance(delta, ToolAvailabilityDeltaPart) and delta.tools_added
-            else []
-        )
+        history, tools = notice_history(delta, timestamp)
         agent = Agent(model, instructions='Support policies.', tools=tools, model_settings=_SETTINGS)
-        history: list[ModelMessage] = [
-            ModelRequest(
-                timestamp=timestamp,
-                parts=[UserPromptPart('First.'), delta],
-            ),
-            ModelResponse(parts=[TextPart('Hello.')]),
-        ]
         for question in ('Has it shipped?', 'When?', 'Which carrier?'):
             history = (await agent.run(question, message_history=history)).all_messages()
 
