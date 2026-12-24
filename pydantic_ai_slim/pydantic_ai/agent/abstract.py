@@ -432,10 +432,23 @@ class _ConsumerError:
     ) -> None:
         self.error = exc_value
 
-    def raise_suppressed(self) -> None:
-        """Raise the block's exception again, once the run has ended without raising it."""
-        if self.error is not None:
-            raise self.error
+    @asynccontextmanager
+    async def raising(self, run: AbstractAsyncContextManager[T]) -> AsyncIterator[T]:
+        """Enter `run`, and once it has exited without raising the block's exception, raise that exception again.
+
+        The exception is dropped from `self` either way: its traceback holds the `run_stream()` frame, which holds
+        `self`, so keeping it would keep the run's dependencies alive in a reference cycle.
+        """
+        try:
+            async with run as value:
+                yield value
+        finally:
+            error, self.error = self.error, None
+        if error is not None:
+            try:
+                raise error
+            finally:
+                del error
 
 
 @dataclass
@@ -1376,31 +1389,36 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         yielded = False
         consumer = _ConsumerError()
         async with (
-            self.iter(
-                user_prompt,
-                output_type=output_type,
-                conversation=conversation,
-                message_history=message_history,
-                deferred_tool_results=deferred_tool_results,
-                conversation_id=conversation_id,
-                user_id=user_id,
-                run_id=run_id,
-                model=model,
-                deps=deps,
-                instructions=instructions,
-                model_settings=model_settings,
-                usage_limits=usage_limits,
-                cancellation_token=cancellation_token,
-                timeout=timeout,
-                usage=usage,
-                metadata=metadata,
-                retries=retries,
-                infer_name=False,
-                toolsets=toolsets,
-                capabilities=capabilities,
-                workspace=workspace,
-                compact=compact,
-                spec=spec,
+            # A recovery that suppresses an exception raised in the caller's block can't hand it the recovered result
+            # any more, so the exception is raised again as it would be without the recovering capability, and as
+            # `run_stream_sync()` raises it.
+            consumer.raising(
+                self.iter(
+                    user_prompt,
+                    output_type=output_type,
+                    conversation=conversation,
+                    message_history=message_history,
+                    deferred_tool_results=deferred_tool_results,
+                    conversation_id=conversation_id,
+                    user_id=user_id,
+                    run_id=run_id,
+                    model=model,
+                    deps=deps,
+                    instructions=instructions,
+                    model_settings=model_settings,
+                    usage_limits=usage_limits,
+                    cancellation_token=cancellation_token,
+                    timeout=timeout,
+                    usage=usage,
+                    metadata=metadata,
+                    retries=retries,
+                    infer_name=False,
+                    toolsets=toolsets,
+                    capabilities=capabilities,
+                    workspace=workspace,
+                    compact=compact,
+                    spec=spec,
+                )
             ) as agent_run,
             agent_run._deliver_settled_events_on_failure(event_stream_handler),  # pyright: ignore[reportPrivateUsage]
         ):
@@ -1524,10 +1542,6 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
                     'A model request hook rejected the streamed response with `ModelRetry`, and retries are not supported in `run_stream()`'
                 )
 
-        # A recovery that suppressed an exception raised in the caller's block can't hand it the recovered result any
-        # more, so the exception is raised as it would be without the recovering capability, and as
-        # `run_stream_sync()` raises it.
-        consumer.raise_suppressed()
         if not yielded:
             # The loop above only ends without yielding by raising, so the run failed before it streamed a final
             # result, and `wrap_run` or `on_run_error` recovered it with a result, which `iter()` sets on the run as
