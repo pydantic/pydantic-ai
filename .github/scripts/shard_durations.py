@@ -40,6 +40,8 @@ WORKFLOW_FILE = 'ci.yml'
 # How many `main` runs back to look for one that uploaded every shard's durations. Most reuse the merge
 # group's results and upload none; merge-group runs are not read, as they can carry code that never merges.
 MAX_CANDIDATE_RUNS = 100
+# Cap fallback scanning to the 5 newest completed successful contiguous runs: enough to look past a
+# streak of `harness_only` pushes on `main` to find a full-suite baseline during a shard-count change.
 MAX_FALLBACK_CANDIDATES = 5
 NEW_TEST_MIN_SECONDS = 1.0
 SLOWDOWN_FACTOR = 2.0
@@ -143,9 +145,9 @@ def fetch(repo: str, prefix: str, shards: int, before: str, api: GhApi = gh_api)
     A run created before this one has either uploaded its artifacts or is still running; requiring all
     `shards` of them skips the latter, so a re-run (which keeps the run's creation time) picks the same
     baseline. When a shard count increases before `main` has uploaded the new count, falls back to the
-    newest completed successful `main` run covering the most test modules across contiguous `1..k`
-    shards, so shard balancing keeps using a full measured baseline through the transition rather than
-    a narrower `harness_only` run.
+    newest completed successful `main` run with the largest total duration-artifact bytes across
+    contiguous `1..k` shards, so shard balancing keeps using a full measured baseline through the
+    transition rather than a narrower `harness_only` run without downloading rejected candidates' zips.
     """
     runs: dict[str, list[dict[str, Any]]] = json.loads(
         api(
@@ -173,15 +175,14 @@ def fetch(repo: str, prefix: str, shards: int, before: str, api: GhApi = gh_api)
         ):
             fallback_candidates.append((run['id'], artifacts))
     if fallback_candidates:
-        best_result: tuple[int, Durations] | None = None
-        best_modules = -1
-        for run_id, artifacts in fallback_candidates:
-            durations = _merge_artifacts(api, repo, artifacts)
-            module_count = len({test.split('::', 1)[0] for test in durations})
-            if module_count > best_modules:
-                best_modules = module_count
-                best_result = (run_id, durations)
-        return best_result
+        # Pick the candidate with the largest total artifact bytes (a full run's duration zips are
+        # several times larger than a `harness_only` run's, even with the same shard count) so only
+        # the winning run's zips are downloaded and merged. Ties keep the newest run.
+        run_id, artifacts = max(
+            fallback_candidates,
+            key=lambda candidate: sum(int(artifact.get('size_in_bytes', 0)) for artifact in candidate[1]),
+        )
+        return run_id, _merge_artifacts(api, repo, artifacts)
     return None
 
 

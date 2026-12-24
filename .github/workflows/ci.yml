@@ -1133,7 +1133,7 @@ jobs:
             all_extras_shards=8
             # 3.11 runs 16 shards and 3.14 runs 10; the other versions run 8. `fetch` skips a run that has
             # not uploaded all of them (falling back to the newest completed successful contiguous run
-            # covering the most test modules during transitions).
+            # with the largest total duration-artifact bytes during transitions).
             if [[ "$python" == 3.11 ]]; then all_extras_shards=16; fi
             if [[ "$python" == 3.14 ]]; then all_extras_shards=10; fi
             baselines+=(--prefix "test-durations-$python-all-extras-"
@@ -1387,36 +1387,39 @@ jobs:
       # Everything under `tests/durable_exec` and every test marked `temporal` runs in
       # `test-durable-exec` instead: those tests pin xdist groups around real local servers, so
       # the chains they form would otherwise be this job's critical-path floor.
-      # `tests/test_examples.py` runs in parallel in `test-examples` on both coverage versions
-      # (3.11 and 3.14, with pyright type-checking on 3.14), so those legs skip it here while the
-      # non-coverage legs (including 3.13's per-test and collection time budgets) still run it.
       - name: run tests
         shell: bash
         run: |
-          extra_excludes=()
-          extra_ignores=()
           if [[ "$COLLECT_COVERAGE" == "true" ]]; then
             export COVERAGE_PROCESS_START="$PWD/pyproject.toml"
             runner=(coverage run -m pytest)
-            extra_excludes=(--exclude tests/test_examples.py)
-            extra_ignores=(--ignore=tests/test_examples.py)
           else
             unset COVERAGE_PROCESS_START
             runner=(pytest)
           fi
+          # On 3.11 and 3.14, `tests/test_examples.py` runs in parallel in `test-examples` instead.
+          # On 3.12 and 3.15 (non-coverage, non-budget legs), 3.11/3.13/3.14 already cover doc
+          # examples, so only 3.13 runs `tests/test_examples.py` here (under the 8s test/collect budgets).
+          examples_args=()
+          shard_exclude_args=(--exclude tests/durable_exec)
+          if [[ "$PYTHON_VERSION" != "3.13" ]]; then
+            examples_args=(--ignore=tests/test_examples.py)
+            shard_exclude_args+=(--exclude tests/test_examples.py)
+          fi
           # `--all-packages` so the extras of every workspace member are installed, not just the
           # root package's: that is where `pydantic-ai-harness`'s optional integrations get tested.
           uv run --no-project python .github/scripts/shard_durations.py select --durations "$RUNNER_TEMP/$DURATIONS_BASELINE" \
-            --shards "$SPLITS" --shard "$SHARD" --exclude tests/durable_exec "${extra_excludes[@]}" \
+            --shards "$SPLITS" --shard "$SHARD" "${shard_exclude_args[@]}" \
             --ignore-file "$RUNNER_TEMP/shard-ignore.txt"
           read -ra test_paths <<< "$TEST_PATHS"
           # `--store-durations` (from `pytest-split`) records this shard's durations for the next run.
           uv run --all-packages --all-extras "${runner[@]}" --durations=100 -n logical --dist=loadgroup \
-            --ignore=tests/durable_exec "${extra_ignores[@]}" -m "not temporal" \
+            --ignore=tests/durable_exec "${examples_args[@]}" -m "not temporal" \
             --shard-ignore-file="$RUNNER_TEMP/shard-ignore.txt" "${test_paths[@]}" \
             --store-durations --clean-durations --durations-path "$RUNNER_TEMP/test-durations.json"
         env:
           COVERAGE_FILE: ${{ github.workspace }}/.coverage/.coverage.${{ matrix.python-version }}-all-extras-${{ matrix.shard }}
+          PYTHON_VERSION: ${{ matrix.python-version }}
 
       - name: stop PostgreSQL 16
         if: ${{ always() && steps.postgres.outcome != 'skipped' }}
