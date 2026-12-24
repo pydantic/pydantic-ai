@@ -6080,7 +6080,7 @@ async def _crash_during_deferred_wait() -> tuple[Agent[None, str], list[str], li
     saved: list[bytes] = []
     with pytest.raises(RuntimeError, match='crashed while waiting'):
         async with agent.iter('Send and publish', capabilities=[HandleDeferredToolCalls(handler=crash)]) as run:
-            async for node in run:
+            async for node in run:  # pragma: no branch
                 if agent.is_call_tools_node(node):
                     async with node.stream(run.ctx) as stream:
                         async for event in stream:

@@ -781,6 +781,8 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
         if isinstance(event, DeferredToolRequestsEvent):
             async for e in self._show_deferred_hidden_calls(event):
                 yield e
+            # The client was already sent each of these results as its tool's `ui_visibility` allows.
+            event = replace(event, completed_results=None)
         client_event = self._client_event(event)
         if client_event is not event and not isinstance(event, ToolAvailabilityDeltaEvent):
             # The event changed, so a non-public tool part was hidden or redacted.

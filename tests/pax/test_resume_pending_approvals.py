@@ -5,7 +5,7 @@ import json
 import logging
 import os
 import sqlite3
-from collections.abc import Mapping, Sequence
+from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import closing
 from pathlib import Path
 
@@ -20,8 +20,6 @@ from pydantic_ai import Agent, DeferredToolRequests, RunContext, SkipModelReques
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability, HandleDeferredToolCalls, ValidatedToolArgs
 from pydantic_ai.external_events import resolve_external_event
 from pydantic_ai.messages import (
-    DeferredToolRequestsEvent,
-    DeferredToolResultsEvent,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -31,7 +29,7 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
-from pydantic_ai.models.function import AgentInfo
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.tools import DeferredToolResults, ToolApproved, ToolDefinition
 from pydantic_ai_harness.ask_user import (
     AskUser,
@@ -48,7 +46,6 @@ from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import Plugin, PluginHost, TurnStart, load_plugin
 from pydantic_ai_pax.runtime.pending_deferred import (
-    PendingCheckpoint,
     PendingDeferredStore,
     pending_notice,
     unanswered_deferred_results,
@@ -2071,34 +2068,107 @@ async def test_clear_retries_settle_on_still_pending_row_after_lock(
     assert ran == []
 
 
-async def test_pause_repeating_a_call_id_is_not_saved(tmp_path: Path) -> None:
-    """Core can't resume such a pause, so it keeps the interrupted-history fallback."""
-    store = PendingDeferredStore(database=tmp_path / 'sessions.db')
-    checkpoint = PendingCheckpoint(store, lambda: 'conversation')
-    checkpoint.tracking = True
-    held = ToolCallPart('run_command', {'command': COMMAND}, tool_call_id='same')
-    response = ModelResponse(parts=[ToolCallPart('read_file', {}, tool_call_id='same'), held])
-    await checkpoint.observe('run', [response], DeferredToolRequestsEvent(DeferredToolRequests(approvals=[held])))
-    assert await store.get('conversation') is None
+def _repeated_id_agent(ran: list[str]) -> Agent[None, str]:
+    """An agent whose response gives a completed call and one held for approval the same ID."""
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+        if any(isinstance(part, ToolReturnPart) for part in messages[-1].parts):
+            yield 'done'
+            return
+        yield {0: DeltaToolCall(name='read_file', json_args='{}', tool_call_id='same')}
+        yield {1: DeltaToolCall(name='publish', json_args='{}', tool_call_id='same')}
+
+    def read_file() -> str:
+        ran.append('read_file')
+        return 'contents'
+
+    def publish() -> str:
+        ran.append('publish')
+        return 'published'
+
+    tools = [Tool(read_file), Tool(publish, requires_approval=True)]
+    return Agent(FunctionModel(stream_function=stream), deps_type=type(None), tools=tools)
 
 
-async def test_inline_answer_leaves_a_row_this_turn_did_not_save(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def _approve_all() -> HandleDeferredToolCalls[None]:
+    return HandleDeferredToolCalls(handler=lambda ctx, requests: requests.build_results(approve_all=True))
+
+
+async def test_inline_settle_without_saved_checkpoint_leaves_row_alone(tmp_path: Path) -> None:
+    """An inline approval in a run whose pause core couldn't resume, so it saved none, leaves another run's row alone."""
+    workspace = tmp_path / 'work'
+    workspace.mkdir()
+    ran: list[str] = []
+
+    shell, _ = _shell(workspace, tmp_path / 'guard_db', _repeated_id_agent(ran), plugins=(_approve_all(),))
+    store = shell.session.pending_deferred_store
+    assert store is not None
+    conversation_id = shell.session.summary.id
+    await store.save(
+        conversation_id,
+        run_id='foreign-run',
+        requests=DeferredToolRequests(
+            approvals=[ToolCallPart('run_command', {'command': COMMAND}, tool_call_id='foreign-1')]
+        ),
+        messages=[ModelRequest(parts=[UserPromptPart('held elsewhere')])],
+    )
+    shell.send_input('go')
+    shell.send_input('/exit')
+    assert await shell.run() == 'exit'
+    await shell.close('exit')
+    assert ran == ['read_file', 'publish']
+    row = await store.get(conversation_id)
+    assert row is not None and row.run_id == 'foreign-run'
+
+
+async def test_inline_settle_skips_flagged_row_it_did_not_save(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """An inline answer never strictly deletes another turn's row, so a locked database cannot fail the turn."""
-    store = PendingDeferredStore(database=tmp_path / 'sessions.db')
-    checkpoint = PendingCheckpoint(store, lambda: 'conversation')
-    checkpoint.tracking = True
-    held = ToolCallPart('run_command', {'command': COMMAND}, tool_call_id='held')
-    requests = DeferredToolRequests(approvals=[held])
-    await checkpoint.observe('earlier-run', [ModelResponse(parts=[held])], DeferredToolRequestsEvent(requests))
-    checkpoint.end_turn()
-    checkpoint.tracking = True
+    """An inline approval never strictly deletes a flagged row it did not save, so a locked database cannot fail the turn."""
+    workspace = tmp_path / 'work'
+    workspace.mkdir()
+    db_dir = tmp_path / 'flagged_db'
 
-    async def locked_delete(target: str) -> None:  # pragma: no cover
-        raise sqlite3.OperationalError('database is locked')
+    def reply(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart('ok')])
 
-    monkeypatch.setattr(store, 'delete', locked_delete)
-    await checkpoint.observe('run', [], DeferredToolResultsEvent(requests.build_results(approve_all=True)))
-    row = await store.get('conversation')
-    assert row is not None and row.run_id == 'earlier-run'
+    first, _ = _shell(workspace, db_dir, Agent(streamed(reply), deps_type=type(None)))
+    first.send_input('hello')
+    first.send_input('/exit')
+    assert await first.run() == 'exit'
+    await first.close('exit')
+    conversation_id = first.session.summary.id
+    store = first.session.pending_deferred_store
+    assert store is not None and first.session.summary.run_id is not None
+    await store.save(
+        conversation_id,
+        run_id=first.session.summary.run_id,
+        requests=DeferredToolRequests(
+            approvals=[ToolCallPart('run_command', {'command': COMMAND}, tool_call_id='saved-1')]
+        ),
+        messages=[ModelRequest(parts=[UserPromptPart('hello')])],
+    )
+    assert await store.settle(conversation_id)
+
+    ran: list[str] = []
+
+    resumed, _ = _shell(workspace, db_dir, _repeated_id_agent(ran), plugins=(_approve_all(),))
+    resumed_store = resumed.session.pending_deferred_store
+    assert resumed_store is not None
+
+    async def locked_delete(target: str) -> None:
+        err = sqlite3.OperationalError('database is locked')
+        err.sqlite_errorcode = sqlite3.SQLITE_BUSY
+        raise err
+
+    monkeypatch.setattr(resumed_store, 'delete', locked_delete)
+    resumed.send_input(f'/resume {conversation_id}')
+    resumed.send_input('go')
+    resumed.send_input('/exit')
+    with caplog.at_level(logging.INFO, logger='pydantic_ai_pax.runtime.pending_deferred'):
+        assert await resumed.run() == 'exit'
+    await resumed.close('exit')
+    assert ran == ['read_file', 'publish']
+    assert 'Could not delete the answered pending pause yet' in caplog.text
+    row = await resumed_store.get(conversation_id)
+    assert row is not None and row.cancelled
