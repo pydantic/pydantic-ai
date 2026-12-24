@@ -23,6 +23,7 @@ from pydantic_ai import (
     DocumentUrl,
     FunctionToolset,
     ModelMessage,
+    ModelMessagesTypeAdapter,
     ModelRequest,
     ModelResponse,
     MultiModalContent,
@@ -41,6 +42,7 @@ from pydantic_ai.agent import WrapperAgent
 from pydantic_ai.capabilities import (
     FileUnderstanding,
     Instrumentation,
+    durable_operation,
 )
 from pydantic_ai.capabilities.abstract import (
     AbstractCapability,
@@ -52,7 +54,7 @@ from pydantic_ai.capabilities.combined import CombinedCapability
 from pydantic_ai.exceptions import (
     UserError,
 )
-from pydantic_ai.messages import UploadedFile
+from pydantic_ai.messages import CapabilitySource, OperatorSource, StatePart, UploadedFile
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
@@ -1373,3 +1375,116 @@ async def test_durability_file_understanding_text_downloads_have_the_per_file_li
 
     assert output == 'ok'
     assert len(in_flight) == 12
+
+
+# --- What a durable operation enqueues, in its activity ---
+
+
+class _StatusReport(AbstractCapability[None]):
+    """States the run's status from a durable operation, which runs in an activity."""
+
+    id = 'status_report'
+
+    @durable_operation('report_status')
+    async def report_status(self, ctx: RunContext[None]) -> None:
+        # No `source`, so the run checks who's stating the key, in the activity.
+        ctx.enqueue(StatePart(key='status', content='Ready.'))
+
+    async def before_run(self, ctx: RunContext[None]) -> None:
+        await self.report_status(ctx)
+
+
+class _ProgressReport(AbstractCapability[None]):
+    """States the run's progress from a durable operation, lowered to no authority."""
+
+    id = 'progress_report'
+
+    @durable_operation('report_progress')
+    async def report_progress(self, ctx: RunContext[None]) -> None:
+        ctx.enqueue(StatePart(key='progress', content='Halfway.'))
+
+    async def before_run(self, ctx: RunContext[None]) -> None:
+        await self.report_progress(ctx)
+
+
+class _ToolStatusReport(AbstractCapability[None]):
+    """States the run's status from a tool it contributes, which runs in an activity."""
+
+    id = 'tool_status_report'
+
+    def get_toolset(self) -> FunctionToolset[None]:
+        toolset = FunctionToolset[None](id=self.id)
+
+        @toolset.tool
+        def report(ctx: RunContext[None]) -> str:
+            ctx.enqueue(StatePart(key='tool_status', content='Reported.'))
+            return 'reported'
+
+        return toolset
+
+
+def _status_model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    if not any(isinstance(message, ModelResponse) for message in messages):
+        return ModelResponse(parts=[ToolCallPart('report', {}, tool_call_id='report')])
+    return ModelResponse(parts=[TextPart('done')])
+
+
+_status_report_agent = Agent(
+    FunctionModel(_status_model_fn),
+    name='status_report_agent',
+    capabilities=[
+        _StatusReport(),
+        _ProgressReport().with_authority('none'),
+        _ToolStatusReport(),
+        TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG),
+    ],
+    deps_type=type(None),
+)
+
+
+@workflow.defn
+class StatusReportWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        return (await _status_report_agent.run(prompt)).all_messages_json().decode()
+
+
+def _stated(messages: list[ModelMessage]) -> list[tuple[str, object, str | None, object]]:
+    return [
+        (part.key, part.content, part.capability_id, part.source)
+        for message in messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, StatePart)
+    ]
+
+
+async def test_durability_activity_enqueues_a_statement_without_a_source(client: Client):
+    """A `StatePart` without a `source` that a durable operation or a tool enqueues is recorded as in-process.
+
+    The activity's run context doesn't carry the run's `capabilities`, which the check of who's stating the key reads.
+    It does carry the capability the operation runs as, so a lowered capability's statement is still held to its
+    authority, never taken for the application's. Not a VCR test: it pins what the run records; the model is a
+    `FunctionModel`.
+    """
+    in_process = _stated((await _status_report_agent.run('Hi')).all_messages())
+    assert sorted(in_process, key=repr) == sorted(
+        [
+            ('status', 'Ready.', 'status_report', OperatorSource()),
+            ('progress', 'Halfway.', 'progress_report', CapabilitySource('progress_report', authority='none')),
+            ('tool_status', 'Reported.', 'tool_status_report', OperatorSource()),
+        ],
+        key=repr,
+    )
+
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[StatusReportWorkflow],
+        plugins=[AgentPlugin(_status_report_agent)],
+    ):
+        messages_json = await client.execute_workflow(
+            StatusReportWorkflow.run, args=['Hi'], id=StatusReportWorkflow.__name__, task_queue=TASK_QUEUE
+        )
+    recorded = _stated(ModelMessagesTypeAdapter.validate_json(messages_json))
+    assert sorted(recorded, key=repr) == sorted(in_process, key=repr)
