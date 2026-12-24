@@ -402,9 +402,10 @@ def _project_listing(project: ProjectSettings, stored: dict[Path, dict[str, str]
         lines.append(f"  {SETTING_FIELDS[key]} (ignored, locked by your organization's managed settings)")
     for rows in stored.values():
         lines.extend(
-            f'  {SETTING_FIELDS.get(key, key)} (approved earlier, the file does not set this value now): {value}'
+            f'  {SETTING_FIELDS.get(key, key)} (approved earlier, '
+            f'{"not applied while locked" if key in project.locked else "the file does not set this value now"}): {value}'
             for key, value in rows.items()
-            if key not in project.approved and key not in project.locked
+            if key not in project.approved
         )
     if project.pending:
         lines.append('/project approve NAME... (or all) applies them here and in later sessions in this repository.')

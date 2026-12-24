@@ -534,7 +534,7 @@ def test_a_project_file_naming_a_locked_key_loads_without_it(
         settings=Settings(), store=store, apply_setting=lambda key, settings: None, project=declared
     ).project_command([])
     assert "request_limit (ignored, locked by your organization's managed settings)" in shown
-    assert 'approved earlier' not in shown
+    assert 'request_limit (approved earlier, not applied while locked): 5' in shown, 'so it can be revoked'
 
 
 async def test_a_headless_run_names_an_ignored_locked_key(
