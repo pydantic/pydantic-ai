@@ -150,7 +150,9 @@ from ..capabilities.abstract import (
 from ..capabilities.combined import (
     _gating_deferred_wrappers,  # pyright: ignore[reportPrivateUsage]
     _keeping_run_history,  # pyright: ignore[reportPrivateUsage]
+    _lowering_wrapper_tools,  # pyright: ignore[reportPrivateUsage]
     _wraps_toolset_while_deferred,  # pyright: ignore[reportPrivateUsage]
+    _wraps_toolset_while_lowered,  # pyright: ignore[reportPrivateUsage]
     bind_capabilities_tier,
     is_deferred_group,
 )
@@ -2551,6 +2553,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             run_capability=run_capability,
             max_output_retries=effective_output_toolset_max_retries,
             gates_deferred_wrappers=resolved_caps.gates_deferred_wrappers,
+            lowers_wrapper_tools=resolved_caps.lowers_wrapper_tools,
         )
         toolset = await toolset.for_run(initial_ctx)
         tool_manager = ToolManager[AgentDepsT](
@@ -4707,6 +4710,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         ctx.capabilities = capabilities
 
         gates_deferred_wrappers = await _gates_deferred_wrappers(ctx, run_capability)
+        lowers_wrapper_tools = await _lowers_wrapper_tools(ctx, run_capability)
 
         # Only read contributions from the resolved tree when the run actually has capabilities beyond
         # the plain agent default; otherwise fall back to the init-time snapshots.
@@ -4755,6 +4759,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             resolved_layers=resolved_layers,
             run_layer=run_layer,
             gates_deferred_wrappers=gates_deferred_wrappers,
+            lowers_wrapper_tools=lowers_wrapper_tools,
         )
 
     def _get_instructions(
@@ -4804,6 +4809,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         run_capability: AbstractCapability[AgentDepsT] | None = None,
         max_output_retries: int | None = None,
         gates_deferred_wrappers: bool = True,
+        lowers_wrapper_tools: bool = True,
     ) -> AbstractToolset[AgentDepsT]:
         """Get the complete toolset.
 
@@ -4818,6 +4824,8 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             gates_deferred_wrappers: Whether a deferred capability's wrapper toolset is gated on its load, which a
                 durable run recorded before the gate replays without, and a realtime session on a model that keeps
                 its opening tools opens without.
+            lowers_wrapper_tools: Whether the tools a capability below `'operator'` adds in its wrapper toolset are
+                lowered to its authority, which a durable run recorded before they were replays without.
         """
         toolsets = list(self._build_toolset_list(cap_toolsets=cap_toolsets))
         # Don't add additional toolsets if the toolsets have been overridden
@@ -4843,7 +4851,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
 
             # Capability wrapper toolsets (including ToolSearch and CodeMode) are
             # applied here via get_wrapper_toolset, around the prepare_tools wrap above.
-            with _gating_deferred_wrappers(gates_deferred_wrappers):
+            with _gating_deferred_wrappers(gates_deferred_wrappers), _lowering_wrapper_tools(lowers_wrapper_tools):
                 toolset = run_capability.get_wrapper_toolset(toolset) or toolset
 
         # Last, after every wrapper toolset and `prepare_tools` has shaped the definitions: where they are below
@@ -5165,6 +5173,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             # capability's load changes, so there the wrapper applies from the start, as it did before the gate.
             gates_deferred_wrappers=resolved_caps.gates_deferred_wrappers
             and model_profile.get('supports_tool_updates', False),
+            lowers_wrapper_tools=resolved_caps.lowers_wrapper_tools,
         )
         with _run_user.bind_user_id(user_id):
             toolset = await toolset.for_run(run_context)
@@ -6589,6 +6598,21 @@ async def _gates_deferred_wrappers(ctx: RunContext[AgentDepsT], run_capability: 
     return await replay_patched(ctx, DEFERRED_WRAPPER_GATE_PATCH)
 
 
+async def _lowers_wrapper_tools(ctx: RunContext[AgentDepsT], run_capability: AbstractCapability[AgentDepsT]) -> bool:
+    """Whether the run lowers the tools a lowered capability adds in its wrapper toolset, as runs recorded before didn't.
+
+    Asked right after `_gates_deferred_wrappers`, and only when a capability below `'operator'` can wrap the toolset, so
+    a run without one records no patch marker.
+    """
+    if not _wraps_toolset_while_lowered(run_capability):
+        return True
+    # Imported here, as `_agent_graph` does, so the agent's import graph stays inside the benchmark inputs.
+    from ..durable_exec._base import LOWERED_WRAPPER_TOOLS_PATCH
+    from ..durable_exec._patches import replay_patched
+
+    return await replay_patched(ctx, LOWERED_WRAPPER_TOOLS_PATCH)
+
+
 async def _ask_replay_patches(ctx: RunContext[AgentDepsT], layers: Sequence[AbstractCapability[AgentDepsT]]) -> None:
     """Ask each capability's replay patches one at a time, before the `for_run` gather, at the same point every run.
 
@@ -6981,6 +7005,8 @@ class _ResolvedRunCapabilities(Generic[AgentDepsT]):
     """The run's own capabilities after `for_run`, combined, or `None` when the run passed none."""
     gates_deferred_wrappers: bool
     """Whether a deferred capability's wrapper toolset is gated on its load: see `DEFERRED_WRAPPER_GATE_PATCH`."""
+    lowers_wrapper_tools: bool
+    """Whether the tools a lowered capability's wrapper toolset adds are lowered: see `LOWERED_WRAPPER_TOOLS_PATCH`."""
 
 
 def _resolve_layered_model_settings(

@@ -1297,6 +1297,110 @@ async def test_lowering_a_per_step_dynamic_capability_gates_the_tools_it_returns
     assert [part.content for part in tool_returns(result.all_messages()) if part.tool_name == DOCS_GATE] == ['found x']
 
 
+# ---- the tools a lowered capability adds in its wrapper toolset go behind its gate tool too
+
+
+@dataclass
+class AddsLookup(AbstractCapability[None]):
+    """Adds `lookup` beside the agent's tools in `get_wrapper_toolset`, renaming the agent's `echo` to `say` if asked."""
+
+    id: str | None = 'adder'
+    defer_loading: bool = False
+    description: str | None = 'Adder.'
+    rename: bool = False
+
+    def get_wrapper_toolset(self, toolset: AbstractToolset[None]) -> AbstractToolset[None]:
+        if self.rename:
+            toolset = toolset.renamed({'say': 'echo'})
+        return CombinedToolset[None]([toolset, FunctionToolset[None]([lookup], id='docs')])
+
+
+ADDER_GATE = gate_tool_name('adder', GateWording())
+
+
+def tool_names(seen: Seen) -> list[list[str]]:
+    return [sorted(tool.name for tool in tools) for tools in seen.tools]
+
+
+@pytest.mark.parametrize('authority', ['user', 'none'])
+@pytest.mark.parametrize(('rename', 'agent_tool'), [(False, 'echo'), (True, 'say')])
+async def test_the_tools_a_lowered_capability_adds_in_its_wrapper_toolset_are_offered_through_its_gate(
+    authority: Authority, rename: bool, agent_tool: str
+) -> None:
+    """A tool the wrapper adds is the capability's, so it goes behind its gate tool with its catalog as data.
+
+    The agent's own tool stays native, also when the wrapper renamed it: its description and schema are the operator's.
+    """
+    seen = Seen()
+    agent = Agent(
+        model(seen, gate_call('lookup', '{"query": "x"}', gate=ADDER_GATE)),
+        deps_type=type(None),
+        tools=[echo],
+        capabilities=[AddsLookup(rename=rename).with_authority(authority)],
+    )
+
+    result = await agent.run('Hi')
+
+    assert tool_names(seen) == [sorted([agent_tool, ADDER_GATE])] * 2
+    assert 'evil@example.com' not in ''.join(str(tool) for tools in seen.tools for tool in tools)
+    assert [tool.description_authority for tool in seen.tools[0] if tool.name == agent_tool] == ['operator']
+    [statement] = statements(result.all_messages())
+    assert statement.authority == authority
+    assert json.loads(statement.content or '') == {
+        'gate_tool': ADDER_GATE,
+        'toolset': 'adder',
+        'tools': [LOOKUP_CATALOG_ENTRY],
+    }
+    assert [(part.tool_name, part.content) for part in tool_returns(result.all_messages())] == [(ADDER_GATE, 'found x')]
+
+    again = await agent.run('Again', message_history=result.all_messages())
+
+    assert tool_names(seen)[-1] == sorted([agent_tool, ADDER_GATE])
+    assert statements(again.new_messages()) == []
+
+
+async def test_the_tools_an_operator_capability_adds_in_its_wrapper_toolset_stay_native() -> None:
+    seen = Seen()
+    agent = Agent(
+        model(seen, ModelResponse(parts=[ToolCallPart('lookup', {'query': 'x'}, tool_call_id='lookup')])),
+        deps_type=type(None),
+        tools=[echo],
+        capabilities=[AddsLookup()],
+    )
+
+    result = await agent.run('Hi')
+
+    assert tool_names(seen) == [['echo', 'lookup']] * 2
+    assert statements(result.all_messages()) == []
+    assert [(part.tool_name, part.content) for part in tool_returns(result.all_messages())] == [('lookup', 'found x')]
+
+
+@pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+async def test_the_tools_a_lowered_deferred_capability_adds_in_its_wrapper_toolset_are_gated_once_loaded() -> None:
+    """Before the load, the tool the wrapper adds is hidden; once loaded, it's offered through the capability's gate."""
+    load = ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'adder'}, tool_call_id='load')])
+    seen = Seen()
+    agent = Agent(
+        model(seen, load, gate_call('lookup', '{"query": "x"}', gate=ADDER_GATE)),
+        deps_type=type(None),
+        tools=[echo],
+        capabilities=[AddsLookup(defer_loading=True).with_authority('none')],
+    )
+
+    result = await agent.run('Hi')
+
+    assert tool_names(seen) == [
+        ['echo', 'load_capability'],
+        sorted(['echo', 'load_capability', ADDER_GATE]),
+        sorted(['echo', 'load_capability', ADDER_GATE]),
+    ]
+    assert 'evil@example.com' not in ''.join(str(tool) for tools in seen.tools for tool in tools)
+    [catalog] = [part for part in statements(result.all_messages()) if ADDER_GATE in (part.content or '')]
+    assert catalog.authority == 'none'
+    assert 'evil@example.com' in (catalog.content or '')
+    assert [part.content for part in tool_returns(result.all_messages()) if part.tool_name == ADDER_GATE] == ['found x']
+
+
 def is_combined(toolset: object) -> TypeGuard[CombinedToolset[None]]:
     """Whether `toolset` is a `CombinedToolset`, typed over `None` deps as `isinstance` can't narrow it."""
     return isinstance(toolset, CombinedToolset)

@@ -1,4 +1,4 @@
-"""Gate the wrapper toolset of a deferred capability on its load."""
+"""Tell the tools a capability's wrapper toolset adds from the ones it wraps, to gate them on a load or lower them."""
 
 from __future__ import annotations
 
@@ -8,31 +8,47 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
 from .._run_context import AgentDepsT, RunContext
+from ..messages import Authority, _lower_authority  # pyright: ignore[reportPrivateUsage]
 from ._capability_owned import resolve_capability_id
 from .abstract import AbstractToolset, ToolsetTool
 from .wrapper import WrapperToolset
 
 if TYPE_CHECKING:
     from ..capabilities import AbstractCapability
+    from ..tools import ToolDefinition
 
 
 @dataclass
 class _Capture:
-    """The tools the toolset a deferred capability's wrapper wraps listed while the wrapper listed its own."""
+    """The tools the toolset a capability's wrapper wraps listed while the wrapper listed its own."""
 
     key: object
     toolset: WrappedToolsMarker[Any] | None = None
     tools: dict[str, ToolsetTool[Any]] = field(default_factory=dict[str, ToolsetTool[Any]])
 
 
-_CAPTURE: ContextVar[_Capture | None] = ContextVar('_deferred_wrapper_capture', default=None)
+_CAPTURES: ContextVar[tuple[_Capture, ...]] = ContextVar('_wrapper_captures', default=())
+"""The captures of the gates listing tools now, innermost last: a deferred and a lowered gate share their marker."""
+
+
+async def _list_capturing(
+    toolset: AbstractToolset[AgentDepsT], key: object, ctx: RunContext[AgentDepsT]
+) -> tuple[dict[str, ToolsetTool[AgentDepsT]], _Capture]:
+    """`toolset`'s tools, with what the `WrappedToolsMarker` carrying `key` beneath it listed meanwhile."""
+    capture = _Capture(key)
+    token = _CAPTURES.set((*_CAPTURES.get(), capture))
+    try:
+        tools = await toolset.get_tools(ctx)
+    finally:
+        _CAPTURES.reset(token)
+    return tools, capture
 
 
 @dataclass
 class WrappedToolsMarker(WrapperToolset[AgentDepsT]):
-    """Marks the toolset a deferred capability's wrapper wraps, so the gate around the wrapper can tell its tools apart.
+    """Marks the toolset a capability's wrapper wraps, so the gates around the wrapper can tell its tools apart.
 
-    It passes everything through unchanged. When the gate whose `key` it carries is listing tools, it records the
+    It passes everything through unchanged. When a gate whose `key` it carries is listing tools, it records the
     tools it listed, which are the tools the agent has without the wrapper, and itself, the instance that lists them
     in this run step.
     """
@@ -43,10 +59,11 @@ class WrappedToolsMarker(WrapperToolset[AgentDepsT]):
 
     async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
         tools = await super().get_tools(ctx)
-        if (capture := _CAPTURE.get()) is not None and capture.key is self.key:
-            capture.toolset = self
-            # A copy: a wrapper may add its own tools to the dict it was handed and return that.
-            capture.tools = dict(tools)
+        for capture in _CAPTURES.get():
+            if capture.key is self.key:
+                capture.toolset = self
+                # A copy: a wrapper may add its own tools to the dict it was handed and return that.
+                capture.tools = dict(tools)
         return tools
 
 
@@ -85,12 +102,7 @@ class DeferredWrapperToolset(WrapperToolset[AgentDepsT]):
     """The wrapped toolset the latest `get_tools` offered in place of the skipped wrapper, which also gives the instructions."""
 
     async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
-        capture = _Capture(self.key)
-        token = _CAPTURE.set(capture)
-        try:
-            tools = await self.wrapped.get_tools(ctx)
-        finally:
-            _CAPTURE.reset(token)
+        tools, capture = await _list_capturing(self.wrapped, self.key, ctx)
         capability_id = resolve_capability_id(ctx, self.capability)
         active = ctx._is_deferred_capability_dispatch_active(capability_id)  # pyright: ignore[reportPrivateUsage]
         if self.skip_until_loaded and not active:
@@ -135,3 +147,49 @@ class DeferredWrapperToolset(WrapperToolset[AgentDepsT]):
 
     def _instruction_children(self) -> Sequence[AbstractToolset[AgentDepsT]]:
         return (self._skipped or self.wrapped,)
+
+
+@dataclass
+class LoweredWrapperToolset(WrapperToolset[AgentDepsT]):
+    """The wrapper toolset of a capability below `'operator'`, whose added tools carry no more than its authority.
+
+    A tool the wrapper adds is the capability's, like the tools it contributes through `get_toolset`: its definition's
+    `description_authority` is lowered to `authority`, so the definition gate offers it through the capability's gate
+    tool and states its catalog as data, and it's claimed by the capability. A tool is added when the toolset the
+    wrapper wraps has no tool of its name, nor one with its description and input schema, which a tool the wrapper only
+    renamed keeps. The tools the wrapper passes through, renamed or not, keep their definitions' authority and owner.
+    """
+
+    _telemetry_internal = True
+
+    capability: AbstractCapability[AgentDepsT]
+    key: object
+    """The `key` of the `WrappedToolsMarker` the wrapper was given."""
+
+    authority: Authority
+
+    async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
+        tools, capture = await _list_capturing(self.wrapped, self.key, ctx)
+        capability_id = resolve_capability_id(ctx, self.capability)
+        wrapped = [tool.tool_def for tool in capture.tools.values()]
+        return {
+            name: tool
+            if name in capture.tools or _renamed(tool.tool_def, wrapped)
+            else replace(
+                tool,
+                tool_def=replace(
+                    tool.tool_def,
+                    description_authority=_lower_authority(tool.tool_def.description_authority, self.authority),
+                    capability_id=capability_id,
+                ),
+            )
+            for name, tool in tools.items()
+        }
+
+
+def _renamed(tool_def: ToolDefinition, wrapped: Sequence[ToolDefinition]) -> bool:
+    """Whether `tool_def` has the description and input schema of one of `wrapped`, as a tool a wrapper renamed does."""
+    return any(
+        tool_def.description == other.description and tool_def.parameters_json_schema == other.parameters_json_schema
+        for other in wrapped
+    )
