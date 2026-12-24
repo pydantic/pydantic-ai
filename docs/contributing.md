@@ -137,8 +137,8 @@ make
 ### Type checking
 
 `make typecheck` runs Pyright over every file in the project. Pre-commit does not run Pyright: CI
-runs the full check on every pull request that touches something Pyright reads. Locally, type-check
-the files you changed:
+runs the full check on every pull request that touches something Pyright reads, and on every merge
+group, push to `main` and tag. Locally, type-check the files you changed:
 
 ```bash
 PYRIGHT_PYTHON_IGNORE_WARNINGS=1 uv run pyright path/to/file.py
