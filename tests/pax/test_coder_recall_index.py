@@ -972,7 +972,8 @@ async def test_the_coder_session_warms_the_repository_and_recall_uses_the_index_
     scanned = False
     real_scan = coder_recall._scan  # pyright: ignore[reportPrivateUsage]
 
-    async def tracking_scan(  # pragma: no cover -- recall served from the index never scans.
+    # Recall served from the index never scans, so this never runs.
+    async def tracking_scan(  # pragma: no cover
         source: HistorySource,
         query: str,
         *,
