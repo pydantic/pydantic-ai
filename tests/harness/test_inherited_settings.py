@@ -14,11 +14,11 @@ import pytest
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import AbstractCapability, ModelFallback
-from pydantic_ai.exceptions import FallbackExceptionGroup, ModelAPIError
-from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, UserPromptPart
-from pydantic_ai.models import Model
+from pydantic_ai.exceptions import FallbackExceptionGroup, ModelAPIError, SkipModelRequest
+from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart, UserPromptPart
+from pydantic_ai.models import Model, ModelRequestContext
+from pydantic_ai.models.concurrency import ConcurrencyLimitedModel
 from pydantic_ai.models.fallback import FallbackModel
-from pydantic_ai.models.instrumented import InstrumentedModel
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai_harness.approval_reviewer import ApprovalReviewer
 from pydantic_ai_harness.compaction import SummarizingCompaction, compact_now
@@ -173,13 +173,32 @@ async def test_a_review_keeps_the_headers_when_a_fallback_models_own_candidate_a
     """Every candidate is already sent the run's headers."""
     api = _ResponsesAPI(down=frozenset({'first.test'}))
     model = FallbackModel(api.model('first.test'), api.model('second.test'))
-    agent = _agent(InstrumentedModel(model), ApprovalReviewer(question='Could this cause harm?'))
+    agent = _agent(ConcurrencyLimitedModel(model, limiter=1), ApprovalReviewer(question='Could this cause harm?'))
 
     await agent.run('go', model_settings={'extra_headers': {'x-tenant-key': 'acme'}})
 
     assert api.requests[1].host == 'second.test'
     [review] = api.nested
     assert review.tenant_key == 'acme'
+
+
+@pytest.mark.skipif(not openai_imports(), reason='openai not installed')
+async def test_a_review_keeps_the_headers_after_a_response_a_hook_built() -> None:
+    class AnswerFirstStep(AbstractCapability[None]):
+        async def before_model_request(
+            self, ctx: RunContext[None], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            if ctx.run_step == 1:
+                raise SkipModelRequest(ModelResponse(parts=[ToolCallPart('delete_all', {})]))
+            return request_context
+
+    api = _ResponsesAPI()
+    agent = _agent(api.model('primary.test'), ApprovalReviewer(question='Could this cause harm?'), AnswerFirstStep())
+
+    await agent.run('go', model_settings=_endpoint_key)
+
+    [review] = api.nested
+    assert review.tenant_key == 'key for https://primary.test/v1/'
 
 
 @pytest.mark.skipif(not (openai_imports() and xai_imports()), reason='openai or xai-sdk not installed')

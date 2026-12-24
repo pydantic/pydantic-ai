@@ -124,16 +124,16 @@ def nested_run_settings(inherited: Mapping[str, object] | None) -> ModelSettings
 def inherited_run_settings(ctx: RunContext[AgentDepsT]) -> ModelSettings:
     """The settings of a nested request a tool call makes on `ctx.model`."""
     inherited = inherit_run_model_settings(ctx.model_settings) or {}
-    if 'extra_headers' in inherited and not _model_endpoint_answered(ctx):
+    if 'extra_headers' in inherited and not _settings_are_for_model(ctx):
         del inherited['extra_headers']
     return nested_run_settings(inherited)
 
 
-def _model_endpoint_answered(ctx: RunContext[AgentDepsT]) -> bool:
-    """Whether the latest response came from an endpoint `ctx.model` sends to.
+def _settings_are_for_model(ctx: RunContext[AgentDepsT]) -> bool:
+    """Whether `ctx.model_settings` were resolved for `ctx.model`.
 
-    After `ModelFallback` moves on, `ctx.model` stays the step's model while `ctx.model_settings` holds the fallback's
-    settings.
+    After `ModelFallback` moves on, `ctx.model` stays the step's model while `ctx.model_settings` holds the settings of
+    the fallback that answered. The latest response is this run's: the settings are unset until its first request.
     """
     response = next((message for message in reversed(ctx.messages) if isinstance(message, ModelResponse)), None)
     return response is not None and any(_answered(model, response) for model in _candidates(ctx.model))
@@ -154,8 +154,8 @@ def _answered(model: AbstractModel, response: ModelResponse) -> bool:
     # A response records its provider's URL, which `XaiModel.base_url` doesn't give.
     provider = model.provider if is_request_response_model(model) else None
     endpoint = model.base_url if provider is None else provider.base_url
-    if endpoint is None:
-        # Such as a `FunctionModel`.
-        return response.provider_url is None and response.model_id == model.model_id
-    # A recorded `provider_url` is redacted.
-    return response.provider_url == redact_url(endpoint)
+    if endpoint is not None and response.provider_url is not None:
+        # A recorded `provider_url` is redacted.
+        return response.provider_url == redact_url(endpoint)
+    # Without both URLs, such as with a `FunctionModel` or a response a hook built, only a different model is told apart.
+    return response.model_name is None or response.model_id == model.model_id
