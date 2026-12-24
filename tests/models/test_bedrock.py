@@ -94,7 +94,6 @@ from pydantic_ai.providers.gateway import gateway_provider
 from pydantic_ai.run import AgentRunResult, AgentRunResultEvent
 from pydantic_ai.settings import ModelSettings, ThinkingLevel
 from pydantic_ai.tools import ToolDefinition
-from pydantic_ai.ui.vercel_ai import VercelAIAdapter
 from pydantic_ai.usage import RunUsage, UsageLimits
 
 from .._inline_snapshot import snapshot
@@ -7774,71 +7773,6 @@ async def test_bedrock_map_messages_builtin_tool_provider_filtering(
                         'toolResult': {
                             'toolUseId': 'call_3',
                             'content': [{'json': {'stdOut': '50', 'stdErr': '', 'exitCode': 0, 'isError': False}}],
-                            'type': 'nova_code_interpreter_result',
-                            'status': 'success',
-                        }
-                    },
-                ],
-            },
-        ]
-    )
-
-
-async def test_bedrock_code_execution_status_survives_vercel_round_trip(
-    allow_model_requests: None, bedrock_provider: BedrockProvider
-):
-    """A Bedrock code execution return's `status` survives a Vercel AI dump and load, so the replayed result
-    carries it, while an unread key beside it does not.
-
-    Not VCR-backed: this pins the request payload built from hand-built history.
-    """
-    model = BedrockConverseModel('us.amazon.nova-2-lite-v1:0', provider=bedrock_provider)
-    history: list[ModelMessage] = [
-        ModelRequest(parts=[UserPromptPart('q')]),
-        ModelResponse(
-            parts=[
-                NativeToolCallPart(
-                    provider_name='bedrock',
-                    tool_name=CodeExecutionTool.kind,
-                    args={'snippet': 'print("hello")'},
-                    tool_call_id='call_1',
-                ),
-                NativeToolReturnPart(
-                    provider_name='bedrock',
-                    tool_name=CodeExecutionTool.kind,
-                    content={'stdOut': 'hello', 'stdErr': '', 'exitCode': 0, 'isError': False},
-                    tool_call_id='call_1',
-                    provider_details={'status': 'success', 'unread_probe_key': 'retrieved chunk text'},
-                ),
-            ]
-        ),
-    ]
-    reloaded = VercelAIAdapter.load_messages(VercelAIAdapter.dump_messages(history))
-    reloaded_return = next(part for part in reloaded[1].parts if isinstance(part, NativeToolReturnPart))
-    assert reloaded_return.provider_details == {'status': 'success'}
-    _, bedrock_messages = await model._map_messages(  # type: ignore[reportPrivateUsage]
-        reloaded,
-        ModelRequestParameters(function_tools=[], allow_text_output=True, native_tools=[CodeExecutionTool()]),
-        None,
-    )
-    assert bedrock_messages == snapshot(
-        [
-            {'role': 'user', 'content': [{'text': 'q'}]},
-            {
-                'role': 'assistant',
-                'content': [
-                    {
-                        'toolUse': {
-                            'toolUseId': 'call_1',
-                            'name': 'nova_code_interpreter',
-                            'input': {'snippet': 'print("hello")'},
-                            'type': 'server_tool_use',
-                        }
-                    },
-                    {
-                        'toolResult': {
-                            'toolUseId': 'call_1',
-                            'content': [{'json': {'stdOut': 'hello', 'stdErr': '', 'exitCode': 0, 'isError': False}}],
                             'type': 'nova_code_interpreter_result',
                             'status': 'success',
                         }

@@ -3166,8 +3166,8 @@ def test_reasoning_message_thinking_roundtrip() -> None:
 
 
 @requires_ag_ui('0.1.11')
-async def test_reasoning_events_with_all_metadata() -> None:
-    """Test that REASONING_* events emit encryptedValue with all metadata fields."""
+async def test_reasoning_events_with_metadata() -> None:
+    """Test that REASONING_* events emit encryptedValue with metadata fields, keeping only replayed `provider_details` keys."""
     run_input = create_input(UserMessage(id='msg_1', content='test'))
     event_stream = AGUIEventStream(run_input, accept=SSE_CONTENT_TYPE, ag_ui_version='0.1.11')
 
@@ -3519,7 +3519,7 @@ def test_dump_load_roundtrip_drops_message_level_recovery_metadata() -> None:
 
 @requires_ag_ui('0.1.11')
 def test_dump_load_roundtrip_thinking() -> None:
-    """Test full round-trip for thinking parts with all metadata."""
+    """Test the round-trip for thinking parts with all metadata except unread `provider_details` keys, which are dropped."""
     original: list[ModelMessage] = [
         ModelRequest(parts=[UserPromptPart(content='Think about this')]),
         ModelResponse(

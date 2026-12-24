@@ -103,6 +103,7 @@ from pydantic_ai.messages import (
     _clean_message_history,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
+from pydantic_ai.models.bedrock import BedrockConverseModel
 from pydantic_ai.models.function import (
     AgentInfo,
     BuiltinToolCallsReturns,
@@ -113,8 +114,9 @@ from pydantic_ai.models.function import (
     FunctionModel,
 )
 from pydantic_ai.models.test import TestModel
-from pydantic_ai.native_tools import WebSearchTool
+from pydantic_ai.native_tools import CodeExecutionTool, WebSearchTool
 from pydantic_ai.profiles import ModelProfile
+from pydantic_ai.providers.bedrock import BedrockProvider
 from pydantic_ai.run import AgentRunResult, AgentRunResultEvent
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDefinition, ToolDenied
@@ -10533,7 +10535,7 @@ async def test_adapter_load_messages_provider_executed_dynamic_tool():
 
 
 async def test_adapter_file_part_with_provider_metadata():
-    """Test FilePart with provider metadata preserves id, provider_name, provider_details and roundtrips."""
+    """Test a FilePart with provider metadata round-trips with its id and provider_name; unread `provider_details` keys are dropped."""
     # Use BinaryImage (not BinaryContent) since that's what load_messages produces for images
     messages: list[ModelMessage] = [
         ModelResponse(
@@ -10778,7 +10780,7 @@ def test_load_ignores_non_dict_provider_details():
 
 
 async def test_adapter_builtin_tool_part_with_provider_metadata():
-    """Test NativeToolCallPart with id, provider_name, provider_details and roundtrips."""
+    """Test a NativeToolCallPart with provider metadata round-trips with its id and provider_name; unread `provider_details` keys are dropped."""
     # Use JSON string for content since that's what load_messages produces
     messages: list[ModelMessage] = [
         ModelRequest(parts=[UserPromptPart(content='Search')]),
@@ -10857,7 +10859,7 @@ async def test_adapter_builtin_tool_part_with_provider_metadata():
 
 
 async def test_adapter_builtin_tool_error_part_with_provider_metadata():
-    """Test NativeToolReturnPart with error content creates ToolOutputErrorPart and roundtrips."""
+    """Test a NativeToolReturnPart with error content creates a ToolOutputErrorPart and round-trips; unread `provider_details` keys are dropped."""
     messages: list[ModelMessage] = [
         ModelRequest(parts=[UserPromptPart(content='Search')]),
         ModelResponse(
@@ -19137,6 +19139,71 @@ def test_dump_load_keeps_each_replayed_provider_details_key(
     details = found.provider_details or {}
     assert details.get(key) == value, part_id
     assert _UNREAD_KEY not in details, part_id
+
+
+async def test_bedrock_code_execution_status_survives_vercel_round_trip(
+    allow_model_requests: None, bedrock_provider: BedrockProvider
+):
+    """A Bedrock code execution return's `status` survives a Vercel AI dump and load, so the replayed result
+    carries it, while an unread key beside it does not.
+
+    Not VCR-backed: this pins the request payload built from hand-built history.
+    """
+    model = BedrockConverseModel('us.amazon.nova-2-lite-v1:0', provider=bedrock_provider)
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('q')]),
+        ModelResponse(
+            parts=[
+                NativeToolCallPart(
+                    provider_name='bedrock',
+                    tool_name=CodeExecutionTool.kind,
+                    args={'snippet': 'print("hello")'},
+                    tool_call_id='call_1',
+                ),
+                NativeToolReturnPart(
+                    provider_name='bedrock',
+                    tool_name=CodeExecutionTool.kind,
+                    content={'stdOut': 'hello', 'stdErr': '', 'exitCode': 0, 'isError': False},
+                    tool_call_id='call_1',
+                    provider_details={'status': 'success', 'unread_probe_key': 'retrieved chunk text'},
+                ),
+            ]
+        ),
+    ]
+    reloaded = VercelAIAdapter.load_messages(VercelAIAdapter.dump_messages(history))
+    reloaded_return = next(part for part in reloaded[1].parts if isinstance(part, NativeToolReturnPart))
+    assert reloaded_return.provider_details == {'status': 'success'}
+    _, bedrock_messages = await model._map_messages(  # type: ignore[reportPrivateUsage]
+        reloaded,
+        ModelRequestParameters(function_tools=[], allow_text_output=True, native_tools=[CodeExecutionTool()]),
+        None,
+    )
+    assert bedrock_messages == snapshot(
+        [
+            {'role': 'user', 'content': [{'text': 'q'}]},
+            {
+                'role': 'assistant',
+                'content': [
+                    {
+                        'toolUse': {
+                            'toolUseId': 'call_1',
+                            'name': 'nova_code_interpreter',
+                            'input': {'snippet': 'print("hello")'},
+                            'type': 'server_tool_use',
+                        }
+                    },
+                    {
+                        'toolResult': {
+                            'toolUseId': 'call_1',
+                            'content': [{'json': {'stdOut': 'hello', 'stdErr': '', 'exitCode': 0, 'isError': False}}],
+                            'type': 'nova_code_interpreter_result',
+                            'status': 'success',
+                        }
+                    },
+                ],
+            },
+        ]
+    )
 
 
 def test_dump_load_keeps_a_google_interactions_step_whole():
