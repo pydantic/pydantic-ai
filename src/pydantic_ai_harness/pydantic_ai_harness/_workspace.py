@@ -388,12 +388,7 @@ async def restrict_metadata_dir(workspace: Workspace, file: Sequence[str] = ()) 
         directory.mkdir(mode=0o700, exist_ok=True)
         if isinstance(backend, WindowsWorkspaceBackend):
             private = directory
-            try:
-                make_directory_private(private)
-            except OSError as error:
-                if error.errno == errno.ENOTSUP:  # The filesystem has no ACLs.
-                    return
-                raise
+            make_directory_private(private)
             for part in file[:-1]:
                 private /= part
                 private.mkdir(exist_ok=True)

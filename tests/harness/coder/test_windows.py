@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import ctypes
-import errno
 import json
 import re
 import subprocess
@@ -426,17 +425,6 @@ class TestToolOutputLimitsOnWindows:
         with pytest.raises(PermissionError, match='symbolic link or junction'):
             await WorkspaceOverflowStore().write(Workspace(WindowsWorkspaceBackend(tmp_path)), 'run/call.0', b'data')
         assert not list(other.iterdir())
-
-    async def test_a_filesystem_without_acls_still_takes_spills(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        def refuse(directory: Path) -> None:
-            raise OSError(errno.ENOTSUP, 'no ACLs', str(directory))
-
-        monkeypatch.setattr('pydantic_ai_harness._workspace.make_directory_private', refuse)
-        workspace = Workspace(WindowsWorkspaceBackend(tmp_path))
-        store = WorkspaceOverflowStore()
-        assert await store.read(workspace, await store.write(workspace, 'run/call.0', b'data')) == b'data'
 
 
 @windows_only

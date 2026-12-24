@@ -103,12 +103,12 @@ _DACL_SECURITY_INFORMATION = 0x00000004
 _PROTECTED_DACL_SECURITY_INFORMATION = 0x80000000
 
 
-def make_directory_private(directory: str | Path) -> None:
+def make_directory_private(directory: str | Path) -> bool:
     """Give only its owner, SYSTEM and Administrators access to `directory` and what it holds, on Windows.
 
     Existing contents lose the access they inherited, but keep any granted on them directly.
     Raises `PermissionError` when `directory` is a symlink or junction, or belongs to another account.
-    On a filesystem without ACLs, such as exFAT, it raises an `OSError` with `errno.ENOTSUP`.
+    Returns `False`, changing nothing, on a filesystem without ACLs, such as exFAT; else `True`.
     """
     if not _on_windows():
         raise NotImplementedError('`make_directory_private` only runs on Windows.')
@@ -130,7 +130,7 @@ def make_directory_private(directory: str | Path) -> None:
     text = wintypes.LPWSTR()
     try:
         if not _has_acls(kernel32, handle):
-            raise OSError(errno.ENOTSUP, 'is on a filesystem without ACLs, so it cannot be made private', directory)
+            return False
 
         # `FileAttributeTagInfo`: the attributes, then the reparse tag. Only a tag with the name surrogate bit leads
         # elsewhere; OneDrive's folders have another.
@@ -159,7 +159,7 @@ def make_directory_private(directory: str | Path) -> None:
         )
         flags, _, entries = (text.value or '').partition('(')
         if 'P' in flags and entries == _PRIVATE_DACL.partition('(')[2]:
-            return
+            return True
 
         if not advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
             _PRIVATE_DACL, 1, ctypes.byref(private), None
@@ -174,6 +174,7 @@ def make_directory_private(directory: str | Path) -> None:
             handle, 1, information, None, None, dacl, None
         ):  # pragma: no cover - the handle has `WRITE_DAC`
             raise OSError(None, 'could not make the directory private', directory, status)
+        return True
     finally:
         for allocated in (text, current, private):
             kernel32.LocalFree(allocated)
@@ -261,8 +262,8 @@ def _write_script(script: str) -> str:
     """A new temporary directory holding `powershell_script(script)` as `_SCRIPT_NAME`.
 
     The script may hold secrets, so the directory is for this user alone: `mkdtemp` gives it mode `0o700`, and on
-    Windows it gets `_PRIVATE_DACL` before the script is written. UTF-8 with a BOM, like the harness's `command.ps1`,
-    so the file reads correctly with `-File` too; `ReadAllText` doesn't need it.
+    Windows it gets `_PRIVATE_DACL` before the script is written, unless its filesystem has no ACLs. UTF-8 with a BOM,
+    like the harness's `command.ps1`, so the file reads correctly with `-File` too; `ReadAllText` doesn't need it.
     """
     directory = tempfile.mkdtemp(prefix='pydantic-ai-')
     try:
