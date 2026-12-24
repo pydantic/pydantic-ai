@@ -1550,7 +1550,7 @@ def _hook_content_held(result: Any, handed: tuple[object, object] | None, capabi
     tool_return = cast(ToolReturn[Any], result)
     content = tool_return.content
     if content is None or (handed is not None and content is handed[0] and _content_items(content) == handed[1]):
-        return result
+        return tool_return
     # Imported here: `_tool_execution` imports the capabilities package's dependencies.
     from pydantic_ai._tool_execution import NestedCallContent, NestedCallSegment
 
