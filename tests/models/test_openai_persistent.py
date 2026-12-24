@@ -22,7 +22,9 @@ from pydantic_ai import (
     ModelResponse,
     NativeToolCallPart,
     NativeToolReturnPart,
+    OutputTokenLimitExceeded,
     ReasoningDeadlineExceeded,
+    TextPart,
     ThinkingPart,
     UserError,
     UserPromptPart,
@@ -30,6 +32,7 @@ from pydantic_ai import (
 )
 from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.models._continuation import merge_responses
+from pydantic_ai.models.function import FunctionModel
 
 from ..cassette_utils import request_json
 from ..conftest import try_import
@@ -214,6 +217,7 @@ async def test_persistent_reasoning_expiry_in_agent_run(allow_model_requests: No
         pytest.raises(ReasoningDeadlineExceeded, match='reasoning deadline passed') as exc_info,
     ):
         await agent.run('start')
+    assert isinstance(exc_info.value, OutputTokenLimitExceeded)
     assert 'max_tokens' not in str(exc_info.value)
     assert len(get_mock_responses_kwargs(client)) == 1
     expired = messages[1]
@@ -221,6 +225,21 @@ async def test_persistent_reasoning_expiry_in_agent_run(allow_model_requests: No
     assert expired.finish_reason == 'length'
     assert (expired.provider_details or {})['finish_reason'] == 'reasoning_deadline_exceeded'
     assert _timing_items(messages[:2]) == TIMING
+
+
+async def test_token_limit_after_native_tool_is_retried():
+    """Only an expired deadline stops the run: a response `max_tokens` cut off after a native tool can still succeed."""
+    cut_off = ModelResponse(
+        parts=[
+            NativeToolCallPart('web_search', {}, tool_call_id='call'),
+            NativeToolReturnPart('web_search', 'found', tool_call_id='call'),
+        ],
+        finish_reason='length',
+        provider_details={'finish_reason': 'max_output_tokens'},
+    )
+    replies = iter([cut_off, ModelResponse(parts=[TextPart('done')])])
+    result = await Agent(FunctionModel(lambda messages, info: next(replies))).run('start')
+    assert result.output == 'done'
 
 
 async def test_persistent_reasoning_expiry_after_text(allow_model_requests: None):
