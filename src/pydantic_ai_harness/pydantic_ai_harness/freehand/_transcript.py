@@ -200,6 +200,11 @@ class _EarlierHistory:
     part_count: int
     size_bytes: int
 
+    @property
+    def max_file_bytes(self) -> int:
+        """The file repeats what merging dropped, such as instructions, so it can be larger than this history."""
+        return max(_MAX_EDITED_TRANSCRIPT_BYTES, 2 * self.size_bytes)
+
 
 @dataclass
 class _TranscriptState:
@@ -1084,9 +1089,7 @@ class _EditableTranscript(AbstractCapability[AgentDepsT]):
                 return None
             raw = existing[:-3] + b',\n' + _dump_message_lines(_strip_request_scoped_parts(messages)) + b'\n]\n'
         elif earlier is not None:
-            # The file repeats what merging dropped, such as instructions, so it can be larger than this history.
-            max_bytes = max(_MAX_EDITED_TRANSCRIPT_BYTES, 2 * earlier.size_bytes)
-            _, existing, _ = await _read_transcript_bytes(ctx.workspace, workspace_path, max_bytes)
+            _, existing, _ = await _read_transcript_bytes(ctx.workspace, workspace_path, earlier.max_file_bytes)
             matched = None if existing is None else await _off_loop(ctx, _match_earlier_history, existing, earlier)
             if matched is None:
                 return None
@@ -1108,12 +1111,15 @@ class _EditableTranscript(AbstractCapability[AgentDepsT]):
         workspace_path: str,
         max_bytes: int,
         expected_sha: str,
+        earlier: _EarlierHistory | None = None,
     ) -> _TranscriptReadResult:
-        """Read `transcript.json` up to `max_bytes`, returning bytes only when its hash differs from `expected_sha`."""
+        """Read `transcript.json` up to `max_bytes`, returning bytes only when neither its hash nor `earlier` matches."""
         status, raw, size_bytes = await _read_transcript_bytes(ctx.workspace, workspace_path, max_bytes)
         if status != 'ok' or raw is None:
             return _TranscriptReadResult(status=status, size_bytes=size_bytes)
-        if _sha256(raw) == expected_sha:
+        if _sha256(raw) == expected_sha or (
+            earlier is not None and await _off_loop(ctx, _match_earlier_history, raw, earlier) is not None
+        ):
             return _TranscriptReadResult(status='unchanged', size_bytes=size_bytes)
         return _TranscriptReadResult(
             status='ok',
@@ -1269,8 +1275,10 @@ class _EditableTranscript(AbstractCapability[AgentDepsT]):
         candidate_path = await ctx.workspace.resolve(resolve_transcript_path(self.transcript_path, ctx.conversation_id))
         prefix = _strip_request_scoped_parts(messages[:anchor])
         prefix_bytes = _dump_messages(prefix)
-        max_bytes = max(_MAX_EDITED_TRANSCRIPT_BYTES, len(prefix_bytes))
-        read = await self._read_transcript_op(ctx, candidate_path, max_bytes, _sha256(prefix_bytes))
+        earlier = _describe_earlier_history(_strip_request_scoped_parts(messages))
+        assert earlier is not None
+        max_bytes = earlier.max_file_bytes
+        read = await self._read_transcript_op(ctx, candidate_path, max_bytes, _sha256(prefix_bytes), earlier=earlier)
         if read.status == 'oversized':
             display_path = resolve_transcript_path(self.transcript_path, ctx.conversation_id)
             return await self._reject_edit(

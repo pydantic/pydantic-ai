@@ -31,6 +31,7 @@ from pydantic_ai import (
     ModelRetry,
     RunContext,
     RunUsage,
+    ToolOutput,
     capture_run_messages,
 )
 from pydantic_ai._capability_parts import effective_authority
@@ -1139,6 +1140,61 @@ class TestFreehandEditableTranscript:
         edited = [p for m in second.all_messages() for p in m.parts if isinstance(p, FreehandEditedTranscriptPart)]
         assert [p.content for p in edited] == ['EDITED']
 
+    @pytest.mark.parametrize(
+        'meter',
+        [
+            pytest.param(True, marks=pytest.mark.moves_cache_prefix(reason=REQUEST_SCOPED_PROMPT_DROPPED)),
+            False,
+        ],
+    )
+    @pytest.mark.parametrize('ending', ['output-tool', 'deferred'])
+    async def test_unedited_transcript_is_not_read_back_after_a_final_tool_turn(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ending: str, meter: bool
+    ) -> None:
+        # Smaller than the final turn, so a limit based on the history before it would reject the file as an edit.
+        monkeypatch.setattr('pydantic_ai_harness.freehand._transcript._MAX_EDITED_TRANSCRIPT_BYTES', 16)
+        step = 0
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal step
+            step += 1
+            if step == 1:
+                return ModelResponse(parts=[ToolCallPart('shell', {'command': 'echo hi'})])
+            if step == 2 and ending == 'deferred':
+                return ModelResponse(parts=[ToolCallPart('needs_approval', {}, tool_call_id='deferred')])
+            [output_tool] = info.output_tools
+            return ModelResponse(parts=[ToolCallPart(output_tool.name, {'response': 'x' * 20_000})])
+
+        durability = RecordingDurability()
+        agent = Agent(
+            FunctionModel(respond),
+            name='freehand_final_tool_turn',
+            output_type=[ToolOutput(str), DeferredToolRequests],
+            capabilities=[
+                _workspace_cap(tmp_path),
+                Freehand(transcript_path='transcript.json', meter=meter),
+                durability,
+            ],
+        )
+
+        @agent.tool_plain
+        def needs_approval() -> str:
+            raise CallDeferred()
+
+        first = await agent.run('first')
+        assert isinstance(first.output, DeferredToolRequests) is (ending == 'deferred')
+        durability.results.clear()
+        if ending == 'deferred':
+            second = await agent.run(
+                message_history=first.all_messages(),
+                deferred_tool_results=DeferredToolResults(calls={'deferred': 'ok'}),
+            )
+        else:
+            second = await agent.run('next', message_history=first.all_messages())
+        assert _note_texts(second.all_messages()) == []
+        reads = [result for name, result in durability.results if name.endswith('read_transcript')]
+        assert reads and [read for read in reads if '"unchanged"' not in to_json(read).decode()] == []
+
     async def test_empty_conversation_id_uses_the_shared_default_path(self, tmp_path: Path) -> None:
         agent = Agent(
             FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('done')])),
@@ -2143,7 +2199,7 @@ class TestFreehandEditableTranscript:
         assert 'maximum depth' in notes5[0]
 
         # 6. File exceeds maximum size on resume -> rejected via stat/capped read without decoding.
-        (tmp_path / 'oversized_resume.json').write_text('[' + ' ' * 2048 + ']', encoding='utf-8')
+        (tmp_path / 'oversized_resume.json').write_text('[' + ' ' * 20_000 + ']', encoding='utf-8')
         with monkeypatch.context() as mp:
             mp.setattr('pydantic_ai_harness.freehand._transcript._MAX_EDITED_TRANSCRIPT_BYTES', 512)
             agent_oversized = Agent(
