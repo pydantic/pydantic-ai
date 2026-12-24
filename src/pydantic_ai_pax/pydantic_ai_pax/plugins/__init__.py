@@ -421,7 +421,7 @@ class BackgroundWork:
     """Work that outlives its turn, which Ctrl+X offers to stop after Esc; return it from `Plugin.background_work`."""
 
     id: str
-    """Unique among work of its `kind`."""
+    """Unique among work of its `kind`, from every plugin: pick a `kind` specific to yours, or a random ID."""
     kind: str
     """What it is, in the singular, such as `timer`."""
     name: str

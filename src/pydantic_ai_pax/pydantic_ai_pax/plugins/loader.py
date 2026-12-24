@@ -790,7 +790,7 @@ class SessionPlugins(Generic[DepsT]):
             try:
                 found += loaded.plugin.background_work()
             except Exception:
-                logging.getLogger(__name__).exception('Plugin %s failed to list its background work', name)
+                _LOGGER.exception('Plugin %s failed to list its background work', name)
         return found
 
     def spinners(self) -> list[Spinner]:
