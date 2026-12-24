@@ -4498,6 +4498,8 @@ class ModelRequest:
     the run was abnormally terminated by an exception or cancellation before the request was sent to the model.
     In that case `parts` holds only the tool returns that were collected, and is empty if none were.
     Appears in [`capture_run_messages`][pydantic_ai.capture_run_messages] output so consumers can detect partial state.
+    A run given a history that ends on an interrupted request closes out the calls still unanswered instead of running
+    them.
     """
 
     def __post_init__(self) -> None:

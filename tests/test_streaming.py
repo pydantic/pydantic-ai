@@ -99,7 +99,7 @@ from pydantic_ai.capabilities import (
 )
 from pydantic_ai.direct import model_request_stream
 from pydantic_ai.exceptions import ApprovalRequired, CallDeferred, ModelRetry
-from pydantic_ai.messages import ModelMessagesTypeAdapter
+from pydantic_ai.messages import ModelMessagesTypeAdapter, repair_messages
 from pydantic_ai.models import (
     CompletedStreamedResponse,
     _continuation,
@@ -6118,13 +6118,17 @@ async def test_history_saved_during_a_deferred_wait_resumes_only_the_waiting_cal
     ] == ['Send and publish', 'sent', 'The receipt is attached.', 'published']
 
 
-async def test_history_saved_during_a_deferred_wait_can_be_abandoned():
-    """Marked interrupted, the saved pause takes a new prompt, and the waiting call is closed out rather than run.
+@pytest.mark.parametrize('repair', [False, True], ids=['marked-interrupted', 'repaired'])
+async def test_history_saved_during_a_deferred_wait_can_be_abandoned(repair: bool):
+    """Marked interrupted or repaired, the saved pause takes a new prompt, and the waiting call is closed out rather than run.
 
     Not a VCR test: how a run repairs the history it is given is run-loop behavior no provider response affects.
     """
     agent, ran, history = await _crash_during_deferred_wait()
-    history[-1] = replace(history[-1], state='interrupted')
+    if repair:
+        history = repair_messages(history)
+    else:
+        history[-1] = replace(history[-1], state='interrupted')
     result = await agent.run('Never mind', message_history=history)
     assert result.output == 'done'
     assert ran == ['send_email']
