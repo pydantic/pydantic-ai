@@ -27,7 +27,7 @@ from pydantic_ai.messages import (
     UserSource,
 )
 from pydantic_ai.models.test import TestModel
-from pydantic_ai_harness.conversation_search import HistoryMatches, SnapshotHistorySource
+from pydantic_ai_harness.conversation_search import HistoryMatch, HistoryMatches, SnapshotHistorySource
 from pydantic_ai_harness.step_persistence import InMemoryStepStore, RunRecord
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary, SqliteSessionStore
 from pydantic_ai_pax.builtin_plugins import coder_recall
@@ -608,15 +608,14 @@ def _is_full_build(kwargs: dict[str, object]) -> bool:
     return all(kwargs.get(key) is None for key in _SCOPED)
 
 
-def _match_ids(matches: object) -> list[str]:
-    assert isinstance(matches, Sequence)
+def _match_ids(matches: Sequence[HistoryMatch]) -> list[str]:
     return sorted(match.conversation_id for match in matches)
 
 
 class _NeverScanned:
     """A fallback that proves recall used the index: scanning it is a test failure."""
 
-    async def list_runs(self) -> list[RunRecord]:
+    async def list_runs(self) -> list[RunRecord]:  # pragma: no cover
         raise AssertionError('recall scanned the fallback instead of using the warmed index')
 
     async def run_history(self, *, run_id: str) -> list[ModelMessage]:  # pragma: no cover
@@ -769,17 +768,16 @@ async def test_a_cancelled_scoped_warm_up_leaves_the_scope_unready(
     index = search_index(steps)
     assert index is not None
 
-    real = index.source.search
     started, cancelled = anyio.Event(), anyio.Event()
 
     async def hang_scope(query: str, **kwargs: object) -> object:
-        if kwargs.get('conversation_ids') is not None:
-            started.set()
-            try:
-                await anyio.sleep_forever()
-            finally:
-                cancelled.set()
-        return await real(query, **kwargs)  # pyright: ignore[reportArgumentType]
+        # The scoped warm-up runs before the full build, so it is the first search the build makes.
+        assert kwargs.get('conversation_ids') is not None
+        started.set()
+        try:
+            await anyio.sleep_forever()
+        finally:
+            cancelled.set()
 
     monkeypatch.setattr(index.source, 'search', hang_scope)
     scope = _scope(catalog, repo)
@@ -796,8 +794,7 @@ async def test_a_cancelled_scoped_warm_up_leaves_the_scope_unready(
 async def test_a_failing_scoped_warm_up_does_not_hold_up_the_full_build(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A scoped warm-up that keeps failing leaves its scope unready, and the full build still runs.
-    """
+    """A scoped warm-up that keeps failing leaves its scope unready, and the full build still runs."""
     store = SqliteSessionStore(database=tmp_path / 'sessions.db')
     steps = _indexed_steps(store)
     catalog = _StoreCatalog(store)
@@ -827,8 +824,7 @@ async def test_a_failing_scoped_warm_up_does_not_hold_up_the_full_build(
 async def test_a_failed_scoped_warm_up_is_retried_and_then_warms_the_scope(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A scoped warm-up that fails leaves the scope unready; while another process builds, the retry warms it.
-    """
+    """A scoped warm-up that fails leaves the scope unready; while another process builds, the retry warms it."""
     import fcntl
 
     monkeypatch.setattr(search_index_module, '_INDEX_RETRY_SECONDS', 0.01)

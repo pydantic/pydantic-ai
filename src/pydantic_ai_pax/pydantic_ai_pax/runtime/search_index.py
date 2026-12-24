@@ -107,12 +107,12 @@ class SearchIndex:
             await anyio.sleep(_INDEX_RETRY_SECONDS)
 
     async def _warm_scopes(self) -> None:
-        """Index each registered scope's conversations before the build lock, newest first, so repository recall
-        uses the index for them while the full build runs.
+        """Index each registered scope's conversations before the build lock.
 
-        A completed scope's ids join `_warmed`. A warm-up that is cancelled or fails leaves its scope unready, for
-        a later retry: `_warmed` grows only once a scope's search returns. A failure is logged rather than raised, so
-        a scope that keeps failing doesn't hold up the full build. An empty scope needs no search.
+        So repository recall uses the index for them while the full build runs. A completed scope's ids join
+        `_warmed`. A warm-up that is cancelled or fails leaves its scope unready, for a later retry: `_warmed` grows
+        only once a scope's search returns. A failure is logged rather than raised, so a scope that keeps failing
+        doesn't hold up the full build. An empty scope needs no search.
         """
         for scope in list(self._scopes.values()):
             try:
