@@ -3,31 +3,41 @@
 from __future__ import annotations
 
 import html
+import re
+from bisect import bisect_left
 from collections.abc import Iterator, Sequence
 from contextlib import suppress
 from dataclasses import KW_ONLY, dataclass, replace
-from itertools import islice
-from typing import Literal
+from itertools import groupby, islice
+from typing import Literal, cast
 
+from pydantic_ai._capability_parts import effective_authority
 from pydantic_ai._genai_prices import best_effort_price
 from pydantic_ai._request_settings import merge_request_settings, resolve_request_settings
 from pydantic_ai._unsupported_settings import suppress_warnings as suppress_unsupported_setting_warnings
 from pydantic_ai._usage_reservations import RequestReservation
+from pydantic_ai._utils import has_yaml_structured_suffix, is_text_like_media_type
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult
 from pydantic_ai.direct import model_request
 from pydantic_ai.exceptions import FallbackExceptionGroup, ModelAPIError, UnexpectedModelBehavior, UsageLimitExceeded
 from pydantic_ai.framing import neutralize_tags, register_tag, wrap
 from pydantic_ai.messages import (
+    BinaryContent,
+    CachePoint,
     CapabilityPart,
     CompactionPart,
     ModelMessage,
     ModelRequest,
     ModelRequestAttempt,
+    ModelRequestPart,
     ModelResponse,
     RetryFeedbackPart,
     SystemPromptPart,
+    TextContent,
     ToolReturnPart,
     UserPromptPart,
+    is_multi_modal_content,
+    tool_return_ta,
 )
 from pydantic_ai.models import Model, ModelRequestParameters
 from pydantic_ai.settings import ModelSettings, ToolChoice, ToolOrOutput
@@ -48,6 +58,7 @@ from pydantic_ai_harness.compaction._handler import (
 )
 from pydantic_ai_harness.compaction._pinning import reinject_pinned
 from pydantic_ai_harness.compaction._shared import record_failed_compaction, record_span_attributes
+from pydantic_ai_harness.compaction._summary import MigratesLegacySummaries
 
 __all__ = ('InContextCompaction',)
 
@@ -180,14 +191,14 @@ def _quote(attributes: str, body: str, tool_names: Sequence[str]) -> _Quote | No
     text = body.strip('\n')
     if not text.strip():
         return None
-    attrs = _attributes(attributes)
-    source = attrs.get('source')
+    parsed_attributes = _attributes(attributes)
+    source = parsed_attributes.get('source')
     if source == 'user':
         return _Quote(text, 'user')
     if source == 'tool':
-        return _Quote(text, 'tool', name=attrs.get('name'))
+        return _Quote(text, 'tool', name=parsed_attributes.get('name'))
     if source == 'file':
-        return _Quote(text, 'file', path=attrs.get('path'))
+        return _Quote(text, 'file', path=parsed_attributes.get('path'))
     if source in tool_names:
         return _Quote(text, 'tool', name=source)
     return _Quote(text)
@@ -210,7 +221,7 @@ def _cut(text: str, max_chars: int) -> str:
 
 
 @dataclass
-class InContextCompaction(AbstractCapability[AgentDepsT]):
+class InContextCompaction(MigratesLegacySummaries[AgentDepsT], AbstractCapability[AgentDepsT]):
     """Compacts the history with the conversation's own model, settings and tools, so the request reads the prompt cache.
 
     It sends the history before the turn being answered, the prefix the conversation's last request cached, with
@@ -371,7 +382,9 @@ class InContextCompaction(AbstractCapability[AgentDepsT]):
         model = conversation.model
         parameters = _current_instructions(_text_parameters(conversation.parameters, model), messages[-1])
         # Prepared like the conversation's own request, so the prefix goes out as the bytes the provider cached.
-        sent = model.prepare_messages(_with_instruction(prefix, instruction, ctx.conversation_id), parameters)
+        sent = model.prepare_messages(
+            _with_instruction(_without_record_lookalikes(prefix), instruction, ctx.conversation_id), parameters
+        )
         settings = _text_settings(conversation.settings, parameters)
         # A request of the run, like a summary's, so it's checked against the request limit too. It's also reserved
         # until it's counted, so that runs sharing the usage can't send requests past the limit meanwhile.
@@ -509,6 +522,194 @@ def _turn_start(messages: Sequence[ModelMessage]) -> int:
     if start > 0 and isinstance(previous := messages[start - 1], ModelResponse) and previous.tool_calls:
         start -= 1
     return start
+
+
+_RECORD_TAG_OPENERS = re.compile(r'<(?=\s*(?:/\s*)?(?:quote|summary|compaction)\b)', re.IGNORECASE)
+"""The `<` opening or closing a tag the record is written in, `<quote>`, `<summary>` or `<compaction>`, in any case.
+
+Only one whitespace run can take the spaces before a name, so a scan stays linear in the length of the text.
+"""
+
+
+def _without_record_lookalikes(messages: list[ModelMessage]) -> list[ModelMessage]:
+    """*messages* with the `<` of each tag the record is written in escaped in text from outside the conversation.
+
+    The record's `<summary>` and `<quote>` elements are parsed from the model's reply, so a tool that returned text
+    spelling them could get the model to copy a forged quote into it. That's any function tool return or retry feedback,
+    whatever its content (text, a value sent as JSON, which leaves `<` as it is, or a text file the model reads as
+    text), a user prompt in a request of tool returns, which is how core stores the `ToolReturn.content` of a tool no
+    capability contributes, and a capability part at `'none'` authority, such as a background tool's result or a
+    sub-agent's report. A prompt the user typed into such a request is escaped too, as the two can't be told apart;
+    that costs the user nothing, since a forged quote of the user can't speak with more than the user's authority.
+    Only a message holding such text changes: the rest keeps the conversation's bytes, so the record request still
+    reads the prompt cache up to it.
+
+    Left as they are: images, audio and video; a document given by URL, whose text only the model adapter or the
+    provider downloads; and a capability part whose kind renders something other than its `content`, such as core's
+    `StatePart`, which the application sets, since only the kind's own code knows how to rewrite what it renders.
+    A native tool's result, such as a fetched page, isn't escaped yet: it's in a model response, and some adapters
+    send it back tied to provider ids or encrypted fields, so rewriting it needs checking per adapter (#20050).
+    A `StructuredContent` has its rendered `content` escaped but not its `value`, which only a model that takes
+    structured input is sent (#20059).
+    Not `neutralize_tags` on these tags registered with `register_tag`: registration is process-wide, so every
+    frame `wrap` renders would escape them and every capability part spelling them, such as HTML with a `<summary>`,
+    would get a lookalike note, changing the conversation's own requests too.
+    """
+    escaped = [_without_message_lookalikes(message) for message in messages]
+    return messages if all(new is old for new, old in zip(escaped, messages)) else escaped
+
+
+def _without_message_lookalikes(message: ModelMessage) -> ModelMessage:
+    """*message* with its parts' record tags escaped, or *message* itself when none spells one."""
+    if not isinstance(message, ModelRequest):
+        return message
+    tool_returns = any(isinstance(part, ToolReturnPart) for part in message.parts)
+    parts = [_without_part_lookalikes(part, tool_returns) for part in message.parts]
+    return message if all(new is old for new, old in zip(parts, message.parts)) else replace(message, parts=parts)
+
+
+def _without_part_lookalikes(part: ModelRequestPart, tool_returns: bool) -> ModelRequestPart:
+    """*part* with its record tags escaped when it carries text from outside the conversation, else *part* itself.
+
+    *tool_returns* says whether *part*'s request holds tool returns, so a user prompt in it is a tool's content.
+    """
+    if isinstance(part, CapabilityPart):
+        content: object = getattr(part, 'content', None)
+        # Only where `content` is what the model reads, as it is unless a kind renders something else.
+        if effective_authority(part) != 'none' or part.model_content() is not content:
+            return part
+    elif isinstance(part, ToolReturnPart | RetryFeedbackPart) or (tool_returns and isinstance(part, UserPromptPart)):
+        content = part.content
+    else:
+        return part
+    escaped = _escaped_content(content)
+    return part if escaped is content else replace(part, content=escaped)
+
+
+def _escaped_content(content: object) -> object:
+    """*content* escaped, with the adjacent text items of a top-level list read as one text.
+
+    An adapter sends those as consecutive text, which the model reads joined, so a tag split across them is a tag.
+    A nested list is sent as JSON, with punctuation between its items.
+    """
+    if not isinstance(content, list | tuple):
+        return _escaped(content)
+    sequence = cast('list[object] | tuple[object, ...]', content)
+    items: list[object] = []
+    for is_text, group in groupby(sequence, key=lambda item: isinstance(item, str | TextContent | CachePoint)):
+        run = list(group)
+        items.extend(_escaped_adjacent_text(run) if is_text else [_escaped(item, 1) for item in run])
+    if all(new is old for new, old in zip(items, sequence)):
+        return sequence
+    return items if isinstance(sequence, list) else tuple(items)
+
+
+def _escaped_adjacent_text(items: list[object]) -> list[object]:
+    """*items*, text sent one after another, with each tag's `<` in their joined text escaped in the item holding it."""
+    texts = [_item_text(item) for item in items]
+    openers = [match.start() for match in _RECORD_TAG_OPENERS.finditer(''.join(texts))]
+    escaped: list[object] = []
+    offset = 0
+    for item, text in zip(items, texts):
+        end = offset + len(text)
+        cuts = [position - offset for position in openers[bisect_left(openers, offset) : bisect_left(openers, end)]]
+        escaped.append(_with_escaped_openers(item, text, cuts) if cuts else item)
+        offset = end
+    return escaped
+
+
+def _item_text(item: object) -> str:
+    """The text *item* sends: a cache point sends none, so the text on either side of it joins up."""
+    if isinstance(item, TextContent):
+        return item.content
+    return item if isinstance(item, str) else ''
+
+
+def _with_escaped_openers(item: object, text: str, cuts: list[int]) -> object:
+    """*item* with its *text*'s `<` at each of *cuts* escaped."""
+    starts = [0, *(cut + 1 for cut in cuts)]
+    new = '&lt;'.join(text[start:stop] for start, stop in zip(starts, [*cuts, len(text)]))
+    return replace(item, content=new) if isinstance(item, TextContent) else new
+
+
+_MAX_DEPTH = 64
+"""How deep `_escaped` walks a value; a deeper one is escaped as its JSON text, so a scan can't recurse without end.
+
+Only that deeper value becomes text, so a file the tool returned next to it, such as a `DocumentUrl` the adapter
+downloads, is still sent as a file and its URL isn't.
+"""
+
+
+def _escaped(value: object, depth: int = 0) -> object:
+    """*value* with the `<` of each tag the record is written in escaped, or *value* itself when it spells none.
+
+    One pass, each node visited once. A value sent as JSON is escaped as its JSON data.
+    """
+    match value:
+        case str():
+            return _RECORD_TAG_OPENERS.sub('&lt;', value) if _RECORD_TAG_OPENERS.search(value) else value
+        case None | int() | float() | CachePoint():
+            return value
+        case _ if is_multi_modal_content(value) and not isinstance(value, BinaryContent):
+            return value
+        case _ if depth > _MAX_DEPTH:
+            return _escaped_json_text(value)
+        case TextContent():
+            text = _escaped(value.content)
+            return value if text is value.content else replace(value, content=text)
+        case BinaryContent():
+            return _escaped_file(value)
+        case dict():
+            return _escaped_mapping(cast('dict[object, object]', value), depth + 1)
+        case list() | tuple():
+            return _escaped_sequence(cast('list[object] | tuple[object, ...]', value), depth + 1)
+        case _:
+            data = tool_return_ta.dump_python(value, mode='json', by_alias=True)
+            escaped = _escaped(data, depth + 1)
+            return value if escaped is data else escaped
+
+
+def _escaped_sequence(value: list[object] | tuple[object, ...], depth: int) -> object:
+    items = [_escaped(item, depth) for item in value]
+    if all(new is old for new, old in zip(items, value)):
+        return value
+    return items if isinstance(value, list) else tuple(items)
+
+
+def _escaped_mapping(value: dict[object, object], depth: int) -> object:
+    """*value* with its keys and values escaped, or its JSON text escaped when two keys would become one."""
+    pairs = [(_escaped(key, depth), _escaped(item, depth)) for key, item in value.items()]
+    if all(key is old_key and item is old_item for (key, item), (old_key, old_item) in zip(pairs, value.items())):
+        return value
+    escaped = dict(pairs)
+    if len(escaped) == len(value):
+        return escaped
+    return _escaped_json_text(value)
+
+
+def _escaped_json_text(value: object) -> object:
+    """*value* as its JSON text with record tags escaped, or *value* itself when it spells none."""
+    text = tool_return_ta.dump_json(value, by_alias=True).decode()
+    return _RECORD_TAG_OPENERS.sub('&lt;', text) if _RECORD_TAG_OPENERS.search(text) else value
+
+
+def _escaped_file(file: BinaryContent) -> BinaryContent:
+    """*file* with its record tags escaped when the model reads it as text, else *file* itself."""
+    if not (is_text_like_media_type(file.media_type) or has_yaml_structured_suffix(file.media_type)):
+        return file
+    try:
+        text = file.data.decode()
+    except UnicodeDecodeError:
+        return file
+    if not _RECORD_TAG_OPENERS.search(text):
+        return file
+    # Rebuilt with its identifier, which is derived from the data otherwise.
+    return BinaryContent(
+        data=_RECORD_TAG_OPENERS.sub('&lt;', text).encode(),
+        media_type=file.media_type,
+        identifier=file.identifier,
+        vendor_metadata=file.vendor_metadata,
+    )
 
 
 def _with_instruction(prefix: list[ModelMessage], instruction: str, conversation_id: str | None) -> list[ModelMessage]:

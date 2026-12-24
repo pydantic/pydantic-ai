@@ -27,7 +27,7 @@ from pydantic_ai_pax.runtime.worktrees import (
     repository_root,
 )
 
-_SCP_URL = re.compile(r'[\w.-]+@[\w.-]+:')
+_SCP_URL = re.compile(r'\A[\w.-]+@[\w.-]+:')
 """Git's scp-like syntax, `git@github.com:owner/repo.git`."""
 
 

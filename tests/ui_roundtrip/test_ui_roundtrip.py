@@ -129,15 +129,15 @@ with try_import() as imports_successful:
     from pydantic_ai.ui.ag_ui import AGUIAdapter
     from pydantic_ai.ui.vercel_ai import VercelAIAdapter, VercelAIEventStream
 
+    from ..models.mock_anthropic import (
+        MockAnthropic,
+        completion_message as anthropic_completion,
+        get_mock_chat_completion_kwargs as anthropic_request_kwargs,
+    )
     from ..models.mock_openai import (
         MockOpenAI,
         completion_message as openai_completion,
         get_mock_chat_completion_kwargs as openai_request_kwargs,
-    )
-    from ..models.test_anthropic import (
-        MockAnthropic,
-        completion_message as anthropic_completion,
-        get_mock_chat_completion_kwargs as anthropic_request_kwargs,
     )
 
 pytestmark = [

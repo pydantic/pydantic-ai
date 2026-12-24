@@ -559,6 +559,11 @@ async def test_destroying_the_last_workspace_of_a_clone_deletes_the_clone(direct
     await workspaces.destroy(third.id)
     assert (clone / '.git').is_dir(), 'a stash no remote has'
     git(clone, 'stash', 'drop')
+    git(clone, 'switch', '--detach')
+    git(clone, *identity, 'commit', '--allow-empty', '-m', 'Detached')
+    await workspaces.destroy((await workspaces.create(kind='clones')).id)
+    assert (clone / '.git').is_dir(), 'a commit only a detached `HEAD` reaches'
+    git(clone, 'switch', 'main')
     await workspaces.destroy((await workspaces.create(kind='clones')).id)
     assert [path.name for path in (directory / 'clones').iterdir()] == ['.locks']
 

@@ -138,7 +138,10 @@ replay reproduces them while distinct snapshots at the same step and state keep
 their order. A tool call's event is keyed on `step_index`, its kind and the
 call's ID, not on the order parallel calls start or finish in, so a recovery that
 runs them again in another order, such as a retried Prefect flow, records each
-one once.
+one once. The sequences live on the run, in a run-scoped
+[`CapabilityState`](https://pydantic.dev/docs/ai/capabilities/custom/#per-run-state-isolation),
+and the hooks that advance them run in workflow code, so a replay or recovery
+counts the journaled writes again in the same order.
 
 > [!WARNING]
 > **Compatibility impact: recorded tool-failure operations.** Recording a tool

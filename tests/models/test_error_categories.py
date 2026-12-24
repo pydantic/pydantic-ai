@@ -8,7 +8,9 @@ Mock transports use `localhost` base URLs, which VCR ignores.
 
 from __future__ import annotations as _annotations
 
+import binascii
 import json
+import struct
 import sys
 from collections.abc import AsyncIterator, Callable
 from contextlib import nullcontext
@@ -217,6 +219,26 @@ def _bedrock_invoke_error(status_code: int, code: str, message: str) -> Handler:
         {'message': message},
         headers={'X-Amzn-ErrorType': f'{code}:http://internal.amazon.com/coral/com.amazon.bedrock/'},
     )
+
+
+def _bedrock_invoke_stream_exception(code: str, message: str) -> Handler:
+    """A Bedrock InvokeModel stream that fails with an AWS event stream `exception` message, as Bedrock documents one.
+
+    `AsyncAnthropicBedrock` raises it as a stream `error` event whose `type` is the code.
+    """
+    headers = b''
+    header_values = {':exception-type': code, ':content-type': 'application/json', ':message-type': 'exception'}
+    for name, value in header_values.items():
+        headers += struct.pack('>B', len(name)) + name.encode() + struct.pack('>BH', 7, len(value)) + value.encode()
+    payload = json.dumps({'message': message}).encode()
+    prelude = struct.pack('>II', 16 + len(headers) + len(payload), len(headers))
+    frame = prelude + struct.pack('>I', binascii.crc32(prelude)) + headers + payload
+    content = frame + struct.pack('>I', binascii.crc32(frame))
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, content=content, headers={'content-type': 'application/vnd.amazon.eventstream'})
+
+    return handler
 
 
 def _groq(handler: Handler) -> Model:
@@ -527,6 +549,28 @@ _DEEPLY_NESTED_RAW = '[' * 1_000 + ']' * 1_000
 def _openrouter_metadata_raw_error(raw: object, code: int | str = 400, **metadata: object) -> dict[str, object]:
     """An OpenRouter error that forwards the upstream provider's error in `metadata.raw`."""
     return {'error': {'code': code, 'message': 'Provider returned error', 'metadata': {'raw': raw, **metadata}}}
+
+
+_BEDROCK_STREAM_EXCEPTIONS: list[tuple[str, str, str, set[type[ModelAPIError]], int]] = [
+    ('rate-limit', 'throttlingException', 'Too many tokens, please wait.', {ModelHTTPError, ModelRateLimitError}, 429),
+    ('unavailable', 'serviceUnavailableException', 'Unavailable.', {ModelHTTPError, ModelUnavailableError}, 503),
+    ('internal', 'internalServerException', 'Internal server error.', {ModelHTTPError, ModelServerError}, 500),
+    ('validation', 'validationException', 'Malformed input request.', _REJECTED, 400),
+    ('context-window', 'validationException', 'Input is too long for requested model.', _CONTEXT_WINDOW, 400),
+    ('model-stream-error', 'modelStreamErrorException', 'Stream failed.', {ModelHTTPError, ModelServerError}, 424),
+    (
+        'model-timeout',
+        'modelTimeoutException',
+        'The model took too long.',
+        {ModelHTTPError, ModelConnectionError, ModelTimeoutError},
+        408,
+    ),
+]
+"""Each exception Bedrock documents inside an InvokeModel stream, with the error it raises on `AsyncAnthropicBedrock`.
+
+That's the status and category Bedrock documents for it, as `BedrockConverseModel` raises it (see
+`test_bedrock_error_category`), not a bare `ModelAPIError`.
+"""
 
 
 CASES = [
@@ -1129,6 +1173,17 @@ CASES = [
         handler=_bedrock_invoke_error(400, 'ValidationException', 'Malformed input request, please reformat.'),
         categories=_REJECTED,
         attrs={'status_code': 400, 'provider_error_code': 'ValidationException'},
+    ),
+    *(
+        Case(
+            id=f'anthropic-bedrock-stream-{case_id}',
+            model=_anthropic_bedrock,
+            handler=_bedrock_invoke_stream_exception(code, message),
+            categories=categories,
+            attrs={'status_code': status_code, 'in_stream': True, 'provider_error_code': code},
+            stream=True,
+        )
+        for case_id, code, message, categories, status_code in _BEDROCK_STREAM_EXCEPTIONS
     ),
     Case(
         id='anthropic-stream-overloaded',
@@ -2837,21 +2892,48 @@ CASES.extend(
 )
 
 
-@pytest.mark.parametrize('case', CASES, ids=[case.id for case in CASES])
-async def test_http_provider_error_category(allow_model_requests: None, case: Case):
-    agent = Agent(case.model(case.handler))
-    with pytest.raises(ModelAPIError) as exc_info:
-        if case.stream:
-            # The error arrives before the first output part, while the stream is being opened.
-            await agent.run_stream('hello').__aenter__()
-        else:
-            await agent.run('hello')
+_MAX_GROUP_SIZE: dict[str, int] = {'cohere': 1}
 
-    exc = exc_info.value
-    assert {cls for cls in _CATEGORIES if isinstance(exc, cls)} == case.categories
-    for attr, expected in case.attrs.items():
-        assert getattr(exc, attr) == expected, attr
-    assert (exc.__cause__ is not None) == case.has_cause
+
+def _group_cases_by_model(cases: list[Case], *, chunk_size: int = 8) -> list[tuple[str, tuple[Case, ...]]]:
+    grouped: dict[str, list[Case]] = {}
+    for case in cases:
+        grouped.setdefault(case.model.__name__.lstrip('_'), []).append(case)
+    result: list[tuple[str, tuple[Case, ...]]] = []
+    for provider, group in grouped.items():
+        limit = _MAX_GROUP_SIZE.get(provider, chunk_size)
+        if len(group) <= limit:
+            result.append((provider, tuple(group)))
+        else:
+            for idx in range(0, len(group), limit):
+                result.append((f'{provider}-{idx // limit}', tuple(group[idx : idx + limit])))
+    return result
+
+
+_GROUPED_CASES = _group_cases_by_model(CASES)
+
+
+@pytest.mark.parametrize(
+    ('provider', 'cases'),
+    _GROUPED_CASES,
+    ids=[provider for provider, _ in _GROUPED_CASES],
+)
+async def test_http_provider_error_category(allow_model_requests: None, provider: str, cases: tuple[Case, ...]):
+    del provider
+    for case in cases:
+        agent = Agent(case.model(case.handler))
+        with pytest.raises(ModelAPIError) as exc_info:
+            if case.stream:
+                # The error arrives before the first output part, while the stream is being opened.
+                await agent.run_stream('hello').__aenter__()
+            else:
+                await agent.run('hello')
+
+        exc = exc_info.value
+        assert {cls for cls in _CATEGORIES if isinstance(exc, cls)} == case.categories, case.id
+        for attr, expected in case.attrs.items():
+            assert getattr(exc, attr) == expected, f'{case.id}: {attr}'
+        assert (exc.__cause__ is not None) == case.has_cause, case.id
 
 
 _LEGACY_GOOGLE_ERRORS = [
@@ -2958,21 +3040,32 @@ def _error_summary(exc: ModelHTTPError) -> tuple[object, ...]:
     )
 
 
-@pytest.mark.parametrize('case', _GAVE_UP_TWINS, ids=[case.id for case in _GAVE_UP_TWINS])
-async def test_transport_gave_up_status_error_category(allow_model_requests: None, case: Case):
+_GROUPED_GAVE_UP_TWINS = _group_cases_by_model(_GAVE_UP_TWINS)
+
+
+@pytest.mark.parametrize(
+    ('provider', 'cases'),
+    _GROUPED_GAVE_UP_TWINS,
+    ids=[provider for provider, _ in _GROUPED_GAVE_UP_TWINS],
+)
+async def test_transport_gave_up_status_error_category(
+    allow_model_requests: None, provider: str, cases: tuple[Case, ...]
+):
     """A status a retrying transport gave up on raises what the provider SDK raises for the same response.
 
     That's the same error category, provider error code and type, suggested model ID, hint and `retry_after`.
     """
+    del provider
 
-    async def error(handler: Handler) -> ModelHTTPError:
+    async def error(case: Case, handler: Handler) -> ModelHTTPError:
         with pytest.raises(ModelHTTPError) as exc_info:
             await Agent(case.model(handler)).run('hello')
         return exc_info.value
 
-    sdk_error = await error(case.handler)
-    gave_up_error = await error(gave_up_on(case.handler))
-    assert _error_summary(gave_up_error) == _error_summary(sdk_error)
+    for case in cases:
+        sdk_error = await error(case, case.handler)
+        gave_up_error = await error(case, gave_up_on(case.handler))
+        assert _error_summary(gave_up_error) == _error_summary(sdk_error), case.id
 
 
 def _retrying_openai(client: httpx2.AsyncClient) -> Model:

@@ -657,9 +657,10 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
         return pool_accounts, listed_accounts, configured_chains
 
     async def _offered_models(self) -> tuple[str, ...]:
-        """What `/model` lists, for delegation to offer, when it holds a model besides the active one.
+        """The saved models, their signed-in profile variants and the active model, for delegation to offer.
 
-        Empty when `sub_agent_models` is configured, so that menu stays the only one, or when sub-agents are off.
+        Empty when that leaves no model besides the active one, when `sub_agent_models` is configured, so that menu
+        stays the only one, or when sub-agents are off.
         Excludes saved models whose signed-in account or profile credentials are missing.
         Read when the plugin loads, so the menu in the tool schema changes only when the saved models do and
         `/reload` or a new session reads them.

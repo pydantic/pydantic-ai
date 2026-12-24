@@ -11,6 +11,7 @@ from collections.abc import AsyncIterable, Awaitable, Callable, Container, Corou
 from contextlib import AsyncExitStack, ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import KW_ONLY, dataclass, field as dataclass_field, replace
+from decimal import Decimal
 from functools import partial
 from itertools import pairwise
 from typing import Any, Generic, Literal, Protocol, TypeVar
@@ -1498,7 +1499,8 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         # Temporal runs a restored context in workflow code, and DBOS a restored context at all, only in a child workflow.
         if not (isinstance(ctx, DurableRunContext) and ctx.in_durable_context and ctx.agent is not None):
             return
-        if not _runs_child_workflows(ctx.agent):
+        durability = BaseDurabilityCapability.from_agent(ctx.agent)
+        if durability is None or durability.engine_spec.engine_name not in ('Temporal', 'DBOS'):
             return
         if (
             self._include_self
@@ -1673,6 +1675,10 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             return exhausted
         task_id = resume or _new_task_id(ctx, owner)
         start_type = TaskAssignedEvent if previous is None else TaskResumedEvent
+        # A worker counts from zero, so it's sent what's left of the limits its usage is added to.
+        sent_limits = ctx.usage_limits
+        if self._forward_usage and sent_limits is not None:
+            sent_limits = _remaining_limits(ctx.usage, sent_limits)
         # The task counts as running while listeners see it, so concurrent delegations can't overrun the limit.
         with owner.starting(conversation_id):
             # The observer gets the start once the task runs, so a vetoed start reaches only listeners.
@@ -1691,7 +1697,8 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
                     task_authority=task_authority,
                     steering_authority=task_authority,
                     forward_events=self._forward_events,
-                    usage_limits=ctx.usage_limits,
+                    usage_limits=sent_limits,
+                    deadline=ctx.deadline,
                 ),
             )
         if start.vetoed:
@@ -2246,6 +2253,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
                 own_budget=own_budget,
                 child_usage=child_usage,
                 serving_model=serving_model,
+                run_model=run_model,
                 messages=messages,
                 forwarding=_Forwarding(task, ctx.tool_call_id) if forward_deferred else None,
             )
@@ -2503,6 +2511,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         own_budget: bool,
         child_usage: RunUsage | None,
         serving_model: ServingModelRecorder,
+        run_model: Model | KnownModelName | str | None,
         messages: Sequence[ModelMessage],
         forwarding: _Forwarding | None = None,
     ) -> _Ended:
@@ -2542,7 +2551,8 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             # A shared or ancestor limit: propagate to the delegation whose budget it is.
             raise
         except (ModelRetry, UnexpectedModelBehavior) as exc:
-            return self._model_error_outcome(agent_name, sub_agent, exc)
+            model = _answered_by(serving_model, run_model, sub_agent.agent.model)
+            return self._model_error_outcome(agent_name, sub_agent, exc, model=model)
         except _ALWAYS_PROPAGATE:
             raise
         except Exception as exc:
@@ -2575,12 +2585,17 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         return _Ended(outcome='ok', output=str(result.output))
 
     def _model_error_outcome(
-        self, agent_name: str, sub_agent: SubAgent[AgentDepsT], exc: ModelRetry | UnexpectedModelBehavior
+        self,
+        agent_name: str,
+        sub_agent: SubAgent[AgentDepsT],
+        exc: ModelRetry | UnexpectedModelBehavior,
+        *,
+        model: str | None,
     ) -> _Ended:
         """Return a child's soft model error to the parent, or raise it as a retry, per `on_model_error`."""
         error_summary: str | None = None
         if isinstance(exc, ContentFilterError):
-            formatted, error_summary = format_classified_error(exc)
+            formatted, error_summary = format_classified_error(exc, model_name=model)
             failure = f'Sub-agent {agent_name!r} failed: {formatted}'
         else:
             failure = f'Sub-agent {agent_name!r} failed: {exc}'
@@ -2764,6 +2779,27 @@ def _unsettled_output_call(response: ModelResponse, request: ModelMessage, outpu
     return any(call.tool_name in output_tools and call.tool_call_id not in answered for call in response.tool_calls)
 
 
+def _remaining_limits(usage: RunUsage, limits: UsageLimits) -> UsageLimits:
+    """What's left of `limits` after `usage`, counting what's in flight, for a run whose own usage starts from zero.
+
+    `per_request_input_tokens_limit` caps each request on its own, so it carries over as is.
+    """
+
+    def left(limit: int | None, used: int) -> int | None:
+        return None if limit is None else max(limit - used, 0)
+
+    cost = limits.cost_limit
+    return replace(
+        limits,
+        cost_limit=None if cost is None else max(cost - (usage.cost or 0), Decimal(0)),
+        request_limit=left(limits.request_limit, usage.requests + reserved_requests(usage)),
+        tool_calls_limit=left(limits.tool_calls_limit, usage.tool_calls + reserved_tool_calls(usage)),
+        input_tokens_limit=left(limits.input_tokens_limit, usage.input_tokens),
+        output_tokens_limit=left(limits.output_tokens_limit, usage.output_tokens),
+        total_tokens_limit=left(limits.total_tokens_limit, usage.total_tokens),
+    )
+
+
 def _managed_limits(usage: RunUsage, *, parent: UsageLimits | None, child: UsageLimits) -> UsageLimits:
     """Cap shared accounting by both budgets, including concurrent sibling spend.
 
@@ -2803,12 +2839,6 @@ def _managed_limits(usage: RunUsage, *, parent: UsageLimits | None, child: Usage
 def _bound_to_durability(agent: AbstractAgent[Any, Any]) -> bool:
     """Whether `agent` has a durability capability of its own."""
     return BaseDurabilityCapability.from_agent(agent) is not None
-
-
-def _runs_child_workflows(agent: AbstractAgent[Any, Any]) -> bool:
-    """Whether `agent` is bound to an engine that runs a `SubAgents` delegation as a child workflow."""
-    durability = BaseDurabilityCapability.from_agent(agent)
-    return durability is not None and durability.engine_spec.engine_name in ('Temporal', 'DBOS')
 
 
 def _check_remote(ctx: RunContext[Any], agent_name: str, model: str | None) -> None:

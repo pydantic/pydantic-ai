@@ -64,7 +64,9 @@ print(PlanItem.model_validate(item).status.value)
 Key parameters:
 
 - `guidance=None`: `None` = built-in guidance, `''` = none, a string replaces it.
-- `store=None`: `None` = fresh in-memory plan per run. Pass a `PlanStore` to persist.
+- `store=None`: `None` = fresh in-memory plan per run. Under a durability capability (with no `store` or
+  `store_resolver`) the plan lives in the run's capability state instead, and plan tools run one at a time. Pass a
+  `PlanStore` to persist; under durable execution it must be reachable from every worker.
 - `store_resolver=None`: `Callable[[RunContext], PlanStore]`, wins over `store` (per-tenant stores).
 - `enable_subtasks=False`, `inject=True` (show the model the plan). Turn on caching on the model (such
   as `anthropic_cache_messages`).
@@ -572,10 +574,10 @@ typed = Agent('test', capabilities=[Advisor('openai:gpt-5.6-sol', output_type=De
 ```
 
 `Advisor(model, *, native=True, local=True, output_type=str, max_uses=None, max_tokens=None,
-caching=None, forward_history=False, id=None, defer_loading=False, description=None)`. By
-default it uses the provider tool where it applies (history gets provider-native parts) and the
-`advisor` function tool otherwise (history gets a `ToolCallPart` and `ToolReturnPart`). `local=False`
-requires the provider tool; `native=False` always uses the function tool.
+caching=None, forward_history=False, model_settings=None, id=None, defer_loading=False,
+description=None)`. By default it uses the provider tool where it applies (history gets provider-native
+parts) and the `advisor` function tool otherwise (history gets a `ToolCallPart` and `ToolReturnPart`).
+`local=False` requires the provider tool; `native=False` always uses the function tool.
 
 The executor decides when to consult. To require a consultation before a verdict, use
 `native=False` and check this run's history in an output validator:
@@ -595,6 +597,7 @@ Gotchas:
   `local=False`, `local=False` without an `anthropic:`/`openrouter:` string, OpenRouter native
   with `max_uses`. `local=False` with an executor on a different provider raises `UserError` at run time.
 - A `Model` instance, a non-default `output_type`, or `max_uses` on OpenRouter select local execution.
+- `model_settings` apply to local consultations only, beneath `max_tokens`; they don't rule out the native advisor.
 - `max_uses` can be a callable `(ctx) -> int`, resolved per executor request, for a budget across runs
   kept in `deps`. Below 1, the native tool is omitted and the local tool returns its limit message.
 - Local path: the advisor sees only the consultation prompt (plus completed history, including
@@ -606,7 +609,7 @@ Gotchas:
   request was counted in the shared `usage` since the consultation started, in which case the error
   propagates.
 - Two `Advisor`s with the same `id` merge, a `None` option taking the other instance's value, two
-  list `output_type`s combining, and any other option the later one's. With different `id`s, their
+  list `output_type`s or `model_settings` combining, and any other option the later one's. With different `id`s, their
   built `advisor` tools conflict.
 - Durable runs: DBOS records each local consultation under the default `id` (`advisor`; keep it stable once
   deployed). Under Temporal and Prefect use `local=False`: their activity- or task-local usage doesn't merge
