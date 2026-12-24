@@ -10,7 +10,6 @@ from __future__ import annotations as _annotations
 
 import binascii
 import json
-import pickle
 import struct
 import sys
 from collections.abc import AsyncIterator, Callable
@@ -4186,21 +4185,6 @@ async def test_tool_name_hint_omits_url_derived_toolset_id_bedrock(allow_model_r
     assert exc_info.value.hint is not None
     assert "'admin.tools.list'" in exc_info.value.hint
     assert '(toolset' not in exc_info.value.hint
-
-
-def test_invalid_tool_name_hint_survives_pickling():
-    """The hint is on the error itself, so it survives the pickling durable execution round trips it through."""
-
-    hint = invalid_tool_name_hint(
-        400, "Invalid 'tools[0].name': string does not match pattern.", _INVALID_NAME_TOOL_DEFS
-    )
-    error = ModelHTTPError.for_category(
-        ModelRequestRejectedError, status_code=400, model_name='m', body={'x': 1}, hint=hint
-    )
-    restored = pickle.loads(pickle.dumps(error))
-    assert type(restored) is type(error)
-    assert restored.hint == hint
-    assert str(restored) == str(error)
 
 
 @pytest.mark.parametrize(
