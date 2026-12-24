@@ -9040,9 +9040,11 @@ _UNSTATED_LOADS_KEY = 'unstated_loads'
 """Marks a message from untrusted history that holds a capability load or call, in the reserved namespace.
 
 The history came from a client, which doesn't keep the framework's instruction records, so a load it holds with no
-statement of the capability's instructions after it lost that statement: the next request restores it there. Only
+statement of the capability's instructions after it lost that statement: the next request restores it there.
 [`sanitize_messages`][pydantic_ai.messages.sanitize_messages] sets it, after dropping the client's own reserved
-metadata, so server-held history never carries it and is never rewritten.
+metadata. Otherwise only a compaction does, on the request it records a lost load again in: one from a marked message,
+or a `load_capability` exchange when which capabilities only application code can load is unknown, as with the
+harness's `compact_now`. A run drops such a load of a capability only application code can load.
 """
 
 
@@ -9053,10 +9055,10 @@ That's a request with a `ToolAvailabilityDeltaPart` whose `tools_added` names to
 names for one the model was given, and a reveal lifts an earlier withdrawal of the tool. A client can write one for
 any name, so a run doesn't count the tools a marked request reveals, and a marked reveal doesn't bring a withdrawn
 tool back (see `_names_client_tools`). The client's own tool calls and results aren't marked: a run counts a tool the
-history shows the model calling as one it was given, whoever wrote the history. Only
+history shows the model calling as one it was given, whoever wrote the history.
 [`sanitize_messages`][pydantic_ai.messages.sanitize_messages] sets it, after dropping the client's own reserved
-metadata, so server-held history never carries it, and a run restarted from a history that stored the client's
-messages counts the same tools.
+metadata, and a compaction keeps it on the reveal of a client's load it records again, so a run restarted from a
+history that stored the client's messages counts the same tools.
 """
 
 

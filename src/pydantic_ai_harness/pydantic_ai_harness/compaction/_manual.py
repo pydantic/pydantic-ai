@@ -143,7 +143,8 @@ async def compact_now(
     # knows. The run the history is for is one this doesn't know, so a context without a registry stands for it:
     # every load the compaction removed is recorded again, and that run ignores one of a capability it doesn't have.
     # Which capabilities only that run's code can load is unknown too, so a model's `load_capability` exchange is
-    # recorded again as a client's load, which that run drops for such a capability, as it would the exchange.
+    # recorded again with its load marked as a client's, which that run drops for such a capability, as it would the
+    # exchange. Its reveal isn't marked: the model's, it still counts as tools the model was given.
     unknown_run = RunContext[Any](deps=deps, model=resolved, usage=RunUsage())
     return keep_loaded_state(
         messages, compacted, kept_from=kept_from, deferred_ids=deferred_capability_ids(unknown_run)

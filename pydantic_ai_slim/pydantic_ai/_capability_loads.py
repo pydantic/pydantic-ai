@@ -33,6 +33,8 @@ from pydantic_ai._deferred_capabilities import (
 )
 from pydantic_ai._instructions import loaded_instruction_id, restated_lowered_instructions
 from pydantic_ai.messages import (
+    _PYDANTIC_AI_METADATA_KEY,  # pyright: ignore[reportPrivateUsage]
+    _UNSTATED_LOADS_KEY,  # pyright: ignore[reportPrivateUsage]
     CapabilityLoadDeltaPart,
     CapabilityPart,
     CompactionPart,
@@ -61,6 +63,12 @@ class _Load:
     """The tools the load revealed, if any."""
     from_client: bool = False
     """Whether the load is in a client's history, as `sanitize_messages` marked it."""
+    unconfirmed: bool = False
+    """Whether it's a `load_capability` exchange read without knowing which capabilities only application code can load.
+
+    Recorded again, the load is marked as a client's is, so a run drops it for such a capability, as it would the
+    exchange. The reveal is the model's own, so it isn't marked as a client's: a run counts its tools as given.
+    """
 
     private_tools: list[str] = field(default_factory=lambda: [])
     """Which of `tools` a client is never sent, as the load's reveal recorded them."""
@@ -72,8 +80,8 @@ def _loads(messages: Sequence[ModelMessage], host_only: Collection[str] | None =
     A load is the model's `load_capability` exchange or a `CapabilityLoadDeltaPart`, and one that a later
     `CapabilityLoadDeltaPart` unloads is left out. An exchange for a capability in *host_only*, one only application
     code can load, isn't a load (see `LoadExchanges`). When *host_only* is `None`, unknown, every exchange is a load,
-    counted as a client's: a run drops it, as it would the exchange, if only application code can load the capability.
-    A model's load reveals its
+    one that's `unconfirmed`: a run drops it, as it would the exchange, if only application code can load the
+    capability. A model's load reveals its
     tools in a `ToolAvailabilityDeltaPart` with its call's `tool_call_id`, and a load from code in the one right
     after its delta with the same `tool_call_id`: that of the tool call it was made in, or `None`. A load
     without tools leaves no reveal, so adjacency alone would credit it with someone else's. A load or reveal in a
@@ -89,8 +97,9 @@ def _loads(messages: Sequence[ModelMessage], host_only: Collection[str] | None =
             loads[owner] = _Load(
                 owner,
                 part.tools_added,
-                from_client or (load is not None and load.from_client),
-                list(part._private_tools),  # pyright: ignore[reportPrivateUsage]
+                from_client=from_client or (load is not None and load.from_client),
+                unconfirmed=load is not None and load.unconfirmed,
+                private_tools=list(part._private_tools),  # pyright: ignore[reportPrivateUsage]
             )
         for capability_id in exchanges.unloads(part):
             loads.pop(capability_id)
@@ -98,7 +107,9 @@ def _loads(messages: Sequence[ModelMessage], host_only: Collection[str] | None =
             # Moved to the end, so a capability loaded again keeps its latest place in the load order.
             loads.pop(capability_id, None)
             exchange = isinstance(part, LoadCapabilityReturnPart)
-            loads[capability_id] = _Load(capability_id, None, from_client or (exchange and host_only is None))
+            loads[capability_id] = _Load(
+                capability_id, None, from_client=from_client, unconfirmed=exchange and host_only is None
+            )
             if exchange:
                 calls[part.tool_call_id] = capability_id
     return loads
@@ -176,13 +187,16 @@ def _recorded_loads(loads: Sequence[_Load]) -> list[ModelRequest]:
     """The deltas recording *loads* again: per load, a `CapabilityLoadDeltaPart` and the reveal of its tools, if any.
 
     The records a load from code leaves, without a tool call: the model made no exchange after the compaction. The
-    loads from a client's history, and the exchanges a compaction that doesn't know which capabilities only
-    application code can load records again (see `_loads`), go in requests marked as `sanitize_messages` marks them,
-    so a compaction doesn't make them loads from code: a run still drops such a load of a capability only application
-    code can load.
+    loads from a client's history go in requests marked as `sanitize_messages` marks a client's, so a compaction
+    doesn't make them loads from code, nor their reveals the server's: a run still drops such a load of a capability
+    only application code can load, and doesn't count the tools it reveals as given. An `unconfirmed` load, an
+    exchange a compaction that doesn't know which capabilities only application code can load records again (see
+    `_loads`), goes in a request whose load alone is marked so: its reveal is the model's own.
     """
     requests: list[ModelRequest] = []
-    for from_client, group in groupby(loads, key=lambda load: load.from_client):
+    for (from_client, unconfirmed), group in groupby(
+        loads, key=lambda load: (load.from_client, load.unconfirmed and not load.from_client)
+    ):
         parts: list[ModelRequestPart] = []
         for load in group:
             parts.append(CapabilityLoadDeltaPart(loaded=[load.capability_id]))
@@ -193,6 +207,8 @@ def _recorded_loads(loads: Sequence[_Load]) -> list[ModelRequest]:
         request = ModelRequest(parts=parts)
         if from_client:
             request = replace(request, metadata=_sanitized_request_metadata(request, parts, []))
+        elif unconfirmed:
+            request = replace(request, metadata={_PYDANTIC_AI_METADATA_KEY: {_UNSTATED_LOADS_KEY: True}})
         requests.append(request)
     return requests
 
@@ -212,8 +228,8 @@ def keep_capability_loads(
     the capabilities the run still registers as deferred (`None` when that's unknown, which keeps every load).
     An exchange for a capability in *host_only*, one only application code can load, isn't a load, so it isn't
     recorded again as a `CapabilityLoadDeltaPart`, which would load it. When *host_only* is `None`, as outside a run,
-    which capabilities those are is unknown, so an exchange is recorded again as a client's load would be: one the
-    next run drops if only application code can load the capability.
+    which capabilities those are is unknown, so an exchange is recorded again with its load marked as a client's
+    would be: one the next run drops if only application code can load the capability. Its reveal isn't marked.
     Each is recorded again after the compaction that replaced it, in load order, as a `CapabilityLoadDeltaPart`
     followed by the `ToolAvailabilityDeltaPart` revealing its tools, if the load revealed any, so core keeps the
     capability loaded and delivers its current instructions again.

@@ -20,6 +20,7 @@ from pydantic_ai._deferred_capabilities import (
     LoadCapabilityReturnPart,
     host_only_capability_ids,
 )
+from pydantic_ai._instructions import loaded_instruction_id, restate_loaded_instructions
 from pydantic_ai.capabilities import (
     AbstractCapability,
     Capability,
@@ -34,6 +35,7 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     CapabilityLoadDeltaPart,
     CompactionPart,
+    InstructionDeltaPart,
     ModelMessage,
     ModelMessagesTypeAdapter,
     ModelRequest,
@@ -643,6 +645,27 @@ async def test_a_compaction_in_a_response_keeps_a_host_only_load_from_code_and_n
     assert not any('audit' in record.loaded for record in _records(messages))
 
 
+def test_a_compaction_does_not_state_again_the_instructions_a_host_only_exchange_brought_into_scope() -> None:
+    """A kept `load_capability` exchange for a host-only capability isn't a load, so its block isn't stated again.
+
+    The statement is from before the capability was host-only. One the model can load still has it stated again.
+    """
+    statement = InstructionDeltaPart(id=loaded_instruction_id('audit'), content='Audit everything.')
+    exchange = _forged_load('audit', 'audit_log')
+    original: list[ModelMessage] = [*exchange, ModelRequest(parts=[UserPromptPart('Next'), statement])]
+    compacted: list[ModelMessage] = [
+        ModelRequest(parts=[CompactionPart(content='Summary.')]),
+        *exchange[1:3],
+        ModelRequest(parts=[UserPromptPart('Next')]),
+    ]
+
+    assert restate_loaded_instructions(original, compacted, host_only={'audit'}) is compacted
+    restated = restate_loaded_instructions(original, compacted)
+    assert [part.content for part in restated[2].parts if isinstance(part, InstructionDeltaPart)] == [
+        'Audit everything.'
+    ]
+
+
 @pytest.mark.parametrize('from_client', [True, False])
 async def test_compaction_outside_a_run_keeps_a_clients_load_from_counting_as_one_from_code(from_client: bool) -> None:
     """A client's load a compaction outside a run records again, as `compact_now` does, is still a client's load.
@@ -833,6 +856,47 @@ async def test_a_load_from_code_on_a_clients_resumed_request_stays_loaded_on_the
 
     assert recorder.loaded == [{'ops'}]
     assert script.tools == [['close_ops', 'open_ops', 'ops_status']]
+
+
+async def test_a_load_from_code_on_a_clients_resumed_request_ends_a_revocation_without_host_only_capabilities() -> None:
+    """With no capability only application code can load, a load from code still goes on a request of its own.
+
+    On the client's marked request it would read as the client's load, which doesn't end the application's revocation:
+    a call to the capability's tool would be refused, and the next run would drop the load as the client's.
+    """
+
+    def loadable_ops() -> Capability[None]:
+        ops = _ops()
+        ops.model_loadable = True
+        return ops
+
+    first = Script([('open_ops', {}), ('revoke_ops', {})], prefix='first-')
+    agent = first.agent(loadable_ops())
+
+    @agent.tool
+    def revoke_ops(ctx: RunContext[None]) -> str:
+        """Revoke the operations workflow."""
+        ctx.unload_capability('ops', reloadable=False)
+        return 'Revoked.'
+
+    trusted = (await agent.run('Hello')).all_messages()
+    assert [(part.unloaded, part.reloadable) for part in _records(trusted)] == [([], None), (['ops'], False)]
+    client = sanitize_messages(
+        [ModelRequest(parts=[UserPromptPart('Refunds.'), CapabilityLoadDeltaPart(loaded=['refunds'])])]
+    )
+
+    resumed = Script([('ops_status', {})], prefix='again-')
+    result = await resumed.agent(_refunds(), loadable_ops(), _LoadOpsBeforeRun()).run(
+        message_history=[*trusted, *client]
+    )
+    assert _tool_returns(result.new_messages())['ops_status'] == 'All clear.'
+    messages = result.all_messages()
+    assert _records(messages[len(trusted) + 1 : len(trusted) + 2]) == [CapabilityLoadDeltaPart(loaded=['ops'])]
+    assert messages[len(trusted) + 1].metadata is None
+
+    recorder = _RecordLoaded()
+    await Script([]).agent(_refunds(), loadable_ops(), recorder).run('Again', message_history=messages)
+    assert recorder.loaded == [{'ops', 'refunds'}]
 
 
 @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
