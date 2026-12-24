@@ -742,10 +742,21 @@ def carrying_unit_side_effects() -> Generator[UnitSideEffects]:
             # put on it by hand, which could hold an event attributed to another capability.
             while failed_unit_side_effects(error) is not None:
                 pass
-            if effects.enqueued or effects.emitted:
-                # A JSON value, so it survives an engine pickling the error or sending it to another process.
-                setattr(error, FAILED_UNIT_SIDE_EFFECTS_KEY, JSON_CODEC.dump(UnitSideEffects, effects))
+            if (effects.enqueued or effects.emitted) and (payload := _failed_unit_payload(effects)) is not None:
+                setattr(error, FAILED_UNIT_SIDE_EFFECTS_KEY, payload)
             raise
+
+
+def _failed_unit_payload(effects: UnitSideEffects) -> Any | None:
+    """`effects` as a JSON value, so they survive an engine pickling the error or sending it to another process.
+
+    `None` when an event can't be dumped as JSON, such as one with a field holding an arbitrary object: the body's own
+    error is raised unchanged, without them, rather than replaced by the serialization error.
+    """
+    try:
+        return JSON_CODEC.dump(UnitSideEffects, effects)
+    except PydanticSerializationError:
+        return None
 
 
 def failed_unit_side_effects(error: BaseException) -> Any | None:

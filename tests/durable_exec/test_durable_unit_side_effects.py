@@ -34,6 +34,7 @@ from pydantic_ai.durable_exec._toolset import (
     FAILED_UNIT_SIDE_EFFECTS_KEY,
     CallToolResult,
     ToolConfig,
+    carrying_unit_side_effects,
     record_child_workflow_usage,
     record_tool_call_result,
     tool_call_side_effects,
@@ -583,6 +584,25 @@ async def test_tool_that_raises_without_enqueueing_carries_nothing_on_its_error(
     [error] = seen
     assert error.__dict__ == {}
     assert cause.__dict__ == {}
+
+
+@dataclass(kw_only=True)
+class _OpaqueProgress(CustomEvent, name='durable_unit_opaque_progress'):
+    payload: Any
+
+
+def test_error_with_side_effects_that_arent_json_keeps_its_own_type():
+    """A body's error stays the error it raised when what it emitted can't be carried as JSON, without them."""
+
+    def fail() -> None:
+        with carrying_unit_side_effects() as effects:
+            effects.emitted.append(_OpaqueProgress(payload=object()))
+            raise RuntimeError('failed')
+
+    with pytest.raises(RuntimeError, match='failed') as raised:
+        fail()
+
+    assert raised.value.__dict__ == {}
 
 
 class _HouseStyleNote(AbstractCapability[Any]):
