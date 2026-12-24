@@ -42,7 +42,7 @@ from pydantic_ai_harness.ask_user import TOOL_NAME, AskUserAnswer, AskUserReques
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.temporal_utils import temporal_dev_server_cache_dir
 
-pytestmark = [pytest.mark.temporal, pytest.mark.xdist_group(name='harness-temporal')]
+pytestmark = [pytest.mark.temporal, pytest.mark.xdist_group(name='harness-temporal-ask-user')]
 
 TASK_QUEUE = 'pydantic-ai-harness-ask-user-queue'
 _QUESTIONS = [{'header': 'Scope', 'question': 'Which files?', 'options': [{'label': 'All'}, {'label': 'Some'}]}]

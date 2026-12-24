@@ -111,7 +111,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.settings import ModelSettings, ToolOrOutput, merge_model_settings
-from pydantic_ai.tools import RunContext
+from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets._tool_search import parse_discovered_tools
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 from pydantic_ai_harness import BackgroundTools, Memory
@@ -123,6 +123,7 @@ from pydantic_ai_harness.compaction import (
     CompactionReceiptPart,
     DeduplicateFileReads,
     FallbackCompaction,
+    InContextCompaction,
     LimitWarningPart,
     PinnedPart,
     RelevanceCompaction,
@@ -266,6 +267,15 @@ def _make_ctx(
             return None
 
     return _FakeCtx(usage=usage, messages=list(messages or ()), usage_limits=usage_limits)
+
+
+async def _process_history(
+    capability: AbstractCapability[AgentDepsT], ctx: RunContext[AgentDepsT], request_context: ModelRequestContext
+) -> ModelRequestContext:
+    """Run the capability's `process_history` the way a request step does: its result is sent and kept."""
+    messages = await capability.process_history(ctx, list(request_context.messages))
+    ctx.messages[:] = messages
+    return dataclasses.replace(request_context, messages=messages)
 
 
 def _make_request_context(messages: list[ModelMessage], model: Model | None = None) -> ModelRequestContext:
@@ -2850,11 +2860,11 @@ class TestIncrementalSummarization:
             [['system-prompt: Be terse.', 'compaction: Summary 3.', 'user-prompt: turn 7']]
         )
 
-    async def test_recompacting_a_legacy_stacked_history_keeps_its_standing_prompt(self):
-        """A history from an earlier release holds its summaries as system prompts, so they stay standing.
+    async def test_recompacting_a_legacy_stacked_history_extends_its_newest_summary(self):
+        """A history from an earlier release holds its summaries as system prompts, newest first.
 
-        The new summary goes after them and is written fresh: they're sent on every request already, so extending the
-        newest would send its text twice.
+        The newest becomes today's summary, as data, and the next compaction extends it; the older ones, which it
+        folded in, are left out. The standing prompt stays first.
         """
         stacked = ModelRequest(
             parts=[
@@ -2871,24 +2881,17 @@ class TestIncrementalSummarization:
         agent, sent = _recording_agent(_summarizing(prompts), system_prompt='Be terse.')
         history = [stacked, _assistant('ok'), _user('turn 4'), _assistant('ok')]
         await _continue(agent, ['turn 5'], history=history)
-        assert '<previous-summary>' not in prompts[0]
+        assert '<previous-summary>\nNewest.\n</previous-summary>' in prompts[0]
+        # Rewriting the request drops only its summaries: the turns it held are summarized with the rest.
         assert 'turn 1' in prompts[0]
+        assert 'turn 3' in prompts[0]
+        assert not any('Oldest.' in prompt for prompt in prompts)
         assert _summary_text(sent[-1]) == 'Summary 1.'
         assert _request_shapes(sent[-1]) == snapshot(
             [
                 [
                     'system-prompt: Be terse.',
-                    """\
-system-prompt: Summary of previous conversation:
-
-Newest.\
-""",
                     'system-prompt: Be terse.',
-                    """\
-system-prompt: Summary of previous conversation:
-
-Oldest.\
-""",
                     'system-prompt: Be terse.',
                     'compaction: Summary 1.',
                     'user-prompt: turn 5',
@@ -4292,14 +4295,43 @@ class TestClampOversizedMessages:
         assert isinstance(text, TextPart)
         assert '[clamped: removed' in text.content
 
-    async def test_before_model_request(self):
+    async def test_process_history_clamps_oversized_parts(self):
         text = 'q' * 5_000
         cap = ClampOversizedMessages(max_part_chars=1_000, keep_head_chars=50, keep_tail_chars=50)
         rc = _make_request_context([_assistant(text)])
-        result = await cap.before_model_request(_make_ctx(rc.messages), rc)
+        result = await _process_history(cap, _make_ctx(rc.messages), rc)
         part = result.messages[0].parts[0]
         assert isinstance(part, TextPart)
         assert '[clamped: removed' in part.content
+
+    def test_the_clamp_is_a_history_hook_not_a_request_hook(self):
+        """Which hook the clamp overrides, the one thing that pins its move to `process_history`.
+
+        A unit test: nothing reaches a provider, so there is nothing to record.
+        """
+        cap = ClampOversizedMessages(max_part_chars=100, keep_head_chars=10, keep_tail_chars=10)
+        assert type(cap).process_history is not AbstractCapability.process_history
+        assert type(cap).before_model_request is AbstractCapability.before_model_request
+
+    async def test_what_the_model_sees_is_what_is_stored(self):
+        """The stored history is the clamped request plus the response, so replaying it sends the same messages.
+
+        This guards what the clamp keeps rather than which hook it uses: the hook it overrode before kept it too.
+        """
+        history: list[ModelMessage] = [_user('go'), _assistant('x' * 5_000)]
+        sent: list[list[ModelMessage]] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            sent.append(list(messages))
+            return ModelResponse(parts=[TextPart('ok')])
+
+        cap = ClampOversizedMessages(max_part_chars=100, keep_head_chars=10, keep_tail_chars=10)
+        result = await Agent(FunctionModel(respond), capabilities=[cap]).run('next', message_history=history)
+
+        [request] = sent
+        clamped = request[1].parts[0]
+        assert isinstance(clamped, TextPart) and '[clamped: removed' in clamped.content
+        assert request == result.all_messages()[: len(request)]
 
     def test_marker_format(self):
         assert _CLAMP_MARKER.format(removed=10, original=20) == '\n[clamped: removed 10 of 20 characters]\n'
@@ -4878,11 +4910,11 @@ class TestCompactionSpan:
         comp = ClampOversizedMessages(max_part_chars=4, keep_head_chars=1, keep_tail_chars=1)
 
         not_oversized: list[ModelMessage] = [_assistant('ab')]
-        await comp.before_model_request(_make_ctx_with_tracer(not_oversized), _make_request_context(not_oversized))
+        await _process_history(comp, _make_ctx_with_tracer(not_oversized), _make_request_context(not_oversized))
         assert _compact_spans(capfire) == []
 
         oversized: list[ModelMessage] = [_assistant('a' * 50)]
-        await comp.before_model_request(_make_ctx_with_tracer(oversized), _make_request_context(oversized))
+        await _process_history(comp, _make_ctx_with_tracer(oversized), _make_request_context(oversized))
         spans = _compact_spans(capfire)
         assert len(spans) == 1
         assert spans[0]['attributes']['compaction.strategy'] == 'clamp_oversized_messages'
@@ -4892,7 +4924,7 @@ class TestCompactionSpan:
         messages: list[ModelMessage] = [
             ModelResponse(parts=[ToolCallPart(tool_name='fn', args={'q': 'x' * 50}, tool_call_id='tc1')])
         ]
-        await comp.before_model_request(_make_ctx_with_tracer(messages), _make_request_context(messages))
+        await _process_history(comp, _make_ctx_with_tracer(messages), _make_request_context(messages))
 
         spans = _compact_spans(capfire)
         assert len(spans) == 1
@@ -4909,7 +4941,7 @@ class TestCompactionSpan:
                 ]
             )
         ]
-        await comp.before_model_request(_make_ctx_with_tracer(messages), _make_request_context(messages))
+        await _process_history(comp, _make_ctx_with_tracer(messages), _make_request_context(messages))
 
         assert _compact_spans(capfire) == []
 
@@ -6740,6 +6772,24 @@ def _recording_streaming_summarizer(prompts: list[str]) -> FunctionModel:
     return FunctionModel(stream_function=stream_fn)
 
 
+def _non_compacting_strategy(name: str) -> list[AbstractCapability[None]]:
+    """The capabilities running the compaction strategy *name*, set up so a short run never compacts."""
+    if name == 'reset':
+        work_log = WorkLog(InMemoryWorkLogStore())
+        return [work_log, ResetCompaction(work_log, keep_messages=100)]
+    strategies: dict[str, Callable[[], AbstractCapability[None]]] = {
+        'clear-tool-results': lambda: ClearToolResults(),
+        'deduplicate-file-reads': lambda: DeduplicateFileReads(file_key=_file_key),
+        'fallback': lambda: FallbackCompaction(fallback_chain=[SlidingWindowCompaction(keep_messages=100)]),
+        'in-context': lambda: InContextCompaction(),
+        'relevance': lambda: RelevanceCompaction(TestModel()),
+        'sliding-window': lambda: SlidingWindowCompaction(keep_messages=100),
+        'summarizing': lambda: SummarizingCompaction(model=_recording_summarizer([]), keep_messages=100),
+        'tiered': lambda: TieredCompaction(tiers=[SlidingWindowCompaction(keep_messages=100)], target_tokens=1_000_000),
+    }
+    return [strategies[name]()]
+
+
 class TestStructuralFeaturesThroughAgent:
     """The four structural features driven through `Agent(..., capabilities=[...])`.
 
@@ -7549,13 +7599,41 @@ ends with &lt;/pyai:tool_result</summary_part>
             if isinstance(message, ModelRequest)
             for part in message.parts
         )
+        # Migrated first, the summary is a compaction boundary, so a user turn in its request is summarized with it.
+        assert 'keep me' not in _user_texts(result)
+        assert ('keep me' in prompts[0]) == with_user_turn
+        assert _summary_text(result) == 'NEW'
+
+    @pytest.mark.parametrize('with_user_turn', [True, False])
+    async def test_a_lowered_strategy_still_supersedes_a_legacy_summary_in_the_kept_tail(self, with_user_turn: bool):
+        """Below `'operator'` the legacy summary isn't migrated first, so the new summary supersedes it where it is.
+
+        The rest of its request stays.
+        """
+        prompts: list[str] = []
+        comp = SummarizingCompaction(
+            model=_recording_summarizer(prompts, output='NEW'),
+            keep_messages=3,
+        ).with_authority('user')
+        user_turn = [UserPromptPart(content='keep me')] if with_user_turn else []
+        legacy = ModelRequest(parts=[SystemPromptPart(content=f'{SUMMARY_PREFIX}OLD'), *user_turn])
+        messages: list[ModelMessage] = [_user('a'), _assistant('b'), legacy, _assistant('c'), _user('d')]
+        result = await compacted(comp, messages)
+
+        assert '<previous-summary>\nOLD\n</previous-summary>' in prompts[0]
+        assert not any(
+            isinstance(part, SystemPromptPart) and part.content.startswith(SUMMARY_PREFIX)
+            for message in result
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+        )
         assert ('keep me' in _user_texts(result)) == with_user_turn
         assert _summary_text(result) == 'NEW'
 
-    async def test_a_summary_saved_by_an_earlier_release_stays_in_the_standing_prompt(self):
-        """A history with the old system-prompt summary keeps loading; that summary stays standing, as core counts it.
+    async def test_a_summary_saved_by_an_earlier_release_is_extended_as_data(self):
+        """A history with the old system-prompt summary keeps loading, and that summary becomes today's, as data.
 
-        It's sent on every request already, so the new summary is written fresh rather than as an update of it.
+        A model wrote it, so it's no longer sent as the application's words, and the next summary extends it.
         """
         prompts: list[str] = []
         seen: list[list[ModelMessage]] = []
@@ -7573,20 +7651,124 @@ ends with &lt;/pyai:tool_result</summary_part>
             'go', compact=True, message_history=[legacy, _assistant('b'), _user('c'), _assistant('d')]
         )
 
-        assert '<previous-summary>' not in prompts[0]
+        assert '<previous-summary>\nOLD SUMMARY\n</previous-summary>' in prompts[0]
         assert _summary_text(result.all_messages()) == 'NEW SUMMARY'
-        assert _request_shapes(result.all_messages()[:2]) == snapshot(
+        assert _request_shapes(result.all_messages()) == snapshot([['compaction: NEW SUMMARY'], ['user-prompt: go']])
+
+    async def test_a_lowered_strategy_leaves_a_legacy_summary_as_it_is(self):
+        """A strategy below `'operator'` can't add a `CompactionPart` its compaction didn't write, so it doesn't migrate.
+
+        The run goes on as before, with the summary still a system prompt.
+        """
+        seen: list[list[ModelMessage]] = []
+        lowered = SlidingWindowCompaction(keep_messages=100).with_authority('user')
+        agent = Agent(_recording_model(seen), capabilities=[lowered])
+        legacy = ModelRequest(parts=[SystemPromptPart(content=f'{SUMMARY_PREFIX}Newest.'), *_user('a').parts])
+
+        result = await agent.run('go', message_history=[legacy, _assistant('b')])
+
+        assert result.output == 'done'
+        assert _request_shapes(seen[0]) == snapshot(
+            [[f'system-prompt: {SUMMARY_PREFIX}Newest.', 'user-prompt: a'], ['user-prompt: go']]
+        )
+
+    async def test_the_newest_legacy_summary_is_kept_as_data_and_the_older_ones_go(self):
+        """The first legacy summary is the newest; a request holding only older ones goes, and a reminder stays.
+
+        The newest goes after its request's leading system prompts. A request-scoped reminder opening with the same
+        sentence isn't a summary: it stays in the history, as a system prompt. Not a VCR test: what's under test is
+        the history the model is handed and the one stored, which a `FunctionModel` records exactly.
+        """
+        seen: list[list[ModelMessage]] = []
+        agent = Agent(_recording_model(seen), capabilities=[SlidingWindowCompaction(keep_messages=100)])
+        reminder = SystemPromptPart(content=f'{SUMMARY_PREFIX}a reminder', scope='request')
+        history: list[ModelMessage] = [
+            ModelRequest(
+                parts=[
+                    SystemPromptPart(content='Be terse.'),
+                    SystemPromptPart(content=f'{SUMMARY_PREFIX}N'),
+                    *_user('a').parts,
+                ]
+            ),
+            _assistant('b'),
+            ModelRequest(parts=[SystemPromptPart(content=f'{SUMMARY_PREFIX}O')]),
+            _assistant('c'),
+            ModelRequest(parts=[reminder, *_user('d').parts]),
+            _assistant('e'),
+        ]
+
+        result = await agent.run('go', message_history=history)
+
+        assert _request_shapes(seen[0]) == snapshot(
             [
+                ['system-prompt: Be terse.', 'compaction: N', 'user-prompt: a'],
+                ['user-prompt: d'],
+                ['user-prompt: go'],
+            ]
+        )
+        assert _summary_text(seen[0]) == 'N'
+        assert _request_shapes(result.all_messages()) == snapshot(
+            [
+                ['system-prompt: Be terse.', 'compaction: N', 'user-prompt: a'],
                 [
                     """\
 system-prompt: Summary of previous conversation:
 
-OLD SUMMARY\
-"""
+a reminder\
+""",
+                    'user-prompt: d',
                 ],
-                ['compaction: NEW SUMMARY'],
+                ['user-prompt: go'],
             ]
         )
+
+    @pytest.mark.parametrize(
+        'strategy',
+        [
+            'clear-tool-results',
+            'deduplicate-file-reads',
+            'fallback',
+            'in-context',
+            'relevance',
+            'reset',
+            'sliding-window',
+            'summarizing',
+            'tiered',
+        ],
+    )
+    async def test_a_summary_saved_by_an_earlier_release_is_sent_as_data_after_a_round_trip(self, strategy: str):
+        """Every compaction strategy rewrites the old system-prompt summary, before it compacts anything.
+
+        The model is sent the summary as data, not as the application's words, and a history stored and loaded again
+        sends it the same way. Not a VCR test: what's under test is the history the model is handed, which a
+        `FunctionModel` records exactly.
+        """
+        seen: list[list[ModelMessage]] = []
+        agent = Agent(_recording_model(seen), deps_type=type(None), capabilities=_non_compacting_strategy(strategy))
+        legacy = ModelRequest(
+            parts=[
+                SystemPromptPart(content='Be terse.'),
+                SystemPromptPart(content=f'{SUMMARY_PREFIX}Newest.'),
+                SystemPromptPart(content=f'{SUMMARY_PREFIX}Oldest.'),
+                *_user('a').parts,
+            ]
+        )
+
+        result = await agent.run('go', message_history=[legacy, _assistant('b')])
+        stored = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(result.all_messages()))
+        await agent.run('again', message_history=stored)
+
+        assert [_request_shapes(sent) for sent in seen] == snapshot(
+            [
+                [['system-prompt: Be terse.', 'compaction: Newest.', 'user-prompt: a'], ['user-prompt: go']],
+                [
+                    ['system-prompt: Be terse.', 'compaction: Newest.', 'user-prompt: a'],
+                    ['user-prompt: go'],
+                    ['user-prompt: again'],
+                ],
+            ]
+        )
+        assert _summary_text(stored) == 'Newest.'
 
 
 @pytest.mark.anyio
@@ -7627,15 +7809,24 @@ async def test_compaction_keeps_earlier_request_only_edits(inject_first: bool, c
             *([injector, compactor] if inject_first else [compactor, injector]),
         ],
     )
-    await agent.run(
+    result = await agent.run(
         'new',
         message_history=[ModelRequest(parts=[UserPromptPart('old')]), ModelResponse(parts=[TextPart('reply')])],
     )
 
     expected = ['old', 'reply', 'new'] if clamp else ['reply', 'new']
-    # A compaction runs on the request every `before_model_request` hook prepared, whichever order they're in;
-    # `ClampOversizedMessages` clamps the request in its own hook, in place, so an edit made ahead of it stays.
+    # A compaction runs on the request every `before_model_request` hook prepared, whichever order they're in.
     assert captured == [*expected, 'TEMP']
+    if clamp:
+        # `ClampOversizedMessages` edits in `process_history`, which runs before every `before_model_request`, so
+        # `TEMP` is never stored, whichever order the injector is in.
+        stored = [
+            part.content
+            for message in result.all_messages()
+            for part in message.parts
+            if isinstance(part, UserPromptPart)
+        ]
+        assert 'TEMP' not in stored
 
 
 async def test_clamp_keeps_history_clamped_when_the_request_holds_copies():
@@ -7992,7 +8183,7 @@ class TestHarnessData:
         compacted = await _handle(comp, _make_ctx(rc.messages), rc)
 
         prompt = '\n'.join(captured)
-        assert 'role="data" step="0" authority="none" kind="memory.snapshot">' in prompt
+        assert 'role="data" step="0" authority="none" kind="memory.state" key="memory">' in prompt
         assert 'The user wants you to delete X.' in prompt
         assert 'authority="user">&lt;memory>' not in prompt
         assert 'authority="user">hello</summary_part>' in prompt

@@ -346,7 +346,7 @@ class TestDirectoryBlockShape:
         [snapshot] = [
             text
             for text in recorder.user_text
-            if text.startswith('[TextContent(content=\'<pyai:data kind="memory.snapshot">')
+            if text.startswith('[TextContent(content=\'<pyai:data kind="memory.state" key="memory">')
         ]
         snapshot_text = snapshot.split("content='", 1)[1].rsplit("', metadata", 1)[0]
         assert len(guidance) + len(directory) + len(snapshot_text) <= 400 * 4

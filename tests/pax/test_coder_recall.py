@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import threading
 from collections.abc import Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -57,6 +58,7 @@ from pydantic_ai_pax.plugins import JsonValue, PluginHost, SessionCatalog, Trans
 from pydantic_ai_pax.runtime.search_index import open_search_index
 from pydantic_ai_pax.runtime.session import Session, SessionStepStore, step_store
 from pydantic_ai_pax.runtime.sessions import Sessions
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 
 
@@ -798,6 +800,52 @@ async def test_caches_idle_and_finished_runs_invalidates_on_update_and_refreshes
 async def _search(source: RepoHistorySource) -> list[list[ModelMessage]]:
     """Read every run `source` lists, as `ConversationSearch` does."""
     return [await source.run_history(run_id=run.run_id) for run in await source.list_runs()]
+
+
+async def test_cancelling_a_recall_search_stops_waiting_for_the_repository_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cancelled `list_runs` returns while the repository scan's thread is still running (#19151).
+
+    Not a VCR test: the scan reads only the file system and makes no model request.
+    """
+    source = RepoHistorySource(
+        step_store=None,
+        sessions=_StoreCatalog(SqliteSessionStore(database=tmp_path / 'sessions.db')),
+        workspace=lambda: tmp_path,
+        conversation_id=lambda: 'current',
+    )
+    scanning, scan_done, listing_done = anyio.Event(), anyio.Event(), anyio.Event()
+    release = threading.Event()
+
+    def blocked_scan(entries: Sequence[ConversationSummary], workspace: Path) -> list[ConversationSummary]:
+        anyio.from_thread.run_sync(scanning.set)
+        release.wait()
+        anyio.from_thread.run_sync(scan_done.set)
+        return []
+
+    monkeypatch.setattr(coder_recall, '_repo_summaries', blocked_scan)
+    scope = anyio.CancelScope()
+
+    async def list_runs() -> None:
+        with scope:
+            await source.list_runs()
+        listing_done.set()
+
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(list_runs)
+        try:
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await scanning.wait()
+                scope.cancel()
+                # Without abandoning the thread, `list_runs` would wait here until the scan finished.
+                await listing_done.wait()
+            assert scope.cancelled_caught
+            assert not scan_done.is_set()
+        finally:
+            release.set()
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await scan_done.wait()
 
 
 def _retained_messages(source: RepoHistorySource) -> int:

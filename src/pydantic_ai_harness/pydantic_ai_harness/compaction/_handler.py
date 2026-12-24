@@ -302,7 +302,9 @@ def with_cleared_note(messages: list[ModelMessage], cleared: int) -> tuple[list[
     Every model is sent the history from the latest request-side `CompactionPart` on, so the note can't go after
     one, or what it marks would be left out: it takes the latest one's place, carrying its text, such as an earlier
     summary, ahead of the note and adding up the counts of earlier notes. Without one, it goes right after the
-    standing system prompt. The notes are recorded, so the earlier text can be told apart from them.
+    standing system prompt. The notes are recorded, so the earlier text can be told apart from them. With
+    *cleared* at `0`, as when only call arguments were blanked, the latest one is copied as it is; there has to be
+    one.
     """
     latest = latest_compaction(messages)
     if latest is None:
@@ -313,17 +315,20 @@ def with_cleared_note(messages: list[ModelMessage], cleared: int) -> tuple[list[
         standing, rest = split_standing_prompt(messages)
         return [with_part(standing, part), *rest], part
     index, previous = latest
-    metadata = dict(previous.metadata or {})
-    earlier = metadata.get(CLEARED_NOTE_METADATA)
-    text, notes = split_note(previous)
-    if isinstance(earlier, int):
-        notes = notes.removesuffix(cleared_note(earlier)).removesuffix('\n\n')
-        cleared += earlier
-    note = cleared_note(cleared)
-    notes = f'{notes}\n\n{note}' if notes else note
-    metadata[CLEARED_NOTE_METADATA] = cleared
-    metadata[NOTE_METADATA] = notes
-    part = CompactionPart(content=f'{text}\n\n{notes}' if text else notes, kind=previous.kind, metadata=metadata)
+    if cleared:
+        metadata = dict(previous.metadata or {})
+        earlier = metadata.get(CLEARED_NOTE_METADATA)
+        text, notes = split_note(previous)
+        if isinstance(earlier, int):
+            notes = notes.removesuffix(cleared_note(earlier)).removesuffix('\n\n')
+            cleared += earlier
+        note = cleared_note(cleared)
+        notes = f'{notes}\n\n{note}' if notes else note
+        metadata[CLEARED_NOTE_METADATA] = cleared
+        metadata[NOTE_METADATA] = notes
+        part = CompactionPart(content=f'{text}\n\n{notes}' if text else notes, kind=previous.kind, metadata=metadata)
+    else:
+        part = replace(previous)
     holder = messages[index]
     assert isinstance(holder, ModelRequest), 'the caller declines after a provider compaction'
     rebuilt = replace(holder, parts=[part if p is previous else p for p in holder.parts])

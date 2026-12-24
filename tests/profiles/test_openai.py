@@ -316,36 +316,44 @@ REASONING_CASES = [
 ]
 
 
-@pytest.mark.parametrize('case', REASONING_CASES, ids=lambda c: c.model)
-def test_reasoning_matrix(case: ReasoningCase):
+def test_reasoning_matrix():
     """Pin the reasoning-flag matrix for every OpenAI model version, including the derived flags."""
-    supports_reasoning = case.enabled_by_default or case.can_be_disabled
+    for case in REASONING_CASES:
+        supports_reasoning = case.enabled_by_default or case.can_be_disabled
 
-    profile = openai_model_profile(case.model)
-    assert isinstance(profile, dict)
-    assert profile.get('openai_supports_reasoning', False) is supports_reasoning
-    assert profile.get('thinking_enabled_by_default', False) is case.enabled_by_default
-    assert profile.get('openai_supports_reasoning_effort_none', False) is case.can_be_disabled
-    assert profile.get('openai_supports_minimal_reasoning_effort', True) is case.supports_minimal_reasoning_effort
-    # Set by `OpenAIProvider`, not the shared profile, which OpenAI-compatible endpoints reuse unverified.
-    assert profile.get('openai_responses_supports_max_reasoning_effort', False) is False
-    provider_profile = OpenAIProvider.model_profile(case.model)
-    assert isinstance(provider_profile, dict)
-    assert provider_profile.get('openai_responses_supports_max_reasoning_effort') is case.supports_max_reasoning_effort
-    # OpenAI's Chat Completions API rejects `max` on every model.
-    assert profile.get('openai_chat_supports_max_reasoning_effort', False) is False
-    assert profile.get('openai_responses_supports_reasoning_mode', False) is case.supports_mode
-    assert profile.get('openai_responses_supports_reasoning_context', False) is case.supports_context
-    assert profile.get('supports_thinking', False) is supports_reasoning
-    assert profile.get('thinking_always_enabled', False) is (case.enabled_by_default and not case.can_be_disabled)
-    assert profile.get('openai_reasoning_efforts') == (None if case.efforts is None else frozenset(case.efforts))
+        profile = openai_model_profile(case.model)
+        assert isinstance(profile, dict), case.model
+        assert profile.get('openai_supports_reasoning', False) is supports_reasoning, case.model
+        assert profile.get('thinking_enabled_by_default', False) is case.enabled_by_default, case.model
+        assert profile.get('openai_supports_reasoning_effort_none', False) is case.can_be_disabled, case.model
+        assert (
+            profile.get('openai_supports_minimal_reasoning_effort', True) is case.supports_minimal_reasoning_effort
+        ), case.model
+        # Set by `OpenAIProvider`, not the shared profile, which OpenAI-compatible endpoints reuse unverified.
+        assert profile.get('openai_responses_supports_max_reasoning_effort', False) is False, case.model
+        provider_profile = OpenAIProvider.model_profile(case.model)
+        assert isinstance(provider_profile, dict), case.model
+        assert (
+            provider_profile.get('openai_responses_supports_max_reasoning_effort') is case.supports_max_reasoning_effort
+        ), case.model
+        # OpenAI's Chat Completions API rejects `max` on every model.
+        assert profile.get('openai_chat_supports_max_reasoning_effort', False) is False, case.model
+        assert profile.get('openai_responses_supports_reasoning_mode', False) is case.supports_mode, case.model
+        assert profile.get('openai_responses_supports_reasoning_context', False) is case.supports_context, case.model
+        assert profile.get('supports_thinking', False) is supports_reasoning, case.model
+        assert profile.get('thinking_always_enabled', False) is (
+            case.enabled_by_default and not case.can_be_disabled
+        ), case.model
+        assert profile.get('openai_reasoning_efforts') == (None if case.efforts is None else frozenset(case.efforts)), (
+            case.model
+        )
 
-    # OpenAI-only, verified live on the GPT-5.4, GPT-5.6 and GPT-6 families; gateways reuse the shared profile unverified.
-    assert profile.get('openai_chat_function_tools_require_reasoning_off', False) is False
-    assert (
-        provider_profile.get('openai_chat_function_tools_require_reasoning_off', False)
-        is case.chat_function_tools_require_reasoning_off
-    )
+        # OpenAI-only, verified live on the GPT-5.4, GPT-5.6 and GPT-6 families; gateways reuse the shared profile unverified.
+        assert profile.get('openai_chat_function_tools_require_reasoning_off', False) is False, case.model
+        assert (
+            provider_profile.get('openai_chat_function_tools_require_reasoning_off', False)
+            is case.chat_function_tools_require_reasoning_off
+        ), case.model
 
 
 def test_openai_responses_rejects_cut_off_reasoning():
