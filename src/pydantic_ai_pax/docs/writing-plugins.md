@@ -95,7 +95,7 @@ contributes nothing:
 | `get_logins()` | sign-ins added to `/login` |
 | `get_side_panels()` | pages the web UI shows beside the conversation |
 | `settings_menu()` | the settings menu `/plugins` opens, declared so any surface can show it |
-| `configure()` | opens the declared menu; call it, but overriding it is deprecated and ignored from 1.0 |
+| `configure()` | opens the declared menu; call it, but don't override it: overriding it raises `TypeError` |
 | `on_session_start` / `on_session_end` / `on_turn_start` / `on_turn_end` / `on_conversation_changed` / `on_conversation_deleted` / `on_history_replaced` / `on_command_end` / `on_plugin_load_failed` / `on_task_progress` / `on_fork_end` / `on_install_progress` / `on_transcript_selection` | handlers for Pax's own moments |
 
 The class says what settings it takes, and `self.host` is what it can reach at
@@ -516,8 +516,8 @@ prompt the keyboard does:
 - `self.host.plugins` is what `/plugins` manages, or `None` on a host built outside the loader:
   `listing()` returns a `PluginInfo` per plugin (name, description, origin, source, status,
   `included_in` the plugin that includes it, `yielded_to` the one it yields a capability to, error,
-  `notice` about saved settings this build ignored, what it provides, whether it has a settings menu
-  (`has_menu`) and whether it declares one (`settings_menu`), and, while it is on, its settings model
+  `notice` about saved settings this build ignored, what it provides, whether it declares a settings
+  menu (`settings_menu`), and, while it is on, its settings model
   and saved settings); `enable(NAME)`, `disable(NAME)`, and `reload(NAME)` act as the `/plugins`
   subcommands do, saved at once, but `enable` opens no settings menu; and
   `save_settings(NAME, SETTINGS)` saves a loaded plugin's settings, an instance of its own settings
@@ -527,8 +527,7 @@ prompt the keyboard does:
   `await edit_settings(NAME, edit)` runs `edit(menu)` (apply or reset a row through its
   `source`, or run one of its `actions` with your own `Dialogs`), then loads the plugin again if
   its settings changed; it refuses while that plugin's menu is open elsewhere. Adding and removing
-  declarations, and a menu a plugin did not declare, go through the prompt:
-  `send_input('/plugins configure NAME')`.
+  declarations go through the prompt: `send_input('/plugins add ...')`.
 - `self.host.tasks` is what `/tasks` shows: the tasks the agent delegated in the current
   conversation. It is a property, `None` while no task owner runs them: before the prompt opens,
   such as in `on_session_start`, and after it closes, such as in `on_session_end`; in a headless
@@ -955,7 +954,7 @@ than falling back to something else. To let the user choose a key, call
 it saved, or `None` when cancelled. Then call `self.host.save_settings(settings)`
 with the new reference. It saves your plugin's declaration as `plugins add`
 would, and `self.current_settings()` (or `self.host.settings(Model)`) returns the
-new values from then on. `prompt_api_key` is deprecated in its favour.
+new values from then on.
 
 ### Offer a settings menu: `def settings_menu(self)`
 
@@ -1079,11 +1078,10 @@ so a fresh instance is built from them. The built-in `compaction` plugin is a
 complete example. In the terminal the whole menu, its actions' dialogs included,
 keeps the screen to itself until it closes.
 
-Overriding `configure()` for a terminal-only menu is deprecated: it warns when the class
-is defined (Pax hides warnings unless it runs with `-W default` or `PYTHONWARNINGS`; tests
-show them), and an override is ignored from 1.0. Calling `self.configure()` to open the
-declared menu, as a command can, stays supported. Declare every menu with
-`settings_menu()`; an action can open further dialogs through the `Dialogs` it is given.
+Declare every menu with `settings_menu()`; an action can open further dialogs through
+the `Dialogs` it is given. Calling `self.configure()` opens the declared menu, as a
+command can. Before 1.0 a plugin could override `configure()` to show a terminal-only
+menu; from 1.0 defining a plugin class that overrides it raises `TypeError`.
 
 Plugin settings are plaintext SQLite. Never save a token, API key, or client
 secret in them: keep it in `/keys` with `choose_key` or `save_key`, save only
@@ -1316,7 +1314,7 @@ change the process's working directory after startup, and under `pax --web` each
 session has its own directory. Resolve a relative path against `host.directory`,
 and start a subprocess with `cwd=host.directory`. A host built outside the shell,
 such as in a test, has the current directory, unless it was built with
-`directory=`, a function returning another. `host.workspace` is a deprecated alias of `host.directory`.
+`directory=`, a function returning another.
 
 `host.warn(message)` and `host.info(message)` print a themed warning or
 informational notice to `host.console` with Rich markup disabled, so untrusted
@@ -1764,7 +1762,14 @@ these rules works the same in both.
    session. A drop-in or Git plugin file runs again for each session, so its module
    state is not shared at all. Either way, keep state on `self`, set up in `__init__`
    or `on_session_start`. When sessions
-   should share one thing, make the plugin process-scoped (below).
+   should share one thing, make the plugin process-scoped (below). A part or event kind a single-file
+   drop-in defines is the same kind in every session and after `/plugins reload`. One defined in a drop-in
+   package, or in a module a single-file drop-in imports, can't be redefined in a running process: reloading the
+   drop-in, or loading it in another session, is refused until you restart Pax. A reload of a single-file
+   drop-in that adds, removes or renames one of its kind's fields, inherited ones
+   included, is refused until you restart Pax, because a history may still hold parts made with the earlier
+   fields. Only field names are compared: a reload that only changes a field's type goes through, so restart
+   Pax yourself after one.
 4. **Do not assume a terminal.** A session the browser opened may have none: its
    console writes to a log or nowhere, and nobody can press a key in it. Check
    `self.host.console.is_terminal` before reading keys or drawing on the screen, such
@@ -1892,7 +1897,7 @@ A `LiveSession` is one live session:
 | `watchers` | how many `watch()` calls have not stopped yet |
 | `watch()` | count a watcher, such as a browser showing it, until you call the function it returns; a watched session is never closed for being idle |
 | `send_input(text, images=())` | enter `text` at its prompt, with `images` attached, as its `host.send_input` does |
-| `send_message(text, sender=, steer=False)` | deliver `text` as the peer `sender`'s words with no authority, never as typed input: `'started'` on an idle session that is not paused after a user interrupt, else `'queued'` until its run would end or the user resumes, or `'steered'` into its next model request. Raises `RuntimeError` where it takes no messages (a line-mode or headless prompt, or `sessions.accept_messages` off) and `ValueError` for blank or oversized text or a full queue |
+| `send_message(text, sender=, steer=False)` | deliver `text` as the peer `sender`'s words with no authority, never as typed input: `'started'` on an idle session that is not paused after a user interrupt, or on one whose running turn is being cancelled or whose run reads no more input (it starts the next turn), else `'queued'` until its run would end or the user resumes, or `'steered'` into its next model request. Raises `RuntimeError` where it takes no messages (a line-mode or headless prompt, or `sessions.accept_messages` off) and `ValueError` for blank or oversized text or a full queue |
 | `interrupt(hold=True)` | cancel its running turn or command; `False` when nothing was running. As after Esc, automated wake-ups and peer messages then wait for the next prompt, so follow it with `send_input`, not `send_message`, to redirect the session. With `hold=False`, as for an agent that drives the session with `send_message`, they don't: its next message starts a turn |
 | `await complete(text)` | what Tab offers at its prompt for `text` |
 

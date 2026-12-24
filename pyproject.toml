@@ -83,6 +83,7 @@ hatchet = ["pydantic-ai-slim[hatchet]=={{ version }}"]
 spec = ["pydantic-ai-slim[spec]=={{ version }}"]
 jsonschema = ["pydantic-ai-slim[jsonschema]=={{ version }}"]
 mcp-tasks = ["pydantic-ai-slim[mcp-tasks]=={{ version }}"]
+mcp-skills = ["pydantic-ai-slim[mcp-skills]=={{ version }}"]
 realtime = ["pydantic-ai-slim[realtime]=={{ version }}"]
 openai-realtime = ["pydantic-ai-slim[openai-realtime]=={{ version }}"]
 google-realtime = ["pydantic-ai-slim[google-realtime]=={{ version }}"]
@@ -613,11 +614,13 @@ strict = true
 [tool.pytest.ini_options]
 # Every `async def` test runs via anyio; no `@pytest.mark.anyio` needed.
 anyio_mode = "auto"
-testpaths = ["tests", ".github/scripts/test_ci_duration.py"]
+testpaths = ["tests"]
 xfail_strict = true
 # Print every thread's stack once a test has run this long, so a shard that hangs until its job times out shows
 # where it hung. The test keeps running.
 faulthandler_timeout = 120
+# Skip cassette fixture directories (3,000+ YAML files) during test collection alongside pytest's defaults.
+norecursedirs = [".*", "build", "dist", "CVS", "_darcs", "{arch}", "*.egg", "venv", "node_modules", "cassettes"]
 markers = [
     "eval: `pydantic_evals.pytest` marker, used in the docs examples, which this suite does not load the plugin for",
     "modal_live: runs against a real Modal control plane; needs credentials",

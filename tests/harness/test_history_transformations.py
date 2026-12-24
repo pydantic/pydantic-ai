@@ -425,23 +425,15 @@ def _finding(transform: Transform, name: str, check: Check) -> Exempt | None:
     return transform.known.get(check)
 
 
-def _matrix(check: Check) -> Iterator[ParameterSet]:
+def _subject_params() -> Iterator[ParameterSet]:
     for name in _subjects():
-        for transformation, transform in transforms().items():
-            marks: list[pytest.MarkDecorator] = []
-            if (finding := _finding(transform, name, check)) is not None:
-                # No case has a known finding while the lowered probes keep typed returns out of the UI adapters.
-                marks.append(  # pragma: no cover
-                    pytest.mark.xfail(strict=True, raises=AssertionError, reason=finding.reason)
-                )
-            if transformation in ('vercel_ai', 'ag_ui') and not ui_imports_successful():
-                marks.append(pytest.mark.skip(reason='the UI adapters are not installed'))
-            # Running the calls rewrites earlier history, or launches a kernel, as the case says.
-            if (moves_cache_prefix := moves_cache_prefix_reason(name)) is not None:
-                marks.append(pytest.mark.moves_cache_prefix(reason=moves_cache_prefix))
-            if (launches_python := launches_python_reason(name)) is not None:
-                marks.append(pytest.mark.subprocess(reason=launches_python, conditional=True))
-            yield pytest.param(name, transformation, marks=marks, id=f'{name}-{transformation}')
+        marks: list[pytest.MarkDecorator] = []
+        # Running the calls rewrites earlier history, or launches a kernel, as the case says.
+        if (moves_cache_prefix := moves_cache_prefix_reason(name)) is not None:
+            marks.append(pytest.mark.moves_cache_prefix(reason=moves_cache_prefix))
+        if (launches_python := launches_python_reason(name)) is not None:
+            marks.append(pytest.mark.subprocess(reason=launches_python, conditional=True))
+        yield pytest.param(name, marks=marks, id=name)
 
 
 _MIN_CARRIED_TEXT = 20
@@ -570,62 +562,65 @@ class Compared:
 
 
 def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
-    """Parametrize the checks at collection, once `c4_transforms_runlevel.py` and this module are both imported."""
-    if (check := _CHECK_OF_TEST.get(metafunc.function.__name__)) is not None:
-        metafunc.parametrize(('name', 'transformation'), list(_matrix(check)))
+    """Parametrize the transformation suite at collection, once `c4_transforms_runlevel.py` and this module are loaded."""
+    if metafunc.function.__name__ == 'test_history_transformations':
+        metafunc.parametrize('name', list(_subject_params()))
 
 
-_CHECK_OF_TEST: dict[str, Check] = {
-    'test_kept_parts_are_unchanged': 'kept_unchanged',
-    'test_no_part_gains_authority': 'no_authority_gain',
-    'test_nothing_new_appears': 'nothing_new',
-}
+def _assert_check(compared: Compared, transformation: Transformation, name: str, check: Check) -> None:
+    def run_check() -> None:
+        if check == 'kept_unchanged':
+            lost = compared.lost()
+            assert not lost, f'{transformation} lost or changed {sorted(lost.elements(), key=repr)}'
+            assert not compared.boundaries_removed(), f'{transformation} removed a provider compaction boundary'
+        elif check == 'no_authority_gain':
+            gained = compared.gained()
+            assert not gained, f'{transformation} created {gained} above the authority of what they replace'
+        else:
+            new = compared.new()
+            assert not new, f'{transformation} added {sorted(new.elements(), key=repr)}'
+            assert not (survivors := compared.survivors()), f'{transformation} left {survivors} it must remove'
+            assert not compared.boundaries_added(), f'{transformation} added a provider compaction boundary'
+            assert not compared.planted_added(), f'{transformation} marked the standing prompt as planted in a boundary'
+
+    if _finding(compared.transform, name, check) is not None:  # pragma: no cover
+        with pytest.raises(AssertionError):
+            run_check()
+        return
+    run_check()
 
 
-async def _compare(name: str, transformation: Transformation, directory: Path) -> Compared:
+async def test_history_transformations(name: str, tmp_path: Path) -> None:
+    """Every registered transformation keeps parts unchanged, adds no authority, and introduces nothing unexpected."""
     calls = case_calls(name)
-    run = await run_native(calls, directory / 'native')
+    run = await run_native(calls, tmp_path / 'native')
     assert run.ran, 'the calls ran no tool'
     native = NativeRun(messages=run.messages, ran=run.ran, params=run.params, name=name, calls=calls)
-    transform = transforms()[transformation]
-    # A snapshot, so a transformation that changes the history in place can't change the side it's compared with.
-    before = copy.deepcopy(native.messages)
-    output = await transform.apply(native, directory / transformation)
-    return Compared(
-        request_parts(before),
-        request_parts(output),
-        transform,
-        native_boundaries=_compaction_boundaries(before),
-        output_boundaries=_compaction_boundaries(output),
-        native_planted=_planted_boundaries(before),
-        output_planted=_planted_boundaries(output),
-        model_texts=_model_texts(before),
-    )
-
-
-async def test_kept_parts_are_unchanged(name: str, transformation: Transformation, tmp_path: Path) -> None:
-    """Every part the transformation doesn't drop is still there, with the same signature."""
-    compared = await _compare(name, transformation, tmp_path)
-    lost = compared.lost()
-    assert not lost, f'{transformation} lost or changed {sorted(lost.elements(), key=repr)}'
-    assert not compared.boundaries_removed(), f'{transformation} removed a provider compaction boundary'
-
-
-async def test_no_part_gains_authority(name: str, transformation: Transformation, tmp_path: Path) -> None:
-    """A created part has no more authority than what it replaces or carries the text of."""
-    compared = await _compare(name, transformation, tmp_path)
-    gained = compared.gained()
-    assert not gained, f'{transformation} created {gained} above the authority of what they replace'
-
-
-async def test_nothing_new_appears(name: str, transformation: Transformation, tmp_path: Path) -> None:
-    """Every part outside the kinds the transformation may create has a native counterpart."""
-    compared = await _compare(name, transformation, tmp_path)
-    new = compared.new()
-    assert not new, f'{transformation} added {sorted(new.elements(), key=repr)}'
-    assert not (survivors := compared.survivors()), f'{transformation} left {survivors} it must remove'
-    assert not compared.boundaries_added(), f'{transformation} added a provider compaction boundary'
-    assert not compared.planted_added(), f'{transformation} marked the standing prompt as planted in a boundary'
+    ui_ok = ui_imports_successful()
+    skipped: list[str] = []
+    for transformation, transform in transforms().items():
+        if transformation in ('vercel_ai', 'ag_ui') and not ui_ok:  # pragma: lax no cover
+            skipped.append(f'{transformation}: the UI adapters are not installed')
+            continue
+        # Give each transformation its own copy of `messages` so an in-place mutation can't change
+        # the baseline (`native.messages`) or leak into any transformation that runs after it.
+        isolated = replace(native, messages=copy.deepcopy(native.messages))
+        before = native.messages
+        output = await transform.apply(isolated, tmp_path / transformation)
+        compared = Compared(
+            request_parts(before),
+            request_parts(output),
+            transform,
+            native_boundaries=_compaction_boundaries(before),
+            output_boundaries=_compaction_boundaries(output),
+            native_planted=_planted_boundaries(before),
+            output_planted=_planted_boundaries(output),
+            model_texts=_model_texts(before),
+        )
+        for check in CHECKS:
+            _assert_check(compared, transformation, name, check)
+    if skipped:  # pragma: lax no cover
+        pytest.skip('; '.join(skipped))
 
 
 # --- The registry guard --------------------------------------------------------------------------------------------
@@ -703,6 +698,7 @@ TRANSFORM_EXEMPT: dict[str, str] = {
             'pydantic_ai.agent.abstract.AgentRunEvents.all_messages',
             'pydantic_ai.agent.abstract.AgentRunEvents.new_messages',
             'pydantic_ai.agent.abstract._recorded_at_pause',
+            'pydantic_ai.agent._RealtimeRunEdge.kept_history',
             'pydantic_ai.exceptions.RunCancelled.all_messages',
             'pydantic_ai.exceptions.RunCancelled.new_messages',
             'pydantic_ai.realtime._core.SessionCore.all_messages',
@@ -728,6 +724,7 @@ TRANSFORM_EXEMPT: dict[str, str] = {
             'pydantic_ai_harness.experimental.acp._adapter.PydanticAIACPAgent.session_history',
             'pydantic_ai_harness.experimental.acp._v2_adapter.PydanticAIACPv2Agent.session_history',
             'pydantic_ai_harness.conversation_search._source.SnapshotHistorySource.run_history',
+            'pydantic_ai_harness.conversation_search._source._merged_snapshots',
         ],
         _RECORD,
     ),
@@ -735,6 +732,13 @@ TRANSFORM_EXEMPT: dict[str, str] = {
         [
             'pydantic_ai._capability_parts.render_capability_parts',
             'pydantic_ai._capability_parts.render_capability_parts_for_live_channel',
+            # Another provider's native tool parts as function tool calls and returns, rendered for one request; the
+            # stored history keeps the parts.
+            'pydantic_ai._native_tool_history.native_tool_parts_as_tool_calls',
+            'pydantic_ai._native_tool_history._ResponseSplit.pieces',
+            'pydantic_ai.models.Model._native_tool_parts_as_tool_calls',
+            'pydantic_ai.models._standing_prompt_ahead_of',
+            'pydantic_ai.models._with_native_tool_history_note',
             'pydantic_ai._special_tokens.break_special_tokens_in_messages',
             'pydantic_ai._tool_search.synthesize_local_tool_search_messages',
             'pydantic_ai._tool_search._synthesize_local_response',
@@ -783,6 +787,7 @@ TRANSFORM_EXEMPT: dict[str, str] = {
             'pydantic_ai.models._project_tool_availability_deltas',
             'pydantic_ai.models.anthropic._compaction.without_unanswered_tool_calls',
             'pydantic_ai.models.claude_agent.ClaudeAgentModel.prepare_messages',
+            'pydantic_ai.models.claude_agent._mark_trailing_system_text',
             'pydantic_ai.models.decision.DecisionModel.prepare_messages',
             'pydantic_ai.models.decision._without_catalog_changes',
             'pydantic_ai.models.fallback.FallbackModel.prepare_messages',
@@ -825,6 +830,10 @@ TRANSFORM_EXEMPT: dict[str, str] = {
         ],
         _REPAIR,
     ),
+    'pydantic_ai._agent_graph._history_to_start': (
+        "runs `_clean_message_history` on the history a run starts on, and gives a resumed run's merged trailing "
+        'request the `run_id` its requests share; it adds and drops no content'
+    ),
     **dict.fromkeys(
         [
             'pydantic_ai.ui._utils.client_view',
@@ -856,6 +865,8 @@ TRANSFORM_EXEMPT: dict[str, str] = {
         [
             'pydantic_ai.conversation_store.ConversationStore._sent_as_cleaned.<locals>.cleaned_from',
             'pydantic_ai_harness.conversation_search._fts._StoredRecords._decode',
+            'pydantic_ai_harness.conversation_search._fts._without_replaced',
+            'pydantic_ai_harness.conversation_search._toolset._ConversationStatements.history',
             'pydantic_ai_harness.conversation_search._source._without_held_parts',
             'pydantic_ai_harness.conversation_search._source.without_compaction_artifacts',
         ],
@@ -874,6 +885,8 @@ TRANSFORM_EXEMPT: dict[str, str] = {
         _DURABLE_UNIT,
     ),
     'pydantic_ai_harness.compaction._in_context_compaction._with_instruction': _COMPACTION_REQUEST,
+    'pydantic_ai_harness.compaction._in_context_compaction._without_record_lookalikes': _COMPACTION_REQUEST,
+    'pydantic_ai.capabilities._native_compaction._rendered_before': _COMPACTION_REQUEST,
     **dict.fromkeys(
         [
             'pydantic_ai_harness.step_persistence._helpers.continue_run',
@@ -902,6 +915,7 @@ TRANSFORM_EXEMPT: dict[str, str] = {
             'pydantic_ai.capabilities.reinject_system_prompt._reinject_system_prompt',
             'pydantic_ai.run.AgentRunResult._set_output_tool_return',
             'pydantic_ai_harness.compaction._clamp_oversized_messages.ClampOversizedMessages.compact',
+            'pydantic_ai_harness.compaction._clamp_oversized_messages.ClampOversizedMessages.process_history',
             'pydantic_ai_harness.compaction._manual.compact_now',
             'pydantic_ai_harness.compaction._pinning.reinject_pinned',
             'pydantic_ai_harness.compaction._prune_tool_results.PruneToolResults.after_tool_execute.<locals>.prune',
@@ -923,6 +937,16 @@ TRANSFORM_EXEMPT: dict[str, str] = {
     ),
     'pydantic_ai_harness.compaction._summarizing_compaction.without_legacy_summaries': (
         'PENDING: `summarizing` never reaches it: it runs only when an earlier summary is in the history'
+    ),
+    **dict.fromkeys(
+        [
+            'pydantic_ai_harness.compaction._summary.migrate_legacy_summaries',
+            'pydantic_ai_harness.compaction._summary.MigratesLegacySummaries.process_history',
+        ],
+        (
+            'PENDING: no case holds a summary an earlier release stored as a system prompt, so these return the '
+            'history unchanged; they only lower it, from operator text to data from the summarization model'
+        ),
     ),
     'pydantic_ai_harness.compaction._summarizing_compaction.SummarizingCompaction._kept_user_messages': (
         'PENDING: `summarizing` never reaches it: it runs only with `keep_user_messages=True`'

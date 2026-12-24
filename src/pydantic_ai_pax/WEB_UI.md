@@ -203,8 +203,7 @@ in the composer moves to the sidebar's Workers tree, and `/resume` to its sessio
 The Plugins panel, the Settings window's **Plugins** section (the puzzle button in the sidebar's
 footer, or `/plugins` in the composer), turns plugins on and off and edits their settings, saved and
 applied at once, as `/plugins` does in the terminal. A plugin that declares its settings menu shows it there, sign-ins
-and `/keys` entries included, as dialogs in the page; any other plugin's own menu opens in the
-terminal.
+and `/keys` entries included, as dialogs in the page.
 
 ## Plugin side panels
 
