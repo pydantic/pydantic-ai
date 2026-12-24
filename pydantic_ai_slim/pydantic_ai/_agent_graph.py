@@ -2298,7 +2298,8 @@ class UserPromptNode(AgentNode[DepsT, NodeRunEndT]):
         answering it would record a response after the paused calls, so their results could never be given. It
         raises before anything is recorded, as for a history that ends on the paused response.
         """
-        messages = _clean_message_history(stored)
+        # The history the run starts from, whose merged requests keep the run that recorded them (#20061).
+        messages = _clean_message_history(stored, keep_run_ids=True)
         if self.deferred_tool_results is not None:
             return messages, None
         answered = _answered_at_pause(messages)
@@ -2628,7 +2629,7 @@ def first_step_selection_messages(
     parts on a fresh run and its instructions. It shares `UserPromptNode`'s history cleanup and
     prompt extraction so the two can't drift.
     """
-    messages = _clean_message_history(list(message_history or []))
+    messages = _clean_message_history(list(message_history or []), keep_run_ids=True)
     if has_deferred_tool_results:
         # The first request holds the results of tools that run with the selected model.
         return messages, user_prompt

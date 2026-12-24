@@ -636,6 +636,24 @@ async def test_a_later_run_records_the_removal_of_a_tool_an_earlier_run_revealed
     assert _returns(new, 'extra') == [_EXTRA_REFUSAL]
 
 
+async def test_a_run_resumed_on_merged_requests_records_the_removal_of_a_tool_an_earlier_run_revealed():
+    """Run 1's history ends in two requests, which a run resumed without a prompt merges into the one it sends.
+
+    The merged request keeps run 1's id, so the reveal in it still counts as an earlier run's (#20061).
+    """
+    history = await _run_that_reveals_extra()
+    assert isinstance(history[-1], ModelResponse)
+    stored = [*history[:-1], ModelRequest(parts=[UserPromptPart('more')], run_id=history[0].run_id)]
+
+    second = await _unlocking_agent(FunctionModel(Script([], skip=1)), defines_extra=False).run(
+        None, message_history=stored
+    )
+
+    merged = second.all_messages()[len(stored) - 2]
+    assert isinstance(merged, ModelRequest) and merged.run_id == history[0].run_id
+    assert _EXTRA_REMOVED in merged.parts
+
+
 async def test_continuing_after_the_recorded_removal_does_not_record_it_again():
     """Run 3 over run 2's history finds the removal there: no second record, and the call is still refused."""
     history = await _run_that_reveals_extra()
