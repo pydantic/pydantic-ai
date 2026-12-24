@@ -3839,7 +3839,9 @@ Definition files are read as data and never executed.
   conversation's tasks as a tree, and Up and Down select one; the view opens on the newest
   running task. Its transcript streams beside the sidebar, in-flight text included; PgUp
   and PgDn scroll it (Fn+↑ and Fn+↓ on compact Mac keyboards). The footer follows
-  `input.keyboard_labels`. Esc clears the typed message, then closes the view.
+  `input.keyboard_labels`. Esc clears the typed message, then closes the view. A saved task
+  file Pax couldn't read is skipped, and the activity log lists it with the reason as the
+  view opens; the file stays on disk.
 - **Typing a message and pressing Enter** steers the selected running child: it reads the
   message as user input at its next model request. On a finished child that can resume,
   Enter prompts it again from its saved history, apart from the conversation. Explore, Plan
