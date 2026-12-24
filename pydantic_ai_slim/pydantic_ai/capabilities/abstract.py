@@ -398,7 +398,12 @@ _DeferredCallHook: TypeAlias = Literal[
     # The content of a result it supplies for a call reaches the model as the handler's own text.
     'handle_deferred_tool_calls',
 ]
-_HeldHook: TypeAlias = _ModelRequestHook | _RunHook | _OutputHook | _DeferredCallHook
+_ToolHook: TypeAlias = Literal[
+    # The content of a result it returns for a tool's call reaches the model as the hook's own text.
+    'after_tool_execute',
+    'wrap_tool_execute',
+]
+_HeldHook: TypeAlias = _ModelRequestHook | _RunHook | _OutputHook | _DeferredCallHook | _ToolHook
 """A hook in which what a capability below `'operator'` adds to the run's history, or the retry it asks for, is held to
 its authority."""
 

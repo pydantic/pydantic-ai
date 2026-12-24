@@ -84,6 +84,7 @@ from .abstract import (
     _serves_compaction_for,  # pyright: ignore[reportPrivateUsage]
     _state_context,  # pyright: ignore[reportPrivateUsage]
     _StateSource,  # pyright: ignore[reportPrivateUsage]
+    _ToolHook,  # pyright: ignore[reportPrivateUsage]
     leaf_capabilities,
     merged_state,
 )
@@ -1298,9 +1299,13 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
     ) -> Any:
         for capability in reversed(self._dispatch):
             if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None:
+                capability_id = _tool_hook_held(cap_ctx, 'after_tool_execute')
+                handed = None if capability_id is None else _tool_return_content(result)
                 result = await capability.after_tool_execute(
                     cap_ctx, call=call, tool_def=tool_def, args=args, result=result
                 )
+                if capability_id is not None:
+                    result = _hook_content_held(result, handed, capability_id)
         return result
 
     async def wrap_tool_execute(
@@ -1506,6 +1511,46 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
                 break
             remaining = remaining_or_none
         return accumulated if any_handled else None
+
+
+def _tool_hook_held(cap_ctx: RunContext[Any], hook: _ToolHook) -> str | None:
+    """The run id of the capability running the tool hook `hook` with `cap_ctx`, when it's at `'none'`.
+
+    At `'user'`, the content goes out as plain user text whoever wrote it, as a deferred-call handler's does.
+    """
+    held = _held_to_ceiling(cap_ctx, hook)
+    return held[0] if held is not None and held[1] == 'none' else None
+
+
+def _tool_return_content(result: Any) -> tuple[object, object] | None:
+    """The `ToolReturn.content` of `result`, with a copy that tells an edit in place apart, if it has any."""
+    if not isinstance(result, ToolReturn):
+        return None
+    # `isinstance` doesn't narrow the generic's parameter.
+    content = cast(ToolReturn[Any], result).content
+    if content is None:
+        return None
+    return content, content if isinstance(content, str) else list(content)
+
+
+def _hook_content_held(result: Any, handed: tuple[object, object] | None, capability_id: str) -> Any:
+    """`result`, with the `ToolReturn.content` a tool hook at `'none'` wrote marked as the hook's own.
+
+    That content is the hook's text, not the tool's, so it's held to the hook's ceiling as well as to the tool owner's,
+    as a deferred-call handler's is (`_handler_content_held`). The content the tool returned, which `handed` holds as
+    the hook got it, keeps the tool owner's ceiling alone when the hook passes it on unchanged.
+    """
+    if not isinstance(result, ToolReturn):
+        return result
+    tool_return = cast(ToolReturn[Any], result)
+    content = tool_return.content
+    if content is None or (handed is not None and content is handed[0] and content == handed[1]):
+        return result
+    # Imported here: `_tool_execution` imports the capabilities package's dependencies.
+    from pydantic_ai._tool_execution import NestedCallContent, NestedCallSegment
+
+    segment = NestedCallSegment(capability_id=capability_id, content=content)
+    return replace(tool_return, content=NestedCallContent([segment]))
 
 
 def _handler_content_held(results: DeferredToolResults, capability_id: str) -> DeferredToolResults:
@@ -1760,9 +1805,19 @@ def _make_tool_execute_wrap(
     inner: Callable[[dict[str, Any]], Awaitable[Any]],
 ) -> Callable[[dict[str, Any]], Awaitable[Any]]:
     async def wrapped(args: dict[str, Any]) -> Any:
-        return await cap.wrap_tool_execute(
-            _ctx_for_cap(cap, ctx), call=call, tool_def=tool_def, args=args, handler=inner
-        )
+        cap_ctx = _ctx_for_cap(cap, ctx)
+        if (capability_id := _tool_hook_held(cap_ctx, 'wrap_tool_execute')) is None:
+            return await cap.wrap_tool_execute(cap_ctx, call=call, tool_def=tool_def, args=args, handler=inner)
+        # What the tool returned, as the hook got it from `handler`, so content it passes on unchanged stays the tool's.
+        handed: list[tuple[object, object] | None] = [None]
+
+        async def recording(args: dict[str, Any]) -> Any:
+            result = await inner(args)
+            handed[0] = _tool_return_content(result)
+            return result
+
+        result = await cap.wrap_tool_execute(cap_ctx, call=call, tool_def=tool_def, args=args, handler=recording)
+        return _hook_content_held(result, handed[0], capability_id)
 
     return wrapped
 
