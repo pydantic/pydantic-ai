@@ -23,17 +23,27 @@ from __future__ import annotations
 import json
 import re
 import uuid
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import AsyncIterable, Awaitable, Callable, Iterator
+from dataclasses import dataclass
 from datetime import timedelta
 
 import pytest
 from pydantic.errors import PydanticUserError
 
 from pydantic_ai import Agent, RunContext
-from pydantic_ai.capabilities import AbstractCapability, Hooks, ValidatedToolArgs
+from pydantic_ai.capabilities import AbstractCapability, Hooks, ProcessEventStream, ValidatedToolArgs
 from pydantic_ai.durable_exec import NON_RETRYABLE_ERRORS
 from pydantic_ai.exceptions import FallbackExceptionGroup, UserError
-from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart, UserPromptPart
+from pydantic_ai.messages import (
+    AgentStreamEvent,
+    CustomEvent,
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    TextPart,
+    ToolCallPart,
+    UserPromptPart,
+)
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.workspaces import WorkspaceOutputLimitError, WorkspaceTimeoutError
@@ -142,9 +152,25 @@ def failing_tool_agent(
     return agent, calls
 
 
-def enqueue_then_raise_agent(capability: AbstractCapability[None]) -> tuple[Agent[None, str], list[str]]:
-    """An agent whose `act` tool enqueues a message, then raises an error a retry can't fix, which a hook recovers."""
+@dataclass(kw_only=True)
+class SlowWorkspace(CustomEvent, name='harness_test_slow_workspace'):
+    seconds: int
+
+
+def enqueue_then_raise_agent(
+    capability: AbstractCapability[None],
+) -> tuple[Agent[None, str], list[str], list[int]]:
+    """An agent whose `act` tool enqueues a message and emits an event, then raises an error a retry can't fix.
+
+    A hook recovers the error. Returns the agent, the record of each time the tool ran, and the events the run got.
+    """
     calls: list[str] = []
+    events: list[int] = []
+
+    async def observe(ctx: RunContext[None], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        async for event in stream:
+            if isinstance(event, SlowWorkspace):
+                events.append(event.seconds)
 
     async def recover(
         ctx: RunContext[None],
@@ -160,16 +186,17 @@ def enqueue_then_raise_agent(capability: AbstractCapability[None]) -> tuple[Agen
         FunctionModel(tool_then_text),
         name='enqueue_then_raise',
         deps_type=type(None),
-        capabilities=[Hooks[None](tool_execute_error=recover), capability],
+        capabilities=[Hooks[None](tool_execute_error=recover), ProcessEventStream(observe), capability],
     )
 
     @agent.tool
     async def act(ctx: RunContext[None]) -> str:
         calls.append('act')
         ctx.enqueue('The workspace was slow.')
+        await ctx.emit(SlowWorkspace(seconds=5))
         raise WorkspaceTimeoutError('slow')
 
-    return agent, calls
+    return agent, calls, events
 
 
 def user_prompts(messages: list[ModelMessage]) -> list[object]:
@@ -359,7 +386,7 @@ class TestAbsurd:
 
         Not a VCR test: it reads the history a `FunctionModel` run records, on the first attempt and a retried one.
         """
-        agent, calls = enqueue_then_raise_agent(AbsurdDurability())
+        agent, calls, events = enqueue_then_raise_agent(AbsurdDurability())
         checkpoints: dict[str, absurd_sdk.JsonValue] = {}
         prompts: list[list[object]] = []
         for attempt in (1, 2):
@@ -370,6 +397,8 @@ class TestAbsurd:
                 absurd_sdk._current_task_context.reset(token)  # pyright: ignore[reportPrivateUsage]
         assert calls == ['act']
         assert prompts == [['go', 'The workspace was slow.']] * 2
+        # Live on the first attempt; from the checkpoint on the retried one, which doesn't run the tool.
+        assert events == [5, 5]
 
 
 async def run_pgtask_task_twice(make_error: Callable[[], Exception]) -> list[str]:
@@ -409,7 +438,7 @@ class TestPGTask:
 
         Not a VCR test: it reads the history a `FunctionModel` run records, on the first attempt and a retried one.
         """
-        agent, calls = enqueue_then_raise_agent(PGTaskDurability())
+        agent, calls, events = enqueue_then_raise_agent(PGTaskDurability())
         checkpoints: dict[tuple[str, int], object] = {}
         prompts: list[list[object]] = []
         for attempt in (1, 2):
@@ -420,6 +449,8 @@ class TestPGTask:
                 pgtask.client._current_task.reset(token)  # pyright: ignore[reportPrivateUsage]
         assert calls == ['act']
         assert prompts == [['go', 'The workspace was slow.']] * 2
+        # Live on the first attempt; from the saved step on the retried one, which doesn't run the tool.
+        assert events == [5, 5]
 
 
 @pytest.mark.skipif(not azure_durable_task_installed(), reason='durabletask not installed')
