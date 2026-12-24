@@ -109,6 +109,12 @@ profile.
 _LANGUAGE_CODE_SETTINGS = frozenset({'languages'})
 """Operational settings whose value can be an ISO language code, or a list of them."""
 
+_ALLOWED_TEXT_VALUES: dict[str, frozenset[str]] = {'timestamps': frozenset({'word', 'segment'})}
+"""Operational settings whose value can be one of a fixed set of strings, like a `SpeechTimestampGranularity`.
+
+A value from a closed set can't carry content, so it's recorded; any other string in these settings is dropped.
+"""
+
 _LANGUAGE_CODE = re.compile(r'[a-z]{2,3}(?:-(?:[A-Za-z]{2,4}|\d{3}))?')
 """An ISO 639 language code, optionally with a script or region subtag, such as `en`, `en-US`, `zh-Hans` or `es-419`.
 
@@ -117,14 +123,16 @@ Anything else could be free text, which a span without content mustn't carry.
 
 
 def operational_setting_attributes(settings: Mapping[str, object] | None) -> dict[str, AttributeValue]:
-    """The `OPERATIONAL_SETTING_ATTRIBUTES` for `settings`: a number or a flag, or for a language setting, its ISO codes.
+    """The `OPERATIONAL_SETTING_ATTRIBUTES` for `settings`: numbers, flags, allowed fixed values and ISO language codes.
 
-    A string that isn't a language code, like a timestamp granularity, is dropped: it could be free text.
+    Any other string, like one that isn't a language code or a timestamp granularity, is dropped: it could be free text.
     """
     attributes: dict[str, AttributeValue] = {}
     for key, name in OPERATIONAL_SETTING_ATTRIBUTES.items():
         value = (settings or {}).get(key)
         if isinstance(value, bool | int | float):
+            attributes[name] = value
+        elif isinstance(value, str) and value in _ALLOWED_TEXT_VALUES.get(key, ()):
             attributes[name] = value
         elif key in _LANGUAGE_CODE_SETTINGS and isinstance(value, str) and _LANGUAGE_CODE.fullmatch(value):
             attributes[name] = value
