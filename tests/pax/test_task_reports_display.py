@@ -16,15 +16,21 @@ from pydantic_ai.messages import (
     ModelResponse,
     PartStartEvent,
     TextPart,
+    ToolCallPart,
     UserPromptPart,
 )
-from pydantic_ai_harness.sub_agents import DelegationOutcome, DelegationTask
+from pydantic_ai_harness.sub_agents import DelegationOutcome, DelegationTask, TaskOutputPart
 from pydantic_ai_pax.builtin_plugins.web.protocol import EventTranslator, Item, ItemLog, history_entries
 from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
 from pydantic_ai_pax.ui.rendering.compact_renderer import CompactStreamRenderer
 from pydantic_ai_pax.ui.rendering.history import render_history, turn_starts
-from pydantic_ai_pax.ui.rendering.rendering import StreamRenderer
-from pydantic_ai_pax.ui.rendering.task_reports import task_report_agent, task_report_label, task_report_outcome
+from pydantic_ai_pax.ui.rendering.rendering import StreamRenderer, render_markdown
+from pydantic_ai_pax.ui.rendering.task_reports import (
+    TaskReports,
+    task_report_agent,
+    task_report_label,
+    task_report_outcome,
+)
 
 
 def _report_record(
@@ -178,3 +184,68 @@ def test_web_protocol_shows_task_reports_live_and_from_history_without_user_kind
     assert live_reports[0].name == reports[0].name
     assert live_reports[0].text == reports[0].text
     assert live_reports[0].state == 'error'
+
+
+def _live_console() -> tuple[Console, PromptSurface]:
+    surface = PromptSurface(output=io.StringIO(), size=lambda: (160, 50))
+    return Console(file=surface, force_terminal=True, color_system='truecolor', width=160), surface
+
+
+def _failure_report(
+    task_id: str, *, outcome: DelegationOutcome = 'failed', output: str = 'Out of quota.\nDetails: raw'
+) -> TaskOutputPart:
+    return DelegationTask(
+        id=task_id * 32,
+        agent_name='worker',
+        prompt='inspect',
+        conversation_id='root',
+        status='finished',
+        outcome=outcome,
+        output=output,
+    ).report()
+
+
+async def test_identical_failure_reports_read_together_share_a_row_in_a_resumed_transcript() -> None:
+    console, surface = _live_console()
+    renderer = StreamRenderer(console, stop_loading=lambda: None, smooth=False)
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[_failure_report('1'), _failure_report('4', output='Timed out.')]),
+        ModelRequest(parts=[_failure_report('2', output='Out of quota.\nDetails: other'), _failure_report('3')]),
+        ModelRequest(
+            parts=[_failure_report('a', output='Invalid:\nname'), _failure_report('b', output='Invalid:\nage')]
+        ),
+        ModelResponse(parts=[ToolCallPart('look', {})]),
+        ModelRequest(parts=[_failure_report('5', output='Timed out.')]),
+        ModelRequest(parts=[UserPromptPart('again'), _failure_report('6', output='Timed out.')]),
+        ModelResponse(parts=[TextPart('noted')]),
+        ModelRequest(
+            parts=[_failure_report('7', outcome='ok', output='Same'), _failure_report('8', outcome='ok', output='Same')]
+        ),
+        ModelRequest(parts=[_failure_report(i, outcome='cancelled', output='Stopped') for i in '9c']),
+    ]
+    await render_history(messages, console=console, renderer=renderer)
+    assert [row for row in _surface_rows(surface, width=160) if '·' in row] == [
+        '● 3 sub-agents · failed: Out of quota. · ctrl+o to expand',
+        '● worker [44444444] · failed: Timed out.',
+        '● worker [aaaaaaaa] · failed: Invalid: name · ctrl+o to expand',
+        '● worker [bbbbbbbb] · failed: Invalid: age · ctrl+o to expand',
+        '● worker [55555555] · failed: Timed out.',
+        '● worker [66666666] · failed: Timed out.',
+        '● worker [77777777] · done: Same',
+        '● worker [88888888] · done: Same',
+        '● worker [99999999] · cancelled: Stopped',
+        '● worker [cccccccc] · cancelled: Stopped',
+    ]
+
+
+def test_a_report_row_the_transcript_dropped_or_printed_is_followed_by_a_new_one() -> None:
+    console, surface = _live_console()
+    surface.transcript.max_chars = 110
+    reports = TaskReports()
+    reports.print(console, _failure_report('1'), render_markdown=render_markdown)
+    console.print('x' * 80)
+    reports.print(console, _failure_report('2'), render_markdown=render_markdown)
+    assert _surface_rows(surface, width=160)[-1].startswith('● worker [22222222] · failed: Out of quota.')
+    surface.transcript.mark_printed()
+    reports.print(console, _failure_report('3'), render_markdown=render_markdown)
+    assert _surface_rows(surface, width=160)[-1].startswith('● worker [33333333] · failed: Out of quota.')

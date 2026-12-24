@@ -19,7 +19,7 @@ from rich.console import Console
 from rich.text import Text
 
 from pydantic_ai.exceptions import ModelQuotaExceededError
-from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart, UserPromptPart
+from pydantic_ai.messages import ModelMessage, ModelRequest
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.sub_agents import (
@@ -27,7 +27,6 @@ from pydantic_ai_harness.sub_agents import (
     DelegationOutcome,
     DelegationTask,
     DelegationTaskEvent,
-    TaskOutputPart,
 )
 from pydantic_ai_pax.app import create_stock_agent
 from pydantic_ai_pax.config.project_settings import ProjectSettings
@@ -35,9 +34,6 @@ from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.runtime.tasks import Tasks
 from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
-from pydantic_ai_pax.ui.rendering.history import render_history
-from pydantic_ai_pax.ui.rendering.rendering import StreamRenderer, render_markdown
-from pydantic_ai_pax.ui.rendering.task_reports import TaskReports
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.harness.sub_agents._sent import sent_texts
 from tests.pax.test_tasks import task_texts
@@ -190,7 +186,7 @@ class Failures:
     async def fail(
         self,
         *,
-        reason: str = 'Out of quota.',
+        reason: str | None = 'Out of quota.',
         started_at: float = 0.0,
         parent_id: str | None = None,
         outcome: DelegationOutcome = 'failed',
@@ -208,7 +204,7 @@ class Failures:
         event = DelegationFinishedEvent(
             agent_name='worker',
             outcome=outcome,
-            output=reason,
+            output=reason or 'TypeError: private',
             truncated=False,
             usage=None,
             duration_ms=1000,
@@ -246,6 +242,14 @@ async def test_only_identical_failures_of_tasks_already_running_share_a_row() ->
     assert transcript_rows(surface) == [shared, other, '  └ failed: Out of quota. · 1s · /tasks to inspect']
 
 
+async def test_failures_without_a_classified_reason_keep_their_own_rows() -> None:
+    console, surface = live_console()
+    failures = Failures(console)
+    await failures.fail(reason=None)
+    await failures.fail(reason=None)
+    assert transcript_rows(surface) == ['  └ failed · 1s · /tasks to inspect'] * 2
+
+
 async def test_a_failure_row_that_can_no_longer_change_is_followed_by_a_new_one() -> None:
     row = '  └ failed: Out of quota. · 1s · /tasks to inspect'
     console, surface = live_console()
@@ -266,47 +270,7 @@ async def test_a_failure_row_that_can_no_longer_change_is_followed_by_a_new_one(
     assert output.getvalue().splitlines() == [row, row]
 
 
-def report(
-    task_id: str, *, outcome: DelegationOutcome = 'failed', output: str = 'Out of quota.\nDetails: raw'
-) -> TaskOutputPart:
-    return DelegationTask(
-        id=task_id * 32,
-        agent_name='worker',
-        prompt='inspect',
-        conversation_id='root',
-        status='finished',
-        outcome=outcome,
-        output=output,
-    ).report()
-
-
-async def test_identical_failure_reports_read_together_share_a_row_in_a_resumed_transcript() -> None:
-    console, surface = live_console()
-    renderer = StreamRenderer(console, stop_loading=lambda: None, smooth=False)
-    messages: list[ModelMessage] = [
-        ModelRequest(parts=[report('1'), report('4', output='Timed out.')]),
-        ModelRequest(parts=[report('2', output='Out of quota.\nDetails: other'), report('3')]),
-        ModelRequest(parts=[report('a', output='Invalid:\nname'), report('b', output='Invalid:\nage')]),
-        ModelResponse(parts=[ToolCallPart('look', {})]),
-        ModelRequest(parts=[report('5', output='Timed out.')]),
-        ModelRequest(parts=[UserPromptPart('again'), report('6', output='Timed out.')]),
-        ModelResponse(parts=[TextPart('noted')]),
-        ModelRequest(parts=[report('7', outcome='ok', output='Same'), report('8', outcome='ok', output='Same')]),
-    ]
-    await render_history(messages, console=console, renderer=renderer)
-    assert [row for row in transcript_rows(surface) if '·' in row] == [
-        '● 3 sub-agents · failed: Out of quota. · ctrl+o to expand',
-        '● worker [44444444] · failed: Timed out.',
-        '● worker [aaaaaaaa] · failed: Invalid: name · ctrl+o to expand',
-        '● worker [bbbbbbbb] · failed: Invalid: age · ctrl+o to expand',
-        '● worker [55555555] · failed: Timed out.',
-        '● worker [66666666] · failed: Timed out.',
-        '● worker [77777777] · done: Same',
-        '● worker [88888888] · done: Same',
-    ]
-
-
-async def test_a_row_the_transcript_dropped_or_printed_is_followed_by_a_new_one() -> None:
+async def test_a_row_the_transcript_dropped_is_followed_by_a_new_one() -> None:
     console, surface = live_console()
     surface.transcript.max_chars = 110
     failures = Failures(console)
@@ -314,14 +278,3 @@ async def test_a_row_the_transcript_dropped_or_printed_is_followed_by_a_new_one(
     console.print('x' * 80)
     await failures.fail()
     assert transcript_rows(surface)[-1] == '  └ failed: Out of quota. · 1s · /tasks to inspect'
-
-    console, surface = live_console()
-    surface.transcript.max_chars = 110
-    reports = TaskReports()
-    reports.print(console, report('1'), render_markdown=render_markdown)
-    console.print('x' * 80)
-    reports.print(console, report('2'), render_markdown=render_markdown)
-    assert transcript_rows(surface)[-1].startswith('● worker [22222222] · failed: Out of quota.')
-    surface.transcript.mark_printed()
-    reports.print(console, report('3'), render_markdown=render_markdown)
-    assert transcript_rows(surface)[-1].startswith('● worker [33333333] · failed: Out of quota.')

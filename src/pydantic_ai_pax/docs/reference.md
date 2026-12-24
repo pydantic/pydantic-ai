@@ -3866,8 +3866,8 @@ Definition files are read as data and never executed.
 The transcript shows a task's start row once the child's model answers,
 for example `● Explore [ab12cd34] · claude-sonnet-4-5 inspect files`. The name is the model
 actually used by the child, not a delegation menu key. A child that ends or asks a question before
-its model answers gets its start row just before that row, unless its failure joins another's row. Set `/set display.task_models false` to show
-start rows immediately without the model name instead.
+its model answers gets its start row just before that row, unless its failure joins another's row.
+Set `/set display.task_models false` to show start rows immediately without the model name instead.
 
 The editor panel shows the task tree, activity, elapsed time, and descendant
 counts. Task durations in the panel, completion rows, and `/tasks` use at most
