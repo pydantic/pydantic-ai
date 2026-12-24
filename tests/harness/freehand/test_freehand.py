@@ -592,6 +592,7 @@ class _CommandsOnlySandbox(WorkspaceBackend, SupportsCommands):
         self._local = LocalWorkspaceBackend(root)
         self._missing = missing
         self.transferred = 0
+        self.commands: list[str] = []
 
     @property
     def ref(self) -> WorkspaceRef | None:
@@ -608,7 +609,8 @@ class _CommandsOnlySandbox(WorkspaceBackend, SupportsCommands):
         env: Mapping[str, str] | None = None,
         timeout: float | None = None,
     ) -> CommandResult:
-        self.transferred += len(str(command))
+        self.commands.append(str(command))
+        self.transferred += len(str(command)) + len(str(env))
         if self._missing is not None and self._missing in str(command):
             raise WorkspaceError(f'{self._missing} failed')
         result = await self._local.run(command, shell=shell, env=env, timeout=timeout)
@@ -2246,7 +2248,8 @@ class TestFreehandEditableTranscript:
         assert 'tool return(s) without preceding tool call' in orphaned_note
 
         # So is one with an added empty message, which merging would drop.
-        emptied = [*json.loads(ModelMessagesTypeAdapter.dump_json(history[:1])), {'kind': 'request', 'parts': []}]
+        emptied = json.loads(ModelMessagesTypeAdapter.dump_json(history[:1]))
+        emptied.append({'kind': 'request', 'parts': []})
         (tmp_path / 'empty_message_resume.json').write_text(json.dumps(emptied), encoding='utf-8')
         agent_empty = Agent(
             TestModel(call_tools=[], custom_output_text='ok'),
@@ -3248,15 +3251,16 @@ class TestFreehandEditableTranscript:
 
     @pytest.mark.skipif(sys.platform == 'win32', reason='The sandbox runs POSIX commands.')
     @pytest.mark.parametrize(
-        ('missing', 'output', 'stays'),
+        ('missing', 'output', 'wrapped', 'stays'),
         [
-            pytest.param(None, "it's noted: é", True, id='small-append'),
-            pytest.param(None, 'y' * 60_000, False, id='append-too-large-for-a-command'),
-            pytest.param('sha256sum', 'noted', False, id='failing-command'),
+            pytest.param(None, "it's noted: é" * 1_000, False, True, id='small-append'),
+            pytest.param(None, 'y' * 60_000, False, False, id='append-too-large-for-a-command'),
+            pytest.param('sha256sum', 'noted', False, False, id='failing-command'),
+            pytest.param(None, 'noted', True, False, id='wrapped'),
         ],
     )
     async def test_unchanged_transcript_stays_in_a_remote_sandbox(
-        self, tmp_path: Path, missing: str | None, output: str, stays: bool
+        self, tmp_path: Path, missing: str | None, output: str, wrapped: bool, stays: bool
     ) -> None:
         sandbox = _CommandsOnlySandbox(tmp_path, missing=missing)
         transferred: list[int] = []
@@ -3277,9 +3281,12 @@ class TestFreehandEditableTranscript:
             return output
 
         prompt = 'x' * 200_000
-        result = await agent.run(prompt, workspace=sandbox)
+        workspace = WrapperWorkspace(Workspace(sandbox)) if wrapped else sandbox
+        result = await agent.run(prompt, workspace=workspace)
         per_request = [after - before for before, after in zip(transferred, transferred[1:])]
         assert (max(per_request) < len(prompt)) is stays
+        # Conversation content is never part of a command, which traces record.
+        assert all(len(command) < 2_000 for command in sandbox.commands if 'sha256sum' in command)
 
         transcript_file = tmp_path / 'transcript.json'
         persisted = ModelMessagesTypeAdapter.validate_json(transcript_file.read_bytes())

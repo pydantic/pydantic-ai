@@ -62,9 +62,9 @@ from pydantic_ai.messages import (
     sanitize_messages,
 )
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
-from pydantic_ai.workspaces import LocalWorkspaceBackend, Workspace, WorkspaceError
+from pydantic_ai.workspaces import AuthorityWorkspace, LocalWorkspaceBackend, Workspace, WorkspaceError
+from pydantic_ai.workspaces.workspace import workspace_layers
 from pydantic_ai_harness._workspace import (
-    innermost_backend,
     is_inside_dir,
     metadata_dir,
     restrict_metadata_dir,
@@ -948,18 +948,23 @@ async def _ensure_no_symlink_path(
 
 
 def _is_remote_shell(workspace: Workspace) -> bool:
-    """Whether running a POSIX command in `workspace` beats transferring a file: on this machine, reading it is cheaper."""
+    """Whether to run a POSIX command in `workspace` instead of transferring a file.
+
+    Not on this machine, where reading it is cheaper, or past a wrapper, whose file methods can apply a policy.
+    """
+    *wrappers, backend = workspace_layers(workspace)
     return (
         supports_commands(workspace)
         and workspace.platform == 'posix'
-        and not isinstance(innermost_backend(workspace), LocalWorkspaceBackend)
+        and not issubclass(backend, LocalWorkspaceBackend)
+        and all(wrapper is AuthorityWorkspace for wrapper in wrappers)
     )
 
 
-async def _run_for_sha256(workspace: Workspace, script: str) -> str | None:
+async def _run_for_sha256(workspace: Workspace, script: str, env: Mapping[str, str] | None = None) -> str | None:
     """The SHA-256 a POSIX `script` prints with `h`, or `None` when it fails and the caller has to read the file."""
     try:
-        result = await workspace.run(_SHA256_FUNCTION + script, shell=True, timeout=_SANDBOX_COMMAND_TIMEOUT)
+        result = await workspace.run(_SHA256_FUNCTION + script, shell=True, env=env, timeout=_SANDBOX_COMMAND_TIMEOUT)
     except WorkspaceError:
         return None
     match = _SHA256_OUTPUT_RE.match(result.stdout)
@@ -981,8 +986,10 @@ async def _append_in_sandbox(
         f'f={shlex.quote(workspace_path)}; n="$f".{uuid.uuid4().hex}.tmp; trap \'rm -f "$n" "$n.new"\' EXIT; '
         # Checked and read from a copy, so a concurrent edit can't slip in between; the second copy keeps the mode.
         f'cp "$f" "$n" || exit; case "$(h "$n")" in {base_sha}*) ;; *) exit 1 ;; esac; '
-        f'cp "$n" "$n.new" && {{ head -c {kept} "$n" && printf %s {encoded} | base64 -d; }} > "$n.new" '
+        f'cp "$n" "$n.new" && {{ head -c {kept} "$n" && printf %s "$FREEHAND_ADDED" | base64 -d; }} > "$n.new" '
         '&& h "$n.new" && mv -f "$n.new" "$f"',
+        # Traces record a command but not its environment, and this is conversation content.
+        env={'FREEHAND_ADDED': encoded},
     )
     if sha is None:
         return None
@@ -1077,7 +1084,7 @@ def _with_revert_note(
     return reverted
 
 
-async def _off_loop(ctx: RunContext[Any], func: Callable[[*_Ts], _T], *args: *_Ts) -> _T:
+async def _off_loop(ctx: RunContext[object], func: Callable[[*_Ts], _T], *args: *_Ts) -> _T:
     """Run `func` on a worker thread, so a large transcript doesn't hold up the event loop.
 
     Inline where the engine spec says the durable container's loop can't be woken from another thread, as Azure Durable
