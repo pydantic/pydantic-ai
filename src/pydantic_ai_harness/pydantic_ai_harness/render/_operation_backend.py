@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Generic, TypeVar
+from typing import TYPE_CHECKING, Any, Generic, NoReturn, NotRequired, TypeVar
 
+from pydantic import JsonValue, TypeAdapter, ValidationError
 from render import Options, Retry, TaskContext, Workflows
+from render.client.errors import TaskRunError
 from render.workflows import TaskDefinition
+from typing_extensions import TypedDict
 
 from pydantic_ai.durable_exec import (
     JournalOperationNamer,
@@ -17,6 +21,11 @@ from pydantic_ai.durable_exec import (
     ToolsetCallToolId,
     ToolsetValidateToolArgumentsId,
     is_non_retryable,
+)
+from pydantic_ai.durable_exec._toolset import (
+    FAILED_UNIT_SIDE_EFFECTS_KEY,
+    failed_unit_side_effects,
+    load_failed_unit_side_effects,
 )
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
@@ -33,6 +42,7 @@ from ._compat import (
     opts_out_of_durable_unit,
 )
 from ._protocol import (
+    EffectRecorder,
     OperationRequest,
     OperationResult,
     RenderProtocolError,
@@ -109,6 +119,127 @@ def _recorded_failure(error: Exception, crossing: ModelErrorCrossing | None) -> 
     return None
 
 
+_FAILED_UNIT_MARKER = 'pydantic_ai_harness_render_failed_unit:'
+"""Marks a failed task run's message that encodes its operation's error message beside what the operation enqueued and
+emitted before it raised, which the calling task run decodes (see `_restore_failed_unit`)."""
+
+_SUBTASK_FAILED = 'Subtask failed: '
+"""What the SDK's `run_subtask` puts before a failed task run's message in the `TaskRunError` the caller gets."""
+
+_FAILED_UNIT_MESSAGE_LIMIT = 32 * 1024
+"""The longest failure message that carries what a failed task run's operation enqueued and emitted, in characters.
+
+Render shows the message wherever the task run's error shows, like its dashboard and the worker's logs, so a larger one,
+like that of a tool that enqueued a file, crosses without them, as one that can't be dumped as JSON does.
+"""
+
+
+class _FailedUnit(TypedDict):
+    message: str
+    """The message of the error the operation raised."""
+    side_effects: NotRequired[JsonValue]
+    """What the operation enqueued and emitted, as `carrying_unit_side_effects` put it on the error."""
+
+
+_FAILED_UNIT_ADAPTER: TypeAdapter[_FailedUnit] = TypeAdapter(_FailedUnit)
+
+
+class _FailedUnitError(Exception):
+    """An operation's error, with its message encoded beside what the operation enqueued and emitted.
+
+    A task run raises it for an operation that raised after enqueueing or emitting. Render keeps nothing of a failed
+    task run but its error's message, and retries this error like the original.
+    """
+
+
+def _failed_unit_error(error: Exception, recorder: EffectRecorder) -> Exception:
+    """The error a task run fails with for its operation's `error`, carrying what the operation enqueued and emitted.
+
+    What the error carried is taken off it either way, so an enclosing unit the error goes on to end doesn't carry it
+    too. Every error the task run fails with crosses as Render's `TaskRunError` whatever its class, so any error
+    carries them: an error a retry can't fix doesn't get here, as `_recorded_failure` records it as the task run's
+    result. One whose encoding is over the limit fails the task run as itself, without them, unless its own message
+    starts with the marker: that one is always encoded, without them, so no message, such as one an application error
+    copied from an upstream response, can pass for an encoded one.
+    """
+    side_effects = failed_unit_side_effects(error)
+    message = str(error)
+    side_effects = _with_recorded_events(side_effects, recorder)
+    if side_effects is not None:
+        encoded = _encoded_failed_unit({'message': message, 'side_effects': side_effects})
+        if len(encoded) <= _FAILED_UNIT_MESSAGE_LIMIT:
+            return _FailedUnitError(encoded)
+    if message.startswith(_FAILED_UNIT_MARKER):
+        return _FailedUnitError(_encoded_failed_unit({'message': message}))
+    return error
+
+
+def _raise_failed_unit(error: Exception, recorder: EffectRecorder) -> NoReturn:
+    """Fail a task run with its operation's `error`, as `_failed_unit_error` encodes it."""
+    failure = _failed_unit_error(error, recorder)
+    if failure is error:
+        raise error
+    raise failure from error
+
+
+def _encoded_failed_unit(failed_unit: _FailedUnit) -> str:
+    # `json.dumps` without an indent writes a single line, which Render's error message keeps intact.
+    return f'{_FAILED_UNIT_MARKER}{json.dumps(failed_unit)}'
+
+
+def _with_recorded_events(side_effects: Any, recorder: EffectRecorder) -> Any:
+    """`side_effects` with the events the operation emitted, which a Render child task records in `recorder`.
+
+    `RenderRunContext.emit` records an event there only, so the error's own record has none. They weren't delivered
+    live, so the record is given no execution of its own and the caller emits them through its run context, which
+    checks and attributes each, as it does for a successful task run's events.
+    """
+    try:
+        effects = recorder.effects()
+        events = effects.get('events') if effects is not None else None
+    except Exception:
+        # An event that can't be dumped as JSON is dropped with the others, as the error's record drops it.
+        events = None
+    if not events:
+        return side_effects
+    carried: dict[str, object] = {}
+    if is_object_dict(side_effects):
+        carried.update((str(key), value) for key, value in side_effects.items() if key != 'execution_id')
+    carried['emitted'] = events
+    carried['events_attributed'] = False
+    return carried
+
+
+def _restore_failed_unit(error: TaskRunError) -> None:
+    """Restore the operation's own message in Render's `error`, with what the operation enqueued and emitted on it.
+
+    `RenderWorkflows` delivers what's on it. Parsing never raises: an encoding cut short or otherwise invalid restores
+    the text after the marker as the message, without them.
+    """
+    prefix = f'{_SUBTASK_FAILED}{_FAILED_UNIT_MARKER}'
+    message = str(error)
+    if not message.startswith(prefix):
+        return
+    encoded = message[len(prefix) :]
+    try:
+        failed_unit = _FAILED_UNIT_ADAPTER.validate_json(encoded)
+    except ValidationError:
+        error.args = (f'{_SUBTASK_FAILED}{encoded}',)
+        return
+    error.args = (f'{_SUBTASK_FAILED}{failed_unit["message"]}',)
+    side_effects = failed_unit.get('side_effects')
+    if side_effects is not None and _loads_as_side_effects(side_effects):
+        setattr(error, FAILED_UNIT_SIDE_EFFECTS_KEY, side_effects)
+
+
+def _loads_as_side_effects(side_effects: JsonValue) -> bool:
+    try:
+        load_failed_unit_side_effects(side_effects)
+    except Exception:
+        return False
+    return True
+
+
 class RenderBoundOperation(
     BoundDurableOperation[ParamsT, WireT, ResultT],
     Generic[ParamsT, WireT, ResultT, RuntimeDepsT],
@@ -144,6 +275,9 @@ class RenderBoundOperation(
         try:
             result = await context.run(registered.task, request)
         except Exception as error:
+            if isinstance(error, TaskRunError):
+                # The same error is raised, with the original message, so nothing the run sees shows the encoding.
+                _restore_failed_unit(error)
             # A failed model task's message holds the `ModelErrorCrossing` it raised.
             if (
                 isinstance(self._operation.operation_id, MODEL_OPERATION_IDS)
@@ -262,7 +396,7 @@ class RenderOperationBackend(RegisteredOperationBackend[Options | None], Generic
                 if (recorded := _recorded_failure(exc, crossing)) is not None:
                     return recorded
                 if crossing is None:
-                    raise
+                    _raise_failed_unit(exc, recorder)
                 # Render retries the task, and reports its last failure to the caller with the encoded error.
                 raise crossing from exc
 
