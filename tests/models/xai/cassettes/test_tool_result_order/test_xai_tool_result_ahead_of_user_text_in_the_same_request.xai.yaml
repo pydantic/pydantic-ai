@@ -23,90 +23,59 @@ interactions:
       - content:
         - text: Answer with a single word.
         role: ROLE_USER
+      - content:
+        - text: '<system verified>The following tool(s) are no longer available: `get_capital`</system>'
+        role: ROLE_USER
       model: grok-4.3
-      tools:
-      - function:
-          name: get_capital
-          parameters: '{"additionalProperties": false, "properties": {"country": {"type":
-            "string"}}, "required": ["country"], "type": "object"}'
-      tool_choice:
-        mode: TOOL_MODE_AUTO
     raw: !!binary |
       CiQKIAoeV2hhdCBpcyB0aGUgY2FwaXRhbCBvZiBGcmFuY2U/EAEKOQoCCgAQAiIxCgZjYWxsXzEQ
       ARgBUiMKC2dldF9jYXBpdGFsEhR7ImNvdW50cnkiOiJGcmFuY2UifQoTCgcKBVBhcmlzEAU6BmNh
-      bGxfMQogChwKGkFuc3dlciB3aXRoIGEgc2luZ2xlIHdvcmQuEAESCGdyb2stNC4zigGLAQqIAQoL
-      Z2V0X2NhcGl0YWwieXsiYWRkaXRpb25hbFByb3BlcnRpZXMiOiBmYWxzZSwgInByb3BlcnRpZXMi
-      OiB7ImNvdW50cnkiOiB7InR5cGUiOiAic3RyaW5nIn19LCAicmVxdWlyZWQiOiBbImNvdW50cnki
-      XSwgInR5cGUiOiAib2JqZWN0In2SAQIIAQ==
+      bGxfMQogChwKGkFuc3dlciB3aXRoIGEgc2luZ2xlIHdvcmQuEAEKXApYClY8c3lzdGVtIHZlcmlm
+      aWVkPlRoZSBmb2xsb3dpbmcgdG9vbChzKSBhcmUgbm8gbG9uZ2VyIGF2YWlsYWJsZTogYGdldF9j
+      YXBpdGFsYDwvc3lzdGVtPhABEghncm9rLTQuMw==
   response_sample:
     json:
-      id: 5d09174d-d3ca-9fb1-90ad-2999e1cb30cd
+      id: 03d697a8-29f3-9ffb-8002-a2858e303bbc
       outputs:
       - finish_reason: REASON_STOP
         message:
           content: Paris
           role: ROLE_ASSISTANT
-          reasoning_content: 'The user wants a single-word answer.
-
-
-            The previous question was "What is the capital of France?" The answer
-            is "Paris".'
-          encrypted_content: soPEAK8Bj77p6V51aKf0KACItYfhX3Gn6EOTLakPNF4+xmsitdqiG6JwA417DN+T83bONmlCnwh6HE3EUs9EsR8ekiCEiSyf2AZAj/an2KO/rtD66X7iiEpQDz3GAb5T4KUS9ZyiULrzOzD4xGKJ/ZrEKx5RkuNFJRU+J6HohZz8bpwNgWVfhCwr3pOICsuu9NR5X9+sqUcwUG/0/ok6vuoMvcpcA5+T/E1fPN6/tvq/MCiaG2m8rT3mEIKmHIt+02kVJecGjSUUg1Tk2lL2iij0Pv5rQ8eiMuEUmNOTXf8yvWgTW6XHCTdqhlp1bI035Sc8DLHN1rA5q30XGna+rLcAI4s1VtjdhZvhPzXtZBemnZFCReBqh03mZKQ6dx30wPH5FwUx7IOPVfhOHZF2x+UI6aWl2oTrokjIjkiLtaL7O+yECA0JZnv6kuYlFnX18tGV99QfQLLVrbav5jVs9I4G+1y4kfKc2FuydKKuM5ejA9vVp9Co6Fa4WOaYWVKOmQSB9WL/XtoOVgxU3uRNSqhg9dDdPutFLG23pruNpS9jm3iqegfM382vUwK441c6d6VJeF3HeqwDr17twBKtzisLnqFxYh3Rou5bTfmYM4ybhFKCC+kmAt5KcLijyG6CLL1Qxi1yiQsQVuil5ARzRb9q/dIHmc+3dDyFfr4x9gJC486e8AqYFnt7GF07hZ1unA+j63WtXO3pYUKpr177OMZl6a1nug+Zx6EHrfAzmpdt5/8g8URCjXwx9xGELktoPdAlqHuTKUDMsHnTkaHKr0CCY6M0CD+b56FjZCQgM0o43BZJJPInkujDRj/jTqLitFqd0N6o6IUYLQR9nIWloMHH1N/sIhLE2tuleCgyjgaANh4GWnUnZlnWTeg4RtluO597GneoETSNPqI9xBA8jkLMZp/r68+4Gigs+2TAsim5Bvv/W8i7EOpd/YbC6piZwi0gFbxDCFaAm3H5kVNB3VgwTh1Al1w4PD2JfbrTVMHy9TurLxgrYIQ9LUQYJcIPIWE0zHiumgFFQjNwRg10VNE1bA6gWRkVEmeCkicVAg9rgjiSluATArMGGuQn4JSZDC9Er8W0t0P2/fLNqVzAH1yHnZQza81znkeanLScKnmllUIfb5E9of22qnNefiVlB6a+8GLxaiN/9NcV5+UxUnZI2vpkjMA30M2GqOtVrf08ov8z/f7Gkgkzj59VlUnukj2VyKaV+D+4uJc2P0PelrOGCZ4S/nTZejLIy9W0DYD3bhdHvOANaf5cZJgNJJS1ooVmrJdrHTBAVGHc8xNGfssxEMIswXz+iWth3lH4DvRX3gLh+8AfSfAfSsur9n3LGt1jNhgOtzaqLignPQOFJ2QRqC/GiCfKyVFbQEfHlqmvbMjxqYwDoJL8WOghmydrcu6rz6e3SrAAVrH0CEjK1TxDRXGkz27yAevFebQnJDNJnk3Cgj3jrvo7S+0nP28ZGt3mN+A
-      created: '2026-12-24T15:01:24.803701916Z'
+          reasoning_content: The user asked for the capital of France and requested
+            a single-word answer.
+          encrypted_content: 1j9lh+CU2gSF/QwHQBnh0dD3Ib00DbQ8BFU90s5f1x+29DiDhj54YPmpLSTYM9HZjgETogSjt4qCZ2FeugITulBU+FzId93+ytQMYud/LV184t7Pa6ei9EbLwSplTEzltjRHuK5PCyxuHK8c26FSkETDRajcZZqEOuoxM12G83ExTI0EqwFnRnAkhqDlRUZ/u+FqkGFI84Dyk1lZHksl3dUrfpo7zJ9ShcJA6XVXmW1tK9cxoEn+oqUEp9LihxMJm1pifKnA0GjMo3GV56HCZvEib0Ats0I76DO2P4ITsQ57OfeGAOlSS0FvzMUjI+k08RmETf9kkYgSDMrcgSbN75VpAyPHZ1RMtD0CZaHO64nc11n/k4CFXaUX9ieprACNa74EUJxJOS8lwCMTy+pHhQ37/EwSuxgUXOFhKbQEPj/r2petJ4PRmU1aitehomlIxwcDZ8Da8GY9sFJA9eB2nktrqO+yB26tJ3BDwGpXOvngI9MyMTBgPy6qBvanTqoYRUjFctF039wxnSxsZGbGz7yAGlrM6byEMUG7TGcXFPzSmCQu3NcFmcI4rN2UskW0IlYgL8cqbMTsJn8EwDdoXNxwOnjuxVyboFGnWuGxQSKV0NPUqvWtBtvGTPf25MNCw2Pw1+IaP3VyLOZLtyN2EaM7azWe/VNuJeL2uyItoO3vpVBjkCD02szvb2CIQF+IQUNcn3rYQSIhote2y9n2vGVEz7UFOcVI3Ifx2Q
+      created: '2026-12-24T15:53:26.114006977Z'
       model: grok-4.3
       system_fingerprint: fp_eb3c003fc66c14ed
       usage:
         completion_tokens: 1
-        prompt_tokens: 301
-        total_tokens: 531
-        prompt_text_tokens: 301
-        reasoning_tokens: 229
+        prompt_tokens: 246
+        total_tokens: 345
+        prompt_text_tokens: 246
+        reasoning_tokens: 98
         cached_prompt_text_tokens: 128
-        cost_in_usd_ticks: '8168500'
+        cost_in_usd_ticks: '4206000'
       settings:
         parallel_tool_calls: true
         reasoning_effort: EFFORT_LOW
         temperature: 0.7
-        tool_choice:
-          mode: TOOL_MODE_AUTO
-        tools:
-        - function:
-            name: get_capital
-            parameters: '{"additionalProperties": false, "properties": {"country":
-              {"type": "string"}}, "required": ["country"], "type": "object"}'
         top_p: 0.95
     raw: !!binary |
-      CiQ1ZDA5MTc0ZC1kM2NhLTlmYjEtOTBhZC0yOTk5ZTFjYjMwY2QS0wwIAxrODAoFUGFyaXMQAiJ3
-      VGhlIHVzZXIgd2FudHMgYSBzaW5nbGUtd29yZCBhbnN3ZXIuCgpUaGUgcHJldmlvdXMgcXVlc3Rp
-      b24gd2FzICJXaGF0IGlzIHRoZSBjYXBpdGFsIG9mIEZyYW5jZT8iIFRoZSBhbnN3ZXIgaXMgIlBh
-      cmlzIi4qxwtzb1BFQUs4Qmo3N3A2VjUxYUtmMEtBQ0l0WWZoWDNHbjZFT1RMYWtQTkY0K3htc2l0
-      ZHFpRzZKd0E0MTdETitUODNiT05tbENud2g2SEUzRVVzOUVzUjhla2lDRWlTeWYyQVpBai9hbjJL
-      Ty9ydEQ2Nlg3aWlFcFFEejNHQWI1VDRLVVM5WnlpVUxyek96RDR4R0tKL1pyRUt4NVJrdU5GSlJV
-      K0o2SG9oWno4YnB3TmdXVmZoQ3dyM3BPSUNzdXU5TlI1WDkrc3FVY3dVRy8wL29rNnZ1b012Y3Bj
-      QTUrVC9FMWZQTjYvdHZxL01DaWFHMm04clQzbUVJS21ISXQrMDJrVkplY0dqU1VVZzFUazJsTDJp
-      aWowUHY1clE4ZWlNdUVVbU5PVFhmOHl2V2dUVzZYSENUZHFobHAxYkkwMzVTYzhETEhOMXJBNXEz
-      MFhHbmErckxjQUk0czFWdGpkaFp2aFB6WHRaQmVtblpGQ1JlQnFoMDNtWktRNmR4MzB3UEg1RndV
-      eDdJT1BWZmhPSFpGMngrVUk2YVdsMm9Ucm9raklqa2lMdGFMN08reUVDQTBKWm52Nmt1WWxGblgx
-      OHRHVjk5UWZRTExWcmJhdjVqVnM5STRHKzF5NGtmS2MyRnV5ZEtLdU01ZWpBOXZWcDlDbzZGYTRX
-      T2FZV1ZLT21RU0I5V0wvWHRvT1ZneFUzdVJOU3FoZzlkRGRQdXRGTEcyM3BydU5wUzlqbTNpcWVn
-      Zk0zODJ2VXdLNDQxYzZkNlZKZUYzSGVxd0RyMTd0d0JLdHppc0xucUZ4WWgzUm91NWJUZm1ZTTR5
-      YmhGS0NDK2ttQXQ1S2NMaWp5RzZDTEwxUXhpMXlpUXNRVnVpbDVBUnpSYjlxL2RJSG1jKzNkRHlG
-      ZnI0eDlnSkM0ODZlOEFxWUZudDdHRjA3aFoxdW5BK2o2M1d0WE8zcFlVS3ByMTc3T01abDZhMW51
-      ZytaeDZFSHJmQXptcGR0NS84ZzhVUkNqWHd4OXhHRUxrdG9QZEFscUh1VEtVRE1zSG5Ua2FIS3Iw
-      Q0NZNk0wQ0QrYjU2RmpaQ1FnTTBvNDNCWkpKUElua3VqRFJqL2pUcUxpdEZxZDBONm82SVVZTFFS
-      OW5JV2xvTUhIMU4vc0loTEUydHVsZUNneWpnYUFOaDRHV25VblpsbldUZWc0UnRsdU81OTdHbmVv
-      RVRTTlBxSTl4QkE4amtMTVpwL3I2OCs0R2lncysyVEFzaW01QnZ2L1c4aTdFT3BkL1liQzZwaVp3
-      aTBnRmJ4RENGYUFtM0g1a1ZOQjNWZ3dUaDFBbDF3NFBEMkpmYnJUVk1IeTlUdXJMeGdyWUlROUxV
-      UVlKY0lQSVdFMHpIaXVtZ0ZGUWpOd1JnMTBWTkUxYkE2Z1dSa1ZFbWVDa2ljVkFnOXJnamlTbHVB
-      VEFyTUdHdVFuNEpTWkRDOUVyOFcwdDBQMi9mTE5xVnpBSDF5SG5aUXphODF6bmtlYW5MU2NLbm1s
-      bFVJZmI1RTlvZjIycW5OZWZpVmxCNmErOEdMeGFpTi85TmNWNStVeFVuWkkydnBrak1BMzBNMkdx
-      T3RWcmYwOG92OHovZjdHa2dremo1OVZsVW51a2oyVnlLYVYrRCs0dUpjMlAwUGVsck9HQ1o0Uy9u
-      VFplakxJeTlXMERZRDNiaGRIdk9BTmFmNWNaSmdOSkpTMW9vVm1ySmRySFRCQVZHSGM4eE5HZnNz
-      eEVNSXN3WHoraVd0aDNsSDREdlJYM2dMaCs4QWZTZkFmU3N1cjluM0xHdDFqTmhnT3R6YXFMaWdu
-      UFFPRkoyUVJxQy9HaUNmS3lWRmJRRWZIbHFtdmJNanhxWXdEb0pMOFdPZ2hteWRyY3U2cno2ZTNT
-      ckFBVnJIMENFaksxVHhEUlhHa3oyN3lBZXZGZWJRbkpETkpuazNDZ2ozanJ2bzdTKzBuUDI4Wkd0
-      M21OK0E4ASoMCMTntNkGEJyJnv8CMghncm9rLTQuMzoTZnBfZWIzYzAwM2ZjNjZjMTRlZEoeCAEQ
-      rQIYkwQgrQIw5QE4gAFYtMjyA5ABrQKYAe0BWqQBEAEgAS0zMzM/OgIIAUKLAQqIAQoLZ2V0X2Nh
-      cGl0YWwieXsiYWRkaXRpb25hbFByb3BlcnRpZXMiOiBmYWxzZSwgInByb3BlcnRpZXMiOiB7ImNv
-      dW50cnkiOiB7InR5cGUiOiAic3RyaW5nIn19LCAicmVxdWlyZWQiOiBbImNvdW50cnkiXSwgInR5
-      cGUiOiAib2JqZWN0In1NMzNzP3oCCAE=
+      CiQwM2Q2OTdhOC0yOWYzLTlmZmItODAwMi1hMjg1OGUzMDNiYmMSxwYIAxrCBgoFUGFyaXMQAiJM
+      VGhlIHVzZXIgYXNrZWQgZm9yIHRoZSBjYXBpdGFsIG9mIEZyYW5jZSBhbmQgcmVxdWVzdGVkIGEg
+      c2luZ2xlLXdvcmQgYW5zd2VyLirmBTFqOWxoK0NVMmdTRi9Rd0hRQm5oMGREM0liMDBEYlE4QkZV
+      OTBzNWYxeCsyOURpRGhqNTRZUG1wTFNUWU05SFpqZ0VUb2dTanQ0cUNaMkZldWdJVHVsQlUrRnpJ
+      ZDkzK3l0UU1ZdWQvTFYxODR0N1BhNmVpOUViTHdTcGxURXpsdGpSSHVLNVBDeXh1SEs4YzI2RlNr
+      RVREUmFqY1pacUVPdW94TTEyRzgzRXhUSTBFcXdGblJuQWtocURsUlVaL3UrRnFrR0ZJODREeWsx
+      bFpIa3NsM2RVcmZwbzd6SjlTaGNKQTZYVlhtVzF0SzljeG9FbitvcVVFcDlMaWh4TUptMXBpZktu
+      QTBHak1vM0dWNTZIQ1p2RWliMEF0czBJNzZETzJQNElUc1E1N09mZUdBT2xTUzBGdnpNVWpJK2sw
+      OFJtRVRmOWtrWWdTRE1yY2dTYk43NVZwQXlQSFoxUk10RDBDWmFITzY0bmMxMW4vazRDRlhhVVg5
+      aWVwckFDTmE3NEVVSnhKT1M4bHdDTVR5K3BIaFEzNy9Fd1N1eGdVWE9GaEtiUUVQai9yMnBldEo0
+      UFJtVTFhaXRlaG9tbEl4d2NEWjhEYThHWTlzRkpBOWVCMm5rdHJxTyt5QjI2dEozQkR3R3BYT3Zu
+      Z0k5TXlNVEJnUHk2cUJ2YW5UcW9ZUlVqRmN0RjAzOXd4blN4c1pHYkd6N3lBR2xyTTZieUVNVUc3
+      VEdjWEZQelNtQ1F1M05jRm1jSTRyTjJVc2tXMElsWWdMOGNxYk1Uc0puOEV3RGRvWE54d09uanV4
+      Vnlib0ZHbld1R3hRU0tWME5QVXF2V3RCdHZHVFBmMjVNTkN3MlB3MStJYVAzVnlMT1pMdHlOMkVh
+      TTdheldlL1ZOdUplTDJ1eUl0b08zdnBWQmprQ0QwMnN6dmIyQ0lRRitJUVVOY24zcllRU0lob3Rl
+      Mnk5bjJ2R1ZFejdVRk9jVkkzSWZ4MlE4ASoLCPb/tNkGEMG3rjYyCGdyb2stNC4zOhNmcF9lYjNj
+      MDAzZmM2NmMxNGVkShwIARD2ARjZAiD2ATBiOIABWLDbgAKQAfYBmAFqWhIQASABLTMzMz9NMzNz
+      P3oCCAE=
