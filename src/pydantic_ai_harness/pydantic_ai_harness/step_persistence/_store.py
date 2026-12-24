@@ -650,10 +650,10 @@ def _read_file_instructions(run_dir: Path, refs: set[str], *, skip_unreadable: b
     """Read the `<run_dir>/instructions/<sha256>.json` files named in `refs` that exist."""
     if not refs:
         return {}
-    inst_dir = run_dir / 'instructions'
+    instructions_dir = run_dir / 'instructions'
     stored: dict[str, str] = {}
     for sha256 in refs:
-        path = inst_dir / f'{sha256}.json'
+        path = instructions_dir / f'{sha256}.json'
         try:
             stored[sha256] = path.read_text(encoding='utf-8')
         except FileNotFoundError:
@@ -1044,12 +1044,12 @@ class FileStepStore:
             return
         messages, instructions = extract_instructions(_OBJECT_LIST_ADAPTER.validate_python(messages_json))
         if instructions:
-            inst_dir = run_dir / 'instructions'
-            inst_dir.mkdir(exist_ok=True)
+            instructions_dir = run_dir / 'instructions'
+            instructions_dir.mkdir(exist_ok=True)
             for sha256, dumped in instructions.items():
-                inst_path = inst_dir / f'{sha256}.json'
-                if not inst_path.exists():
-                    _atomic_write_text(inst_path, dumped)
+                instructions_path = instructions_dir / f'{sha256}.json'
+                if not instructions_path.exists():
+                    _atomic_write_text(instructions_path, dumped)
         payload: dict[str, object] = {
             'run_id': snapshot.run_id,
             'step_index': snapshot.step_index,

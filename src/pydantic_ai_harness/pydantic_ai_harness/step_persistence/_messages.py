@@ -124,9 +124,9 @@ _MESSAGE_REFS_ADAPTER: TypeAdapter[MessageRefs] = TypeAdapter(MessageRefs)
 def dump_message_refs(message_keys: list[str], instruction_keys: Iterable[str]) -> str:
     """Serialize a snapshot's message and instruction SHA-256 references."""
     refs: MessageRefs = {'message_refs': message_keys}
-    sorted_inst = sorted(instruction_keys)
-    if sorted_inst:
-        refs['instruction_refs'] = sorted_inst
+    sorted_instructions = sorted(instruction_keys)
+    if sorted_instructions:
+        refs['instruction_refs'] = sorted_instructions
     return json.dumps(refs)
 
 
