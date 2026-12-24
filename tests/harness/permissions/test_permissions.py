@@ -12,7 +12,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import Enum, IntEnum, StrEnum
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Literal, TypeAlias
 from uuid import UUID
 
 import pytest
@@ -57,7 +57,14 @@ from pydantic_ai.tools import (
     ToolApproved,
     ToolDefinition,
 )
-from pydantic_ai.toolsets import DynamicToolset, FunctionToolset
+from pydantic_ai.toolsets import (
+    AbstractToolset,
+    CombinedToolset,
+    DynamicToolset,
+    FunctionToolset,
+    PrefixedToolset,
+    RenamedToolset,
+)
 from pydantic_ai.workspaces import (
     CommandResult,
     LocalWorkspaceBackend,
@@ -862,7 +869,7 @@ def _outcome(output: str | DeferredToolRequests) -> str:
 
 
 def _rules_agent(
-    model: FunctionModel, rules: Sequence[PermissionRule], mode: PermissionMode = 'full', *tools: Tool[None]
+    model: FunctionModel, rules: Sequence[PermissionRule[None]], mode: PermissionMode = 'full', *tools: Tool[None]
 ) -> Agent[None, str | DeferredToolRequests]:
     return Agent[None, 'str | DeferredToolRequests'](
         model,
@@ -1063,9 +1070,9 @@ class TestPermissionRules:
         """Every simple command must be allowed for the whole to run; one asked or denied decides it."""
         assert await _verdict(command) == verdict
 
-    @pytest.mark.parametrize(
-        ('command', 'rules', 'verdict'),
-        [
+    async def test_unsplittable_commands_ask_when_command_rules_apply(self) -> None:
+        """With ask or deny rules for the tool, a command they cannot split asks unless one denies it; else the mode decides."""
+        cases: tuple[tuple[str, Sequence[PermissionRule[object]], str], ...] = (
             ('echo $(date)', [], 'allow'),
             ('ls $(pwd)', [PermissionRule('allow', command='git status')], 'allow'),
             ('echo $(date)', [PermissionRule('deny', command='rm -rf')], 'ask'),
@@ -1120,17 +1127,13 @@ class TestPermissionRules:
                 [PermissionRule('deny', command='kubectl delete --namespace=production')],
                 'deny',
             ),
-        ],
-    )
-    async def test_unsplittable_commands_ask_when_command_rules_apply(
-        self, command: str, rules: list[PermissionRule], verdict: str
-    ) -> None:
-        """With ask or deny rules for the tool, a command they cannot split asks unless one denies it; else the mode decides."""
-        assert await _verdict(command, rules, 'full') == verdict
+        )
+        for command, rules, verdict in cases:
+            assert await _verdict(command, rules, 'full') == verdict, (command, rules)
 
-    @pytest.mark.parametrize(
-        ('command', 'rules', 'verdict'),
-        [
+    async def test_ask_and_deny_rules_ignore_case_and_windows_suffixes(self) -> None:
+        """macOS and Windows find `RM` and `rm.exe` as `rm` by default, so ask and deny rules match those spellings."""
+        cases: tuple[tuple[str, Sequence[PermissionRule[object]], str], ...] = (
             ('RM -rf build', [PermissionRule('deny', command='rm -rf')], 'deny'),
             ('/BIN/Rm -RF build', [PermissionRule('deny', command='rm -rf')], 'deny'),
             ('ls; Git Push origin', [PermissionRule('ask', command='git push')], 'ask'),
@@ -1144,13 +1147,9 @@ class TestPermissionRules:
             ('rm.sh -rf build', [PermissionRule('deny', command='rm -rf')], 'allow'),
             ('rmdir build', [PermissionRule('deny', command='rm')], 'allow'),
             ('git status', [PermissionRule('ask', command='git push')], 'allow'),
-        ],
-    )
-    async def test_ask_and_deny_rules_ignore_case_and_windows_suffixes(
-        self, command: str, rules: list[PermissionRule], verdict: str
-    ) -> None:
-        """macOS and Windows find `RM` and `rm.exe` as `rm` by default, so ask and deny rules match those spellings."""
-        assert await _verdict(command, rules, 'full') == verdict
+        )
+        for command, rules, verdict in cases:
+            assert await _verdict(command, rules, 'full') == verdict, (command, rules)
 
     async def test_allow_rules_keep_case(self) -> None:
         """Ignoring case only adds asks and denies: an allow rule still needs its words as written."""
@@ -1159,22 +1158,18 @@ class TestPermissionRules:
         assert await _verdict('git status', rules) == 'allow'
         assert await _verdict('GIT status', rules) == 'ask'
 
-    @pytest.mark.parametrize(
-        ('command', 'rules', 'verdict'),
-        [
+    async def test_a_hash_after_an_escaped_space_is_no_comment(self) -> None:
+        """The shell reads `a\\ #` as one word, so what follows it runs and is checked; after a real space it's a comment."""
+        cases: tuple[tuple[str, Sequence[PermissionRule[object]], str], ...] = (
             ('echo a\\ #; gi{t,} push', [PermissionRule('ask', command='git push')], 'ask'),
             ('echo a\\ #$(x)', [PermissionRule('deny', command='rm -rf')], 'ask'),
             ('echo a\\ #$(r\\m -rf x)', [PermissionRule('deny', command='rm -rf')], 'deny'),
             ('true a\\ #; rm -rf x', [PermissionRule('deny', command='rm -rf')], 'deny'),
             ('echo a #$(x)', [PermissionRule('deny', command='rm -rf')], 'allow'),
             ("echo hi # don't", [PermissionRule('deny', command='rm -rf')], 'allow'),
-        ],
-    )
-    async def test_a_hash_after_an_escaped_space_is_no_comment(
-        self, command: str, rules: list[PermissionRule], verdict: str
-    ) -> None:
-        """The shell reads `a\\ #` as one word, so what follows it runs and is checked; after a real space it's a comment."""
-        assert await _verdict(command, rules, 'full') == verdict
+        )
+        for command, rules, verdict in cases:
+            assert await _verdict(command, rules, 'full') == verdict, (command, rules)
 
     @pytest.mark.parametrize(
         ('rule', 'command', 'verdict'),
@@ -1812,9 +1807,9 @@ class TestPermissionRules:
 
         assert result.output == 'A permission rule denied this tool call, so it did not run. Do not retry it.'
 
-    @pytest.mark.parametrize(
-        ('rule', 'mode', 'call', 'expected'),
-        [
+    async def test_ask_and_deny_rules_match_unknown_and_path_arguments(self) -> None:
+        """An ask or deny rule never misses a call for a misspelled name or a value validation turned into a non-string."""
+        cases: tuple[tuple[PermissionRule[None], PermissionMode, tuple[str, Mapping[str, object]], str], ...] = (
             # An argument the tool doesn't take, such as a misspelled name, matches for ask and deny rules naming it.
             (PermissionRule('deny', tools=['save'], args={'pth': 'secrets/*'}), 'full', _SAVE_NOTES, 'deny'),
             (PermissionRule('ask', tools=['save'], args={'pth': 'secrets/*'}), 'full', _SAVE_NOTES, 'ask'),
@@ -1875,12 +1870,7 @@ class TestPermissionRules:
             (PermissionRule('deny', tools=['fetch'], args={'url': '*public*'}), 'full', _FETCH_INTERNAL, 'ran'),
             (PermissionRule('allow', tools=['save'], args={'dest': 'notes/*'}), 'read-only', _SAVE_NOTES, 'ask'),
             (PermissionRule('allow', tools=['save'], args={'env': 'dev*'}), 'read-only', _SAVE_NOTES, 'ask'),
-        ],
-    )
-    async def test_ask_and_deny_rules_match_unknown_and_path_arguments(
-        self, rule: PermissionRule, mode: PermissionMode, call: tuple[str, dict[str, object]], expected: str
-    ) -> None:
-        """An ask or deny rule never misses a call for a misspelled name or a value validation turned into a non-string."""
+        )
 
         def save(
             path: str,
@@ -1911,11 +1901,10 @@ class TestPermissionRules:
         )
         loose = Tool.from_schema(tag, 'loose', None, {'type': 'object', 'properties': {'opt': {'type': 'string'}}})
         tools = [Tool(save, tool_kind=WRITE_FILE_KIND), Tool(read), Tool(tag), Tool(fetch), raw, loose]
-        agent = _rules_agent(_calls(call), [rule], mode, *tools)
-
-        output = (await agent.run('go')).output
-
-        assert _outcome(output) == expected
+        for rule, mode, call, expected in cases:
+            agent = _rules_agent(_calls(call), [rule], mode, *tools)
+            output = (await agent.run('go')).output
+            assert _outcome(output) == expected, (rule, mode, call)
 
     async def test_allow_rule_overrides_the_mode_and_ask_rule_names_the_written_path(self, tmp_path: Path) -> None:
         rules = [
@@ -4279,6 +4268,46 @@ def _auto(ctx: RunContext[None]) -> PermissionMode:
     return 'auto'
 
 
+_WrapToolset: TypeAlias = Callable[[AbstractToolset[object]], AbstractToolset[object]]
+
+_RENAMINGS: dict[str, tuple[str, _WrapToolset]] = {
+    'own-name': ('delegate_task', lambda toolset: toolset),
+    'prefixed': ('a_delegate_task', lambda toolset: PrefixedToolset(toolset, 'a')),
+    'renamed': ('ask', lambda toolset: RenamedToolset(toolset, {'ask': 'delegate_task'})),
+    'prefixed-around-renamed': (
+        'a_ask',
+        lambda toolset: PrefixedToolset(RenamedToolset(toolset, {'ask': 'delegate_task'}), 'a'),
+    ),
+    'renamed-around-prefixed': (
+        'ask',
+        lambda toolset: RenamedToolset(PrefixedToolset(toolset, 'a'), {'ask': 'a_delegate_task'}),
+    ),
+    'prefixed-around-combined': (
+        'b_a_delegate_task',
+        lambda toolset: PrefixedToolset(CombinedToolset([PrefixedToolset(toolset, 'a')]), 'b'),
+    ),
+}
+"""Each way core's toolsets rename a tool: the name the model gets for `delegate_task`, and the wrapper."""
+
+
+@dataclass
+class _WrapsTools(AbstractCapability[object]):
+    wrap: _WrapToolset
+
+    def get_wrapper_toolset(self, toolset: AbstractToolset[object]) -> AbstractToolset[object]:
+        return self.wrap(toolset)
+
+
+@dataclass
+class _WrapsOwnTools(WrapperCapability[object]):
+    wrap: _WrapToolset
+
+    def get_toolset(self) -> AbstractToolset[object]:
+        toolset = super().get_toolset()
+        assert toolset is not None and not callable(toolset)
+        return self.wrap(toolset)
+
+
 class TestInheritedBySubAgents:
     """`SubAgents` holds every delegate to the managed layer, whatever it shares; the person's own layer stays opt-in."""
 
@@ -4433,6 +4462,35 @@ class TestInheritedBySubAgents:
         assert ('managed_layer' in str(key[1])) is managed
         assert ("'tools': ['x']" in str(key[1])) is managed
         assert ('managed_layer' in repr(durability.calls)) is managed
+
+    @pytest.mark.parametrize(('tool_name', 'wrap'), _RENAMINGS.values(), ids=_RENAMINGS.keys())
+    @pytest.mark.parametrize('around_agent', [False, True], ids=['own-toolset', 'agent-toolset'])
+    async def test_a_durable_delegation_carries_the_layer_whatever_renames_its_tool(
+        self,
+        tool_name: str,
+        wrap: _WrapToolset,
+        around_agent: bool,
+    ) -> None:
+        """`Permissions` recognizes the delegate tool by its toolset's own name for it, so no wrapper may hide that."""
+        durability = _ToolUnitDurability(name='renaming_parent')
+        child = Agent[object, str](TestModel(), deps_type=object)
+        sub_agents = SubAgents[object](agents=[SubAgent(child, name='child')], agent_folders=None)
+        renaming = [sub_agents, _WrapsTools(wrap)] if around_agent else [_WrapsOwnTools(sub_agents, wrap)]
+        parent = Agent[object, str](
+            call_then_echo(tool_name, {'agent_name': 'child', 'task': 'go'}, 'd1', 'parent done'),
+            deps_type=object,
+            capabilities=[
+                *renaming,
+                durability,
+                Permissions[object](managed_rules=[PermissionRule('deny', tools=['x'])]),
+            ],
+        )
+        assert (await parent.run('go')).output == 'parent done'
+        contexts: list[RunContext[object]] = [
+            value for _, key in durability.calls for value in key if isinstance(value, RunContext) and value.tool_name
+        ]
+        [ctx] = contexts
+        assert "'tools': ['x']" in str(DurableRunContext.serialize_run_context(ctx))
 
     async def test_a_unit_without_an_agent_refuses_a_carried_layer(self) -> None:
         """The deprecated `TemporalAgent` path rebuilds a unit with no agent, so the layer can't be checked: fail closed."""

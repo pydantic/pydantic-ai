@@ -347,7 +347,8 @@ Gotchas:
   Secret values, and their JSON-escaped and `quote_plus`-encoded forms, are replaced with
   their placeholder in the `browse_web` result. Screenshots are not redacted.
 - `session_scope='agent'` reuses one browser across calls (serialized); close with `aclose()` or
-  `async with BrowserUse(...) as browser:`. Durable execution needs the default `'call'` scope.
+  `async with BrowserUse(...) as browser:`. Any durability capability refuses `'agent'` scope with
+  `UserError` at `Agent(...)`: use the default `'call'` scope.
 - Without `llm`, an engine that runs tools in another process (Temporal, Hatchet, Render Workflows,
   Azure Durable Task) refuses the agent: the tool's unit has no run's model. Set `llm` there.
   Under DBOS, recovery reruns the browser agent (#14885): keep its tasks read-only or idempotent.
@@ -416,7 +417,7 @@ Playwright routes service-worker requests through the guards unless
 `PLAYWRIGHT_DISABLE_SERVICE_WORKER_NETWORK` is set. Connections opened before attachment bypass
 them, as does a new WebSocket opened through the native `WebSocket` constructor that script running
 before attachment kept, and a page loaded before attachment can register a worker until it navigates.
-Under an enforced policy, browser-level CDP `Fetch` interception also checks redirect hops and worker HTTP requests the route guard misses, and pages lose WebRTC, WebTransport, `WebSocketStream`, FedCM, `SharedWorker`, and speculation rules (plus `WebSocket`, `WebSocketStream`, and `WebTransport` in dedicated and nested workers where setup reaches them); dedicated and nested worker sockets and WebTransport that setup misses, the first scripts of page-opened tabs, isolated sandboxed iframes, documents loaded before attachment, speculation rules in declarative closed shadow DOM, `103 Early Hints` and `<link rel="preconnect">`, payment manifests, reports from a launched browser whose Playwright `--disable-features` list could not be read, and reports from a browser reached over `cdp_url` stay outside the policy.
+Under an enforced policy, browser-level CDP `Fetch` interception also checks redirect hops and worker HTTP requests the route guard misses, and pages lose WebRTC, WebTransport, `WebSocketStream`, FedCM, `SharedWorker`, and speculation rules (plus `WebSocket`, `WebSocketStream`, and `WebTransport` in dedicated and nested workers where setup reaches them); dedicated and nested worker sockets and WebTransport that setup misses, the first scripts of page-opened tabs, isolated sandboxed iframes, documents loaded before attachment, speculation rules in declarative closed shadow DOM, `103 Early Hints` and `<link rel="preconnect">`, payment manifests, reports from a launched browser whose Playwright `--disable-features` list could not be read, and reports and desktop app links (`mailto:`) from a browser reached over `cdp_url` stay outside the policy.
 
 `EgressPolicy` (from `pydantic_ai_harness.playwright`) fields: `allowed_domains=None`,
 `blocked_domains=None`, `block_private_addresses=True`, `include_subdomains=True`,

@@ -29,6 +29,7 @@ from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
 from pydantic_ai_pax.ui.prompt.prompt_transcript import MarkdownBlock
 from pydantic_ai_pax.ui.rendering.compact_transcript import CompactTranscript
 from pydantic_ai_pax.ui.rendering.rendering import MarkdownPipeline, StreamRenderer, render_markdown
+from pydantic_ai_pax.ui.rendering.task_failures import print_row
 from pydantic_ai_pax.ui.rendering.tool_output import BackgroundCompletionLookup, color_system
 
 _MAX_PROVISIONAL_CHARS = 4_000_000
@@ -217,7 +218,7 @@ class CompactStreamRenderer(StreamRenderer):
         self._compaction.cancel()
         await self._prepare_standalone_block()
         self.stop_loading()
-        self.console.print(renderable)
+        print_row(self.console, renderable)
         self.console.print()
 
     async def pause(self) -> None:

@@ -1721,7 +1721,9 @@ async def test_background_shell_job_waits_after_interrupt_and_empty_enter_contin
                 live.feed('escape')
                 with anyio.fail_after(READINESS_WAIT_TIMEOUT):
                     await _wait_until_idle(shell)
-                assert 'Still running in background: background shell jobs.' in output.getvalue()
+                assert (
+                    'Still running in background: 1 shell job (echo hi). Ctrl+X stops all of it.' in output.getvalue()
+                )
                 # Job finishes while paused: notice waits instead of auto-restarting the agent.
                 finished.set()
                 with anyio.fail_after(READINESS_WAIT_TIMEOUT):

@@ -425,6 +425,38 @@ class TestSqliteIndexedHistorySource:
         assert _rows(database, 'SELECT COUNT(*) FROM conversation_search_documents') == [(20,)]
         assert _rows(database, 'SELECT COUNT(*) FROM conversation_search_messages') == [(110,)]
 
+    @pytest.mark.parametrize('metadata', [None, {'app': 1}], ids=['no-metadata', 'app-metadata'])
+    async def test_an_input_guardrails_screening_record_keeps_a_requests_stored_key(
+        self, tmp_path: Path, metadata: dict[str, int] | None
+    ) -> None:
+        """`InputGuardrail` records what it screened on a supplied request, which the run it came from saved without.
+
+        The two copies are stored apart, as their JSON differs, but the record is left out of the key the index stores
+        for each, as `message_hash` leaves it out, so both are the same message to search.
+        """
+        database = tmp_path / 'sessions.db'
+        sqlite = SqliteStepStore(database=database)
+        memory = InMemoryStepStore()
+        request = ModelRequest(parts=[UserPromptPart('the screened OKAPI request')], metadata=metadata)
+        record = {'input_guardrail': {'policy': [['_CapabilityInstructionPart', 'r1', '', 'digest']]}}
+        screened = replace(request, metadata={**(metadata or {}), '__pydantic_ai__': record})
+        for store in (memory, sqlite):
+            await _seed_run(store, 'r1', [request, _reply('ok')], conversation_id='c1', minute=1)
+            await _seed_run(
+                store, 'r2', [screened, _reply('ok'), _user('and the okapi again')], conversation_id='c1', minute=2
+            )
+
+        rendered = await _same_as_the_scan(memory, sqlite, 'okapi', conversation_id='c1')
+        assert rendered.count('the screened OKAPI request') == 1
+        keys = _rows(
+            database,
+            'SELECT s.hash FROM conversation_search_stored s JOIN snapshot_messages m ON m.sha256 = s.sha256 '
+            'WHERE m.message LIKE ?',
+            ('%the screened OKAPI request%',),
+        )
+        assert len(keys) == 2
+        assert len(set(keys)) == 1
+
     async def test_deleting_a_run_keeps_the_documents_other_runs_hold(self, tmp_path: Path) -> None:
         database = tmp_path / 'sessions.db'
         store = SqliteStepStore(database=database)

@@ -61,8 +61,15 @@ flowchart TB
 | `WarnNearLimits` | zero-LLM | Injects an URGENT/CRITICAL warning as limits approach | The agent should wrap up rather than have its history rewritten |
 | `ReportContextUsage` | zero-LLM | Reports context usage to your application; never edits history | You want a live context gauge in a UI |
 
-`ClampOversizedMessages` clamps the current request as earlier hooks left it, keeping their
-request-only edits, and the same messages in the persisted run history.
+`ClampOversizedMessages` edits the history in the `process_history` hook, which runs once per request
+step before any capability's `before_model_request`, so a message a `before_model_request` hook adds
+for one request only is never clamped into the history. What it returns is both what the model is
+sent and what the run keeps, so `all_messages()` and durable replay see the history the model saw.
+A realtime session runs the same hook over the history it's seeded with, so it clamps that history
+once, at the start.
+Compaction is not redaction: a `ConversationStore` saves `result.conversation`, which can still hold
+output that clamping trimmed from the history before the run ended, so don't rely on compaction to
+delete sensitive tool output from stored transcripts.
 
 ## Searching compacted history
 
@@ -537,9 +544,11 @@ It clamps two kinds of part in each `ModelResponse`:
   `clamp_tool_call_args=False` to clamp response text only. A typed call (`run_code`,
   `search_tools`, `load_capability`, ...) keeps its args' shape, since its args are validated when
   persisted history is restored (for example a `StepPersistence` resume), which the `_clamped`
-  object would fail: each long string in them is clamped. Args that aren't a JSON object, such as
-  a call cut off mid-stream, are cut as one raw string, and valid args that would still be
-  oversized are left as they are.
+  object would fail: each long string in them is clamped, or, if that isn't enough, each argument
+  as a whole (a list becomes a list of one clamped string). When neither fits the args' shape, such
+  as a huge map of numbers, the call becomes a plain `ToolCallPart` with `_clamped` args, still
+  paired with its return. Args that aren't a JSON object, such as a call cut off mid-stream, are
+  cut as one raw string.
 
 Request-side parts (user prompts, tool *returns*, system prompts) are out of scope: user input
 should not be rewritten, and oversized tool returns are for
@@ -598,7 +607,8 @@ handler after `InContextCompaction` for what it leaves to the next one, such as 
 `'context_overflow'`.
 
 The summary goes in a request-side `CompactionPart`, sent as historical context, and the quotes
-follow it as unverified data in `<compaction_quote>` tags. Under tool output the request no longer
+follow it as unverified data in `<compaction_quote>` tags. The part sets `own_model=True`, so its
+`source` records that the conversation's own model wrote it; its authority stays `'none'`. Under tool output the request no longer
 forces a tool call, which Anthropic counts as a cache miss on the history; native and prompted
 output are dropped. The compacted history is the standing system prompt, the `CompactionPart`,
 pinned parts and the turn being answered: the summary carries the first user message.
@@ -1133,6 +1143,11 @@ server-side conversation settings are not inherited, and a summarizer with its o
 nothing. Of the `claude_agent_*` settings, only `claude_agent_config_dir` is inherited:
 `claude_agent_inherit_mcp_servers` and `claude_agent_keep_transcripts` are not.
 
+A summary on the run's model also turns off provider-side continuation and provider-native tools set
+on the model itself, such as `openai_conversation_id` and `openai_native_tools`; set them in
+`model_settings` to turn them back on. The model's own `extra_body` is
+still sent.
+
 `model_settings` merges over the inherited settings and the summary model's defaults without
 mutating the model or the dictionary. `summarization_capabilities` attaches capabilities to the
 summary agent; the outer agent's capabilities do not run on the summary call.
@@ -1210,9 +1225,16 @@ capabilities across compaction" below). `WarnOnCacheBusts` reports its cache dro
 
 The strategy marks its own summaries, and their write time, in the part's model-invisible
 `metadata`, so a `CompactionPart` your application wrote is left alone. A history from an older
-release whose opening request holds summaries as system prompt parts starting `Summary of previous
-conversation:` keeps them in the standing system prompt, which every request still sends, until a
-reset drops them; the next summary is written fresh, not as an update of them.
+release holds its summaries as system prompt parts starting `Summary of previous conversation:`,
+which a model wrote but which went out as the application's own words. Every compaction strategy
+in this package rewrites them before the first request of a run: the newest becomes today's summary
+`CompactionPart`, sent as data from the summarization model, in its request after that request's
+leading system prompts, and the older ones, which it folded in, are left out. The rewrite is stored,
+so it happens once, and the next summary extends it. That changes the bytes the history opens with,
+so the prompt cache is written again on that request. An agent with none of these strategies, or
+with only strategies lowered below `'operator'` (which can't add a `CompactionPart` their compaction
+didn't write), still sends such a summary as a system prompt; a system prompt your application wrote
+that happens to open with the same sentence is rewritten too.
 
 `summary_prompt` is the user-turn template and must contain a `{messages}` placeholder and no other
 replacement field (otherwise it raises `ValueError`). `instructions` sets the internal agent's static instructions, sent in the system

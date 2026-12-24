@@ -10,6 +10,7 @@ try:
     from dbos import DBOS, DBOSConfig, SetWorkflowID
 
     from pydantic_ai.durable_exec.dbos import DBOSDurability
+    from tests.dbos_utils import launch_dbos
 except ImportError:  # pragma: lax no cover
     pytest.skip('dbos not installed', allow_module_level=True)
 
@@ -19,6 +20,7 @@ from pydantic_ai.messages import CompactionPart, ModelMessage, ModelRequest, Mod
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai_harness.compaction import SummarizingCompaction
+from tests.harness._nested_settings import nested
 
 try:
     from logfire.testing import CaptureLogfire
@@ -36,8 +38,7 @@ def dbos(tmp_path: Path) -> Generator[DBOS, None, None]:
         'name': 'durable_summarizing_compaction',
         'system_database_url': f'sqlite:///{tmp_path / "dbos.sqlite"}',
     }
-    instance = DBOS(config=config)
-    DBOS.launch()
+    instance = launch_dbos(config)
     try:
         yield instance
     finally:
@@ -214,7 +215,7 @@ async def test_dbos_summary_inherits_allowlisted_run_settings(dbos: DBOS) -> Non
         assert await _settings_workflow() == 'done'
 
     assert _settings_observed == [
-        ModelSettings(extra_headers={'x-tenant': 'acme'}, tool_choice='none'),
+        nested(ModelSettings(extra_headers={'x-tenant': 'acme'}, tool_choice='none')),
         ModelSettings(extra_headers={'x-tenant': 'acme'}, tool_choice='none', temperature=1.0),
     ]
 

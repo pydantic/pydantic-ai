@@ -33,6 +33,9 @@ from datetime import UTC, datetime
 from itertools import chain, takewhile
 from typing import Any, Protocol, runtime_checkable
 
+import anyio
+
+from pydantic_ai import RunContext
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.messages import (
     CompactionPart,
@@ -143,6 +146,36 @@ class SearchableHistorySource(Protocol):
             limit: The most matches to return.
             context_lines: How many messages to include before and after each matching message.
         """
+        ...  # pragma: no cover
+
+
+@dataclass(frozen=True)
+class RunScope:
+    """What a `RunScopedHistorySource` returns for one search: the source to search, and a note for the model."""
+
+    source: HistorySource | SearchableHistorySource
+    """The source narrowed to the searching run, such as to its agent's own history.
+
+    It must be the same kind of source as the one `for_run` is called on: searchable if that one is, a plain
+    `HistorySource` if not. The tool's description and its scan options are chosen from the outer source when the
+    toolset is built.
+    """
+
+    notice: str | None = None
+    """Shown at the top of the search result, such as that this run's history is not being recorded."""
+
+
+@runtime_checkable
+class RunScopedHistorySource(Protocol):
+    """A history source that narrows itself to the run that searches it.
+
+    Conversation search awaits `for_run` before each search and searches the source it returns, so a source can
+    scope by what the run context knows (its agent, its tracing settings, a lookup by its deps) without the
+    application passing it. `for_run` must be an `async def`.
+    """
+
+    async def for_run(self, ctx: RunContext[Any]) -> RunScope:
+        """Return the source to search for this run, and an optional notice for the model."""
         ...  # pragma: no cover
 
 
@@ -434,30 +467,40 @@ class SnapshotHistorySource:
     async def run_history(self, *, run_id: str) -> list[ModelMessage]:
         """Union one run's snapshots into its durable message record.
 
-        `_fts._Record` repeats these steps for `SqliteIndexedHistorySource`: a change here needs the same change there,
-        and `_fts._RECORD_VERSION` bumped so existing indexes rebuild their runs.
+        The snapshots are merged in a worker thread, abandoned on cancellation, so a search deadline ends the wait for
+        a long run instead of waiting for its merge.
         """
-        record: list[ModelMessage] = []
-        record_hashes: list[str] = []
-        recorded_parts: Counter[str] = Counter()
-        for snapshot in await self._store.list_snapshots(run_id=run_id):
-            messages = without_compaction_artifacts(snapshot.messages)
-            hashes = [message_hash(message) for message in messages]
-            record_end, snapshot_end, length = kept_tail(record_hashes, hashes)
-            record_start, snapshot_start = record_end - length, snapshot_end - length
-            # Ahead of the tail, a snapshot only holds what a compaction kept or wrote, so a part
-            # the record already has is the same one, not a repeat.
-            added = _without_held_parts(messages[:snapshot_start], recorded_parts)
-            new, new_hashes = messages[snapshot_end:], hashes[snapshot_end:]
-            # A compaction edited or dropped these, so `new` can open with edited copies of them.
-            if replaced := record[record_end:]:
-                new = _without_held_parts(new, Counter(chain.from_iterable(map(part_hashes, replaced))))
-                new_hashes = [message_hash(message) for message in new]
-            # Keep the later copies of the tail: they carry what core added after the
-            # earlier snapshot, such as an instruction change, which the hash leaves out.
-            record[record_start:record_end] = [*added, *messages[snapshot_start:snapshot_end]]
-            record_hashes[record_start:record_start] = [message_hash(message) for message in added]
-            record.extend(new)
-            record_hashes.extend(new_hashes)
-            recorded_parts.update(chain.from_iterable(map(part_hashes, [*added, *new])))
-        return record
+        snapshots = await self._store.list_snapshots(run_id=run_id)
+        return await anyio.to_thread.run_sync(_merged_snapshots, snapshots, abandon_on_cancel=True)
+
+
+def _merged_snapshots(snapshots: Sequence[ContinuableSnapshot]) -> list[ModelMessage]:
+    """A run's durable message record, merged from its snapshots in write order.
+
+    `_fts._Record` repeats these steps for `SqliteIndexedHistorySource`: a change here needs the same change there,
+    and `_fts._RECORD_VERSION` bumped so existing indexes rebuild their runs.
+    """
+    record: list[ModelMessage] = []
+    record_hashes: list[str] = []
+    recorded_parts: Counter[str] = Counter()
+    for snapshot in snapshots:
+        messages = without_compaction_artifacts(snapshot.messages)
+        hashes = [message_hash(message) for message in messages]
+        record_end, snapshot_end, length = kept_tail(record_hashes, hashes)
+        record_start, snapshot_start = record_end - length, snapshot_end - length
+        # Ahead of the tail, a snapshot only holds what a compaction kept or wrote, so a part
+        # the record already has is the same one, not a repeat.
+        added = _without_held_parts(messages[:snapshot_start], recorded_parts)
+        new, new_hashes = messages[snapshot_end:], hashes[snapshot_end:]
+        # A compaction edited or dropped these, so `new` can open with edited copies of them.
+        if replaced := record[record_end:]:
+            new = _without_held_parts(new, Counter(chain.from_iterable(map(part_hashes, replaced))))
+            new_hashes = [message_hash(message) for message in new]
+        # Keep the later copies of the tail: they carry what core added after the
+        # earlier snapshot, such as an instruction change, which the hash leaves out.
+        record[record_start:record_end] = [*added, *messages[snapshot_start:snapshot_end]]
+        record_hashes[record_start:record_start] = [message_hash(message) for message in added]
+        record.extend(new)
+        record_hashes.extend(new_hashes)
+        recorded_parts.update(chain.from_iterable(map(part_hashes, [*added, *new])))
+    return record

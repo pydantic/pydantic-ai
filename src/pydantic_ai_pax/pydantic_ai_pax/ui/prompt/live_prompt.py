@@ -890,20 +890,19 @@ class LivePrompt:
             self.stop_editing()
 
     def _chord(self, key: str) -> bool:
-        """Consume a chord prefix or its completion; any other second key acts on its own."""
-        if key in self.chords:
-            self.notice = self.chords[key]()
+        """Run a key's own action, its chord with the key before it, or both start a chord and act, as Ctrl+X does.
+
+        A second key that completes no chord acts on its own.
+        """
+        prefix, self._chord_prefix = self._chord_prefix, ''
+        if prefix and (action := self.chords.get(f'{prefix} {key}')) is not None:
+            self.notice = action()
             return True
-        if self._chord_prefix:
-            chord, self._chord_prefix = f'{self._chord_prefix} {key}', ''
-            if chord in self.chords:
-                self.notice = self.chords[chord]()
-                return True
-            return False
         if any(chord.startswith(f'{key} ') for chord in self.chords):
             self._chord_prefix = key
-            return True
-        return False
+        if (action := self.chords.get(key)) is not None:
+            self.notice = action()
+        return action is not None or bool(self._chord_prefix)
 
     def accept(self, *, follow_up: bool = False, keep_position: bool = False) -> None:
         """Accept a completion, route a pending question, or steer or queue the nonempty draft."""

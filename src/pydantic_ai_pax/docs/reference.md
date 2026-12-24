@@ -51,6 +51,7 @@ everything it does, in detail. For an overview with screenshots, start with the
 | `/memory` | Show where this project's memory is kept (from the built-in `memory` plugin, off until enabled) |
 | `/usage` | Tokens and cost per turn and auxiliary source |
 | `/cost` | Total retained-history and auxiliary cost and tokens |
+| `/copy [N]` | Copy the last response's Markdown to the clipboard, or the `N`th-latest |
 | `/resume [ID\|claude\|codex]` | Browse or restore a saved session, or import one from Claude Code or Codex |
 | `/clear` | Start a new session on a clear screen (alias `/new`) |
 | `/fork [[@MODEL] PROMPT]` | No arguments opens a picker to fork this session from a chosen turn into a new saved session; with a prompt, runs a copy in the background; `/fork cancel N` stops one |
@@ -102,7 +103,7 @@ Plugins add their own commands, such as `/notion login` or `/google-workspace`. 
 | `pax sessions --json` | On Unix, print every live session's status as one versioned JSON record; see [Sessions](#sessions) |
 | `pax sessions send TARGET TEXT` | On Unix, message a live session as a peer; see [Sessions](#sessions) |
 | `pax sessions prune --older-than DAYS` | Delete the step data of runs that finished more than DAYS ago, in the sessions beside the settings database (`--database`, before or after `prune`, picks another); see [Sessions](#sessions) |
-| `pax sessions compact` | Shrink the step checkpoints saved in `sessions.db` before Pax 0.81, in the sessions beside the settings database (`--database`, before or after `compact`, picks another); see [Storage and recovery limits](#storage-and-recovery-limits) |
+| `pax sessions compact` | Shrink the step checkpoints saved in `sessions.db` before they were stored compactly, in the sessions beside the settings database (`--database`, before or after `compact`, picks another); see [Storage and recovery limits](#storage-and-recovery-limits) |
 | `pax acp` | Serve Pax's coding agent to an editor or another Agent Client Protocol client on stdin and stdout; takes `-m`, `--request-limit`, `--database`, `-x`/`--plugin`, and `--stock`; see [Serving it over ACP](#serving-it-over-acp) |
 
 ### Settings
@@ -178,7 +179,7 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 | `GITHUB_COPILOT_API_KEY`, `GITHUB_COPILOT_API_TOKEN`, `COPILOT_GITHUB_TOKEN` | A Copilot token when you have not run `/login github-copilot` |
 | `GITHUB_COPILOT_CLIENT_ID` | Your own OAuth app for Copilot sign-in |
 | `GITHUB_COPILOT_INTEGRATION_ID` | The `Copilot-Integration-Id` Copilot requests carry, `vscode-chat` by default; see [Integration id](../../../docs/models/github-copilot.md#integration-id) |
-| `CLAUDE_CONFIG_DIR`, `CODEX_HOME` | Where Claude Code and Codex sessions are read from for `/resume`. `/login claude-agent` without a profile uses `CLAUDE_CONFIG_DIR` too |
+| `CLAUDE_CONFIG_DIR`, `CODEX_HOME` | Where Claude Code and Codex sessions are read from for `/resume`. `/login claude-agent` without a profile uses `CLAUDE_CONFIG_DIR` too. An absolute `CODEX_HOME` is also where Codex's [global instructions](#repository-instructions) are read from; a relative one is ignored |
 | `PYTHONWARNINGS` | `default` enables library warnings, which Pax hides by default (written to `pax.log` during interactive sessions, or stderr in `-p`) |
 
 ### Files
@@ -314,24 +315,28 @@ then adds harness [`ReportStaleFiles`](../../../docs/harness/report-stale-files.
 records each file the agent reads or writes with `read_file`, `write_file`, or
 `edit_file`, also when it calls them from code mode's `run_code`. Before each model
 request it checks those files again, and when one changed or was deleted since,
-it tells the model before that request:
+it tells the model with that request, after a line saying the files it read or wrote
+are out of date and a changed one should be read again:
 
 ```text
-These files changed in the workspace after you last read or wrote them, so what you saw of them is out of date. Read them again before relying on them or editing them:
+Changed:
 - `src/config.py`
 ```
 
-A changed file is named on every request until the agent reads it again; a deleted
-one is named once. Nothing is added while no recorded file changed. The notice is
-sent with its own request only, at its end, so the history before it stays in the
-prompt cache. Files the agent read with `shell`, or with `pathlib` inside `run_code`,
+The model is told when the set of stale files changes, not on every request. A
+changed or deleted file stays in the set until the agent reads or writes it again,
+and once none is left, the model is told the earlier notice no longer applies. The
+notice stays in the history, so it doesn't move the prompt cache, and it's sent
+again after a compaction. Files the agent read with `shell`, or with `pathlib` inside `run_code`,
 are not recorded. In a [sandbox](#sandboxes-workspace), the files checked are the
 sandbox's, and each check reads every recorded file there, a few round trips per
-file. In an untrusted local folder, the notice reaches the model as the folder's data,
+file. In an untrusted local folder, the file names reach the model as the folder's data,
 not as your instructions; a `/workspace` conversation does not take the folder trust
 decision yet (see [Folder trust](#folder-trust)), so notices there carry operator
 authority. Records are kept in memory while Pax runs, so restarting
-Pax or reloading `coder` starts without them. The setting is tagged
+Pax or reloading `coder` starts without them; files the session's history already
+states as stale stay stated until the agent reads or writes them again, as long as
+the session is in the same workspace. The setting is tagged
 `coder-report-stale-files`, so an older Pax build ignores a saved value.
 
 ### Folder trust
@@ -423,7 +428,7 @@ Your own files in your home folder stay yours, whatever folder you work in: your
 your personal agent folders (`~/.agents/agents`, `~/.claude/agents`, `~/.codex/agents` for each
 `agent_folders` name, and any `agent_folders` entry starting with `~/`), your instruction files in
 your home folder (`~/AGENTS.override.md`, `~/AGENTS.md`, `~/CLAUDE.md`, `~/.claude/CLAUDE.md`), and
-Codex's `~/.codex/AGENTS.override.md`. Pax names exactly these in the `LocalWorkspace`'s
+Codex's `~/.codex/AGENTS.override.md` (in an absolute `CODEX_HOME` when set). Pax names exactly these in the `LocalWorkspace`'s
 `path_authority` at `'operator'`, so your home skills are in the catalog and your home instruction
 files are in the instructions. The folders between the repository and your home are not on that
 list: their instruction files are still the repository's. The same holds for `pax acp`, with the
@@ -432,13 +437,17 @@ folder itself, an untrusted session therefore treats these files as yours too. A
 inside a `workspace.untrusted_paths` entry, a dependency folder or a git submodule (see below) gets
 no authority, as it would in a trusted folder. A `/workspace` conversation does not keep these files
 yours: its workspace is a copy of the folder, and takes only the folder's trust. The read-only
-Review specialist keeps the authority for the directory it is sent to. The folder's own agent folders are
-not loaded while it is untrusted; your personal ones are.
+Review specialist keeps the authority for the directory it is sent to. While the folder is untrusted, the
+sub-agents defined in its own agent folders are listed to the model only by the `list_repository_agents`
+tool, as tool output, and each delegation to one waits for your approval, which no session approval covers;
+once approved, the sub-agent gets its definition as the repository's data. Trusting the folder gives them
+full authority. Your personal agent folders are yours either way.
 
 Pax uses the session folder, not the sandbox workspace, to set the maximum authority
 for project MCP servers, even in a `/workspace` conversation. The same cap applies to
 `.mcp.json` and `.pax/mcp_servers.json` (including the `.clai` fallback) from the
-session folder up to the repository root. If you haven't
+session folder up to the repository root, or in the session folder alone outside a Git
+repository. If you haven't
 trusted the session folder, the server's authority is `'none'`,
 even if you accepted it with `/mcp trust accept` and its `authority` setting asks for more,
 and the model calls its tools through one gate tool, with the server's tools as a catalog sent as data.
@@ -650,9 +659,10 @@ there, never in the runs above nor through `/trust`, and the notice says so. To 
 example by sourcing the `.env` in your shell's startup file.
 
 The trust decision, and where Pax keeps its settings and state, are read before the `.env` loads. A
-`.env` never moves Pax's own folders, picks its browser or sets its telemetry endpoint: values it sets for
-`XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `HOME`, `USERPROFILE`, `HOMEDRIVE`, `HOMEPATH`, `CHROME_PATH` and
-`LOGFIRE_BASE_URL` and every variable starting with `LOGFIRE_TOKEN` or `OTEL_EXPORTER_` (such as `LOGFIRE_TOKEN`
+`.env` never moves Pax's own folders, picks its browser, sets its telemetry endpoint or picks the port and token
+of the web UI `/update` serves again: values it sets for `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `HOME`,
+`USERPROFILE`, `HOMEDRIVE`, `HOMEPATH`, `CHROME_PATH`, `LOGFIRE_BASE_URL`, `PAX_RELAUNCH_WEB`,
+`CLAI_RELAUNCH_WEB` and every variable starting with `LOGFIRE_TOKEN` or `OTEL_EXPORTER_` (such as `LOGFIRE_TOKEN`
 and `OTEL_EXPORTER_OTLP_ENDPOINT`) are ignored, with a notice on stderr. Set them in your environment instead. `PAX_NO_SPLASH` is read before the `.env` loads, too.
 
 Existing environment variables take precedence, including empty values, and
@@ -664,6 +674,7 @@ Pax uses the values from a `.env` itself and does not pass them on to the comman
 For `pax acp`, which an editor starts in whatever folder is open, the variables below come only from the launcher, even when the launch directory is trusted. Names match in any case. When a trusted `.env` adds one the launcher did not set, Pax drops it and names it in a one-line notice on stderr:
 
 - `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `HOME`, `USERPROFILE`, `HOMEDRIVE`, and `HOMEPATH`, which the plugin folder follows
+- `CODEX_HOME`, which Codex's global instructions follow
 - `LOGFIRE_*` (including `LOGFIRE_TOKEN`), `OTEL_EXPORTER_*`, `AWS_ENDPOINT_URL*`, and any name ending in `_URL`, `_API_BASE`, or `_ENDPOINT`, such as `OPENAI_BASE_URL` or `PAX_BLEEDING_URL`, which choose where telemetry, model requests and downloads go, and the credentials they carry
 - any name ending in `_PROXY` (such as `HTTPS_PROXY` or `NO_PROXY`), `SSL_CERT_FILE`, `SSL_CERT_DIR`, `SSLKEYLOGFILE`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, `AWS_CA_BUNDLE`, `DOCKER_HOST`, and `CONTAINER_HOST`
 - `AWS_CONFIG_FILE`, `AWS_SHARED_CREDENTIALS_FILE`, `GOOGLE_APPLICATION_CREDENTIALS`, and `GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES`, whose files can name a program that supplies credentials
@@ -762,8 +773,11 @@ A plugin turned off mid-turn finishes its cleanup when the turn ends. While a
 delegated task is running, `/plugins` still refuses changes, as between turns.
 After the first request, Pax appends the instructions from a newly enabled
 plugin's plain instruction-only capabilities. On resume, Pax restores these
-groups from recorded loads or the same settings database. A plugin enabled
-elsewhere while the conversation was closed can change the prefix on resume.
+groups from recorded loads or the same settings database. Each request records
+which plugins its instructions were built with, so a plugin enabled elsewhere
+while the conversation was closed is appended on resume or fork too. A history
+without that record, from an older Pax or compacted to a summary, can move the
+prefix once.
 Startup plugins, capabilities with tools or hooks, and the first group on an
 agent without a loader can also change the cached prefix. See
 [PLUGINS.md](../PLUGINS.md#where-plugins-live) for the details.
@@ -781,7 +795,8 @@ directory and each parent, stopping at the first directory that contains
 `.git`, and uses the nearest file it finds. When both `.pax/settings.json` and
 `.clai/settings.json` exist in the same folder, `.pax/settings.json` wins and
 `.clai/settings.json` is ignored rather than merged. Nothing is loaded from above the
-repository.
+repository. Outside a Git repository, only the launch directory is checked, so a file in a
+parent folder such as your home directory doesn't apply.
 
 ```json
 {
@@ -831,6 +846,8 @@ current session, and the project value returns at the next start. A project file
 cannot set `update_channel`: like `worktree_remove_commands`, it is user-only, and
 a file that sets it stops startup. Until you approve
 one, Pax uses your own setting for it and names it under the banner at startup.
+A key your organization's [managed settings](#managed-settings) lock is ignored instead: the managed value applies,
+Pax names the key at startup, `/project` lists it as ignored, and it cannot be approved.
 `/project` lists what the file sets, with each value and whether it applies;
 `/project approve NAME...` (or `all`) applies those keys now and in every later
 session in that repository, and `/project revoke NAME...` (or `all`) removes saved
@@ -846,8 +863,13 @@ for `-p`).
 The project's `instructions` are still sent while they wait, but as the
 repository's text rather than as your own: framed on the user channel, with a
 note from Pax that they come from `.pax/settings.json` and are not approved,
-never in the system prompt where your own `run.instructions` go. Once approved, they take the place of
-your own instructions, as before.
+never in the system prompt where your own `run.instructions` go. They are sent
+as conversation state, keyed by the file's path: in full the first time, then
+only when the text the conversation holds differs from the file's, so a file you
+edited between sessions is sent as a diff when that is shorter, and in full
+again after a compaction. Once approved, they take the place of your own
+instructions, as before, and the conversation is told the unapproved copy no
+longer applies; the same happens when the file stops setting `instructions`.
 
 For instruction-loading settings, see [Repository instructions](#repository-instructions).
 
@@ -935,7 +957,8 @@ shared directory.
 
 `repo_context.global_file_paths` defaults to `["~/.claude/CLAUDE.md", "~/.agents/AGENTS.md", "~/.codex/AGENTS.md"]`.
 As in Codex, `~/.codex/AGENTS.override.md` loads in place of `~/.codex/AGENTS.md` when it exists, also in a
-list you save.
+list you save. When `CODEX_HOME` is set to an absolute path, a `~/.codex/AGENTS.md` entry
+loads that folder's `AGENTS.override.md` or `AGENTS.md` instead, as in Codex.
 `~/.claude/CLAUDE.md` loads only from this list, never as `~`'s own `.claude/CLAUDE.md`.
 Missing files are skipped, identical targets or contents load once, and `self`
 delegates carry the same global instructions with `repo_context`. While the
@@ -970,7 +993,7 @@ repository symlinks can select any readable file beneath it. See
 for symlink loading, scope, and backend requirements.
 
 Interactive commands: `/login`, `/set` (alias `/settings`), `/system-prompt`, `/theme`, `/model`, `/model add`, `/model decision`, `/model settings`, `/model chains`, `/help`, `/clear` (alias `/new`), `/resume`, `/diffs`, `/tasks`, `/exit`, `/config`,
-`/plugins`, `/reload`, `/update`, `/usage`, `/cost`, `/fork`, `/forks`, `/compact` and `/auto-compact` from the built-in `compaction` plugin, and `/refine` and `/reflect` from the built-in `refinement` plugin.
+`/plugins`, `/reload`, `/update`, `/usage`, `/cost`, `/copy`, `/fork`, `/forks`, `/compact` and `/auto-compact` from the built-in `compaction` plugin, and `/refine` and `/reflect` from the built-in `refinement` plugin.
 Tab completion suggests commands, settings, boolean values, plugin identifiers,
 and paths after `@`. Suggestions match any substring, case-sensitively. While
 you type a command name, the best match comes first and is highlighted without
@@ -1075,7 +1098,8 @@ The currently configured model is kept in the list when upgrading.
 
 A model whose provider quota ran out shows `quota exhausted, resets in ...` in `/model` until
 the reset time the provider reported, or for 15 minutes when it reported none. Pax keeps this
-in the settings database, so a restart remembers it, and clears it once the model answers.
+in the settings database, so a restart remembers it, and clears it once the model answers. A fallback chain shows it once
+every model listed in it does; an account pool in the chain isn't expanded for this.
 
 Press `/` to search the `/model` lists; Esc clears the search. In `/model` and a
 provider's model list, Enter keeps the matches so Tab and the Ctrl keys act on them;
@@ -1808,7 +1832,9 @@ count and cost. Turns are derived from retained messages and auxiliary usage is
 stored per conversation beside the saved history (so the model's history stays
 unchanged). `/new` resets them, and a cancelled turn's partial responses are
 counted. Compaction drops older foreground responses from retained history while
-recording its own summary and relevance-judgement requests as auxiliary usage.
+recording its own summary, relevance-judgement and in-context record requests as auxiliary usage. An in-context
+record that isn't used (unreadable, or no smaller than the history) is counted in the run's usage limits but not in
+`/usage`, `/cost` or the footer.
 Conversations named by an earlier Pax version have no `naming` cost breakdown;
 `/usage` still notes their recorded naming tokens. These are not lifetime
 spending totals or a billing ledger.
@@ -1965,6 +1991,12 @@ Locally Pax copies with `pbcopy` on macOS, PowerShell on Windows, and `wl-copy`,
 `xclip`, or `xsel` on Linux. Over SSH, or without one of those, it asks the
 terminal to copy with OSC 52, which some terminals need enabling first (iTerm2:
 *Applications in terminal may access clipboard*; tmux: `set-clipboard on`).
+`/copy` copies the last response the same way, as its Markdown source rather than
+the rendered text, without thinking or tool calls, and with control characters and bidi overrides
+escaped as `\xNN` or `\uNNNN` text; `/copy 2` copies the one before it.
+It works while a turn runs, copying from the turns before it. In the web UI it
+copies on the machine Pax runs on; with no clipboard command there and no
+terminal to ask over OSC 52, as on a server, it says it couldn't copy.
 Holding Shift (Option in iTerm2) still uses the terminal's own selection in most
 terminals. On exit, Pax prints the retained
 transcript into native terminal scrollback, without output cleared by Ctrl+L. Typing updates the draft row; a
@@ -2229,8 +2261,10 @@ you ask, and that it should check the effects of tool calls that were running be
 it retries any. `run.interrupt_note` replaces the wording. When nothing is queued,
 automated wake-ups (timers, background task reports, background shell job
 completions, and peer messages) pause instead of immediately restarting the agent;
-Pax lists any still-running background tasks or shell jobs and shows waiting items
-in the footer (`Waiting while paused: ... Enter continues.`). Press Enter on an empty
+Pax lists what still runs in the background (tasks, tool calls, shell jobs, and timers) and shows waiting items
+in the footer (`Waiting while paused: ... Enter continues.`). To stop all of it, press **Ctrl+X**: the footer
+names what will stop (or only counts it, in a narrow terminal), and a second Ctrl+X stops exactly that. Any other key drops the offer. Your own background
+`!` lines keep running. The model hears of stopped tasks and shell jobs in its next turn, but not of cancelled timers. Press Enter on an empty
 draft to run waiting wake-ups, or type a prompt to resume normally. When Pax reads
 lines (its console is not a terminal), for a session the terminal is not showing, or
 while wake-ups are paused after an error, only a prompt resumes, and the line says
@@ -3287,8 +3321,8 @@ applies, but `pax config show` warns that it is not locked down. On Windows, whe
 
 Order, lowest to highest: Pax's defaults, `defaults`, your saved settings, the project file, launch flags, then the
 `locked` keys. These are refused with `Locked by your organization's managed settings (PATH).`, or, at launch, with
-a message that names the file: `/set` and `/config` of a locked key, `pax config set` and `reset` of one, `--request-limit` when that setting is locked, a project file that sets one, and `/permissions` wider than
-`max_permission_mode`. `pax config show` and `/config show` list what the file sets first, under
+a message that names the file: `/set` and `/config` of a locked key, `pax config set` and `reset` of one, `--request-limit` when that setting is locked, and `/permissions` wider than
+`max_permission_mode`. A project file that sets a locked key does not stop startup: Pax ignores that key and names it at startup and in `/project`. `pax config show` and `/config show` list what the file sets first, under
 `Managed by your organization (PATH)`.
 
 A file that cannot be read, is not valid JSON, has a key Pax does not know outside `defaults`, has a bad rule
@@ -3361,7 +3395,7 @@ It uses harness's `FallbackCompaction` with
 `SummarizingCompaction` first and `SlidingWindowCompaction` as the fallback
 (the `reset` strategy works differently: [below](#resetting-the-conversation)).
 It protects the most recent 50,000 tokens (`protected_tokens`) from summarising and
-truncation, counted as the provider reported them, thinking included. `coder`'s own tool-result clearing is separate: above 70% of the window it
+truncation (native and in-context compaction keep only the turn being answered), counted as the provider reported them, thinking included. `coder`'s own tool-result clearing is separate: above 70% of the window it
 empties tool results older than its last three tool calls once that frees at least a quarter of the
 history, or the history passes 90% of the window. If there's too little to clear, `coder` waits.
 It doesn't trigger a summary before the threshold you set with `/auto-compact`.
@@ -3377,6 +3411,28 @@ compacts the history in one request sent with the conversation's own settings, t
 the prompt cache, and replaces it with an opaque compaction, keeping only the turn being answered rather than
 `protected_tokens`. Anywhere else, on a provider error, with `/compact` and a focus, or
 with `native` set to `false`, the chain above runs instead.
+
+#### In-context compaction
+
+With `in_context` set to `true`, automatic compaction asks the model running the conversation for the summary
+itself, after native and relevance compaction, with harness [`InContextCompaction`](../../../docs/harness/compaction.md#incontextcompaction-the-conversations-model-compacts-in-place): the request is the conversation's
+own history and settings plus one message asking for a record, so on a warm prompt cache only that message and the
+record are new tokens. The record replaces the older messages as a summary with verbatim quotes, keeping only the
+turn being answered: `protected_tokens` doesn't apply to it, since the request has to be the conversation's own
+cached history. It's cheaper only while the cache is warm, and it ignores `summarization_model`, so it still runs
+when a `claude-agent:` `summarization_model` couldn't be built. The cost of a record it uses is recorded as `compaction` usage. Automatic
+compaction then tries, in order, until one compacts:
+
+1. native compaction, while `native` is on and the model compacts on demand;
+2. relevance compaction, while `run.decision_model` names a model ([A decision model](#a-decision-model)); it writes its
+   summaries with `summarization_model`, and once it compacts, the in-context record doesn't run;
+3. the in-context record;
+4. the summary, written by `summarization_model` or the model in use;
+5. the sliding window, which drops the oldest messages.
+
+A failed record request, a record that can't be read, or a record no smaller than the history moves on to the
+summary. `/compact` skips the in-context record, so a focus it is given reaches the summary. `in_context` applies
+only to the `summarization` strategy: the settings menu says so under the others.
 
 The chain runs automatically before requests above `threshold` (85% of the context
 window by default). While automatic compaction runs, the status row shows `compacting` and both the
@@ -3445,11 +3501,12 @@ You can also redeclare the plugin with your own settings;
 | `strategy` | `"summarization"` | `"sliding_window"` (saved as `"truncation"`, its old name, which older builds read) skips the summary and only drops older messages; `"reset"` clears the conversation and points the model at a work log of its earlier tool calls ([below](#resetting-the-conversation)) |
 | `threshold` | `0.85` | fraction of the window above which the fallback chain runs |
 | `threshold_tokens` | unset | tokens above which the fallback chain runs, in place of `threshold` |
-| `protected_tokens` | `50000` | tokens of the most recent messages never compacted; `reset` keeps the last two messages instead |
+| `protected_tokens` | `50000` | tokens of the most recent messages never compacted; `reset` keeps the last two messages instead, and native and in-context compaction keep the turn being answered |
 | `context_window` | unset | overrides the catalog when it is wrong or silent for your model |
-| `summarization_model` | unset | a cheaper model to write the summary; unset uses the one in use. A `claude-agent:` model is built when the plugin loads: if that fails, Pax warns and compacts with the sliding window alone until the plugin reloads |
+| `summarization_model` | unset | a cheaper model to write the summary; unset uses the one in use. A `claude-agent:` model is built when the plugin loads: if that fails, Pax warns and compacts with the sliding window alone (after the in-context record, with `in_context` on) until the plugin reloads |
 | `search_history` | `false` | give the model a tool that searches what compaction dropped from this conversation ([below](#searching-what-compaction-dropped)) |
 | `native` | `true` | with `summarization`, a model that compacts on demand (OpenAI Responses, Azure OpenAI, Anthropic) compacts the history itself first, into the provider's opaque compaction instead of a visible summary; `/compact` with a focus still summarizes |
+| `in_context` | `false` | with `summarization`, the model running the conversation writes the summary first, as one more request on the conversation's own history, so it reads the prompt cache ([below](#in-context-compaction)); automatic compaction only |
 
 The status row shows compact used/max context tokens, such as `128k/1m`.
 The maximum comes from the request's model or the `context_window` override.
@@ -3654,7 +3711,8 @@ instructions or permission grants, and the transcript, `/rewind` and the web
 history don't show them as prompts you typed. Instead, each delivered report appears where the
 model receives it (before the model's reply, and on `/resume` and web reload) as a collapsible row
 showing the agent name, short task ID, outcome, and a one-line preview; press Ctrl+O in the
-interactive terminal or click the row in the web UI to expand the full report. In both the
+interactive terminal or click the row in the web UI to expand the full report. In the interactive
+terminal, reports of identical failures that the model reads together share one row. In both the
 interactive stock CLI and served/web sessions, a report that arrives while idle (including after a
 restart or `/resume`) automatically wakes and continues the parent. No extra user prompt
 is needed, and your unfinished draft and queued input are preserved. Reports
@@ -3663,9 +3721,13 @@ Nested children join their descendants and receive their reports before settling
 
 `delegate_task` offers your saved models, their variants on signed-in named profiles
 (`claude-agent@work:...`), and the active model. A model in quota cooldown is listed as
-unavailable until its reset and refused if the model picks it. A failed task's row,
+unavailable until its reset and refused if the model picks it. Each model a fallback chain or account
+pool runs on has its own cooldown: the chain or pool is unavailable only while all of them are in
+cooldown, and otherwise a task skips the exhausted ones and runs on the rest. A failed task's row,
 `/tasks` and `check_task` give the classified reason, such as
-`Usage limit reached on MODEL (resets in 3 days)`, with what to do next.
+`Usage limit reached on MODEL (resets in 3 days)`, with what to do next. In the interactive
+terminal, tasks that were running together and fail for the same reason share the first one's row, as
+`6 sub-agents failed: REASON`, and Ctrl+O lists them.
 
 The model also manages its tasks: `list_tasks` lists them, `check_task` shows what a
 running one is doing, `message_task` steers a running one or resumes a finished one, and `cancel_task` stops
@@ -3823,7 +3885,9 @@ Definition files are read as data and never executed.
   conversation's tasks as a tree, and Up and Down select one; the view opens on the newest
   running task. Its transcript streams beside the sidebar, in-flight text included; PgUp
   and PgDn scroll it (Fn+↑ and Fn+↓ on compact Mac keyboards). The footer follows
-  `input.keyboard_labels`. Esc clears the typed message, then closes the view.
+  `input.keyboard_labels`. Esc clears the typed message, then closes the view. A saved task
+  file Pax couldn't read is skipped, and the activity log lists it with the reason as the
+  view opens; the file stays on disk.
 - **Typing a message and pressing Enter** steers the selected running child: it reads the
   message as user input at its next model request. On a finished child that can resume,
   Enter prompts it again from its saved history, apart from the conversation. Explore, Plan
@@ -3842,11 +3906,11 @@ Definition files are read as data and never executed.
   uses `delegate_task` with the same ID and agent name; it remains responsible
   for reviewing the child's result.
 
-The transcript shows a task's start row once the child first streams an event with its model name,
+The transcript shows a task's start row once the child's model answers,
 for example `● Explore [ab12cd34] · claude-sonnet-4-5 inspect files`. The name is the model
 actually used by the child, not a delegation menu key. A child that ends or asks a question before
-reporting a model gets its start row without one, just before that row. Set `/set display.task_models false` to show
-start rows immediately without the model name instead.
+its model answers gets its start row just before that row, unless its failure joins another's row.
+Set `/set display.task_models false` to show start rows immediately without the model name instead.
 
 The editor panel shows the task tree, activity, elapsed time, and descendant
 counts. Task durations in the panel, completion rows, and `/tasks` use at most
@@ -4124,9 +4188,12 @@ Once a tool call's arguments or a reply pass 1,048,576 characters, each long str
 them (a `run_code` call's `code`, say) is cut to its first and last 2,000 characters,
 joined by a `[clamped: removed N of M characters]` marker, in the saved session and in
 each request. A call to a tool Pax doesn't type, such as one from a custom tool or MCP
-server, has its whole arguments cut that way instead, under a `_clamped` key. OpenAI
-rejects any longer string, so one left in the history would fail every later turn of the
-session.
+server, has its whole arguments cut that way instead, under a `_clamped` key. A typed call
+that is still too long has each argument cut as a whole, or else becomes such a call.
+OpenAI rejects any longer string, so one left in the history would fail every later turn of
+the session. If OpenAI, or an OpenAI-compatible provider that reports the same error code,
+rejects a call's arguments or a reply as too long anyway, Pax lowers the limit, to 16,384
+characters at the least, and sends the request again.
 
 ```bash
 pax --resume                 # browse saved sessions
@@ -4239,7 +4306,7 @@ case-insensitive and includes text instructions in multimodal prompts.
 Pax can continue a session you started in Claude Code or Codex. It reads their
 saved transcripts: Claude Code's under `~/.claude/projects` (or
 `$CLAUDE_CONFIG_DIR/projects`), and Codex's under `~/.codex/sessions` (or
-`$CODEX_HOME/sessions`).
+`$CODEX_HOME/sessions`, when that is an absolute path).
 
 ```bash
 pax --resume-claude              # browse Claude Code sessions
@@ -4466,11 +4533,15 @@ that holds it. `VACUUM` locks the database until it finishes, minutes for a larg
 and can need free disk of up to twice the file's size.
 
 Step checkpoints saved before Pax 0.58 each hold their whole conversation, and those saved before
-0.81 repeat the full instructions in every request. `pax sessions compact` stores those messages and
-instructions once, as newer checkpoints do, while sessions keep running; run `VACUUM` afterwards to
-shrink the file.
-Pax builds before 0.81 can't read the compacted checkpoints, so outside `full` the agent asks before
-running it from its shell.
+0.81 repeat the full instructions in every request. Checkpoints saved before deltas also keep one
+reference per message for every snapshot of a run, so a run stored about as many references as its
+snapshot count times its history. `pax sessions compact` stores those messages and instructions once,
+as newer checkpoints do, and rewrites a run's earlier snapshots into deltas of later ones, keeping the
+newest and the newest completed checkpoint whole so older Pax builds still resume from them. It works
+while sessions keep running; run `VACUUM` afterwards to shrink the file.
+Pax builds before 0.81 can't read the compacted checkpoints, and builds before 0.83 read a run's earlier
+checkpoints cut short (rewinding, forking at an earlier step and search see partial histories), so
+outside `full` the agent asks before running it from its shell.
 
 ### Forking a conversation: `/fork`
 
@@ -4731,7 +4802,7 @@ reading it as a provider.
 
 The sandbox's files take the [folder trust](#folder-trust) of the folder you ran `/workspace` from: in an
 untrusted folder, the copy's instruction files and skills reach the model as the repository's, not yours, and
-its agent folders are not loaded, as they would not be on this machine. Run `/trust` before `/workspace` if the
+its agent folders' sub-agents are listed to the model only by a tool, and each delegation to one waits for your approval, as on this machine. Run `/trust` before `/workspace` if the
 repository is yours: once a sandbox conversation has run a turn, `/trust yes` does not raise its trust, for the
 rest of that conversation, including resumes and forks. `/trust no` lowers it, and a new `/workspace` picks up the
 new decision. The lowest trust a sandbox conversation has run with is kept in `sessions.db`, so rewinding or
@@ -5195,12 +5266,16 @@ in PowerShell; Pax does not provide repository context or skills there yet.
 over the current conversation and every earlier unarchived saved session that Pax has run, so the model can recall
 turns compaction dropped or prior decisions from any repository. It searches a full-text index in
 `sessions.db` that Pax builds in the background from session start; on a large existing `sessions.db`
-the first build can take many minutes, and until it finishes, search covers the
-current conversation and the saved sessions in the same repository (including verified linked and
-removed worktrees) or directory outside Git. That search reads the sessions newest first and stops after
+the first build can take many minutes. Pax indexes the current repository's sessions first, before it
+competes for the database-wide build lock, so repository recall is served from the index for them
+(the current conversation included) as soon as that first pass finishes, while the full build of every
+other repository's sessions goes on. Until a repository's first pass finishes, and for anything beyond
+it, search covers the current conversation and the saved sessions in the same repository (including
+verified linked and removed worktrees) or directory outside Git by scanning. That scan reads the sessions
+newest first and stops after
 30 seconds, answering from what it read and saying that older messages were not searched. Imported
-sessions that were never continued have no records to index, so only that search before the build
-finishes finds them. A build that is cut short, by quitting for example,
+sessions that were never continued have no records to index, so only that search before the
+repository's first pass finishes finds them. A build that is cut short, by quitting for example,
 resumes where it stopped the next time Pax starts. The index needs a Python whose SQLite has FTS5;
 without it, search keeps covering only this repository's sessions. Deleting a session and
 `pax sessions prune` remove what they delete from the index too. While **Conversation

@@ -628,7 +628,7 @@ class BatchPool:
             status = self._statuses.get(check_key)
         if status is not None:
             checked_at, checked = status
-            if time.monotonic() - checked_at < self.poll_interval.total_seconds():
+            if time.perf_counter() - checked_at < self.poll_interval.total_seconds():
                 return checked, None
         loop = asyncio.get_running_loop()
         key = (loop, check_key)
@@ -679,7 +679,7 @@ class BatchPool:
                 span.set_attribute(BATCH_STATUS_ATTRIBUTE, batch.status)
             if batch.status != 'ended':
                 with self._lock:
-                    self._statuses[check_key] = (time.monotonic(), batch)
+                    self._statuses[check_key] = (time.perf_counter(), batch)
                     self._statuses.move_to_end(check_key)
                     while len(self._statuses) > _SUBMITTED_BATCHES_SIZE:
                         self._statuses.popitem(last=False)
