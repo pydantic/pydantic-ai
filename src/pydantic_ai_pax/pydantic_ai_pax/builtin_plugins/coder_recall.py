@@ -67,6 +67,7 @@ _ConvCacheKey = tuple[int, datetime, str, str | None]
 _StepCacheEntry = tuple[_ConvCacheKey | None, list[ModelMessage]]
 _SavedCacheEntry = tuple[_ConvCacheKey, list[ModelMessage]]
 _StepRunSpec = tuple[bool, _ConvCacheKey | None]
+_SavedRunSpec = tuple[ConversationSummary, bool]
 
 REPO_RECALL_INSTRUCTIONS = (
     'A `search_conversation_history` tool searches earlier turns of this conversation '
@@ -202,7 +203,7 @@ class RepoHistorySource:
         self._conversation_id = conversation_id
         self._active_model = active_model
         self._cross_model = cross_model
-        self._session_runs: dict[str, list[ModelMessage]] = {}
+        self._session_runs: dict[str, _SavedRunSpec] = {}
         self._step_runs: dict[str, _StepRunSpec] = {}
         self._step_cache: dict[str, _StepCacheEntry] = {}
         self._saved_cache: dict[str, _SavedCacheEntry] = {}
@@ -252,17 +253,9 @@ class RepoHistorySource:
             del self._step_cache[stale]
         return scoped, specs, latest_step_time
 
-    async def _saved_messages(
-        self,
-        entry: ConversationSummary,
-        *,
-        current_id: str,
-        cached_saved_ids: set[str],
-    ) -> list[ModelMessage]:
-        cacheable = entry.id != current_id and entry.outcome != 'running'
+    async def _saved_messages(self, entry: ConversationSummary, *, cacheable: bool) -> list[ModelMessage]:
         key = _conv_cache_key(entry)
         if cacheable:
-            cached_saved_ids.add(entry.id)
             cached = self._saved_cache.get(entry.id)
             if cached is not None and cached[0] == key:
                 return cached[1]
@@ -282,18 +275,23 @@ class RepoHistorySource:
         selected: Sequence[ConversationSummary],
         current_id: str,
         latest_step_time: dict[str, datetime],
-    ) -> tuple[list[RunRecord], dict[str, list[ModelMessage]]]:
+    ) -> tuple[list[RunRecord], dict[str, _SavedRunSpec]]:
+        """The `session:<id>` runs of `selected`, from the listing alone.
+
+        Their messages load in `run_history`, as step runs' do, so the search deadline covers loading them run by
+        run, newest first, instead of `list_runs` loading them all before the search reads any (#18960).
+        """
         runs: list[RunRecord] = []
-        session_runs: dict[str, list[ModelMessage]] = {}
+        session_runs: dict[str, _SavedRunSpec] = {}
         cached_saved_ids: set[str] = set()
         for entry in selected:
             if entry.message_count == 0:
                 continue
-            messages = await self._saved_messages(entry, current_id=current_id, cached_saved_ids=cached_saved_ids)
-            if not messages:
-                continue
+            cacheable = entry.id != current_id and entry.outcome != 'running'
+            if cacheable:
+                cached_saved_ids.add(entry.id)
             synthetic_id = f'{_SESSION_RUN_PREFIX}{entry.id}'
-            session_runs[synthetic_id] = messages
+            session_runs[synthetic_id] = (entry, cacheable)
             step_time = latest_step_time.get(entry.id)
             started_at = (
                 max(_utc(entry.updated_at), step_time + timedelta(microseconds=1))
@@ -342,12 +340,13 @@ class RepoHistorySource:
 
     async def run_history(self, *, run_id: str) -> list[ModelMessage]:
         """Durable message record for an authorized run in scope; returns `[]` for anything else."""
-        if (messages := self._session_runs.get(run_id)) is None:
-            if (spec := self._step_runs.get(run_id)) is None:
-                return []
-            cacheable, key = spec
-            messages = await self._step_messages(run_id, cacheable=cacheable, key=key)
-        return list(messages)
+        if (saved := self._session_runs.get(run_id)) is not None:
+            entry, cacheable = saved
+            return list(await self._saved_messages(entry, cacheable=cacheable))
+        if (spec := self._step_runs.get(run_id)) is None:
+            return []
+        cacheable, key = spec
+        return list(await self._step_messages(run_id, cacheable=cacheable, key=key))
 
 
 def _fits(cache: Mapping[str, tuple[object, list[ModelMessage]]], messages: list[ModelMessage]) -> bool:
