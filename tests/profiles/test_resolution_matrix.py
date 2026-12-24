@@ -4831,11 +4831,21 @@ def test_alibaba_hybrid_qwen_thinking(model_name: str, by_default: bool):
     https://www.alibabacloud.com/help/en/model-studio/deep-thinking."""
     profile = AlibabaProvider.model_profile(model_name)
     assert profile is not None
-    assert profile.get('supports_thinking') is True
+    # `_normalize` strips `thinking_enabled_by_default=False` as the canonical default, so pin it directly.
     assert profile.get('thinking_enabled_by_default') is by_default
-    assert 'thinking_always_enabled' not in profile
-    assert profile.get('openai_chat_thinking_on_body') == {'enable_thinking': True}
-    assert profile.get('openai_chat_thinking_false_body') == {'enable_thinking': False}
+    expected: dict[str, Any] = {
+        'json_schema_transformer': InlineDefsJsonSchemaTransformer,
+        'openai_chat_supports_document_input': False,
+        'ignore_streamed_leading_whitespace': True,
+        'supports_thinking': True,
+        'openai_chat_thinking_on_body': {'enable_thinking': True},
+        'openai_chat_thinking_false_body': {'enable_thinking': False},
+    }
+    if model_name == 'qwen3.5-plus':
+        expected |= {'supports_json_schema_output': True, 'supports_json_object_output': True}
+    if by_default:
+        expected['thinking_enabled_by_default'] = True
+    assert _normalize(profile) == snapshot(expected)
 
 
 def test_alibaba_qwen_audio():
