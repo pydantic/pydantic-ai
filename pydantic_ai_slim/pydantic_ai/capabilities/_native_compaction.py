@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from typing import Any
 
+from pydantic_ai._request_settings import sent_request_settings
 from pydantic_ai.exceptions import UnexpectedModelBehavior
 from pydantic_ai.messages import (
     CompactionPart,
@@ -18,11 +20,13 @@ from pydantic_ai.models import (
     _leading_standing_system_prompt,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.profiles import CompactionInstructionsMode
+from pydantic_ai.tools import RunContext
 
 from .compaction import CompactionRequest, CompactionResult
 
 
 async def compact_with_model(
+    ctx: RunContext[Any],
     request: CompactionRequest,
     instructions_mode: CompactionInstructionsMode | None,
     *,
@@ -55,7 +59,7 @@ async def compact_with_model(
         # The history is stored as the run keeps it; the model is sent it as `prepare_messages` renders it, like the
         # conversation's own request, or an adapter rejects the instruction state it records.
         messages=_rendered_before(model, request.messages, kept_from, conversation.parameters),
-        model_settings=conversation.settings,
+        model_settings=await sent_request_settings(model, conversation.settings, ctx),
         model_request_parameters=conversation.parameters,
     )
     response = await model.compact_messages(compact_context, instructions=instructions)
