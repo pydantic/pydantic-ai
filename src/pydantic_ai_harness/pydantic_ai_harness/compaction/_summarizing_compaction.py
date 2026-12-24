@@ -262,17 +262,13 @@ def _writes_text(model: AbstractModel) -> bool:
     return not isinstance(model, Model) or model.profile.get('supports_text_output', True)
 
 
-def _non_empty_summary(text: str) -> str:
-    """The summary without surrounding whitespace, retried when nothing is left.
+def _stripped_summary(text: str) -> str:
+    """The summary without surrounding whitespace.
 
-    Core already retries a response with no text at all, but whitespace-only text passes its
-    check. Accepting it would replace the summarized history with an empty summary, so it is
-    retried the same way, and raises `UnexpectedModelBehavior` once output retries run out.
+    Core retries a response whose text is empty or holds only whitespace, and raises
+    `UnexpectedModelBehavior` once output retries run out, so something is always left.
     """
-    summary = text.strip()
-    if not summary:
-        raise ModelRetry('The summary was empty. Write the summary of the conversation.')
-    return summary
+    return text.strip()
 
 
 def _truncate_with_marker(text: str, max_chars: int) -> str:
@@ -1110,7 +1106,7 @@ async def write_summary(
         cast('Model[Any] | str', model),
         name='summarizing_compaction',
         deps_type=type(None),
-        output_type=TextOutput(_non_empty_summary),
+        output_type=TextOutput(_stripped_summary),
         instructions=_summary_instructions(summarizer),
         model_settings=model_settings,
         # Traced under the run's own instrumentation and content setting, since the prompt is the transcript itself.

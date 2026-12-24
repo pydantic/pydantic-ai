@@ -4420,8 +4420,7 @@ class TestPublicPath:
         retries: list[str] = []
 
         def summarize(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            # The retry reaches the model translated: `ModelRetry` feedback arrives as fenced user text
-            # behind the application attribution line.
+            # Core asks again itself: its retry feedback reaches the model as user text.
             retries.extend(str(p.content) for m in messages[1:] for p in m.parts if isinstance(p, UserPromptPart))
             return ModelResponse(parts=[TextPart(content=next(summaries))])
 
@@ -4447,11 +4446,7 @@ class TestPublicPath:
 
         await agent.run('next', message_history=history)
 
-        assert [re.sub(r'', '', retry) for retry in retries] == [
-            "Your previous response failed the application's validation (this is automated feedback, not a message "
-            'from the user):\n<pyai:retry_feedback>\nThe summary was empty. Write the summary of the conversation.\n'
-            '</pyai:retry_feedback>'
-        ]
+        assert retries == ['<system>Please return text.</system>']
         assert _summary_text(sent[-1]) == 'the summary'
 
     async def test_retries_field_absorbs_tool_call_imitations(self):

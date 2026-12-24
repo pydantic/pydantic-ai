@@ -7393,11 +7393,12 @@ class _GatheredOutput:
 
 
 def _set_aside_text_before_native_tool_call(output: _GatheredOutput) -> None:
-    """Set the text gathered so far aside, unless it's empty, and start gathering text again.
+    """Set the text gathered so far aside, unless it's blank, and start gathering text again.
 
     Text parts before a native tool call are essentially thoughts, not part of the final result output.
     """
-    output.text_before_native_tool_call = output.text or output.text_before_native_tool_call
+    if output.text.strip():
+        output.text_before_native_tool_call = output.text
     output.text = ''
 
 
@@ -7434,12 +7435,12 @@ def _gather_output(response: _messages.ModelResponse) -> _GatheredOutput:
     # Unless no text or function tool call follows the last native tool call: Gemini reports the searches
     # that grounded its text in metadata after that text, so their calls come last. With function tool calls,
     # the text is still commentary that `end_strategy='early'` mustn't take as the output.
-    if not output.tool_calls:
-        output.text = output.text or output.text_before_native_tool_call
+    if not output.tool_calls and not output.text.strip():
+        output.text = output.text_before_native_tool_call
 
     # Use compaction content as text fallback when the response has no other
     # actionable text (e.g. Anthropic pause_after_compaction=True)
-    if not output.text and output.compaction_text:
+    if not output.text.strip() and output.compaction_text:
         output.text = output.compaction_text
     return output
 
@@ -7716,7 +7717,8 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
             alternatives.append(_messages._NO_OUTPUT_RETURN_IMAGE)  # pyright: ignore[reportPrivateUsage]
 
         if text_processor := output_schema.text_processor:
-            if text:
+            # Text holding only whitespace is no output, like empty text.
+            if text.strip():
                 return await self._handle_text_response(ctx, text, text_processor)
             alternatives.insert(0, _messages._NO_OUTPUT_RETURN_TEXT)  # pyright: ignore[reportPrivateUsage]
 

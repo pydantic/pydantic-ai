@@ -15218,6 +15218,29 @@ def test_text_before_trailing_native_tool_call_is_output():
     assert len(result.all_messages()) == 2
 
 
+def test_text_before_native_tool_call_followed_by_whitespace_is_output():
+    """Whitespace after the last native tool call is no text: the text before the call stays the output."""
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart('It is sunny.'), *_native_web_search_parts(), TextPart('\n')])
+
+    result = Agent(FunctionModel(respond)).run_sync('What is the weather?')
+
+    assert result.output == 'It is sunny.'
+    assert len(result.all_messages()) == 2
+
+
+def test_whitespace_between_native_tool_calls_keeps_the_text_before_them():
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(
+            parts=[TextPart('It is sunny.'), *_native_web_search_parts(), TextPart('\n'), *_native_web_search_parts()]
+        )
+
+    result = Agent(FunctionModel(respond)).run_sync('What is the weather?')
+
+    assert result.output == 'It is sunny.'
+
+
 def test_text_before_native_tool_call_followed_by_text_is_not_output():
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         return ModelResponse(parts=[TextPart('Let me search.'), *_native_web_search_parts(), TextPart('It is sunny.')])
@@ -16274,6 +16297,65 @@ async def test_agent_blank_text_response_retries_without_none_output():
             )
         ]
     )
+
+
+@pytest.mark.parametrize('whitespace', [' ', '\n', ' \t\n'])
+async def test_agent_whitespace_only_text_response_retries(whitespace: str):
+    """Test that a response whose text holds only whitespace triggers an output retry, like empty text.
+
+    A model that answers with a space or a line break said nothing: the agent asks again rather than
+    returning the whitespace as the output. Uses `FunctionModel` because no real provider emits this on demand.
+    """
+
+    async def whitespace_then_text_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart(whitespace if len(messages) == 1 else 'pong')])
+
+    model = FunctionModel(function=whitespace_then_text_model)
+    agent = Agent(model, output_type=str)
+
+    result = await agent.run('hello')
+    assert result.output == 'pong'
+
+    retry_request = result.all_messages()[2]
+    assert isinstance(retry_request, ModelRequest)
+    assert retry_request.parts == snapshot(
+        [
+            RetryFeedbackPart(
+                content='Please return text.',
+                retry=RetryInfo(cause='no_output', attempt=1, max_retries=1),
+                timestamp=IsNow(tz=UTC),
+            )
+        ]
+    )
+
+
+async def test_agent_allows_none_output_whitespace_only_text_response():
+    """Test that Agent(output_type=str | None) completes as `None` on a response with only whitespace text.
+
+    Whitespace-only text carries no text output, so it is handled like the empty text of the tests above.
+    """
+
+    async def whitespace_text_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart(' \n'), ThinkingPart(content='Nothing more to add.')])
+
+    model = FunctionModel(function=whitespace_text_model)
+    agent = Agent(model, output_type=str | None)
+
+    result = await agent.run('hello')
+    assert result.output is None
+
+
+async def test_agent_text_response_keeps_surrounding_whitespace():
+    """Test that text output is returned as the model wrote it: only whitespace-only text is no output."""
+
+    async def padded_text_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart(' pong \n')])
+
+    model = FunctionModel(function=padded_text_model)
+    agent = Agent(model, output_type=str)
+
+    result = await agent.run('hello')
+    assert result.output == ' pong \n'
 
 
 async def test_agent_blank_text_response_content_filter():

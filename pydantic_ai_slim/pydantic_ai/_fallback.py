@@ -262,14 +262,17 @@ def _exception_types_to_handler(exception_types: tuple[type[Exception], ...]) ->
 
 
 def has_no_actionable_output(response: ModelResponse) -> bool:
-    """Whether `response` has nothing the agent can act on: no parts, or only thinking and empty text.
+    """Whether `response` has nothing the agent can act on: no parts, or only thinking and blank text.
 
     Unless the agent ends the run first, as for a refusal, it sends such a response the retry prompt, or, when the
     output type allows `None`, accepts it as `None`.
     """
     # An empty `TextPart` carries no text output: adapters keep such parts (e.g. when a gateway returns a text item
-    # with `text: null`) so their IDs round-trip.
-    return all(isinstance(p, ThinkingPart) or (isinstance(p, TextPart) and not p.content) for p in response.parts)
+    # with `text: null`) so their IDs round-trip. Neither does one holding only whitespace: a model that answers with
+    # a line break said nothing.
+    return all(
+        isinstance(p, ThinkingPart) or (isinstance(p, TextPart) and not p.content.strip()) for p in response.parts
+    )
 
 
 @dataclass
