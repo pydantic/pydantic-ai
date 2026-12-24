@@ -567,9 +567,9 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
             return v2_schema.PromptResponse(message_id=existing_id)
 
         prompt_bytes = sum(len(block.model_dump_json().encode()) for block in prompt)
-        if state.queued_turns and (
-            len(state.queued_turns) >= _MAX_QUEUED_TURNS
-            or sum(state.queued_turns.values()) + prompt_bytes > _MAX_QUEUED_PROMPT_BYTES
+        unfinished = [size for task, size in state.queued_turns.items() if not task.done()]
+        if unfinished and (
+            len(unfinished) >= _MAX_QUEUED_TURNS or sum(unfinished) + prompt_bytes > _MAX_QUEUED_PROMPT_BYTES
         ):
             raise acp.RequestError.invalid_request({'session_id': session_id, 'reason': 'too many prompts are queued'})
 

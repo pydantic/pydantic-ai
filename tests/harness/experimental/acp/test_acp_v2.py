@@ -311,7 +311,7 @@ class TestV2LifecycleAndStreaming:
         await client.wait_for_idle(count=33)
 
     async def test_prompt_queue_is_bounded_by_size(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """A prompt over the size bound runs on an idle session, but none queues behind it."""
+        """Unfinished prompts have a total size bound, which a prompt sent to an idle session may exceed."""
         monkeypatch.setattr('pydantic_ai_harness.experimental.acp._v2_adapter._MAX_QUEUED_PROMPT_BYTES', 1000)
         release = asyncio.Event()
 
@@ -322,12 +322,15 @@ class TestV2LifecycleAndStreaming:
         adapter = PydanticAIACPv2Agent(Agent(FunctionModel(stream_function=stream)))
         client = V2WireClient()
         sid = await _start_v2(adapter, client)
-        await adapter.prompt(session_id=sid, prompt=[_v2_text('x' * 1000)])
+        await adapter.prompt(session_id=sid, prompt=[_v2_text('x' * 600)])
         with pytest.raises(RequestError) as exc:
-            await adapter.prompt(session_id=sid, prompt=[_v2_text('hi')])
+            await adapter.prompt(session_id=sid, prompt=[_v2_text('x' * 600)])
         assert exc.value.data == {'session_id': sid, 'reason': 'too many prompts are queued'}
+        await adapter.prompt(session_id=sid, prompt=[_v2_text('hi')])
         release.set()
-        await client.wait_for_idle()
+        await client.wait_for_idle(count=2)
+        await adapter.prompt(session_id=sid, prompt=[_v2_text('x' * 2000)])
+        await client.wait_for_idle(count=3)
 
     async def test_prompt_unknown_session_and_mcp_without_session_config(self) -> None:
         adapter = PydanticAIACPv2Agent(Agent(TestModel()))
