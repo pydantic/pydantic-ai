@@ -2077,9 +2077,10 @@ class SqliteStepStore:
         with self._connect() as conn:
             # Found outside the write transaction, so scanning for runs doesn't hold up other writers.
             while (row := conn.execute(next_sql, (run_id,)).fetchone()) is not None:
-                (run_id,) = row
+                found: str = row[0]
+                run_id = found
                 with _atomically(conn, store_owned=self._connection is None, begin='BEGIN IMMEDIATE'):
-                    compacted += _rewrite_run_deltas(conn, run_id)
+                    compacted += _rewrite_run_deltas(conn, found)
         return compacted
 
     async def latest_snapshot(self, *, run_id: str, include_interrupted: bool = False) -> ContinuableSnapshot | None:
