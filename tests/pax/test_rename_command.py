@@ -15,7 +15,11 @@ from pydantic_ai.models import Model
 from pydantic_ai.models.function import AgentInfo, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.planning import InMemoryPlanStore, PlanItem, Planning, TaskStatus
-from pydantic_ai_harness.step_persistence.conversations import ConversationSummary, SqliteSessionStore
+from pydantic_ai_harness.step_persistence.conversations import (
+    ConversationSummary,
+    SavedConversation,
+    SqliteSessionStore,
+)
 from pydantic_ai_pax.app import DEFAULT_PLUGINS
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
@@ -66,6 +70,11 @@ async def test_a_title_set_before_the_first_prompt_survives_saving_naming_and_a_
     assert await run('/rename') == f'This session has no title yet.\n{BARE}'
     assert await run("/rename   Laís's   tab ") == "Renamed this session to: Laís's tab"
     assert await run('/name') == f"Session title: Laís's tab\n{BARE}"
+
+    # It is saved already, so the title outlives Pax without a prompt.
+    unprompted = rename_shell(tmp_path)
+    await unprompted.sessions.command([shell.session.conversation_id])
+    assert unprompted.session.title == "Laís's tab"
 
     await shell.session.prompt('fix the renderer')
     assert not await name_in_background(shell)
@@ -146,6 +155,26 @@ async def test_keeping_the_fallback_title_beats_a_generated_one_waiting_for_the_
             await shell.commands.execute_async('/rename fix the renderer')
     saved = await shell.sessions.saved(shell.session.conversation_id)
     assert shell.session.title == saved.summary.title == 'fix the renderer'
+
+
+async def test_a_name_saved_while_renaming_does_not_refuse_the_rename(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    shell = rename_shell(tmp_path)
+    await shell.session.prompt('fix the renderer')
+    get = SqliteSessionStore.get
+    named: list[bool] = []
+
+    async def named_after_read(self: SqliteSessionStore, *, conversation_id: str) -> SavedConversation:
+        saved = await get(self, conversation_id=conversation_id)
+        if not named:
+            named.append(await self.name(source=saved.summary, title='Generated'))
+        return saved
+
+    monkeypatch.setattr(SqliteSessionStore, 'get', named_after_read)
+    await shell.commands.execute_async('/rename my tab')
+    assert named == [True]
+    assert (await shell.sessions.saved(shell.session.conversation_id)).summary.title == 'my tab'
 
 
 async def test_the_tab_keeps_a_typed_title_over_plan_steps(tmp_path: Path) -> None:

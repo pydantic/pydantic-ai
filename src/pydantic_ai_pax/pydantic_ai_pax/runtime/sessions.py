@@ -382,15 +382,20 @@ class Sessions(Generic[DepsT, OutputT]):
     async def rename(self, conversation_id: str, title: str) -> None:
         """Retitle a conversation as a rename in `/resume` does, telling plugins when it is the current one.
 
-        The current one need not be saved yet: its first save keeps the title.
+        The current one is saved now if it was not yet, so its title is kept.
         """
-        title = title_text(title)
+        title = title_text(title, limit=None)
         if not title:
             raise ValueError('A session title cannot be empty.')
         async with self.session.saving:
-            if conversation_id != self.session.conversation_id or self.session.summary.revision:
-                await self._rename_saved((await self.store.get(conversation_id=conversation_id)).summary, title)
-        # Nothing awaits between the lock and the new title, so no save starts from the old one.
+            if conversation_id == self.session.conversation_id and not self.session.summary.revision:
+                await self.session.save_titled(title)
+            else:
+                try:
+                    await self._rename_saved((await self.store.get(conversation_id=conversation_id)).summary, title)
+                except ValueError:
+                    # Naming doesn't hold the lock, so it can save a name between the read and the write, once.
+                    await self._rename_saved((await self.store.get(conversation_id=conversation_id)).summary, title)
         await self.session.renamed(conversation_id=conversation_id, title=title, manual=True)
 
     async def _rename_saved(self, source: ConversationSummary, title: str) -> None:

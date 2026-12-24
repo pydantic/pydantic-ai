@@ -2240,8 +2240,8 @@ class Session(Generic[DepsT, OutputT]):
 
     @property
     def title(self) -> str | None:
-        """The title; `None` until the first prompt is saved or the user sets one."""
-        return self.summary.title if self.summary.revision or self.user_titled else None
+        """The saved title; `None` until the first prompt or `/rename` saves one."""
+        return self.summary.title if self.summary.revision else None
 
     @property
     def user_titled(self) -> bool:
@@ -2412,14 +2412,17 @@ class Session(Generic[DepsT, OutputT]):
         raise ValueError(f'A saved session already uses the ID {conversation_id}.')
 
     async def renamed(self, *, conversation_id: str, title: str, manual: bool = False) -> None:
-        """Adopt a title already saved for `conversation_id`, if that is this conversation.
-
-        A `manual` one, which the user typed, may come before the first save, which then keeps it.
-        """
+        """Adopt a title already saved for `conversation_id`, `manual` if the user typed it, if that is this conversation."""
         if conversation_id == self.summary.id:
             source = 'user' if manual else self.summary.title_source
             self.summary = replace(self.summary, title=title, title_source=source)
             await self._publish()
+
+    async def save_titled(self, title: str) -> None:
+        """Save this conversation before its first prompt, under a title the user typed; the caller holds `saving`."""
+        assert self.conversations is not None
+        summary = await self._with_checkout(replace(self.summary, title=title, title_source='user', model=self.model))
+        self.summary = await self._committed(self.conversations.save(summary=summary, messages=self._messages))
 
     def replace_messages(self, messages: Sequence[ModelMessage]) -> None:
         """Swap the retained history, as `/compact` does after summarising it."""
@@ -3430,7 +3433,7 @@ class Session(Generic[DepsT, OutputT]):
         accepted: list[ModelMessage] = [*previous, *submitted]
         async with self.saving:
             candidate = replace(self.summary, run_id=run_id, owner_pid=os.getpid(), model=self.model)
-            if self.title is None:
+            if self.summary.revision == 0:
                 candidate = replace(candidate, title=_first_title(text))
             self.summary = await self._save_running_head(
                 await self._with_checkout(replace(candidate, outcome='running')), accepted
