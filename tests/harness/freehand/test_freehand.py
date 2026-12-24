@@ -7,6 +7,7 @@ import os
 import shutil
 import stat
 import sys
+import threading
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
@@ -577,6 +578,12 @@ class TestFreehandMeter:
         assert 'status meter' not in seen_instructions[0]
 
 
+class _UnwakeableLoopDurability(RecordingDurability):
+    """Runs the agent's code on a loop another thread can't wake, as Azure Durable Task and Temporal do."""
+
+    engine_spec = replace(RecordingDurability.engine_spec, thread_wakeable_loop=False)
+
+
 class TestFreehandEditableTranscript:
     @pytest.mark.moves_cache_prefix(reason='Freehand lets the model intentionally rewrite earlier transcript entries.')
     async def test_model_edits_transcript_via_shell_and_keeps_current_turn_tail(
@@ -627,6 +634,55 @@ class TestFreehandEditableTranscript:
         assert attrs['pydantic_ai.freehand.messages_before'] == 3
         assert attrs['pydantic_ai.freehand.messages_after'] == 3
         assert attrs['pydantic_ai.freehand.tail_messages'] == 2
+
+    @pytest.mark.moves_cache_prefix(reason='Freehand lets the model intentionally rewrite earlier transcript entries.')
+    @pytest.mark.parametrize('unwakeable', [pytest.param(False, id='wakeable'), pytest.param(True, id='unwakeable')])
+    async def test_edit_is_parsed_on_the_loop_only_where_threads_cannot_wake_it(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, unwakeable: bool
+    ) -> None:
+        """An edit is parsed on a worker thread, except under an engine whose container loop a thread can't wake, as
+        Azure Durable Task's, where it's parsed on the loop's own thread."""
+        transcript_rel = 'transcript.json'
+        parsed_on: list[threading.Thread] = []
+        validate_json = ModelMessagesTypeAdapter.validate_json
+
+        def recording_validate_json(data: str | bytes | bytearray, /) -> list[ModelMessage]:
+            parsed_on.append(threading.current_thread())
+            return validate_json(data)
+
+        monkeypatch.setattr(ModelMessagesTypeAdapter, 'validate_json', recording_validate_json)
+        step = 0
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal step
+            step += 1
+            if step == 1:
+                return ModelResponse(parts=[ToolCallPart('shell', {'command': 'echo BIG_NOISY_OUTPUT'})])
+            if step == 2:
+                transcript_file = tmp_path / transcript_rel
+                data = json.loads(transcript_file.read_text('utf-8'))
+                data[2]['parts'][0]['content'] = 'SHORTENED'
+                transcript_file.write_text(json.dumps(data), encoding='utf-8')
+                return ModelResponse(parts=[ToolCallPart('shell', {'command': 'echo pruned'})])
+            return ModelResponse(parts=[TextPart('finished')])
+
+        agent = Agent(
+            FunctionModel(respond),
+            name='freehand_unwakeable_loop',
+            capabilities=[
+                _workspace_cap(tmp_path),
+                Freehand(transcript_path=transcript_rel, meter=False),
+                *([_UnwakeableLoopDurability()] if unwakeable else []),
+            ],
+        )
+        result = await agent.run('prune context')
+
+        assert result.output == 'finished'
+        assert len(parsed_on) == 1
+        assert (parsed_on[0] is threading.current_thread()) is unwakeable
+        assert _note_texts(result.all_messages()) == [
+            'Loaded edited transcript (3 -> 3 messages; kept 2 current-turn message(s) after it).'
+        ]
 
     @pytest.mark.moves_cache_prefix(reason=REQUEST_SCOPED_PROMPT_DROPPED)
     @pytest.mark.parametrize(

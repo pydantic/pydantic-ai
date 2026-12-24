@@ -5,11 +5,10 @@ import json
 import os
 import re
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from enum import Enum
-from functools import cached_property
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Any, Literal, TypeVar, cast
@@ -127,7 +126,6 @@ from ..conftest import (
     iter_message_parts,
     legacy_retry_prompt_part,
     message,
-    raise_if_exception,
     try_import,
 )
 from ..parts_from_messages import part_types_from_messages
@@ -139,7 +137,7 @@ from .conftest import (
     message_shape,
     mock_downloads,
 )
-from .mock_async_stream import MockAsyncStream
+from .mock_anthropic import MockAnthropic, completion_message, get_mock_chat_completion_kwargs
 
 with try_import() as otel_sdk_imports_successful:
     from opentelemetry.sdk.trace import TracerProvider
@@ -149,20 +147,19 @@ with try_import() as otel_sdk_imports_successful:
 with try_import() as imports_successful:
     from anthropic import (
         DEFAULT_TIMEOUT,
-        NOT_GIVEN,
         APIConnectionError,
         APIStatusError,
         AsyncAnthropic,
         AsyncAnthropicBedrock,
         AsyncAnthropicBedrockMantle,
         AsyncAnthropicFoundry,
+        AsyncAnthropicGoogleCloud,
         AsyncAnthropicVertex,
         AsyncStream,
         omit as OMIT,
     )
     from anthropic._models import construct_type
     from anthropic.lib.tools import BetaAbstractMemoryTool
-    from anthropic.resources.beta import AsyncBeta
     from anthropic.types.beta import (
         BetaAdvisorMessageIterationUsage,
         BetaAdvisorRedactedResultBlock,
@@ -195,7 +192,6 @@ with try_import() as imports_successful:
         BetaMessageDeltaUsage,
         BetaMessageIterationUsage,
         BetaMessageParam,
-        BetaMessageTokensCount,
         BetaOutputTokensDetails,
         BetaPlainTextSource,
         BetaRawContentBlockDeltaEvent,
@@ -236,11 +232,7 @@ with try_import() as imports_successful:
     from pydantic_ai.providers.anthropic import AnthropicProvider
     from pydantic_ai.providers.openai import OpenAIProvider
 
-    MockAnthropicMessage = BetaMessage | Exception
-    MockRawMessageStreamEvent = BetaRawMessageStreamEvent | Exception
-    # One call's worth of a multi-call stream mock: the events it yields, or the error
-    # `create()` raises instead of returning a stream at all.
-    MockRawMessageStream = Sequence[MockRawMessageStreamEvent] | Exception
+    from .mock_anthropic import MockRawMessageStreamEvent
 
 if not imports_successful():  # pragma: lax no cover
     AsyncAnthropicBedrock = AsyncAnthropicBedrockMantle = AsyncAnthropicVertex = AsyncAnthropicFoundry = None
@@ -791,86 +783,6 @@ async def test_anthropic_read_error_is_raised_when_not_cancelled():
         async for _event in response:
             pass
     assert isinstance(exc_info.value.__cause__, httpx2.ReadError)
-
-
-@dataclass
-class MockAnthropic:
-    messages_: MockAnthropicMessage | Sequence[MockAnthropicMessage] | None = None
-    stream: Sequence[MockRawMessageStreamEvent] | Sequence[MockRawMessageStream] | None = None
-    index = 0
-    chat_completion_kwargs: list[dict[str, Any]] = field(default_factory=list[dict[str, Any]])
-    base_url: str = 'https://api.anthropic.com'
-    default_headers: dict[str, str] = field(default_factory=dict[str, str])
-
-    @property
-    def timeout(self) -> Any:
-        return DEFAULT_TIMEOUT
-
-    @cached_property
-    def beta(self) -> AsyncBeta:
-        return cast(AsyncBeta, self)
-
-    @cached_property
-    def messages(self) -> Any:
-        return type('Messages', (), {'create': self.messages_create, 'count_tokens': self.messages_count_tokens})
-
-    @classmethod
-    def create_mock(cls, messages_: MockAnthropicMessage | Sequence[MockAnthropicMessage]) -> AsyncAnthropic:
-        return cast(AsyncAnthropic, cls(messages_=messages_))
-
-    @classmethod
-    def create_stream_mock(
-        cls, stream: Sequence[MockRawMessageStreamEvent] | Sequence[MockRawMessageStream]
-    ) -> AsyncAnthropic:
-        return cast(AsyncAnthropic, cls(stream=stream))
-
-    async def messages_create(
-        self, *_args: Any, stream: bool = False, **kwargs: Any
-    ) -> BetaMessage | MockAsyncStream[MockRawMessageStreamEvent]:
-        self.chat_completion_kwargs.append({k: v for k, v in kwargs.items() if v is not NOT_GIVEN})
-
-        if stream:
-            assert self.stream is not None, 'you can only use `stream=True` if `stream` is provided'
-            if isinstance(self.stream[0], Sequence | Exception):
-                queued = self.stream[self.index]
-                self.index += 1
-                # The real SDK raises a request error out of `create()` itself, before any event is
-                # iterated, so a queued exception has to surface here rather than from the stream.
-                raise_if_exception(queued)
-                return MockAsyncStream(iter(cast(list[MockRawMessageStreamEvent], queued)))
-            response = MockAsyncStream(iter(cast(list[MockRawMessageStreamEvent], self.stream)))
-            self.index += 1
-            return response
-
-        assert self.messages_ is not None, '`messages` must be provided'
-        queued = self.messages_[self.index] if isinstance(self.messages_, Sequence) else self.messages_
-        # Advance before raising, so a queued exception is consumed like any other queued response
-        # and a retried request gets the next entry rather than the same failure again.
-        self.index += 1
-        raise_if_exception(queued)
-        return cast(BetaMessage, queued)
-
-    async def messages_count_tokens(self, *_args: Any, **kwargs: Any) -> BetaMessageTokensCount:
-        # check if we are configured to raise an exception
-        if self.messages_ is not None:
-            raise_if_exception(self.messages_ if not isinstance(self.messages_, Sequence) else self.messages_[0])
-
-        # record the kwargs used
-        self.chat_completion_kwargs.append({k: v for k, v in kwargs.items() if v is not NOT_GIVEN})
-
-        return BetaMessageTokensCount(input_tokens=10)
-
-
-def completion_message(content: list[BetaContentBlock], usage: BetaUsage) -> BetaMessage:
-    return BetaMessage(
-        id='123',
-        content=content,
-        model='claude-3-5-haiku-123',
-        role='assistant',
-        stop_reason='end_turn',
-        type='message',
-        usage=usage,
-    )
 
 
 async def test_sync_request_text_response(allow_model_requests: None):
@@ -3952,13 +3864,6 @@ async def test_tool_failed_maps_to_anthropic_error_tool_result(allow_model_reque
     )
 
 
-def get_mock_chat_completion_kwargs(async_anthropic: AsyncAnthropic) -> list[dict[str, Any]]:
-    if isinstance(async_anthropic, MockAnthropic):
-        return async_anthropic.chat_completion_kwargs
-    else:  # pragma: no cover
-        raise RuntimeError('Not a MockOpenAI instance')
-
-
 @pytest.mark.parametrize('parallel_tool_calls', [True, False])
 async def test_parallel_tool_calls(allow_model_requests: None, parallel_tool_calls: bool) -> None:
     responses = [
@@ -4174,6 +4079,96 @@ async def test_anthropic_speed_omitted_on_non_direct_clients(allow_model_request
     call_kwargs = mock_client.beta.messages.create.call_args.kwargs
     assert call_kwargs['speed'] is OMIT
     assert 'fast-mode-2026-02-01' not in call_kwargs['betas']
+
+
+def _speed_transport(captured: list[tuple[dict[str, Any], dict[str, str]]]) -> httpx2.MockTransport:
+    """A transport that records each request's JSON body and headers and answers with one text reply."""
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        captured.append((json.loads(request.content), dict(request.headers)))
+        return httpx2.Response(
+            200,
+            json={
+                'id': 'msg_1',
+                'type': 'message',
+                'role': 'assistant',
+                'model': 'claude-opus-5-6',
+                'content': [{'type': 'text', 'text': 'hi'}],
+                'stop_reason': 'end_turn',
+                'stop_sequence': None,
+                'usage': {
+                    'input_tokens': 5,
+                    'output_tokens': 10,
+                    'cache_creation_input_tokens': 0,
+                    'cache_read_input_tokens': 0,
+                },
+            },
+        )
+
+    return httpx2.MockTransport(handler)
+
+
+async def test_anthropic_opus_5_6_speed_fast_omitted_on_plain_client(allow_model_requests: None) -> None:
+    """Opus 5.6 rejects `speed: 'fast'` on the Claude API itself, so a plain `AsyncAnthropic` client omits it and warns."""
+    captured: list[tuple[dict[str, Any], dict[str, str]]] = []
+    client = AsyncAnthropic(
+        api_key='test',
+        base_url='http://localhost',
+        max_retries=0,
+        http_client=httpx2.AsyncClient(transport=_speed_transport(captured)),
+    )
+    m = AnthropicModel('claude-opus-5-6', provider=AnthropicProvider(anthropic_client=client))
+    # An explicit `max_tokens` keeps this a plain request rather than one streamed behind the scenes.
+    settings = AnthropicModelSettings(anthropic_speed='fast', max_tokens=1024)
+    agent = Agent(m, model_settings=settings)
+
+    with pytest.warns(UserWarning, match='anthropic_speed=.fast. is not supported'):
+        await agent.run('hello')
+
+    body, headers = captured[0]
+    assert body.get('speed') is None
+    assert 'fast-mode-2026-02-01' not in headers.get('anthropic-beta', '')
+
+
+async def test_anthropic_opus_5_6_speed_fast_sent_on_google_cloud_client(allow_model_requests: None) -> None:
+    """Anthropic documents fast mode for Opus 5.6 on Claude Models on Google Cloud first, so that client still sends it.
+
+    The Google Cloud client builds its own transport, so the request is captured at `messages.create`
+    instead of on the wire.
+    """
+    c = completion_message([BetaTextBlock(text='hi', type='text')], BetaUsage(input_tokens=5, output_tokens=10))
+    client = AsyncAnthropicGoogleCloud(
+        project='test-project', location='us-east5', workspace_id='ws-test', skip_auth=True
+    )
+    client.beta.messages.create = AsyncMock(return_value=c)
+
+    m = AnthropicModel('claude-opus-5-6', provider=AnthropicProvider(anthropic_client=client))
+    settings = AnthropicModelSettings(anthropic_speed='fast', max_tokens=1024)
+    agent = Agent(m, model_settings=settings)
+    await agent.run('hello')
+
+    call_kwargs = client.beta.messages.create.call_args.kwargs
+    assert call_kwargs['speed'] == 'fast'
+    assert 'fast-mode-2026-02-01' in call_kwargs['betas']
+
+
+async def test_anthropic_opus_5_5_speed_fast_sent_on_plain_client(allow_model_requests: None) -> None:
+    """Opus 5.5 still accepts `speed: 'fast'` on the plain `AsyncAnthropic` client."""
+    captured: list[tuple[dict[str, Any], dict[str, str]]] = []
+    client = AsyncAnthropic(
+        api_key='test',
+        base_url='http://localhost',
+        max_retries=0,
+        http_client=httpx2.AsyncClient(transport=_speed_transport(captured)),
+    )
+    m = AnthropicModel('claude-opus-5-5', provider=AnthropicProvider(anthropic_client=client))
+    settings = AnthropicModelSettings(anthropic_speed='fast', max_tokens=1024)
+    agent = Agent(m, model_settings=settings)
+    await agent.run('hello')
+
+    body, headers = captured[0]
+    assert body['speed'] == 'fast'
+    assert 'fast-mode-2026-02-01' in headers.get('anthropic-beta', '')
 
 
 async def test_stream_structured(allow_model_requests: None):
@@ -7004,12 +6999,44 @@ async def test_anthropic_opus_5_5_features(allow_model_requests: None, anthropic
     assert any(isinstance(p, TextPart) for p in response.parts)
 
 
-@pytest.mark.parametrize('model_name', ['claude-opus-5-5', 'claude-fable-5', 'claude-fable-5-1'])
+@pytest.mark.parametrize('model_name', ['claude-opus-5-6', 'claude-sonnet-5-6'])
+async def test_anthropic_5_6_features(
+    allow_model_requests: None, anthropic_api_key: str, vcr: Cassette, model_name: str
+):
+    """Claude Opus 5.6 and Sonnet 5.6 accept adaptive thinking at `xhigh` effort with a thinking summary.
+
+    Recorded evidence for the shared part of both 5.6 profiles, mirroring `test_anthropic_opus_5_5_features`.
+    """
+    settings = AnthropicModelSettings(
+        anthropic_thinking={'type': 'adaptive', 'display': 'summarized'},
+        anthropic_effort='xhigh',
+    )
+    m = AnthropicModel(model_name, provider=AnthropicProvider(api_key=anthropic_api_key))
+    agent = Agent(m, model_settings=settings)
+
+    result = await agent.run('What is 2+2?')
+    response = message(result.all_messages(), ModelResponse, index=-1)
+    assert response.model_name == model_name
+    request_body = single_request_body(vcr)
+    assert {k: request_body[k] for k in ('model', 'thinking', 'output_config')} == snapshot(
+        {
+            'model': model_name,
+            'thinking': {'type': 'adaptive', 'display': 'summarized'},
+            'output_config': {'effort': 'xhigh'},
+        }
+    )
+    assert any(isinstance(p, TextPart) for p in response.parts)
+
+
+@pytest.mark.parametrize(
+    'model_name', ['claude-opus-5-5', 'claude-opus-5-6', 'claude-sonnet-5-6', 'claude-fable-5', 'claude-fable-5-1']
+)
 async def test_anthropic_thinking_false_uses_lowest_effort_where_thinking_cant_be_turned_off(
     allow_model_requests: None, anthropic_api_key: str, vcr: Cassette, model_name: str
 ):
-    """Claude Opus 5.5 and Fable reject `thinking: {'type': 'disabled'}` and `{'type': 'between_tools'}`, so unified
-    `thinking=False` asks for the least thinking they accept: adaptive thinking at `low` effort.
+    """Claude Opus 5.5, Opus 5.6, Sonnet 5.6, and Fable reject `thinking: {'type': 'disabled'}` and
+    `{'type': 'between_tools'}`, so unified `thinking=False` asks for the least thinking they accept: adaptive
+    thinking at `low` effort.
     """
     m = AnthropicModel(model_name, provider=AnthropicProvider(api_key=anthropic_api_key))
     agent = Agent(m, model_settings={'thinking': False})

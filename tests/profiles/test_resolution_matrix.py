@@ -213,6 +213,9 @@ _CANONICAL_DEFAULTS: dict[str, Any] = {
     'openai_chat_supports_document_input': True,
     # AnthropicModelProfile subclass defaults
     'anthropic_supports_fast_speed': False,
+    'anthropic_max_strict_tools': 20,
+    'anthropic_max_strict_optional_parameters': 24,
+    'anthropic_max_strict_union_parameters': 16,
     'anthropic_supports_adaptive_thinking': False,
     'anthropic_supports_effort': False,
     'anthropic_supports_xhigh_effort': False,
@@ -1171,7 +1174,14 @@ def test_google_gemini_2_5_flash():
                 }
             ),
             'supported_document_media_types': frozenset(
-                {'application/pdf', 'text/csv', 'text/html', 'text/markdown', 'text/plain'}
+                {
+                    'application/pdf',
+                    'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+                    'text/csv',
+                    'text/html',
+                    'text/markdown',
+                    'text/plain',
+                }
             ),
         }
     )
@@ -1206,7 +1216,14 @@ def test_google_gemini_2_5_flash_image():
                 }
             ),
             'supported_document_media_types': frozenset(
-                {'application/pdf', 'text/csv', 'text/html', 'text/markdown', 'text/plain'}
+                {
+                    'application/pdf',
+                    'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+                    'text/csv',
+                    'text/html',
+                    'text/markdown',
+                    'text/plain',
+                }
             ),
         }
     )
@@ -5371,7 +5388,14 @@ def test_otari_gemini():
                 }
             ),
             'supported_document_media_types': frozenset(
-                {'application/pdf', 'text/csv', 'text/html', 'text/markdown', 'text/plain'}
+                {
+                    'application/pdf',
+                    'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+                    'text/csv',
+                    'text/html',
+                    'text/markdown',
+                    'text/plain',
+                }
             ),
             'may_tokenize_special_tokens_in_content': False,
         }

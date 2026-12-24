@@ -58,7 +58,7 @@ A long run accumulates tool outputs, file reads, and reasoning until the history
 | `WarnNearLimits` | zero-LLM | Injects an URGENT/CRITICAL warning as limits approach | The agent should wrap up rather than have its history rewritten |
 | `ReportContextUsage` | zero-LLM | Reports context usage to your application; never edits history | You want a live context gauge in a UI |
 
-`ClampOversizedMessages` clamps the current request as earlier hooks left it, keeping their request-only edits, and the same messages in the persisted run history.
+`ClampOversizedMessages` edits the history in the [`process_history`](../capabilities/custom.md#processing-history) hook, which runs once per request step before any capability's `before_model_request`, so a message a `before_model_request` hook adds for one request only is never clamped into the history. What it returns is both what the model is sent and what the run keeps, so `all_messages()` and durable replay see the history the model saw. A [realtime session](../realtime/capabilities.md#processing-seeded-history) runs the same hook over the history it's seeded with, so it clamps that history once, at the start. Compaction is not redaction: a [`ConversationStore`](conversation-store.md) saves `result.conversation`, which can still hold output that clamping trimmed from the history before the run ended, so don't rely on compaction to delete sensitive tool output from stored transcripts.
 
 ## Searching compacted history
 
@@ -117,6 +117,8 @@ An absolute token count fits one model: at `180_000`, a 1M-context model compact
 The window is the model's [`context_window`](../models/overview.md#inspecting-a-models-profile): its profile's value (including `profile={'context_window': ...}`), else the one [`genai-prices`](https://github.com/pydantic/genai-prices) records. A `FallbackModel` reports the smallest window among its models, since any may answer. `resolve_context_window` is exported. Nothing is cached, and only a window the model or registry states counts as real.
 
 The model consulted is the one the request goes to; if a capability ordered earlier replaces it, the budget follows.
+
+Under durable execution, a model request records the window of the model that served it on its response. `CompactionThreshold`, `TieredCompaction`, `RelevanceCompaction` and `WarnNearLimits` read the window the latest response from that model recorded ahead of the one it reports now, so a replay under another release or pricing data decides as the recorded run did.
 
 ### When the window does not resolve
 
@@ -202,7 +204,7 @@ async def show(ctx, event):
     print(f'{event.fraction:.0%}')
 ```
 
-Each reading carries `used_tokens`, `window_tokens`, `fraction`, and `resolved` (`False` when the window is the fallback, so the percentage is a guess). `used_tokens` follows [the accounting above](#what-counts-toward-the-fraction). It measures before the history is compacted for a request, so a reading taken when compaction runs is the size that triggered it, until the next request. Pass `measure_after_compaction=True` to also measure the history once it's compacted, so a gauge shows the compacted size right away. That reading comes from a `CompactionEndEvent` listener, and a run with an event listener streams every model request, so leave it off for a model that can't stream. `on_usage` still works but is deprecated; move its callback body to a `ContextUsageMeasuredEvent` subscription.
+Each reading carries `used_tokens`, `window_tokens`, `fraction`, and `resolved` (`False` when the window is the fallback, so the percentage is a guess). `used_tokens` follows [the accounting above](#what-counts-toward-the-fraction). It measures before the history is compacted for a request, so a reading taken when compaction runs is the size that triggered it, until the next request. Pass `measure_after_compaction=True` to also measure the history once it's compacted, so a gauge shows the compacted size right away. That reading comes from a `CompactionEndEvent` listener, and a run with an event listener streams every model request, so leave it off for a model that can't stream.
 
 ## Compacting outside a run: `compact_now`
 
@@ -225,7 +227,7 @@ async def compact_command(history: list[ModelMessage]) -> list[ModelMessage]:
     )
 ```
 
-It returns the `history` it was given when nothing was compacted. A `'manual'` compaction runs at any history size, a summary that fails raises, and `TieredCompaction` runs its tiers until one compacts, even when the history already fits its target. The strategy's `compact_messages` [span](#tracing) goes to the tracer of the instrumentation [`Agent.instrument_all()`][pydantic_ai.agent.Agent.instrument_all] set, or to `tracer=` when you pass one. That span records statistics only: the agent `compact_now` compacts on isn't instrumented, so no agent run span exports the history. A summarizer runs as its own agent, which is instrumented as in a run. `tokenizer=` is deprecated and ignored: the span measures with the strategy's own `tokenizer`.
+It returns the `history` it was given when nothing was compacted. A `'manual'` compaction runs at any history size, a summary that fails raises, and `TieredCompaction` runs its tiers until one compacts, even when the history already fits its target. The strategy's `compact_messages` [span](#tracing) goes to the tracer of the instrumentation [`Agent.instrument_all()`][pydantic_ai.agent.Agent.instrument_all] set, or to `tracer=` when you pass one. That span records statistics only: the agent `compact_now` compacts on isn't instrumented, so no agent run span exports the history. A summarizer runs as its own agent, which is instrumented as in a run. The span measures with the strategy's own `tokenizer`.
 
 `SummarizingCompaction` adds the `focus` to its summary prompt, as "Give particular weight to: ...", and `RelevanceCompaction` shows it to its judge with the task and passes it to its summarizer. Strategies that drop or blank content ignore it. It reaches every tier of a `TieredCompaction` and every strategy of a `FallbackCompaction`. A `focus` passed to `compact=`, `ctx.request_compaction()` or `CompactOnRequest`'s tool works the same way.
 
@@ -407,7 +409,7 @@ agent = Agent(
 
 ## `ClearToolResults`: the cheap first tier
 
-Tool outputs usually dominate context, and the agent can re-run a tool to get the data again. `ClearToolResults` replaces the oldest tool *results* with a short placeholder, keeping the newest `keep_pairs` call/return pairs intact and every call paired. A retried return, which asks the model to call again, isn't a result: it is never cleared or counted toward `keep_pairs`, and `DeduplicateFileReads` doesn't let a retried read supersede an earlier one.
+Tool outputs usually dominate context, and the agent can re-run a tool to get the data again. `ClearToolResults` replaces the oldest tool *results* with a short placeholder, keeping the newest `keep_pairs` call/return pairs intact and every call paired. A retried return, which asks the model to call again, isn't a result: it is never cleared or counted toward `keep_pairs`, and `DeduplicateFileReads` doesn't let a retried read supersede an earlier one. A read `DeduplicateFileReads` already blanked as superseded keeps its placeholder, and the other way round: the two strategies don't clear each other's results again, which would rewrite old messages and bust the prompt cache for nothing. A [`PruneToolResults`](#prunetoolresults-let-the-model-drop-a-result-it-just-read) summary or a `RelevanceCompaction` head is still cleared.
 
 Core's framework-typed `search_tools` and `load_capability` returns are left intact (a small token floor): their structured content is re-parsed later, and rewriting it via `dataclasses.replace` would bypass validation and corrupt the part. [`FileSystem`](filesystem.md)'s typed `read_file` results (`ReadFileReturnPart`) are cleared and keep their type, unless their `metadata` is neither `None` nor a `dict`: clearing marks the `metadata`, so a result that can't hold the mark stays uncleared. Clearing a [Code Mode](code-mode.md) `run_code` result also replaces the content of each nested return in its `metadata['tool_returns']` with `[cleared with the enclosing result]`.
 
@@ -422,7 +424,7 @@ agent = Agent(
 )
 ```
 
-`clear_tool_inputs=True` also blanks the cleared calls' arguments, and those calls lose their item ID as a [clamped part](#clampoversizedmessages-surviving-a-runaway-generation) does. A `load_capability` call keeps its argument, which Pydantic AI reads to know which capability is loaded. `exclude_tools` names tools whose results are never cleared; `tools` names the only ones that are, and `keep_pairs` then counts only their pairs, shared across the listed tools, so `tools=['retrieve'], keep_pairs=2` keeps the newest two `retrieve` results whatever ran in between. Setting `tools` with `exclude_tools` raises `UserError`.
+`clear_tool_inputs=True` also blanks the cleared calls' arguments, those of reads `DeduplicateFileReads` blanked included, and those calls lose their item ID as a [clamped part](#clampoversizedmessages-surviving-a-runaway-generation) does. A `load_capability` call keeps its argument, which Pydantic AI reads to know which capability is loaded. `exclude_tools` names tools whose results are never cleared; `tools` names the only ones that are, and `keep_pairs` then counts only their pairs, shared across the listed tools, so `tools=['retrieve'], keep_pairs=2` keeps the newest two `retrieve` results whatever ran in between. Setting `tools` with `exclude_tools` raises `UserError`.
 
 `keep_turns` keeps by user turn instead: the results of the last `keep_turns` completed turns plus the current one, which is never cleared, so `keep_turns=0` clears every earlier turn's. Only the user's own prompt starts a turn, not harness-added prompts (pinned messages, receipts) or a `ToolReturn`'s `content`, and a run resumed without a prompt counts the history's last turn as current. A `keep_pairs` other than its default of 3 alongside it raises `UserError`.
 
@@ -450,7 +452,13 @@ agent = Agent(
 
 The function runs once per result, when it is cleared, and the history stores its output; a clear that `min_clear_tokens` drops calls it again later. It must be deterministic, or a history cleared again on a resumed or replayed run comes out different and the prompt cache misses. A result whose `metadata` is neither `None` nor a `dict` isn't cleared with a function, and an [agent spec](../agent-spec.md) only takes a string.
 
-Each clear also leaves a [`CompactionPart`][pydantic_ai.messages.CompactionPart] right after the standing system prompt saying "N earlier tool results were cleared to save context. Call the tool again if you need its result.", so the model knows results are missing. A later clear takes the latest compaction part's place, keeping an earlier summary's text ahead of the note and adding up the counts. With nothing to clear, or less than `min_clear_tokens` to reclaim, it leaves the request to the next capability.
+Each clear also leaves a [`CompactionPart`][pydantic_ai.messages.CompactionPart] right after the standing system prompt saying "N earlier tool results were cleared to save context. Call the tool again if you need its result.", so the model knows results are missing. A later clear takes the latest compaction part's place, keeping an earlier summary's text ahead of the note and adding up the counts. The note isn't part of the summary: an [incremental](#anchored-incremental-summarization-and-the-cross-model-bridge) summary update is sent the summary without it. With nothing to clear, or less than `min_clear_tokens` to reclaim, it leaves the request to the next capability.
+
+A history held at a [`CompactionThreshold`](../capabilities/compaction.md#compacting-past-a-size-threshold) crosses it again after a few requests, and each time only the results that just fell outside `keep_pairs` are left to clear: clearing them rewrites the prompt cache from the oldest of them on, for a few hundred tokens. `min_clear_fraction` applies to every `'threshold'` request. With `min_clear_fraction=0.25`, clearing must reclaim at least a quarter of the history's estimated tokens. Otherwise `ClearToolResults` declines. If another capability can serve the request, like a summarizer, it gets a turn. Requests with another reason, like a `/compact` command or a context overflow, ignore the fraction.
+
+Past 90% of the serving model's context window, as `CompactionThreshold` measures it, the fraction no longer applies: the next request may overflow, so `ClearToolResults` clears whatever it can. When the window isn't known, the ceiling is 90% of 200,000 tokens, the window `CompactionThreshold` falls back to.
+
+[`Coder`](coder.md) sets `min_clear_fraction=0.25`. Only its own `ClearToolResults` serves its 70% threshold, so a small clear waits until the old results add up to a quarter of the history or the history passes 90% of the window. A summarizer next to `Coder` keeps its own threshold.
 
 ## `DeduplicateFileReads`: drop superseded reads
 
@@ -553,9 +561,9 @@ Explicit tools-off `tool_choice` (`'none'`, `[]`, or `ToolOrOutput(function_tool
 
 The summary is a [`CompactionPart`][pydantic_ai.messages.CompactionPart] in its own `ModelRequest`, right after the standing system prompt, which is the only thing ahead of it: a request-side compaction part is where every model's history starts. The first user message is summarized with the rest, so the summary prompt asks for the user's original request and standing constraints. With [`keep_user_messages=True`](#keeping-user-messages-keep_user_messages), the newest user turns follow the summary verbatim, then any receipt and the kept tail. Passing the removed `preserve_first_user_message` raises a `TypeError`. Provider models receive it as data from the summarization model, in a `<pyai:conversation_summary>` frame followed by a note saying the earlier conversation was compacted and the summary stands in for it (a `FunctionModel` gets the part itself), never as part of the system prompt, since a model wrote it from history that can include tool output. As a compaction part it is a compaction boundary, which would reset [tool discoveries](#tool-search-discoveries-across-compaction) and on-demand capability loads before it, so Pydantic AI [records them again after it](#on-demand-capabilities-across-compaction). [`WarnOnCacheBusts`](warn-on-cache-busts.md) reports its cache drop as `compacted`.
 
-The strategy marks its own summaries, and their write time, in the part's model-invisible `metadata`, so a `CompactionPart` your application wrote is left alone. A history from an older release whose opening request holds summaries as system prompt parts starting `Summary of previous conversation:` keeps them in the standing system prompt, which every request still sends, until a reset drops them; the next summary is written fresh, not as an update of them.
+The strategy marks its own summaries, and their write time, in the part's model-invisible `metadata`, so a `CompactionPart` your application wrote is left alone. A history from an older release holds its summaries as system prompt parts starting `Summary of previous conversation:`, which a model wrote but which went out as the application's own words. Every compaction strategy on this page rewrites them before the first request of a run: the newest becomes today's summary `CompactionPart`, sent as data from the summarization model, in its request after that request's leading system prompts, and the older ones, which it folded in, are left out. The rewrite is stored, so it happens once, and the next summary extends it. That changes the bytes the history opens with, so the prompt cache is written again on that request. An agent with none of these strategies, or with only strategies lowered below `'operator'` (which can't add a `CompactionPart` their compaction didn't write), still sends such a summary as a system prompt; a system prompt your application wrote that happens to open with the same sentence is rewritten too.
 
-`summary_prompt` is the user-turn template and must contain a `{messages}` placeholder and no other replacement field (otherwise it emits a `HarnessDeprecationWarning`, and will raise `ValueError` in a future release). `instructions` sets the internal agent's static instructions, sent in the system prompt; override it when the summarizer endpoint requires a fixed leading instruction.
+`summary_prompt` is the user-turn template and must contain a `{messages}` placeholder and no other replacement field (otherwise it raises `ValueError`). `instructions` sets the internal agent's static instructions, sent in the system prompt; override it when the summarizer endpoint requires a fixed leading instruction.
 
 The default `summary_prompt` asks for fixed section headings. Unless [`keep_user_messages`](#keeping-user-messages-keep_user_messages) or pinning keeps them, the summary is the only place older user instructions survive, so five sections ask for specific things:
 
@@ -636,6 +644,10 @@ agent = Agent(
     capabilities=[CompactionThreshold(fraction=0.85), InContextCompaction(), NativeCompaction()],
 )
 ```
+
+Reach for it when the summary would come from the conversation's own model anyway, and the threshold leaves headroom below the context window, since the record request carries the whole history plus the instruction and the record. In our measurement on a synthetic conversation of about 100,000 tokens, with GPT-6.3 Astra, GPT-6.2 Sol and Claude Opus 5.5, the compaction call cost about a thirteenth of a separate summarizer call with the same model while the cache was warm (almost all of its input was cache reads), and as much as that call with a cold cache. The saving follows the provider's discount on cached input, so it's smaller with a provider that discounts cache reads less, and there's none without prompt caching. The summaries recalled the same planted facts and corrections. That was one conversation per model, and every summary recalled all of them, so it shows no sign of a quality loss rather than proving equivalence.
+
+A [`SummarizingCompaction`](#summarizingcompaction-compress-do-not-discard) is still the better fit when it uses a cheaper model than the conversation's, since a warm cache only helps a call on the conversation's own model, and as the handler after `InContextCompaction` for what it leaves to the next handler, such as a `'context_overflow'`.
 
 The record is a third-person summary and up to `max_quotes` verbatim quotes of at most `max_quote_chars` characters each. The compacted history is the standing system prompt, a request-side [`CompactionPart`][pydantic_ai.messages.CompactionPart], any [pinned](#pinning-content-that-survives-compaction) parts and the turn being answered: nothing else of the earlier history, not even the first user message, which the summary carries. The summary is sent as historical context, not new instructions, and the quotes as data in `<compaction_quote>` tags, with the source the model gave, unverified. A quote copied into the summary isn't taken as one.
 
@@ -804,7 +816,7 @@ To tell the model on every request how much of the run's `UsageLimits` and spend
 
 ## Cache tradeoff
 
-Clearing, deduplicating, clamping, and summarizing rewrite message content, invalidating the provider's prompt cache from the edit onward, so the next request pays a cache write. `ClearToolResults`' `min_clear_tokens` skips a clear that reclaims too little to be worth it. For `ClampOversizedMessages` the bust is unavoidable: the alternative is a failed request.
+Clearing, deduplicating, clamping, and summarizing rewrite message content, invalidating the provider's prompt cache from the edit onward, so the next request pays a cache write. `ClearToolResults`' `min_clear_tokens` skips a clear that reclaims too little to be worth it, and `min_clear_fraction` leaves a threshold's clear that reclaims too small a share of the history to the next compaction capability. For `ClampOversizedMessages` the bust is unavoidable: the alternative is a failed request.
 
 `ResetCompaction` keeps the standing system prompt as it was, so the cached prefix stays valid through it, and rewrites what follows, which after a reset is short. Between resets the history only grows, so each request extends the previous one's prefix. Where `ClearToolResults` rewrites the prefix from the oldest result it clears on every clear, a reset rewrites it once, and the model reads back from the work log only what it still needs.
 
@@ -835,7 +847,7 @@ The span name is always `compact_messages`, with the strategy as an attribute, t
 
 Only `gen_ai.conversation.compacted` comes from the OpenTelemetry GenAI semantic convention; the rest are harness-specific. Token counts use the strategy's `tokenizer`, else the [text estimate](#triggers). Raw message content is not recorded.
 
-`SummarizingCompaction` runs its summarizer as a nested `Agent` named `summarizing_compaction`, so under `Agent.instrument_all()` (or `logfire.instrument_pydantic_ai()`) filter on `agent_name = summarizing_compaction` to track summarization usage and cost separately.
+`SummarizingCompaction` runs its summarizer as a nested `Agent` named `summarizing_compaction`, so filter on `agent_name = summarizing_compaction` to track summarization usage and cost separately. It's traced under the run's own instrumentation and `include_content` setting, whether that comes from `Agent.instrument_all()`, `agent.instrument` or an `Instrumentation` capability, since its prompt is the transcript being summarized. A compaction outside an instrumented run, such as `agent.compact_history()`, traces it under `Agent.instrument_all()`.
 
 `RelevanceCompaction` adds a `select compaction steps` span inside `compact_messages`, recording the step count and how many were judged rather than remembered (`relevance_compaction.steps`, `relevance_compaction.steps_judged`), each tier's steps and tokens (`relevance_compaction.keep.steps`, `relevance_compaction.keep.tokens`, and likewise for `reduce` and `drop`), and one `relevance_compaction.step` event per step with its position, size, both answers, whether it was remembered, and its tier. No message content is recorded. The judge's own runs are not instrumented, because their prompts carry the conversation.
 
@@ -998,8 +1010,6 @@ The recommended default is `TieredCompaction`; the other strategies below work s
 ::: pydantic_ai_harness.compaction.WarnNearLimits
 
 ::: pydantic_ai_harness.compaction.ReportContextUsage
-
-::: pydantic_ai_harness.compaction.ContextUsage
 
 ::: pydantic_ai_harness.compaction.pin
 

@@ -71,6 +71,8 @@ class PrefectDurability(BaseDurabilityCapability[AgentDepsT]):
     _records_wrapper_toolset_leaves = True
     # An event stream handler's task is keyed by its event, a `ModelResponseRejectedEvent` included.
     _times_streamed_responses = True
+    # A task's error is raised in the flow's process, and a failed task isn't cached, so a retried flow runs it again.
+    _delivers_failed_unit_side_effects = True
 
     def __init__(
         self,

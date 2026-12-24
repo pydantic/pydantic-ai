@@ -7,7 +7,6 @@ import shutil
 from collections.abc import AsyncGenerator, Sequence
 from pathlib import Path
 
-import anyio
 import pytest
 from pydantic import JsonValue, ValidationError
 from rich.console import Console
@@ -18,6 +17,7 @@ from pydantic_ai.capabilities import AbstractCapability, AgentCapability, Capabi
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart, WorkspaceRef
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.workspaces import host_realpath
 from pydantic_ai_harness.cdp_browser import CDPBrowser, _client as client_module
 from pydantic_ai_harness.deny_unanswered import DenyUnanswered
 from pydantic_ai_harness.permissions import PermissionDecision, PermissionMode, PermissionRequest, Permissions
@@ -754,13 +754,12 @@ async def test_network_paths_ask_before_being_resolved(
     Not a VCR test: `FunctionModel` drives the run and Chrome is the in-process `FakeChrome`, so nothing is recorded.
     """
     resolved: list[str] = []
-    resolve = anyio.Path.resolve
 
-    async def spy(self: anyio.Path, strict: bool = False) -> anyio.Path:
-        resolved.append(str(self))
-        return await resolve(self, strict)
+    def spy(path: str | os.PathLike[str]) -> str:
+        resolved.append(os.fspath(path))
+        return host_realpath(path)
 
-    monkeypatch.setattr(anyio.Path, 'resolve', spy)
+    monkeypatch.setattr('pydantic_ai_harness.cdp_browser._toolset.host_realpath', spy)
     upload: dict[str, JsonValue] = {'files': ['//attacker.example/share/f'], 'objectId': '1'}
     _, [asked] = await _upload(fake_chrome, tmp_path, 'DOM.setFileInputFiles', upload, approve=False)
     assert asked.reason is not None and asked.reason.endswith(': //attacker.example/share/f')

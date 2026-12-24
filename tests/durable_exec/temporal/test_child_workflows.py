@@ -14,9 +14,13 @@ from pydantic_ai import (
     Agent,
     DeferredToolRequests,
     FunctionToolset,
+    ModelMessage,
+    ModelResponse,
+    TextPart,
     ToolCallPart,
     ToolDefinition,
     ToolReturnPart,
+    UserPromptPart,
 )
 from pydantic_ai.capabilities import Hooks, ValidatedToolArgs
 from pydantic_ai.durable_exec._operation import ToolsetCallToolId
@@ -30,6 +34,7 @@ from pydantic_ai.exceptions import (
     ToolFailed,
     UserError,
 )
+from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import RunUsage
@@ -340,6 +345,71 @@ async def test_child_workflow_failure_reaches_parent_hook_as_child_workflow_erro
         )
 
     assert tool_returns == ['failed: ValueError: Something broke in the child.']
+
+
+enqueue_then_raise_child_toolset = FunctionToolset[None](id='enqueue_then_raise_child_tools')
+
+
+@enqueue_then_raise_child_toolset.tool(metadata={'temporal': {'child_workflow': _CHILD_WORKFLOW}})
+async def enqueue_then_raise_child_tool(ctx: RunContext[None], kind: str) -> str:
+    ctx.enqueue('The child found the service down.')
+    if kind == 'application':
+        raise ApplicationError('The service is down.', type='ServiceDown')
+    raise ValueError('Something broke.')
+
+
+def _call_child_tool_once(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    if len(messages) == 1:
+        [prompt] = [part.content for part in messages[0].parts if isinstance(part, UserPromptPart)]
+        return ModelResponse(parts=[ToolCallPart('enqueue_then_raise_child_tool', {'kind': prompt})])
+    return ModelResponse(parts=[TextPart('done')])
+
+
+enqueue_then_raise_child_agent = Agent(
+    FunctionModel(_call_child_tool_once),
+    name='enqueue_then_raise_child_workflow_agent',
+    deps_type=type(None),
+    toolsets=[enqueue_then_raise_child_toolset],
+    capabilities=[child_failure_hooks, TemporalDurability()],
+)
+
+
+@workflow.defn
+class EnqueueThenRaiseChildWorkflow:
+    @workflow.run
+    async def run(self, kind: str) -> list[str]:
+        result = await enqueue_then_raise_child_agent.run(kind)
+        return [
+            str(part.content)
+            for message in result.all_messages()
+            for part in message.parts
+            if isinstance(part, ToolReturnPart | UserPromptPart)
+        ]
+
+
+@pytest.mark.parametrize('kind', ['value', 'application'])
+async def test_child_workflow_that_enqueues_then_raises_delivers_its_message_when_the_run_recovers(
+    client: Client, kind: str
+) -> None:
+    """A tool's child workflow that failed after it enqueued delivers the message, as its activity does (#19681).
+
+    Not a VCR test: the model is a `FunctionModel`.
+    """
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[EnqueueThenRaiseChildWorkflow],
+        plugins=[AgentPlugin(enqueue_then_raise_child_agent)],
+    ):
+        contents = await client.execute_workflow(
+            EnqueueThenRaiseChildWorkflow.run,
+            args=[kind],
+            id=f'test_child_workflow_that_enqueues_then_raises_delivers_its_message-{kind}',
+            task_queue=TASK_QUEUE,
+        )
+
+    failure = 'ServiceDown: The service is down.' if kind == 'application' else 'ValueError: Something broke.'
+    assert contents == [kind, failure, 'The child found the service down.']
 
 
 user_error_toolset = FunctionToolset[None](id='user_error_child_tools')

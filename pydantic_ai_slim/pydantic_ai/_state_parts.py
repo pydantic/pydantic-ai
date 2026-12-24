@@ -311,11 +311,15 @@ def default_change(previous: StatePart, content: str | StructuredContent) -> str
     return '\n'.join(difflib.unified_diff(before_lines, after_lines, 'before', 'after', lineterm='', n=2))
 
 
-def change_format(part: StatePart) -> ChangeFormat | None:
-    """The format of `part`'s stored change: a unified diff starts with its `--- before` header, a JSON Patch with `[`."""
-    if part.change is None:
-        return None
-    if type(part).render_change is not StatePart.render_change:
+def change_format(previous: StatePart, part: StatePart) -> ChangeFormat:
+    """The format of `part`'s change from `previous`: a unified diff starts with `--- before`, a JSON Patch with `[`.
+
+    A `render_change` override's change is `'custom'`, unless it's the default change, as `super().render_change()`
+    returns: then it's labelled as the diff or JSON Patch it is.
+    """
+    assert part.change is not None
+    overridden = type(part).render_change is not StatePart.render_change
+    if overridden and part.change != default_change(previous, part.content):
         return 'custom'
     return 'diff' if part.change.startswith('--- before') else 'json-patch'
 
@@ -415,7 +419,7 @@ def _statement(previous: _state.Statement | None, fold: StateFold, wanted: State
     if change is None:
         return replace(wanted, base_hash=None, change=None)
     candidate = replace(wanted, base_hash=previous.hash, change=change)
-    shown = _RenderedStatePart.of(candidate, form=change_format(candidate) or 'diff')
+    shown = _RenderedStatePart.of(candidate, form=change_format(prior, candidate))
     if _rendered_length(shown) < _rendered_length(wanted):
         if (key := _change_key(prior, candidate, change)) is not None:
             _remember_change(key, True)
@@ -964,9 +968,13 @@ def drop_rewritten_state(
     messages = _revive_unknown_state(messages)
     if not has_state_parts(messages):
         return messages
-    statements = _statement_parts(messages if history is None else history)
-    last, ended = _latest(statements)
-    rewritten = {part.record_id for part in statements if _rewritten(part, last, ended)}
+    records: dict[int, StatementRecord] = {}
+    rewritten = rewritten_record_ids(
+        [
+            records.setdefault(id(part), StatementRecord.of(part))
+            for part in _statement_parts(messages if history is None else history)
+        ]
+    )
     return [
         replace(message, parts=[part for part in message.parts if not _is_statement(part, rewritten)])
         if isinstance(message, ModelRequest)
@@ -1038,6 +1046,55 @@ def _revive_unknown_state(messages: list[ModelMessage]) -> list[ModelMessage]:
     ]
 
 
+@dataclass(frozen=True, eq=False)
+class StatementRecord:
+    """What deciding which statements `drop_rewritten_state` leaves out needs of one statement, without its content.
+
+    Compared by identity, as the statements themselves are: two copies of one statement in a history count as two.
+    """
+
+    key: StateKey
+    on_change: Literal['append', 'rewrite']
+    withdrawn: bool
+    record_id: str
+
+    @classmethod
+    def of(cls, part: StatePart) -> StatementRecord:
+        return cls(key=state_key(part), on_change=part.on_change, withdrawn=part.withdrawn, record_id=part.record_id)
+
+
+def statement_record(part: ModelRequestPart) -> StatementRecord | None:
+    """The record of `part` if it's a statement, of a `StatePart` kind this process imported or not."""
+    revived = _revived(part)
+    return StatementRecord.of(revived) if isinstance(revived, StatePart) else None
+
+
+def rewritten_record_ids(statements: Sequence[StatementRecord]) -> set[str]:
+    """The `record_id`s of the statements in `statements`, in history order, that `drop_rewritten_state` leaves out.
+
+    Those of an `on_change='rewrite'` key that a later statement replaces, and its withdrawals. A rewrite statement
+    replaces everything its key was stated before it, whatever those statements' `on_change`.
+    """
+    last: dict[StateKey, StatementRecord] = {}
+    earlier: dict[StateKey, list[StatementRecord]] = {}
+    ended: set[StatementRecord] = set()
+    for statement in statements:
+        if statement.on_change == 'rewrite':
+            ended.update(earlier.pop(statement.key, ()))
+        earlier.setdefault(statement.key, []).append(statement)
+        last[statement.key] = statement
+    return {statement.record_id for statement in statements if _rewritten(statement, last[statement.key], ended)}
+
+
+def _rewritten(statement: StatementRecord, latest: StatementRecord, ended: set[StatementRecord]) -> bool:
+    """Whether `statement` is one of a rewrite key that isn't sent: one a later statement replaces, or a withdrawal."""
+    if statement in ended:
+        return True
+    if statement.on_change != 'rewrite' and latest.on_change != 'rewrite':
+        return False
+    return statement is not latest or statement.withdrawn
+
+
 def _latest(parts: Iterable[StatePart]) -> tuple[dict[StateKey, StatePart], set[int]]:
     """The latest statement of each key in `parts`, and the ids of those a later `on_change='rewrite'` one ended.
 
@@ -1055,16 +1112,6 @@ def _latest(parts: Iterable[StatePart]) -> tuple[dict[StateKey, StatePart], set[
     return last, ended
 
 
-def _rewritten(part: StatePart, last: dict[StateKey, StatePart], ended: set[int]) -> bool:
-    """Whether `part` is a statement of a rewrite key that isn't sent: one a later statement replaces, or a withdrawal."""
-    if id(part) in ended:
-        return True
-    latest = last[state_key(part)]
-    if part.on_change != 'rewrite' and latest.on_change != 'rewrite':
-        return False
-    return part is not latest or part.withdrawn
-
-
 def _projected(part: StatePart, last: dict[StateKey, StatePart], ended: set[int], fold: StateFold) -> StatePart | None:
     """What `part` is sent as after the statements `fold` holds, or `None` to leave it out."""
     if id(part) in ended:
@@ -1078,16 +1125,15 @@ def _projected(part: StatePart, last: dict[StateKey, StatePart], ended: set[int]
     previous = fold.apply(part)
     if part.withdrawn:
         return _RenderedStatePart.of(part, form='full') if previous is not None and previous.text is not None else None
-    form = change_format(part)
     # The stored change is bound to both ends: the earlier statement it was computed against (`base_hash`) and the
     # value it leads to. A hook that replaced `content`, such as a redaction, leaves a change that no longer describes it.
     if (
-        form is not None
+        part.change is not None
         and previous is not None
         and previous.hash == part.base_hash
         and previous.authority == effective_authority(part)
     ):
         assert prior is not None  # the fold holds a statement's part with its text
         if _stored_change_holds(prior, part):
-            return _RenderedStatePart.of(part, form=form)
+            return _RenderedStatePart.of(part, form=change_format(prior, part))
     return _RenderedStatePart.of(part, form='full')

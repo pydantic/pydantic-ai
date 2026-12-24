@@ -6,7 +6,7 @@ everything it does, in detail. For an overview with screenshots, start with the
 
 - [Quick reference](#quick-reference): [commands](#commands), [command-line options](#command-line-options), [settings](#settings), [environment variables](#environment-variables-at-a-glance), [files](#files)
 - [Getting started](#getting-started): [Start chatting](#start-chatting), [File access and safety](#file-access-and-safety), [Startup](#startup), [Updating](#updating), [Environment variables](#environment-variables), [Settings and commands](#settings-and-commands), [Project settings](#project-settings)
-- [Models and accounts](#models-and-accounts): [Models and their settings](#models-and-their-settings), [Codex authentication](#codex-authentication), [GitHub Copilot subscriptions](#github-copilot-subscriptions), [OpenAI- and Anthropic-compatible servers](#openai--and-anthropic-compatible-servers), [openrouter connection](#openrouter-connection), [Saved API keys](#saved-api-keys), [Usage and cost](#usage-and-cost)
+- [Models and accounts](#models-and-accounts): [Models and their settings](#models-and-their-settings), [Codex authentication](#codex-authentication), [GitHub Copilot subscriptions](#github-copilot-subscriptions), [Claude Code subscriptions](#claude-code-subscriptions), [OpenAI- and Anthropic-compatible servers](#openai--and-anthropic-compatible-servers), [openrouter connection](#openrouter-connection), [Saved API keys](#saved-api-keys), [Usage and cost](#usage-and-cost)
 - [The prompt](#the-prompt): [Prompt area](#prompt-area), [Pasting images](#pasting-images), [Input history](#input-history), [Word deletion](#word-deletion), [Undo and redo](#undo-and-redo), [Option keys on macOS](#option-keys-on-macos), [Interrupting a turn](#interrupting-a-turn), [Rewinding a conversation](#rewinding-a-conversation), [Shell commands with !](#shell-commands-with-)
 - [Output](#output): [How tool calls look](#how-tool-calls-look), [Streaming](#streaming), [Code highlighting](#code-highlighting), [Grep previews](#grep-previews), [Shell preview limit](#shell-preview-limit), [Tool details](#tool-details), [Status line](#status-line), [Themes](#themes), [Spinners](#spinners)
 - [The agent](#the-agent): [Your instructions: /system-prompt](#your-instructions-system-prompt), [Code mode and speculative execution](#code-mode-and-speculative-execution), [Questions from the model](#questions-from-the-model), [Compacting the conversation](#compacting-the-conversation), [Task delegation](#task-delegation), [Ask Pax about itself](#ask-pax-about-itself)
@@ -29,7 +29,7 @@ everything it does, in detail. For an overview with screenshots, start with the
 | `/model chains` | Open the `/model` picker on its fallback chains (alias `/chain`) |
 | `/effort [VALUE\|reset]` | View or set the active model's reasoning effort |
 | `/fast [on\|off\|ultrafast]` | Codex speed (ultrafast by default where offered), shown only for `openai-codex:` models |
-| `/login [NAME[@PROFILE]]` | Sign in: `openai-codex`, `github-copilot`, or one a plugin adds; `@PROFILE` adds another account |
+| `/login [NAME[@PROFILE]]` | Sign in: `openai-codex`, `github-copilot`, `claude-agent`, or one a plugin adds; `@PROFILE` adds another account |
 | `/accounts` | Add, rename, reorder, and sign out of accounts |
 | `/keys` | Manage saved API keys |
 | `/input [test\|reset]` | Keyboard setup, safe key testing, send/steer/newline/question/queue bindings and question routing |
@@ -51,6 +51,7 @@ everything it does, in detail. For an overview with screenshots, start with the
 | `/memory` | Show where this project's memory is kept (from the built-in `memory` plugin, off until enabled) |
 | `/usage` | Tokens and cost per turn and auxiliary source |
 | `/cost` | Total retained-history and auxiliary cost and tokens |
+| `/copy [N]` | Copy the last response's Markdown to the clipboard, or the `N`th-latest |
 | `/resume [ID\|claude\|codex]` | Browse or restore a saved session, or import one from Claude Code or Codex |
 | `/clear` | Start a new session on a clear screen (alias `/new`) |
 | `/fork [[@MODEL] PROMPT]` | No arguments opens a picker to fork this session from a chosen turn into a new saved session; with a prompt, runs a copy in the background; `/fork cancel N` stops one |
@@ -147,7 +148,7 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 | `sessions.naming` | `true` | Name saved sessions in the background using a model, at extra cost. By default only sessions held with the current model are named; once saved, even as true, every session from any workspace is. |
 | `sessions.naming_model` | `null` | Naming model override; null uses the current model. |
 | `sessions.import_external` | `true` | List Claude Code and Codex sessions in the /resume browser next to saved ones. Off, /resume claude and /resume codex still import them. |
-| `sessions.accept_messages` | `true` | User-only: let other local processes, such as `pax sessions send` or another agent, message your live sessions. Their messages reach the model as a named peer's words, never as yours. |
+| `sessions.accept_messages` | `true` | User-only: let other local processes, such as `pax sessions send` or another agent, and the web UI's orchestrator message your live sessions. Their messages reach the model as a named peer's words, never as yours. |
 | `run.decision_model` | `null` | Decision model, such as system-one:nimble or typesafe:jev-latest, that judges smart_search and relevance compaction and answers the system_one tool; null turns them off. Its /model settings set its base_url and api_key. Applies at next start or /reload. See [A decision model](#a-decision-model). |
 | `updates.channel` | `stable` | Where /update looks: stable PyPI releases, or main for the newest Pax commit on main. |
 | `repo_context.walk_up_roots` | `["~"]` | User-only JSON list of inclusive stops for instruction autoload when the plugin's `walk_up` is on; the nearest one containing the workspace applies, and with none the walk stops at the repository root. |
@@ -178,7 +179,7 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 | `GITHUB_COPILOT_API_KEY`, `GITHUB_COPILOT_API_TOKEN`, `COPILOT_GITHUB_TOKEN` | A Copilot token when you have not run `/login github-copilot` |
 | `GITHUB_COPILOT_CLIENT_ID` | Your own OAuth app for Copilot sign-in |
 | `GITHUB_COPILOT_INTEGRATION_ID` | The `Copilot-Integration-Id` Copilot requests carry, `vscode-chat` by default; see [Integration id](../../../docs/models/github-copilot.md#integration-id) |
-| `CLAUDE_CONFIG_DIR`, `CODEX_HOME` | Where Claude Code and Codex sessions are read from for `/resume` |
+| `CLAUDE_CONFIG_DIR`, `CODEX_HOME` | Where Claude Code and Codex sessions are read from for `/resume`. `/login claude-agent` without a profile uses `CLAUDE_CONFIG_DIR` too |
 | `PYTHONWARNINGS` | `default` enables library warnings, which Pax hides by default (written to `pax.log` during interactive sessions, or stderr in `-p`) |
 
 ### Files
@@ -314,24 +315,28 @@ then adds harness [`ReportStaleFiles`](../../../docs/harness/report-stale-files.
 records each file the agent reads or writes with `read_file`, `write_file`, or
 `edit_file`, also when it calls them from code mode's `run_code`. Before each model
 request it checks those files again, and when one changed or was deleted since,
-it tells the model before that request:
+it tells the model with that request, after a line saying the files it read or wrote
+are out of date and a changed one should be read again:
 
 ```text
-These files changed in the workspace after you last read or wrote them, so what you saw of them is out of date. Read them again before relying on them or editing them:
+Changed:
 - `src/config.py`
 ```
 
-A changed file is named on every request until the agent reads it again; a deleted
-one is named once. Nothing is added while no recorded file changed. The notice is
-sent with its own request only, at its end, so the history before it stays in the
-prompt cache. Files the agent read with `shell`, or with `pathlib` inside `run_code`,
+The model is told when the set of stale files changes, not on every request. A
+changed or deleted file stays in the set until the agent reads or writes it again,
+and once none is left, the model is told the earlier notice no longer applies. The
+notice stays in the history, so it doesn't move the prompt cache, and it's sent
+again after a compaction. Files the agent read with `shell`, or with `pathlib` inside `run_code`,
 are not recorded. In a [sandbox](#sandboxes-workspace), the files checked are the
 sandbox's, and each check reads every recorded file there, a few round trips per
-file. In an untrusted local folder, the notice reaches the model as the folder's data,
+file. In an untrusted local folder, the file names reach the model as the folder's data,
 not as your instructions; a `/workspace` conversation does not take the folder trust
 decision yet (see [Folder trust](#folder-trust)), so notices there carry operator
 authority. Records are kept in memory while Pax runs, so restarting
-Pax or reloading `coder` starts without them. The setting is tagged
+Pax or reloading `coder` starts without them; files the session's history already
+states as stale stay stated until the agent reads or writes them again, as long as
+the session is in the same workspace. The setting is tagged
 `coder-report-stale-files`, so an older Pax build ignores a saved value.
 
 ### Folder trust
@@ -483,8 +488,9 @@ Python or set `PYTHONWARNINGS=default` to record them in `pax.log` during
 interactive sessions (or print them to stderr in `-p`). Log messages from Logfire and
 OpenTelemetry, such as export retries and timeouts, never print to the terminal
 either; logging handlers that a plugin configures still receive them.
-`/login` offers both Codex and GitHub Copilot without loading their integrations for
-completion. Copilot requests use your saved login through the lazy provider resolver.
+`/login` offers Codex, GitHub Copilot, and Claude Code without loading their
+integrations for completion. Copilot requests use your saved login through the lazy
+provider resolver.
 
 Once plugins have loaded, the terminal prints one line for each loaded plugin Pax
 doesn't ship, naming the tools it gives the model, such as
@@ -845,8 +851,13 @@ for `-p`).
 The project's `instructions` are still sent while they wait, but as the
 repository's text rather than as your own: framed on the user channel, with a
 note from Pax that they come from `.pax/settings.json` and are not approved,
-never in the system prompt where your own `run.instructions` go. Once approved, they take the place of
-your own instructions, as before.
+never in the system prompt where your own `run.instructions` go. They are sent
+as conversation state, keyed by the file's path: in full the first time, then
+only when the text the conversation holds differs from the file's, so a file you
+edited between sessions is sent as a diff when that is shorter, and in full
+again after a compaction. Once approved, they take the place of your own
+instructions, as before, and the conversation is told the unapproved copy no
+longer applies; the same happens when the file stops setting `instructions`.
 
 For instruction-loading settings, see [Repository instructions](#repository-instructions).
 
@@ -969,7 +980,7 @@ repository symlinks can select any readable file beneath it. See
 for symlink loading, scope, and backend requirements.
 
 Interactive commands: `/login`, `/set` (alias `/settings`), `/system-prompt`, `/theme`, `/model`, `/model add`, `/model decision`, `/model settings`, `/model chains`, `/help`, `/clear` (alias `/new`), `/resume`, `/diffs`, `/tasks`, `/exit`, `/config`,
-`/plugins`, `/reload`, `/update`, `/usage`, `/cost`, `/fork`, `/forks`, `/compact` and `/auto-compact` from the built-in `compaction` plugin, and `/refine` and `/reflect` from the built-in `refinement` plugin.
+`/plugins`, `/reload`, `/update`, `/usage`, `/cost`, `/copy`, `/fork`, `/forks`, `/compact` and `/auto-compact` from the built-in `compaction` plugin, and `/refine` and `/reflect` from the built-in `refinement` plugin.
 Tab completion suggests commands, settings, boolean values, plugin identifiers,
 and paths after `@`. Suggestions match any substring, case-sensitively. While
 you type a command name, the best match comes first and is highlighted without
@@ -1150,6 +1161,16 @@ OpenRouter, Nova on Bedrock, OpenRouter's Gemini routes, and OpenAI's GPT-5.6 an
 that cache implicitly or not at all ignore it. Set it to `false` to turn caching off for a model, or
 to `1h` to keep the cache longer. Saved `anthropic_cache*` settings still apply and take precedence
 over it. These are CLI defaults only; plain Pydantic AI agents are unchanged.
+
+GPT-6.3 Astra on `openai:` and `openai-responses:` has a **Persistent Reasoning** row
+(`openai_persistent_reasoning`), on by default: each turn may reason for up to 24 hours
+([persistent reasoning](https://developers.openai.com/api/docs/guides/persistent-reasoning)). It replaces
+the reasoning effort, so Pax sends no default effort while it is on. A saved effort turns it off, and a
+`+EFFORT` word replaces it for that turn. The default applies wherever Pax runs the model: the terminal,
+headless `pax -p`, `pax acp` and `open_stock_agent`. Only the terminal's first turn with it on says so, once.
+An `open_stock_agent` caller turns it off by passing `openai_reasoning_effort`, or
+`openai_reasoning_deadline=None`, in its run's `model_settings`; a supplied agent's own `thinking` or effort
+also wins. Codex and Chat Completions routes don't offer it.
 
 Every model has a **Context Window** row (`context_window`): the tokens it reads per request. Unset, Pax
 uses the window the model's profile or the genai-prices catalog gives, if any. Set, it replaces that window
@@ -1355,7 +1376,7 @@ The plain model's `api_key` also applies to its `@default` account, which uses t
 environment's key or default connection; a profile such as `openai@work` keeps its own sign-in unless its
 own model sets `api_key`. When `accounts.pool` runs a plain model on every signed-in
 account, each keeps its own key, so its `api_key` reaches only the `@default` account,
-if that is one of them. GitHub Copilot, Codex, chains, `@*` pools,
+if that is one of them. GitHub Copilot, Codex, Claude Code, chains, `@*` pools,
 and plugin models take their keys elsewhere and have no API Key row. Pax versions
 before this setting ignore it and use the environment's key, sending it to any saved
 `base_url`, so don't downgrade while a model relies on both.
@@ -1514,6 +1535,35 @@ It does not read `GH_TOKEN`, `GITHUB_TOKEN`, or another application's token file
 Core owns inference and its telemetry; Pax adds no login-specific spans.
 `/login` without a name asks which sign-in to run.
 
+### Claude Code subscriptions
+
+Run `/login claude-agent` to start `claude auth login` on your machine. The first
+time, Pax uses the login your own Claude Code already has, if any; run it again to
+switch accounts. Pax uses the Claude Code executable bundled with
+`pydantic-ai-slim[claude-agent]` if available, otherwise the `claude` installed for
+you. On POSIX, Pax looks for it only in absolute `PATH` directories, skipping entries
+such as `.`, and then in Claude Code's usual install locations. Pax shows the link
+Claude Code prints. If the browser cannot reach this
+machine, Pax passes the code you paste back to that process. Claude Code stores the
+login, not Pax. The `claude-agent:` models use that login through Pydantic AI's
+Claude Agent provider.
+
+Use your own account: requests count against your plan's limits. Anthropic's
+[legal and compliance page](https://code.claude.com/docs/en/legal-and-compliance)
+doesn't let developers offer Claude subscription login in their products, and Pax
+claims no exception to it. Pydantic AI's Claude Agent provider is
+[for your own use only](https://pydantic.dev/docs/ai/models/claude-agent/): in
+products you ship to others, use `anthropic:` with an API key.
+
+Login adds Claude's models to `/model` (`claude-agent@PROFILE:MODEL` for a
+profile). Each profile signs in to its own Claude Code configuration directory,
+under Pax's `claude-agent/PROFILE` folder, passed to Claude Code as
+`CLAUDE_CONFIG_DIR`. `/login claude-agent` installs the Claude Agent SDK, with its
+bundled Claude Code (about 170 MB), into a folder of Pax's own under its state
+directory when it is missing, which `/update` keeps: Pax does not ship it.
+`claude-agent:` models need that SDK too. If no model is chosen yet, login selects the
+newest Fable or Opus one.
+
 #### Several accounts and fallback chains
 
 `/accounts` lists every account you are signed in to, grouped by provider.
@@ -1524,8 +1574,8 @@ Logins you already had show up on their own.
   connection, or API key).
 - **Enter** on an account signs in to it again, for example after it expired.
 - **r** gives an account a name to show, such as your email.
-- **d** signs out, after asking. For a plugin's account, it only leaves the list;
-  the plugin keeps its own sign-in.
+- **d** signs out, after asking. A plugin's account and the default `claude-agent`
+  one only leave the list: the plugin, or your own Claude Code, keeps the sign-in.
 - **[** and **]** reorder accounts. The order is the order `@*` tries them in,
   and a model without an account when `accounts.pool` is on.
 
@@ -1538,7 +1588,7 @@ answer; the right-hand panel says why.
 
 In the web UI, `/accounts` and `/login` open the Settings window's **Keys & accounts**
 section, beside the saved `/keys`, with the same steps behind each account's button. There,
-ChatGPT/Codex and GitHub Copilot sign in behind a waiting screen showing the link or code, an
+ChatGPT/Codex, GitHub Copilot and Claude Code sign in behind a waiting screen showing the link or code, an
 API-key account saves its key in `/keys` (as `PROVIDER_PROFILE` unless you pick a saved one),
 and connections and plugins' sign-ins are run as `/login NAME` in the terminal. Usage shows
 only in the terminal. `/login NAME` typed in the page opens in the terminal that runs Pax;
@@ -1554,7 +1604,7 @@ in to another account adds it to the rotation, with nothing else to change. If
 every account fails, Pax lists why each one did. An account a plugin signs in to
 that needs signing in again is left out until you do, so it doesn't stop the others.
 
-A model that names no account, such as `claude-code:claude-opus-5-5`, runs on the
+A model that names no account, such as `claude-agent:claude-opus-5-5`, runs on the
 default account. `/set accounts.pool true` makes it work like `@*` instead: once its
 provider has two or more signed-in accounts, it runs on all of them in `/accounts`
 order. With one, it runs on that one. `PROVIDER@default:MODEL` runs the default
@@ -1569,18 +1619,19 @@ Under the menus, an account other than the default is a profile, written
 /login openrouter@team           # an OpenRouter browser sign-in or key
 /login openai-compatible@lab     # another OpenAI-compatible server
 /login openai@work               # any provider that takes an API key: a /keys entry or a typed key
+/login claude-agent@work         # a second Claude Code login, in its own configuration directory
 /model openai-codex@work:gpt-6-astra
 /model openai-codex@*:gpt-6-astra  # every signed-in Codex account, in /accounts order
 /model openai-codex@default:gpt-6-astra  # the default account alone
 ```
 
 The default account is the one without `@PROFILE`. For Codex, Copilot,
-OpenRouter, and compatible servers that is the existing login. Providers such as
+Claude Code, OpenRouter, and compatible servers that is the existing login. Providers such as
 `openai` and `anthropic` still read their usual environment variables by default;
 a profile uses the key saved at `/login`. Anything else a provider needs, such as an
 Azure endpoint or an Ollama URL, still comes from the environment, and `/login`
 refuses to save the key until it is set. Plugins can support profiles too, such
-as `/login claude@work` for a plugin's `claude-code` models. A profile name is 1
+as `/login my-service@work` for a plugin's `my-service` models. A profile name is 1
 to 32 lowercase letters, digits, hyphens, or underscores; `default` names the
 account without a profile, and `/login NAME@default` signs in to it. Each profile's
 credentials are stored separately, the same way as the default login.
@@ -1647,10 +1698,10 @@ machine, set `accounts.list` and `models.chains`, with `/set` or in [project set
 
 ### Long subscription retry waits
 
-With a `claude-code:` model, when Claude asks Pax to wait more than a minute before
-retrying (usually because your subscription limit was reached), Pax shows the error
-at once instead of waiting silently. The error says about how long Claude asked you
-to wait. Try again later, or pick another model or a chain with `/model`.
+With a `claude-agent:` model, when your subscription limit is reached, Pax shows Claude
+Code's error at once instead of waiting silently for the limit to reset. With a plugin's
+`claude-code:` model, it does so when Claude asks it to wait more than a minute, and says
+about how long. Try again later, or pick another model or a chain with `/model`.
 
 For response-header details, see the [plugin contract](writing-plugins.md#run-models-under-your-own-prefix-get_model_providers).
 
@@ -1924,6 +1975,12 @@ Locally Pax copies with `pbcopy` on macOS, PowerShell on Windows, and `wl-copy`,
 `xclip`, or `xsel` on Linux. Over SSH, or without one of those, it asks the
 terminal to copy with OSC 52, which some terminals need enabling first (iTerm2:
 *Applications in terminal may access clipboard*; tmux: `set-clipboard on`).
+`/copy` copies the last response the same way, as its Markdown source rather than
+the rendered text, without thinking or tool calls, and with control characters and bidi overrides
+escaped as `\xNN` or `\uNNNN` text; `/copy 2` copies the one before it.
+It works while a turn runs, copying from the turns before it. In the web UI it
+copies on the machine Pax runs on; with no clipboard command there and no
+terminal to ask over OSC 52, as on a server, it says it couldn't copy.
 Holding Shift (Option in iTerm2) still uses the terminal's own selection in most
 terminals. On exit, Pax prints the retained
 transcript into native terminal scrollback, without output cleared by Ctrl+L. Typing updates the draft row; a
@@ -1963,8 +2020,10 @@ request already sent. Older queued entries keep their after-turn timing: Enter n
 opens a menu or waits for them. The line below the draft shows checkpoint status without
 replacing the model footer. **Steering at next checkpoint** counts accepted messages still
 waiting for the next model request. **Steering delivered** counts those the turn's run included in its history,
-which is not an acknowledgement from the provider; it clears after 5 seconds, or when the turn ends. If the run stops first, **Not delivered** tells
-you to recall and retry. A draft the run does not take, because it has already ended
+which is not an acknowledgement from the provider; it clears after 5 seconds, or when the turn ends. If the run stops first,
+**Steering held for your next prompt** counts the messages it never read: your next prompt sends them first, in
+order, with their images. Clearing, forking or resuming the conversation first drops them with a
+`Steering not delivered` notice, and closing the session lists them as dropped input. A draft the run does not take, because it has already ended
 while the turn finishes or is not accepting steering, is queued once after any older
 entries to run when the turn ends, and the footer says why (`Run was ending; queued to
 run after it.` or `Run not accepting steering; queued after this turn.`) until the turn
@@ -2928,9 +2987,11 @@ function inside one harness `CodeMode` `run_code` tool, `shell` included. Other
 tools that run a program passed as a string, such as a workflow plugin, stay
 native as `CodeMode` keeps them by default.
 
-`run_code` is a persistent Python sandbox with isolated environment variables,
-the host clock (through `datetime`), and no network. The model writes one snippet that calls many tools, and Pax runs it while the model
-is still writing.
+By default, `run_code` runs in [Monty](https://github.com/pydantic/monty), a sandboxed Python interpreter that keeps
+its state between calls, with isolated environment variables, the host clock (through `datetime`), and no network.
+Its `pathlib` can also reach a local workspace folder, within the limits described below. The tools a snippet calls,
+`shell` included, run where they would outside code mode and follow `/permissions`. The model writes one snippet that
+calls many tools, and Pax runs it while the model is still writing.
 
 To run `run_code` in a persistent local IPython kernel instead of Monty, install
 Pax with the `ipython` extra (`uv tool install 'pydantic-ai-pax[ipython]'`),
@@ -3123,7 +3184,8 @@ text and the remembered question preference never approve a tool. A custom text 
 same tool on the same command, the same file, or, for a tool that is not read-only, the same arguments, without asking for the rest of the conversation, and **Deny** tells
 the model the call did not run, with the reason you type, if any. The web UI's orchestrator reports a workspace
 session's approvals, of tool calls and plans, to you as waiting for your answer, and its `session_answer` returns
-a message saying only you can give them. The web UI shows the mode as a chip by the
+a message saying only you can give them. The session's model reads the orchestrator's answers to its other
+questions as the orchestrator's, never as yours. The web UI shows the mode as a chip by the
 prompt box and changes it there too. A change applies from the next tool call, also during a turn, except
 that code mode's sandbox keeps the folder as the turn mounted it until the next prompt.
 
@@ -3158,7 +3220,7 @@ per run rather than bound to the agent. The model is told to do the work itself 
 Outside `full`, a change to Pax's own settings or the web orchestrator's state always asks, and only you can approve it, one call at a time
 (the question offers no **Approve for this session**): a file write to your
 [Pax folder](#files) (its settings database, credential files, and `plugins/`), to the database and `plugins/`
-folder `--database` names, to the files Pax keeps beside that database (`sessions.db`, `plan.db`, `sessions.repl/`, `work-logs/`, `input-history`, `telemetry.log`, `asyncio.log` and `pax.log`, the last three with their rotated copies), to any `.pax/` or `.clai/` folder, to the web orchestrator's chat file `orchestrator.json`, its workspace registry, or the `hooks/` folder pinned hooks run from, under your state folder (`$XDG_STATE_HOME/pydantic-ai-pax/`), to `~/.gitconfig` or `$XDG_CONFIG_HOME/git/config`, or to a
+folder `--database` names, to the files Pax keeps beside that database (`sessions.db`, `plan.db`, `sessions.repl/`, `work-logs/`, `input-history`, `telemetry.log`, `asyncio.log` and `pax.log`, the last three with their rotated copies), to any `.pax/` or `.clai/` folder, to the web orchestrator's chat file `orchestrator.json`, its workspace registry, the `hooks/` folder pinned hooks run from, or the `claude-agent/` folder the Claude Agent SDK is installed in, under your state folder (`$XDG_STATE_HOME/pydantic-ai-pax/`), to `~/.gitconfig` or `$XDG_CONFIG_HOME/git/config`, or to a
 repository's `.git/hooks/`, `.git/config` or worktree `config.worktree`, or a submodule's `config`, `config.worktree` or `hooks/` under `.git/modules/` or `.git/worktrees/*/modules/` (where `core.hooksPath` can move the hooks); a shell command
 that names one of these in an argument or redirection, unless it only reads them with a program such as `cat` or
 `grep`; `pax config set` or `reset`, `pax --login`, `pax plugins add`, `enable`, `disable`, or `remove`, `pax sessions send`, which can start a turn in another session, `pax sessions prune`, and `pax sessions compact`; and `git config`,
@@ -3316,7 +3378,10 @@ It uses harness's `FallbackCompaction` with
 (the `reset` strategy works differently: [below](#resetting-the-conversation)).
 It protects the most recent 50,000 tokens (`protected_tokens`) from summarising and
 truncation, counted as the provider reported them, thinking included. `coder`'s own tool-result clearing is separate: above 70% of the window it
-empties tool results older than its last three tool calls; past the `compaction` threshold the `compaction` chain (native compaction first, where the model has it), listed
+empties tool results older than its last three tool calls once that frees at least a quarter of the
+history, or the history passes 90% of the window. If there's too little to clear, `coder` waits.
+It doesn't trigger a summary before the threshold you set with `/auto-compact`.
+Past the `compaction` threshold the `compaction` chain (native compaction first, where the model has it), listed
 before `coder`, answers first, and clearing runs there only where the chain declines. `ModelAPIError`,
 `FallbackExceptionGroup`, and `UsageLimitExceeded` during summarisation fall
 back to truncation; other exceptions propagate. The summary request is billed
@@ -3398,7 +3463,7 @@ You can also redeclare the plugin with your own settings;
 | `threshold_tokens` | unset | tokens above which the fallback chain runs, in place of `threshold` |
 | `protected_tokens` | `50000` | tokens of the most recent messages never compacted; `reset` keeps the last two messages instead |
 | `context_window` | unset | overrides the catalog when it is wrong or silent for your model |
-| `summarization_model` | unset | a cheaper model to write the summary; unset uses the one in use |
+| `summarization_model` | unset | a cheaper model to write the summary; unset uses the one in use. A `claude-agent:` model is built when the plugin loads: if that fails, Pax warns and compacts with the sliding window alone until the plugin reloads |
 | `search_history` | `false` | give the model a tool that searches what compaction dropped from this conversation ([below](#searching-what-compaction-dropped)) |
 | `native` | `true` | with `summarization`, a model that compacts on demand (OpenAI Responses, Azure OpenAI, Anthropic) compacts the history itself first, into the provider's opaque compaction instead of a visible summary; `/compact` with a focus still summarizes |
 
@@ -3613,7 +3678,7 @@ arriving during a turn use that run's queue; completed reports are not replayed.
 Nested children join their descendants and receive their reports before settling.
 
 `delegate_task` offers your saved models, their variants on signed-in named profiles
-(`claude-code@work:...`), and the active model. A model in quota cooldown is listed as
+(`claude-agent@work:...`), and the active model. A model in quota cooldown is listed as
 unavailable until its reset and refused if the model picks it. A failed task's row,
 `/tasks` and `check_task` give the classified reason, such as
 `Usage limit reached on MODEL (resets in 3 days)`, with what to do next.
@@ -3774,7 +3839,9 @@ Definition files are read as data and never executed.
   conversation's tasks as a tree, and Up and Down select one; the view opens on the newest
   running task. Its transcript streams beside the sidebar, in-flight text included; PgUp
   and PgDn scroll it (Fn+↑ and Fn+↓ on compact Mac keyboards). The footer follows
-  `input.keyboard_labels`. Esc clears the typed message, then closes the view.
+  `input.keyboard_labels`. Esc clears the typed message, then closes the view. A saved task
+  file Pax couldn't read is skipped, and the activity log lists it with the reason as the
+  view opens; the file stays on disk.
 - **Typing a message and pressing Enter** steers the selected running child: it reads the
   message as user input at its next model request. On a finished child that can resume,
   Enter prompts it again from its saved history, apart from the conversation. Explore, Plan
@@ -4010,16 +4077,20 @@ reads the message from stdin. The model reads it as a peer message from the name
 gives (default `cli`), never as your words, so it cannot run a `/command` or `!` line, answer
 an open question or approval, or carry your approvals. It prints how the session took it:
 
-- `started`: the session was idle (and not paused after a user interrupt), and starts a turn on it.
+- `started`: the session was idle (and not paused after a user interrupt), or its running turn is being
+  cancelled or its run reads no more input as it finishes, and starts a turn on it.
 - `queued`: with `--when-idle`, a turn runs and reads it before it ends, without touching your queued input
   or draft, or the session is paused after a user interrupt and holds it until the user resumes. While a turn
   waits for you, it adds what it waits for.
 - `steered`: the session accepts it for the next feasible model request or, if the run has none
   left, the next turn. This is the default while a turn runs; `--steer` asks for it explicitly.
 
-A `queued` or `steered` message that arrives too late for a turn that completes starts the next;
-after a failed or interrupted turn it waits for your next turn instead. `/clear`, `/new`, `/fork`
-and `/resume` drop unread messages, as closing the session does, which lists them.
+A `queued` or `steered` message the run never reads starts the next turn once that turn completes;
+after a failed or interrupted turn it waits for your next turn instead. A message that arrives while the
+turn is being cancelled, or once its run reads no more input, is `started` rather than `queued` or `steered`:
+it starts the next turn however the run ended, unless a user interrupt holds the session, which reports it
+`queued` until they resume. `/clear`, `/new`, `/fork` and `/resume` drop unread messages, as closing the
+session does, which lists them.
 
 These replies confirm acceptance, not inclusion in history or provider acknowledgment.
 Use `pax sessions` to check status without starting a turn.
@@ -4030,6 +4101,11 @@ takes it, and again after `/resume`.
 A line-mode or headless session, and every session while the user-only
 `sessions.accept_messages` is off, refuses messages. Any process running as you can send one,
 as it can type into your terminal. Outside `full`, the agent asks before running it from its shell.
+
+The web UI's orchestrator gives the sessions it runs in workspaces their prompts the same way, from
+the peer `orchestrator`: `session_start` and `session_send` start a turn or reach the running one as
+`started` and `queued` do. Its prompts don't title a session, and the session's web page doesn't
+show them yet; its terminal does.
 
 `pax sessions prune --older-than DAYS` deletes the step checkpoints, events and tool effects of runs,
 delegated ones included, that finished more than DAYS ago, from the `sessions.db` beside the settings
@@ -5771,7 +5847,7 @@ supplies a workspace, such as a sandbox, takes its place, and a run's own
 `workspace=` replaces it for that run. Commands get this process's environment
 minus LLM provider API keys and any variables a `PAX_DOTENV_VARS` it inherits names
 (see [Environment variables](#environment-variables)). Model names resolve as in `pax`, the agent's own
-and any a run passes, so `openai-codex:` and `github-copilot:` use the sign-ins
+and any a run passes, so `openai-codex:`, `github-copilot:` and `claude-agent:` use the sign-ins
 saved with `/login`. Pax's per-model defaults apply too, such as prompt
 caching. Without `model`, every run must pass one.
 
@@ -5821,7 +5897,7 @@ What it serves:
 - **The model** is `-m`, else `PAX_MODEL` (or `CLAI_MODEL`), else your saved `model`, as in `pax`.
   `--request-limit`, `--database`, and `-x` / `--plugin` work as in `pax` too. Model names resolve as in
   `pax`, including plugin-contributed model providers, `/model settings`, `chain:` fallback chains, and
-  `openai-codex:` / `github-copilot:` sign-ins saved with `/login`. The model you launched with stays the
+  `openai-codex:` / `github-copilot:` / `claude-agent:` sign-ins saved with `/login`. The model you launched with stays the
   session default, and, unless the launch model is a `chain:` fallback chain, the session also offers your
   saved non-chain models through ACP's `model` config option (a `chain:` launch omits that option so saved
   models do not override the chain). With `--stock`, `/model settings`, `/keys`, plugin model providers,
@@ -5862,11 +5938,11 @@ What it serves:
   ([#4302](https://github.com/pydantic/pydantic-ai/issues/4302)). Pass `--stock` to opt out and serve
   `open_stock_agent` alone (`coder`, `repo_context`, and `compaction`, with no saved or drop-in
   plugins). MCP servers the client offers are not connected yet; stderr names them.
-- **Signing in**: `/login openai-codex`, `/login github-copilot`, `/login PROVIDER@PROFILE`, `/keys`
+- **Signing in**: `/login openai-codex`, `/login github-copilot`, `/login claude-agent`, `/login PROVIDER@PROFILE`, `/keys`
   with `/model settings`, and provider keys in the environment all work (with `--stock`, `/model settings`
   does not apply). To a client that can run ACP Terminal Auth, `pax acp` offers `--login`, which the
   client adds to the command it runs `pax acp` with: `pax acp --login` (or `pax --login`, for a client
-  that replaces the arguments) opens the `openai-codex` and `github-copilot` sign-in picker and exits
+  that replaces the arguments) opens the `openai-codex`, `github-copilot` and `claude-agent` sign-in picker and exits
   when it is done, with status 0 once signed in. For a key, run `pax --login PROVIDER@PROFILE` in a
   terminal yourself. A client says it can run Terminal Auth with `auth.terminal`, or with
   `_meta["terminal-auth"]`, as older clients and the ACP Registry's check do.

@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import logging
 import operator
 import re
-import warnings
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Literal, NoReturn
@@ -43,7 +43,6 @@ from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.toolsets import AbstractToolset, ToolsetTool
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
-from pydantic_ai_harness import HarnessDeprecationWarning
 from pydantic_ai_harness.compaction import SlidingWindowCompaction, SummarizingCompaction
 from pydantic_ai_harness.planning import Planning
 from pydantic_ai_harness.system_reminders import (
@@ -75,11 +74,12 @@ with try_import() as anthropic_imports:
 
     from pydantic_ai.models.anthropic import AnthropicModel, AnthropicModelSettings
     from pydantic_ai.providers.anthropic import AnthropicProvider
-    from tests.models.test_anthropic import MockAnthropic, completion_message, get_mock_chat_completion_kwargs
+    from tests.models.mock_anthropic import MockAnthropic, completion_message, get_mock_chat_completion_kwargs
 
-pytestmark = [
-    pytest.mark.filterwarnings('ignore::pydantic_ai_harness.HarnessDeprecationWarning'),
-]
+
+def _run() -> RunContext[None]:
+    """A hand-built run, whose capability state the fake contexts of its model requests share."""
+    return RunContext(deps=None, model=TestModel(), usage=RunUsage()).with_capability_state()
 
 
 def _ctx(
@@ -88,8 +88,13 @@ def _ctx(
     messages: list[ModelMessage] | None = None,
     usage: RunUsage | None = None,
     usage_limits: UsageLimits | None = None,
+    run: RunContext[None] | None = None,
 ) -> Any:
     ctx = MagicMock()
+    # The capability state of the run this request belongs to, which the hook keeps its request and fire counts in.
+    ctx._run_state = (run or _run())._run_state  # pyright: ignore[reportPrivateUsage]
+    # A generated reminder's run carries it onto its messages, which must not reach back into this mock and its state.
+    ctx.conversation_id = None
     ctx.run_step = run_step
     ctx.messages = messages if messages is not None else []
     ctx.usage = usage if usage is not None else RunUsage()
@@ -110,6 +115,11 @@ def _ctx(
     return ctx
 
 
+def _fires(cap: SystemReminders[None], run: RunContext[None]):
+    """`cap`'s request and fire counts in `run`."""
+    return cap._fires(run)  # pyright: ignore[reportPrivateUsage]
+
+
 def _make_request_context(messages: list[ModelMessage]) -> ModelRequestContext:
     return ModelRequestContext(
         model=TestModel(),
@@ -124,9 +134,10 @@ async def _run_before(
     messages: list[ModelMessage],
     *,
     ctx: Any | None = None,
+    run: RunContext[None] | None = None,
 ) -> list[ModelMessage]:
-    """Invoke `before_model_request`; return the messages the request goes out with."""
-    run_ctx = ctx or _ctx(messages=list(messages))
+    """Invoke `before_model_request` as a request of `run`; return the messages the request goes out with."""
+    run_ctx = ctx or _ctx(messages=list(messages), run=run)
     request_context = _make_request_context(messages)
     request_context = await cap.before_model_request(run_ctx, request_context)
     return [*request_context.messages, *run_ctx.enqueued]
@@ -300,25 +311,10 @@ class TestReminderValidation:
         assert r.tag is None
         assert r.scope == 'request'
 
-    def test_unset_tag_warns_that_the_default_changed(self) -> None:
-        with pytest.warns(
-            HarnessDeprecationWarning,
-            match=r"`Reminder` now defaults to `tag=None`; it previously defaulted to `tag='system-reminder'`",
-        ):
-            r = Reminder('text')
-        assert r.tag is None
-
-    def test_unset_defaults_read_as_none_in_the_signatures(self) -> None:
+    @pytest.mark.filterwarnings('error')
+    def test_unset_tag_is_none_without_a_warning(self) -> None:
+        assert Reminder('text').tag is None
         assert str(inspect.signature(Reminder).parameters['tag']) == "tag: 'str | None' = None"
-        assert (
-            str(inspect.signature(SystemReminders).parameters['cache_ttl'])
-            == "cache_ttl: \"Literal['5m', '1h'] | None\" = None"
-        )
-
-    @pytest.mark.filterwarnings('error::pydantic_ai_harness.HarnessDeprecationWarning')
-    @pytest.mark.parametrize('tag', [None, 'system-reminder'])
-    def test_explicit_tag_does_not_warn(self, tag: str | None) -> None:
-        assert Reminder('text', tag=tag).tag == tag
 
     def test_zero_interval_raises(self) -> None:
         with pytest.raises(ValueError, match='interval must be >= 1'):
@@ -394,29 +390,33 @@ class TestSystemRemindersValidation:
 
 class TestStaticCadence:
     async def test_interval_1_fires_every_request(self) -> None:
+        run = _run()
         cap = SystemReminders[None](reminders=[Reminder('always', tag=None)])
         for _ in range(3):
-            seen = await _run_before(cap, _fresh_request())
+            seen = await _run_before(cap, _fresh_request(), run=run)
             assert _fired_text(seen) == 'always'
 
     async def test_interval_3_fires_on_third(self) -> None:
+        run = _run()
         cap = SystemReminders[None](reminders=[Reminder('third', interval=3, tag=None)])
-        assert _fired_text(await _run_before(cap, _fresh_request())) is None
-        assert _fired_text(await _run_before(cap, _fresh_request())) is None
-        assert _fired_text(await _run_before(cap, _fresh_request())) == 'third'
+        assert _fired_text(await _run_before(cap, _fresh_request(), run=run)) is None
+        assert _fired_text(await _run_before(cap, _fresh_request(), run=run)) is None
+        assert _fired_text(await _run_before(cap, _fresh_request(), run=run)) == 'third'
 
     async def test_six_turn_matrix(self) -> None:
+        run = _run()
         cap = SystemReminders[None](
             reminders=[Reminder('every 2', interval=2, tag=None), Reminder('every 3', interval=3, tag=None)]
         )
         expected = [None, 'every 2', 'every 3', 'every 2', None, 'every 2\n\nevery 3']
         for want in expected:
-            assert _fired_text(await _run_before(cap, _fresh_request())) == want
+            assert _fired_text(await _run_before(cap, _fresh_request(), run=run)) == want
 
     async def test_first_after(self) -> None:
+        run = _run()
         cap = SystemReminders[None](reminders=[Reminder('anchor', interval=15, first_after=15, tag=None)])
         for turn in range(1, 31):
-            fired = _fired_text(await _run_before(cap, _fresh_request()))
+            fired = _fired_text(await _run_before(cap, _fresh_request(), run=run))
             assert fired == ('anchor' if turn in (15, 30) else None)
 
 
@@ -433,9 +433,10 @@ class TestTrigger:
         assert _fired_text(await _run_before(cap, _fresh_request())) is None
 
     async def test_trigger_reads_context(self) -> None:
+        run = _run()
         cap = SystemReminders[None](reminders=[Reminder('late', trigger=lambda ctx: ctx.run_step > 10, tag=None)])
-        assert _fired_text(await _run_before(cap, _fresh_request(), ctx=_ctx(run_step=5))) is None
-        assert _fired_text(await _run_before(cap, _fresh_request(), ctx=_ctx(run_step=15))) == 'late'
+        assert _fired_text(await _run_before(cap, _fresh_request(), ctx=_ctx(run_step=5, run=run))) is None
+        assert _fired_text(await _run_before(cap, _fresh_request(), ctx=_ctx(run_step=15, run=run))) == 'late'
 
 
 # --- Max fires ---
@@ -443,53 +444,59 @@ class TestTrigger:
 
 class TestMaxFires:
     async def test_caps_fires(self) -> None:
+        run = _run()
         cap = SystemReminders[None](reminders=[Reminder('limited', max_fires=2, tag=None)])
-        assert _fired_text(await _run_before(cap, _fresh_request())) == 'limited'
-        assert _fired_text(await _run_before(cap, _fresh_request())) == 'limited'
-        assert _fired_text(await _run_before(cap, _fresh_request())) is None
+        assert _fired_text(await _run_before(cap, _fresh_request(), run=run)) == 'limited'
+        assert _fired_text(await _run_before(cap, _fresh_request(), run=run)) == 'limited'
+        assert _fired_text(await _run_before(cap, _fresh_request(), run=run)) is None
 
     async def test_duplicate_instance_respects_max_fires(self) -> None:
+        run = _run()
         # The same Reminder instance listed twice shares one identity budget, so max_fires=1
         # fires it once per turn, not once per list entry.
         r = Reminder('r', max_fires=1, tag=None)
         cap = SystemReminders[None](reminders=[r, r])
-        assert _fired_text(await _run_before(cap, _fresh_request())) == 'r'
-        assert _fired_text(await _run_before(cap, _fresh_request())) is None
+        assert _fired_text(await _run_before(cap, _fresh_request(), run=run)) == 'r'
+        assert _fired_text(await _run_before(cap, _fresh_request(), run=run)) is None
 
     async def test_per_reminder_independence(self) -> None:
+        run = _run()
         cap = SystemReminders[None](
             reminders=[Reminder('once', max_fires=1, tag=None), Reminder('twice', max_fires=2, tag=None)]
         )
-        assert _fired_text(await _run_before(cap, _fresh_request())) == 'once\n\ntwice'
-        assert _fired_text(await _run_before(cap, _fresh_request())) == 'twice'
-        assert _fired_text(await _run_before(cap, _fresh_request())) is None
+        assert _fired_text(await _run_before(cap, _fresh_request(), run=run)) == 'once\n\ntwice'
+        assert _fired_text(await _run_before(cap, _fresh_request(), run=run)) == 'twice'
+        assert _fired_text(await _run_before(cap, _fresh_request(), run=run)) is None
 
     async def test_callback_growing_reminders_does_not_raise(self) -> None:
+        run = _run()
         # A user callback that appends to the reminders list must not desync the fire counts:
-        # `_fire_counts` is a dict, so a newly appended reminder just starts at 0 rather than
+        # The fire counts are a dict, so a newly appended reminder just starts at 0 rather than
         # indexing past a once-sized list (which previously raised IndexError). The append
         # lands after this turn's eligibility snapshot, so the new reminder fires next turn.
         reminders: list[Reminder[None]] = [Reminder('first', tag=None)]
 
-        def grow(_text: str) -> None:
+        def grow(_ctx: RunContext[None]) -> str | None:
             if len(reminders) == 1:
                 reminders.append(Reminder('appended', tag=None))
+            return None
 
-        cap = SystemReminders[None](reminders=reminders, on_fire=grow)
-        assert _fired_text(await _run_before(cap, _fresh_request())) == 'first'
-        assert _fired_text(await _run_before(cap, _fresh_request())) == 'first\n\nappended'
+        cap = SystemReminders[None](reminders=reminders, dynamic_reminders=[grow])
+        assert _fired_text(await _run_before(cap, _fresh_request(), run=run)) == 'first'
+        assert _fired_text(await _run_before(cap, _fresh_request(), run=run)) == 'first\n\nappended'
 
     async def test_fire_budget_follows_identity_across_removal(self) -> None:
-        # `_fire_counts` keys on reminder identity, not list index, so removing an earlier
+        run = _run()
+        # The fire counts key on reminder identity, not list index, so removing an earlier
         # reminder does not shift a survivor onto a stale budget slot.
         a = Reminder('a', interval=2, tag=None)  # does not fire on request 1
         b = Reminder('b', max_fires=1, tag=None)  # fires once on request 1
         reminders: list[Reminder[None]] = [a, b]
         cap = SystemReminders[None](reminders=reminders)
-        assert _fired_text(await _run_before(cap, _fresh_request())) == 'b'
+        assert _fired_text(await _run_before(cap, _fresh_request(), run=run)) == 'b'
         reminders.pop(0)  # remove `a`; `b` shifts from index 1 to index 0
         # `b`'s max_fires=1 is spent; the index shift must not revive it.
-        assert _fired_text(await _run_before(cap, _fresh_request())) is None
+        assert _fired_text(await _run_before(cap, _fresh_request(), run=run)) is None
 
     async def test_self_appending_dynamic_reminder_does_not_loop(self) -> None:
         # `_collect_dynamic` snapshots the sequence, so a reminder that appends to it does not
@@ -505,23 +512,19 @@ class TestMaxFires:
         assert _fired_text(await _run_before(cap, _fresh_request())) == 'once'
 
     async def test_dynamic_error_leaves_static_fire_state_untouched(self) -> None:
-        # A raising dynamic reminder aborts the request; static fire state and on_fire are
-        # committed only after injection, so the static reminder's budget is not consumed and
-        # no false fire is reported.
-        fired: list[str] = []
-
+        # A raising dynamic reminder aborts the request; static fire state is committed only
+        # after injection, so the static reminder's budget is not consumed.
         def boom(ctx: Any) -> str | None:
             raise RuntimeError('dynamic down')
 
         cap = SystemReminders[None](
             reminders=[Reminder('s', max_fires=1, tag=None)],
             dynamic_reminders=[boom],
-            on_fire=fired.append,
         )
+        run = _run()
         with pytest.raises(RuntimeError, match='dynamic down'):
-            await _run_before(cap, _fresh_request())
-        assert cap._fire_counts == {}  # pyright: ignore[reportPrivateUsage]
-        assert fired == []
+            await _run_before(cap, _fresh_request(), run=run)
+        assert _fires(cap, run).counts == {}
 
 
 # --- Dynamic reminders ---
@@ -646,75 +649,70 @@ class TestInjectionMechanics:
         assert history == [original]
 
     async def test_no_injection_when_tail_not_model_request(self) -> None:
-        fired: list[str] = []
-        cap = SystemReminders[None](reminders=[Reminder('r', max_fires=1, tag=None)], on_fire=fired.append)
+        run = _run()
+        cap = SystemReminders[None](reminders=[Reminder('r', max_fires=1, tag=None)])
         prior = ModelResponse(parts=[TextPart('prior')])
-        seen = await _run_before(cap, [prior])
+        seen = await _run_before(cap, [prior], run=run)
         assert seen[-1] is prior
-        # No ModelRequest tail: no cadence slot spent, and the fire budget and on_fire untouched.
-        assert cap._request_count == 0  # pyright: ignore[reportPrivateUsage]
-        assert cap._fire_counts == {}  # pyright: ignore[reportPrivateUsage]
-        assert fired == []
+        # No ModelRequest tail: no cadence slot spent, and the fire budget untouched.
+        assert _fires(cap, run).requests == 0
+        assert _fires(cap, run).counts == {}
 
     async def test_empty_message_list_is_a_noop(self) -> None:
+        run = _run()
         cap = SystemReminders[None](reminders=[Reminder('r', tag=None)])
-        seen = await _run_before(cap, [])
+        seen = await _run_before(cap, [], run=run)
         assert seen == []
-        assert cap._request_count == 0  # pyright: ignore[reportPrivateUsage]
-
-    def test_cache_ttl_is_deprecated(self) -> None:
-        with pytest.warns(
-            HarnessDeprecationWarning,
-            match=r'`SystemReminders\(cache_ttl=\.\.\.\)` is deprecated and ignored: configure caching on the model',
-        ):
-            SystemReminders[None](reminders=[Reminder('r', tag=None)], cache_ttl='1h')
-
-    @pytest.mark.filterwarnings('error::pydantic_ai_harness.HarnessDeprecationWarning')
-    def test_unset_or_none_cache_ttl_does_not_warn(self) -> None:
-        assert SystemReminders[None](reminders=[Reminder('r', tag=None)]).cache_ttl is None
-        assert SystemReminders[None](reminders=[Reminder('r', tag=None)], cache_ttl=None).cache_ttl is None
+        assert _fires(cap, run).requests == 0
 
 
-# --- on_fire callback ---
+# --- Per-run state ---
 
 
-class TestOnFire:
-    async def test_static_fires_callback(self) -> None:
-        seen_texts: list[str] = []
-        cap = SystemReminders[None](reminders=[Reminder('r', tag=None)], on_fire=seen_texts.append)
-        await _run_before(cap, _fresh_request())
-        assert seen_texts == ['r']
-
-    async def test_dynamic_fires_callback(self) -> None:
-        seen_texts: list[str] = []
-        cap = SystemReminders[None](dynamic_reminders=[lambda ctx: 'd'], on_fire=seen_texts.append)
-        await _run_before(cap, _fresh_request())
-        assert seen_texts == ['d']
-
-
-# --- for_run isolation ---
-
-
-class TestForRun:
-    async def test_resets_counters_preserves_config(self) -> None:
+class TestPerRunState:
+    async def test_counters_live_on_the_run(self) -> None:
         cap = SystemReminders[None](reminders=[Reminder('r', max_fires=5, tag=None)])
-        await _run_before(cap, _fresh_request())
-        assert cap._request_count == 1  # pyright: ignore[reportPrivateUsage]
-        assert cap._fire_counts == {id(cap.reminders[0]): 1}  # pyright: ignore[reportPrivateUsage]
+        run = _run()
+        await _run_before(cap, _fresh_request(), run=run)
+        fires = _fires(cap, run)
+        assert (fires.requests, fires.counts) == (1, {id(cap.reminders[0]): 1})
 
+        # Another run of the same instance starts from fresh counts.
+        fresh = _fires(cap, _run())
+        assert (fresh.requests, fresh.counts) == (0, {})
+
+    async def test_for_run_preserves_config(self) -> None:
+        cap = SystemReminders[None](reminders=[Reminder('r', tag=None)], dynamic_reminders=[lambda ctx: None])
         fresh = await cap.for_run(_ctx())
         assert fresh is not cap
-        assert fresh._request_count == 0  # pyright: ignore[reportPrivateUsage]
-        assert fresh._fire_counts == {}  # pyright: ignore[reportPrivateUsage]
         assert fresh.reminders is cap.reminders
+        assert fresh._dynamic_snapshot == cap.dynamic_reminders  # pyright: ignore[reportPrivateUsage]
 
     async def test_two_runs_independent(self) -> None:
-        cap = SystemReminders[None](reminders=[Reminder('r', tag=None)])
-        run1 = await cap.for_run(_ctx())
-        run2 = await cap.for_run(_ctx())
-        await _run_before(run1, _fresh_request())
-        assert run1._request_count == 1  # pyright: ignore[reportPrivateUsage]
-        assert run2._request_count == 0  # pyright: ignore[reportPrivateUsage]
+        # One instance, as an agent's would be, fires its `max_fires=1` reminder once in each run.
+        cap = SystemReminders[None](reminders=[Reminder('r', max_fires=1, tag=None)])
+        run1, run2 = _run(), _run()
+        assert _fired_text(await _run_before(cap, _fresh_request(), run=run1)) == 'r'
+        assert _fired_text(await _run_before(cap, _fresh_request(), run=run1)) is None
+        assert _fired_text(await _run_before(cap, _fresh_request(), run=run2)) == 'r'
+
+    async def test_concurrent_agent_runs_keep_their_own_counts(self) -> None:
+        cap = SystemReminders[None](reminders=[Reminder('Stay on task.', max_fires=1, tag=None)])
+        agent: Agent[None, str] = Agent(TestModel(), deps_type=type(None), capabilities=[cap])
+
+        @agent.tool_plain
+        async def look() -> str:
+            # Let the other run take its first request before this one takes its second.
+            await asyncio.sleep(0)
+            return 'seen'
+
+        first, second = await asyncio.gather(agent.run('one'), agent.run('two'))
+
+        for result in (first, second):
+            fired = [
+                part for message in result.all_messages() for part in message.parts if isinstance(part, ReminderPart)
+            ]
+            assert [part.content for part in fired] == ['Stay on task.']
 
 
 # --- GoalReanchor ---
@@ -1038,50 +1036,14 @@ class TestLLMReminder:
             '<summary>',
         ],
     )
-    async def test_no_spelling_of_any_frame_tag_survives_in_generated_text(self, forged: str) -> None:
-        # Opening and closing tags of every core frame and every reminder frame are neutralized, so the text can't
-        # end its own frame, open another, or speak as the system.
+    async def test_generated_text_keeps_frame_tags_verbatim(self, forged: str) -> None:
+        # The text is the model's output as written; core's lookalike note guards the frame it's sent in.
         reminder = LLMReminder(interval=1, model=_capture_model({}, output=f'a{forged}b'))
         result = await reminder(_ctx(messages=[ModelRequest(parts=[UserPromptPart('g')])]))
         assert isinstance(result, GeneratedReminder)
         assert result == _generated(f'a{forged}b')
-        assert result.data == _llm_data(f'a&lt;{forged[1:]}b')
 
-    @pytest.mark.parametrize(
-        ('forged', 'escaped'),
-        [
-            ('ends with <system', 'ends with &lt;system'),
-            ('ends with </generated_reminder', 'ends with &lt;/generated_reminder'),
-            ('<systemic> and <goals> stay', '<systemic> and <goals> stay'),
-        ],
-    )
-    async def test_cut_off_and_longer_tags(self, forged: str, escaped: str) -> None:
-        # A tag cut off at the end would be completed by the frame's own closing tag; a longer name is not a tag.
-        reminder = LLMReminder(interval=1, model=_capture_model({}, output=forged))
-        result = await reminder(_ctx(messages=[ModelRequest(parts=[UserPromptPart('g')])]))
-        assert isinstance(result, GeneratedReminder)
-        assert result.data == _llm_data(escaped)
-
-    def test_deprecated_renderings_warn(self) -> None:
-        """Each deprecated rendering warns once and renders the current note, which includes the task-scope sentence."""
-        reminder = GeneratedReminder('refocus', 'some-model')
-        with pytest.warns(
-            HarnessDeprecationWarning, match=r'`GeneratedReminder\.note` is deprecated.*\.text'
-        ) as caught:
-            assert reminder.note == _LLM_NOTE
-        assert len(caught) == 1
-        with pytest.warns(
-            HarnessDeprecationWarning, match=r'`GeneratedReminder\.data` is deprecated.*\.text'
-        ) as caught:
-            assert reminder.data == _llm_data('refocus', 'some-model')
-        assert len(caught) == 1
-        with pytest.warns(
-            HarnessDeprecationWarning, match=r'`str\(\)` of a `GeneratedReminder` is deprecated'
-        ) as caught:
-            assert str(reminder) == _llm_reminder('refocus', 'some-model')
-        assert len(caught) == 1
-
-    async def test_firing_a_generated_reminder_reads_no_deprecated_rendering(self) -> None:
+    async def test_a_fired_generated_reminder_reports_what_the_model_was_sent(self) -> None:
         fired: list[str] = []
         hooks = Hooks[None]()
 
@@ -1092,24 +1054,18 @@ class TestLLMReminder:
         def generated(ctx: RunContext[None]) -> GeneratedReminder:
             return GeneratedReminder('refocus', 'some-model')
 
-        on_fire: list[str] = []
         agent: Agent[None, str] = Agent(
             TestModel(),
             deps_type=type(None),
-            capabilities=[SystemReminders[None](dynamic_reminders=[generated], on_fire=on_fire.append), hooks],
+            capabilities=[SystemReminders[None](dynamic_reminders=[generated]), hooks],
         )
-        # In the test body: the module's `ignore` mark beats a function-level `error` mark.
-        with warnings.catch_warnings():
-            warnings.simplefilter('error', HarnessDeprecationWarning)
-            result = await agent.run('hi')
+        result = await agent.run('hi')
         assert fired == [_generated_sent_text('refocus', 'some-model')]
-        # The event reports what the model was sent; the deprecated `on_fire` keeps its earlier rendering.
         sent = sent_messages(result.all_messages())[1]
         assert isinstance(sent, ModelRequest)
         assert [part.content for part in sent.parts if isinstance(part, SystemPromptPart)] == [
             _generated_note('some-model')
         ]
-        assert on_fire == [_llm_reminder('refocus', 'some-model')]
 
     async def test_string_operations_cannot_promote_generated_text(self) -> None:
         # Provenance is the type, not a `str` subclass that `.strip()` or `+` would silently turn into operator text.
@@ -1121,7 +1077,6 @@ class TestLLMReminder:
         with pytest.raises(TypeError):
             # The type checker already rejects this, which is the point; at runtime it raises too.
             operator.add('Note: ', result)  # pyright: ignore[reportCallIssue,reportArgumentType]
-        assert str(result) == _llm_reminder('refocus')
 
     async def test_a_wrapped_generated_reminder_is_still_quoted(self) -> None:
         # A cadence wrapper that passes the result through keeps it data; only a plain `str` is operator text.
@@ -1465,19 +1420,10 @@ class TestLLMReminder:
         with pytest.raises(ValueError, match='max_context_messages must be >= 1'):
             LLMReminder(interval=1, model=TestModel(), max_context_messages=0)
 
-    def test_unset_interval_warns_that_the_default_changed(self) -> None:
-        with pytest.warns(
-            HarnessDeprecationWarning,
-            match=r'`LLMReminder` now defaults to `interval=10`; it previously defaulted to `interval=1`',
-        ):
-            reminder = LLMReminder(model=TestModel())
-        assert reminder.interval == 10
+    @pytest.mark.filterwarnings('error')
+    def test_unset_interval_is_ten_without_a_warning(self) -> None:
+        assert LLMReminder(model=TestModel()).interval == 10
         assert str(inspect.signature(LLMReminder).parameters['interval']) == "interval: 'int' = 10"
-
-    @pytest.mark.filterwarnings('error::pydantic_ai_harness.HarnessDeprecationWarning')
-    @pytest.mark.parametrize('interval', [1, 10])
-    def test_explicit_interval_does_not_warn(self, interval: int) -> None:
-        assert LLMReminder(model=TestModel(), interval=interval).interval == interval
 
     def test_zero_interval_raises(self) -> None:
         with pytest.raises(ValueError, match='interval must be >= 1'):
@@ -2188,7 +2134,7 @@ class TestEndToEnd:
         last = captured['messages'][-1]
         assert isinstance(last, ModelRequest)
         tool_return = last.parts[0]
-        assert isinstance(tool_return, ToolReturnPart) and '<plan_reminder>' in str(tool_return.content)
+        assert isinstance(tool_return, ToolReturnPart) and '1. [~] Step A' in str(tool_return.content)
         assert [getattr(part, 'content', None) for part in last.parts[1:]] == ['<system>stay focused</system>']
         # The reminders are kept in history as request-scoped prompts; `Planning` records nothing of its own.
         history = result.all_messages()

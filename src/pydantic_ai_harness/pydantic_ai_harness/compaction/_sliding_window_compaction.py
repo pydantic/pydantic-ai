@@ -8,7 +8,6 @@ from dataclasses import KW_ONLY, dataclass, replace
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult
 from pydantic_ai.messages import CompactionPart, ModelMessage, ModelRequest, SystemPromptPart
 from pydantic_ai.tools import AgentDepsT, RunContext
-from pydantic_ai_harness._warn import positional_args_deprecated
 from pydantic_ai_harness.compaction._handler import (
     TRIGGER_FIELDS,
     current_standing,
@@ -37,14 +36,12 @@ from pydantic_ai_harness.compaction._shared import (
     leaves_out_workspace,
     safe_cutoff_from,
 )
+from pydantic_ai_harness.compaction._summary import MigratesLegacySummaries
 
 
 @reject_trigger_fields(*TRIGGER_FIELDS)
-@positional_args_deprecated(
-    'max_messages', 'max_tokens', 'keep_messages', 'keep_tokens', 'tokenizer', 'preserve_first_user_message', 'receipts'
-)
 @dataclass
-class SlidingWindowCompaction(AbstractCapability[AgentDepsT]):
+class SlidingWindowCompaction(MigratesLegacySummaries[AgentDepsT], AbstractCapability[AgentDepsT]):
     """Zero-cost sliding-window trimmer.
 
     When compaction is requested, the oldest messages are left out while preserving tool-call / tool-return pairs,

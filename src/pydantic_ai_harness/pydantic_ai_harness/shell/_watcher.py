@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import AsyncGenerator, Callable, Collection, Generator, Sequence
+from collections.abc import AsyncGenerator, Callable, Generator, Sequence
 from contextlib import AbstractContextManager, asynccontextmanager, contextmanager
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar
 
 import anyio
 from anyio import CancelScope, create_task_group
@@ -16,6 +16,7 @@ from pydantic_ai._enqueue import PendingMessagePriority
 from pydantic_ai.capabilities import (
     AbstractCapability,
     AgentNode,
+    CapabilityState,
     NodeResult,
     WrapRunHandler,
     on_event,
@@ -24,8 +25,6 @@ from pydantic_ai.messages import (
     EnqueuedMessagesEvent,
     InstructionCapabilityPart,
     InstructionPart,
-    ModelMessage,
-    ModelRequest,
     OperatorSource,
     OperatorText,
 )
@@ -34,7 +33,7 @@ from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import DeferredToolRequests, RunContext, ToolDefinition
 from pydantic_ai.workspaces import WorkspaceError
 from pydantic_ai_harness._combine import one_per_id
-from pydantic_ai_harness._report_delivery import enqueue_while_open, unregister_from_stack
+from pydantic_ai_harness._report_delivery import answers_request, enqueue_while_open, unregister_from_stack
 from pydantic_ai_harness.shell._capability import Shell
 from pydantic_ai_harness.shell._events import (
     BackgroundShellJob,
@@ -295,16 +294,8 @@ class ShellJobWatcher:
         conversation_id: str,
         deliver: _DeliverCompletion,
         dequeue: Callable[[str], bool],
-        held: Collection[str] = (),
     ) -> Generator[None]:
-        """Attach an active run to drain pending job notices as `'asap'` at start and `'when_idle'` at run end.
-
-        `held` is the job ID of each notice the run's history already holds. Such a notice is settled, not queued
-        again: an earlier run took it into a request and failed before acknowledging it, and its history carries it on.
-        """
-        for job_id in held:
-            self._settled_jobs.setdefault(conversation_id, set()).add(job_id)
-            self._drop_pending(job_id=job_id, conversation_id=conversation_id)
+        """Attach an active run to drain pending job notices as `'asap'` at start and `'when_idle'` at run end."""
         receiver = _RunReceiver(deliver=deliver, dequeue=dequeue)
         self._receivers.setdefault(conversation_id, []).append(receiver)
         failed = False
@@ -478,6 +469,9 @@ class ShellJobReports(AbstractCapability[object]):
     id: str | None = 'shell_job_reports'
     """Stable capability id: two reports for one conversation are one delivery surface stated twice."""
 
+    _unconfirmed: ClassVar[CapabilityState[list[str]]] = CapabilityState(list[str])
+    """Notices delivered into a request the model hasn't answered yet, by enqueue ID (see `answers_request`)."""
+
     @classmethod
     def combine(cls, capabilities: Sequence[AbstractCapability[object]]) -> AbstractCapability[object]:
         """Two reports under one `id` are one delivery surface stated twice; two watchers disagree."""
@@ -499,14 +493,29 @@ class ShellJobReports(AbstractCapability[object]):
         node: AgentNode[object],
         result: NodeResult[object],
     ) -> NodeResult[object]:
-        """Enqueue uncollected mid-turn completion notices as `'when_idle'` right before the run ends."""
+        """Acknowledge notices once the model answers their request, and queue uncollected ones as the run ends.
+
+        Uncollected mid-turn completion notices are enqueued as `'when_idle'` right before the run ends.
+        """
+        if answers_request(node):
+            self._acknowledge(ctx)
         if isinstance(result, End) and not isinstance(result.data.output, (DeferredToolRequests, PendingModelResponse)):
             self.link.drain_when_idle(ctx.conversation_id)
         return result
 
     @on_event(EnqueuedMessagesEvent)
     async def delivered(self, ctx: RunContext[object], event: EnqueuedMessagesEvent) -> None:
-        self.link.acknowledge(event.enqueue_id)
+        if event.already_in_history:
+            self.link.acknowledge(event.enqueue_id)
+        else:
+            self._unconfirmed(ctx).append(event.enqueue_id)
+
+    def _acknowledge(self, ctx: RunContext[object]) -> None:
+        """Acknowledge the notices delivered into a request the model hasn't answered yet."""
+        unconfirmed = self._unconfirmed(ctx)
+        for enqueue_id in unconfirmed:
+            self.link.acknowledge(enqueue_id)
+        unconfirmed.clear()
 
     @on_event(CommandCollectedEvent)
     async def job_collected(self, ctx: RunContext[object], event: CommandCollectedEvent) -> None:
@@ -552,21 +561,9 @@ class ShellJobReports(AbstractCapability[object]):
             conversation_id=ctx.conversation_id or self.link.conversation_id(),
             deliver=deliver,
             dequeue=ctx.dequeue,
-            held=_held_notices(ctx.messages),
         ):
-            return await handler()
-
-
-def _held_notices(messages: Sequence[ModelMessage]) -> set[str]:
-    """The job ID of each finished-job notice `messages` already hold.
-
-    A run that fails before its queued notice is acknowledged leaves it in the request it saved; queuing it again on
-    the next run would add a second copy to that request.
-    """
-    return {
-        part.job_id
-        for message in messages
-        if isinstance(message, ModelRequest)
-        for part in message.parts
-        if isinstance(part, ShellJobFinishedPart)
-    }
+            result = await handler()
+            # A run that didn't fail returns the history holding what it delivered, also into a request no model
+            # answered, such as one recorded at a pause.
+            self._acknowledge(ctx)
+            return result
