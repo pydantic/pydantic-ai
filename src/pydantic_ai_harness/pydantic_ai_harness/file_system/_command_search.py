@@ -158,12 +158,12 @@ def _processing(
         flags += 'i'
     if context:
         flags += f' -C {context}'
-    # A file over the limit is reported rather than grepped. Every listed path is relative, so `./` keeps
-    # `find` from reading one that starts with `-` as an option.
+    # A file over the limit is reported rather than grepped. The size is that of `$real`, the file `grep` reads
+    # through a symlink too, and as an absolute path it can't read as an option to `find`.
     size_check = (
         ''
         if max_file_bytes is None
-        else f'if [ -n "$(find "./$file" -prune -size +{max_file_bytes}c -print 2>/dev/null)" ]; then '
+        else f'if [ -n "$(find "$real" -prune -size +{max_file_bytes}c -print 2>/dev/null)" ]; then '
         f'printf "{_TOO_LARGE}%s\\0" "$file" >&2; continue; fi; '
     )
     # Grep's 1 means no matches, while 2 (including an invalid ERE or a read error)

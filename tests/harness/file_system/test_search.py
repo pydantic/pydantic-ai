@@ -775,6 +775,21 @@ async def test_an_incomplete_list_of_files_over_the_size_limit_says_so(
     assert result == '[files skipped (too large or unreadable) could not be listed]'
 
 
+async def test_posix_search_checks_the_size_of_the_file_a_symlink_points_to(
+    tmp_path: Path, no_rg_path: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`grep` reads through a symlink git lists, so the POSIX fallback checks the size of the file it points to."""
+    monkeypatch.setattr('pydantic_ai_harness.file_system._toolset._MAX_SEARCH_FILE_BYTES', 50)
+    subprocess.run(['git', '-C', str(tmp_path), 'init', '-q'], check=True)
+    (tmp_path / 'large.txt').write_text('needle\n' + 'x' * 100)
+    (tmp_path / 'link.txt').symlink_to('large.txt')
+    (tmp_path / 'small.txt').write_text('needle\n')
+    tools = FileSystem[None]().get_toolset()
+    assert isinstance(tools, FileSystemToolset)
+    result = await tools.search_files('needle', workspace=LocalWorkspaceBackend(tmp_path, env={'PATH': no_rg_path}))
+    assert result == f'{ONE}small.txt:1:needle\n[2 files skipped (too large or unreadable): large.txt, link.txt]'
+
+
 async def test_posix_search_reads_each_too_large_record(tmp_path: Path, no_rg_path: str) -> None:
     """Each NUL-terminated record the search script writes for a file over the size limit is named once.
 
