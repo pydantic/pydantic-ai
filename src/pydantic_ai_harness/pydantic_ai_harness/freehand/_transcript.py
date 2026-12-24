@@ -944,17 +944,17 @@ async def _ensure_no_symlink_path(
         raise WorkspaceError(f'Transcript path {label!r} traverses or points to a symbolic link; refusing to use it.')
 
 
-async def _run_for_sha256(workspace: Workspace, script: str) -> str | None:
-    """The SHA-256 a POSIX `script` prints with `h`, run where the transcript is so its bytes stay there.
+def _is_remote_shell(workspace: Workspace) -> bool:
+    """Whether running a POSIX command in `workspace` beats transferring a file: on this machine, reading it is cheaper."""
+    return (
+        supports_commands(workspace)
+        and workspace.platform == 'posix'
+        and not isinstance(innermost_backend(workspace), LocalWorkspaceBackend)
+    )
 
-    `None` when it fails, and on this machine or a workspace without commands, where the caller reads the file.
-    """
-    if (
-        not supports_commands(workspace)
-        or workspace.platform != 'posix'
-        or isinstance(innermost_backend(workspace), LocalWorkspaceBackend)
-    ):
-        return None
+
+async def _run_for_sha256(workspace: Workspace, script: str) -> str | None:
+    """The SHA-256 a POSIX `script` prints with `h`, or `None` when it fails and the caller has to read the file."""
     try:
         result = await workspace.run(_SHA256_FUNCTION + script, shell=True, timeout=_SANDBOX_COMMAND_TIMEOUT)
     except WorkspaceError:
@@ -968,7 +968,7 @@ async def _append_in_sandbox(
 ) -> _TranscriptWriteResult | None:
     """Add `added` to the array in the file hashing to `base_sha` without transferring that file, or return `None`."""
     closing = len(b'\n]\n')
-    if len(added) > _MAX_SANDBOX_APPEND_BYTES or base_bytes <= closing:
+    if not _is_remote_shell(workspace) or len(added) > _MAX_SANDBOX_APPEND_BYTES or base_bytes <= closing:
         return None
     await _refuse_symlinks(workspace, workspace_path, label)
     encoded = base64.b64encode(added).decode('ascii')
@@ -1177,7 +1177,10 @@ class _EditableTranscript(AbstractCapability[AgentDepsT]):
         earlier: _EarlierHistory | None = None,
     ) -> _TranscriptReadResult:
         """Read `transcript.json` up to `max_bytes`, returning bytes only when neither its hash nor `earlier` matches."""
-        if await _run_for_sha256(ctx.workspace, f'h {shlex.quote(workspace_path)}') == expected_sha:
+        if (
+            _is_remote_shell(ctx.workspace)
+            and await _run_for_sha256(ctx.workspace, f'h {shlex.quote(workspace_path)}') == expected_sha
+        ):
             return _TranscriptReadResult(status='unchanged')
         status, raw, size_bytes = await _read_transcript_bytes(ctx.workspace, workspace_path, max_bytes)
         if status != 'ok' or raw is None:

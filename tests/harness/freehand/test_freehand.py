@@ -3226,8 +3226,17 @@ class TestFreehandEditableTranscript:
         assert prompts == [marker, 'second', 'third']
 
     @pytest.mark.skipif(sys.platform == 'win32', reason='The sandbox runs POSIX commands.')
-    @pytest.mark.parametrize('missing', [None, 'sha256sum'])
-    async def test_unchanged_transcript_stays_in_a_remote_sandbox(self, tmp_path: Path, missing: str | None) -> None:
+    @pytest.mark.parametrize(
+        ('missing', 'output', 'stays'),
+        [
+            pytest.param(None, "it's noted: é", True, id='small-append'),
+            pytest.param(None, 'y' * 60_000, False, id='append-too-large-for-a-command'),
+            pytest.param('sha256sum', 'noted', False, id='failing-command'),
+        ],
+    )
+    async def test_unchanged_transcript_stays_in_a_remote_sandbox(
+        self, tmp_path: Path, missing: str | None, output: str, stays: bool
+    ) -> None:
         sandbox = _CommandsOnlySandbox(tmp_path, missing=missing)
         transferred: list[int] = []
 
@@ -3237,16 +3246,19 @@ class TestFreehandEditableTranscript:
                 return ModelResponse(parts=[ToolCallPart('note', {})])
             return ModelResponse(parts=[TextPart('done')])
 
-        agent = Agent(FunctionModel(respond), capabilities=[Freehand(transcript_path='transcript.json', meter=False)])
+        agent = Agent(
+            FunctionModel(respond),
+            capabilities=[Freehand(transcript_path='transcript.json', meter=False, max_output_chars=100_000)],
+        )
 
         @agent.tool_plain
         def note() -> str:
-            return "it's noted: é"
+            return output
 
         prompt = 'x' * 200_000
         result = await agent.run(prompt, workspace=sandbox)
         per_request = [after - before for before, after in zip(transferred, transferred[1:])]
-        assert (max(per_request) < len(prompt)) is (missing is None)
+        assert (max(per_request) < len(prompt)) is stays
 
         transcript_file = tmp_path / 'transcript.json'
         persisted = ModelMessagesTypeAdapter.validate_json(transcript_file.read_bytes())
