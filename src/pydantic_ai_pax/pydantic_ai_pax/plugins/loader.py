@@ -201,7 +201,16 @@ class PluginEntry(DeclaredPlugin, Generic[DepsT]):
 
 
 def group_id(name: str) -> str:
-    """The id of the deferred capability group a plugin loaded mid-conversation is bound as; ids can't hold `:`."""
+    """The id of the deferred capability group a plugin loaded mid-conversation is bound as; ids can't hold `:`.
+
+    The `pax_plugin_` prefix is reserved for Pax: what a capability function returns can't be checked for a taken id
+    before the run resolves it.
+    """
+    return f'pax_{_former_group_id(name)}'
+
+
+def _former_group_id(name: str) -> str:
+    """The group's id in histories saved by Pax 1.0.0."""
     return f'plugin_{name.replace("%", "%25").replace(":", "%3A")}'
 
 
@@ -585,7 +594,7 @@ class SessionPlugins(Generic[DepsT]):
         those settings are wrong. Capabilities a plugin's `get_capabilities` returns, and any policy hook, stay
         unguarded, so whatever they raise still fails closed every turn.
 
-        A plugin loaded mid-conversation has its instructions-only capabilities bound as one deferred `plugin_<name>`
+        A plugin loaded mid-conversation has its instructions-only capabilities bound as one deferred `pax_plugin_<name>`
         group after its others, and `PluginLoads` comes last to load the groups, so membership and order differ from
         `capabilities()`.
         """
@@ -603,7 +612,7 @@ class SessionPlugins(Generic[DepsT]):
             if groups != self._loads.groups:
                 self._loads = PluginLoads[DepsT](groups)
             bound.append(self._loads)
-        elif any(key.startswith('plugin_') for key in self._recorded_loads()):
+        elif any(key.startswith(('pax_plugin_', 'plugin_')) for key in self._recorded_loads()):
             bound.append(self._keep_loader)
         return bound
 
@@ -678,7 +687,7 @@ class SessionPlugins(Generic[DepsT]):
         return self.in_turn or (self._conversation is not None and bool(self._conversation.messages))
 
     def _loaded_in_history(self, name: str) -> bool:
-        return group_id(name) in self._recorded_loads()
+        return not {group_id(name), _former_group_id(name)}.isdisjoint(self._recorded_loads())
 
     def _recorded_loads(self) -> Generator[str]:
         if self._conversation is not None:
