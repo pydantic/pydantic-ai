@@ -9,11 +9,17 @@ driven by the repo's `AGENTS.md` and `agent_docs/*.md`:
 | `douwebot` | `bots.yml` | only when a `User` with `write` or `admin` permission applies the **`douwebot` label** to a same-repository PR. Claude Opus 5.5 reviews. A rejected Claude subscription window reruns the review with `refuseless/deepseek-v4.1-flash-fast` and its [OpenCode Go fallback](#opencode-falls-back-from-refuseless-to-opencode-go). Deletes the label when it finishes. A trusted publisher posts structured findings as one formal `APPROVE`, `REQUEST_CHANGES`, or incomplete `COMMENT` review. |
 | `douwebot:review-agent-config` | `bots.yml` | one explicit review request for one PR head; the labeling sender must be a `User` with current `write` or `admin` permission. The label is not standing approval. |
 
-`douwebot` treats every finding as blocking unless its comment starts with `Optional:`. Repository-rule violations in `AGENTS.md` or `agent_docs/*.md` are blocking and cannot be marked `Optional:`. It returns `REQUEST_CHANGES` while any blocking finding remains outstanding, including unaddressed findings from earlier review rounds, without duplicating comments. It returns `APPROVE` after a complete review with no outstanding blocking findings; optional findings may remain, always inline, so that resolving their threads settles them. The prompt keeps an approval's discussion empty: discussion has no thread, so nothing would settle a point made there. Incomplete coverage returns `INCOMPLETE`, which the publisher records as `COMMENT`. A host-verified closed PR or moved head needs no publication and ends successfully. A new review cannot clear douwebot findings already on a head, so a later request for that head skips the review and comments with a link to the review that left them; an approval's optional findings stop blocking once their threads are resolved; a head with a clean approval, an incomplete review or a failed run is reviewed again, an incomplete one to complete its coverage even when its findings already block the head. The reviewer assesses choices against issue guidance and repository standards; a missing issue link or separate human sign-off alone does not block review. Both review labels use the OpenCode fallback. It has read, grep and glob tools, but no live GitHub or Git commands. It uses the prefetched review context and returns `INCOMPLETE` if missing information prevents a complete review.
+`douwebot` treats every finding as blocking unless its comment starts with `Optional:`. Repository-rule violations in `AGENTS.md` or `agent_docs/*.md` are blocking and cannot be marked `Optional:`. It returns `REQUEST_CHANGES` while any blocking finding remains outstanding, including unaddressed findings from earlier review rounds, without duplicating comments. It returns `APPROVE` after a complete review with no outstanding blocking findings; optional findings may remain, always inline, so that resolving their threads settles them. The prompt keeps an approval's discussion empty: discussion has no thread, so nothing would settle a point made there. Incomplete coverage returns `INCOMPLETE`, which the publisher records as `COMMENT`. A host-verified closed PR or moved head needs no publication and ends successfully. A new review cannot clear douwebot findings already on a head, so a later request for that head skips the review and comments with a link to the review that left them, unless a maintainer dismissed that review and it left no inline findings; an approval's optional findings stop blocking once their threads are resolved; a head with a clean approval, an incomplete review or a failed run is reviewed again, an incomplete one to complete its coverage even when its findings already block the head. The reviewer assesses choices against issue guidance and repository standards; a missing issue link or separate human sign-off alone does not block review. Both review labels use the OpenCode fallback. It has read, grep and glob tools, but no live GitHub or Git commands. It uses the prefetched review context and returns `INCOMPLETE` if missing information prevents a complete review.
 
 `.github/scripts/douwebot_opencode_result.py` unwraps a Markdown code fence that ends the OpenCode answer.
 It then validates the JSON object that ends the answer, so prose before the object passes, even prose that holds a `{`.
 Text after the object or the closing fence still fails.
+
+The review jobs hand the result to the publisher as an artifact, never a job output: GitHub drops a job output
+whose value contains any secret's value, even by coincidence, and the publisher then got an empty result.
+The publisher fails with a message naming the cause when the artifact is missing or empty.
+Before uploading, both review jobs run the default branch's `douwebot_secret_guard.py` on the result, with each
+secret the job can see passed as a `GUARD_*` variable, because an artifact and a PR review are not scrubbed.
 
 If GitHub rejects inline publication with HTTP 422, retry once with the findings in the review body.
 Recheck the live head before that retry. Preserve the verdict; body findings still prevent a clean approval.
@@ -88,9 +94,10 @@ job with `main`'s script. Expect the script change's first real run to be on `ma
 
 A run on a pull request event restores a cache from the PR's own `refs/pull/<number>/merge` scope
 before `main`'s, and the PR's own `CI` run can write to that scope. So a job that holds secrets
-restores no cache on such an event. `setup-douwebot-tools` restores its cache only
-when `github.ref` is `refs/heads/main`, and installs its pinned tools otherwise. Give `setup-uv`
-`enable-cache: false` in such a job: its default, `auto`, caches on `pull_request`.
+restores no cache on such an event. `setup-douwebot-tools` caches nothing. A job that caches its tools
+restores them with its own `actions/cache/restore` step, only when `github.ref` is `refs/heads/main`, and
+passes `cache-hit` to the action; a job on a pull request event installs the pinned tools every run.
+Give `setup-uv` `enable-cache: false` in such a job: its default, `auto`, caches on `pull_request`.
 
 A job with a write or `id-token` permission, or with no `permissions:` block at the job or workflow
 level, restores no cache on any event. The `stale` job of `stale.yml` is exempt.
@@ -122,8 +129,10 @@ the labelling jobs and `PR Review Checks` skip it. After each Dependabot push, a
 and reapplies `trusted:ci-run`. Until then the head has no `PR Review Checks` status.
 
 The review and report labels check their own sender instead. `douwebot`,
-`douwebot:review-agent-config`, `trigger:docs-preview` and `trigger:ci-duration-report` each require
-the sender's `write` or `admin` permission. The triage role, below write, can apply labels.
+`douwebot:review-agent-config`, `trigger:docs-preview`, `trigger:ci-duration-report` and
+`trigger:latest-versions` each require the sender's `write` or `admin` permission. The triage role,
+below write, can apply labels. `latest-versions-canary-pr.yml` handles `trigger:latest-versions` with
+`contents: read` only, so it leaves the label on the PR.
 
 ## A douwebot review of a PR that changes `bots.yml` uses that PR's `bots.yml`
 
@@ -145,6 +154,66 @@ therefore cannot earn the trusted-actor bypass for the opening. A failed sweep l
 to read the same events again, at most 3 hours back. When no sweep succeeds for longer than that,
 the guard never judges the older events. A close lands up to one interval after its event, later
 when GitHub delays the schedule.
+
+# `actions.lock` pins every action a workflow runs
+
+`.github/workflows/actions.lock` is the workflow lockfile that `gh actions-lock` writes. It lists the
+action refs each workflow uses, and the remote actions that its `$/` local actions use. The refs that a remote
+action itself uses sit under `dependencies`. GitHub checks an onboarded workflow against `actions.lock`
+at job start, and `actions-lockfile.yml` runs `gh actions-lock --verify` on a pull request or merge group
+that changes `.github/`. That job is not a required check.
+
+Not to be confused with `.github/aw/actions-lock.json`, gh-aw's own pin store, a separate file that
+`gh aw compile` writes.
+
+- Write it with `gh actions-lock --no-narrow`, and no flag for local actions. Without `--no-narrow` the
+  tool rewrites each SHA pin to a tag, and the next `gh aw compile` restores the SHAs.
+- Change an action or its pin in any workflow, or add or remove a workflow, and run
+  `gh actions-lock --no-narrow` in the same change. A new workflow ships its lockfile entry.
+- Recompile gh-aw with `gh aw compile --action-mode action --action-tag v1.3.1 --actions-lock`: that one
+  step refreshes the lockfile too.
+- Keep the SHA pins in the workflow files. The lockfile adds to them.
+- `gh actions-lock` runs only through `gh` with the extension at `v0.5.1`, the version
+  `actions-lockfile.yml` installs.
+- A local action called with `./` runs shell steps only: see [`./` or `$/` for a local action](#-or--for-a-local-action).
+- A Dependabot bump of an action pin changes the workflow files and not `actions.lock`, and `actions lockfile` is not
+  a required check. Before merging one, a maintainer runs `gh actions-lock --no-narrow` on its branch and pushes the
+  lockfile. Nobody has observed Dependabot updating `actions.lock` here. On the first bump after this file
+  merges, check whether the PR carries the lockfile change, and drop this bullet when it does.
+
+# `./` or `$/` for a local action
+
+The workflow lockfile tool follows `$/` into a local action and locks the remote actions it uses, but cannot
+follow `./`. A `./` action therefore runs shell steps only: a remote `uses:` inside it stays outside the lockfile.
+
+`$/` resolves to the commit of the running workflow, which is the pull request's merge commit on a
+pull request event. `workflow_dispatch` runs any ref. So choose by the job's privilege, as
+[Privileged pull request workflows run only on same-repository branches](#privileged-pull-request-workflows-run-only-on-same-repository-branches)
+defines it:
+
+- **A job with a read-only token and no secret** calls `$/.github/actions/<name>`. It already runs the
+  pull request's copy. `ci.yml`, `pax-web.yml`, `pax-web-bundle.yml` and `live-service-images-daily.yml`
+  call `setup-uv` and `build-pax-web-ui` this way.
+- **A privileged job** checks out the default branch and calls `./.github/actions/<name>` for a
+  shell-only action (any job may call one with `./`): `setup-douwebot-tools`, `fetch-dynamic-prompt` and `install-subprocess-isolation-deps`.
+  When it needs a remote action, it calls that action itself: the disabled `harness-localstack-integration` job
+  calls `astral-sh/setup-uv`. Never call `$/` from such a job, and never add a `uses:` of a remote action
+  to a shell-only action or an `if: false` step that restates one.
+
+A privileged job that runs on `schedule` or `workflow_dispatch` only may check out the workflow's own commit
+(`job.workflow_sha`, or no `ref`) instead of the default branch. A manual run then uses the ref it was started
+on, which only a user with write access can pick; `test_write_permission_caches.py` allows it.
+
+Nothing tests that a job with a read-only token and no secret calls `$/`.
+
+zizmor's `self-repository` audit, which asks for `$/` everywhere, is off in `.github/zizmor.yml`.
+
+# Every hand-written `setup-uv` call pins uv's version
+
+Pin every hand-written `astral-sh/setup-uv` call with `version: "0.13.7"`, the same value in each, so a uv released
+that day cannot break CI (0.14.0 fails `uv run --script` on a script with no lockfile under `UV_FROZEN=1`). gh-aw's compiled
+`*.lock.yml` files install uv through gh-aw, set no `UV_FROZEN`, and stay as generated.
+`.github/actions/setup-uv/action.yml` holds the grep that finds every pin.
 
 # Scripts' Python dependencies install from a hash-locked file
 
@@ -235,6 +304,93 @@ fails while the head's copy of that file differs from its content before that pu
 change, move it to a branch a maintainer pushes, and restoring the file also clears the failure.
 The log must trace the branch back to its creation or to a commit on its base, or the
 gate fails. It applies at every size.
+
+`Gate: dependency cooldown exemption approved` guards the cooldown that `[tool.uv] exclude-newer` sets. It holds every
+dependency to releases of a minimum age, and `[tool.uv.exclude-newer-package]` exempts single packages from that
+window. An exemption lets a release that is hours old into the lock, and from there into a published package's floor.
+
+- **Triggers.** The gate compares what uv applies at the merge base and at the head, and needs the approval for
+  any of these. Edge cases (renames, moves between directories, non-UTF-8 text, durations no `timedelta` holds) are in
+  the docstrings and tests of `cooldown_exemption`.
+  - **A widened cutoff.** The gate parses the cutoffs uv applies in every directory with a changed `pyproject.toml` or
+    `uv.toml`, the `[options]` table of every changed `uv.lock` and of `.github/scripts/pydantic-ai-runner.lock`, and
+    the inline `[tool.uv]` metadata of every changed script in `COOLDOWN_SCRIPTS`. A frozen install reads the lock
+    alone, so a lock whose `[options]` grew an exemption lifts the cooldown without touching the other files. It
+    triggers on a new `exclude-newer-package` entry, an entry whose cutoff moves later or to `false`, and the global
+    cutoff moving later, to `false` or being removed. The cutoffs of a `[[tool.uv.index]]` entry (its own and its
+    `exclude-newer-package`) and of the `pip` table (`[tool.uv.pip]`, or `[pip]` in a `uv.toml`) count the same way.
+    Removing or tightening an exemption does not trigger it. A bare date counts as its latest possible instant on the
+    new side and its earliest on the old one, because uv reads it in the machine's time zone.
+  - **A cutoff the gate cannot order.** It counts as later. That includes every spelling uv rejects (a capitalized or
+    misordered unit, a leading space, an ISO week date) and every value of a type uv rejects (a number, a list, a
+    table), because uv then ignores the whole `[tool.uv]` table. A changed file that does not parse fails this gate
+    only, and the job.
+  - **Where uv looks.** uv takes `uv.toml` over `pyproject.toml`, skips a `pyproject.toml` with no `[tool.uv]` and reads
+    the nearest parent directory's file, so a nested project that gains a `[tool.uv]` table of its own stops
+    inheriting the parent's cutoffs; the gate compares what each directory inherits. A workspace member keeps no
+    cutoffs of its own: uv starts at the workspace root, so a member resolves to the root (`members` and `exclude`
+    globs without `**`; a glob it cannot read leaves the directory judging its own file). A script's inline
+    `[tool.uv]` overrides the root's cutoffs key by key for `uv run --script`, so the gate compares the root's cutoffs
+    with the inline ones laid over them.
+  - **A source outside the registry.** A new or changed `[tool.uv.sources]` entry (in a `pyproject.toml` or a script's
+    inline block) that takes its package from `git`, a `url` or a `path` outside the repository skips the registry's
+    cooldown, so it triggers like an exemption. A workspace, index or in-repository path source does not.
+  - **Text tripwire.** Every other file under `.github/` (workflows, composite actions, scripts, prompts) and the root
+    `Makefile`, which CI runs, is matched as text, not parsed: a diff that adds, changes or removes a line mentioning
+    `exclude-newer` or `exclude_newer` (the `--exclude-newer*` flags, the `UV_EXCLUDE_NEWER*` variables), `no-config`
+    or `no_config` (`--no-config`, `UV_NO_CONFIG`) or `config-file` or `config_file` (`--config-file`,
+    `UV_CONFIG_FILE`), in any case, triggers the approval, a comment edit included. The last two make uv ignore the
+    files that hold the cutoffs. A rewrite that drops the cutoffs, such as the one in `latest-versions-canary.yml`, is
+    caught the same way. For every changed file whose diff has no such line the gate also compares the matching lines,
+    each with the less indented lines above it (its job and step), at the merge base and at the head, so a line that a
+    diff leaves as context but moves to another step counts. That costs two reads a file, so it compares at most
+    `MAX_TEXT_COMPARES` files: a pull request with more changed files than that under `.github/` or at the `Makefile`
+    needs the approval, unread. An added or removed file whose diff GitHub sent is not compared and uses none of
+    that budget: its diff holds every line, so it decides alone. A symbolic link is the exception: its diff holds only
+    its target, so it is compared. A renamed file that holds a matching line counts as changed.
+  - **Pushes and renames.** The pusher walk reads each file at the path it had at that push, from the renames that git
+    reports between the push and the head, so a push before a later rename keeps its pusher excluded. A rename git
+    does not detect (a heavily edited file) is not followed. A commit that git cannot compare with the head (a force
+    push dropped it, or 100 files or more changed since, as after a merge of the base branch) has no known paths, so a
+    push to or from it counts as a change to the keys: its pusher is excluded and the approval must postdate it.
+- **Passes.** Without a trigger, at once. With one, only when a `User` with `write` or `admin` permission has an
+  `APPROVED` review on the current head (the review's `commit_id` is the head) that no later review of theirs
+  requested changes on or dismissed. The review must also postdate the newest push that changed a widened key, because
+  GitHub can move a review's `commit_id` to a later head. The approver is neither the author nor any account that
+  pushed a change to one of the widened keys that the head still carries: the walk of
+  `Gate: .github changes by a maintainer` (`head_pushers`), run over each widened key and recording every account. The
+  log must trace the branch back to its base, or the gate fails.
+- **Limits.** A hand-edited version pin that leaves `[options]` alone is not an exemption and is not read. The
+  lockfile's per-index cutoffs, if it records any, are not read. A changed cooldown file that is a symbolic link at
+  the merge base or the head fails this gate only, and the job, because uv reads its target; the gate finds one in the
+  listing of the file's directory, and does not check whether a parent directory is a link. The scripts that CI runs
+  with `uv run --script` are listed in `COOLDOWN_SCRIPTS`, and a test fails when a tracked file with inline script
+  metadata is missing from it: add a new script there in the PR that adds it. A `[tool.uv]` table that uv
+  rejects (an unknown key, a bad value) lifts the cutoffs, and the gate does not validate uv's schema. In a
+  `pyproject.toml` the lock comparison catches it: the lock then needs a relock, `uv lock --check` and the
+  `uv sync --locked` of `test-pax-web` fail until one drops `exclude-newer-span` from `[options]`, and that edit
+  of `uv.lock` triggers. In a `uv.toml` or a script block uv stops with an error. A member of a workspace changed
+  into or out of the workspace by an edit to the root's `members` is not re-judged. The pusher
+  walk compares each push's changed paths (one compare read, trusted only when the push's `before` is an ancestor of
+  its `after`) and reads a cutoff file only when a push touched one, so a long branch costs a comparison per push. A
+  push that merges the base branch and keeps a value the base has since narrowed is not attributed to its pusher,
+  because the walk counts a push only when the key's value on the branch differs before and after it; the author is
+  still excluded, so two accounts are still needed. Each file is read once per commit, and the gate fails when it must
+  read more than 200 files or 64 MiB of them, or more than 50 changed files set a cutoff, so a pull request cannot
+  spend the repository's API budget at will. A retry of the evaluation reads again. In a merge group it is judged
+  live, on the pull request's current base and head, and fails for a pull request that no longer targets `main`. The
+  text rule is a tripwire for the direct spellings above and no more. It does not see `uvx` or `uv tool` (too common in
+  CI to match), a value set by indirection (`UV_EXCLUDE_NEWER: ${{ env.WINDOW }}` with `WINDOW` changed elsewhere), a
+  change to a line that decides whether an unchanged matched line runs (a step's `if:`, the workflow's triggers),
+  other spellings that make uv ignore its configuration, a script or lockfile that is not yet in `COOLDOWN_SCRIPTS` or
+  `RUNNER_LOCK` (main's copy of the lists decides, so adding one in the same pull request does not judge it there), or
+  a file outside `.github/` and the `Makefile`. It skips `review_gates.py`, `test_pr_gates.py` and this file
+  (`GATE_FILES`), which name the settings throughout, so an edit to the gate would otherwise trigger itself; those
+  files are guarded only by the `Gate: .github changes by a maintainer` one-maintainer rule, like every gate here.
+  Main judges every pull request with main's copy of the gate, so a change to the gate takes effect only after it
+  merges.
+- **Rollout.** The `main` ruleset requires this context, posted by the `pydantic-ai-review-gates` app.
+
 `Gate: clean douwebot approval` requires a clean douwebot approval for M/L/XL.
 The status fails until exactly one size label matches the shared PR Bots calculation; changing a label cannot
 lower the computed bar. PR Bots recalculates on open, push and PR edits, including base-branch changes.
@@ -280,24 +436,29 @@ when a path the pull request's own diff changes is not the pull request's head m
 or failed, or when any carried pull request fails the rule. A carried pull request that merged while the run read the
 queue counts as judged only when its group commit is in `main`, read fresh: it reached `main` through a merge group
 whose gate judged it. Otherwise the gate fails. A run for a group commit that `main` already holds and the queue no
-longer lists reports success on all three `Gate:` statuses with the description "Already in `main`; merge-group
+longer lists reports success on every `Gate:` status with the description "Already in `main`; merge-group
 evaluation skipped.", because nothing waits on it and the pending statuses would otherwise stay; any other answer from
 the comparison fails the gate. No verdict trusts the name of a merge group's branch or of a pull request's branch.
 
-The other two `Gate:` statuses are judged live too, for each carried pull request that is still open, because a status
-from admission can be stale by the time the pull request enters the queue: a wake-up cancelled by a newer event never
-re-evaluates it. As at admission, the run reads each pull request's reviews, review comments and resolved threads, and
-re-reads them with the pull request after evaluating, retrying up to three times and failing every gate when they keep
-changing. It applies the admission rules to the pull request's current head: the size label checks and the clean
-douwebot approval below, and the finding dispositions. A lookup that fails fails the status. `Gate: review findings
-dispositioned` is not a required check, so its merge-group status only reports. A carried pull request that merged or
-closed adds nothing to these two statuses.
+The other `Gate:` statuses are judged live too, for each carried pull request that is still open, because a status from
+admission can be stale by the time the pull request enters the queue: a wake-up cancelled by a newer event never
+re-evaluates it, and a status belongs to the head, not to the base it was judged against, so a pull request retargeted
+after admission keeps the verdict it earned against its old base. As at admission, the run reads each pull request's
+reviews, review comments and resolved threads, and re-reads them with the pull request after evaluating, retrying up to
+three times and failing the gates it judges when they keep changing. It applies the admission rules to the pull
+request's current head and base: the size label checks and the clean douwebot approval below, the finding dispositions,
+and the cooldown exemptions. A lookup that fails fails the status. `Gate: review findings dispositioned` is not a
+required check, so its merge-group status only reports. A carried pull request that merged or closed adds nothing to
+these statuses.
 
 A clean douwebot approval is the latest non-dismissed completed verdict on the current head, with no inline or
 review-body findings on that head. The one exception is an inline finding that an approval marks optional with the
 `Optional:` prefix: it stops blocking once its review thread is resolved. Blocking findings, unresolved optional ones
 and review-body findings still block, resolved or not. A clean retry may
-supersede an empty incomplete review, but cannot erase earlier findings. PR Bots uses a read-only
+supersede an empty incomplete review, but cannot erase earlier findings. A maintainer can set aside a review's
+body findings by dismissing that review. Dismissal doesn't set aside its inline findings: they still block, and a
+dismissed approval's `Optional:` findings no longer stop blocking when resolved, because the review is no longer an
+approval. The head still needs a clean approval of its own. PR Bots uses a read-only
 reviewer and a trusted publisher that binds the result to its run and head. The gate verifies that
 receipt, so `CI Review` cannot stand in for douwebot even though both can use the same bot account.
 Maintainer-authorized protected-configuration reviews satisfy the same rule.
@@ -434,7 +595,10 @@ The status blocks merge only while the `main` ruleset lists `PR Review Checks` a
   private triage Slack webhook, escaped and quoted in a code block because the model wrote it. Result
   artifacts are public, so they carry no private report. A
   review job also leaves out a finding on a file outside its check or on a line the pull request did
-  not add or remove, and its result keeps only how many it dropped of each severity.
+  not add or remove, and its result keeps only how many it dropped of each severity. The
+  `tests-and-dependencies` review job also leaves out, uncounted, a finding that claims a syntax
+  error in a changed `with pytest.raises(..., match=f'...')` line by quoting it as `mat'...'`, when
+  that line in the head has no such text and the file compiles.
 - `publish` validates every finding against its check's files, and drops a finding on a line outside
   GitHub's patch for its file, unless GitHub returned no patch for that file, such as a diff too
   large to show. The review body carries every finding on such a file. The job log counts every
@@ -504,9 +668,8 @@ the message sets. When the execution file is missing or unreadable, the error sa
 
 douwebot's OpenCode fallback and `Category Classify`'s OpenCode fallback start every
 OpenCode run on `refuseless/deepseek-v4.1-flash-fast` with `REFUSELESS_API_KEY`.
-`PR Review Checks`, `Community Demand`, and `Feature Digest` start on the same model unless
-[`PR_REVIEW_MODEL_CHAIN`](#pr_review_model_chain-replaces-the-pr-review-checks-chain) replaces their chain. OpenCode
-threat detection holds no Refuseless key, so its default chain is `opencode-go/deepseek-v4.1-flash` alone.
+`PR Review Checks`, `Community Demand`, `Feature Digest`, and OpenCode threat detection start on the same model unless
+[`PR_REVIEW_MODEL_CHAIN`](#pr_review_model_chain-replaces-the-pr-review-checks-chain) replaces their chain.
 Every one of them requires `OPENCODE_API_KEY`, a Console key for the Go workspace.
 `run_with_fallback` in `.github/scripts/douwebot_opencode_run.py` hands a refused run down this chain:
 
@@ -538,6 +701,11 @@ A run moves to the next link when OpenCode exited non-zero and one of these hold
 - A Mistral or Refuseless link rate-limited the run after it took steps: the stream has a `step_finish` event, and its last
   `error` event is a `provider.rate-limit`. The job log says that model rate-limited the run after it took steps, and
   names the link that restarts it.
+- A Refuseless link answered 400 or 404, which OpenCode 2.2.5 types `provider.invalid-request`, before or after the run
+  took steps. Refuseless's [docs](https://docs.refuseless.com/guides/errors.md) name one 400, `bad_request`, and the job log does not
+  hold its body, so the cause of a 400 is unknown. They name 404 `model_not_found` for a model id Refuseless no longer
+  serves. The next link can still serve, so the job log says that model refused the run with that status, and names
+  the link that restarts it. A Go, Mistral or Zen link handles a 400 or 404 like any other error of its type.
 
 `PR Review Checks`, `Community Demand`, `Feature Digest`, and threat detection (`gh_aw_opencode_detect.py`) also pass
 `restart_errors`:
@@ -575,7 +743,7 @@ A run moves to the next link when OpenCode exited non-zero and one of these hold
 
 The next link runs the whole run again from scratch, as its own `Attempt`. Each link runs a run at most once.
 `douwebot` and `Category Classify` pass no `restart_errors`, so on their chain Refuseless hands a run on before its
-first step, or restarts it after a `provider.rate-limit`, and a `provider.quota` after a step fails the job. Go,
+first step, or restarts it after a `provider.rate-limit` or a 400 or 404, and a `provider.quota` after a step fails the job. Go,
 the last link there, never restarts a run. The chain leaves out a link without its key.
 
 OpenCode 2.2.5 types any HTTP 402, and a 429 whose message names a quota, balance, usage or budget limit,
@@ -696,9 +864,8 @@ the `PR Review Checks` cases included:
   run on after `provider.quota`, its [402 codes](https://docs.refuseless.com/guides/errors.md), or
   `provider.rate-limit`, its 429 codes, before the run's first step, and after `provider.transport`,
   `provider.internal` or `provider.auth` there, so an outage or a rejected key does not fail the run. It restarts it after a `provider.rate-limit` once
-  it took steps. It also restarts a run after the `PR Review Checks` failures that restart a Go link, a quota spent
-  mid-run included. Its string error codes do not print in the job log. Threat detection does not pass
-  `REFUSELESS_API_KEY`, so it leaves a Refuseless link out, and its default chain is OpenCode Go alone. A Refuseless run sends Refuseless the same content a Go run
+  it took steps, and after a 400 or 404 `provider.invalid-request`, before or after steps. It also restarts a run after the `PR Review Checks` failures that restart a Go link, a quota spent
+  mid-run included. Its string error codes do not print in the job log. A Refuseless run sends Refuseless the same content a Go run
   sends Go, and Refuseless's [docs](https://docs.refuseless.com) say nothing about data retention or training.
 - A Mistral link runs Mistral's Vibe CLI instead of OpenCode, with the key of the Mistral Pro subscription its
   entry's `secret` names. Its entry's `model` is `mistral/` and the Mistral model id, which the run's Vibe config
@@ -754,9 +921,9 @@ tier:
 The `CI_LINUX_RUNNER` repository variable sets the runner label of `check` and of every Linux job
 it depends on, including the jobs of `pax-web.yml`, except `harness-bubblewrap-integration` and
 `harness-kubernetes-integration`. It also sets the label of the `latest-versions-canary.yml` jobs
-that `ci.yml` runs on tags. Those two reusable workflows read it wherever they run, so it also
-moves the build that `pax-bleeding.yml` publishes and the scheduled canary of
-`latest-versions-canary-nightly.yml`. A fork or other copy sets it when GitHub's standard runners
+that `latest-versions-canary-tag.yml` runs on tags. Those two reusable workflows read it wherever
+they run, so it also moves the build that `pax-bleeding.yml` publishes, the scheduled canary of
+`latest-versions-canary-nightly.yml`, and the PR canary of `latest-versions-canary-pr.yml`. A fork or other copy sets it when GitHub's standard runners
 are too small or unavailable for those jobs. Leave it unset in pydantic/pydantic-ai: unset, each
 job runs on its fallback label: `ubuntu-24.04` for `test-all-extras` and the jobs that restore its
 `all-extras` uv cache (see below), and `ubuntu-latest` for the rest.
@@ -818,15 +985,21 @@ job's image: on another one it never finds the key and downloads the whole envir
 Edit the variable under **Settings → Secrets and variables → Actions → Variables**. The next
 scheduled run reads the new value without a pull request.
 
-# Code owners review dependency and CI config changes
+# Code owners review dependency, CI config and agent instruction changes
 
-`.github/CODEOWNERS` owns two scopes:
+`.github/CODEOWNERS` owns three scopes:
 
 - **Dependency and build config**, owned by `@DouweM`, `@adtyavrdhn`, `@mpfaffenberger` and
   `@dsfaccini`: every `pyproject.toml` and `uv.lock`, `.pre-commit-config.yaml` and `Makefile`.
 - **Everything under `.github/`**, owned by `@dsfaccini` only: workflows, actions, scripts and the
-  rest of the directory. `CODEOWNERS` itself is the exception: `@DouweM` and `@adtyavrdhn` own it
-  too, so the lead maintainers see every ownership change.
+  rest of the directory, with two exceptions. `@DouweM` and `@adtyavrdhn` also own `CODEOWNERS`
+  itself, so the lead maintainers see every ownership change. `api-compatibility-waivers/` has no
+  owner, so a PR that adds a waiver requests no review for it.
+- **Agent instructions and config**, owned by `@dsfaccini`: every `CLAUDE.md` and `AGENTS.md`,
+  everything under an `agent_docs/` directory at any depth, and everything under the root
+  `.agents/`, `.claude/`, `.gemini/` and `.macroscope/`. The skills a package ships in its own
+  `.agents/` directory stay outside this scope. These lines follow the other scopes, so every such
+  file requests `@dsfaccini`.
 
 Code areas, such as the durable runtime and its harness engines, are not listed here. Ownership
 of code areas is moving to per-area review, where each area a PR touches gets an `area-review:<id>`
@@ -889,8 +1062,11 @@ such source with a comment naming that set. Every other workflow gets an unrestr
 - **After editing a workflow `*.md` source, recompile and commit the regenerated `*.lock.yml` in the same change** — a `*.md` edit without its recompiled lock is incomplete, and source and lock drift apart:
 
   ```
-  gh aw compile --action-mode action --action-tag v1.3.1
+  gh aw compile --action-mode action --action-tag v1.3.1 --actions-lock
   ```
+
+  `--actions-lock` also runs `gh actions-lock --no-narrow`, so the compile refreshes
+  [`actions.lock`](#actionslock-pins-every-action-a-workflow-runs).
 
 - **Recompilation is required for anything the lock bakes in:** a source's frontmatter (`on:` triggers, `permissions`, `tools`, `safe-outputs`, jobs, path/`detect` filters) and its `imports:` shared fragments (`shared/*.md`) are inlined into the lock at compile time.
 - **Exception — runtime-resolved prompts need no recompile.** Agent prompts under `shared/prompts/` are fetched at run time (via the `fetch-dynamic-prompt` action / a Logfire-managed variable), not baked into the lock, so editing one takes effect on the next run without recompiling.
@@ -916,8 +1092,8 @@ The agent job runs every setup step before a step that checks out a PR:
 
 gh-aw runs threat detection only on its Copilot, Claude and Codex engines.
 `shared/engine-refuseless.md` sets `safe-outputs.threat-detection.engine: false` and runs our own detector as detection post-steps.
-`.github/scripts/gh_aw_opencode_detect.py` runs the chain [`PR_REVIEW_MODEL_CHAIN`](#pr_review_model_chain-replaces-the-pr-review-checks-chain) names (or, when unset, the default chain, of which it has only the key for `opencode-go/deepseek-v4.1-flash`).
-The post-steps check the script out from the default branch and install OpenCode (and Vibe when the chain names a `mistral/` link) with `setup-douwebot-tools`.
+`.github/scripts/gh_aw_opencode_detect.py` runs the chain [`PR_REVIEW_MODEL_CHAIN`](#pr_review_model_chain-replaces-the-pr-review-checks-chain) names (or, when unset, the default chain).
+The post-steps check the script out from the default branch and install OpenCode (and Vibe when the chain names a `mistral/` link) with `setup-douwebot-tools`, after restoring its cache with their own `actions/cache/restore` step.
 
 - Keep the detector step's id `detection_agentic_execution`. gh-aw's conclusion step reads that step's outcome.
 - The detector sends the prompt gh-aw renders to `GH_AW_PROMPT`. It checks the agent's outputs, never the PR under review.

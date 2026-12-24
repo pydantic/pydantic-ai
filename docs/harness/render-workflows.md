@@ -19,8 +19,6 @@ If you only need background execution, a native Render task around `agent.run(..
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/render/) | [Detailed reference](#task-definitions-and-chained-task-runs)
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
-
 ```mermaid
 flowchart TB
     accTitle: Render Workflows: each model request and tool call as its own task run
@@ -197,6 +195,12 @@ and the calling task run raises it again: its class, or the listed class it subc
 `FallbackExceptionGroup` whose every error is one of these, an `UnsupportedSettingWarning` raised for a `fallback_on`
 that names it, a `PydanticUserError` or a `WorkspaceOutputLimitError` comes back as a `UserError` that names it, and
 other attributes of the error are dropped.
+
+A model task's model error, such as a `ModelHTTPError`, reaches the calling task run as itself, with its fields, so
+[`ModelFallback`](../capabilities/model-fallback.md) and `on_model_request_error` hooks see it. A request the provider
+rejected ([`ModelRequestRejectedError`][pydantic_ai.exceptions.ModelRequestRejectedError], such as a 400) isn't
+retried. Any other model error fails the task run, which `model_options` retries, and the calling task run raises the
+model error from Render's final `TaskRunError`.
 
 Any other failed chained task run can retry while the entry task run waits. Retrying the entry task run restarts
 `agent.run(...)`, so model and tool calls that already finished may run again. The Render SDK also does not let this
@@ -492,6 +496,12 @@ arguments](../durable_execution/overview.md#secrets-in-tool-arguments).
 - **Execution attempts:** The Render SDK doesn't tell a running task which attempt it is, so the
   [`execution_attempt`][pydantic_ai.messages.ModelResponseOrigin.execution_attempt] on the
   [`origin`](../agent.md#replaced-responses) of a retried model request's events stays `1`.
+- **Approvals and answers mid-run:** Waiting inside a run for an approval or an answer, through a
+  [`HandleDeferredToolCalls`](../capabilities/handle-deferred-tool-calls.md#a-handler-that-takes-a-token) handler
+  that takes a token or [`AskUser`](ask-user.md), isn't supported, and the run raises a
+  [`UserError`][pydantic_ai.exceptions.UserError]. Render Workflows has no wait, signal or checkpoint a task could
+  resume from, so a wait would hold the task in process, and a retried task would ask the question again. End the run
+  with [`DeferredToolRequests`](../deferred-tools.md) output instead, and start a new run with the results.
 - **Waits between checks:** Render Workflows has no durable timer, so the waits between checks of a background
   response or a [`BatchModelRequests`](../batch.md#durable-execution) batch are plain sleeps in the entry task: it has to stay up for as
   long as the batch takes, within its timeout, and a retried entry task submits a waiting request again in a new

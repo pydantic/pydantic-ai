@@ -16,7 +16,6 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Required, cast
 
-import httpx2
 from openai import APIError, APIStatusError, AsyncOpenAI, Omit
 from openai.types import Batch as OpenAIBatch, responses
 from pydantic import BaseModel, JsonValue, TypeAdapter
@@ -40,7 +39,7 @@ from .._batch_codec import (
     unrun_error,
 )
 from ..batch import Batch, BatchRequest, BatchResult, BatchResultStatus, BatchStatus, EncodedBatchRequest
-from ._errors import status_error
+from ._errors import TRANSPORT_STATUS_ERRORS, status_error
 from ._responses_model import OpenAIResponsesModel
 from ._settings import OpenAIResponsesModelSettings
 
@@ -191,12 +190,12 @@ async def batch_create(model: OpenAIResponsesModel, requests: Sequence[EncodedBa
         batch = await client.batches.create(
             input_file_id=file.id, endpoint=_ENDPOINT, completion_window='24h', extra_headers=headers
         )
-    except (APIStatusError, httpx2.HTTPStatusError) as error:
-        # `openai` lets a status a retrying transport gave up on through unwrapped.
+    except (APIStatusError, *TRANSPORT_STATUS_ERRORS) as error:
+        # `openai` lets a status a retrying transport gave up on through unwrapped, on a legacy `httpx` client too.
         if error.response.status_code < 500:
             # OpenAI refused to create the batch, so nothing reads the file, which it would otherwise keep for 30 days.
             # After a server error or no response, the batch may have been created, so the file is left for it.
-            with suppress(APIError, httpx2.HTTPStatusError):
+            with suppress(APIError, *TRANSPORT_STATUS_ERRORS):
                 await client.files.delete(file.id)
         raise
     _UPLOADED_INPUT_FILES[batch_credential(model), batch.id] = _UploadedInputFile(file.id)
@@ -236,7 +235,7 @@ async def batch_results(model: OpenAIResponsesModel, batch: Batch) -> list[Batch
         if (uploaded := _UPLOADED_INPUT_FILES.get(uploaded_key)) is not None and uploaded.completed:
             del _UPLOADED_INPUT_FILES[uploaded_key]
             # Every request ran, so the input file isn't needed again; OpenAI would otherwise keep it for 30 days.
-            with suppress(APIError, httpx2.HTTPStatusError):
+            with suppress(APIError, *TRANSPORT_STATUS_ERRORS):
                 await client.files.delete(uploaded.file_id)
     else:
         # The output and error files have no line for a request the batch didn't run, so the input file lists them.
@@ -339,8 +338,12 @@ def batch_group(model: OpenAIResponsesModel) -> str:
     client = batch_client(model)
     group: _Group = {
         'endpoint': hashlib.sha256(str(client.base_url).encode()).hexdigest(),
-        # The client sends its API key's header under its default headers, which can replace it.
-        'credential': credential_hash([client.auth_headers, client.default_headers], client.default_query),
+        # The client sends its API key's header under its default headers, which can replace it, and all of them
+        # over its HTTP client's headers.
+        'credential': credential_hash(
+            [client._client.headers, client.auth_headers, client.default_headers],  # pyright: ignore[reportPrivateUsage]
+            client.default_query,
+        ),
         # An OpenAI batch runs one model.
         'model': model.model_name,
     }

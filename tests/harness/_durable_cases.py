@@ -1,15 +1,18 @@
 """What the built-in engines' `DurableEngineSuite` subclasses share: the cases and scenarios, and how requests count.
 
-`tests/harness/test_durable_tool_io.py` runs the suite under DBOS, and `tests/harness/test_durable_temporal_replay.py`
-under Temporal. `BuiltInEngineSuite` feeds them every case D1 applies to and every scenario the public `SCENARIO_RUNS`
-scripts, and pins the units each case records to its `durable_steps`.
+`tests/harness/test_durable_tool_io.py` runs the suite under DBOS, `tests/harness/test_durable_temporal_replay.py`
+under Temporal, `tests/harness/test_durable_prefect.py` under Prefect, `tests/harness/test_durable_aws_lambda.py` under
+AWS Lambda, `tests/harness/test_durable_absurd.py` under Absurd, `tests/harness/test_durable_pgtask.py` under pgtask,
+and `tests/harness/test_durable_azure_durable_task.py` under Azure Durable Task. `BuiltInEngineSuite` feeds them every
+case D1 applies to and every scenario the public `SCENARIO_RUNS` and `TEST_SCENARIO_RUNS` script, and pins the units
+each case records to its `durable_steps`.
 """
 
 from __future__ import annotations
 
 import os
 from collections import Counter
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from functools import partial
 from pathlib import Path
 from typing import ClassVar, Literal, ParamSpec, TypeVar
@@ -18,12 +21,12 @@ from unittest.mock import patch
 import pytest
 
 from pydantic_ai.capabilities import AbstractCapability
-from pydantic_ai.capabilities.conformance import Calls
+from pydantic_ai.capabilities.conformance import SCENARIO_RUNS, Calls, ScenarioRun
 from pydantic_ai_harness.conformance import HarnessDurableEngineSuite
 from pydantic_ai_harness.spend_limits import InMemorySpendStore
 
 from ..append_only import skip_unless_installed
-from ..capability_cases import Contract, Engine
+from ..capability_cases import TEST_SCENARIO_RUNS, Contract, refusing_file_downloads
 from ._contracts import CASES, PUBLIC, case_marks
 from ._counting_clients import AWS_CLI_COUNT_VARIABLE, REQUESTS
 from .computer_use.display_fakes import ScreenBackend
@@ -52,14 +55,13 @@ def _suite_build(name: str, directory: Path) -> list[AbstractCapability[None]]:
     return build_case(name, directory)
 
 
-def suite_cases(contract: Contract, engine: Engine) -> dict[str, Calls]:
-    """The public cases `contract` applies to, for the suite to run under `engine`: the public `CALLS` and the
-    test-only ones."""
+def suite_cases(contract: Contract) -> dict[str, Calls]:
+    """The public cases `contract` applies to, for the suite to run: the public `CALLS` and the test-only ones."""
     return {
         name: Calls(
             case.calls.made,
             build=partial(_suite_build, name),
-            follow_ups=case.follow_ups_under(engine),
+            follow_ups=case.calls.follow_ups,
             model_profile=case.calls.model_profile,
         )
         for name, case in CASES.items()
@@ -110,20 +112,40 @@ class BuiltInEngineSuite(HarnessDurableEngineSuite):
     aren't pinned.
     """
 
-    durable_steps: ClassVar[Literal['dbos', 'temporal']]
+    durable_steps: ClassVar[
+        Literal['dbos', 'temporal', 'prefect', 'aws_lambda', 'absurd', 'pgtask', 'azure_durable_task']
+    ]
     """The `DurableSteps` field that pins the units each case records under the engine."""
     model_request_units: ClassVar[tuple[str, str]]
     """The engine's unit for a model request, and for a streamed one."""
+    background_in_foreground: ClassVar[bool] = False
+    """What the `runs_background_in_foreground` fixture returns, which `marks` reads too."""
+    scenarios: ClassVar[Mapping[str, ScenarioRun]] = {**SCENARIO_RUNS, **TEST_SCENARIO_RUNS}
+    """The public scenarios, and the ones that check this repository's own tool-result handling."""
+
+    @pytest.fixture
+    def runs_background_in_foreground(self) -> bool:
+        return self.background_in_foreground
 
     @pytest.fixture
     def count_requests(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Callable[[], Mapping[str, int]]:
         return counting_requests(monkeypatch, tmp_path)
 
+    @pytest.fixture(autouse=True)
+    def no_file_downloads(self, request: pytest.FixtureRequest) -> Iterator[None]:
+        """A scenario's run, and its recovery, download no file: an attempt fails the cell."""
+        if 'scenario_name' not in request.fixturenames:
+            yield
+            return
+        with refusing_file_downloads() as attempted:
+            yield
+        assert attempted == [], f'the run downloaded {attempted}'
+
     def expected_units(self, name: str) -> Sequence[str] | None:
         case = CASES.get(name)
         if case is None or case.calls is None:
             return None
-        return case.durable_steps.dbos if self.durable_steps == 'dbos' else case.durable_steps.temporal
+        return case.durable_steps.for_engine(self.durable_steps)
 
     def expected_requests(self, name: str) -> Mapping[str, int] | None:
         case = CASES.get(name)
@@ -139,7 +161,7 @@ class BuiltInEngineSuite(HarnessDurableEngineSuite):
         if case is None or case.calls is None:
             return ()
         marks = case_marks(case, runs_calls=True)
-        if self.durable_steps in case.foreground_under:
-            # The calls run in the foreground, and each run, the first and the recovered one, says so.
+        if self.background_in_foreground and case.calls.follow_ups:
+            # The backgrounded calls run in the foreground, and each run, the first and the recovered one, says so.
             marks.append(pytest.mark.filterwarnings(r'ignore:.* in the foreground:UserWarning'))
         return marks

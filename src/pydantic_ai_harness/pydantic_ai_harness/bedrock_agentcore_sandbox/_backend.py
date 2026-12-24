@@ -65,6 +65,7 @@ from pydantic_ai_harness._workspace_provider import (
     check_timeout,
     command_argv,
     command_deadline,
+    lifecycle_span,
     run_to_completion,
     running_on_asyncio,
     stop_shielded,
@@ -168,9 +169,11 @@ def _pydantic_ai_workspace(encoded):
 
     def read(path, offset, size):
         with open_regular(path) as file:
+            # The size the file has now, so a read that started without one can stop there.
+            total = os.fstat(file.fileno()).st_size
             file.seek(offset)
             data = file.read(size)
-        return {'data': base64.b64encode(data).decode(), 'eof': len(data) < size}
+        return {'data': base64.b64encode(data).decode(), 'eof': len(data) < size, 'size': total}
 
     def write(path, data, append):
         parent = os.path.dirname(path)
@@ -219,7 +222,7 @@ def _pydantic_ai_workspace(encoded):
             with file:
                 return file.read(inline + 1), os.fstat(file.fileno()).st_size
 
-        reply = {'exit_code': None, 'size': 0, 'out': None, 'err': None, 'replaced': False}
+        reply = {'exit_code': None, 'size': 0, 'stdout': None, 'stderr': None, 'replaced': False}
         try:
             rc = captured(directory, 'rc')
             if rc is None:
@@ -230,16 +233,16 @@ def _pydantic_ai_workspace(encoded):
                 if len(status) == 32:
                     raise OSError('the exit status file is too long')
                 reply['exit_code'] = status.decode().strip()
-            (out, out_size), (err, err_size) = head('out'), head('err')
+            (stdout, stdout_size), (stderr, stderr_size) = head('out'), head('err')
         except OSError:
             # The command replaced an output file with something that is not a regular file, or made it unreadable.
             reply['replaced'] = True
             return reply
-        reply['size'] = out_size + err_size
+        reply['size'] = stdout_size + stderr_size
         # Most output is small: return it now and clean up, saving a round trip per stream. Decided on
         # what was read, as a process the command left in the background can still be writing.
-        if len(out) + len(err) <= inline:
-            reply.update(out=base64.b64encode(out).decode(), err=base64.b64encode(err).decode())
+        if len(stdout) + len(stderr) <= inline:
+            reply.update(stdout=base64.b64encode(stdout).decode(), stderr=base64.b64encode(stderr).decode())
             shutil.rmtree(directory, ignore_errors=True)
         return reply
 
@@ -286,13 +289,14 @@ class _Reply(TypedDict):
 class _Chunk(TypedDict):
     data: str
     eof: bool
+    size: int
 
 
 class _Finished(TypedDict):
     exit_code: str | None
     size: int
-    out: str | None
-    err: str | None
+    stdout: str | None
+    stderr: str | None
     replaced: bool
 
 
@@ -308,15 +312,15 @@ _NONE = TypeAdapter(None)
 _TAIL = TypeAdapter(tuple[str, str])
 
 
-def new_client(region_name: str | None, *, retry: bool) -> BedrockAgentCoreClient:
-    """A `bedrock-agentcore` client, retrying idempotent calls or making one attempt only.
+def new_client(session: boto3.Session | None, region_name: str | None, *, retry: bool) -> BedrockAgentCoreClient:
+    """A `bedrock-agentcore` client from `session`, or boto3's default one, retrying idempotent calls or making one attempt only.
 
     Building one reads files: do it off the event loop.
     """
     config = _RETRYING_CONFIG if retry else _SINGLE_ATTEMPT_CONFIG
     # boto3-stubs types `client` as one overload per AWS service, and those whose stubs are not
     # installed return an unknown type, which leaves the overloaded member partly unknown.
-    return boto3.client('bedrock-agentcore', region_name=region_name, config=config)  # pyright: ignore[reportUnknownMemberType]
+    return (session or boto3).client('bedrock-agentcore', region_name=region_name, config=config)  # pyright: ignore[reportUnknownMemberType]
 
 
 async def _complete(call: Callable[[], Awaitable[None]]) -> None:
@@ -388,11 +392,11 @@ def translated(session_id: str | None) -> Generator[None]:
         raise mapped from error
 
 
-async def stop_session(ref: WorkspaceRef, *, region_name: str | None) -> None:
+async def stop_session(ref: WorkspaceRef, *, session: boto3.Session | None, region_name: str | None) -> None:
     """Stop the session `ref` names; one that has already ended returns quietly."""
     code_interpreter, session_id = split_ref(ref)
     # Stopping twice is harmless: the second attempt finds the session terminated.
-    client = await anyio.to_thread.run_sync(lambda: new_client(region_name, retry=True))
+    client = await anyio.to_thread.run_sync(lambda: new_client(session, region_name, retry=True))
 
     def stop() -> None:
         try:
@@ -425,8 +429,9 @@ class BedrockAgentCoreSandboxBackend(WorkspaceBackend, SupportsCommands, Support
 
     Args:
         ref: Identity of a running session to attach to.
-        region_name: AWS region of the code interpreter; boto3's configured region when `None`. A ref
-            does not record its region, so attach with the region the session was started in.
+        session: A `boto3.Session` whose credentials and region to use; boto3's default chain when `None`.
+        region_name: AWS region of the code interpreter; `session`'s, or boto3's configured region, when
+            `None`. A ref does not record its region, so attach with the region the session was started in.
         code_interpreter: The AWS-managed `aws.codeinterpreter.v1`, or the id of a code interpreter
             you created, for example one with network access. An unknown one raises
             `WorkspaceUnavailableError` on first use.
@@ -443,6 +448,7 @@ class BedrockAgentCoreSandboxBackend(WorkspaceBackend, SupportsCommands, Support
         self,
         *,
         ref: WorkspaceRef | None = None,
+        session: boto3.Session | None = None,
         region_name: str | None = None,
         code_interpreter: str = DEFAULT_CODE_INTERPRETER,
         session_timeout: int = DEFAULT_SESSION_TIMEOUT,
@@ -459,6 +465,7 @@ class BedrockAgentCoreSandboxBackend(WorkspaceBackend, SupportsCommands, Support
         if ref is not None:
             self._code_interpreter, self._session_id = split_ref(ref)
         self._ref = ref
+        self._aws_session = session
         self._region_name = region_name
         self._session_timeout = session_timeout
         self._working_dir = absolute_path('working_dir', working_dir)
@@ -477,32 +484,46 @@ class BedrockAgentCoreSandboxBackend(WorkspaceBackend, SupportsCommands, Support
 
     async def _session(self) -> tuple[tuple[BedrockAgentCoreClient, BedrockAgentCoreClient], str]:
         async with self._lock:
-            if self._clients is None:
-                region_name = self._region_name
-                self._clients = await anyio.to_thread.run_sync(
-                    lambda: (new_client(region_name, retry=True), new_client(region_name, retry=False))
-                )
-            clients = self._clients
-            client = clients[0]
             if self._session_id is None:
-
-                async def start() -> None:
-                    with translated(None):
-                        response = await anyio.to_thread.run_sync(
-                            lambda: client.start_code_interpreter_session(
-                                codeInterpreterIdentifier=self._code_interpreter,
-                                sessionTimeoutSeconds=self._session_timeout,
-                            )
-                        )
-                    # Recorded inside the call that outlives a cancelled caller, so the billed
-                    # session can always be found and stopped.
-                    session_id = self._session_id = response['sessionId']
-                    self._ref = WorkspaceRef(provider=PROVIDER, id=f'{self._code_interpreter}/{session_id}')
-                    logger.info('Started AgentCore Code Interpreter session %s', session_id)
-
-                await _complete(start)
+                with lifecycle_span(self, PROVIDER, attach=False):
+                    clients = await self._clients_locked()
+                    await self._start_session_locked(clients[0])
+            else:
+                clients = await self._clients_locked()
             assert self._session_id is not None
             return clients, self._session_id
+
+    async def _clients_locked(self) -> tuple[BedrockAgentCoreClient, BedrockAgentCoreClient]:
+        """The retrying and single-attempt clients, made on first use; the caller holds `_lock`."""
+        if self._clients is None:
+            session, region_name = self._aws_session, self._region_name
+            self._clients = await anyio.to_thread.run_sync(
+                lambda: (
+                    new_client(session, region_name, retry=True),
+                    new_client(session, region_name, retry=False),
+                )
+            )
+        return self._clients
+
+    async def _start_session_locked(self, client: BedrockAgentCoreClient) -> None:
+        """Start the Code Interpreter session; the caller holds `_lock`."""
+
+        async def start() -> None:
+            with translated(None):
+                response = await anyio.to_thread.run_sync(
+                    lambda: client.start_code_interpreter_session(
+                        codeInterpreterIdentifier=self._code_interpreter,
+                        sessionTimeoutSeconds=self._session_timeout,
+                    )
+                )
+            # Recorded inside the call that outlives a cancelled caller, so the billed
+            # session can always be found and stopped.
+            session_id = self._session_id = response['sessionId']
+            self._ref = WorkspaceRef(provider=PROVIDER, id=f'{self._code_interpreter}/{session_id}')
+            logger.info('Started AgentCore Code Interpreter session %s', session_id)
+
+        # A ref names a session that is already running, so there is nothing to attach to.
+        await _complete(start)
 
     async def _invoke(
         self, name: ToolNameType, arguments: ToolArgumentsTypeDef, *, retry: bool
@@ -552,6 +573,11 @@ class BedrockAgentCoreSandboxBackend(WorkspaceBackend, SupportsCommands, Support
             ) from error
 
     async def _read(self, path: str, limit: int | None = None) -> bytes:
+        """At most `limit` bytes of `path`; without one, the size the file had at the first chunk bounds the read.
+
+        That bound comes with the first chunk rather than from a `stat` before it, so a small file is one call, and a
+        file growing meanwhile still can't make the read run on.
+        """
         chunks: list[bytes] = []
         offset = 0
         while True:
@@ -561,9 +587,13 @@ class BedrockAgentCoreSandboxBackend(WorkspaceBackend, SupportsCommands, Support
             # The kernel is shared with the agent's code: refuse a reply that overshoots or stalls the read.
             if len(data) > size or (size and not data and not chunk['eof']):
                 raise WorkspaceError(f'AgentCore returned {len(data)} bytes for a {size}-byte read of {path!r}.')
+            if limit is None:
+                limit = chunk['size']
+            # A file that grew between the kernel sizing it and reading it gives back more than that size.
+            data = data[: max(limit - offset, 0)]
             chunks.append(data)
             offset += len(data)
-            if chunk['eof'] or offset == limit:
+            if chunk['eof'] or offset >= limit:
                 return b''.join(chunks)
 
     async def working_dir(self) -> str:
@@ -581,8 +611,7 @@ class BedrockAgentCoreSandboxBackend(WorkspaceBackend, SupportsCommands, Support
         return self._resolved_working_dir
 
     async def read_bytes(self, path: str) -> bytes:
-        # The size bounds the read, so a file growing meanwhile can't make it run on.
-        return await self._read(path, (await self.stat(path)).size)
+        return await self._read(path)
 
     async def write_bytes(self, path: str, data: bytes) -> None:
         # An empty file is still one write, which creates it.
@@ -649,8 +678,8 @@ class BedrockAgentCoreSandboxBackend(WorkspaceBackend, SupportsCommands, Support
                     # error; read what it wrote and clean up whatever the outcome.
                     logger.debug('Could not stop AgentCore task %s', task_id, exc_info=True)
             try:
-                out, err = await self._code(_TAIL, 'tail', directory=directory, limit=_PARTIAL_OUTPUT_BYTES)
-                partial = (_decode(out, _PARTIAL_OUTPUT_BYTES), _decode(err, _PARTIAL_OUTPUT_BYTES))
+                stdout, stderr = await self._code(_TAIL, 'tail', directory=directory, limit=_PARTIAL_OUTPUT_BYTES)
+                partial = (_decode(stdout, _PARTIAL_OUTPUT_BYTES), _decode(stderr, _PARTIAL_OUTPUT_BYTES))
             finally:
                 await self._code(_NONE, 'clean_up', directory=directory)
 
@@ -679,7 +708,7 @@ class BedrockAgentCoreSandboxBackend(WorkspaceBackend, SupportsCommands, Support
         cleaned_up = False
         try:
             finished = await self._code(_FINISHED_REPLY, 'finished', directory=directory, inline=_READ_CHUNK_BYTES)
-            cleaned_up = finished['out'] is not None
+            cleaned_up = finished['stdout'] is not None
             return await self._result(directory, finished)
         finally:
             if not cleaned_up:
@@ -705,18 +734,18 @@ class BedrockAgentCoreSandboxBackend(WorkspaceBackend, SupportsCommands, Support
             raise WorkspaceError(
                 f'The AgentCore command recorded an exit code that is not a number: {exit_code!r}'
             ) from None
-        if finished['out'] is not None and finished['err'] is not None:
-            stdout, stderr = base64.b64decode(finished['out']), base64.b64decode(finished['err'])
+        if finished['stdout'] is not None and finished['stderr'] is not None:
+            stdout, stderr = base64.b64decode(finished['stdout']), base64.b64decode(finished['stderr'])
             if len(stdout) + len(stderr) > _READ_CHUNK_BYTES:
                 raise WorkspaceError('AgentCore returned more inline command output than was asked for.')
             return CommandResult(
                 exit_code=code, stdout=stdout.decode(errors='replace'), stderr=stderr.decode(errors='replace')
             )
-        out, err = f'{directory}/out', f'{directory}/err'
+        stdout_path, stderr_path = f'{directory}/out', f'{directory}/err'
         if finished['size'] <= _MAX_OUTPUT_BYTES:
             # A process the command left in the background can still be writing, so the reads stop at the limit too.
-            stdout = await self._read(out, _MAX_OUTPUT_BYTES + 1)
-            stderr = await self._read(err, _MAX_OUTPUT_BYTES + 1 - len(stdout))
+            stdout = await self._read(stdout_path, _MAX_OUTPUT_BYTES + 1)
+            stderr = await self._read(stderr_path, _MAX_OUTPUT_BYTES + 1 - len(stdout))
             if len(stdout) + len(stderr) <= _MAX_OUTPUT_BYTES:
                 return CommandResult(
                     exit_code=code,
@@ -726,6 +755,6 @@ class BedrockAgentCoreSandboxBackend(WorkspaceBackend, SupportsCommands, Support
         raise WorkspaceOutputLimitError(
             'AgentCore command output exceeded the 4 MiB limit; redirect it to a file and read part of it instead',
             limit=_MAX_OUTPUT_BYTES,
-            stdout=(await self._read(out, _OUTPUT_PREVIEW_BYTES)).decode(errors='replace'),
-            stderr=(await self._read(err, _OUTPUT_PREVIEW_BYTES)).decode(errors='replace'),
+            stdout=(await self._read(stdout_path, _OUTPUT_PREVIEW_BYTES)).decode(errors='replace'),
+            stderr=(await self._read(stderr_path, _OUTPUT_PREVIEW_BYTES)).decode(errors='replace'),
         )

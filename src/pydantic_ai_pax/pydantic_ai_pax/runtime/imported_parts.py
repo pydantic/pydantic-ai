@@ -142,22 +142,25 @@ ClaudeCodePart = (
     | ClaudeCodeNoticePart
 )
 
+_SETUP_LISTINGS = {
+    'skill_listing': 'its skills',
+    'agent_listing_delta': 'its sub-agent types',
+    'deferred_tools_delta': 'its deferred tools',
+    'mcp_instructions_delta': "its MCP servers' instructions",
+    'environment': 'its environment (working directory, platform)',
+    'model': 'the model it ran',
+    'session_context': 'its session context',
+}
+"""Setup attachments that only listed Claude Code's own setup, by what they listed: each becomes a one-line note.
+
+Pax has its own tools, skills, and environment, so the listings would only cost tokens and mislead the model.
+`remote_session_change` is setup too, but not a listing, so it stays whole, as do `instructions` (`CLAUDE.md`).
+"""
+
 _CLAUDE_CODE_ATTACHMENTS: dict[str, type[ClaudeCodePart]] = {
     **dict.fromkeys(('file', 'edited_text_file', 'compact_file_reference', 'directory'), ClaudeCodeFilePart),
     **dict.fromkeys(('instructions', 'nested_memory'), ClaudeCodeMemoryPart),
-    **dict.fromkeys(
-        (
-            'skill_listing',
-            'agent_listing_delta',
-            'deferred_tools_delta',
-            'mcp_instructions_delta',
-            'environment',
-            'model',
-            'session_context',
-            'remote_session_change',
-        ),
-        ClaudeCodeSetupPart,
-    ),
+    **dict.fromkeys((*_SETUP_LISTINGS, 'remote_session_change'), ClaudeCodeSetupPart),
 }
 """The class for each attachment type that is not session state; the rest are `ClaudeCodeReminderPart`s."""
 
@@ -179,7 +182,9 @@ CODEX = ImportedSource('Codex')
 
 
 def claude_code_attachment(attachment_type: str, content: str, *, at: datetime) -> ClaudeCodePart:
-    """What Claude Code rendered for an attachment of `attachment_type`."""
+    """What Claude Code rendered for an attachment of `attachment_type`, or a one-line note for a listing of its setup."""
+    if listed := _SETUP_LISTINGS.get(attachment_type):
+        content = f"Claude Code's harness listed {listed} here, for its own setup; none of it applies in Pax."
     cls = _CLAUDE_CODE_ATTACHMENTS.get(attachment_type, ClaudeCodeReminderPart)
     return cls(content=content, source=CLAUDE_CODE, type=attachment_type, timestamp=at)
 

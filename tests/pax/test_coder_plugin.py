@@ -29,8 +29,9 @@ from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.usage import RequestUsage, UsageLimits
-from pydantic_ai_harness.coder import Coder
-from pydantic_ai_harness.report_stale_files import ReportStaleFiles, StaleFilesPart
+from pydantic_ai_harness.coder import MAX_IMAGE_SIDE, Coder
+from pydantic_ai_harness.file_system import FileSystem
+from pydantic_ai_harness.report_stale_files import ReportStaleFiles, StaleFilesState
 from pydantic_ai_harness.sub_agents import SubAgents
 from pydantic_ai_harness.wrap_up_at_limits import WrapUpAtLimits, WrapUpPart, wrapped_up_by
 from pydantic_ai_pax import Session
@@ -39,12 +40,13 @@ from pydantic_ai_pax.builtin_plugins.coder import CoderPlugin, CoderSettings, Co
 from pydantic_ai_pax.builtin_plugins.compaction import CompactionPlugin
 from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config import PluginSettings
+from pydantic_ai_pax.config.builtins import DEFAULT_PLUGINS
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import PluginHost, SessionStart, collect
 from pydantic_ai_pax.plugins.loader import PluginLoader
 from pydantic_ai_pax.ui.menus import dialogs
-from pydantic_ai_pax.ui.menus.field_menu import FieldMenu, run_flow
-from tests.function_model_prefix import REQUEST_SCOPED_PROMPT_DROPPED
+from pydantic_ai_pax.ui.menus.field_menu import FieldMenu, run_flow_async
+from tests.pax.dialog_script import Back, ScriptedDialogs, Type
 from tests.pax.menu_script import Script, pick, typed
 
 
@@ -87,17 +89,19 @@ def test_settings_source_validates_saves_and_resets() -> None:
     (
         unrestricted,
         sub_agents,
+        _task_control,
         folders,
         _skill_folders,
         skills,
-        _delegate_models,
+        _sub_agent_models,
         _review_agent,
         _verify,
-        session_recall,
+        conversation_search,
         _cache,
         stale,
+        _instructions,
     ) = source.rows()
-    assert source.current(session_recall) == 'true'
+    assert source.current(conversation_search) == 'true'
     assert (source.current(skills), skills.display(source.current(skills))) == ('[]', 'All on')
     assert source.current(unrestricted) == 'false'
     assert source.apply(unrestricted, 'true') == 'Saved Unrestricted filesystem.'
@@ -136,7 +140,7 @@ def test_menu_edits_save_only_chosen_settings() -> None:
     assert saved[-1] == {'unrestricted_filesystem': True}
 
 
-def test_enter_on_skill_folders_turned_off_keeps_them_off() -> None:
+async def test_enter_on_skill_folders_turned_off_keeps_them_off() -> None:
     """The editor opens holding `[]`, so Enter keeps skills off."""
     saved: list[dict[str, JsonValue]] = []
     host = PluginHost[object](
@@ -155,7 +159,7 @@ def test_enter_on_skill_folders_turned_off_keeps_them_off() -> None:
         choices=[],
         texts=[typed('[]'), typed('')],
     )
-    assert run_flow(menu, script.runners) == ['Reset Skill folders.']
+    assert await run_flow_async(menu, script.runners) == ['Reset Skill folders.']
     assert saved == [{}]
     assert menu.initial(skill_folders) == '', 'a setting at its default opens empty'
 
@@ -344,11 +348,7 @@ async def test_coder_plugin_combines_with_plain_wrap_up_at_limits(tmp_path: Path
     assert [(part.content, part.limit) for part in overridden_parts] == [('Run override.', 'request_limit')]
 
 
-CHANGED = (
-    'These files changed in the workspace after you last read or wrote them, so what you saw of them is out of date. '
-    'Read them again before relying on them or editing them:\n'
-    '- `notes.txt`'
-)
+CHANGED = 'Changed:\n- `notes.txt`'
 
 
 def coder_capabilities(**settings: JsonValue) -> list[AgentCapability[None]]:
@@ -361,14 +361,14 @@ def coder_capabilities(**settings: JsonValue) -> list[AgentCapability[None]]:
     return list(collect(CoderPlugin[None].from_host(host)).capabilities)
 
 
-def notices(messages: list[ModelMessage]) -> list[list[str]]:
-    """The stale-file notices each model request carried, one list per request."""
-    requests: list[list[str]] = [[]]
+def notices(messages: list[ModelMessage]) -> list[list[str | None]]:
+    """The stale-file statements each model request carried, one list per request: `None` for a withdrawal."""
+    requests: list[list[str | None]] = [[]]
     for message in messages:
         if isinstance(message, ModelResponse):
             requests.append([])
         else:
-            requests[-1].extend(part.content for part in message.parts if isinstance(part, StaleFilesPart))
+            requests[-1].extend(part.text for part in message.parts if isinstance(part, StaleFilesState))
     return requests[:-1]
 
 
@@ -391,7 +391,6 @@ def test_report_stale_files_is_off_by_default() -> None:
     assert sum(isinstance(capability, ReportStaleFiles) for capability in on) == 1
 
 
-@pytest.mark.moves_cache_prefix(reason=REQUEST_SCOPED_PROMPT_DROPPED)
 @pytest.mark.parametrize('enabled', [False, True])
 async def test_a_stale_file_edited_between_prompts_is_named_on_the_next_request(tmp_path: Path, enabled: bool) -> None:
     """The user edits a file the model read; the next prompt's request says so, only with the setting on."""
@@ -406,11 +405,11 @@ async def test_a_stale_file_edited_between_prompts_is_named_on_the_next_request(
     await session.prompt('read the notes')
     notes.write_text('edited by the user\n')
     await session.prompt('and now?')
-    # Each prompt makes two requests: one that reads, one after the read that answers.
-    assert notices(session.messages) == ([[], [], [CHANGED], []] if enabled else [[], [], [], []])
+    # Each prompt makes a request that reads and one that answers. On the second prompt, the re-read withdraws the
+    # statement, which reaches the model in the user turn, so the model reads once more before it answers.
+    assert notices(session.messages) == ([[], [], [CHANGED], [None], []] if enabled else [[], [], [], []])
 
 
-@pytest.mark.moves_cache_prefix(reason=REQUEST_SCOPED_PROMPT_DROPPED)
 async def test_a_stale_file_edited_during_a_run_is_named_until_read_again(tmp_path: Path) -> None:
     notes = tmp_path / 'notes.txt'
     notes.write_text('first draft\n')
@@ -434,10 +433,9 @@ async def test_a_stale_file_edited_during_a_run_is_named_until_read_again(tmp_pa
         plugins=coder_capabilities(report_stale_files=True),
     )
     await session.prompt('read the notes')
-    assert notices(session.messages) == [[], [], [CHANGED], []]
+    assert notices(session.messages) == [[], [], [CHANGED], [None]]
 
 
-@pytest.mark.moves_cache_prefix(reason=REQUEST_SCOPED_PROMPT_DROPPED)
 async def test_stale_file_reads_inside_run_code_are_recorded(tmp_path: Path) -> None:
     """With code mode, `read_file` called from `run_code` is recorded like a direct call."""
     pytest.importorskip('pydantic_monty')
@@ -457,7 +455,7 @@ async def test_stale_file_reads_inside_run_code_are_recorded(tmp_path: Path) -> 
     await session.prompt('read the notes')
     notes.write_text('edited by the user\n')
     await session.prompt('and now?')
-    assert notices(session.messages) == [[], [], [CHANGED], []]
+    assert notices(session.messages) == [[], [], [CHANGED], [None], []]
 
 
 def test_a_delegate_model_saves_only_the_fields_chosen() -> None:
@@ -530,3 +528,88 @@ async def test_coder_plugin_threshold_leaves_the_compaction_plugins_summary_to_i
 
     assert result.output == 'done'
     assert summarized_after == [2]
+
+
+def test_menu_rows_cover_every_setting() -> None:
+    keys = {row.key for row in CoderSource(coder_host()).rows()}
+    assert keys == CoderSettings.model_fields.keys() - {'workspace', 'repo_context'}
+
+
+async def test_reset_restores_the_shipped_defaults(tmp_path: Path) -> None:
+    (shipped,) = [plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'coder']
+    loader: PluginLoader[None] = PluginLoader(
+        store=SettingsStore(tmp_path / 'config.db'),
+        console=Console(file=io.StringIO()),
+        commands=Commands(),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
+        builtin=(shipped,),
+        project=(shipped.model_copy(update={'settings': {**shipped.settings, 'agent_folders': ['repo']}}),),
+    )
+    await loader.load_all()
+    menu = loader.settings_menu('coder')
+    assert menu is not None
+    source = menu.source
+    assert source.current(next(row for row in source.rows() if row.key == 'agent_folders')) == '["repo"]', (
+        "the repository's declaration is the one loaded"
+    )
+    rows = {row.key: row for row in source.rows()}
+    for key, edited in (('unrestricted_filesystem', 'false'), ('agent_folders', '[]'), ('sub_agents', 'true')):
+        row = rows[key]
+        shipped_value = json.dumps(shipped.settings[key])
+        assert row.default == shipped_value
+        source.apply(row, edited)
+        source.reset(row)
+        assert source.current(row) == shipped_value
+    await loader.unload('coder')
+
+
+def test_review_downsizes_images_like_the_other_specialists() -> None:
+    plugin = CoderPlugin[object].from_host(coder_host(review_agent=True, skill_folders=[]))
+    coder, *_ = plugin.get_capabilities()
+    assert isinstance(coder, Coder)
+    capabilities = cast(Coder[object], coder).capabilities
+    (delegation,) = [capability for capability in capabilities if isinstance(capability, SubAgents)]
+    (review,) = delegation.agents
+    (file_system,) = [c for c in review.agent.root_capability.capabilities if isinstance(c, FileSystem)]
+    assert file_system.max_image_side == MAX_IMAGE_SIDE
+
+
+async def test_instructions_are_edited_over_several_lines() -> None:
+    host = coder_host(instructions='Keep it short.')
+    menu = CoderPlugin[object].from_host(host).settings_menu()
+    assert menu is not None
+    edit = menu.actions['instructions']
+    guidance = 'Run the tests.\nThen run the linter.'
+    asked = ScriptedDialogs([Type(text=guidance)])
+    assert await edit(asked) == ['Saved Instructions.']
+    (shown,) = asked.asked
+    assert (shown.kind, shown.initial, shown.multiline) == ('text', 'Keep it short.', True)
+    assert host.settings(CoderSettings).instructions == guidance, 'several lines round-trip unchanged'
+    [row] = [row for row in menu.source.rows() if row.key == 'instructions']
+    assert menu.source.current(row) == 'Run the tests. …'
+    unchanged = ScriptedDialogs([Type(text=guidance)])
+    assert await edit(unchanged) == [] and unchanged.asked[0].initial == guidance
+    assert await edit(ScriptedDialogs([Back()])) == []
+    assert await edit(ScriptedDialogs([Type(text='')])) == ['Reset Instructions.']
+    assert host.settings(CoderSettings).instructions is None
+    fresh = ScriptedDialogs([Type(text='Be brief.')])
+    assert await edit(fresh) == ['Saved Instructions.']
+    assert fresh.asked[0].initial == '', 'unset instructions open an empty editor'
+
+
+async def test_another_factory_under_the_coder_id_gets_no_built_in_defaults(tmp_path: Path) -> None:
+    (shipped,) = [plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'coder']
+    store = SettingsStore(tmp_path / 'config.db')
+    store.save_plugin(PluginSettings(id='coder', factory='pydantic_ai_pax.builtin_plugins.repo_context'))
+    loader: PluginLoader[None] = PluginLoader(
+        store=store,
+        console=Console(file=io.StringIO()),
+        commands=Commands(),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
+        builtin=(shipped,),
+    )
+    await loader.load_all()
+    (entry,) = loader.entries()
+    assert entry.loaded is not None and entry.declaration.factory != shipped.factory
+    assert entry.loaded.host.default_settings == {}
+    await loader.unload('coder')

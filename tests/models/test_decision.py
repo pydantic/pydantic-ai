@@ -239,6 +239,8 @@ async def test_decision_model_preserves_image_evidence_in_state(allow_model_requ
                     'content': json.dumps({'error': '["before","<image 5>","after"]'}, separators=(',', ':')),
                 }
             },
+            # The history shows the model calling tools this agent doesn't define.
+            {'system': 'The following tool(s) are no longer available: `failed_lookup`, `lookup`'},
         ],
         'text': 'Current prompt.\n\n<image 6>',
     }
@@ -268,6 +270,7 @@ async def test_decision_model_keeps_structured_tool_return_items_beside_an_image
                 {'tool_return': {'name': 'weather', 'content': '[{"temp":20},"<image 1>"]'}},
                 {'tool_call': {'name': 'weather', 'args': {}}},
                 {'tool_return': {'name': 'weather', 'content': '{"error":"[{\\"temp\\":20},\\"<image 2>\\"]"}'}},
+                {'system': 'The following tool(s) are no longer available: `weather`'},
             ],
             'text': 'Decide.',
         }
@@ -978,6 +981,7 @@ async def test_thinking_goes_into_the_history(allow_model_requests: None):
                 {'tool_call': {'name': 'look_up_order', 'args': {'order_id': 42}}},
                 {'tool_return': {'name': 'look_up_order', 'content': 'Shipped.'}},
                 {'assistant': 'It has shipped.'},
+                {'system': 'The following tool(s) are no longer available: `look_up_order`'},
             ],
             'text': 'Thanks!',
         }
@@ -3627,6 +3631,21 @@ async def test_a_capability_route_label_collision_renames_the_capability(allow_m
             'refund (capability)': None,
             'refund': 'Return a payment to the customer.',
         }
+    )
+
+
+async def test_a_lowered_capability_route_leaves_its_description_out(allow_model_requests: None):
+    """A capability below `'operator'` is still a route, but its description, which a lower authority wrote, is not.
+
+    Not a VCR test: the route question is built before any request, so its criteria are what this test checks.
+    """
+    refunds, shipping = deferred_capabilities()
+    model = RoutingDecisionModel({'Triage': 0.9, 'refunds': 0.05, 'shipping': 0.05})
+    agent = Agent(model, output_type=Triage, capabilities=[refunds.with_authority('none'), shipping])
+    await agent.run('Has my refund gone through?')
+
+    assert route_question(model).criteria == snapshot(
+        {'Triage': 'Triage a support ticket.', 'refunds': None, 'shipping': 'Use for where an order is.'}
     )
 
 

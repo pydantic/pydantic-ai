@@ -11,9 +11,14 @@ import pytest
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace, on_event
 from pydantic_ai.in_flight import InFlightRegistry, InFlightWorkEvent
-from pydantic_ai.messages import ToolReturnPart
-from pydantic_ai_harness.shell import CommandStartedEvent, Shell, ShellToolset
-from pydantic_ai_harness.shell._jobs import Job
+from pydantic_ai.messages import CapabilityEvent, ToolReturnPart
+from pydantic_ai_harness.shell import (
+    CommandBackgroundedEvent,
+    CommandOutputEvent,
+    CommandStartedEvent,
+    Shell,
+    ShellToolset,
+)
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from .._tool_calls import scripted_model
@@ -203,36 +208,27 @@ async def test_persistent_shell_lists_a_job_until_it_exits(
             os.killpg(int(output.split('kill -- -')[1].split('`')[0]), signal.SIGTERM)
 
 
-async def test_a_foreground_command_that_exits_during_the_last_wait_is_settled(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    read_status = Job.read_status
-    polls: list[bool] = []
+class LiveAtFirstOutput(AbstractCapability[None]):
+    def __init__(self) -> None:
+        self.live: list[list[tuple[str, str]]] = []
 
-    async def exits_during_the_first_sleep(job: Job) -> tuple[str | None, int | None]:
-        # The first read reports the job running, but it has exited by the end of the sleep that follows.
-        if not polls:
-            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-                # real-wait: a real subprocess exits without setting an event
-                while (await read_status(job))[1] is None:
-                    # The job may already have finished on the first check.
-                    await anyio.sleep(0.01)  # pragma: lax no cover
-            polls.append(True)
-            return None, None
-        polled = await read_status(job)
-        polls.append(polled[1] is None)
-        return polled
+    @on_event(CommandOutputEvent)
+    async def observe(self, ctx: RunContext[None], event: CommandOutputEvent) -> None:
+        self.live.append(_live(ctx.in_flight))
 
-    monkeypatch.setattr(Job, 'read_status', exits_during_the_first_sleep)
+
+async def test_a_foreground_job_is_listed_while_the_call_waits_for_it(tmp_path: Path) -> None:
+    # The job is on the registry from the moment it starts, not after the launcher's wait ends.
+    watch = LiveAtFirstOutput()
     seen = Seen()
     agent = Agent(
-        scripted_model([('shell', {'command': 'true', 'timeout': 0.01})]),
+        scripted_model([('shell', {'command': 'echo hi; sleep 0.3'})]),
         deps_type=type(None),
-        capabilities=[LocalWorkspace(tmp_path), Shell[None](denied_commands=[], tools=['shell']), seen],
+        capabilities=[LocalWorkspace(tmp_path), Shell[None](denied_commands=[], tools=['shell']), watch, seen],
     )
     await agent.run('go')
-    # The wait's one poll and the result's status read: settling adds no read of its own.
-    assert polls == [True, False]
+    assert [len(live) for live in watch.live][:1] == [1]
+    # Once the launcher reports the exit code, the call settles its job.
     assert seen.events == [('started', 'shell_job', 'detach'), ('settled', 'shell_job', 'detach')]
 
 
@@ -264,4 +260,53 @@ async def test_a_failed_persistent_call_settles_the_job_it_stopped(tmp_path: Pat
     with pytest.raises(RuntimeError, match='boom'):
         await agent.run('go')
     # The call could not hand back its handles, so it stopped the job and no longer lists it.
+    assert _live(registries[0]) == []
+
+
+async def test_a_cancelled_backgrounded_emit_stops_the_launched_job(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    registries: list[InFlightRegistry] = []
+    emit = RunContext.emit
+
+    async def cancelled_emit(self: RunContext[None], event: CapabilityEvent) -> CapabilityEvent:
+        if isinstance(event, CommandBackgroundedEvent):
+            registries.append(self.in_flight)
+            assert _live(self.in_flight) != []
+            raise anyio.get_cancelled_exc_class()('cancelled at emit')
+        return await emit(self, event)
+
+    monkeypatch.setattr(RunContext, 'emit', cancelled_emit)
+    agent = Agent(
+        scripted_model([('shell', {'command': 'sleep 300', 'mode': 'background'})]),
+        deps_type=type(None),
+        capabilities=[LocalWorkspace(tmp_path), Shell[None](denied_commands=[], tools=['shell'])],
+    )
+    with pytest.raises(anyio.get_cancelled_exc_class()):
+        await agent.run('go')
+    # Cancellation at the emit cannot return the handles, so the covered cleanup stops and settles the job.
+    assert _live(registries[0]) == []
+
+
+async def test_a_cancelled_start_command_emit_stops_the_launched_job(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    registries: list[InFlightRegistry] = []
+    emit = RunContext.emit
+
+    async def cancelled_emit(self: RunContext[None], event: CapabilityEvent) -> CapabilityEvent:
+        if isinstance(event, CommandBackgroundedEvent):
+            registries.append(self.in_flight)
+            assert _live(self.in_flight) != []
+            raise anyio.get_cancelled_exc_class()('cancelled at emit')
+        return await emit(self, event)  # pragma: no cover
+
+    monkeypatch.setattr(RunContext, 'emit', cancelled_emit)
+    agent = Agent(
+        scripted_model([('start_command', {'command': 'sleep 300'})]),
+        deps_type=type(None),
+        capabilities=[LocalWorkspace(tmp_path), Shell[None](denied_commands=[], tools=['start_command'])],
+    )
+    with pytest.raises(anyio.get_cancelled_exc_class()):
+        await agent.run('go')
     assert _live(registries[0]) == []

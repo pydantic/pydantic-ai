@@ -10,6 +10,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from pydantic import ValidationError
+
 from pydantic_ai import FunctionToolset, ToolsetTool
 from pydantic_ai.toolsets.function import FunctionToolsetTool
 
@@ -29,8 +31,9 @@ def dump_function_call_args(
 
     An engine that overrides `ParameterTransports.prepare_function_call` revalidates the arguments
     worker-side after they crossed the boundary as JSON, so they're dumped with `dump_json_function_args`
-    first, with the `by_alias` and `round_trip` the engine's transport dumps them with. Every other
-    engine gets them as they are.
+    first, with the `by_alias` the engine's transport dumps them with, and the `round_trip` the engine
+    chose: whether computed fields are left out, which needn't match how its transport dumps them.
+    Every other engine gets them as they are.
     """
     if type(transports).prepare_function_call is ParameterTransports.prepare_function_call:
         return tool_args
@@ -50,6 +53,18 @@ def revalidate_function_args(
     if (function_schema := _validating_function_schema(toolset, tool)) is not None:
         return function_schema.revalidate(tool_args, context=context)
     return tool.args_validator.validate_python(tool_args, context=context)
+
+
+def without_rejected_computed_fields(
+    toolset: FunctionToolset[Any], tool: ToolsetTool[Any], tool_args: dict[str, Any], error: ValidationError
+) -> dict[str, Any] | None:
+    """`tool_args` without the computed fields `revalidate_function_args` rejected with `error`, or `None` if it rejected more.
+
+    For an engine whose transport dumps the arguments with their computed fields and can't stop, as what it
+    records for a call has to stay the same for a run in flight to replay.
+    """
+    function_schema = _validating_function_schema(toolset, tool)
+    return None if function_schema is None else function_schema.without_rejected_computed_fields(tool_args, error)
 
 
 def dump_json_function_args(
@@ -72,9 +87,12 @@ def dump_json_function_args(
     lands in the engine's history, as the model response that requested the call already does,
     including a secret a hook added or a validator built, which that response doesn't hold.
 
-    Pass the `by_alias` and `round_trip` the engine dumps the arguments with, so the rest of the
-    argument dumps as it did. Every other argument is returned as it is, so what the engine journals
-    for it doesn't change.
+    With `round_trip`, each argument whose parameter has computed fields is dumped without them, as
+    the tool's schema may reject them, like a model with `extra='forbid'` does, while a `FileUrl`,
+    `BinaryContent` or `UploadedFile` keeps the `media_type` and `identifier` its caller set.
+
+    Pass the `by_alias` the engine dumps the arguments with, so the rest of the argument dumps as it
+    did. Every other argument is returned as it is, so what the engine journals for it doesn't change.
     """
     function_schema = _validating_function_schema(toolset, tool)
     return (

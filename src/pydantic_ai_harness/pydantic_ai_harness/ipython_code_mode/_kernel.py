@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import base64
+import errno
 import json
 import os
 import re
 import secrets
+import shutil
 import sys
 import tempfile
 import time
@@ -37,9 +39,9 @@ class _KernelManager(Protocol):
     """The part of `AsyncKernelManager` used here, typed: jupyter-client leaves its async methods' results unknown."""
 
     @overload
-    def start_kernel(self, *, cwd: str | None) -> Awaitable[None]: ...
+    def start_kernel(self, *, cwd: str) -> Awaitable[None]: ...
     @overload
-    def start_kernel(self, *, cwd: str | None, env: dict[str, str]) -> Awaitable[None]: ...
+    def start_kernel(self, *, cwd: str, env: dict[str, str]) -> Awaitable[None]: ...
     def shutdown_kernel(self, now: bool = False) -> Awaitable[None]: ...
     def is_alive(self) -> Awaitable[bool]: ...
     def interrupt_kernel(self) -> Awaitable[None]: ...
@@ -52,7 +54,16 @@ _RESULT_MIME = 'application/vnd.pydantic-ai.result+json'
 _IMAGE_MIMES = ('image/png', 'image/jpeg', 'image/gif', 'image/webp')
 
 MAX_OUTPUT_CHARS = 10 * 1024 * 1024
-"""Printed and displayed text kept per cell; the rest is dropped and counted."""
+"""Characters of printed output, the last expression, and the traceback kept per cell; the rest is dropped."""
+
+MIN_TRACEBACK_CHARS = 2000
+"""Characters of a traceback's end kept even once printed output has used up `MAX_OUTPUT_CHARS`."""
+
+MAX_IMAGE_COUNT = 16
+"""Maximum images kept per cell across displays and the last expression; the rest are dropped."""
+
+MAX_IMAGE_BYTES = 10 * 1024 * 1024
+"""Total image bytes kept per cell; images past it are dropped."""
 
 _LIVENESS_POLL_SECONDS = 1.0
 """How often a running cell checks that the kernel process is still alive."""
@@ -71,10 +82,15 @@ _ANSI_ESCAPE = re.compile(r'\x1b\[[0-9;?]*[A-Za-z]')
 # runs, so no extra socket or port is opened. It also registers a display formatter that renders a
 # cell's last expression as JSON when it can be, so results reach the model as data, not a repr.
 _BOOTSTRAP = """\
-def _pydantic_ai_bootstrap(token, mime):
+def _pydantic_ai_bootstrap(token, mime, launch_dir, cwd):
     import json
+    import os
+    import sys
     from IPython import get_ipython
     from IPython.core.formatters import BaseFormatter
+
+    os.chdir(cwd)
+    sys.path[:] = [cwd if path == launch_dir else path for path in sys.path]
 
     shell = get_ipython()
     kernel = shell.kernel
@@ -109,7 +125,7 @@ def _pydantic_ai_bootstrap(token, mime):
     shell.display_formatter.formatters[mime] = ResultFormatter(parent=shell.display_formatter)
     shell.pydantic_ai_define_functions = define
 
-_pydantic_ai_bootstrap({token!r}, {mime!r})
+_pydantic_ai_bootstrap({token!r}, {mime!r}, {launch_dir!r}, {cwd!r})
 del _pydantic_ai_bootstrap
 """
 
@@ -126,17 +142,17 @@ CellOutcome = Literal['ok', 'error', 'interrupted', 'restarted', 'died']
 
 @dataclass
 class CellResult:
-    """What one cell produced."""
+    """What one cell produced, capped by `MAX_OUTPUT_CHARS`, `MAX_IMAGE_COUNT`, and `MAX_IMAGE_BYTES`."""
 
     outcome: CellOutcome = 'ok'
     output: str = ''
-    """Printed text and the text of non-image displays, in order, capped at `MAX_OUTPUT_CHARS`."""
+    """Printed text, the text of non-image displays, and any truncation notices, in order."""
     result: Any = None
-    """The last expression: its JSON value, an image, or its `repr` when it has no JSON form."""
+    """The last expression: its JSON value, an image, or its `repr` (or truncated text) within the cell cap."""
     images: list[BinaryImage] = field(default_factory=list[BinaryImage])
-    """Images the cell displayed, such as `matplotlib` figures, in order."""
+    """Images the cell displayed, such as `matplotlib` figures, in order, within `MAX_IMAGE_COUNT` and `MAX_IMAGE_BYTES`."""
     error: str | None = None
-    """The traceback, without terminal colors, when the cell raised."""
+    """The traceback, without terminal colors, when the cell raised; when too long, its end with the exception line."""
 
 
 @dataclass
@@ -147,23 +163,27 @@ class _Collector:
     chunks: list[str] = field(default_factory=list[str])
     size: int = 0
     dropped: int = 0
+    image_bytes: int = 0
+    kept_images: int = 0
+    dropped_images: int = 0
     idle: bool = False
 
     def add(self, msg_type: str, content: Mapping[str, Any]) -> None:
         if msg_type == 'stream':
             self._write(content['text'])
         elif msg_type == 'execute_result':
-            self.cell.result = _decode_result(content['data'])
+            self._add_result(content['data'])
         elif msg_type == 'display_data':
             data: Mapping[str, Any] = content['data']
             image = _decode_image(data)
             if image is not None:
-                self.cell.images.append(image)
+                if self._keep_image(image):
+                    self.cell.images.append(image)
             elif 'text/plain' in data:
                 self._write(f'{data["text/plain"]}\n')
         elif msg_type == 'error':
             traceback: Sequence[str] = content['traceback']
-            self.cell.error = _ANSI_ESCAPE.sub('', '\n'.join(traceback))
+            self.cell.error = self._truncate_traceback(_ANSI_ESCAPE.sub('', '\n'.join(traceback)))
             self.cell.outcome = 'error'
         elif msg_type == 'status' and content['execution_state'] == 'idle':
             self.idle = True
@@ -174,6 +194,30 @@ class _Collector:
         if message['parent_header'].get('msg_id') == msg_id:  # pragma: no branch
             self.add(message['msg_type'], message['content'])
 
+    def _add_result(self, data: Mapping[str, Any]) -> None:
+        image = _decode_image(data)
+        if image is not None:
+            if self._keep_image(image):
+                self.cell.result = image
+            return
+        encoded = data.get(_RESULT_MIME)
+        value = json.loads(encoded) if isinstance(encoded, str) else data.get('text/plain')
+        if isinstance(value, str):
+            self.cell.result = self._truncate(value)
+        elif isinstance(encoded, str) and self.size + len(encoded) > MAX_OUTPUT_CHARS:
+            self.cell.result = self._truncate(encoded)
+        else:
+            self.size += len(encoded or '')
+            self.cell.result = value
+
+    def _keep_image(self, image: BinaryImage) -> bool:
+        if self.kept_images < MAX_IMAGE_COUNT and self.image_bytes + len(image.data) <= MAX_IMAGE_BYTES:
+            self.kept_images += 1
+            self.image_bytes += len(image.data)
+            return True
+        self.dropped_images += 1
+        return False
+
     def _write(self, text: str) -> None:
         kept = text[: max(MAX_OUTPUT_CHARS - self.size, 0)]
         if kept:
@@ -181,12 +225,39 @@ class _Collector:
             self.size += len(kept)
         self.dropped += len(text) - len(kept)
 
+    def _truncate(self, text: str) -> str:
+        kept = text[: max(MAX_OUTPUT_CHARS - self.size, 0)]
+        self.size += len(kept)
+        dropped = len(text) - len(kept)
+        return self._with_notice(kept, self._char_notice(dropped)) if dropped else kept
+
+    def _truncate_traceback(self, text: str) -> str:
+        budget = max(MAX_OUTPUT_CHARS - self.size, MIN_TRACEBACK_CHARS)
+        if len(text) <= budget:
+            self.size += len(text)
+            return text
+        last = text.rpartition('\n')[2]
+        kept = text[-budget:] if len(last) < budget else last[:budget]
+        self.size += len(kept)
+        return f'{self._char_notice(len(text) - len(kept))}\n{kept}'
+
     def finish(self) -> CellResult:
         output = ''.join(self.chunks)
         if self.dropped:
-            output += f'\n[output truncated: {self.dropped} more characters were dropped]'
+            output = self._with_notice(output, self._char_notice(self.dropped))
+        if self.dropped_images:
+            noun = 'image was' if self.dropped_images == 1 else 'images were'
+            output = self._with_notice(output, f'[output truncated: {self.dropped_images} more {noun} dropped]')
         self.cell.output = output
         return self.cell
+
+    @staticmethod
+    def _char_notice(dropped: int) -> str:
+        return f'[output truncated: {dropped} more characters were dropped]'
+
+    @staticmethod
+    def _with_notice(text: str, notice: str) -> str:
+        return f'{text}\n{notice}' if text else notice
 
 
 @dataclass
@@ -236,27 +307,22 @@ def _decode_image(data: Mapping[str, Any]) -> BinaryImage | None:
     return None
 
 
-def _decode_result(data: Mapping[str, Any]) -> Any:
-    image = _decode_image(data)
-    if image is not None:
-        return image
-    encoded = data.get(_RESULT_MIME)
-    if isinstance(encoded, str):
-        return json.loads(encoded)
-    return data.get('text/plain')
-
-
-def _kernel_manager(kernel_name: str, context: zmq.asyncio.Context) -> _KernelManager:
-    """A manager for a new kernel, talking to it over Unix sockets in the temp directory where the platform has them.
+def _kernel_manager(kernel_name: str, context: zmq.asyncio.Context, directory: str | None) -> _KernelManager:
+    """A manager for a new kernel with its Unix sockets and connection file in `directory`, where the platform has them.
 
     A TCP kernel listens on local ports that other users of the machine can reach, and ipykernel
     warns about it on every start. Windows has no IPC transport, so it keeps Jupyter's TCP default.
     The caller owns `context`: not every supported jupyter-client closes one it creates itself.
     """
-    if sys.platform == 'win32':  # pragma: no cover
+    if directory is None:  # pragma: no cover
         return AsyncKernelManager(kernel_name=kernel_name, context=context)
-    ip = os.path.join(tempfile.gettempdir(), f'pydantic-ai-kernel-{secrets.token_hex(6)}')
-    return AsyncKernelManager(kernel_name=kernel_name, transport='ipc', ip=ip, context=context)
+    return AsyncKernelManager(
+        kernel_name=kernel_name,
+        transport='ipc',
+        ip=os.path.join(directory, 'kernel'),
+        connection_file=os.path.join(directory, 'kernel.json'),
+        context=context,
+    )
 
 
 @dataclass
@@ -308,6 +374,7 @@ class IPythonKernel:
     _manager: _KernelManager | None = field(default=None, init=False, repr=False)
     _client: AsyncKernelClient | None = field(default=None, init=False, repr=False)
     _context: zmq.asyncio.Context | None = field(default=None, init=False, repr=False)
+    _ipc_dir: tempfile.TemporaryDirectory[str] | None = field(default=None, init=False, repr=False)
     _token: str = field(default='', init=False, repr=False)
 
     async def __aenter__(self) -> Self:
@@ -386,26 +453,48 @@ class IPythonKernel:
     async def _ensure_started(self) -> None:
         if self._manager is not None:
             return
-        context = zmq.asyncio.Context()
-        manager = _kernel_manager(self.kernel_name, context)
-        cwd = None if self.cwd is None else str(self.cwd)
+        # Launched from an empty directory, so `python -m` finds no `ipykernel_launcher.py` planted in `cwd`;
+        # the bootstrap then moves the kernel to `cwd`.
+        cwd, launch_dir = await anyio.to_thread.run_sync(self._launch_dirs)
         try:
+            await self._start(launch_dir, cwd)
+        finally:
+            with anyio.CancelScope(shield=True):
+                await anyio.to_thread.run_sync(shutil.rmtree, launch_dir, True)
+
+    def _launch_dirs(self) -> tuple[str, str]:
+        cwd = os.path.abspath(os.getcwd() if self.cwd is None else self.cwd)
+        # The errors starting a process in `cwd` would raise, here, as the kernel no longer starts there.
+        if not os.path.exists(cwd):
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), cwd)
+        if not os.path.isdir(cwd):
+            raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), cwd)
+        return cwd, os.path.realpath(tempfile.mkdtemp(prefix='pydantic-ai-kernel-launch-'))
+
+    async def _start(self, launch_dir: str, cwd: str) -> None:
+        try:
+            context = self._context = zmq.asyncio.Context()
+            directory = None
+            if sys.platform != 'win32':  # pragma: no branch
+                # Restrict access to all sockets independently of the process umask.
+                self._ipc_dir = await anyio.to_thread.run_sync(
+                    lambda: tempfile.TemporaryDirectory(prefix='pydantic-ai-kernel-')
+                )
+                directory = self._ipc_dir.name
+            manager = _kernel_manager(self.kernel_name, context, directory)
             if self.env is not None:
-                await manager.start_kernel(cwd=cwd, env=dict(self.env))
+                await manager.start_kernel(cwd=launch_dir, env=dict(self.env))
             else:
-                await manager.start_kernel(cwd=cwd)
-        except BaseException:
-            context.destroy(linger=0)
-            raise
-        # Given the same context, as a client left to create its own keeps it open after `stop_channels()`
-        # on jupyter-client before 8.7, until the garbage collector finds it.
-        client = manager.client(context=context)
-        client.start_channels()
-        self._manager, self._client, self._context = manager, client, context
-        self._token = f'\x00pydantic-ai-tool-call:{secrets.token_hex(16)}\x00'
-        try:
+                await manager.start_kernel(cwd=launch_dir)
+            self._manager = manager
+            # Share the context: before jupyter-client 8.7 the client leaves its own open.
+            client = self._client = manager.client(context=context)
+            client.start_channels()
+            self._token = f'\x00pydantic-ai-tool-call:{secrets.token_hex(16)}\x00'
             await client.wait_for_ready(timeout=self.startup_timeout)
-            bootstrap = await self._run_cell(_BOOTSTRAP.format(token=self._token, mime=_RESULT_MIME), silent=True)
+            bootstrap = await self._run_cell(
+                _BOOTSTRAP.format(token=self._token, mime=_RESULT_MIME, launch_dir=launch_dir, cwd=cwd), silent=True
+            )
             if bootstrap.outcome != 'ok':
                 raise RuntimeError(
                     f'Kernel {self.kernel_name!r} could not be set up for code mode; it must be an IPython kernel.'
@@ -418,6 +507,7 @@ class IPythonKernel:
 
     async def _stop(self) -> None:
         manager, client, context = self._manager, self._client, self._context
+        ipc_dir, self._ipc_dir = self._ipc_dir, None
         self._manager = self._client = self._context = None
         try:
             if client is not None:
@@ -429,6 +519,9 @@ class IPythonKernel:
             # collector would find it unclosed later, in unrelated code.
             if context is not None:
                 context.destroy(linger=0)
+            if ipc_dir is not None:
+                with anyio.CancelScope(shield=True):
+                    await anyio.to_thread.run_sync(ipc_dir.cleanup)
 
     async def _execute(
         self,

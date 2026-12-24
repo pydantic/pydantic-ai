@@ -25,6 +25,8 @@ except ImportError as _import_error:
 class TypeSafeProvider(Provider[AsyncTypeSafeClient]):
     """Provider for the [TypeSafe](https://typesafe.ai) API, which serves the Jev models."""
 
+    credential_env_vars = ('TYPESAFE_API_KEY',)
+
     @property
     def name(self) -> str:
         return 'typesafe'
@@ -82,7 +84,7 @@ class TypeSafeProvider(Provider[AsyncTypeSafeClient]):
             self._base_url = typesafe_client._config.base_url  # pyright: ignore[reportPrivateUsage]
             return
 
-        api_key = api_key or os.getenv('TYPESAFE_API_KEY')
+        api_key = api_key or self.credential_from_env()
         if not api_key:
             raise missing_api_key_error(
                 'Set the `TYPESAFE_API_KEY` environment variable or pass it via `TypeSafeProvider(api_key=...)`'

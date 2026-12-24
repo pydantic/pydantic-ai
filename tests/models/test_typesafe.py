@@ -14,12 +14,10 @@ from typing_extensions import TypedDict
 
 from pydantic_ai import (
     Agent,
-    BinaryContent,
     BoolCriteria,
     CachePoint,
     Choices,
     CompactionPart,
-    FilePart,
     ModelConnectionError,
     ModelHTTPError,
     ModelMessage,
@@ -53,7 +51,7 @@ from pydantic_ai.capabilities import Capability, NativeTool
 from pydantic_ai.direct import model_request
 from pydantic_ai.exceptions import ModelAPIError, ModelRetry, UnexpectedModelBehavior, UserError
 from pydantic_ai.models import ModelRequestParameters, decision
-from pydantic_ai.models.decision import DecisionRequest, NoulQuestion
+from pydantic_ai.models.decision import DecisionRequest, ScoreQuestion
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
@@ -68,7 +66,7 @@ with try_import() as evals_imports_successful:
     from pydantic_evals.evaluators import StructuredJudge
 
 with try_import() as imports_successful:
-    from typesafe_sdk import AsyncTypeSafeClient, RetryPolicy
+    from typesafe_sdk import AsyncTypeSafeClient, RetryPolicy, TypeSafeAPIConnectionError
 
     from pydantic_ai.models import typesafe as typesafe_module
     from pydantic_ai.models.typesafe import TypeSafeModel, TypeSafeModelSettings, UnfillableRoute, UnsureRoute
@@ -142,15 +140,17 @@ class Empty(BaseModel):
 
 @pytest.fixture
 def typesafe_model(typesafe_api_key: str, request_capture: RequestCapture) -> TypeSafeModel:
-    """A model whose requests `request_capture` records, replayed or live."""
-    provider = TypeSafeProvider(api_key=typesafe_api_key, http_client=request_capture.client)
-    return TypeSafeModel('jev-latest', provider=provider)
+    """A model whose requests `request_capture` records, replayed or live, with request compression off to read them."""
+    client = AsyncTypeSafeClient(api_key=typesafe_api_key, http_client=request_capture.client, compression=False)
+    return TypeSafeModel('jev-latest', provider=TypeSafeProvider(typesafe_client=client))
 
 
 def mock_model(handler: Callable[[httpx2.Request], httpx2.Response]) -> TypeSafeModel:
-    """A model whose HTTP goes to `handler`, with the SDK's own retries off."""
+    """A model whose HTTP goes to `handler`, with the SDK's own retries and request compression off."""
     http_client = httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
-    client = AsyncTypeSafeClient(api_key='api-key', http_client=http_client, retry=RetryPolicy(max_retries=0))
+    client = AsyncTypeSafeClient(
+        api_key='api-key', http_client=http_client, retry=RetryPolicy(max_retries=0), compression=False
+    )
     return TypeSafeModel('jev-latest', provider=TypeSafeProvider(typesafe_client=client))
 
 
@@ -546,6 +546,20 @@ async def test_unencodable_extra_body_is_a_user_error(allow_model_requests: None
     )
     with pytest.raises(UserError, match='TypeSafe could not send this request'):
         await agent.run('anything')
+
+
+async def test_a_question_the_sdk_refuses_is_a_user_error(
+    allow_model_requests: None, typesafe_model: TypeSafeModel, request_capture: RequestCapture
+):
+    """The SDK validates each question as it is built, so one it refuses is the caller's to fix, like a refused body.
+
+    Only a direct `decide` call can build such a question: the agent never asks a rubric with no levels.
+    """
+    with pytest.raises(UserError, match='TypeSafe could not send this request'):
+        await typesafe_model.decide(
+            DecisionRequest(state='Grade this.', questions={'q': ScoreQuestion(criteria=[])}), {}
+        )
+    assert request_capture.paths == []
 
 
 class Ticket(BaseModel):
@@ -2624,38 +2638,6 @@ Say more.
     )
 
 
-async def test_file_in_history_rejected(allow_model_requests: None, typesafe_model: TypeSafeModel):
-    history: list[ModelMessage] = [
-        ModelRequest(parts=[UserPromptPart('Draw a cat.')]),
-        ModelResponse(parts=[FilePart(BinaryContent(b'\x89PNG', media_type='image/png'))]),
-    ]
-    agent = Agent(typesafe_model, output_type=bool, instructions='Is this fine?')
-    with pytest.raises(UserError, match='Files are not supported'):
-        await agent.run('Is it a cat?', message_history=history)
-
-
-async def test_decide_rejects_image_evidence_before_a_request(
-    allow_model_requests: None, typesafe_model: TypeSafeModel, request_capture: RequestCapture
-):
-    with pytest.raises(UserError, match='TypeSafe does not support image input'):
-        await typesafe_model.decide(
-            DecisionRequest(
-                state='Review this image.',
-                questions={'q': NoulQuestion()},
-                images=(BinaryContent(b'image', media_type='image/png'),),
-            ),
-            {},
-        )
-
-    assert request_capture.paths == []
-
-
-async def test_non_text_prompt_rejected(allow_model_requests: None, typesafe_model: TypeSafeModel):
-    agent = Agent(typesafe_model, output_type=bool, instructions='Is this fine?')
-    with pytest.raises(UserError, match='Files are not supported'):
-        await agent.run(['look at this', BinaryContent(b'\x89PNG', media_type='image/png')])
-
-
 async def test_empty_prompt_rejected(allow_model_requests: None, typesafe_model: TypeSafeModel):
     agent = Agent(typesafe_model, output_type=bool, instructions='Is this fine?')
     with pytest.raises(UserError, match='without user text is not supported'):
@@ -2685,60 +2667,6 @@ async def test_text_content_and_cache_points_are_text(allow_model_requests: None
     agent = Agent(mock_model(record), output_type=bool, instructions='Is this fine?')
     await agent.run([TextContent('first', metadata={'source': 'form'}), CachePoint(), 'second'])
     assert seen[0]['state'] == 'first\n\nsecond'
-
-
-@pytest.mark.parametrize(
-    'history',
-    [
-        pytest.param(
-            [
-                ModelRequest(parts=[UserPromptPart('Take a photo.')]),
-                ModelResponse(
-                    parts=[
-                        NativeToolReturnPart(
-                            'camera', ['A cat.', BinaryContent(b'\x89PNG', media_type='image/png')], 'call-1'
-                        )
-                    ]
-                ),
-            ],
-            id='native_tool_return',
-        ),
-    ],
-)
-async def test_file_in_tool_result_rejected(
-    allow_model_requests: None, typesafe_model: TypeSafeModel, history: list[ModelMessage]
-):
-    """`model_response_str` leaves a tool result's files out, so a result carrying one is refused rather than sent short."""
-    agent = Agent(typesafe_model, output_type=bool, instructions='Is this fine?')
-    with pytest.raises(UserError, match='a file in a tool result'):
-        await agent.run('Is it a cat?', message_history=history)
-
-
-async def test_file_in_tool_return_is_sent_as_a_note(allow_model_requests: None):
-    """Jev reads no images, so one a tool returned reaches it as a note naming it, rather than failing the run."""
-    seen: list[dict[str, Any]] = []
-
-    def record(request: httpx2.Request) -> httpx2.Response:
-        seen.append(json.loads(request.content))
-        return answers(response={'type': 'noul', 'noul': 0.9})
-
-    history: list[ModelMessage] = [
-        ModelRequest(parts=[UserPromptPart('Take a photo.')]),
-        ModelResponse(parts=[ToolCallPart('camera', {}, 'call-1')]),
-        ModelRequest(
-            parts=[
-                ToolReturnPart(
-                    'camera',
-                    ['A cat.', BinaryContent(b'\x89PNG', media_type='image/png', identifier='photo')],
-                    'call-1',
-                )
-            ]
-        ),
-    ]
-    agent = Agent(mock_model(record), output_type=bool, instructions='Is this fine?')
-    await agent.run('Is it a cat?', message_history=history)
-
-    assert 'File photo (image/png, 4 bytes) was not sent: this model cannot read images.' in json.dumps(seen[0])
 
 
 async def test_system_prompts_are_judged_not_asked(allow_model_requests: None):
@@ -2922,6 +2850,21 @@ async def test_connection_error(allow_model_requests: None):
     agent = Agent(FallbackModel(model, TestModel()), output_type=bool, instructions='Is this fine?')
     result = await agent.run('anything')
     assert result.response.model_name == 'test'
+
+
+async def test_connection_error_redacts_echoed_header_value(allow_model_requests: None):
+    """The HTTP client echoes a header value it rejects, such as a key with a trailing newline; the message omits it.
+
+    Not a VCR test: a cassette can't replay a raised exception, so a mock transport raises it.
+    """
+
+    def reject_header(request: httpx2.Request) -> httpx2.Response:
+        raise httpx2.LocalProtocolError("Illegal header value b'Bearer sk-SECRET-KEY-1234\\n'")
+
+    with pytest.raises(ModelConnectionError) as exc_info:
+        await Agent(mock_model(reject_header), output_type=bool, instructions='Is this fine?').run('anything')
+    assert exc_info.value.message == "Connection error: Illegal header value '[redacted]'"
+    assert isinstance(exc_info.value.__cause__, TypeSafeAPIConnectionError)
 
 
 async def test_transport_status_error(allow_model_requests: None):

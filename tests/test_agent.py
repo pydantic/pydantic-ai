@@ -50,6 +50,7 @@ from pydantic_ai import (
     ModelSelectionContext,
     NativeToolCallPart,
     NativeToolReturnPart,
+    OutputRetriesExceeded,
     OutputTokenLimitExceeded,
     PrefixedToolset,
     RequestUsage,
@@ -63,6 +64,7 @@ from pydantic_ai import (
     ThinkingPart,
     ToolAvailabilityDeltaPart,
     ToolCallPart,
+    ToolRetriesExceeded,
     ToolReturn,
     ToolReturnPart,
     UnexpectedModelBehavior,
@@ -92,7 +94,7 @@ from pydantic_ai.capabilities import (
     WrapRunHandler,
 )
 from pydantic_ai.durable_exec._base import construction_toolsets
-from pydantic_ai.exceptions import ContentFilterError
+from pydantic_ai.exceptions import ContentFilterError, ToolRetryError
 from pydantic_ai.messages import AgentStreamEvent, FunctionToolResultEvent, ModelResponseStreamEvent
 from pydantic_ai.models import KnownModelName, Model, ModelRequestParameters, StreamedResponse
 from pydantic_ai.models.function import AgentInfo, BuiltinToolCallsReturns, DeltaToolCall, DeltaToolCalls, FunctionModel
@@ -3766,7 +3768,7 @@ def test_output_type_structured_dict_does_not_convert_values():
     )
     agent = Agent(TestModel(custom_output_args={'count': '42'}), output_type=Count, retries=0)
 
-    with pytest.raises(UnexpectedModelBehavior, match='Exceeded maximum output retries'):
+    with pytest.raises(OutputRetriesExceeded, match=r'Exceeded maximum output retries \(0\)'):
         agent.run_sync('Count')
 
 
@@ -3808,7 +3810,7 @@ def test_output_type_structured_dict_validates_ref_siblings():
     )
     agent = Agent(TestModel(custom_output_args={'amount': 50}), output_type=Payment, retries=0)
 
-    with pytest.raises(UnexpectedModelBehavior, match='Exceeded maximum output retries'):
+    with pytest.raises(OutputRetriesExceeded, match=r'Exceeded maximum output retries \(0\)'):
         agent.run_sync('Pay')
 
 
@@ -3929,7 +3931,7 @@ def test_output_type_structured_dict_checks_patterns_with_unevaluated_properties
     )
     agent = Agent(TestModel(custom_output_args={'code': 'abc'}), output_type=Code, retries=0)
 
-    with pytest.raises(UnexpectedModelBehavior, match='Exceeded maximum output retries'):
+    with pytest.raises(OutputRetriesExceeded, match=r'Exceeded maximum output retries \(0\)'):
         agent.run_sync('Code')
 
 
@@ -5561,8 +5563,8 @@ async def test_agent_conversation_id_surfaces_on_iter_and_async_stream() -> None
 def test_agent_conversation_id_surfaces_on_sync_stream() -> None:
     """`conversation_id` is reachable from `StreamedRunResultSync`."""
     agent = Agent(TestModel(custom_output_text='surfaced'))
-    result = agent.run_stream_sync('hi', conversation_id='conv-sync-stream')
-    assert result.conversation_id == 'conv-sync-stream'
+    with agent.run_stream_sync('hi', conversation_id='conv-sync-stream') as result:
+        assert result.conversation_id == 'conv-sync-stream'
 
 
 async def test_agent_run_result_conversation_id_property() -> None:
@@ -5656,8 +5658,8 @@ async def test_after_model_request_fresh_response_stamps_call_tools_node() -> No
 def test_agent_run_id_surfaces_on_sync_stream() -> None:
     """`run_id` is reachable from `StreamedRunResultSync`."""
     agent = Agent(TestModel(custom_output_text='surfaced'))
-    result = agent.run_stream_sync('hi', run_id='run-sync-stream')
-    assert result.run_id == 'run-sync-stream'
+    with agent.run_stream_sync('hi', run_id='run-sync-stream') as result:
+        assert result.run_id == 'run-sync-stream'
 
 
 async def test_agent_run_result_run_id_property() -> None:
@@ -6348,6 +6350,166 @@ def test_unknown_tool_per_tool_retries_exceeded():
         agent.run_sync('Hello')
 
 
+@pytest.mark.parametrize(
+    ('call', 'max_retries', 'last_cause'),
+    [
+        pytest.param(ToolCallPart('flaky', {'x': 1}), 2, 'model_retry', id='model_retry'),
+        pytest.param(ToolCallPart('flaky', {'x': 'one'}), 2, 'validation_error', id='validation_error'),
+        pytest.param(ToolCallPart('made_up', {}), 1, 'unknown_tool', id='unknown_tool'),
+    ],
+)
+def test_tool_retries_exceeded(call: ToolCallPart, max_retries: int, last_cause: str):
+    """A tool that runs out of retries raises `ToolRetriesExceeded`, naming the tool, the limit and the last cause.
+
+    A scripted `FunctionModel` repeats the same call until the limit, which no recorded provider can be made to do on
+    demand, so this is a unit test, not a VCR test.
+    """
+
+    def call_tool(_: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[call])
+
+    agent = Agent(FunctionModel(call_tool))
+
+    @agent.tool_plain(retries=2)
+    def flaky(x: int) -> str:
+        raise ModelRetry('try again')
+
+    with pytest.raises(ToolRetriesExceeded) as exc_info:
+        agent.run_sync('Hello')
+
+    error = exc_info.value
+    assert isinstance(error, UnexpectedModelBehavior)
+    assert error.message == (
+        f'Tool {call.tool_name!r} exceeded max retries count of {max_retries}. Consider raising the retry limit, '
+        'or see the docs on tool retries: https://pydantic.dev/docs/ai/tools-toolsets/tools-advanced/#tool-retries'
+    )
+    assert (error.tool_name, error.max_retries, error.last_cause) == (call.tool_name, max_retries, last_cause)
+
+
+def _reject_output(value: str) -> str:
+    raise ModelRetry('try again')
+
+
+@pytest.mark.parametrize(
+    ('output_type', 'part', 'tool_name', 'last_cause'),
+    [
+        pytest.param(
+            Foo,
+            ToolCallPart('final_result', {'a': 'x'}),
+            'final_result',
+            'validation_error',
+            id='tool-validation_error',
+        ),
+        pytest.param(
+            _reject_output,
+            ToolCallPart('final_result', {'value': 'x'}),
+            'final_result',
+            'model_retry',
+            id='tool-model_retry',
+        ),
+        pytest.param(NativeOutput(Foo), TextPart('not json'), None, 'validation_error', id='text-validation_error'),
+        pytest.param(TextOutput(_reject_output), TextPart('x'), None, 'model_retry', id='text-model_retry'),
+        pytest.param(str, TextPart('x'), None, 'model_retry', id='text-output_validator'),
+        pytest.param(Foo, ThinkingPart('hmm'), None, 'no_output', id='no_output'),
+    ],
+)
+def test_output_retries_exceeded(
+    output_type: OutputSpec[Foo | str], part: ModelResponsePart, tool_name: str | None, last_cause: str
+):
+    """Output that runs out of retries raises `OutputRetriesExceeded`, for an output tool call and for text alike.
+
+    A scripted `FunctionModel` sends the same rejected output until the limit, which no recorded provider can be made
+    to do on demand, so this is a unit test, not a VCR test.
+    """
+
+    def respond(_: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[part])
+
+    if output_type is str:
+        text_agent = Agent(FunctionModel(respond), output_type=str)
+
+        @text_agent.output_validator
+        def reject_text(value: str) -> str:
+            raise ModelRetry('try again')
+
+        run = text_agent.run_sync
+    else:
+        run = Agent(FunctionModel(respond), output_type=output_type).run_sync
+
+    with pytest.raises(OutputRetriesExceeded) as exc_info:
+        run('Hello')
+
+    error = exc_info.value
+    assert isinstance(error, UnexpectedModelBehavior)
+    assert not isinstance(error, ToolRetriesExceeded)
+    assert error.message == 'Exceeded maximum output retries (1)'
+    assert (error.tool_name, error.max_retries, error.last_cause) == (tool_name, 1, last_cause)
+
+
+def test_output_retries_exceeded_reports_the_output_tools_own_limit():
+    """An output tool with its own `max_retries` is what `OutputRetriesExceeded` reports, not the agent's budget.
+
+    A scripted `FunctionModel` sends the same invalid output until the limit, which no recorded provider can be made
+    to do on demand, so this is a unit test, not a VCR test.
+    """
+
+    def respond(_: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[ToolCallPart('final_result', {'a': 'x'})])
+
+    agent = Agent(FunctionModel(respond), output_type=ToolOutput(Foo, max_retries=3), retries={'output': 1})
+
+    with pytest.raises(OutputRetriesExceeded) as exc_info:
+        agent.run_sync('Hello')
+
+    assert exc_info.value.max_retries == 3
+    assert exc_info.value.message == 'Exceeded maximum output retries (3)'
+
+
+def _output_tool_agent_raising_from_hook(error: Exception) -> Agent[None, Foo]:
+    def respond(_: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[ToolCallPart('final_result', {'a': 1, 'b': 'x'})])
+
+    class RaisingCapability(AbstractCapability[Any]):
+        async def before_output_process(
+            self, ctx: RunContext[Any], *, output_context: OutputContext, output: Any
+        ) -> Any:
+            raise error
+
+    return Agent(FunctionModel(respond), output_type=Foo, capabilities=[RaisingCapability()])
+
+
+def test_output_retries_exceeded_cause_from_hook_retry():
+    """A retry an output hook raises ready-made has no underlying error, so its own part says why it was needed.
+
+    The retry only comes from a hook raising it, not from anything a provider sends, so this is a unit test, not a VCR
+    test.
+    """
+    retry = ToolReturnPart(
+        tool_name='final_result', content='no', outcome='retried', retry=RetryInfo(cause='validation_error')
+    )
+    agent = _output_tool_agent_raising_from_hook(ToolRetryError(retry))
+
+    with pytest.raises(OutputRetriesExceeded) as exc_info:
+        agent.run_sync('Hello')
+
+    error = exc_info.value
+    assert (error.tool_name, error.max_retries, error.last_cause) == ('final_result', 1, 'validation_error')
+
+
+def test_output_hook_unexpected_model_behavior_is_not_retries_exceeded():
+    """An `UnexpectedModelBehavior` an output hook raises isn't a retry limit, so it doesn't become `OutputRetriesExceeded`.
+
+    The error only comes from a hook raising it, not from anything a provider sends, so this is a unit test, not a VCR
+    test.
+    """
+    agent = _output_tool_agent_raising_from_hook(UnexpectedModelBehavior('boom'))
+
+    with pytest.raises(UnexpectedModelBehavior, match=r'Exceeded maximum output retries \(1\)') as exc_info:
+        agent.run_sync('Hello')
+
+    assert type(exc_info.value) is UnexpectedModelBehavior
+
+
 @pytest.mark.parametrize('external', [pytest.param(True, id='external'), pytest.param(False, id='requires_approval')])
 def test_deferred_tool_cutoff_raises_incomplete_tool_call(external: bool):
     """A deferred tool call cut off by the token limit raises `IncompleteToolCall`, as a function tool call does.
@@ -6414,6 +6576,7 @@ def test_tool_exceeds_token_limit_error():
     ) as exc_info:
         agent.run_sync('Hello', model_settings=ModelSettings(max_tokens=10))
     assert isinstance(exc_info.value, OutputTokenLimitExceeded)
+    assert not isinstance(exc_info.value, (ToolRetriesExceeded, OutputRetriesExceeded))
 
     with pytest.raises(
         IncompleteToolCall,
@@ -12520,7 +12683,7 @@ def test_construction_toolsets_ignores_overrides():
     workflow or flow. This unit test pins the list arithmetic itself: what `override` and a
     `@agent.toolset` each do to the two lists, wrapper unwrapping, and the plain-`AbstractAgent`
     fallback. The end-to-end rejection they enable there is covered by the durability corpora:
-    `tests/durable_exec/temporal/test_durability.py`, `tests/durable_exec/test_dbos.py`, and
+    `tests/durable_exec/temporal/test_durability_tools.py`, `tests/durable_exec/test_dbos.py`, and
     `tests/durable_exec/test_prefect.py`.
     """
     registered = FunctionToolset(id='registered')
@@ -12983,18 +13146,17 @@ def test_set_mcp_sampling_model():
     assert server2.sampling_model is server1.sampling_model
 
 
-@pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio')
 async def test_explicit_context_manager():
     try:
-        from fastmcp.client.transports import StdioTransport
+        from fastmcp.client.transports import FastMCPTransport
 
         from pydantic_ai.mcp import MCPToolset
+        from tests.mcp_server import mcp as mcp_server
     except ImportError:  # pragma: lax no cover
         pytest.skip('mcp is not installed')
 
-    transport = StdioTransport(command='python', args=['-m', 'tests.mcp_server'])
-    server1 = MCPToolset(transport, init_timeout=READINESS_WAIT_TIMEOUT)
-    server2 = MCPToolset(transport, init_timeout=READINESS_WAIT_TIMEOUT)
+    server1 = MCPToolset(FastMCPTransport(mcp_server), init_timeout=READINESS_WAIT_TIMEOUT)
+    server2 = MCPToolset(FastMCPTransport(mcp_server), init_timeout=READINESS_WAIT_TIMEOUT)
     toolset = CombinedToolset([server1, PrefixedToolset(server2, 'prefix')])
     agent = Agent('test', toolsets=[toolset])
 
@@ -13007,18 +13169,17 @@ async def test_explicit_context_manager():
             assert server2.is_running
 
 
-@pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio')
 async def test_implicit_context_manager():
     try:
-        from fastmcp.client.transports import StdioTransport
+        from fastmcp.client.transports import FastMCPTransport
 
         from pydantic_ai.mcp import MCPToolset
+        from tests.mcp_server import mcp as mcp_server
     except ImportError:  # pragma: lax no cover
         pytest.skip('mcp is not installed')
 
-    transport = StdioTransport(command='python', args=['-m', 'tests.mcp_server'])
-    server1 = MCPToolset(transport, init_timeout=READINESS_WAIT_TIMEOUT)
-    server2 = MCPToolset(transport, init_timeout=READINESS_WAIT_TIMEOUT)
+    server1 = MCPToolset(FastMCPTransport(mcp_server), init_timeout=READINESS_WAIT_TIMEOUT)
+    server2 = MCPToolset(FastMCPTransport(mcp_server), init_timeout=READINESS_WAIT_TIMEOUT)
     toolset = CombinedToolset([server1, PrefixedToolset(server2, 'prefix')])
     agent = Agent('test', toolsets=[toolset])
 
@@ -13027,12 +13188,12 @@ async def test_implicit_context_manager():
         assert server2.is_running
 
 
-@pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio')
 def test_parallel_mcp_calls():
     try:
-        from fastmcp.client.transports import StdioTransport
+        from fastmcp.client.transports import FastMCPTransport
 
         from pydantic_ai.mcp import MCPToolset
+        from tests.mcp_server import mcp as mcp_server
     except ImportError:  # pragma: lax no cover
         pytest.skip('mcp is not installed')
 
@@ -13047,9 +13208,7 @@ def test_parallel_mcp_calls():
         else:
             return ModelResponse(parts=[TextPart('finished')])
 
-    server = MCPToolset(
-        StdioTransport(command='python', args=['-m', 'tests.mcp_server']), init_timeout=READINESS_WAIT_TIMEOUT
-    )
+    server = MCPToolset(FastMCPTransport(mcp_server), init_timeout=READINESS_WAIT_TIMEOUT)
     agent = Agent(FunctionModel(call_tools_parallel), toolsets=[server])
     result = agent.run_sync('call tools in parallel')
     assert result.output == snapshot('finished')
@@ -16013,6 +16172,25 @@ async def test_agent_allows_none_output_empty_response():
     )
 
 
+async def test_agent_allows_none_output_empty_error_response():
+    """A provider's empty `error` finish ends the run with `None` when the output type allows it.
+
+    Only Anthropic's `schema_enforcement_failed` is retried instead: see
+    `test_anthropic_schema_enforcement_failed_retries_when_output_allows_none`.
+    """
+
+    def return_empty_error(_: list[ModelMessage], __: AgentInfo) -> ModelResponse:
+        return ModelResponse(
+            parts=[], finish_reason='error', provider_details={'finish_reason': 'MALFORMED_FUNCTION_CALL'}
+        )
+
+    agent = Agent(FunctionModel(return_empty_error), output_type=[int, type(None)])
+
+    result = await agent.run('hello')
+
+    assert result.output is None
+
+
 async def test_agent_allows_none_output_blank_text_response():
     """Test that Agent(output_type=str | None) succeeds on a response with only empty text.
 
@@ -16901,7 +17079,7 @@ def test_output_validator_exceeds_output_retries():
         retries_log.append(ctx.retry)
         raise ModelRetry(f'Retry {ctx.retry}')
 
-    with pytest.raises(UnexpectedModelBehavior, match='Exceeded maximum output retries \\(2\\)'):
+    with pytest.raises(OutputRetriesExceeded, match=r'Exceeded maximum output retries \(2\)'):
         agent.run_sync('Hello')
 
     assert retries_log == [0, 1, 2]
@@ -17176,7 +17354,7 @@ def test_output_retry_budget_resolution(case: OutputRetryBudgetCase):
     override_ctx = agent.override(**case.override) if case.override is not None else nullcontext()
 
     with override_ctx:
-        with pytest.raises(UnexpectedModelBehavior, match=expected_msg):
+        with pytest.raises(OutputRetriesExceeded, match=expected_msg):
             agent.run_sync('Hello', **case.run)
 
     assert retries_log == list(range(case.expected_budget + 1))
@@ -17229,7 +17407,7 @@ def test_run_level_output_retry_override_without_validators():
     assert shared_toolset is not None
     assert shared_toolset.max_retries == 10
 
-    with pytest.raises(UnexpectedModelBehavior, match=r'Exceeded maximum output retries \(2\)'):
+    with pytest.raises(OutputRetriesExceeded, match=r'Exceeded maximum output retries \(2\)'):
         agent.run_sync('Hello', retries={'output': 2})
 
     # 3 attempts: initial + 2 retries, capped by the run override at 2 (not the agent default 10)
@@ -17253,7 +17431,7 @@ def test_from_spec_preserves_zero_retry_budgets():
         output_type=ToolOutput(Foo),
     )
 
-    with pytest.raises(UnexpectedModelBehavior, match=r'Exceeded maximum output retries \(0\)'):
+    with pytest.raises(OutputRetriesExceeded, match=r'Exceeded maximum output retries \(0\)'):
         output_agent.run_sync('Hello')
 
     assert output_call_count == 1
@@ -17529,7 +17707,7 @@ def test_wrapper_override_forwards_retries():
     wrapped = WrapperAgent(agent)
 
     with wrapped.override(retries=0):
-        with pytest.raises(UnexpectedModelBehavior, match=r'Exceeded maximum output retries \(0\)'):
+        with pytest.raises(OutputRetriesExceeded, match=r'Exceeded maximum output retries \(0\)'):
             wrapped.run_sync('Hello')
 
     assert call_count == 1

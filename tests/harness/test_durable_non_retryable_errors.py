@@ -23,19 +23,30 @@ from __future__ import annotations
 import json
 import re
 import uuid
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Iterator
+from dataclasses import dataclass
 from datetime import timedelta
 
 import pytest
 from pydantic.errors import PydanticUserError
 
-from pydantic_ai import Agent
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai import Agent, RunContext
+from pydantic_ai.capabilities import AbstractCapability, Hooks, ProcessEventStream, ValidatedToolArgs
 from pydantic_ai.durable_exec import NON_RETRYABLE_ERRORS
 from pydantic_ai.exceptions import FallbackExceptionGroup, UserError
-from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart
-from pydantic_ai.models.function import AgentInfo, FunctionModel
-from pydantic_ai.workspaces import WorkspaceOutputLimitError
+from pydantic_ai.messages import (
+    AgentStreamEvent,
+    CustomEvent,
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    TextPart,
+    ToolCallPart,
+    UserPromptPart,
+)
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.workspaces import WorkspaceOutputLimitError, WorkspaceTimeoutError
 
 from ..conftest import try_import
 from ..durable_exec.test_non_retryable_errors import ERRORS, LISTED_ERRORS
@@ -47,6 +58,7 @@ with try_import() as dbos_installed:
     from dbos import DBOS, DBOSConfig, SetWorkflowID
 
     from pydantic_ai.durable_exec.dbos import DBOSDurability, StepConfig
+    from tests.dbos_utils import launch_dbos
 
 with try_import() as aws_lambda_installed:
     from aws_durable_execution_sdk_python.retries import RetryDecision
@@ -140,6 +152,72 @@ def failing_tool_agent(
     return agent, calls
 
 
+@dataclass(kw_only=True)
+class SlowWorkspace(CustomEvent, name='harness_test_slow_workspace'):
+    seconds: int
+
+
+def enqueue_then_raise_agent(
+    capability: AbstractCapability[None],
+) -> tuple[Agent[None, str], list[str], list[int]]:
+    """An agent whose `act` tool enqueues a message and emits an event, then raises an error a retry can't fix.
+
+    A hook recovers the error. Returns the agent, the record of each time the tool ran, and the events the run got.
+    """
+    calls: list[str] = []
+    events: list[int] = []
+
+    async def observe(ctx: RunContext[None], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        async for event in stream:
+            if isinstance(event, SlowWorkspace):
+                events.append(event.seconds)
+
+    async def recover(
+        ctx: RunContext[None],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: ValidatedToolArgs,
+        error: Exception,
+    ) -> str:
+        return f'Recovered from {type(error).__name__}.'
+
+    async def stream_tool_then_text(
+        messages: list[ModelMessage], info: AgentInfo
+    ) -> AsyncIterator[str | DeltaToolCalls]:
+        # The event stream the run is observed through makes its model requests streamed.
+        if len(messages) == 1:
+            yield {0: DeltaToolCall(name='act', json_args='{}', tool_call_id='call-act')}
+            return
+        yield 'done'
+
+    agent = Agent(
+        FunctionModel(stream_function=stream_tool_then_text),
+        name='enqueue_then_raise',
+        deps_type=type(None),
+        capabilities=[Hooks[None](tool_execute_error=recover), ProcessEventStream(observe), capability],
+    )
+
+    @agent.tool
+    async def act(ctx: RunContext[None]) -> str:
+        calls.append('act')
+        ctx.enqueue('The workspace was slow.')
+        await ctx.emit(SlowWorkspace(seconds=5))
+        raise WorkspaceTimeoutError('slow')
+
+    return agent, calls, events
+
+
+def user_prompts(messages: list[ModelMessage]) -> list[object]:
+    return [
+        part.content
+        for message in messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, UserPromptPart)
+    ]
+
+
 @pytest.mark.skipif(not temporal_installed(), reason='temporalio not installed')
 class TestTemporal:
     @pytest.mark.parametrize('make_error', LISTED_ERROR_PARAMS)
@@ -155,8 +233,7 @@ def dbos(tmp_path_factory: pytest.TempPathFactory) -> Iterator[DBOS]:
         'name': 'pydantic_non_retryable_tests',
         'system_database_url': f'sqlite:///{tmp_path_factory.mktemp("dbos") / "dbos.sqlite"}',
     }
-    dbos = DBOS(config=config)
-    DBOS.launch()
+    dbos = launch_dbos(config)
     try:
         yield dbos
     finally:
@@ -313,6 +390,25 @@ class TestAbsurd:
                 absurd_sdk._current_task_context.reset(token)  # pyright: ignore[reportPrivateUsage]
         assert calls == ['act']
 
+    async def test_journaled_failure_delivers_what_the_tool_enqueued_on_every_attempt(self) -> None:
+        """A recovered run gets what the tool enqueued before it raised, from the checkpoint on a retry.
+
+        Not a VCR test: it reads the history a `FunctionModel` run records, on the first attempt and a retried one.
+        """
+        agent, calls, events = enqueue_then_raise_agent(AbsurdDurability())
+        checkpoints: dict[str, absurd_sdk.JsonValue] = {}
+        prompts: list[list[object]] = []
+        for attempt in (1, 2):
+            token = absurd_sdk._current_task_context.set(_AbsurdTask(checkpoints, attempt))  # pyright: ignore[reportPrivateUsage]
+            try:
+                prompts.append(user_prompts((await agent.run('go')).all_messages()))
+            finally:
+                absurd_sdk._current_task_context.reset(token)  # pyright: ignore[reportPrivateUsage]
+        assert calls == ['act']
+        assert prompts == [['go', 'The workspace was slow.']] * 2
+        # Live on the first attempt; from the checkpoint on the retried one, which doesn't run the tool.
+        assert events == [5, 5]
+
 
 async def run_pgtask_task_twice(make_error: Callable[[], Exception]) -> list[str]:
     """Run a task whose tool raises `make_error()`, then its retry, returning the record of each time the tool ran."""
@@ -345,6 +441,25 @@ class TestPGTask:
     ) -> None:
         """An error that can't be rebuilt from its message isn't checkpointed, so the retried task runs the tool again."""
         assert await run_pgtask_task_twice(make_error) == ['act', 'act']
+
+    async def test_saved_failure_delivers_what_the_tool_enqueued_on_every_attempt(self) -> None:
+        """A recovered run gets what the tool enqueued before it raised, from the saved step on a retry.
+
+        Not a VCR test: it reads the history a `FunctionModel` run records, on the first attempt and a retried one.
+        """
+        agent, calls, events = enqueue_then_raise_agent(PGTaskDurability())
+        checkpoints: dict[tuple[str, int], object] = {}
+        prompts: list[list[object]] = []
+        for attempt in (1, 2):
+            token = pgtask.client._current_task.set(_PGTaskTask(checkpoints, attempt))  # pyright: ignore[reportPrivateUsage,reportArgumentType]
+            try:
+                prompts.append(user_prompts((await agent.run('go')).all_messages()))
+            finally:
+                pgtask.client._current_task.reset(token)  # pyright: ignore[reportPrivateUsage]
+        assert calls == ['act']
+        assert prompts == [['go', 'The workspace was slow.']] * 2
+        # Live on the first attempt; from the saved step on the retried one, which doesn't run the tool.
+        assert events == [5, 5]
 
 
 @pytest.mark.skipif(not azure_durable_task_installed(), reason='durabletask not installed')

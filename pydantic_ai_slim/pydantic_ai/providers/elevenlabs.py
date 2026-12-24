@@ -1,7 +1,5 @@
 from __future__ import annotations as _annotations
 
-import os
-
 from pydantic import SecretStr
 
 from pydantic_ai._http import AsyncHTTPClient, create_async_httpx2_client, warn_if_legacy_httpx_client
@@ -22,6 +20,8 @@ class ElevenLabsProvider(Provider[AsyncHTTPClient]):
     India and Singapore hosts, `api.in.residency.elevenlabs.io` and `api.sg.residency.elevenlabs.io`) to keep
     both the REST calls and the derived WebSocket endpoint inside a data-residency region.
     """
+
+    credential_env_vars = ('ELEVENLABS_API_KEY',)
 
     @property
     def name(self) -> str:
@@ -61,7 +61,7 @@ class ElevenLabsProvider(Provider[AsyncHTTPClient]):
                 (and closed with the provider).
         """
         api_key = secret_value(api_key)
-        api_key = api_key or os.getenv('ELEVENLABS_API_KEY')
+        api_key = api_key or self.credential_from_env()
         if not api_key:
             raise missing_api_key_error(
                 'Set the `ELEVENLABS_API_KEY` environment variable or pass it via '

@@ -1,6 +1,6 @@
 --- expected
 +++ actual
-@@ -231,0 +232,22 @@
+@@ -221,0 +222,22 @@
 +    },
 +    {
 +     "text": "<system><pyai:context id=\"capability:refunds\">\nQuote the refund policy.\n</pyai:context></system>",
@@ -23,7 +23,7 @@
 +    {
 +     "text": "Question 2",
 +     "type": "text"
-@@ -263,22 +284,0 @@
+@@ -253,22 +274,0 @@
 -    },
 -    {
 -     "text": "<system><pyai:context id=\"capability:refunds\">\nQuote the refund policy.\n</pyai:context></system>",
@@ -46,7 +46,7 @@
 -    {
 -     "text": "Question 2",
 -     "type": "text"
-@@ -328,170 +327,0 @@
+@@ -318,170 +317,0 @@
 -{
 - "system": [
 -  {

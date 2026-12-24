@@ -25,15 +25,18 @@ CREATED_AT = '2026-10-09T12:00:00Z'
 CURRENT_RUN_PATH = f'repos/{REPO}/actions/runs/999'
 HISTORY_PATH = f'repos/{REPO}/actions/workflows/ci.yml/runs?branch=main&event=push&created=%3C{CREATED_AT}&per_page=100'
 BASELINES: list[tuple[str, int]] = [
-    ('3.11-all-extras', 4),
-    ('3.11-lowest-versions', 2),
-    ('3.12-all-extras', 2),
-    ('3.12-lowest-versions', 2),
-    ('3.13-all-extras', 2),
-    ('3.13-lowest-versions', 2),
-    ('3.14-all-extras', 2),
-    ('3.14-lowest-versions', 2),
-    ('3.15-all-extras', 2),
+    ('3.11-all-extras', 16),
+    ('3.11-lowest-versions', 4),
+    ('3.12-all-extras', 8),
+    ('3.12-lowest-versions', 4),
+    ('3.13-all-extras', 8),
+    ('3.13-lowest-versions', 4),
+    ('3.14-all-extras', 10),
+    ('3.14-lowest-versions', 4),
+    ('3.15-all-extras', 8),
+    ('3.11-durable-exec-locked', 2),
+    ('3.12-durable-exec-locked', 2),
+    ('3.12-durable-exec-lowest', 2),
 ]
 
 
@@ -48,10 +51,11 @@ class Artifact(TypedDict):
     id: int
     name: str
     expired: bool
+    size_in_bytes: int
 
 
-def _artifact(artifact_id: int, name: str) -> Artifact:
-    return {'id': artifact_id, 'name': name, 'expired': False}
+def _artifact(artifact_id: int, name: str, size_in_bytes: int = 1000) -> Artifact:
+    return {'id': artifact_id, 'name': name, 'expired': False, 'size_in_bytes': size_in_bytes}
 
 
 class FakeApi:
@@ -75,7 +79,16 @@ class FakeApi:
         if parts[3:5] == ['actions', 'workflows']:
             return json.dumps({'workflow_runs': [{'id': run_id} for run_id in self.runs]}).encode()
         if parts[3:5] == ['actions', 'runs']:
-            return json.dumps({'artifacts': self.runs[int(parts[5])]}).encode()
+            all_artifacts = self.runs[int(parts[5])]
+            query = path.partition('?')[2]
+            page = 1
+            for param in query.split('&'):
+                if param.startswith('page='):
+                    page = int(param.removeprefix('page='))
+            start = (page - 1) * 100
+            return json.dumps(
+                {'total_count': len(all_artifacts), 'artifacts': all_artifacts[start : start + 100]}
+            ).encode()
         return self.zips[int(parts[5])]
 
 
@@ -123,11 +136,12 @@ def test_batch_fetch_shares_reads_and_preserves_outputs(
     single.mkdir()
     for baseline in BASELINES:
         assert shard_durations.main(_fetch_args(single, [baseline])) == 0
+    zip_count = sum(shards for _, shards in BASELINES)
     single_paths = Counter(api.paths)
-    assert single_paths[CURRENT_RUN_PATH] == single_paths[HISTORY_PATH] == 9
-    assert single_paths[f'repos/{REPO}/actions/runs/200/artifacts?per_page=100'] == 9
-    assert sum(path.endswith('/zip') for path in api.paths) == 20
-    assert len(api.paths) == 47
+    assert single_paths[CURRENT_RUN_PATH] == single_paths[HISTORY_PATH] == len(BASELINES)
+    assert single_paths[f'repos/{REPO}/actions/runs/200/artifacts?per_page=100'] == len(BASELINES)
+    assert sum(path.endswith('/zip') for path in api.paths) == zip_count
+    assert len(api.paths) == 3 * len(BASELINES) + zip_count
 
     api.paths.clear()
     api.rate_limit_paths.clear()
@@ -141,8 +155,8 @@ def test_batch_fetch_shares_reads_and_preserves_outputs(
     batch_paths = Counter(api.paths)
     assert batch_paths[CURRENT_RUN_PATH] == batch_paths[HISTORY_PATH] == 1
     assert batch_paths[f'repos/{REPO}/actions/runs/200/artifacts?per_page=100'] == 1
-    assert sum(path.endswith('/zip') for path in api.paths) == 20
-    assert len(api.paths) == 23
+    assert sum(path.endswith('/zip') for path in api.paths) == zip_count
+    assert len(api.paths) == 3 + zip_count
     assert {path.name for path in batch.iterdir()} == {f'{name}.json' for name, _ in BASELINES}
     for name, shards in BASELINES:
         expected: dict[str, float] = {
@@ -294,7 +308,7 @@ def test_baseline_workflow_invocation_and_dependencies(
     job = jobs['test-durations-baseline']
     assert not job.get('needs')
     assert 'test-durations-baseline' not in jobs['classify'].get('needs', [])
-    for consumer in ['test-all-extras', 'test-lowest-versions']:
+    for consumer in ['test-all-extras', 'test-lowest-versions', 'test-durable-exec']:
         assert jobs[consumer]['needs'] == ['classify', 'test-durations-baseline']
     steps = {step.get('id'): step for step in job['steps']}
     # Capture the shell's actual argv without starting a Python interpreter.
@@ -371,6 +385,124 @@ def test_fetch_merges_shards_of_newest_complete_main_run():
 def test_fetch_without_a_complete_run():
     api = FakeApi(runs={300: [_artifact(30, f'{PREFIX}1')]}, zips={})
     assert shard_durations.fetch(REPO, PREFIX, 2, '2026-10-09T12:00:00Z', api) is None
+
+
+def test_fetch_paginates_run_artifacts_past_100():
+    # A full `main` push run uploads >100 artifacts; wanted shards on page 2 must still be discovered.
+    page1_noise = [_artifact(i, f'coverage-other-{i}') for i in range(1, 101)]
+    page2_wanted = [_artifact(101, f'{PREFIX}1'), _artifact(102, f'{PREFIX}2')]
+    api = FakeApi(
+        runs={200: page1_noise + page2_wanted},
+        zips={101: _zip({'a': 1.0}), 102: _zip({'b': 2.0})},
+    )
+    assert shard_durations.fetch(REPO, PREFIX, 2, '2026-10-09T12:00:00Z', api) == (200, {'a': 1.0, 'b': 2.0})
+    assert f'repos/{REPO}/actions/runs/200/artifacts?per_page=100' in api.paths
+    assert f'repos/{REPO}/actions/runs/200/artifacts?per_page=100&page=2' in api.paths
+
+    # Exactly 100 artifacts with matching `total_count` stops after page 1 without fetching an empty page 2.
+    exact_100 = [_artifact(i, f'coverage-other-{i}') for i in range(1, 99)] + [
+        _artifact(99, f'{PREFIX}1'),
+        _artifact(100, f'{PREFIX}2'),
+    ]
+    api_exact = FakeApi(
+        runs={300: exact_100},
+        zips={99: _zip({'a': 1.0}), 100: _zip({'b': 2.0})},
+    )
+    assert shard_durations.fetch(REPO, PREFIX, 2, '2026-10-09T12:00:00Z', api_exact) == (300, {'a': 1.0, 'b': 2.0})
+    assert f'repos/{REPO}/actions/runs/300/artifacts?per_page=100&page=2' not in api_exact.paths
+
+
+def test_fetch_falls_back_to_fullest_completed_contiguous_run_when_shard_count_increases():
+    downloaded: list[str] = []
+
+    def api(path: str) -> bytes:
+        if '/actions/workflows/' in path:
+            return json.dumps(
+                {
+                    'workflow_runs': [
+                        {'id': 500, 'status': 'in_progress', 'conclusion': None},
+                        {'id': 400, 'status': 'completed', 'conclusion': 'success'},
+                        {'id': 300, 'status': 'completed', 'conclusion': 'success'},
+                        {'id': 200, 'status': 'completed', 'conclusion': 'success'},
+                        {'id': 100, 'status': 'completed', 'conclusion': 'failure'},
+                    ]
+                }
+            ).encode()
+        if '/runs/500/' in path:
+            return json.dumps({'artifacts': [_artifact(50, f'{PREFIX}1'), _artifact(51, f'{PREFIX}2')]}).encode()
+        if '/runs/400/' in path:
+            # Newer `harness_only` run with more shards (3) but smaller total duration bytes than the older full run.
+            return json.dumps(
+                {
+                    'artifacts': [
+                        _artifact(40, f'{PREFIX}1', size_in_bytes=100),
+                        _artifact(41, f'{PREFIX}2', size_in_bytes=100),
+                        _artifact(42, f'{PREFIX}3', size_in_bytes=100),
+                    ]
+                }
+            ).encode()
+        if '/runs/300/' in path:
+            # Newer same-count (2-shard) `harness_only` run with smaller total duration bytes than run 200 below.
+            return json.dumps(
+                {
+                    'artifacts': [
+                        _artifact(30, f'{PREFIX}1', size_in_bytes=150),
+                        _artifact(31, f'{PREFIX}2', size_in_bytes=150),
+                    ]
+                }
+            ).encode()
+        if '/runs/200/' in path:
+            # Older full run with the same shard count (2) as run 300, but larger duration artifacts.
+            return json.dumps(
+                {
+                    'artifacts': [
+                        _artifact(20, f'{PREFIX}1', size_in_bytes=500),
+                        _artifact(21, f'{PREFIX}2', size_in_bytes=500),
+                    ]
+                }
+            ).encode()
+        if '/runs/100/' in path:
+            return json.dumps({'artifacts': [_artifact(10 + i, f'{PREFIX}{i}') for i in range(1, 5)]}).encode()
+        if '/artifacts/20/' in path:
+            downloaded.append(path)
+            return _zip({'tests/test_a.py::t1': 1.0, 'tests/test_b.py::t1': 2.0})
+        if '/artifacts/21/' in path:
+            downloaded.append(path)
+            return _zip({'tests/test_c.py::t1': 3.0})
+        raise AssertionError(path)
+
+    assert shard_durations.fetch(REPO, PREFIX, 6, '2026-10-09T12:00:00Z', api) == (
+        200,
+        {'tests/test_a.py::t1': 1.0, 'tests/test_b.py::t1': 2.0, 'tests/test_c.py::t1': 3.0},
+    )
+    # Only the winning run's zips are downloaded; rejected fallback candidates incur zero zip downloads.
+    assert downloaded == [
+        f'repos/{REPO}/actions/artifacts/20/zip',
+        f'repos/{REPO}/actions/artifacts/21/zip',
+    ]
+
+
+def test_fetch_fallback_ignores_runs_with_gaps_or_non_numeric_suffixes():
+    def api(path: str) -> bytes:
+        if '/actions/workflows/' in path:
+            return json.dumps(
+                {
+                    'workflow_runs': [
+                        {'id': 300, 'status': 'completed', 'conclusion': 'success'},
+                        {'id': 200, 'status': 'completed', 'conclusion': 'success'},
+                        {'id': 100, 'status': 'completed', 'conclusion': 'success'},
+                    ]
+                }
+            ).encode()
+        if '/runs/300/' in path:
+            return json.dumps({'artifacts': []}).encode()
+        if '/runs/200/' in path:
+            return json.dumps({'artifacts': [_artifact(20, f'{PREFIX}1'), _artifact(21, f'{PREFIX}3')]}).encode()
+        if '/runs/100/' in path:
+            return json.dumps({'artifacts': [_artifact(10, f'{PREFIX}foo')]}).encode()
+        raise AssertionError(path)
+
+    assert shard_durations.fetch(REPO, PREFIX, 6, '2026-10-09T12:00:00Z', api) is None
 
 
 def test_compare_flags_new_slow_and_slower_tests():
@@ -466,20 +598,53 @@ def test_select_ignores_the_other_shards_modules(
     durations = tmp_path / 'durations.json'
     durations.write_text(json.dumps({'tests/test_slow.py::test': 10.0, 'tests/test_fast.py::test': 1.0}))
 
-    def find_test_modules(root: Path, exclude: Sequence[str]) -> list[str]:
+    def find_test_modules(root: Path, exclude: Sequence[str], path: str) -> list[str]:
         return ['tests/test_fast.py', 'tests/test_slow.py']
 
     monkeypatch.setattr(shard_durations, 'find_test_modules', find_test_modules)
-    args = ['select', '--durations', str(durations), '--shards', '2', '--shard', '1']
+    ignore_file = tmp_path / 'shard-ignore.txt'
+    args = ['select', '--durations', str(durations), '--shards', '2', '--shard', '1', '--ignore-file', str(ignore_file)]
     assert shard_durations.main(args) == 0
     out, err = capsys.readouterr()
-    assert out.split() == ['--ignore=tests/test_fast.py']
+    assert out == ''
+    assert ignore_file.read_text(encoding='utf-8') == 'tests/test_fast.py\n'
     assert '* shard 1: 1 modules, estimated 10s' in err
+
+
+def test_compact_ignored_prunes_unowned_subdirectories():
+    kept = ['tests/test_root.py', 'tests/harness/memory/test_kept.py']
+    ignored = [
+        'tests/test_other.py',
+        'tests/harness/memory/test_ignored.py',
+        'tests/harness/pixeltable/test_store.py',
+        'tests/harness/pixeltable/sub/test_nested.py',
+        'tests/pax/test_cli.py',
+    ]
+    assert shard_durations.compact_ignored(kept, ignored) == [
+        'tests/harness/memory/test_ignored.py',
+        'tests/harness/pixeltable',
+        'tests/pax',
+        'tests/test_other.py',
+    ]
+    # Respects deeper `--path` roots so the root itself is never pruned.
+    assert shard_durations.compact_ignored(
+        ['tests/durable_exec/test_dbos.py'],
+        ['tests/durable_exec/test_prefect.py', 'tests/durable_exec/temporal/test_agent.py'],
+        root_path='tests/durable_exec',
+    ) == ['tests/durable_exec/temporal', 'tests/durable_exec/test_prefect.py']
 
 
 def test_find_test_modules_lists_this_repo():
     root = Path(__file__).parents[2]
-    modules = shard_durations.find_test_modules(root, ['tests/durable_exec'])
+    modules = shard_durations.find_test_modules(root, ['tests/durable_exec', 'tests/test_examples.py'])
     assert 'tests/test_agent.py' in modules
     assert 'tests/conftest.py' not in modules
+    assert 'tests/test_examples.py' not in modules
     assert not any(path.startswith('tests/durable_exec/') for path in modules)
+
+
+def test_find_test_modules_lists_one_directory():
+    root = Path(__file__).parents[2]
+    modules = shard_durations.find_test_modules(root, [], 'tests/durable_exec')
+    assert 'tests/durable_exec/temporal/test_agent.py' in modules
+    assert all(path.startswith('tests/durable_exec/') for path in modules)

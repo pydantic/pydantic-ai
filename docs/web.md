@@ -1,5 +1,5 @@
 ---
-description: "Chat with your Pydantic AI agents in a browser using the built-in web chat UI, launched from the clai CLI or served from your own Python application."
+description: "Chat with your Pydantic AI agents in a browser using the built-in web chat UI, served from your own Python application or the deprecated clai CLI."
 ---
 
 # Web Chat UI

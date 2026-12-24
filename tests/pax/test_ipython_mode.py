@@ -6,7 +6,7 @@ import importlib.util
 import io
 import os
 import sys
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Iterator, Sequence
 from pathlib import Path
 
 import pytest
@@ -14,7 +14,7 @@ from pydantic import TypeAdapter
 from rich.console import Console
 
 from pydantic_ai import Agent, AgentRunResultEvent, RunContext, Tool
-from pydantic_ai.capabilities import AbstractCapability, DynamicCapability, Hooks, LocalWorkspace
+from pydantic_ai.capabilities import AbstractCapability, DynamicCapability, Hooks, LocalWorkspace, PrefixTools
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     ModelMessage,
@@ -28,13 +28,21 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RunUsage
-from pydantic_ai.workspaces import LocalWorkspaceBackend, Workspace, WorkspaceBackend, WorkspaceRef
+from pydantic_ai.workspaces import (
+    LocalWorkspaceBackend,
+    ReadOnlyWorkspace,
+    UnavailableWorkspace,
+    Workspace,
+    WorkspaceBackend,
+    WorkspaceRef,
+)
 from pydantic_ai_harness.bubblewrap_sandbox import BubblewrapWorkspace
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.guardrails import ToolGuardrail
-from pydantic_ai_harness.permissions import Permissions
+from pydantic_ai_harness.permissions import PermissionRule, Permissions
 from pydantic_ai_pax.cli.command_context import CommandContext
-from pydantic_ai_pax.config import Settings, resolve_settings
+from pydantic_ai_pax.config import PluginSettings, Settings, resolve_settings
+from pydantic_ai_pax.config.builtins import STOCK_PLUGINS
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import TurnStart
@@ -136,8 +144,37 @@ class _BubblewrapWorkspacePlugin(AbstractCapability[object]):
         return BubblewrapWorkspace(Workspace(LocalWorkspaceBackend(self.root)))
 
 
+class _ReadOnlyBubblewrapPlugin(AbstractCapability[object]):
+    """A capability that wraps a read-only local workspace in `BubblewrapWorkspace`."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+
+    def get_workspace(self, ctx: RunContext[object], *, ref: WorkspaceRef | None) -> Workspace:
+        return BubblewrapWorkspace(ReadOnlyWorkspace(Workspace(LocalWorkspaceBackend(self.root))))
+
+
+class _UnavailableWorkspacePlugin(AbstractCapability[object]):
+    """A capability that refuses workspace access with a reason."""
+
+    def get_workspace(self, ctx: RunContext[object], *, ref: WorkspaceRef | None) -> WorkspaceBackend:
+        return UnavailableWorkspace('No workspace for this run.')
+
+
+def _guidance(messages: list[ModelMessage], info: AgentInfo) -> str:
+    """The instructions, followed by the changes to them appended to the history, as the model sees them."""
+    appended = [
+        part.content
+        for message in messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, UserPromptPart) and isinstance(part.content, str) and part.content.startswith('<system>')
+    ]
+    return '\n'.join([info.instructions or '', *appended])
+
+
 class _ScriptedRunner:
-    """Scripts tool calls per prompt and records returns, instructions, and visible tool names."""
+    """Scripts tool calls per prompt and records returns, instructions with their appended changes, and visible tool names."""
 
     def __init__(self, calls_by_prompt: dict[str, list[str | tuple[str, dict[str, object]]]]) -> None:
         self.calls_by_prompt = calls_by_prompt
@@ -152,21 +189,21 @@ class _ScriptedRunner:
     def respond(self, messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         request = messages[-1]
         assert isinstance(request, ModelRequest)
-        part = request.parts[-1]
+        part = next(part for part in request.parts if isinstance(part, UserPromptPart | ToolReturnPart))
+        guidance = _guidance(messages, info)
         if isinstance(part, UserPromptPart):
             assert isinstance(part.content, str)
             self._active_prompt = part.content
             self._step = 0
-            self.instructions.append(info.instructions or '')
+            self.instructions.append(guidance)
             self.tool_names.append(sorted(tool.name for tool in info.function_tools))
             for tool in info.function_tools:
                 if tool.name == 'run_code' and tool.description is not None:
                     self.run_code_descriptions.append(tool.description)
         else:
-            assert isinstance(part, ToolReturnPart)
             self.results.append(part.content)
         assert self._active_prompt is not None
-        self.step_instructions_by_prompt.setdefault(self._active_prompt, []).append(info.instructions or '')
+        self.step_instructions_by_prompt.setdefault(self._active_prompt, []).append(guidance)
         calls = self.calls_by_prompt[self._active_prompt]
         if self._step < len(calls):
             item = calls[self._step]
@@ -197,6 +234,7 @@ def _make_shell(
     backend: str = 'ipython',
     permissions: str = 'full',
     plugins: tuple[AbstractCapability[None], ...] = (),
+    builtin_plugins: Sequence[PluginSettings] = (),
 ) -> SessionRuntime[None, str]:
     settings = resolve_settings(
         {
@@ -215,7 +253,7 @@ def _make_shell(
         settings=settings,
         store=SettingsStore(workspace / 'config.db'),
         project=ProjectSettings(),
-        builtin_plugins=[],
+        builtin_plugins=builtin_plugins,
         headless=True,
         workspace=workspace,
     )
@@ -323,9 +361,6 @@ class TestIPythonCodeModeBehavior:
         finally:
             await shell.close('exit')
 
-    @pytest.mark.moves_cache_prefix(
-        reason='resuming a conversation on a fresh IPython kernel adds a restart notice to instructions'
-    )
     async def test_resumed_session_with_prior_run_code_warns_model_kernel_was_restarted(
         self, tmp_path: Path, use_shared_kernel: IPythonKernel
     ) -> None:
@@ -360,9 +395,6 @@ class TestIPythonCodeModeBehavior:
         finally:
             await resumed_shell.close('exit')
 
-    @pytest.mark.moves_cache_prefix(
-        reason='a follow-up turn in a fork starts a fresh per-run kernel and adds the restart notice'
-    )
     async def test_fork_after_run_code_warns_model_kernel_was_restarted(
         self, tmp_path: Path, use_shared_kernel: IPythonKernel
     ) -> None:
@@ -537,6 +569,39 @@ class TestIPythonCodeModeBehavior:
         finally:
             await shell.close('exit')
 
+    async def test_managed_rules_refuse_ipython_backend_under_full_permissions(self, tmp_path: Path) -> None:
+        """A cell runs on the host unchecked, so it could get past a managed deny: the backend is refused."""
+        script = _ScriptedRunner({'go': ['1 + 1']})
+        shell = _make_shell(
+            tmp_path,
+            Agent(script.model()),
+            code_mode=True,
+            backend='ipython',
+            permissions='full',
+            plugins=(Permissions[None]('full', managed_rules=[PermissionRule('deny', command='rm')]),),
+        )
+        try:
+            ended = await shell.run_turn(TurnStart(text='go'), headless=True)
+            assert ended.outcome == 'failed'
+            assert isinstance(ended.error, UserError)
+            assert 'managed permission rules' in str(ended.error)
+        finally:
+            await shell.close('exit')
+
+    async def test_a_managed_layer_added_to_the_run_refuses_ipython(self) -> None:
+        """Like the layer a `SubAgents` delegate inherits for its run, one the granted capabilities didn't list."""
+        agent = Agent(
+            _ScriptedRunner({'go': ['1 + 1']}).model(),
+            deps_type=type(None),
+            capabilities=ipython_capabilities([Permissions[None]('full')]),
+        )
+        managed = Permissions[None]('full', managed_rules=[PermissionRule('deny', command='rm')])
+        for layer in (managed, PrefixTools[None](wrapped=managed, prefix='x')):
+            with pytest.raises(UserError, match='managed permission rules'):
+                await agent.run('go', capabilities=[layer])
+        with pytest.raises(UserError, match='current mode: `auto`'):
+            await agent.run('go', capabilities=[Permissions[None]('full', max_mode='auto')])
+
     async def test_plan_mode_denies_ipython_cell_under_full_permissions(self, tmp_path: Path) -> None:
         script = _ScriptedRunner({'go': ['1 + 1']})
         shell = _make_shell(tmp_path, Agent(script.model()), code_mode=True, backend='ipython', permissions='full')
@@ -672,6 +737,52 @@ class TestIPythonCodeModeBehavior:
         finally:
             await shell.close('exit')
 
+    async def test_a_read_only_bubblewrapped_workspace_is_refused_as_read_only_first(self, tmp_path: Path) -> None:
+        """Pax refuses a workspace for the same reason, in the same order, as the harness's own check (#19749)."""
+        script = _ScriptedRunner({'go': ['1 + 1']})
+        shell = _make_shell(
+            tmp_path,
+            Agent(script.model()),
+            code_mode=True,
+            backend='ipython',
+            permissions='full',
+            plugins=(_ReadOnlyBubblewrapPlugin(tmp_path),),
+        )
+        try:
+            ended = await shell.run_turn(TurnStart(text='go'), headless=True)
+            assert ended.outcome == 'failed'
+            assert isinstance(ended.error, UserError)
+            assert 'read-only workspace' in str(ended.error)
+            assert 'bubblewrap' not in str(ended.error)
+        finally:
+            await shell.close('exit')
+
+    async def test_a_workspace_the_harness_refuses_starts_no_kernel(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An explicit `UnavailableWorkspace` is refused before any kernel is created for the run (#19749)."""
+
+        def no_kernel(**kwargs: object) -> IPythonKernel:  # pragma: no cover -- called only if the refusal regresses
+            raise AssertionError('a kernel was created for a refused workspace')
+
+        monkeypatch.setattr('pydantic_ai_pax.runtime.ipython_mode.IPythonKernel', no_kernel)
+        script = _ScriptedRunner({'go': ['1 + 1']})
+        shell = _make_shell(
+            tmp_path,
+            Agent(script.model()),
+            code_mode=True,
+            backend='ipython',
+            permissions='full',
+            plugins=(_UnavailableWorkspacePlugin(),),
+        )
+        try:
+            ended = await shell.run_turn(TurnStart(text='go'), headless=True)
+            assert ended.outcome == 'failed'
+            assert isinstance(ended.error, UserError)
+            assert 'No workspace for this run.' in str(ended.error)
+        finally:
+            await shell.close('exit')
+
     async def test_session_kernel_scoping_and_standalone_unconfigured_workspace(self, tmp_path: Path) -> None:
         active = 'conv-1'
         session_kernel = SessionIPythonKernel(session_id=lambda: active)
@@ -756,6 +867,19 @@ class TestIPythonCodeModeBehavior:
         )
         await agent.run('no-code')
         assert script.tool_names == [['run_code']]
+
+    async def test_stock_plugins_allow_ipython_backend(self, tmp_path: Path) -> None:
+        """Pax's default plugins hide no permissions or tool guards, so stock Pax can use the IPython backend.
+
+        No model request is made: the refusal is decided from the capabilities before any, so no cassette applies.
+        """
+        shell = _make_shell(tmp_path, Agent(TestModel()), builtin_plugins=STOCK_PLUGINS)
+        try:
+            await shell.loader.load_all()
+            refusals = [cap.refusal for cap in shell.run_plugins() if isinstance(cap, WorkspaceIPythonCodeMode)]
+            assert refusals == [None]
+        finally:
+            await shell.close('exit')
 
 
 @requires_ipython
@@ -866,3 +990,29 @@ class TestIPythonKernelLifecycle:
             _assert_process_gone(child_pid)
         finally:
             await shell.close('exit')
+
+
+@requires_ipython
+@pytest.mark.parametrize('setting', [('run.code_mode_backend', 'monty'), ('run.code_mode', 'false')])
+async def test_leaving_ipython_code_mode_shuts_its_kernel_down_by_the_next_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, setting: tuple[str, str]
+) -> None:
+    """Not a VCR test: it checks when the local kernel is shut down, which no model request shows."""
+    shell = _make_shell(tmp_path, Agent(TestModel(call_tools=[])), code_mode=True, backend='ipython')
+    try:
+        shell.run_plugins()
+        kernel = shell.speculation._ipython_kernel  # pyright: ignore[reportPrivateUsage]
+        assert kernel is not None
+        closed: list[bool] = []
+
+        async def close() -> None:
+            closed.append(True)
+
+        monkeypatch.setattr(kernel, 'close', close)
+        shell.context.set_setting(list(setting))
+        assert closed == []
+        assert shell.speculation._ipython_kernel is kernel  # pyright: ignore[reportPrivateUsage]
+        await shell.run_turn(TurnStart(text='hello'), headless=True)
+        assert closed == [True]
+    finally:
+        await shell.close('exit')

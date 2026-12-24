@@ -15,7 +15,7 @@ import asyncio
 import importlib
 import io
 import threading
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from decimal import Decimal
 from pathlib import Path
@@ -56,13 +56,21 @@ from pydantic_ai.toolsets import FunctionToolset
 from .ask_user import AskUser, AskUserAnswer, AskUserRequest, AskUserResponse
 from .background_tools import BackgroundTools
 from .capability_creation import CapabilityCreation, CapabilityStore
-from .compaction import CompactOnRequest, DeduplicateFileReads, PruneToolResults, SummarizingCompaction
+from .compaction import (
+    ClearToolResults,
+    CompactOnRequest,
+    DeduplicateFileReads,
+    PruneToolResults,
+    SummarizingCompaction,
+)
 from .conversation_search import ConversationSearch, SnapshotHistorySource
 from .dynamic_output import DynamicOutput, OutputModelStore
 from .file_system import FileSystem
+from .freehand import Freehand
 from .guardrails import ToolGuardrail
 from .macroscope import Macroscope
 from .memory import InMemoryMemoryStore, Memory
+from .peers import PeerDelivery, PeerEndpoint, PeerInfo, PeerMessageBatch, Peers, PeerSender, SqlitePeerNetwork
 from .permissions import PermissionRule, Permissions
 from .plan_mode import PlanApprovalDecision, PlanApprovalRequest, PlanMode, PlanModeGuard, ask_plan_approval
 from .planning import Planning, SqlitePlanStore
@@ -73,9 +81,11 @@ from .shell import Shell
 from .spend_limits import Budget, SpendLimits
 from .step_persistence import InMemoryStepStore, StepPersistence
 from .sub_agents import SubAgent, SubAgents
+from .system_reminders import Reminder, SystemReminders
 from .timers import Timers
 from .tool_bridge import ToolBridge
 from .tool_budgets import ToolBudgets
+from .trajectory_judge import AllGood, TrajectoryJudge
 from .work_log import InMemoryWorkLogStore, WorkLog, WorkLogEntry
 
 __all__ = ('CALLS', 'HarnessDurableEngineSuite')
@@ -142,6 +152,11 @@ def _permissions(directory: Path) -> list[AbstractCapability[None]]:
 def _read_file_key(call: ToolCallPart) -> str | None:
     args = call.args_as_dict()
     return str(args['path']) if call.tool_name == 'read_file' else None
+
+
+def _compacting(handler: Callable[[], AbstractCapability[None]]) -> CapabilityBuilder:
+    """A compaction handler beside an `echo` tool, with a threshold that requests compaction before every request."""
+    return lambda directory: [CompactionThreshold(tokens=1), *_with_echo(handler)(directory)]
 
 
 def _deduplicate_file_reads(directory: Path) -> list[AbstractCapability[None]]:
@@ -341,7 +356,7 @@ def _flat_price(response: ModelResponse) -> Decimal:
 
 def _spend_limits(_: Path) -> list[AbstractCapability[None]]:
     """`SpendLimits` with a daily counter and its `get_spend` tool, so the tool reads a budget the run accrues to."""
-    return [SpendLimits[None](budgets=[Budget(window='day', name='daily')], price=_flat_price, expose_tools=True)]
+    return [SpendLimits[None](budgets=[Budget(window='day', name='daily')], price=_flat_price, tools=['get_spend'])]
 
 
 def _summarize(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -374,6 +389,21 @@ def _repair_tool_arguments() -> AbstractCapability[None]:
     return RepairToolArguments()
 
 
+def _trajectory_judge() -> AbstractCapability[None]:
+    """`TrajectoryJudge` that judges once, after the run's second request, with a stand-in judge.
+
+    The stand-in finds the run on track, and counts each evaluation under `trajectory_judge.evaluate`.
+    """
+
+    def judge(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        del messages
+        _SUITE_COUNTS['trajectory_judge.evaluate'] += 1
+        [all_good] = [tool.name for tool in info.output_tools if tool.name.endswith(AllGood.__name__)]
+        return ModelResponse(parts=[ToolCallPart(all_good, {})])
+
+    return TrajectoryJudge(model=FunctionModel(judge), every=2, id='trajectory_judge')
+
+
 def _snapshot() -> BinaryContent:
     """A BMP, an image type the case's model profile leaves out."""
     from PIL import Image  # `[convert-files]`
@@ -403,6 +433,69 @@ _FILE_EDITS = (
 """A file written, edited, then read back."""
 
 
+class _ConformancePeerEndpoint:
+    """`PeerEndpoint` wrapper that seeds the conformance mailbox on first use and counts `take` and `send`."""
+
+    def __init__(self, network: _ConformancePeerNetwork, address: str) -> None:
+        self._network = network
+        self._address = address
+
+    async def list_peers(self) -> Sequence[PeerInfo]:
+        await self._network.ensure_seeded()
+        return await self._network.inner.endpoint(self._address).list_peers()
+
+    async def send(
+        self, recipient: str, text: str, *, idempotency_key: str, reply_to: str | None = None
+    ) -> PeerDelivery:
+        await self._network.ensure_seeded()
+        _SUITE_COUNTS['peers.send'] += 1
+        return await self._network.inner.endpoint(self._address).send(
+            recipient, text, idempotency_key=idempotency_key, reply_to=reply_to
+        )
+
+    async def take(self, run_id: str, *, read_key: str, limit: int | None = None) -> PeerMessageBatch:
+        await self._network.ensure_seeded()
+        _SUITE_COUNTS['peers.take'] += 1
+        return await self._network.inner.endpoint(self._address).take(run_id, read_key=read_key, limit=limit)
+
+    async def acknowledge(self, run_id: str, message_ids: Sequence[str], *, claim_token: str | None = None) -> None:
+        await self._network.inner.endpoint(self._address).acknowledge(run_id, message_ids, claim_token=claim_token)
+
+    async def release(self, run_id: str, *, claim_token: str | None = None) -> None:
+        await self._network.inner.endpoint(self._address).release(run_id, claim_token=claim_token)
+
+
+class _ConformancePeerNetwork:
+    """`SqlitePeerNetwork` wrapper that registers `alice` and `bob` and seeds one inbox message via public APIs."""
+
+    def __init__(self, path: Path) -> None:
+        self.inner = SqlitePeerNetwork(path)
+        self._seeded = False
+
+    async def ensure_seeded(self) -> None:
+        if self._seeded:
+            return
+        for addr in ('alice', 'bob'):
+            try:
+                await self.inner.register(addr)
+            except UserError:
+                pass
+        await self.inner.deliver(
+            sender=PeerSender(id='bob', handle='bob'),
+            recipient='alice',
+            text='ready for review',
+            idempotency_key='conformance-seed-1',
+        )
+        self._seeded = True
+
+    def endpoint(self, address: str) -> PeerEndpoint:
+        return _ConformancePeerEndpoint(self, address)
+
+
+def _peers(directory: Path) -> list[AbstractCapability[None]]:
+    return [Peers[None](network=_ConformancePeerNetwork(directory / 'peers.sqlite'), address='alice')]
+
+
 CALLS: Mapping[str, Calls] = {
     'AskUser': Calls(
         (('ask_user_question', {'questions': [_QUESTION]}),), build=lambda _: [AskUser(answerer=_pick_first)]
@@ -416,12 +509,17 @@ CALLS: Mapping[str, Calls] = {
         ),
         build=_capability_creation,
     ),
+    # The threshold requests compaction before each request: the second has the call's result to clear.
+    'ClearToolResults': Calls(_ECHO, build=_compacting(lambda: ClearToolResults(keep_pairs=0))),
     'CodeMode': Calls(
         # The program calls `echo` through the sandbox, which dispatches it to the host tool.
         (('run_code', {'code': "await echo(text='hi')"}),),
         build=_with_echo(_code_mode),
     ),
-    'Coder': Calls(_FILE_EDITS, build=_coder_repo),
+    # Its bundled file and shell tools in one run: the file edits, then a command that reads the edited file.
+    'Coder': Calls((*_FILE_EDITS, ('shell', {'command': 'cat notes.md'})), build=_coder_repo),
+    # Minimal coding harness: one `shell` tool and workspace `transcript.json`.
+    'Freehand': Calls((('shell', {'command': 'echo ok'}),), build=_workspace(Freehand)),
     'CompactOnRequest': Calls(
         (('compact_context', {'focus': 'the plan'}),),
         # It only requests compaction: the agent's summarizer compacts, in the run's own compaction step.
@@ -469,6 +567,13 @@ CALLS: Mapping[str, Calls] = {
         ),
         build=lambda _: [Memory(store=InMemoryMemoryStore())],
     ),
+    'Peers': Calls(
+        (
+            ('list_peers', {}),
+            ('send_message', {'to': 'bob', 'text': 'hello'}),
+        ),
+        build=_peers,
+    ),
     'Permissions': Calls(
         # `'auto'` runs the write and the plain command, and the rule denies the push without running it.
         (
@@ -512,6 +617,13 @@ CALLS: Mapping[str, Calls] = {
     'SubAgents': Calls(
         (('delegate_task', {'agent_name': 'helper', 'task': 'Summarize the notes.'}),), build=_sub_agents
     ),
+    # The threshold requests compaction before each request: the second has the call and its result to summarize,
+    # with the run's model.
+    'SummarizingCompaction': Calls(_ECHO, build=_compacting(lambda: SummarizingCompaction(keep_messages=1))),
+    # The reminder fires on the run's second request, after the call, and on no request a route adds past it.
+    'SystemReminders': Calls(
+        _ECHO, build=_with_echo(lambda: SystemReminders(reminders=[Reminder('Stay on task.', interval=2, tag=None)]))
+    ),
     'Timers': Calls((('list_timers', {}),), build=lambda _: [Timers()]),
     'ToolBridge': Calls(
         # The model finds `echo` behind the bridge, reads its schema, and calls it.
@@ -525,6 +637,7 @@ CALLS: Mapping[str, Calls] = {
     'ToolBudgets': Calls(_ECHO, build=_with_echo(ToolBudgets)),
     # It declares durable operations and no default id, so a durable agent needs one given.
     'ToolGuardrail': Calls(_ECHO, build=_with_echo(lambda: ToolGuardrail(id='tool_guardrail'))),
+    'TrajectoryJudge': Calls(_ECHO, build=_with_echo(_trajectory_judge)),
     'WorkLog': Calls(
         (
             ('search_work_log', {'query': 'tabs'}),

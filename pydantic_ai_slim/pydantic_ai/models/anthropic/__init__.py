@@ -11,17 +11,25 @@ from typing import TYPE_CHECKING, Any, Literal, TypeAlias, TypeVar, assert_never
 
 from ... import UnexpectedModelBehavior, _utils, usage
 from ..._context_size import mark_context_input_tokens
-from ..._file_input import registered_media_type
+from ..._file_input import file_input_feature, registered_media_type
 from ..._http import to_httpx2_timeout
 from ..._instrumentation import current_model_request_span
+from ..._media_types import guess_media_type
 from ..._run_context import RunContext
 from ..._thinking_part import REDACTED_THINKING_PART_IDS, render_replayed_thinking
 from ..._tool_search import _NO_MATCHES_MESSAGE  # pyright: ignore[reportPrivateUsage]
+from ..._unsupported_settings import PREPARE_WARNINGS_SUPPRESSED
 from ..._utils import guard_tool_call_id as _guard_tool_call_id, is_str_dict, is_str_mapping
 from ..._warnings import PydanticAIDeprecationWarning
 from ...capabilities.abstract import AbstractCapability
 from ...computer_use import COMPUTER_KIND
-from ...exceptions import ModelEmptyResponseError, UserError
+from ...exceptions import (
+    ModelEmptyResponseError,
+    ModelFeatureUnsupportedError,
+    UserError,
+    _FeatureUnsupportedNotImplementedError,  # pyright: ignore[reportPrivateUsage]
+)
+from ...images._media_type import image_media_type_from_bytes
 from ...messages import (
     ERROR_OUTCOMES,
     AudioUrl,
@@ -71,6 +79,10 @@ from ...native_tools._tool_search import ToolSearchTool
 from ...output import StructuredOutputMode
 from ...profiles import ModelProfile, ModelProfileSpec, merge_profile
 from ...profiles.anthropic import (
+    _COUNTING_STRICT_SCHEMAS,  # pyright: ignore[reportPrivateUsage]
+    _STANDARD_MAX_STRICT_OPTIONAL_PARAMETERS,  # pyright: ignore[reportPrivateUsage]
+    _STANDARD_MAX_STRICT_TOOLS,  # pyright: ignore[reportPrivateUsage]
+    _STANDARD_MAX_STRICT_UNION_PARAMETERS,  # pyright: ignore[reportPrivateUsage]
     ANTHROPIC_SAMPLING_PARAMS,
     ANTHROPIC_THINKING_BUDGET_MAP,
     AnthropicCodeExecutionToolVersion,
@@ -104,6 +116,7 @@ from .. import (
     _declare_lone_newcomers,  # pyright: ignore[reportPrivateUsage]
     _download_item,  # pyright: ignore[reportPrivateUsage]
     _effort_window_baseline,  # pyright: ignore[reportPrivateUsage]
+    _fit_tool_call_ids,  # pyright: ignore[reportPrivateUsage]
     _request_scoped_tail_texts,  # pyright: ignore[reportPrivateUsage]
     _sendable_request_parts,  # pyright: ignore[reportPrivateUsage]
     _standing_system_prompt_count,  # pyright: ignore[reportPrivateUsage]
@@ -140,6 +153,7 @@ try:
         AsyncAnthropicBedrock,  # pyright: ignore[reportPrivateImportUsage]
         AsyncAnthropicBedrockMantle,  # pyright: ignore[reportPrivateImportUsage]
         AsyncAnthropicFoundry,
+        AsyncAnthropicGoogleCloud,
         AsyncAnthropicVertex,  # pyright: ignore[reportPrivateImportUsage]
         AsyncStream,
         Omit,
@@ -164,6 +178,7 @@ try:
         BetaContentBlockParam,
         BetaContextManagementConfigParam,
         BetaDiagnosticsParam,
+        BetaFallbackBlock,
         BetaFileDocumentSourceParam,
         BetaFileImageSourceParam,
         BetaImageBlockParam,
@@ -323,6 +338,7 @@ try:
     from ._response import (
         FINISH_REASON_MAP,
         compaction_provider_details,
+        discard_schema_enforcement_failed_parts,
         last_pass_input_tokens,
         map_usage,
         mark_continuation_context_input_tokens,
@@ -330,6 +346,7 @@ try:
         response_provider_details,
     )
     from ._streaming import AnthropicEventStream, AnthropicStreamedResponse
+    from ._strict_schema_warning import AnthropicLossyStrictSchemaWarning, warn_lossy_strict_tool
     from ._thinking_binding import (
         ANTHROPIC_THINKING_BINDING_BETA,
         AnthropicStaleThinkingBlockWarning,
@@ -362,6 +379,7 @@ if TYPE_CHECKING:
 
 __all__ = (
     'AnthropicCompaction',
+    'AnthropicLossyStrictSchemaWarning',
     'AnthropicModel',
     'AnthropicModelName',
     'AnthropicModelSettings',
@@ -496,6 +514,27 @@ _COUNT_TOKENS_SERVER_TOOLS_UNVERIFIED_CLIENTS = (
 # Anthropic's explicit strict-schema limits were verified live on the Messages API and on both Bedrock clients. Vertex
 # and Foundry weren't reachable with our credentials, so they keep sending such requests for the API to judge.
 _STRICT_SCHEMA_LIMITS_UNVERIFIED_CLIENTS = (AsyncAnthropicFoundry, AsyncAnthropicVertex)
+# Claude 5.6's raised strict-schema limits were verified live only on the plain `AsyncAnthropic` client (the
+# Claude API, the Pydantic AI Gateway's proxied plain client included). The Google Cloud, Bedrock, Bedrock
+# Mantle, and Claude Platform on AWS (`AsyncAnthropicAWS`, an `AsyncAnthropic` subclass) clients keep the
+# standard limits until theirs are verified.
+_RAISED_STRICT_SCHEMA_LIMITS_UNVERIFIED_CLIENTS = (
+    AsyncAnthropicAWS,
+    AsyncAnthropicBedrock,
+    AsyncAnthropicBedrockMantle,
+    AsyncAnthropicGoogleCloud,
+)
+# Fast mode is documented for these models on Claude Models on Google Cloud but not on the Claude API, where
+# the API rejects `speed: 'fast'`; the Google Cloud client opts them back in.
+# https://platform.claude.com/docs/en/build-with-claude/fast-mode
+_GOOGLE_CLOUD_ONLY_FAST_SPEED_MODELS = ('claude-opus-5-6',)
+
+
+def _google_cloud_supports_fast_speed(model_name: str) -> bool:
+    """Whether fast mode is documented for `model_name` on Claude Models on Google Cloud."""
+    return model_name.startswith(_GOOGLE_CLOUD_ONLY_FAST_SPEED_MODELS)
+
+
 # Citations route the `20260209` and `20260318` web tools to direct calls on the direct API, where uncited sandbox
 # results were reproduced and the direct calls recorded. Foundry and Claude Platform on AWS (`AsyncAnthropicAWS`, an
 # `AsyncAnthropic` subclass) also send those versions but aren't verified to accept `allowed_callers` with citations,
@@ -541,7 +580,9 @@ _ANTHROPIC_COMPACT_EDIT_TYPE = 'compact_20260112'
 
 LatestAnthropicModelNames = Literal[
     'claude-fable-5-2',
+    'claude-opus-5-6',
     'claude-opus-5-5',
+    'claude-sonnet-5-6',
     'claude-sonnet-5-5',
     'claude-haiku-5-5',
     'claude-opus-4-8',
@@ -919,6 +960,11 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
     # The Messages API has no audio or video block, and its document block takes a PDF or plain text.
     _unsupported_file_inputs = frozenset({'audio', 'video'})
     _supported_media_types = {'document': frozenset({'application/pdf', 'text/plain'})}
+    # The Messages API takes `tool_use` and `tool_result` blocks on a request without `tools`, so a history's tool
+    # calls, including another provider's native tool calls sent as function tool calls, need no stubs, unlike on
+    # Converse.
+    # Recorded in `test_claude_toolset_calls_go_back_to_a_request_without_the_computer_tool` (harness computer use) and
+    # `test_gemini_web_search_continued_on_claude_without_tools` (`tests/models/test_native_tool_history_live.py`).
 
     _model_name: AnthropicModelName = field(repr=False)
     _provider: Provider[AsyncAnthropicClient] = field(repr=False)
@@ -1138,6 +1184,8 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
 
         Anthropic's strict-schema limits are only checked on the clients they were verified on, and a user whose
         Vertex or Foundry deployment is known to enforce them can opt in with `anthropic_enforces_strict_schema_limits`.
+        Claude 5.6's raised limits are likewise only kept on the plain `AsyncAnthropic` client they were verified
+        on; the Google Cloud, Bedrock, Bedrock Mantle, and Claude Platform on AWS clients keep the standard limits.
 
         `ComputerTool` is left out of `supported_native_tools` on the Vertex AI, Foundry and Claude Platform on AWS
         clients, where it is unverified. A user who has checked it there can add it to `supported_native_tools`.
@@ -1154,6 +1202,10 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         where the rejection it avoids is verified, and off for every other client, its subclasses included, and for
         other models served over the same API, unless the provider's profile already sets it.
 
+        `restricts_tool_call_id_characters` is on for the `AsyncAnthropic` client itself, where the rejection it avoids
+        is verified, and off for every other client, its subclasses included, unless the provider's profile already
+        sets it.
+
         `deprecation` is dropped for the Bedrock, Bedrock Mantle and Vertex AI clients, whose platforms retire Claude
         models on their own schedules.
 
@@ -1162,6 +1214,12 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         other client class, the `AsyncAnthropic` subclasses included, keeps `AnthropicJsonSchemaTransformer`, and so
         does a provider whose profile sets another transformer. `profile` drops it again when the resolved
         `supports_json_schema_output` is off.
+
+        `anthropic_supports_fast_speed` is off for Claude Opus 5.6 in the shared profile, because the Claude
+        API rejects `speed: 'fast'` on it (400, verified live, with and without the `fast-mode-2026-02-01`
+        beta), where Opus 5.5 accepts it; the Pydantic AI Gateway relays the same rejection (verified live).
+        Anthropic documents fast mode for Opus 5.6 on Claude Models on Google Cloud first, so the Google
+        Cloud client opts the models listed there back in; every other client keeps the profile's value.
         """
         client = self._provider.client
         if 'deprecation' in profile and isinstance(client, _OWN_DEPRECATION_SCHEDULE_CLIENTS):
@@ -1173,6 +1231,7 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
                 and not is_gateway_provider(self._provider)
             ),
         )
+        profile = self._with_google_cloud_fast_speed(profile)
         if 'anthropic_count_tokens_accepts_server_tools' not in profile:
             profile = merge_profile(
                 profile,
@@ -1200,8 +1259,7 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
                     anthropic_supports_message_threads=not isinstance(client, _MESSAGE_THREADS_UNSUPPORTED_CLIENTS)
                 ),
             )
-        if isinstance(client, _STRICT_SCHEMA_LIMITS_UNVERIFIED_CLIENTS):
-            profile = merge_profile(profile, AnthropicModelProfile(anthropic_enforces_strict_schema_limits=False))
+        profile = self._strict_schema_limits_profile_defaults(profile, client)
         if isinstance(client, _COMPUTER_UNSUPPORTED_CLIENTS):
             profile = merge_profile(
                 profile,
@@ -1240,6 +1298,49 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
             profile = merge_profile(
                 profile, AnthropicModelProfile(json_schema_transformer=_ClaudeAPIJsonSchemaTransformer)
             )
+
+        if 'restricts_tool_call_id_characters' not in profile:
+            profile = merge_profile(
+                profile,
+                # Absent from `DEFAULT_PROFILE` on purpose: the `not in profile` check above needs it unset.
+                # The rejection of a `tool_use.id` outside `^[a-zA-Z0-9_-]+$` was reproduced on the Claude API,
+                # directly and through the Gateway, and not on the other clients:
+                # https://github.com/pydantic/pydantic-ai/issues/14062
+                AnthropicModelProfile(restricts_tool_call_id_characters=type(client) is AsyncAnthropic),
+            )
+        return profile
+
+    def _strict_schema_limits_profile_defaults(
+        self, profile: ModelProfile, client: AsyncAnthropicClient
+    ) -> ModelProfile:
+        """Turn the strict-schema limit checks off on the clients they were not verified on.
+
+        Vertex and Foundry keep the standard limits unchecked; the Google Cloud, Bedrock, Bedrock Mantle, and
+        Claude Platform on AWS clients keep the standard limits checked, because Claude 5.6's raised limits
+        were verified live only on the plain `AsyncAnthropic` client.
+        """
+        if isinstance(client, _STRICT_SCHEMA_LIMITS_UNVERIFIED_CLIENTS):
+            profile = merge_profile(profile, AnthropicModelProfile(anthropic_enforces_strict_schema_limits=False))
+        if isinstance(client, _RAISED_STRICT_SCHEMA_LIMITS_UNVERIFIED_CLIENTS):
+            profile = merge_profile(
+                profile,
+                AnthropicModelProfile(
+                    anthropic_max_strict_tools=_STANDARD_MAX_STRICT_TOOLS,
+                    anthropic_max_strict_optional_parameters=_STANDARD_MAX_STRICT_OPTIONAL_PARAMETERS,
+                    anthropic_max_strict_union_parameters=_STANDARD_MAX_STRICT_UNION_PARAMETERS,
+                ),
+            )
+        return profile
+
+    def _with_google_cloud_fast_speed(self, profile: ModelProfile) -> ModelProfile:
+        """Opt fast mode back in for the models Anthropic documents it for on Claude Models on Google Cloud.
+
+        The shared profile excludes Claude Opus 5.6 because the Claude API rejects `speed: 'fast'` on it;
+        Anthropic documents fast mode for it on Claude Models on Google Cloud first, so the Google Cloud
+        client enables it for the listed models. Every other client keeps the profile's value.
+        """
+        if isinstance(self.client, AsyncAnthropicGoogleCloud) and _google_cloud_supports_fast_speed(self._model_name):
+            return merge_profile(profile, AnthropicModelProfile(anthropic_supports_fast_speed=True))
         return profile
 
     def _classifies_schema_too_complex(self) -> bool:
@@ -1501,11 +1602,57 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
             self,
             model_settings,
             model_request_parameters,
-            supports_strict_tools=lambda: self.profile.get('supports_json_schema_output', False),
+            supports_strict_tools=self._sends_strict_tools,
             sent_tools=lambda settings, params: self._tool_choice_declarations(
                 cast(AnthropicModelSettings, settings or {}), params
             )[0].values(),
         )
+
+    def _sends_strict_tools(self) -> bool:
+        """Whether a tool with `strict=True` is sent with `strict`."""
+        return self.profile.get('supports_json_schema_output', False) and self.profile.get(
+            'anthropic_supports_strict_tool_definition', True
+        )
+
+    def _warn_lossy_strict_tools(
+        self,
+        model_settings: AnthropicModelSettings,
+        requested: ModelRequestParameters,
+        prepared: ModelRequestParameters,
+    ) -> None:
+        """Warn about each tool whose strict schema loses constraints in Anthropic's transformation.
+
+        A function or output tool the request sends, which `requested` marks with an explicit `strict=True`, warns when
+        `transform_schema()` removes or moves into the description a keyword the model could have been constrained by,
+        naming the tool and the keywords. Only the tools that remain after a `tool_choice` restriction warn. Native
+        output is always sent strict, and strictness the profile chose isn't the user's, so neither warns.
+        `suppress_warnings()` silences it for requests that are prepared and not sent.
+        """
+        transformer = self.profile.get('json_schema_transformer')
+        if (
+            PREPARE_WARNINGS_SUPPRESSED.get()
+            or not self._sends_strict_tools()
+            or transformer is None
+            or not issubclass(transformer, AnthropicJsonSchemaTransformer)
+        ):
+            return
+        strict_tools = [tool for tool in requested.declared_tool_defs.values() if tool.strict is True]
+        if not strict_tools:
+            return
+        sent = self._tool_choice_declarations(model_settings, prepared)[0]
+        for tool in strict_tools:
+            if tool.name not in sent:
+                continue
+            # A second walk of the schema the request just walked, with schema counting on so that it doesn't repeat
+            # that walk's other warnings.
+            schema_transformer = transformer(tool.parameters_json_schema, strict=True)
+            token = _COUNTING_STRICT_SCHEMAS.set(True)
+            try:
+                schema_transformer.walk()
+            finally:
+                _COUNTING_STRICT_SCHEMAS.reset(token)
+            if removed := schema_transformer._lost_keywords:  # pyright: ignore[reportPrivateUsage]
+                warn_lossy_strict_tool(tool.name, removed)
 
     def prepare_request(
         self, model_settings: ModelSettings | None, model_request_parameters: ModelRequestParameters
@@ -1545,6 +1692,7 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
                 model_request_parameters, output_object=replace(model_request_parameters.output_object, strict=True)
             )
 
+        requested = model_request_parameters
         prepared_settings, model_request_parameters = super().prepare_request(model_settings, model_request_parameters)
         anthropic_settings = cast(AnthropicModelSettings, prepared_settings or {})
         model_request_parameters = self._drop_native_tools_beside_forced_computer(
@@ -1552,6 +1700,7 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         )
         if exceeded := self._strict_schema_limit_exceeded(prepared_settings, model_request_parameters):
             raise limit_exceeded_error(exceeded, self.model_name)
+        self._warn_lossy_strict_tools(anthropic_settings, requested, model_request_parameters)
         if not extends_max_output(self._request_betas(anthropic_settings)):
             prepared_settings = cap_max_tokens(prepared_settings, profile.get('anthropic_max_output_tokens'))
         if prepared_settings:
@@ -2702,6 +2851,11 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
                         f'Handling of this content block type is not yet implemented, so it was skipped. Please report on our GitHub: {item.type!r}',
                         UserWarning,
                     )
+                case BetaFallbackBlock():
+                    warnings.warn(
+                        f'Handling of this content block type is not yet implemented, so it was skipped. Please report on our GitHub: {item.type!r}',
+                        UserWarning,
+                    )
                 case BetaTextBlock():
                     items.append(self._map_text_block(item, fetched_pages))
                 case BetaServerToolUseBlock():
@@ -2766,7 +2920,7 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         raw_finish_reason = response.stop_reason
         finish_reason = FINISH_REASON_MAP.get(raw_finish_reason) if raw_finish_reason else None
         model_response = ModelResponse(
-            parts=items,
+            parts=discard_schema_enforcement_failed_parts(items, raw_finish_reason),
             usage=map_usage(response, self._provider.name, self._provider.base_url, self._model_name),
             model_name=response.model,
             provider_response_id=response.id,
@@ -3212,6 +3366,10 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         results in `messages` name the toolset.
         """
         messages = self._trim_before_compaction(messages)
+        # `Model.prepare_messages` fits the IDs and drops the reasoning first, and these passes then change nothing.
+        # A request it didn't prepare, like the continuation of a suspended response or a direct `Model.request`, is
+        # fitted here.
+        messages = self._without_carried_thinking(_fit_tool_call_ids(messages, self.profile))
         declared_tools = self._tool_choice_declarations(model_settings, model_request_parameters)[0]
         sent_native_computer = self._sent_native_computer(model_settings, model_request_parameters)
         map_context = _MapMessagesContext(
@@ -3612,7 +3770,8 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         assistant_content_params: list[_AssistantContentBlockParam] = []
         carried_thinking_params: list[BetaTextBlockParam] = []
         late_return_ids = self._late_native_tool_return_ids(message)
-        # The blocks that open the content and are all results for native calls made in an earlier response.
+        # How much of the content runs up to and including the last result of a native call made in an
+        # earlier response, when there is one.
         late_results = 0
         # Whether an advisor block was left out since the last block that was sent.
         advisor_gap = False
@@ -3645,9 +3804,9 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
                 response_part, assistant_content_params, emitted, advisor_gap, map_context
             )
             if (
-                late_results == emitted
-                and isinstance(response_part, NativeToolReturnPart)
+                isinstance(response_part, NativeToolReturnPart)
                 and response_part.tool_call_id in late_return_ids
+                and len(assistant_content_params) > emitted
             ):
                 late_results = len(assistant_content_params)
         self._append_model_response_turns(
@@ -3704,13 +3863,14 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
             while insert_at > 0 and anthropic_messages[insert_at - 1]['role'] == 'system':
                 insert_at -= 1
             if late_results:
-                # A response that opens with results for native calls made in an earlier
-                # response (e.g. a late `tool_search_tool_result`) can't have the carried
-                # thinking turn between that call and its result: Anthropic rejects the
-                # request (https://github.com/pydantic/pydantic-ai/issues/13239). Send the
-                # leading result blocks as their own assistant turn ahead of the
-                # carried-thinking user turn, so the call and its result stay adjacent and the
-                # thinking is still sent. The rest of the content follows as today.
+                # A response with a result for a native call made in an earlier response
+                # (e.g. a late `tool_search_tool_result`, leading or after other content) can't
+                # have the carried thinking turn between that call and its result: Anthropic
+                # rejects the request (https://github.com/pydantic/pydantic-ai/issues/13239,
+                # https://github.com/pydantic/pydantic-ai/issues/16040). Send everything up to
+                # and including the last such result as its own assistant turn ahead of the
+                # carried-thinking user turn, so no user turn with text sits between the call
+                # and its result and the thinking is still sent. The rest follows as today.
                 anthropic_messages.insert(
                     insert_at, {'role': 'assistant', 'content': assistant_content_params[:late_results]}
                 )
@@ -3844,7 +4004,7 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
                 assistant_content_params.append(thinking_param)
 
     def _replays_native_tool_part(
-        self, message: ModelResponse, part: NativeToolCallPart | NativeToolReturnPart
+        self, response: ModelResponse, part: NativeToolCallPart | NativeToolReturnPart
     ) -> bool:
         """Whether a server-side tool call or result in history is sent back.
 
@@ -3853,10 +4013,12 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         state kept by the account that ran them, such as a container, so they only go back to the same provider.
         They're judged by `provider_name` alone, not by `accepts_server_state`, until a live check against two
         endpoints shows whether an endpoint rejects blocks from another: the one exception to judging server-side
-        state by endpoint. The container itself is judged by endpoint in `_get_container`.
+        state by endpoint. The container itself is judged by endpoint in `_get_container`. A part that isn't
+        this model's own (`Model._owns_native_tool_part`) and isn't sent back goes as a function tool call
+        (`Model._native_tool_parts_as_tool_calls`).
         """
         if part.tool_name in _STATELESS_NATIVE_TOOL_KINDS:
-            return self.accepts_stateless_artifacts(message, part)
+            return self.accepts_stateless_artifacts(response, part)
         return part.provider_name == self.system
 
     def _map_native_tool_call_part(
@@ -4274,9 +4436,8 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         """
         add_cache_control_param(params, self._build_cache_control(ttl))
 
-    @staticmethod
     def _map_binary_data(
-        data: bytes, media_type: str, *, include_citations: bool = False
+        self, data: bytes, media_type: str, *, include_citations: bool = False
     ) -> BetaImageBlockParam | BetaRequestDocumentBlockParam:
         if media_type.startswith('image/'):
             return BetaImageBlockParam(
@@ -4308,23 +4469,39 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
                 include_citations,
             )
         else:
-            raise RuntimeError(f'Unsupported binary content media type for Anthropic: {media_type}')
+            raise ModelFeatureUnsupportedError(
+                self.model_name, 'document_input', f'Unsupported binary content media type for Anthropic: {media_type}'
+            )
 
-    @staticmethod
-    async def _map_image_url(item: ImageUrl, *, include_citations: bool = False) -> BetaImageBlockParam:
+    async def _map_image_url(self, item: ImageUrl, *, include_citations: bool = False) -> BetaImageBlockParam:
         if item.force_download:
             downloaded = await _download_item(item, data_format='bytes')
-            return AnthropicModel._map_binary_data(  # pyright: ignore[reportReturnType]
-                downloaded['data'], item.media_type, include_citations=include_citations
+            # A media type the caller passed that the URL doesn't imply wins, as in `download_item`'s override check.
+            media_type = item._media_type  # pyright: ignore[reportPrivateUsage]
+            if media_type == guess_media_type(item.url):
+                media_type = None
+            # Otherwise label the bytes with the type they sniff to, which covers the four types Claude reads
+            # (`BetaBase64ImageSourceParam.media_type` in the SDK). The shared sniffer doesn't know GIF. Bytes Claude
+            # can't read are rejected whatever the label, so they keep the type the URL implies.
+            data = downloaded['data']
+            media_type = (
+                media_type
+                or image_media_type_from_bytes(data)
+                or ('image/gif' if data[:6] in (b'GIF87a', b'GIF89a') else None)
+                or item.media_type
+            )
+            return self._map_binary_data(  # pyright: ignore[reportReturnType]
+                downloaded['data'], media_type, include_citations=include_citations
             )
         return BetaImageBlockParam(source={'type': 'url', 'url': item.url}, type='image')
 
-    @staticmethod
-    async def _map_document_url(item: DocumentUrl, *, include_citations: bool = False) -> BetaRequestDocumentBlockParam:
+    async def _map_document_url(
+        self, item: DocumentUrl, *, include_citations: bool = False
+    ) -> BetaRequestDocumentBlockParam:
         if item.media_type == 'application/pdf':
             if item.force_download:
                 downloaded = await _download_item(item, data_format='bytes')
-                return AnthropicModel._map_binary_data(  # pyright: ignore[reportReturnType]
+                return self._map_binary_data(  # pyright: ignore[reportReturnType]
                     downloaded['data'], item.media_type, include_citations=include_citations
                 )
             return with_document_citations(
@@ -4343,10 +4520,12 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
                 include_citations,
             )
         else:
-            raise RuntimeError(f'Unsupported document media type: {item.media_type}')
+            raise ModelFeatureUnsupportedError(
+                self.model_name, 'document_input', f'Unsupported document media type: {item.media_type}'
+            )
 
-    @staticmethod
     async def _map_file_to_content_block(
+        self,
         item: BinaryContent | ImageUrl | DocumentUrl | AudioUrl | VideoUrl,
         context: str,
         *,
@@ -4355,16 +4534,24 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         """Map a multimodal file item to its Anthropic API content block."""
         if isinstance(item, BinaryContent):
             if item.is_image or item.is_document:
-                return AnthropicModel._map_binary_data(item.data, item.media_type, include_citations=include_citations)
-            raise NotImplementedError(f'Unsupported binary content type in Anthropic {context}: {item.media_type}')
+                return self._map_binary_data(item.data, item.media_type, include_citations=include_citations)
+            raise _FeatureUnsupportedNotImplementedError(
+                self.model_name,
+                file_input_feature(item),
+                f'Unsupported binary content type in Anthropic {context}: {item.media_type}',
+            )
         elif isinstance(item, ImageUrl):
-            return await AnthropicModel._map_image_url(item, include_citations=include_citations)
+            return await self._map_image_url(item, include_citations=include_citations)
         elif isinstance(item, DocumentUrl):
-            return await AnthropicModel._map_document_url(item, include_citations=include_citations)
+            return await self._map_document_url(item, include_citations=include_citations)
         elif isinstance(item, AudioUrl):
-            raise NotImplementedError(f'AudioUrl is not supported in Anthropic {context}')
+            raise _FeatureUnsupportedNotImplementedError(
+                self.model_name, 'audio_input', f'AudioUrl is not supported in Anthropic {context}'
+            )
         else:
-            raise NotImplementedError(f'VideoUrl is not supported in Anthropic {context}')
+            raise _FeatureUnsupportedNotImplementedError(
+                self.model_name, 'video_input', f'VideoUrl is not supported in Anthropic {context}'
+            )
 
     async def _map_user_prompt(
         self,
@@ -4387,7 +4574,7 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
                 case UploadedFile():
                     yield self._map_uploaded_file(item, include_citations=include_citations)
                 case _ if is_multi_modal_content(item):
-                    yield await AnthropicModel._map_file_to_content_block(
+                    yield await self._map_file_to_content_block(
                         item,  # pyright: ignore[reportArgumentType]
                         'user prompts',
                         include_citations=include_citations,
@@ -4472,7 +4659,7 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
             'description': f.description or '',
             'input_schema': f.parameters_json_schema,
         }
-        if f.strict and self.profile.get('supports_json_schema_output', False):
+        if f.strict and self._sends_strict_tools():
             tool_param['strict'] = f.strict
         if model_settings.get('anthropic_eager_input_streaming'):
             tool_param['eager_input_streaming'] = True

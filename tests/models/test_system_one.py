@@ -8,7 +8,19 @@ import httpx2
 import pytest
 from pydantic import BaseModel, Field, WithJsonSchema
 
-from pydantic_ai import Agent, BinaryContent, ModelHTTPError, ToolCallPart
+from pydantic_ai import (
+    Agent,
+    BinaryContent,
+    FilePart,
+    ModelHTTPError,
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    NativeToolReturnPart,
+    ToolCallPart,
+    ToolReturnPart,
+    UserPromptPart,
+)
 from pydantic_ai.exceptions import (
     ModelConnectionError,
     ModelOverloadedError,
@@ -215,6 +227,7 @@ def test_jev_profile():
         **decision_model_profile('jev-latest'),
         'decision_max_choice_options': 255,
         'decision_max_score_levels': 10,
+        'supported_image_media_types': frozenset({'image/png', 'image/jpeg'}),
     }
     # Jev is used through `TypeSafeModel`, so this provider gives no model name limits of its own.
     assert SystemOneProvider.model_profile('jev-latest') == decision_model_profile('jev-latest')
@@ -508,6 +521,66 @@ async def test_http_error(allow_model_requests: None):
     assert exc_info.value.model_name == 'clm-latest'
 
 
+_PNG = BinaryContent(b'\x89PNG', media_type='image/png')
+
+
+@pytest.mark.parametrize(
+    ('prompt', 'history', 'match'),
+    [
+        pytest.param(['look at this', _PNG], [], 'it judges text', id='prompt'),
+        pytest.param(
+            'Is it a cat?',
+            [ModelRequest(parts=[UserPromptPart('Draw a cat.')]), ModelResponse(parts=[FilePart(_PNG)])],
+            'a file in the message history',
+            id='history',
+        ),
+        pytest.param(
+            'Is it a cat?',
+            [
+                ModelRequest(parts=[UserPromptPart('Take a photo.')]),
+                ModelResponse(parts=[NativeToolReturnPart('camera', ['A cat.', _PNG], 'call-1')]),
+            ],
+            'a file in a tool result',
+            id='native_tool_return',
+        ),
+    ],
+)
+async def test_images_are_refused_before_a_request(
+    allow_model_requests: None, prompt: str | list[str | BinaryContent], history: list[ModelMessage], match: str
+):
+    """System One judges text only, so an image it would have to leave out of the state is refused rather than sent short.
+
+    Not a recording: the refusal comes before any request.
+    """
+    captured = Captured(ticket_answers)
+    agent = Agent(mock_model(captured), output_type=bool, instructions='Is this fine?')
+    with pytest.raises(UserError, match=match):
+        await agent.run(prompt, message_history=history)
+    assert captured.requests == []
+
+
+async def test_file_in_tool_return_is_sent_as_a_note(allow_model_requests: None):
+    """System One reads no images, so one a tool returned reaches it as a note naming it, rather than failing the run."""
+    captured = Captured(lambda request: answers(response={'type': 'noul', 'noul': 0.9}))
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Take a photo.')]),
+        ModelResponse(parts=[ToolCallPart('camera', {}, 'call-1')]),
+        ModelRequest(
+            parts=[
+                ToolReturnPart(
+                    'camera',
+                    ['A cat.', BinaryContent(b'\x89PNG', media_type='image/png', identifier='photo')],
+                    'call-1',
+                )
+            ]
+        ),
+    ]
+    agent = Agent(mock_model(captured), output_type=bool, instructions='Is this fine?')
+    await agent.run('Is it a cat?', message_history=history)
+
+    assert 'File photo (image/png, 4 bytes) was not sent: this model cannot read images.' in json.dumps(captured.body)
+
+
 async def test_decide_rejects_image_evidence_before_a_request(allow_model_requests: None):
     captured = Captured(ticket_answers)
     model = mock_model(captured)
@@ -544,6 +617,21 @@ async def test_connection_error(allow_model_requests: None):
     with pytest.raises(ModelConnectionError, match='ConnectError: Connection refused') as exc_info:
         await agent.run('Charged twice.')
     assert exc_info.value.phase == 'connect'
+
+
+async def test_connection_error_redacts_echoed_header_value(allow_model_requests: None):
+    """The HTTP client echoes a header value it rejects, such as a key with a trailing newline; the message omits it.
+
+    Not a VCR test: a cassette can't replay a raised exception, so a mock transport raises it.
+    """
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        raise httpx2.LocalProtocolError("Illegal header value b'Bearer sk-SECRET-KEY-1234\\n'")
+
+    agent = Agent(mock_model(handler), output_type=Ticket)
+    with pytest.raises(ModelConnectionError) as exc_info:
+        await agent.run('Charged twice.')
+    assert exc_info.value.message == "LocalProtocolError: Illegal header value '[redacted]'"
 
 
 async def test_timeout_error(allow_model_requests: None):

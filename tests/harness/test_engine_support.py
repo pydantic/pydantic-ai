@@ -1,8 +1,7 @@
 """The engines' support tables: every engine runs `DurableEngineSuite` or is pending, and every cell names a real one.
 
-Each engine that runs the suite declares its cells in its own package (`ENGINE_SUPPORT_MODULES`), and its subclass
-checks them: `TestDBOS` in `tests/harness/test_durable_tool_io.py`, `TestTemporal` in
-`tests/harness/test_durable_temporal_replay.py`. `scripts/durable_exec_support.py` renders them into the docs.
+Each engine that runs the suite declares its cells in its own package (`ENGINE_SUPPORT_MODULES`), and its subclass,
+which `SUITES` names, checks them. `scripts/durable_exec_support.py` renders them into the docs.
 """
 
 from __future__ import annotations
@@ -11,7 +10,7 @@ import ast
 import importlib.util
 import re
 import sys
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from types import ModuleType
 
@@ -20,6 +19,7 @@ import pytest
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.capabilities.conformance import CALLS as CORE_CALLS, SCENARIO_RUNS
+from pydantic_ai.durable_exec._support import ran_in_foreground
 from pydantic_ai.durable_exec.conformance import DurableEngineSuite, EngineRun, Recovery, Support
 from pydantic_ai.exceptions import UserError
 from pydantic_ai_harness.conformance import CALLS as HARNESS_CALLS, HarnessDurableEngineSuite
@@ -28,13 +28,19 @@ from .. import capability_cases as core
 from .._inline_snapshot import snapshot
 from ..append_only import discover_capabilities
 from ..capability_cases import (
+    DURABLE_ABSURD,
+    DURABLE_AWS_LAMBDA,
+    DURABLE_AZURE_DURABLE_TASK,
     DURABLE_DBOS,
+    DURABLE_PGTASK,
+    DURABLE_PREFECT,
     DURABLE_TEMPORAL,
     ENGINE_CAPABILITIES,
     ENGINE_SUPPORT_MODULES,
     ENGINES,
     PENDING_ENGINES,
     SCENARIOS,
+    TEST_SCENARIO_RUNS,
     UNTESTED_ISSUE,
     Contract,
     Engine,
@@ -69,6 +75,11 @@ DURABILITY_PACKAGES = ('pydantic_ai.durable_exec', *HARNESS_CAPABILITY_PACKAGES)
 SUITES: Mapping[Engine, tuple[str, str]] = {
     'dbos': ('tests/harness/test_durable_tool_io.py', 'TestDBOS'),
     'temporal': ('tests/harness/test_durable_temporal_replay.py', 'TestTemporal'),
+    'prefect': ('tests/harness/test_durable_prefect.py', 'TestPrefect'),
+    'aws_lambda': ('tests/harness/test_durable_aws_lambda.py', 'TestAWSLambda'),
+    'absurd': ('tests/harness/test_durable_absurd.py', 'TestAbsurd'),
+    'pgtask': ('tests/harness/test_durable_pgtask.py', 'TestPGTask'),
+    'azure_durable_task': ('tests/harness/test_durable_azure_durable_task.py', 'TestAzureDurableTask'),
 }
 """The `DurableEngineSuite` subclass of each engine that runs the suite: its module and class."""
 
@@ -146,9 +157,7 @@ def test_every_durability_capability_has_a_suite() -> None:
     """
     assert set(SUITES).isdisjoint(PENDING_ENGINES)
     assert {*SUITES, *PENDING_ENGINES} == set(ENGINES) == set(ENGINE_CAPABILITIES)
-    assert PENDING_ENGINES == snapshot(
-        ('prefect', 'aws_lambda', 'absurd', 'pgtask', 'azure_durable_task', 'render', 'hatchet')
-    )
+    assert PENDING_ENGINES == snapshot(('render', 'hatchet'))
     assert set(ENGINE_SUPPORT_MODULES) == set(ENGINES)
     for path, class_name in SUITES.values():
         tree = ast.parse((REPO_ROOT / path).read_text())
@@ -176,13 +185,13 @@ def test_measured_cells_only_go_up() -> None:
     }
     assert counts == snapshot(
         {
-            'dbos': 63,
-            'temporal': 63,
-            'prefect': 1,
-            'aws_lambda': 1,
-            'absurd': 1,
-            'pgtask': 1,
-            'azure_durable_task': 1,
+            'dbos': 70,
+            'temporal': 70,
+            'prefect': 70,
+            'aws_lambda': 70,
+            'absurd': 70,
+            'pgtask': 70,
+            'azure_durable_task': 70,
             'render': 1,
             'hatchet': 1,
         }
@@ -200,15 +209,16 @@ def test_pending_engines_keep_their_measured_scenarios() -> None:
     listed = {
         engine: sorted(name for name in SCENARIOS if name in _table(engine).support) for engine in PENDING_ENGINES
     }
+    every = [
+        'BackgroundTools.reports_in_call_order',
+        'BackgroundTools.runs_in_background',
+        'BackgroundTools.survives_approval_wait',
+        'FunctionToolset.returns_file_shaped_data',
+    ]
     assert listed == snapshot(
         {
-            'prefect': ['BackgroundTools.runs_in_background', 'BackgroundTools.survives_approval_wait'],
-            'aws_lambda': ['BackgroundTools.runs_in_background', 'BackgroundTools.survives_approval_wait'],
-            'absurd': ['BackgroundTools.runs_in_background', 'BackgroundTools.survives_approval_wait'],
-            'pgtask': ['BackgroundTools.runs_in_background', 'BackgroundTools.survives_approval_wait'],
-            'azure_durable_task': ['BackgroundTools.runs_in_background', 'BackgroundTools.survives_approval_wait'],
-            'render': ['BackgroundTools.runs_in_background', 'BackgroundTools.survives_approval_wait'],
-            'hatchet': [],
+            'render': every,
+            'hatchet': ['FunctionToolset.returns_file_shaped_data'],
         }
     )
 
@@ -270,12 +280,19 @@ def test_the_d1_exemptions_are_the_cases_a_table_refuses_or_breaks() -> None:
 
     It reads test tables, docs or source, with no provider exchange to record, so it isn't a VCR test.
     """
-    contracts: dict[Engine, Contract] = {'dbos': DURABLE_DBOS, 'temporal': DURABLE_TEMPORAL}
+    contracts: dict[Engine, Contract] = {
+        'dbos': DURABLE_DBOS,
+        'temporal': DURABLE_TEMPORAL,
+        'prefect': DURABLE_PREFECT,
+        'aws_lambda': DURABLE_AWS_LAMBDA,
+        'absurd': DURABLE_ABSURD,
+        'pgtask': DURABLE_PGTASK,
+        'azure_durable_task': DURABLE_AZURE_DURABLE_TASK,
+    }
     for engine, contract in contracts.items():
         cells = _table(engine).support
         exempt = {name for name, cell in cells.items() if name in CASES and cell.level in ('refused', 'broken')}
         assert (set(contract.exempt), len(contract.exempt)) == (exempt, len(exempt))
-    assert DURABLE_DBOS.exempt['SubAgents'].reason.endswith('https://github.com/pydantic/pydantic-ai/issues/16919')
     assert DURABLE_DBOS.exempt['Timers'].reason == 'in-process timers cannot survive replay or worker restart'
 
 
@@ -305,27 +322,84 @@ def test_a_declaration_says_what_it_needs(make: Callable[[], object], error: str
         make()
 
 
+def _assigns_true(node: ast.stmt, name: str) -> bool:
+    """Whether `node` sets the class attribute `name` to `True`, annotated or not."""
+    targets: Sequence[ast.expr]
+    if isinstance(node, ast.Assign):
+        targets = node.targets
+        value = node.value
+    elif isinstance(node, ast.AnnAssign) and node.value is not None:
+        targets = [node.target]
+        value = node.value
+    else:
+        return False
+    named = any(isinstance(target, ast.Name) and target.id == name for target in targets)
+    return named and isinstance(value, ast.Constant) and value.value is True
+
+
+def test_a_suite_setting_is_found_however_it_is_assigned() -> None:
+    """`background_in_foreground` is read from a plain or an annotated assignment, and only when it's `True`.
+
+    It parses source, with no provider exchange to record, so it isn't a VCR test.
+    """
+    for source, expected in (
+        ('background_in_foreground = True', True),
+        ('background_in_foreground: ClassVar[bool] = True', True),
+        ('background_in_foreground = False', False),
+        ('background_in_foreground: bool', False),
+        ('other = True', False),
+        ('pass', False),
+    ):
+        [node] = ast.parse(source).body
+        assert _assigns_true(node, 'background_in_foreground') is expected, source
+
+
+@pytest.mark.parametrize('engine', tuple(SUITES))
+def test_background_in_foreground_agrees_with_the_tables(engine: Engine) -> None:
+    """An engine's suite sets `background_in_foreground` exactly when its table runs
+    `BackgroundTools.runs_in_background` in the foreground: `limited`, checked by `ran_in_foreground`.
+
+    The suite checks the same against the cells when it runs the `BackgroundTools` case. This reads the suite's
+    class from its source, as importing its module imports the engine's SDK, so it holds even where the suite skips,
+    such as without the database an engine needs.
+
+    It reads test tables, docs or source, with no provider exchange to record, so it isn't a VCR test.
+    """
+    path, class_name = SUITES[engine]
+    tree = ast.parse((REPO_ROOT / path).read_text())
+    [suite] = [node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == class_name]
+    declared = any(_assigns_true(node, 'background_in_foreground') for node in suite.body)
+    cell = _table(engine).support.get('BackgroundTools.runs_in_background', Support('supported'))
+    foreground = cell.level == 'limited' and cell.check is ran_in_foreground
+    assert declared == foreground, (
+        f'{engine} runs `BackgroundTools` in the {"foreground" if foreground else "background"} by its table, '
+        f'so its suite {"must" if foreground else "must not"} set `background_in_foreground = True`'
+    )
+
+
 def test_every_scenario_names_its_owner() -> None:
     """A scenario is `<owner>.<scenario>`, and it is no case: D1's exemptions and `calls` never see it.
 
     It reads test tables, docs or source, with no provider exchange to record, so it isn't a VCR test.
     """
-    # What owns a scenario that no capability does: `RunContext`'s `emit` and `enqueue`.
-    owners_besides_capabilities = ('RunContext',)
+    # What owns a scenario that no capability does: `RunContext`'s `emit` and `enqueue`, and a function tool's result.
+    owners_besides_capabilities = ('RunContext', 'FunctionToolset')
     for scenario in SCENARIOS:
         owner, _, name = scenario.partition('.')
         assert (owner in PUBLIC or owner in owners_besides_capabilities) and name, scenario
         assert scenario not in CASES, scenario
 
 
-def test_the_suites_run_every_run_context_scenario() -> None:
-    """No capability's tests run a `RunContext` scenario, so the engine suites must, through `SCENARIO_RUNS`.
+def test_the_suites_run_every_scenario_no_capability_owns() -> None:
+    """No capability's tests run a `RunContext` or `FunctionToolset` scenario, so the engine suites must, through
+    `SCENARIO_RUNS` and `TEST_SCENARIO_RUNS`.
 
     It reads test tables, docs or source, with no provider exchange to record, so it isn't a VCR test.
     """
-    run_context = {scenario for scenario in SCENARIOS if scenario.startswith('RunContext.')}
-    assert run_context == {scenario for scenario in SCENARIO_RUNS if scenario.startswith('RunContext.')}
-    assert set(SCENARIO_RUNS) <= set(SCENARIOS)
+    scripted = {*SCENARIO_RUNS, *TEST_SCENARIO_RUNS}
+    unowned = {scenario for scenario in SCENARIOS if scenario.partition('.')[0] not in PUBLIC}
+    assert unowned == {scenario for scenario in scripted if scenario.partition('.')[0] not in PUBLIC}
+    assert scripted <= set(SCENARIOS)
     assert not any(scenario.startswith('BackgroundTools.') for scenario in SCENARIO_RUNS), sorted(SCENARIO_RUNS)
 
 
@@ -349,7 +423,7 @@ def test_test_only_cases_only_shrink() -> None:
 
     It reads test tables, docs or source, with no provider exchange to record, so it isn't a VCR test.
     """
-    built_in = suite_cases(DURABLE_DBOS, 'dbos')
+    built_in = suite_cases(DURABLE_DBOS)
     assert set(HarnessDurableEngineSuite.cases) <= set(built_in)
     assert sorted(set(built_in) - set(HarnessDurableEngineSuite.cases)) == snapshot(
         [

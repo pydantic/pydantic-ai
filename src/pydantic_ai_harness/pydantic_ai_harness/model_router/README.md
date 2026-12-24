@@ -4,8 +4,6 @@ Choose the model for an agent run from a named menu, using another Pydantic AI m
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/model_router/)
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](https://ai.pydantic.dev/harness/#version-policy).
-
 ```mermaid
 flowchart TB
     accTitle: Model Router: choose a model from a named menu
@@ -80,7 +78,7 @@ The router agent is given the run's message history as its own `message_history`
 
 That input is not bounded. In `'per_step'` mode each routing request grows with the conversation, so a long run eventually spends more on routing than the choice is worth, and a history that outgrows the router's context window fails the request and falls back to `default`. Pair `'per_step'` routing with [compaction](https://ai.pydantic.dev/harness/compaction/) to bound it: the compacted history is what the router reads, which is usually what you wanted it to read anyway.
 
-Routing reads that history one step behind compaction. Pydantic AI selects the step's model before `before_model_request` runs, and `before_model_request` is where compaction rewrites the history, so on the step that compacts, the router is handed the history compaction is about to replace (the largest the history ever gets). Size the router's context window against the point compaction triggers, not against the compacted result.
+Routing reads that history one step behind compaction. Pydantic AI selects the step's model before `process_history` and `before_model_request` run, and those are where compaction rewrites the history, so on the step that compacts, the router is handed the history compaction is about to replace (the largest the history ever gets). Size the router's context window against the point compaction triggers, not against the compacted result.
 
 ## When routing runs
 
@@ -117,20 +115,22 @@ Configuration mistakes do not fall back. An empty menu, an unknown `default`, a 
 
 Both the router and choice models may be model names or configured `Model` instances. Model instances preserve their clients, credentials, base URLs, and instrumentation.
 
-## Observability
+## Telemetry
 
-Each routing decision emits a `model_router.select` span on the parent run's tracer. It has these attributes:
+Each routing decision emits a `model_router.select` span on the parent run's trace. It has these attributes:
 
 | Attribute | Meaning |
 |---|---|
-| `model_router.choice` | Choice actually used after fallback; unset when a `UserError` fails the run. |
-| `model_router.probability` | The probability the router gave its pick, when reported. |
-| `model_router.fallback_reason` | `none`, `low_probability`, or `error`. |
-| `model_router.mode` | `once` or `per_step`. |
-| `model_router.run_step` | Logical request step being routed. |
-| `model_router.error.type` | Exception class when the router request failed, whether the default handled it or, for a `UserError`, it propagated. |
+| `pydantic_ai.model_router.choice` | Choice actually used after fallback; unset when a `UserError` fails the run. |
+| `pydantic_ai.model_router.probability` | The probability the router gave its pick, when reported. |
+| `pydantic_ai.model_router.fallback_reason` | `none`, `low_probability`, or `error`. |
+| `pydantic_ai.model_router.mode` | `once` or `per_step`. |
+| `pydantic_ai.model_router.run_step` | Logical request step being routed. |
+| `pydantic_ai.model_router.error.type` | Exception class when the router request failed, whether the default handled it or, for a `UserError`, it propagated. |
 
-The router run is instrumented with the parent run's instrumentation settings, from `Agent.instrument_all()`, `agent.instrument`, or an `Instrumentation` capability, so its `invoke_agent` and model request spans nest under `model_router.select` when the parent run is traced and are not emitted when it is not. Inside a durable engine worker, such as a Temporal activity, the run's capabilities are not available, so the router run follows the worker's own instrumentation. The internal agent name `model_router` also lets Logfire group its requests, token use, cost, and latency separately from the main agent.
+A failed router request that falls back to `default` leaves the span's status unset, since the run goes on. A `UserError` that fails the run marks the span as an error with `error.type`; its message is recorded only when the run includes content, as it can quote the request.
+
+The router run is instrumented with the parent run's instrumentation settings, from `Agent.instrument_all()`, `agent.instrument`, or an `Instrumentation` capability, so its `invoke_agent` and model request spans nest under `model_router.select` when the parent run is traced and are not emitted when it is not. Inside a durable engine worker, such as a Temporal activity, the run's capabilities are not available, so the router run follows the worker's own instrumentation, recording content only if the run allowed it. The internal agent name `model_router` also lets Logfire group its requests, token use, cost, and latency separately from the main agent.
 
 ## Composition and execution constraints
 

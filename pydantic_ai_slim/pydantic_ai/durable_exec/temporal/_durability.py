@@ -17,7 +17,8 @@ from temporalio.workflow import ActivityCancellationType, ActivityConfig, LocalA
 from pydantic_ai import _run_user
 from pydantic_ai._cancel import provide_run_deadline
 from pydantic_ai._durable_replay import replay_scope
-from pydantic_ai._run_context import dispatch_event_ahead, swap_current_run_context
+from pydantic_ai._enqueue import UnitSideEffects
+from pydantic_ai._run_context import dispatch_event_ahead, swap_current_run_context, tool_function_scope
 from pydantic_ai._utils import aclose_if_supported, await_maybe
 from pydantic_ai.agent import EventStreamHandler
 from pydantic_ai.agent.abstract import AbstractAgent
@@ -25,6 +26,7 @@ from pydantic_ai.capabilities.abstract import AbstractCapability, CapabilityOrde
 from pydantic_ai.durable_exec._base import (
     CHILD_WORKFLOW_USAGE_PATCH,
     MODEL_RESPONSE_STREAM_EVENT_TYPES,
+    REFUSE_CALLS_TO_WITHDRAWN_TOOLS_PATCH,
     REFUSE_OUTPUT_WHILE_PENDING_PATCH,
     REJECTED_EVENT_DISPATCH_PATCH,
     RUN_STREAM_DEFERRED_HANDLERS_PATCH,
@@ -39,7 +41,7 @@ from pydantic_ai.durable_exec._operation import (
     ToolsetKind,
     ToolsetValidateToolArgumentsId,
 )
-from pydantic_ai.durable_exec._toolset import DurableToolsetBase
+from pydantic_ai.durable_exec._toolset import DurableToolsetBase, load_failed_unit_side_effects
 from pydantic_ai.durable_exec._utils import disable_threads, has_retry_on_model_errors, managed_model_scope
 from pydantic_ai.exceptions import (
     ModelAPIError,
@@ -48,7 +50,6 @@ from pydantic_ai.exceptions import (
     ModelRequestTimeout,
     UserError,
 )
-from pydantic_ai.external_events import external_event_scope
 from pydantic_ai.messages import AgentStreamEvent, ModelResponse, ModelResponseRejectedEvent
 from pydantic_ai.models import Model, ModelRequestContext, ModelRequestParameters, infer_model
 from pydantic_ai.output import OutputDataT
@@ -81,6 +82,7 @@ from ._spec import TEMPORAL_ENGINE_SPEC
 from ._toolset import (
     ChildWorkflowOperationConfig,
     TemporalWrapperToolset,
+    failed_unit_side_effects_from_details,
     is_child_workflow_metadata,
     resolve_tool_activity_config,
     temporalize_toolset as _default_temporalize_toolset,
@@ -123,6 +125,9 @@ _REPLAY_STABLE_WORKSPACE_TOKEN_PATCH = 'pydantic_ai:replay_stable_workspace_toke
 
 _BATCHED_EVENT_DISPATCH_PATCH = 'pydantic_ai:batched_event_dispatch'
 """`workflow.patched()` ID marking histories in which tool call events that became ready together share one event-handler activity."""
+
+_FAILED_UNIT_SIDE_EFFECTS_PATCH = 'pydantic_ai:failed_unit_side_effects'
+"""`workflow.patched()` ID marking histories in which a unit that failed delivered what its body enqueued and emitted."""
 
 _DEFAULT_NON_RETRYABLE_MODEL_ERRORS: tuple[type[ModelAPIError], ...] = (
     ModelRequestRejectedError,
@@ -546,6 +551,7 @@ class TemporalDurability(BaseDurabilityCapability[AgentDepsT]):
         previous_user_id = _run_user.swap_user_id(ctx.user_id)
         try:
             with ExitStack() as stack:
+                stack.enter_context(tool_function_scope())
                 if ctx.deadline is not None:
                     # An activity doesn't share the workflow's context, so an agent a tool runs here inherits the
                     # run's deadline from the serialized context instead.
@@ -625,6 +631,17 @@ class TemporalDurability(BaseDurabilityCapability[AgentDepsT]):
     def _bound_operation_registrations(self, *operations: object) -> list[Callable[..., Any]]:
         return [cast(Any, operation).registration for operation in operations]
 
+    def _failed_unit_side_effects(self, error: Exception) -> UnitSideEffects | None:
+        # A failure that crossed an activity or child workflow carries them as a detail; any other error, as an
+        # attribute.
+        if (payload := failed_unit_side_effects_from_details(error)) is None:
+            return super()._failed_unit_side_effects(error)
+        # A history recorded by a workflow that didn't deliver them replays without them: a worker that ran the
+        # activity on newer code can have added the detail to a failure the workflow's original run ignored.
+        if workflow.in_workflow() and not workflow.patched(_FAILED_UNIT_SIDE_EFFECTS_PATCH):
+            return None
+        return load_failed_unit_side_effects(payload)
+
     def _tool_call_payload_errors(self, tool_name: str):
         return tool_result_payload_errors(tool_name)
 
@@ -694,6 +711,9 @@ class TemporalDurability(BaseDurabilityCapability[AgentDepsT]):
     async def _hands_streamed_deferred_calls_to_handlers(self, ctx: RunContext[AgentDepsT]) -> bool:
         return not self.in_durable_context or workflow.patched(RUN_STREAM_DEFERRED_HANDLERS_PATCH)
 
+    async def _refuses_calls_to_withdrawn_tools(self, ctx: RunContext[AgentDepsT]) -> bool:
+        return not self.in_durable_context or workflow.patched(REFUSE_CALLS_TO_WITHDRAWN_TOOLS_PATCH)
+
     async def _refuses_output_while_pending(self, ctx: RunContext[AgentDepsT]) -> bool:
         return not self.in_durable_context or workflow.patched(REFUSE_OUTPUT_WHILE_PENDING_PATCH)
 
@@ -732,7 +752,7 @@ class TemporalDurability(BaseDurabilityCapability[AgentDepsT]):
         *,
         handler: WrapRunHandler,
     ) -> AgentRunResult[Any]:
-        """Disable threads inside Temporal workflows, keep replayed work out of telemetry, and wait for external events durably."""
+        """Disable threads inside Temporal workflows and keep replayed work out of telemetry."""
         if not self.in_durable_context:
             return await handler()
         if (
@@ -746,14 +766,15 @@ class TemporalDurability(BaseDurabilityCapability[AgentDepsT]):
                 'model request activity leaves retrying model errors to it. Add it to the agent instead of the run.'
             )
 
-        waiter = self._external_event_waiter
-        assert waiter is not None
-        with (
-            disable_threads(),
-            replay_scope(is_replaying=_replaying_history),
-            external_event_scope(waiter),
-        ):
+        with disable_threads(), replay_scope(is_replaying=_replaying_history):
             return await super().wrap_run(ctx, handler=handler)
+
+    def external_event_waiter(self) -> TemporalExternalEventWaiter:
+        """Wait for external events durably, with a signal the workflow waits for with `workflow.wait_condition`."""
+        waiter = self._external_event_waiter
+        # Built when the capability is bound to its agent, which a workflow running the agent guarantees.
+        assert waiter is not None
+        return waiter
 
     def _companion_capabilities(self) -> list[AbstractCapability[AgentDepsT]]:
         """Pair with the terminal-event publisher when a topic is set; it wraps outside the base's companions."""
@@ -978,7 +999,7 @@ class TemporalDurability(BaseDurabilityCapability[AgentDepsT]):
     async def _cancel_suspended_response_without_run_context(
         self, model_id: str | None, response: ModelResponse
     ) -> None:
-        model = self._models_by_id.get(model_id or 'default')
+        model = self._registered_models.get(model_id or 'default')
         owned = model is None
         if owned:
             assert model_id is not None
@@ -1010,6 +1031,8 @@ class _TerminalEventPublisher(AbstractCapability[AgentDepsT]):
     the workflow's return value stays the authoritative answer; `stream_agent_events()` documents
     that for consumers.
     """
+
+    _telemetry_internal = True
 
     def __init__(self, durability: TemporalDurability[AgentDepsT]) -> None:
         self._durability = durability
