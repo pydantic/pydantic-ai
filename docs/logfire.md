@@ -402,6 +402,8 @@ The agent run span records the run's [capabilities](capabilities/overview.md) in
 
 Each model request span lists the capability ids active on that step in `pydantic_ai.active_capabilities`.
 
+In `pydantic_ai.all_messages`, a statement of [state](capabilities/custom.md#state) carries `capability_kind`, its kind (such as `pydantic_ai.state`), `capability_id`, the capability that stated it, and `state_statement`: `baseline` for a full value, `delta` for a change, or `withdrawal`. The id follows the same rules as the ids above: an id you chose is always recorded, an id Pydantic AI assigned (starting with `:`, such as an `@agent.state` function's `:state:<key>`) or one taken from content only with `include_content`, and an id of a capability the run no longer has is replaced with `[REDACTED]`, since it may have come from an MCP server's URL. Other [capability parts](capabilities/custom.md#capability-parts) are recorded there as their content alone. A model request span's `gen_ai.input.messages` records what the model was sent, so state and other capability parts are there as rendered for the model, with the note saying who wrote them, and carry no kind or id. See [Reading a capability's trace](capabilities/custom.md#reading-a-capabilitys-trace).
+
 ### Configuring data format
 
 Pydantic AI follows the [OpenTelemetry Semantic Conventions for Generative AI systems](https://opentelemetry.io/docs/specs/semconv/gen-ai/), specifically version 1.37.0 of the conventions. The instrumentation format can be configured using the `version` parameter of [`InstrumentationSettings`][pydantic_ai.models.instrumented.InstrumentationSettings].

@@ -82,6 +82,8 @@ Gotchas: valid JSON and already-parsed dict args pass through untouched; repair 
 does not use the tool schema, so missing fields and wrong types still go through normal
 validation/retry. `Coder` already includes it.
 
+Two on one agent, such as one of your own beside `Coder`'s, share the default `id` `'repair_tool_arguments'` and combine into one; one passed to a run replaces the agent's.
+
 ## Guardrails
 
 `pydantic_ai_harness` exports everything in `pydantic_ai_harness.guardrails` except `detectors`: the four
@@ -384,8 +386,11 @@ Gotchas:
   A run that never had a listed name ends with a
   `UserWarning` naming it, and every run with a `tool_call_judge coverage` span carrying
   `pydantic_ai.tool_call_judge.matched_calls`.
-- The default sends only the tool name and validated arguments. `include_conversation=True` adds a
-  recent transcript but widens the judge's prompt-injection surface.
+- The default sends only the tool name and validated arguments. `include_conversation=True` adds the
+  conversation as one `<conversation_entry>` element per part, with its `role` and `authority`
+  (`render_history_as_data`): the request that started the run kept whole, then the newest elements
+  within `conversation_window`, with `role="elided"` markers where elements were left out. It still
+  widens the judge's prompt-injection surface.
 - Selected calls and their arguments leave the process for the judge provider, including calls the
   judge blocks. Do not select tools whose arguments the provider must not receive.
 - `on_uncertain='ask'` needs `DeferredToolRequests` in the outer agent's output type. A tool with
@@ -404,8 +409,10 @@ Gotchas:
 
 Answers approval requests before a person sees them. For each call to a selected tool that needs
 approval (`requires_approval=True` or a raised `ApprovalRequired`), a second model answers one yes/no
-risk question: `no` approves the call and it runs in the same run step; `yes`, `unsure`, a model
-failure, or a budget that cannot fit the review leaves the call for the person.
+risk question: `no` approves the call and it runs in the same run step, and `yes` leaves the call for
+the person. By default `unsure`, a model failure, or a budget that cannot fit the review also leaves
+the call for the person; `on_unsure='approve'` makes `unsure` approve, while a failed review still
+asks.
 
 Without a `model`, the reviewer runs on a small model of the run's provider (Anthropic Haiku, OpenAI
 `gpt-6-luna`, Google `gemini-3.1-flash-lite`), on the same provider instance and gateway route, keeping the run's data-handling settings only;
@@ -432,9 +439,11 @@ agent = Agent(
 
 Parameters: the reviewer `model` is positional; `question` is required; `tools='all'` accepts the
 standard `ToolSelector` forms; `include_conversation=False`; `conversation_window=4_000`;
-`timeout=None` (seconds for the whole review, retries included; a passed timeout leaves the call for the
-person, and a model-settings request timeout bounds each request instead); `on_review` receives an
-`ApprovalReview`. The review type is in `pydantic_ai_harness.approval_reviewer`.
+`on_unsure='ask'` (or `'approve'`); `model_settings=None` is merged over the inherited review
+settings (for example `{'thinking': False}`); `timeout=None` (seconds for the whole review, retries
+included; a passed timeout leaves the call for the person, and a model-settings request timeout
+bounds each request instead); `on_review` receives an `ApprovalReview`. The review type is in
+`pydantic_ai_harness.approval_reviewer`.
 
 Gotchas:
 
@@ -472,7 +481,8 @@ whatever the order. A compound command runs by rule only if an allow rule matche
 an ask or deny rule matching any one decides it. An allow skips `'read-only'`'s blanket ask but not `ask_commands`.
 A denied call returns a `ToolReturnPart` with `outcome='denied'`, even when it was approved.
 `args` globs match string values by Python parameter name; ask and deny rules also glob the text the model sent
-(aliases, `Path`, URLs, enums). An ask or deny rule whose `tools` lists names raises `UserError` when tools are
+(aliases, `Path`, URLs, enums) and the schema default of an argument the call leaves out, which allow rules never
+match on. An ask or deny rule whose `tools` lists names raises `UserError` when tools are
 prepared if a named tool's schema types one of its `args` as non-string, and treats an argument none of its named
 tools declares (a misspelling) as matching.
 `parse_permission_rules({'allow': ['Bash(git status:*)'], 'deny': ['Bash(rm -rf)']})` builds rules from
@@ -485,6 +495,8 @@ such as the agent's own settings: outside `'full'`, a file write to a matching p
 and the request is `person_only`: `ApprovalReviewer` never reviews it and `remember=True` doesn't cover later calls.
 `PermissionRequest.protected_matches` names each glob matched and where, as `ProtectedMatch(glob, location)`;
 for a command, the location may be the folder holding a protected path or where a copied file would land.
+For a call held by one of `protected_commands`, `PermissionRequest.protected_command` is that entry, as given
+(one of them when several match; `None` for a command too long to check, which is still held).
 A deny rule still refuses it. It is checked best effort, by the command's
 text. Writes through a `CodeMode` mount aren't checked against `protected_paths` in `'full'` or `'auto'`.
 
@@ -545,7 +557,10 @@ Gotchas:
   `id` and `tools=[]`, so its deferred handler doesn't approve the commands held for the person.
 - `mode` may be a function of the run context, read on every call. `PermissionDecision(remember=True)`
   skips asking about the same tool and command, path, or `read_only=False` call arguments for the rest of the conversation, via the caller-ownable
-  `remembered` set; inside durable execution it is kept in the message history instead.
+  `remembered` set; inside durable execution it is kept in the message history instead. It holds only in the
+  workspace it was given in; in-process, a file write's also holds only for the file it reached, symlinks followed.
+- An `'ask'` or `'deny'` rule's `args={'path': ...}` glob on a `FileSystem` tool also matches the resolved file
+  (working directory joined, symlinks followed); an `'allow'` glob matches only the path as given.
 - Delegates are only checked when `Permissions` reaches them: pass it in `SubAgents(shared_capabilities=[...])`.
 - Each decision is recorded on core's `execute_tool` span as `pydantic_ai.permissions.decision`, `.source`
   (`rule`, `protected`, `mode`, `approved`, `remembered`, `reviewed`) and `.mode`; `.reason` only with
@@ -618,7 +633,7 @@ store=InMemorySpendStore(), price=None, on_unpriced='zero', tools=(), ...)`.
   given as a callable); `await limits.exhausted(scope=...)` for an admission decision (raises if a
   scoped, run-windowed, or callable-ceiling budget cannot be resolved; `status` leaves them out of
   its list).
-- Per-response events: subscribe to `SpendRecordedEvent` with `@agent.on_event(...)` (`on_spend` is deprecated).
+- Per-response events: subscribe to `SpendRecordedEvent` with `@agent.on_event(...)`.
 - `tools=['get_spend']` adds a `get_spend` tool for the model.
 - `price=lambda response: Decimal(...) | None` prices models genai-prices does not know.
 
@@ -639,7 +654,7 @@ Gotchas:
   `BatchSpendStore`:
   `get_many(keys) -> Mapping[str, Spent]` (unknown keys read as zero) and `add_many(entries:
   Sequence[SpendEntry]) -> Mapping[str, Spent]` (new totals; skip an entry whose `token` was already
-  applied to its `key`, honour `ttl`), both async. `SpendStore` (`get`/`add`) is deprecated. Pass the
+  applied to its `key`, honour `ttl`), both async. Pass the
   same store object to two `SpendLimits` to share counters. `defer_loading=True` is refused.
 - `SpendLimits` counts every billed response, including one a nested hook rejects, whatever the
   capability order; cached and `SkipModelRequest` responses aren't charged.
@@ -767,14 +782,16 @@ delegation a durable engine runs as a tool activity (a named sub-agent under
 `TemporalDurability`) and a remote sub-agent run by a `SubAgentWorker` get no forwarded
 instance: give that child, or the worker's agent, its own `DenyUnanswered`.
 
+Two on one agent share the default `id` `'deny_unanswered'` and combine into one: the later custom `message` and `question_message` win; one passed to a run (as `SubAgents` and `DynamicWorkflow` pass the parent's to a child) replaces the agent's.
+
 ## SystemReminders
 
 By default, enqueues reminders at the tail of each model request as a request-scoped `SystemPromptPart`
 (`scope='request'`): the model sees each one only in the model request it's part of, and the next
 request, even the next step of the same run, no longer shows it. It's kept in message history, and
 it sits after the cached prefix, so it doesn't invalidate it. Turn on caching on the model
-(e.g. `anthropic_cache`); its breakpoint lands before the reminder. `cache_ttl` is deprecated and
-has no effect. With `interval>1` the model sees a reminder only on the requests where it fires, so
+(e.g. `anthropic_cache`); its breakpoint lands before the reminder.
+With `interval>1` the model sees a reminder only on the requests where it fires, so
 text it must follow at every step belongs in the agent's instructions, not in a `Reminder`.
 
 ```python
@@ -788,8 +805,8 @@ agent = Agent(
     capabilities=[
         SystemReminders(
             reminders=[
-                Reminder('Stay focused on the original request.', interval=5, tag=None),
-                Reminder('Run the tests before finishing.', interval=10, max_fires=2, tag=None),
+                Reminder('Stay focused on the original request.', interval=5),
+                Reminder('Run the tests before finishing.', interval=10, max_fires=2),
             ],
             dynamic_reminders=[
                 GoalReanchor(),
@@ -803,9 +820,8 @@ agent = Agent(
 - `Reminder(content, interval=1, first_after=None, trigger=None, max_fires=None, tag=None, scope='request')`:
   requests are counted from 1 per run, so `interval=4` fires on requests 4, 8, 12; `first_after=N`
   moves the first fire to request N, then every `interval` after (`first_after=1, interval=4` fires
-  on 1, 5, 9). `trigger(ctx) -> bool` adds a condition. Pass `tag=None`: left unset it warns that the
-  default used to be `'system-reminder'`. A reminder needs no tag, since it's already sent as a
-  system prompt; `tag='name'` wraps the text in `<name>`. `scope='conversation'` records each firing
+  on 1, 5, 9). `trigger(ctx) -> bool` adds a condition. `tag` defaults to `None` (it used to be
+  `'system-reminder'`): a reminder needs no tag, since it's already sent as a system prompt; `tag='name'` wraps the text in `<name>`. `scope='conversation'` records each firing
   as a lasting `SystemPromptPart` re-sent on every later request (one more part per firing, so bound it
   with `interval`/`max_fires`); use it for guidance that must outlast its step, instructions for text
   that holds on every step, and the default `'request'` for per-step nudges or changing values.
@@ -828,8 +844,7 @@ agent = Agent(
   raises `UserError` when the `Reminder` is created. Framing tags in the transcript `LLMReminder`
   quotes to its model are escaped.
 - `LLMReminder(model=..., interval=10)` (model required) makes one extra model call every `interval`
-  requests (10th, 20th, ...; pass `interval` explicitly: left unset it warns that the default used to
-  be `1`). Each firing adds one `GeneratedReminderPart` to history for good, so a run of R requests
+  requests (10th, 20th, ...). Each firing adds one `GeneratedReminderPart` to history for good, so a run of R requests
   gains `R // interval` parts. Its agent is built on first use, so no provider key is needed at
   construction. On any error it sends `GoalReanchor` text instead, logging a warning with the
   traceback once per run under `pydantic_ai_harness.system_reminders`; only a budget too tight for
@@ -839,9 +854,8 @@ agent = Agent(
   `TrajectoryJudge` runs alongside the agent (outside durable execution), steers only when the
   run drifts, and raises an evaluation error on the run. Use `LLMReminder` for a regular goal
   refresher, the judge for course correction, and `GoalReanchor` for free re-anchoring.
-- Observe with `ReminderFiredEvent` (`on_fire` is deprecated). `cache_ttl` is deprecated and ignored
-  (an explicit `'5m'`/`'1h'` warns); don't pass it. The breakpoint it used to place by default is
-  gone without a warning, so turn on caching on the model (such as `anthropic_cache`).
+- Observe with `ReminderFiredEvent`. Turn on caching on the model (such as `anthropic_cache`):
+  `SystemReminders` places no breakpoint of its own.
 - Neither `SystemReminders` nor `Planning` adds a cache breakpoint; the model's caching settings
   place them.
 - Not spec-serializable.
@@ -854,10 +868,14 @@ longer applies) at the tail of each request, as one request-scoped part, for sma
 instruction's first value; frontier models don't need it, and it can't override static instructions that contradict
 the change.
 
+Two on one agent share the default `id` `'restate_changed_instructions'` and combine into one, repeating every name either lists, or every instruction when either leaves `names` unset; one passed to a run replaces the agent's.
+
 ## TrajectoryJudge
 
 Every `every` model requests, sends the last `window` tokens of transcript to a judge model
-concurrently with the run. Verdict `AllGood` does nothing; `Steer(message)` is enqueued into the
+concurrently with the run, as `render_history_as_data` `<conversation_entry>` elements that keep the
+run's opening request ahead of the newest; earlier steering shows as a `data` element of kind
+`trajectory_judge.feedback` naming the judge, never as user text. Verdict `AllGood` does nothing; `Steer(message)` is enqueued into the
 run as a framework-note `SystemPromptPart` plus the message as user-channel data in
 `<pyai:data kind="trajectory_judge.feedback" judge="..." ref="...">`, delivered on the next request. A separate application-voice line, a
 `JudgeScopePart` (after the feedback on models with inline system prompts, before it otherwise), says tool calls still need the user's request. The framework note names that random `ref`
@@ -1109,6 +1127,8 @@ Budget remaining:
 - A run without `usage_limits=` still reports core's default `request_limit=50`; nothing is sent only with
   `UsageLimits(request_limit=None)`, no other limit and no `spend_limits`. No spans: the status is part of
   the recorded model request.
+
+Two on one agent share the default `id` `'report_remaining_budget'` and combine into one status per request, keeping a `spend_limits` only one passes; one passed to a run replaces the agent's.
 
 ## RefineOutput
 

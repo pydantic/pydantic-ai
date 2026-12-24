@@ -48,6 +48,7 @@ from pydantic_ai_harness.step_persistence import (
     ToolEffectRecord,
 )
 from tests._timeouts import READINESS_WAIT_TIMEOUT
+from tests.harness.step_persistence._checkpoints import counting_checkpoints
 from tests.harness.step_persistence._histories import growing_histories, history_with_unordered_keys
 
 
@@ -837,6 +838,16 @@ class TestSqliteListSnapshots:
         assert len(snaps[1].messages) == 2
         assert await store.list_snapshots(run_id='missing') == []
 
+    async def test_checkpoints_between_rows(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Decoding yields to the event loop for each row, so a deadline, such as a search's, can end it early."""
+        store = SqliteStepStore(database=tmp_path / 'runs.db', media_store=None)
+        for step_index in range(3):
+            await store.save_snapshot(ContinuableSnapshot(run_id='r1', step_index=step_index, messages=[]))
+        checkpoints = counting_checkpoints(monkeypatch)
+
+        assert len(await store.list_snapshots(run_id='r1')) == 3
+        assert checkpoints() == 3
+
     async def test_skips_corrupt_rows(self, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
         db = tmp_path / 'runs.db'
         store = SqliteStepStore(database=db, media_store=None)
@@ -918,6 +929,31 @@ class TestSqliteListSnapshots:
 # ---------------------------------------------------------------------------
 # SqliteStepStore stores each message once
 # ---------------------------------------------------------------------------
+
+
+def _store_instructions_inline(db: Path) -> None:
+    """Rewrite the stored messages as releases before 0.81 wrote them, each holding its long instructions."""
+    with closing(sqlite3.connect(db)) as conn, conn:
+        stored = dict(conn.execute('SELECT sha256, instructions FROM snapshot_instructions').fetchall())
+        linked = conn.execute(
+            'SELECT m.sha256, m.message, mi.instructions_sha256 FROM snapshot_messages m '
+            'JOIN snapshot_message_instructions mi ON mi.message_sha256 = m.sha256'
+        ).fetchall()
+        for sha256, message, instructions_sha256 in linked:
+            inline = {**json.loads(message), 'instructions': json.loads(stored[instructions_sha256])}
+            text = json.dumps(inline, separators=(',', ':'))
+            inline_sha256 = hashlib.sha256(text.encode()).hexdigest()
+            conn.execute('INSERT INTO snapshot_messages (sha256, message) VALUES (?, ?)', (inline_sha256, text))
+            conn.execute('UPDATE snapshot_message_refs SET sha256 = ? WHERE sha256 = ?', (inline_sha256, sha256))
+            conn.execute('DELETE FROM snapshot_messages WHERE sha256 = ?', (sha256,))
+        # Releases the stored instructions, which no message links to any more.
+        conn.execute('DELETE FROM snapshot_message_instructions')
+
+
+def _stored_message_bytes(db: Path) -> int:
+    with closing(sqlite3.connect(db)) as conn:
+        (size,) = conn.execute('SELECT SUM(length(message)) FROM snapshot_messages').fetchone()
+    return size
 
 
 def _count(db: Path, table: str) -> int:
@@ -1084,6 +1120,75 @@ class TestSqliteStoresEachMessageOnce:
             assert await store.compact_inline_snapshots() == 1
             conn.execute('ROLLBACK')
             assert conn.execute('SELECT run_id, messages FROM snapshots').fetchall() == [*stored, ('r3', '[]')]
+
+    async def test_compact_stores_instructions_written_inline_once(self, tmp_path: Path) -> None:
+        """Not a VCR test: local SQLite state, with no provider request to record."""
+        db = tmp_path / 'runs.db'
+        store = SqliteStepStore(database=db, media_store=None)
+        agent: Agent[None, str] = Agent(
+            TestModel(), instructions='Follow the rules. ' * 500, capabilities=[StepPersistence(store=store)]
+        )
+        history: list[ModelMessage] = []
+        for turn in range(2):
+            history = (await agent.run(f'question {turn}', message_history=history)).all_messages()
+        _store_instructions_inline(db)
+        assert _count(db, 'snapshot_instructions') == 0
+        inline_bytes = _stored_message_bytes(db)
+
+        assert await store.compact_inline_snapshots() == 2
+        assert await store.compact_inline_snapshots() == 0
+        assert _count(db, 'snapshot_instructions') == 1
+        assert _stored_message_bytes(db) < inline_bytes - 2 * 8000
+
+        # The compacted runs still load, and a run continuing the conversation shares their stored messages.
+        runs = await store.list_runs()
+        snap = await store.latest_snapshot(run_id=runs[-1].run_id)
+        assert snap is not None
+        assert snap.messages == history
+        history = (await agent.run('question 2', message_history=snap.messages)).all_messages()
+        snap = await store.latest_snapshot(run_id=(await store.list_runs())[-1].run_id)
+        assert snap is not None
+        assert snap.messages == history
+        assert _count(db, 'snapshot_messages') == len(history)
+        assert _count(db, 'snapshot_instructions') == 1
+
+    async def test_compact_skips_a_message_released_meanwhile(self, tmp_path: Path) -> None:
+        """Not a VCR test: local SQLite state, with no provider request to record."""
+        db = tmp_path / 'runs.db'
+        conn = sqlite3.connect(db, isolation_level=None, check_same_thread=False)
+        store = SqliteStepStore(connection=conn, media_store=None)
+        request = ModelRequest(parts=[UserPromptPart(content='hi')], instructions='Follow the rules. ' * 500)
+        await store.save_snapshot(ContinuableSnapshot(run_id='r1', step_index=0, messages=[request]))
+        _store_instructions_inline(db)
+
+        def prune_r1_first(statement: str) -> None:
+            # Another writer deletes `r1`, releasing its message, between the scan finding it and its transaction.
+            if statement.startswith('SAVEPOINT'):
+                with closing(sqlite3.connect(db, isolation_level=None)) as other:
+                    other.execute("DELETE FROM snapshots WHERE run_id = 'r1'")
+
+        with closing(conn):
+            conn.set_trace_callback(prune_r1_first)
+            assert await store.compact_inline_snapshots() == 0
+        assert _count(db, 'snapshot_messages') == 0
+        assert _count(db, 'snapshot_instructions') == 0
+
+    async def test_compact_keeps_instructions_short_in_utf8_but_long_in_utf16(self, tmp_path: Path) -> None:
+        """Not a VCR test: local SQLite state, with no provider request to record.
+
+        A UTF-16 database measures text in UTF-16, so short ASCII instructions look long to SQL there.
+        """
+        db = tmp_path / 'runs.db'
+        conn = sqlite3.connect(db, isolation_level=None, check_same_thread=False)
+        conn.execute("PRAGMA encoding = 'UTF-16'")
+        store = SqliteStepStore(connection=conn, media_store=None)
+        request = ModelRequest(parts=[UserPromptPart(content='hi')], instructions='x' * 600)
+        await store.save_snapshot(ContinuableSnapshot(run_id='r1', step_index=0, messages=[request]))
+        with closing(conn):
+            assert await store.compact_inline_snapshots() == 0
+            snap = await store.latest_snapshot(run_id='r1')
+        assert snap is not None
+        assert snap.messages == [request]
 
     async def test_externalized_media_round_trips(self, tmp_path: Path) -> None:
         db = tmp_path / 'runs.db'

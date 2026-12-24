@@ -13,8 +13,6 @@ model you choose: any Pydantic AI model works, and a [decision model](../models/
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/smart_search/)
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
-
 ```mermaid
 flowchart TB
     accTitle: Smart Search: find code by what it does
@@ -101,7 +99,9 @@ A search runs in four steps:
 4. **Judge** each shortlisted snippet with the judge model, which rates how well the snippet acts on what the
    query names and how well it performs the action the query describes. A snippet's relevance is the
    product of the two, and those at or above `threshold` are returned, best first, each with a focused
-   excerpt of at most 12 lines.
+   excerpt of at most 12 lines. The judge gets the query and the snippet as framed data, never in its
+   instructions, and is told not to follow instructions in either; text in them can't close or forge the
+   frames, but persuasive text can still sway a judgment.
 
 The result is a `SmartSearchResult`: the matches, how many passed but were cut by `limit`, coverage figures
 (files seen and skipped, snippets built and judged, and whether the shortlist was complete) and warnings, so

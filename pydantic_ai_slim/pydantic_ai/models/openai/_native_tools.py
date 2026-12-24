@@ -13,6 +13,7 @@ from pydantic_core import to_json
 
 from ..._utils import is_str_dict
 from ...exceptions import UserError
+from ...images._media_type import image_media_type_from_bytes
 from ...messages import BinaryImage, FilePart, ModelResponse, NativeToolCallPart, NativeToolReturnPart
 from ...native_tools import (
     CodeExecutionTool,
@@ -233,22 +234,42 @@ _WEB_SEARCH_RESULT_REFS = re.compile(r'\ue200cite(?:\ue202\w+)+\ue201|(?<=ref_id
 """The refs to a result in the JSON of web search results: its citation marker, and the `ref_id` of a page opened from it."""
 
 
+def native_tool_return_part(item: NativeToolCallPart, message: ModelResponse) -> NativeToolReturnPart | None:
+    """The return part recorded for a native tool call, if the history holds one."""
+    return next(
+        (
+            part
+            for part in message.parts
+            if isinstance(part, NativeToolReturnPart)
+            and part.tool_name == item.tool_name
+            and part.tool_call_id == item.tool_call_id
+        ),
+        None,
+    )
+
+
+def recorded_native_status(return_part: NativeToolReturnPart | None) -> str | None:
+    """The status recorded on a native tool return part, if it holds one."""
+    if return_part is not None and is_str_dict(return_part.content):
+        status = return_part.content.get('status')
+        return status if isinstance(status, str) else None
+    return None
+
+
 def web_search_results_for_replay(item: NativeToolCallPart, message: ModelResponse) -> str | None:
     """The text of the results that `message` holds for a `WebSearchTool` call, or `None` if it holds none."""
     if item.tool_name != WebSearchTool.kind:
         return None
-    for part in message.parts:
-        if (
-            isinstance(part, NativeToolReturnPart)
-            and (part.tool_name, part.tool_call_id) == (item.tool_name, item.tool_call_id)
-            and is_str_dict(part.content)
-            and (results := part.content.get('results'))
-            and isinstance(results, list)
-        ):
-            # A deliberate exception to sending tool text byte for byte: a ref is OpenAI's private citation syntax, not
-            # page text, and only the response that ran the search can resolve it. The model copies a ref it's shown
-            # into its answer as a raw citation marker: in 16 of 16 answers with refs, and in none of 28 without them.
-            return _WEB_SEARCH_RESULT_REFS.sub('', to_json(results).decode())
+    if (
+        (return_part := native_tool_return_part(item, message)) is not None
+        and is_str_dict(return_part.content)
+        and (results := return_part.content.get('results'))
+        and isinstance(results, list)
+    ):
+        # A deliberate exception to sending tool text byte for byte: a ref is OpenAI's private citation syntax, not
+        # page text, and only the response that ran the search can resolve it. The model copies a ref it's shown
+        # into its answer as a raw citation marker: in 16 of 16 answers with refs, and in none of 28 without them.
+        return _WEB_SEARCH_RESULT_REFS.sub('', to_json(results).decode())
     return None
 
 
@@ -321,6 +342,17 @@ def map_file_search_tool_call(
     )
 
 
+def image_generation_media_type(output_format: str | None, image_data: bytes) -> str:
+    """Media type of a generated image: the reported `output_format`, else the one sniffed from the bytes.
+
+    The API may omit `output_format` or send `null`. Bytes that match no known signature fall back to
+    `image/png` rather than raising: an unrecognized image is still usable as bytes, so it is not an error.
+    """
+    if output_format:
+        return f'image/{output_format}'
+    return image_media_type_from_bytes(image_data) or 'image/png'
+
+
 def map_image_generation_tool_call(
     item: responses.response_output_item.ImageGenerationCall, provider_name: str
 ) -> tuple[NativeToolCallPart, NativeToolReturnPart, FilePart | None]:
@@ -338,14 +370,14 @@ def map_image_generation_tool_call(
         result['size'] = size
     if revised_prompt := getattr(item, 'revised_prompt', None):
         result['revised_prompt'] = revised_prompt
-    output_format = getattr(item, 'output_format', 'png')
 
     file_part: FilePart | None = None
     if item.result:
+        image_data = base64.b64decode(item.result)
         file_part = FilePart(
             content=BinaryImage(
-                data=base64.b64decode(item.result),
-                media_type=f'image/{output_format}',
+                data=image_data,
+                media_type=image_generation_media_type(item.output_format, image_data),
             ),
             id=item.id,
         )

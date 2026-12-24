@@ -2,7 +2,6 @@
 
 import json
 import time
-import webbrowser
 from urllib.parse import parse_qs, urlsplit
 
 import anyio
@@ -29,13 +28,11 @@ class Browser:
     Reloading the plugin imports its module again, so set this up after any reload.
     """
 
-    def __init__(self, monkeypatch: pytest.MonkeyPatch, *, opens: bool | None = True) -> None:
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, *, opens: bool = True) -> None:
         self.opened: list[str] = []
 
         def open_url(url: str) -> bool:
             self.opened.append(url)
-            if opens is None:
-                raise webbrowser.Error('no browser')
             return opens
 
         monkeypatch.setattr(slack_plugin, 'open_browser', open_url)
@@ -144,9 +141,9 @@ def test_the_manifest_makes_a_public_mcp_client_with_every_scope_slack_documents
     assert 'bot' not in config['oauth_config']['scopes']
 
 
-@pytest.mark.parametrize('opens', [True, False, None])
+@pytest.mark.parametrize('opens', [True, False])
 async def test_setting_up_the_app_asks_for_the_client_id_with_the_create_link_then_signs_in(
-    monkeypatch: pytest.MonkeyPatch, opens: bool | None
+    monkeypatch: pytest.MonkeyPatch, opens: bool
 ) -> None:
     """As the web UI runs it: the link to create the app is in the dialog, whether or not a browser opened."""
     SlackAccount(monkeypatch)

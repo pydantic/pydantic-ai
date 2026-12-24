@@ -11,7 +11,7 @@ Other guides own the neighbouring code. Read the one that matches the change:
 
 The user-facing rules are in [docs/ui/overview.md](../../../docs/ui/overview.md), and the security boundaries are in [THREAT_MODEL.md](../../../THREAT_MODEL.md). Pax has its own web client and is not covered here.
 
-last checked: 2026-12-11 @ 6d691e399ea0d87c1ecfc135bea4bec277ab42e5
+last checked: 2026-12-20 @ 9136fe90a8b0ea5f4377fea2e3f06ce1c99da396
 
 ## What the area is for
 
@@ -47,7 +47,7 @@ Each rule names its source. A PR that changes one changes documented behavior.
 
 - Client history is untrusted, whoever wrote the frontend. Every protocol cleans it in `UIAdapter.sanitize_messages()`, not in its own loader (#5228, #6169). Sanitizing doesn't authenticate the client, or prove that a tool call or approval came from a real paused run. With server-held history, only the client's new turn is sanitized. Caller-supplied `message_history` is trusted and is not sanitized.
 - `sanitize_messages()` runs last. Any step that drops or merges client messages goes before it in `_run_message_history()`, because it strips the unanswered tool calls at the end of the history and has to see the final end.
-- By default it drops client system prompts and instruction parts and resets `instructions`; drops `FileUrl`s that are not `http(s)` (#5228); resets `force_download` (#5571); drops `UploadedFile`s, URLs that name a provider-stored file (#6232, #16480) and YouTube URLs (#16934); drops `CapabilityPart`s (#11935) and the reserved `__pydantic_ai__` metadata; resets `workspace_ref` (#6492), `ui_visibility` (#14645) and `answered_by` (#15972); and drops native tool parts, part-level provider ids and `provider_details` keys outside a short list of labels and signatures, keeping native tool search parts with only their queries and the names of the tools found (`strip_provider_part_state`, #17367). [docs/ui/overview.md](../../../docs/ui/overview.md#trust-model-for-client-submitted-messages) owns the user-facing list, this one names the sources, and `test_every_message_field_has_a_sanitize_policy` records the decision for every field.
+- By default (`max_authority='user'`) it lowers client system prompts to framed user-level text the client could have typed anyway, with a warning, rather than dropping them, so `ReinjectSystemPrompt` can still recognize a returned copy of the agent's own prompt; drops instruction parts and resets `instructions`; drops `FileUrl`s that are not `http(s)` (#5228); resets `force_download` (#5571); drops `UploadedFile`s, URLs that name a provider-stored file (#6232, #16480) and YouTube URLs (#16934); drops `CapabilityPart`s (#11935) and the reserved `__pydantic_ai__` metadata; resets `workspace_ref` (#6492), `ui_visibility` (#14645) and `answered_by` (#15972); and drops native tool parts, part-level provider ids and `provider_details` keys outside a short list of labels and signatures, keeping native tool search parts with only their queries and the names of the tools found (`strip_provider_part_state`, #17367). [docs/ui/overview.md](../../../docs/ui/overview.md#trust-model-for-client-submitted-messages) owns the user-facing list, this one names the sources, and `test_every_message_field_has_a_sanitize_policy` records the decision for every field.
 - Trusting more is opt-in, one named flag per decision, with the secure value as the default. A new flag is a `UIAdapter` field that `from_request()` and `dispatch_request()` accept, and the `test_*_visible_in_base_adapter_signatures` tests in `tests/test_ui.py` get a sibling.
 - `manage_system_prompt='client'` hands over the system prompt, client `instructions`, and the system voice of `'no_output'` retry feedback. It hands over nothing else: capability parts and the reserved metadata are still dropped.
 - With `'server'`, the server's own prompts in trusted history are kept. Only the prompt that opens the history and copies of the agent's own prompt are replaced (#13798).
@@ -56,6 +56,7 @@ Each rule names its source. A PR that changes one changes documented behavior.
 - Request bodies must be `application/json`. That forces a CORS preflight, so it narrows which cross-site requests reach the adapter. It stays an allowlist, not content negotiation (#7382, #8396). It isn't the application's CSRF protection: an application that uses cookie authentication still needs its own CSRF policy.
 - `user_id` and `conversation_scope` come from the application's own authentication, never from the request (#15986, #12326).
 - Client `state` reaches `deps` only through a `StateHandler`. Without one it is ignored with a warning.
+- Capability unloads and tool removals are the server's records. A removal or `reloadable` value a client sends is ignored. A client-supplied load of a capability the application unloaded for good (`reloadable=False`) is dropped, along with its `load_capability` exchange, so the client can't end the unload. This applies whenever the server holds history: server-held history, or a caller-supplied `message_history` beside client messages. A server-held cut also keeps such an unload even when it drops the message that recorded it (#16593).
 
 ### What is sent to the client
 
@@ -64,14 +65,17 @@ Each rule names its source. A PR that changes one changes documented behavior.
 - `ui_visibility` is read from the stamp on the part, never from the current tool definition, so a reload shows what the stream showed (#14645). An unknown value raises rather than sends. A `'private'` call that needs an approval is shown as `'redacted'`.
 - A `CustomEvent` is forwarded only when its class allows it. An event whose class this process never imported is not forwarded, since its opt-out travels on the class.
 - A side channel carries no more than the visible text beside it (see the retry feedback rule below).
+- Of a `ToolAvailabilityDeltaPart`, only the tools that arrive are sent. A removal stays on the server, and a `'private'` tool is left out of a reveal by name. The stream knows a tool is private from the `ui_visibility` stamps in the run's history, so a tool that was private in an earlier run stays hidden (#16804).
+- From `ag_ui_version='0.1.11'`, AG-UI carries each `TextPart` and `ToolCallPart`'s `provider_name` and the `provider_details` keys `sanitize_messages` keeps on `encrypted_value`, such as Gemini thought signatures. Below 0.1.11 they are dropped (see the version drift section). Text parts dumped into one `AssistantMessage` reload as one part. That part keeps provider fields only when every part that has any agrees on them, since combining them would send one part's data as another's. Computer calls never carry them (#14473).
 
 ### Server-held history
 
 - The new turn is the client's requests after its last response. A resubmitted user message, matched by its UI message id, cuts the stored history just before that message. Regenerating a message the server doesn't have is rejected (#11431).
 - Only a user message can be a cut point. Tool results stored beside it stay, so the client can't answer those calls again (#11431).
-- A client tool result is kept only for a call the history waits on, and is rebuilt from the stored call, so the client can't rename the tool (#15865).
+- A client tool result is kept only for a call the history waits on, and is rebuilt from the stored call, so the client can't rename the tool (#15865). Other results are dropped with a warning. The exceptions are results for calls in the stored history's last response that are already answered: an honest client echoes those back, so they're dropped silently and the model sees the stored result. The same holds for a caller-supplied `message_history` (#14839).
 - The store is keyed by an id the client picks. With `conversation_scope` set from the application's own authentication, the adapter only loads and saves that scope's conversations, and another scope's conversation answers like a missing one, with a 404 (#12326). Isolating tenants is the application's job: with no scope set, any conversation saved without one is reachable by its id.
 - A save that loses to a concurrent writer is not retried. The client is told to reload (#12326).
+- A turn whose client names a last-seen stored entry (`conversation_entry_id`: Vercel AI `pydanticAiEntryId`, AG-UI `forwardedProps.pydanticAiEntryId`) other than the stored head is rejected before the run, and the client is told to reload. A turn that names none is appended to the head (#14803).
 - A UI message id lives in the reserved metadata so `dump_messages()` returns it on the message the client will resend (#8632, #13161). Activity messages never take it.
 
 ### Deferred tools and approvals
@@ -125,12 +129,12 @@ client-returned `'no_output'` part to the same fenced, attributed user text the 
 wording doesn't matter: what earns the system voice is provenance, and a client part has none, so even
 the framework's own fixed directives don't keep it when a client sends them. The user-voice causes go
 out fenced behind the application attribution line, which a client could write as plain user text
-anyway. A future part belongs in that strip (or that demotion) when it can carry **client-controlled
-content** into the system voice. `ToolAvailabilityDeltaPart` becomes a `SystemPromptPart` too and is deliberately left out: it can only name tools the developer registered,
+anyway. A future part belongs in that demotion (or in the lowering client system prompts get, or the
+strip instruction parts get) when it can carry **client-controlled content** into the system voice. `ToolAvailabilityDeltaPart` becomes a `SystemPromptPart` too and is deliberately left out: it can only name tools the developer registered,
 and [7104](https://github.com/pydantic/pydantic-ai/pull/7104#discussion_r3732386493) settled that as
 the framework's pinned trust model, not an oversight.
 
-`strip_system_prompts=False` (`manage_system_prompt='client'`) therefore lets a client-authored
+`max_authority='operator'` (`manage_system_prompt='client'`) therefore lets a client-authored
 `'no_output'` `RetryFeedbackPart` reach the model in the system voice with whatever text it carries,
 exactly as it already lets a client-authored `SystemPromptPart` through. That is the setting's meaning
 — the client owns the system prompt — so reach for it only when the client is as trusted as the server.

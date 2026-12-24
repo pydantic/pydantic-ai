@@ -511,6 +511,7 @@ async def test_run_context_serialization_is_exhaustive() -> None:
         'root_capability',  # live capability chain, reattached from the worker's agent on load
         'pending_messages',  # live run queue; replaced by an `EnqueueGuard` on load
         '_compaction_requests',  # live run state; `request_compaction` raises inside a child task
+        '_code_unloaded_cache',  # run-local cache of history-derived state; a child task's context starts its own
         'messages',  # full history would ride in every child task payload
         'prompt',  # multi-modal content would ride in every child task payload
         'validation_context',  # arbitrary user object; rebuilt from the worker's agent on load
@@ -537,6 +538,7 @@ async def test_run_context_serialization_is_exhaustive() -> None:
         '_answered_by',  # read only by the run's `Instrumentation` span, never inside a child task
         '_enclosing_runs',  # live contexts of the runs this one was started in; a run in a child task starts afresh
         '_tool_call',  # read only where the run dispatches the call, as `args_as_sent`
+        '_run_error',  # set only on the context `on_deactivate` gets when the run ends, never inside a child task
     }
     carried_only_when_set = {
         '_tool_name_path',  # set while a name-changing wrapper lists a toolset; defaults to `()` otherwise

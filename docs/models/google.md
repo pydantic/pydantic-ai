@@ -297,9 +297,10 @@ The rest of each such MCP content block, such as a resource's `uri`, is kept for
 ### Interactions settings
 
 [`GoogleInteractionsModelSettings`][pydantic_ai.models.google_interactions.GoogleInteractionsModelSettings]
-provides typed Interactions settings. Use the shared `thinking`, `tool_choice`, and `service_tier`
+provides typed Interactions settings. Use the shared `thinking`, `thinking_summary`, `tool_choice`, and `service_tier`
 settings for portable configuration. `google_interactions_thinking_level` overrides the shared `thinking` setting with
-a native level, and `google_interactions_thinking_summaries` controls whether the API includes thought summaries. On
+a native level, and `google_interactions_thinking_summaries` controls whether the API includes thought summaries,
+taking precedence over the shared `thinking_summary` setting. On
 Google Cloud, the shared `service_tier` is ignored so Provisioned Throughput is never skipped silently; set
 `google_interactions_service_tier` to choose a tier there. `google_labels` and `google_video_resolution` use the same types
 as `GoogleModelSettings`. Safety settings have a different API shape: use
@@ -311,11 +312,11 @@ The typed generation configuration also exposes voice selection, transcription a
 
 ### Interactions mid-conversation system prompts
 
-On Gemini 4 Neon and Gemini 4 Hydrogen on the Gemini API, [`GoogleInteractionsModel`][pydantic_ai.models.google_interactions.GoogleInteractionsModel] sends a [mid-conversation system prompt](../message-history.md#mid-conversation-system-prompts) that comes right before the user's message as a native `system_input` step. The standing system prompt and instructions stay in `system_instruction`, and the step carries the change, with no `<system>` block and no announcement for it, so the prompt cache holds.
+On Gemini 4 Neon, Gemini 4 Hydrogen and `gemini-helium` on the Gemini API, [`GoogleInteractionsModel`][pydantic_ai.models.google_interactions.GoogleInteractionsModel] sends a [mid-conversation system prompt](../message-history.md#mid-conversation-system-prompts) that comes right before the user's message as a native `system_input` step. The standing system prompt and instructions stay in `system_instruction`, and the step carries the change, with no `<system>` block and no announcement for it, so the prompt cache holds.
 
 A system prompt that comes next to a tool result goes out as a `<system>` block with the usual announcement and notes, and applies from the next model call. This is decided by the model's [`supports_system_prompts_before_user_turn`][pydantic_ai.profiles.ModelProfile.supports_system_prompts_before_user_turn] profile flag, so you don't need to do anything. On Google Cloud the flag is off, because nothing verifies the step there, so every mid-conversation system prompt goes out as a `<system>` block.
 
-Measured 2026-12-04 on gemini-4-hydrogen and gemini-4-neon (n=16 per case): no worse than `<system>` blocks on user-typed and tool-result lookalikes and on steering after a tool result; sending native steps keeps the prompt cache.
+Measured 2026-12-04 on gemini-4-hydrogen and gemini-4-neon (n=16 per case): no worse than `<system>` blocks on user-typed and tool-result lookalikes and on steering after a tool result; sending native steps keeps the prompt cache. `gemini-helium` is enabled because the API accepts the `system_input` step (200, `completed`, verified live 2026-12-18), not because of that steering measurement, which covers only hydrogen and neon.
 
 ### Interactions file inputs and outputs
 
@@ -439,7 +440,7 @@ When a Google error carries no `retry-after-ms` or `Retry-After` header, [`Model
 
 `GoogleModel` supports multi-modal input, including documents, images, audio, and video.
 
-Gemini reads JPEG, PNG, GIF, WebP, HEIC, HEIF, AVIF and BMP images. It also reads TIFF on Google Cloud and, for Gemini 3 models, on the Gemini API; Gemini 2.5 rejects TIFF there, and older models weren't checked. Gemini 2.5 models don't read Word or Excel documents; Gemini 3 models do. A file of another type that a tool returns is [sent as a note naming it](../tools-advanced.md#tool-return-file-provenance).
+Gemini reads JPEG, PNG, GIF, WebP, HEIC, HEIF, AVIF and BMP images. It also reads TIFF on Google Cloud and, for Gemini 3 models, on the Gemini API; Gemini 2.5 rejects TIFF there, and older models weren't checked. Gemini 2.5 models don't read Word or Excel documents; Gemini 3 models read Word, Excel and PowerPoint on the Gemini API. On Google Cloud, Gemini 3 and Gemini 4 Argon don't read Word, Excel or PowerPoint documents. Gemini 4 Carbon, Hydrogen and Neon and Gemini Helium do, as Google [documents](https://docs.cloud.google.com/vertex-ai/generative-ai/docs/multimodal/document-understanding). Over the [Interactions API](#interactions-api), Google Cloud reads PDF and CSV among the document types Pydantic AI judges, plus Word, Excel and PowerPoint for the models that read them there. A file of a type the model doesn't read that a tool returns is [sent as a note naming it](../tools-advanced.md#tool-return-file-provenance).
 
 YouTube video URLs can be passed directly to Google models:
 
@@ -579,6 +580,8 @@ agent = Agent(model, model_settings=settings)
 
 `presence_penalty` and `frequency_penalty` aren't sent through the Gemini API, which rejects them for every model, or on Google Cloud for Gemini 3.5 Flash-Lite, Gemini 3.6 Flash and newer, and the Gemini 3 image models, which reject them too.
 
+`temperature`, `top_p` and `top_k` aren't sent for Gemini 3.5 Flash, Gemini 3.5 Flash-Lite, Gemini 3.6 Flash, Gemini 3.7 Flash, Gemini 3.8 Flash or Gemini 4 models, which Google documents as ignoring them. On Google Cloud the Gemini 3.5 models keep sending them, as Google Cloud documents them ignored only from Gemini 3.6 Flash on. Pass [`GoogleModelProfile.google_ignores_sampling_params`][pydantic_ai.profiles.google.GoogleModelProfile.google_ignores_sampling_params] with `profile=` to override this for a model you have checked.
+
 `gemini-nano-banana-2.1` and `gemini-nano-banana-3` don't support function tools, so `GoogleModel` raises a
 `UserError` when the agent has one. A structured `output_type` works only through
 [`PromptedOutput`](../output.md#prompted-output).
@@ -622,7 +625,10 @@ levels with [`GoogleModelProfile.google_thinking_levels`][pydantic_ai.profiles.g
 `gemini-4-argon`, `gemini-4-carbon`, `gemini-4-hydrogen` and `gemini-4-neon` support the `low`, `medium` and `high`
 levels, so `thinking=False` and `'minimal'` resolve to `low`. `gemini-4-hydrogen` and `gemini-4-neon` also support
 `xhigh`, their deepest reasoning, which `thinking='xhigh'` and `'max'` select; on models without it, they resolve to
-`high`. `google-genai` earlier than 3.3 doesn't list `XHIGH` in its `ThinkingLevel` enum, so the SDK warns
+`high`. `gemini-helium` supports every level from `minimal` to `xhigh`, so `thinking=False` and `'minimal'` send
+`minimal` and `thinking='xhigh'` and `'max'` send `xhigh`.
+
+`google-genai` earlier than 3.3 doesn't list `XHIGH` in its `ThinkingLevel` enum, so the SDK warns
 `XHIGH is not a valid ThinkingLevel` and sends the level anyway.
 
 On Google Cloud, `gemini-4-argon` rejects a `thinking_budget` in `google_thinking_config` with a 400 error: use

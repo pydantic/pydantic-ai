@@ -3,7 +3,7 @@ from __future__ import annotations as _annotations
 import itertools
 import math
 import string
-from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterable, Iterator
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterable, Iterator, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import InitVar, dataclass, field
 from datetime import date, datetime
@@ -225,7 +225,9 @@ class TestModel(InMemoryBatchModel):
 
     def _get_output(self, model_request_parameters: ModelRequestParameters) -> _WrappedTextOutput | _WrappedToolOutput:
         if self.custom_output_text is not None:
-            assert model_request_parameters.output_mode != 'tool', (
+            # A text-accepting union (e.g. `[str, Out]`) reaches the model as `output_mode='tool'` with
+            # `allow_text_output=True`, so the mode alone doesn't tell whether a plain response is allowed.
+            assert model_request_parameters.output_mode != 'tool' or model_request_parameters.allow_text_output, (
                 'Plain response not allowed, but `custom_output_text` is set.'
             )
             assert self.custom_output_args is None, 'Cannot set both `custom_output_text` and `custom_output_args`.'
@@ -499,6 +501,13 @@ def _seed_date(seed: int) -> str:
 
 
 _BoundT = TypeVar('_BoundT', int, float)
+_RECURSIVE_REF = object()
+_MAX_GENERATION_STEPS = 10_000
+"""Cap on `anyOf`/`oneOf` retry attempts per generation attempt, so a pathological recursive schema fails promptly instead of searching exponentially. First-choice evaluations and linear generation are not counted, so finite schemas with many unions are not capped."""
+
+
+class _StepBudgetExceeded(Exception):
+    """Generation used more steps than the budget allows."""
 
 
 class _JsonSchemaTestData:
@@ -544,10 +553,51 @@ class _JsonSchemaTestData:
         self.schema = schema
         self.defs = schema.get('$defs', {})
         self.seed = seed
+        self._active_refs: set[str] = set()
+        self._refs_as_written = False
+        self._steps = 0
 
     def generate(self) -> dict[str, Any]:
         """Generate data for the JSON schema."""
-        return self._gen_any(self.schema)
+
+        def attempt() -> Any:
+            self._steps = 0
+            try:
+                return self._gen_any(self.schema)
+            except _StepBudgetExceeded as exc:
+                raise UserError(
+                    f'TestModel cannot generate data for this schema within {_MAX_GENERATION_STEPS} steps; '
+                    'the schema is likely recursive in a way that makes generation search without progress.'
+                ) from exc
+
+        seed = self.seed
+        try:
+            generated: Any = attempt()
+        except UserError:
+            raise
+        except Exception:
+            generated = _RECURSIVE_REF
+        if generated is _RECURSIVE_REF:
+            # A `$ref` that resolves only with its `%XX` escapes decoded can lead into a cycle, to a `$ref` that
+            # points at nothing, or to a definition that cannot generate, none of which the schema read as written
+            # reaches. The ways a definition can fail to generate are open-ended, so any failure falls back to that
+            # reading, whose result or error is final. The seed moves while generating, so restore it first. A
+            # recursive sentinel from the decoded reading falls back the same way an exception does.
+            self.seed = seed
+            self._refs_as_written = True
+            generated = attempt()
+        if generated is _RECURSIVE_REF:
+            raise UserError(
+                'TestModel cannot generate data for this schema: every branch recurses into a schema that is '
+                'already being generated, so it has no finite instance TestModel can produce.'
+            )
+        return generated
+
+    def _spend_step(self) -> None:
+        """Count one `anyOf`/`oneOf` retry (a member tried after the seeded first choice) against the budget."""
+        self._steps += 1
+        if self._steps > _MAX_GENERATION_STEPS:
+            raise _StepBudgetExceeded
 
     def _gen_any(self, schema: dict[str, Any] | bool) -> Any:  # noqa: C901
         """Generate data for any JSON Schema."""
@@ -563,9 +613,9 @@ class _JsonSchemaTestData:
         elif _utils.is_list(all_of := schema.get('allOf')) and all_of:
             return self._gen_any(self._merge_all_of(schema, all_of))
         elif ref := schema.get('$ref'):
-            return self._gen_any(self._resolve_ref(ref))
+            return self._ref_gen(ref)
         elif any_of := schema.get('anyOf'):
-            return self._gen_any(any_of[self.seed % len(any_of)])
+            return self._any_of_gen(any_of)
         elif schema.get('oneOf') and 'type' not in schema:
             # a `oneOf` beside a `type` narrows that type, so the `type` drives generation
             return self._one_of_gen(schema)
@@ -597,9 +647,38 @@ class _JsonSchemaTestData:
     def _resolve_ref(self, ref: str) -> dict[str, Any]:
         """Look up a JSON Schema `$ref` in the schema's `$defs`, or as a local JSON pointer like `#/properties/from`."""
         name = ref.removeprefix('#/$defs/')
-        if name not in self.defs and (target := resolve_json_pointer(self.schema, ref)) is not None:
-            return target
+        if name not in self.defs:
+            target = resolve_json_pointer(self.schema, ref, as_written=self._refs_as_written)
+            if target is not None:
+                return target
         return self.defs[name]
+
+    def _ref_gen(self, ref: str, required: Sequence[Any] = ()) -> Any:
+        """Generate a referenced schema, stopping when it re-enters the active generation path.
+
+        Extra `required` keys (from a surrounding `oneOf`) are merged into the resolved target.
+        """
+        if ref in self._active_refs:
+            return _RECURSIVE_REF
+        self._active_refs.add(ref)
+        try:
+            resolved = self._resolve_ref(ref)
+            if required:
+                resolved = {**resolved, 'required': [*resolved.get('required', []), *required]}
+            return self._gen_any(resolved)
+        finally:
+            self._active_refs.remove(ref)
+
+    def _any_of_gen(self, any_of: list[dict[str, Any] | bool]) -> Any:
+        """Generate the seeded `anyOf` member, trying other members if it is recursive."""
+        selected = self.seed % len(any_of)
+        for offset in range(len(any_of)):
+            if offset > 0:
+                self._spend_step()
+            generated = self._gen_any(any_of[(selected + offset) % len(any_of)])
+            if generated is not _RECURSIVE_REF:
+                return generated
+        return _RECURSIVE_REF
 
     def _merge_all_of(self, schema: dict[str, Any], all_of: list[object]) -> dict[str, Any]:
         """`schema` without `allOf`, with each member's keywords added.
@@ -665,45 +744,140 @@ class _JsonSchemaTestData:
         return {**target, **{key: value for key, value in member.items() if key != '$ref'}}
 
     def _one_of_gen(self, schema: dict[str, Any]) -> Any:
-        """Generate data for a JSON Schema `oneOf`."""
+        """Generate data for a JSON Schema `oneOf`, trying other members when the seeded one is recursive."""
         one_of = schema['oneOf']
-        member = one_of[self.seed % len(one_of)]
-        if not _utils.is_str_dict(member):
-            # a boolean subschema has no structure to generate from
-            return self._char()
         # Pydantic leaves a defaulted discriminator tag out of `required`, but validation needs it to pick the
         # member. A nested union passes on the `required` its parent union added.
         required = schema.get('required', [])
         discriminator = schema.get('discriminator')
         if _utils.is_str_dict(discriminator) and (tag := discriminator.get('propertyName')):
             required = [*required, tag]
-        if required:
-            if ref := member.get('$ref'):
-                member = self._resolve_ref(ref)
-            member = {**member, 'required': [*member.get('required', []), *required]}
-        return self._gen_any(member)
+        selected = self.seed % len(one_of)
+        for offset in range(len(one_of)):
+            if offset > 0:
+                self._spend_step()
+            member = one_of[(selected + offset) % len(one_of)]
+            if not _utils.is_str_dict(member):
+                # a boolean subschema has no structure to generate from
+                return self._char()
+            generated = self._one_of_member_gen(member, required)
+            if generated is not _RECURSIVE_REF:
+                return generated
+        return _RECURSIVE_REF
 
-    def _object_gen(self, schema: dict[str, Any]) -> dict[str, Any]:
-        """Generate data for a JSON Schema object."""
+    def _one_of_member_gen(self, member: dict[str, Any], required: list[Any]) -> Any:
+        """Generate one `oneOf` member, with any extra `required` keys merged in.
+
+        A `$ref` member goes through `_ref_gen` with those keys, so a recursive discriminated union stops
+        instead of re-entering the same definition forever.
+        """
+        if not required:
+            return self._gen_any(member)
+        if ref := member.get('$ref'):
+            return self._ref_gen(ref, required)
+        return self._gen_any({**member, 'required': [*member.get('required', []), *required]})
+
+    def _object_gen(self, schema: dict[str, Any]) -> Any:
+        """Generate data for a JSON Schema object, or the recursive sentinel when a required key is unproductive."""
+        property_names = self._usable_property_names(schema.get('propertyNames'))
         required = set(schema.get('required', []))
 
         data: dict[str, Any] = {}
         properties: dict[str, Any] = schema.get('properties') or {}
         for key, value in properties.items():
-            if key in required:
-                data[key] = self._gen_any(value)
+            if key not in required:
+                continue
+            generated = self._gen_any(value)
+            if generated is _RECURSIVE_REF:
+                # Without this key the object cannot validate, so the object itself is unproductive and a
+                # surrounding `anyOf`/`oneOf` fallback gets to try another branch.
+                return _RECURSIVE_REF
+            data[key] = generated
 
+        addition_props = schema.get('additionalProperties')
         max_properties = self._finite_bound(schema, 'maxProperties')
-        if (addition_props := schema.get('additionalProperties')) and (
-            max_properties is None or max_properties > len(data)
+        if addition_props and (max_properties is None or max_properties > len(data)):
+            self._add_initial_additional_property(data, properties, addition_props, property_names)
+
+        if not self._add_min_properties(
+            data,
+            properties,
+            addition_props,
+            self._finite_bound(schema, 'minProperties') or 0,
+            property_names,
         ):
+            # `minProperties` cannot be reached because the only filler left is recursive, so this object is
+            # unproductive like one with an unproductive required key.
+            return _RECURSIVE_REF
+        return data
+
+    def _add_initial_additional_property(
+        self,
+        data: dict[str, Any],
+        properties: dict[str, Any],
+        addition_props: Any,
+        property_names: dict[str, Any] | None,
+    ) -> None:
+        """Add the one additional property an object starts with, under a legacy or `propertyNames` key."""
+        if property_names is None:
             add_prop_key = 'additionalProperty'
             while add_prop_key in data:
                 add_prop_key += '_'
-            data[add_prop_key] = self._gen_any(addition_props)
+            generated = self._gen_any(addition_props)
+            if generated is not _RECURSIVE_REF:
+                data[add_prop_key] = generated
+        else:
+            self._add_generated_property(data, data.keys() | properties.keys(), addition_props, property_names)
 
-        self._add_min_properties(data, properties, addition_props, self._finite_bound(schema, 'minProperties') or 0)
-        return data
+    def _usable_property_names(self, property_names: object) -> dict[str, Any] | None:
+        """`propertyNames` to generate keys from, or `None` to keep the legacy key.
+
+        Only schemas generation can honour generate keys: an `enum`, a `const`, or a `format`, directly or
+        through one `$ref` (as Pydantic renders an enum key type). Anything else keeps the legacy key, exactly
+        as before this support existed, so a run that passed with it does not newly crash on a generated key.
+        """
+        if not _utils.is_str_dict(property_names):
+            return None
+        if (ref := property_names.get('$ref')) and isinstance(ref, str):
+            try:
+                property_names = self._resolve_ref(ref)
+            except (KeyError, TypeError):
+                return None
+        if not _utils.is_str_dict(property_names):
+            return None
+        if 'enum' in property_names or 'const' in property_names or 'format' in property_names:
+            return property_names
+        return None
+
+    def _add_generated_property(
+        self,
+        data: dict[str, Any],
+        used_property_names: set[str],
+        addition_props: dict[str, Any] | bool | None,
+        property_names: dict[str, Any],
+    ) -> bool | object:
+        """Add an additional property under a key satisfying `propertyNames`.
+
+        `False` when no key is left, the recursive sentinel when the value cannot be generated.
+        """
+        seed = self.seed
+        key: str | None = None
+        try:
+            for offset in range(len(used_property_names) + 1):
+                self.seed = seed + offset
+                candidate = str(self._gen_any({'type': 'string', **property_names}))
+                if candidate not in used_property_names:
+                    key = candidate
+                    break
+        finally:
+            self.seed = seed
+        if key is None:
+            return False
+        generated = self._gen_any(addition_props or {})
+        if generated is _RECURSIVE_REF:
+            return _RECURSIVE_REF
+        data[key] = generated
+        return True
 
     def _add_min_properties(
         self,
@@ -711,10 +885,13 @@ class _JsonSchemaTestData:
         properties: dict[str, Any],
         addition_props: dict[str, Any] | bool | None,
         min_properties: float,
-    ) -> None:
+        property_names: dict[str, Any] | None,
+    ) -> bool:
         """Add optional properties, then additional ones where the schema allows them, until `minProperties` holds.
 
         An optional property holding a `$ref` is left out: through a recursive definition, adding it can recurse forever.
+        Returns `False` only when a recursive filler blocks reaching `minProperties`; stopping because
+        `additionalProperties` is `False` leaves the object short.
         """
         optional = iter(
             [key for key, value in properties.items() if key not in data and not _utils.contains_ref(value)]
@@ -722,14 +899,54 @@ class _JsonSchemaTestData:
         # Numbered names keep the time and the names' length linear in `minProperties`.
         numbers = itertools.count(1)
         while len(data) < min_properties:
-            if (key := next(optional, None)) is not None:
-                data[key] = self._gen_any(properties[key])
-            elif addition_props is False:
-                return
-            else:
-                while (key := f'additionalProperty_{next(numbers)}') in data or key in properties:
-                    pass
-                data[key] = self._gen_any(addition_props or {})
+            added = self._add_one_min_property(data, properties, addition_props, optional, numbers, property_names)
+            if added is _RECURSIVE_REF:
+                return False
+            if not added:
+                return True
+        return True
+
+    def _add_one_min_property(
+        self,
+        data: dict[str, Any],
+        properties: dict[str, Any],
+        addition_props: dict[str, Any] | bool | None,
+        optional: Iterator[str],
+        numbers: Iterator[int],
+        property_names: dict[str, Any] | None,
+    ) -> bool | object:
+        """Add one property toward `minProperties`.
+
+        `True` when one was added, `False` when filling should stop without reaching it (no additional
+        properties allowed, or no `propertyNames` key left), the recursive sentinel when blocked by recursion.
+        """
+        if (key := next(optional, None)) is not None:
+            data[key] = self._gen_any(properties[key])
+            return True
+        if addition_props is False:
+            return False
+        if property_names is None:
+            return self._add_additional_property(data, properties, addition_props, numbers)
+        return self._add_generated_property(data, data.keys() | properties.keys(), addition_props, property_names)
+
+    def _add_additional_property(
+        self,
+        data: dict[str, Any],
+        properties: dict[str, Any],
+        addition_props: dict[str, Any] | bool | None,
+        numbers: Iterator[int],
+    ) -> bool | object:
+        """Add one additional property: `True` when added, the sentinel when the value is recursive.
+
+        Callers check `additionalProperties is False` before calling, so this only runs when additions are allowed.
+        """
+        while (key := f'additionalProperty_{next(numbers)}') in data or key in properties:
+            pass
+        generated = self._gen_any(addition_props or {})
+        if generated is _RECURSIVE_REF:
+            return _RECURSIVE_REF
+        data[key] = generated
+        return True
 
     def _str_gen(self, schema: dict[str, Any]) -> str:
         """Generate a string from a JSON Schema string."""
@@ -860,8 +1077,8 @@ class _JsonSchemaTestData:
         """Generate a boolean from a JSON Schema boolean."""
         return bool(self.seed % 2)
 
-    def _array_gen(self, schema: dict[str, Any]) -> list[Any]:
-        """Generate an array from a JSON Schema array."""
+    def _array_gen(self, schema: dict[str, Any]) -> list[Any] | object:
+        """Generate an array, or the recursive sentinel when `minItems` cannot be reached productively."""
         data: list[Any] = []
         unique_items = schema.get('uniqueItems')
         max_items = schema.get('maxItems')
@@ -871,26 +1088,56 @@ class _JsonSchemaTestData:
             # Drafts before 2020-12 spell a tuple as an `items` list; 2020-12 replaced it with `prefixItems`.
             prefix_items, items_schema = prefix_items or items_schema, {}
         min_items = schema.get('minItems', 0)
+        if self._generate_prefix_items(data, prefix_items, unique_items, max_items, min_items):
+            # A prefix slot is unproductive: the array ends there, unless `minItems` needs the slot.
+            return _RECURSIVE_REF if min_items > len(data) else data
+
+        if min_items > len(data):
+            if not self._pad_array_to_min_items(data, items_schema, unique_items, min_items):
+                return _RECURSIVE_REF
+        elif items_schema and (max_items is None or max_items > len(data)):
+            # if there is an `items` schema, add an item unless it would break `maxItems` rule
+            self._append_array_item(data, items_schema, unique_items)
+
+        return data
+
+    def _generate_prefix_items(
+        self,
+        data: list[Any],
+        prefix_items: list[dict[str, Any] | bool] | None,
+        unique_items: bool | None,
+        max_items: Any,
+        min_items: Any,
+    ) -> bool:
+        """Append generated `prefixItems` to `data`; `True` when a slot was unproductive and generation stopped."""
         for index, item in enumerate(prefix_items or []):
             # stop at `maxItems`, compared as for `items` below, unless `minItems` asks for more
             if isinstance(max_items, (int, float)) and not max_items > index and not min_items > index:
                 break
-            data.append(self._array_item(item, unique_items))
+            if not self._append_array_item(data, item, unique_items):
+                return True
+        return False
 
-        if min_items > len(data):
-            for _ in range(min_items - len(data)):
-                data.append(self._array_item(items_schema, unique_items))
-        elif items_schema:
-            # if there is an `items` schema, add an item unless it would break `maxItems` rule
-            if max_items is None or max_items > len(data):
-                data.append(self._array_item(items_schema, unique_items))
+    def _pad_array_to_min_items(
+        self, data: list[Any], items_schema: dict[str, Any] | bool, unique_items: bool | None, min_items: int
+    ) -> bool:
+        """Pad `data` to `minItems`; `False` when an item cannot be generated before reaching it."""
+        for _ in range(min_items - len(data)):
+            if not self._append_array_item(data, items_schema, unique_items):
+                return False
+        return True
 
-        return data
+    def _append_array_item(self, data: list[Any], schema: dict[str, Any] | bool, unique_items: bool | None) -> bool:
+        generated = self._array_item(schema, unique_items)
+        if generated is _RECURSIVE_REF:
+            return False
+        data.append(generated)
+        return True
 
     def _array_item(self, schema: dict[str, Any] | bool, unique_items: bool | None) -> Any:
         """Generate an array item, moving the seed on when the items must be unique."""
         item = self._gen_any(schema)
-        if unique_items:
+        if unique_items and item is not _RECURSIVE_REF:
             self.seed += 1
         return item
 

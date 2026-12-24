@@ -34,7 +34,7 @@ from pydantic_ai.settings import ModelSettings
 
 from ..._inline_snapshot import snapshot
 from ...conftest import RequestCapture, try_import
-from ..test_anthropic import MockAnthropic, get_mock_chat_completion_kwargs
+from ..mock_anthropic import MockAnthropic, get_mock_chat_completion_kwargs
 from .conftest import reject_request
 
 with try_import() as imports_successful:
@@ -61,7 +61,7 @@ if TYPE_CHECKING:
 
     ANTHROPIC_MODEL_FIXTURE = Callable[..., AnthropicModel]
 
-from ..test_anthropic import completion_message
+from ..mock_anthropic import completion_message
 
 pytestmark = [
     pytest.mark.skipif(not imports_successful(), reason='anthropic not installed'),
@@ -1101,6 +1101,13 @@ THINKING_OUTPUT_CASES = {
     'sonnet-5-5-default': ThinkingOutputCase(
         'claude-sonnet-5-5', {}, {'thinking': None, 'tool_choice': None, 'output_format': True}, thinks=True
     ),
+    # Opus 5.6 and Sonnet 5.6 reject a forced choice outright and can't turn thinking off, like the 5.5 pair.
+    'opus-5-6-default': ThinkingOutputCase(
+        'claude-opus-5-6', {}, {'thinking': None, 'tool_choice': None, 'output_format': True}, thinks=True
+    ),
+    'sonnet-5-6-default': ThinkingOutputCase(
+        'claude-sonnet-5-6', {}, {'thinking': None, 'tool_choice': None, 'output_format': True}, thinks=True
+    ),
     # `thinking=False` thinks at the lowest effort instead.
     'opus-5-5-thinking-off': ThinkingOutputCase(
         'claude-opus-5-5',
@@ -1114,6 +1121,19 @@ THINKING_OUTPUT_CASES = {
         {'thinking': False},
         {'thinking': {'type': 'between_tools'}, 'tool_choice': {'type': 'auto'}, 'output_format': False},
         thinks=False,
+    ),
+    # `thinking=False` on a 5.6 model thinks adaptively at the lowest effort instead.
+    'opus-5-6-thinking-off': ThinkingOutputCase(
+        'claude-opus-5-6',
+        {'thinking': False},
+        {'thinking': {'type': 'adaptive'}, 'tool_choice': None, 'output_format': True},
+        thinks=True,
+    ),
+    'sonnet-5-6-thinking-off': ThinkingOutputCase(
+        'claude-sonnet-5-6',
+        {'thinking': False},
+        {'thinking': {'type': 'adaptive'}, 'tool_choice': None, 'output_format': True},
+        thinks=True,
     ),
 }
 
