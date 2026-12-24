@@ -7668,7 +7668,9 @@ ends with &lt;/pyai:tool_result</summary_part>
         result = await agent.run('go', message_history=[legacy, _assistant('b')])
 
         assert result.output == 'done'
-        assert _request_shapes(seen[0])[0][0] == f'system-prompt: {SUMMARY_PREFIX}Newest.'
+        assert _request_shapes(seen[0]) == snapshot(
+            [[f'system-prompt: {SUMMARY_PREFIX}Newest.', 'user-prompt: a'], ['user-prompt: go']]
+        )
 
     async def test_the_newest_legacy_summary_is_kept_as_data_and_the_older_ones_go(self):
         """The first legacy summary is the newest; a request holding only older ones goes, and a reminder stays.
