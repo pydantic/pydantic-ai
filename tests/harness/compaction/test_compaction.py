@@ -182,7 +182,7 @@ with try_import() as anthropic_imports:
 
     from pydantic_ai.models.anthropic import AnthropicModel, AnthropicModelSettings
     from pydantic_ai.providers.anthropic import AnthropicProvider
-    from tests.models.test_anthropic import MockAnthropic, completion_message, get_mock_chat_completion_kwargs
+    from tests.models.mock_anthropic import MockAnthropic, completion_message, get_mock_chat_completion_kwargs
 
 with try_import() as claude_agent_imports:
     from pydantic_ai.models.claude_agent import ClaudeAgentModelSettings

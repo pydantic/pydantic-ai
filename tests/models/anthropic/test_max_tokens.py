@@ -12,7 +12,7 @@ from pydantic_ai import Agent, ModelHTTPError
 from pydantic_ai.profiles import ModelProfile
 
 from ...conftest import RequestCapture, try_import
-from ..test_anthropic import MockAnthropic, completion_message, get_mock_chat_completion_kwargs
+from ..mock_anthropic import MockAnthropic, completion_message, get_mock_chat_completion_kwargs
 
 with try_import() as imports_successful:
     from anthropic import AsyncAnthropic, AsyncAnthropicFoundry
