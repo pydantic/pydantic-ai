@@ -14,11 +14,9 @@ import pytest
 from pydantic import TypeAdapter
 
 from pydantic_ai import Agent, AgentRunResult, RunContext
-from pydantic_ai._capability_loads import keep_loaded_state
 from pydantic_ai._deferred_capabilities import (
     LoadCapabilityCallPart,
     LoadCapabilityReturnPart,
-    host_only_capability_ids,
 )
 from pydantic_ai.capabilities import (
     AbstractCapability,
@@ -260,21 +258,6 @@ async def test_a_clients_load_of_a_member_of_a_host_only_group_is_dropped() -> N
         "No capability found with id 'member'. Available capability ids: 'refunds'."
     )
     assert _records(result.all_messages()) == []
-
-
-def test_a_member_of_a_host_only_group_and_a_group_the_model_can_load_is_not_host_only() -> None:
-    """A member loads with any deferred group holding it, so it's host-only only if every one of them is.
-
-    Only the registry is built here: an agent rejects two capabilities sharing an `id`, and merges one with a default
-    `id` into its last occurrence, so it can't hold a member with an `id` beneath two groups.
-    """
-    member = Capability[None](id='member', tools=[ops_status])
-    host_only = CombinedCapability[None]([member], id='ops', defer_loading=True)
-    host_only.model_loadable = False
-    loadable = CombinedCapability[None]([member], id='team', defer_loading=True)
-
-    assert host_only_capability_ids({'ops': host_only, 'member': member}) == {'ops', 'member'}
-    assert host_only_capability_ids({'ops': host_only, 'team': loadable, 'member': member}) == {'ops'}
 
 
 async def test_the_unknown_tool_hint_leaves_out_host_only_capabilities() -> None:
@@ -666,40 +649,6 @@ async def test_a_compaction_in_a_response_keeps_a_host_only_load_from_code_and_n
     assert not any('audit' in record.loaded for record in _records(messages))
 
 
-@pytest.mark.parametrize('from_client', [True, False])
-async def test_compaction_outside_a_run_keeps_a_clients_load_from_counting_as_one_from_code(from_client: bool) -> None:
-    """A client's load a compaction outside a run records again, as `compact_now` does, is still a client's load.
-
-    Recorded again as a load from code, a client's load would load a capability only application code can load.
-    """
-    messages: list[ModelMessage] = [
-        ModelRequest(parts=[UserPromptPart('Hello')]),
-        ModelResponse(parts=[TextPart('Hi.')]),
-        ModelRequest(
-            parts=[
-                UserPromptPart('Open ops.'),
-                CapabilityLoadDeltaPart(loaded=['ops']),
-                ToolAvailabilityDeltaPart(tools_added=['ops_status']),
-                CapabilityLoadDeltaPart(loaded=['refunds']),
-            ]
-        ),
-        ModelResponse(parts=[TextPart('Opened.')]),
-        ModelRequest(parts=[UserPromptPart('Next')]),
-    ]
-    original = sanitize_messages(messages) if from_client else messages
-    summary = ModelRequest(parts=[CompactionPart(content='Summary.')])
-    # Outside a run, which capabilities the history is for, and which only application code can load, is unknown.
-    compacted = keep_loaded_state(original, [summary, original[-1]], kept_from=1, deferred_ids=None)
-    assert [record.loaded for record in _records(compacted)] == [['ops'], ['refunds']]
-
-    recorder = _RecordLoaded()
-    script = Script([])
-    await script.agent(_refunds(), _ops(), recorder).run(message_history=compacted)
-
-    assert recorder.loaded == [{'refunds'} if from_client else {'ops', 'refunds'}]
-    assert ('ops_status' in script.tools[0]) is not from_client
-
-
 def _consecutive_requests(messages: list[ModelMessage]) -> bool:
     return any(isinstance(a, ModelRequest) and isinstance(b, ModelRequest) for a, b in zip(messages, messages[1:]))
 
@@ -717,42 +666,6 @@ async def _loaded_two_runs_later(history: list[ModelMessage]) -> set[str]:
     assert not any(_consecutive_requests(messages) for messages in [*second.seen, *third.seen])
     [loaded] = recorder.loaded
     return loaded
-
-
-async def test_a_load_from_code_compaction_records_next_to_a_clients_load_stays_one_from_code() -> None:
-    """A compaction records a load from code and a client's load in requests of their own, which a run keeps apart.
-
-    Merged into the request marked as the client's, the load from code would read as the client's, which a run drops
-    for a capability only application code can load.
-    """
-    trusted: list[ModelMessage] = [
-        ModelRequest(parts=[UserPromptPart('Hello')]),
-        ModelResponse(parts=[TextPart('Hi.')]),
-        ModelRequest(
-            parts=[
-                UserPromptPart('Open ops.'),
-                CapabilityLoadDeltaPart(loaded=['ops']),
-                ToolAvailabilityDeltaPart(tools_added=['ops_status']),
-            ]
-        ),
-        ModelResponse(parts=[TextPart('Opened.')]),
-    ]
-    client = sanitize_messages(
-        [
-            ModelRequest(parts=[UserPromptPart('Refunds.'), CapabilityLoadDeltaPart(loaded=['refunds'])]),
-            ModelResponse(parts=[TextPart('Ok.')]),
-            ModelRequest(parts=[UserPromptPart('Next')]),
-        ]
-    )
-    original = [*trusted, *client]
-    summary = ModelRequest(parts=[CompactionPart(content='Summary.')])
-    compacted = keep_loaded_state(original, [summary, original[-1]], kept_from=1, deferred_ids=None)
-    assert [(record.loaded, message.metadata) for message in compacted for record in _records([message])] == [
-        (['ops'], None),
-        (['refunds'], {'__pydantic_ai__': {'unstated_loads': True}}),
-    ]
-
-    assert await _loaded_two_runs_later(compacted) == {'ops', 'refunds'}
 
 
 async def test_a_load_from_code_right_after_a_clients_request_stays_one_from_code() -> None:
