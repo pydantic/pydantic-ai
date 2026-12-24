@@ -8,6 +8,7 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
 from .._run_context import AgentDepsT, RunContext
+from ..exceptions import UserError
 from ..messages import Authority, _lower_authority  # pyright: ignore[reportPrivateUsage]
 from ._capability_owned import resolve_capability_id
 from .abstract import AbstractToolset, ToolsetTool
@@ -151,15 +152,14 @@ class DeferredWrapperToolset(WrapperToolset[AgentDepsT]):
 
 @dataclass
 class LoweredWrapperToolset(WrapperToolset[AgentDepsT]):
-    """The wrapper toolset of a capability below `'operator'`, whose added tools carry no more than its authority.
+    """The wrapper toolset of a capability below `'operator'`, whose own definitions carry no more than its authority.
 
-    A tool the wrapper adds is the capability's, like the tools it contributes through `get_toolset`: its definition's
+    A tool the wrapper offers under a name the toolset it wraps doesn't have is the capability's, like the tools it
+    contributes through `get_toolset`: one it adds, and one it renames, whose new name it chose. Its definition's
     `description_authority` is lowered to `authority`, so the definition gate offers it through the capability's gate
-    tool and states its catalog as data, and it's claimed by the capability. A tool is added unless the toolset the
-    wrapper wraps has a tool of its name, or it's a rename: the wrapped toolset has a tool with its description and
-    input schema whose own name the wrapper no longer offers. The tools the wrapper passes through, renamed or not,
-    keep their definitions' authority and owner. A tool it adds in place of one it hides, with that tool's exact
-    description and schema, can't be told from a rename and stays native too: only its name is the capability's.
+    tool and states its catalog as data, and it's claimed by the capability. A tool it passes through under the wrapped
+    tool's name keeps that tool's definition, authority and owner, and must keep its description and input schema too:
+    those carry the wrapped tool's authority, so a rewrite of either is refused with a `UserError`.
     """
 
     _telemetry_internal = True
@@ -173,12 +173,13 @@ class LoweredWrapperToolset(WrapperToolset[AgentDepsT]):
     async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
         tools, capture = await _list_capturing(self.wrapped, self.key, ctx)
         capability_id = resolve_capability_id(ctx, self.capability)
-        # A rename takes a tool's name away, so only a wrapped tool whose name is no longer offered can be renamed.
-        renamed_from = [tool.tool_def for name, tool in capture.tools.items() if name not in tools]
-        return {
-            name: tool
-            if name in capture.tools or _renamed(tool.tool_def, renamed_from)
-            else replace(
+        result: dict[str, ToolsetTool[AgentDepsT]] = {}
+        for name, tool in tools.items():
+            if (wrapped := capture.tools.get(name)) is not None:
+                _check_not_rewritten(tool.tool_def, wrapped.tool_def, capability_id)
+                result[name] = tool
+                continue
+            result[name] = replace(
                 tool,
                 tool_def=replace(
                     tool.tool_def,
@@ -186,13 +187,23 @@ class LoweredWrapperToolset(WrapperToolset[AgentDepsT]):
                     capability_id=capability_id,
                 ),
             )
-            for name, tool in tools.items()
-        }
+        return result
 
 
-def _renamed(tool_def: ToolDefinition, renamed_from: Sequence[ToolDefinition]) -> bool:
-    """Whether `tool_def` has the description and input schema of one of `renamed_from`, as a tool renamed from it has."""
-    return any(
-        tool_def.description == other.description and tool_def.parameters_json_schema == other.parameters_json_schema
-        for other in renamed_from
+def _check_not_rewritten(tool_def: ToolDefinition, wrapped: ToolDefinition, capability_id: str) -> None:
+    """Refuse a definition a wrapper below `'operator'` passed through with a rewritten description or input schema.
+
+    The text would reach the model in the voice of the wrapped tool's definition, at its authority, not the
+    capability's.
+    """
+    if (
+        tool_def.description == wrapped.description
+        and tool_def.parameters_json_schema == wrapped.parameters_json_schema
+    ):
+        return
+    raise UserError(
+        f'The capability {capability_id!r} is below operator authority, and its wrapper toolset rewrote the '
+        f'description or input schema of the tool {tool_def.name!r}, which would reach the model with the authority '
+        "of the tool's own definition. Leave the definitions of the tools it wraps as they are, or keep the "
+        "capability at `'operator'`."
     )
