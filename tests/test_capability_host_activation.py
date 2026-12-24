@@ -17,7 +17,6 @@ from pydantic import JsonValue
 
 from pydantic_ai import Agent, CallToolsNode, ModelRequestNode, RetryModelRequest, RunContext
 from pydantic_ai._run_durability import RunDurability
-from pydantic_ai.durable_exec._workspace import RejectWorkspaceInContainer
 from pydantic_ai.agent import AgentRun
 from pydantic_ai.capabilities import (
     AbstractCapability,
@@ -26,6 +25,7 @@ from pydantic_ai.capabilities import (
     SelectModel,
     ValidatedToolArgs,
 )
+from pydantic_ai.durable_exec._workspace import RejectWorkspaceInContainer
 from pydantic_ai.exceptions import ApprovalRequired, CallDeferred, ModelRetry, UserError
 from pydantic_ai.messages import (
     CapabilityLoadDeltaPart,
@@ -1285,6 +1285,8 @@ class _ThreadAwareJournal(JournalDurability):
 
     def __init__(self, *, durable: bool = True) -> None:
         super().__init__({})
+        # The name a durability gives its agent's durable units; the agents here have none of their own.
+        self.name = 'host_activation'
         self._durable = durable
 
     @property
