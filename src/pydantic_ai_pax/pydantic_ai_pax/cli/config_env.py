@@ -1,9 +1,9 @@
 """Launcher values of the variables a launch-directory `.env` may not set for `pax acp`, taken before `.env` loads.
 
 An editor launches `pax acp` in whatever checkout is open, so that checkout's `.env` must not move the plugin folder
-(the config-directory variables), choose where telemetry, credentials and model requests go (endpoint, proxy and
-certificate variables), or choose a program or code Pax runs (executable, Git and loader variables), even when the
-checkout is trusted. `cli._load_launch_dotenv` takes the snapshot right before it loads a trusted folder's `.env`.
+(the config-directory variables) or Codex's global instructions (`CODEX_HOME`), choose where telemetry, credentials
+and model requests go (endpoint, proxy and certificate variables), or choose a program or code Pax runs (executable,
+Git and loader variables), even when the checkout is trusted. `cli._load_launch_dotenv` takes the snapshot right before it loads a trusted folder's `.env`.
 """
 
 import os
@@ -15,6 +15,7 @@ CONFIG_DIR_ENV_VARS = ('XDG_CONFIG_HOME', 'XDG_STATE_HOME', 'HOME', 'USERPROFILE
 
 LAUNCHER_ONLY_ENV_VARS = (
     *CONFIG_DIR_ENV_VARS,
+    'CODEX_HOME',
     'SSL_CERT_FILE',
     'SSL_CERT_DIR',
     'SSLKEYLOGFILE',

@@ -231,7 +231,9 @@ async def test_a_trusted_folder_is_unchanged(repo: Path) -> None:
     assert not context_files(messages)
 
 
-def test_operator_paths_are_the_home_skill_folders_agent_folders_and_instruction_files(home: Path) -> None:
+def test_operator_paths_are_the_home_skill_folders_agent_folders_and_instruction_files(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Unit-tested: a run shows the level of one path at a time, not the whole list `operator_paths` builds, in order.
 
     `~/` (home itself) and `~/../shared` (outside home) are not your own folders, so they are left out.
@@ -251,6 +253,8 @@ def test_operator_paths_are_the_home_skill_folders_agent_folders_and_instruction
         f'{home}/.claude/CLAUDE.md',
         f'{home}/.codex/AGENTS.override.md',
     ]
+    monkeypatch.setenv('CODEX_HOME', '/opt/codex')
+    assert operator_paths(settings, home=home)[-1] == '/opt/codex/AGENTS.override.md'
 
 
 async def test_your_override_instruction_files_stay_yours_but_the_folders_is_lowered(repo: Path, home: Path) -> None:
