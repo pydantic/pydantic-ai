@@ -5,6 +5,7 @@ Not VCR tests: the behavior is what the source reads from a store and how it ran
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -254,3 +255,49 @@ def test_max_scanned_messages_belongs_to_the_source() -> None:
     source = ConversationStoreHistorySource(store, conversation_scope=None)
     with pytest.raises(UserError, match='cannot be set with a `SearchableHistorySource`'):
         ConversationSearch(source, scope='all', max_scanned_messages=5).get_toolset()
+
+
+async def test_store_source_since_and_empty_query_listing() -> None:
+    store = InMemoryConversationStore()
+    t_old = datetime(2026, 12, 1, 10, 0, tzinfo=UTC)
+    t_mid = datetime(2026, 12, 18, 10, 0, tzinfo=UTC)
+    t_new = datetime(2026, 12, 20, 10, 0, tzinfo=UTC)
+    await _save(
+        store,
+        'chat',
+        [
+            ModelRequest(parts=[UserPromptPart('mid zebra', timestamp=t_mid)], timestamp=t_mid),
+            ModelRequest(parts=[UserPromptPart('old zebra', timestamp=t_old)], timestamp=t_old),
+            ModelRequest(parts=[UserPromptPart('new zebra', timestamp=t_new)]),
+            ModelResponse(parts=[TextPart('new reply')], timestamp=t_new),
+        ],
+    )
+    await _save(
+        store,
+        'all-old',
+        [
+            ModelRequest(parts=[UserPromptPart('ancient zebra', timestamp=t_old)], timestamp=t_old),
+            ModelRequest(parts=[CompactionPart(content='undated summary')]),
+        ],
+    )
+
+    # Full scan (no truncation): naive `since` is normalized to UTC and actually filters out pre-cutoff messages & runs
+    full_source = ConversationStoreHistorySource(store, conversation_scope=None)
+    filtered = await full_source.search(
+        'zebra', conversation_id=None, run_id=None, limit=10, context_lines=0, since=datetime(2026, 12, 19)
+    )
+    assert _texts(filtered) == [('chat', 2, ['new zebra'])]
+    assert (filtered.searched_messages, filtered.total_messages) == (2, 2)
+
+    listed_all = await full_source.search(
+        '', conversation_id=None, run_id=None, limit=10, context_lines=0, since=datetime(2026, 12, 19, tzinfo=UTC)
+    )
+    assert _texts(listed_all) == [('chat', 3, ['new reply']), ('chat', 2, ['new zebra'])]
+
+    # Bounded scan: with 3 post-cutoff messages split across two slices, cap=2 retains the two Dec 20 messages
+    bounded_source = ConversationStoreHistorySource(store, conversation_scope=None, max_scanned_messages=2)
+    bounded = await bounded_source.search(
+        'zebra', conversation_id=None, run_id=None, limit=10, context_lines=0, since=datetime(2026, 12, 15, tzinfo=UTC)
+    )
+    assert _texts(bounded) == [('chat', 2, ['new zebra'])]
+    assert (bounded.searched_messages, bounded.total_messages) == (2, 3)

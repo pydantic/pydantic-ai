@@ -10,12 +10,14 @@ within that scope, while context windows around a match stay within the match's 
 
 from __future__ import annotations
 
+import inspect
 import json
 import math
 import warnings
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal, assert_never, get_args
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING, Any, Literal, assert_never, get_args
 
 import anyio
 from pydantic_core import ErrorDetails
@@ -23,8 +25,9 @@ from pydantic_core import ErrorDetails
 from pydantic_ai import RunContext
 from pydantic_ai._history_data import render_relabeled_history_as_data
 from pydantic_ai._state_parts import drop_rewritten_state, may_hold_state
+from pydantic_ai._utils import abandon_threads_on_cancel, is_async_callable, run_in_executor
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.framing import register_tag
+from pydantic_ai.framing import neutralize_tags, register_tag
 from pydantic_ai.messages import (
     CapabilityLoadDeltaPart,
     CapabilityPart,
@@ -56,8 +59,10 @@ from pydantic_ai_harness._message_text import capability_part_text, tool_return_
 from pydantic_ai_harness.compaction._shared import HARNESS_HISTORY_NOTE, describe_harness_data
 from pydantic_ai_harness.compaction._summary import SUMMARY_PREFIX
 from pydantic_ai_harness.conversation_search._source import (
+    HistoryMatch,
     HistoryMatches,
     HistorySource,
+    HistorySourceResolver,
     SearchableHistorySource,
     delta_keys,
     inherited_count,
@@ -332,6 +337,157 @@ DEFAULT_BM25_B = 0.75
 """Mirrors `ConversationSearch.bm25_b`. If either pair diverges, a default searchable source is rejected."""
 
 
+def normalize_utc(dt: datetime) -> datetime:
+    """Return `dt` as a timezone-aware UTC datetime, treating naive values as UTC."""
+    return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+
+
+def parse_since(since: str) -> datetime | None:
+    """Parse an ISO 8601 date (`YYYY-MM-DD`) or timestamp into a UTC `datetime`, or `None` if invalid."""
+    raw = since.strip()
+    if not raw:
+        return None
+    try:
+        return normalize_utc(datetime.fromisoformat(raw))
+    except (ValueError, OverflowError):
+        return None
+
+
+def message_timestamp(message: ModelMessage, fallback: datetime | None = None) -> datetime | None:
+    """The UTC timestamp of `message`, falling back to its first timestamped part or `fallback`."""
+    raw: datetime | None = message.timestamp
+    if raw is None:
+        for part in message.parts:
+            part_ts = getattr(part, 'timestamp', None)
+            if isinstance(part_ts, datetime):
+                raw = part_ts
+                break
+    if raw is None:
+        raw = fallback
+    if raw is None:
+        return None
+    try:
+        return normalize_utc(raw)
+    except OverflowError:
+        return None
+
+
+def filter_messages_since(
+    messages: list[ModelMessage], first_index: int, since: datetime, *, fallback: datetime | None = None
+) -> list[tuple[list[ModelMessage], int]]:
+    """Keep contiguous slices of `messages` at or after `since`, preserving their starting index."""
+    slices: list[tuple[list[ModelMessage], int]] = []
+    current: list[ModelMessage] = []
+    start = first_index
+    for offset, message in enumerate(messages):
+        ts = message_timestamp(message, fallback=fallback)
+        if ts is not None and ts >= since:
+            if not current:
+                start = first_index + offset
+            current.append(message)
+        elif current:
+            slices.append((current, start))
+            current = []
+    if current:
+        slices.append((current, start))
+    return slices
+
+
+def _clipped_window(
+    section_index: int, line_index: int, length: int, context_lines: int, shown: set[tuple[int, int]]
+) -> range:
+    start = max(0, line_index - context_lines)
+    stop = min(length, line_index + context_lines + 1)
+    while start < line_index and (section_index, start) in shown:
+        start += 1
+    while stop - 1 > line_index and (section_index, stop - 1) in shown:
+        stop -= 1
+    return range(start, stop)
+
+
+def _recency_candidates(sections: list[Section]) -> list[tuple[datetime, int, int]]:
+    epoch = datetime.min.replace(tzinfo=UTC)
+    candidates: list[tuple[datetime, int, int]] = []
+    for section_index, section in enumerate(sections):
+        assert section.timestamps is not None
+        for line_index, ts in enumerate(section.timestamps):
+            candidates.append((ts or epoch, section_index, line_index))
+    candidates.sort(reverse=True)
+    return candidates
+
+
+def recent_windows(sections: list[Section], *, limit: int, context_lines: int) -> list[tuple[Section, range, int]]:
+    """Up to `limit` newest non-overlapping windows across `sections`, ordered by message timestamp descending."""
+    windows: list[tuple[Section, range, int]] = []
+    shown: set[tuple[int, int]] = set()
+    for _, section_index, line_index in _recency_candidates(sections):
+        if len(windows) == limit:
+            break
+        if (section_index, line_index) in shown:
+            continue
+        section = sections[section_index]
+        window = _clipped_window(section_index, line_index, len(section.messages), context_lines, shown)
+        shown.update((section_index, index) for index in window)
+        windows.append((section, window, line_index))
+    return windows
+
+
+def _is_source(value: object) -> bool:
+    return isinstance(value, (HistorySource, SearchableHistorySource))
+
+
+def _accepts_since(search_fn: Any) -> bool:
+    """Whether a `SearchableHistorySource.search` method explicitly declares a `since` parameter."""
+    try:
+        params = inspect.signature(search_fn).parameters
+    except (TypeError, ValueError):  # pragma: no cover
+        return False
+    since_param = params.get('since')
+    return since_param is not None and since_param.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    )
+
+
+def _exposes_since(source: HistorySource | SearchableHistorySource | HistorySourceResolver[Any]) -> bool:
+    """Whether the tool schema should advertise the optional `since` date filter."""
+    if not _is_source(source):
+        return True
+    if isinstance(source, SearchableHistorySource):
+        return _accepts_since(source.search)
+    return True
+
+
+def _match_labels(match: HistoryMatch) -> tuple[str, ...]:
+    labels: list[str] = []
+    if match.timestamp is not None:
+        try:
+            timestamp = normalize_utc(match.timestamp)
+        except OverflowError:
+            pass
+        else:
+            labels.append(f'{timestamp:%Y-%m-%d %H:%M UTC}')
+    if section := _section_label(match.run_id, match.conversation_id):
+        labels.append(section)
+    if match.title:
+        clean_title = neutralize_tags(' '.join(match.title.split())).replace('[', '(').replace(']', ')')
+        if len(clean_title) > _SHORT_EXCERPT_CHARS:
+            clean_title = clean_title[:_SHORT_EXCERPT_CHARS] + '...'
+        if clean_title:
+            labels.append(f'title: {clean_title}')
+    return tuple(labels)
+
+
+def _query_clause(query: str, since: str | None) -> str:
+    """Format the query / since description in result headers."""
+    has_query = bool(query.strip())
+    if has_query and since is not None:
+        return f"for '{_echo_query(query)}' since {since.strip()}"
+    if not has_query and since is not None:
+        return f'since {since.strip()}'
+    return f"for '{_echo_query(query)}'"
+
+
 def _section_label(run_id: str | None, conversation_id: str | None) -> str:
     named = (('run', run_id), ('conversation', conversation_id))
     return ' | '.join(f'{name}: {value}' for name, value in named if value is not None)
@@ -395,6 +551,7 @@ class Section:
     messages: list[ModelMessage]
     index_lines: list[str]
     first_index: int
+    timestamps: list[datetime | None] | None = None
 
 
 def newest_sections(loaded: list[tuple[str, list[ModelMessage], int]], limit: int) -> tuple[list[Section], int]:
@@ -420,6 +577,81 @@ def newest_sections(loaded: list[tuple[str, list[ModelMessage], int]], limit: in
             )
         )
     sections.reverse()
+    return sections, total
+
+
+def _make_dated_section(
+    label: str, messages: list[ModelMessage], first_index: int, timestamps: list[datetime | None]
+) -> Section:
+    return Section(
+        label=label,
+        messages=messages,
+        index_lines=[format_message(message) for message in messages],
+        first_index=first_index,
+        timestamps=timestamps,
+    )
+
+
+def _contiguous_sections(
+    label: str,
+    messages: list[ModelMessage],
+    first_index: int,
+    timestamps: list[datetime | None],
+    kept_offsets: set[int],
+) -> list[Section]:
+    sections: list[Section] = []
+    run_msgs: list[ModelMessage] = []
+    run_ts: list[datetime | None] = []
+    start = first_index
+    for offset, (message, ts) in enumerate(zip(messages, timestamps, strict=True)):
+        if offset in kept_offsets:
+            if not run_msgs:
+                start = first_index + offset
+            run_msgs.append(message)
+            run_ts.append(ts)
+        elif run_msgs:
+            sections.append(_make_dated_section(label, run_msgs, start, run_ts))
+            run_msgs, run_ts = [], []
+    if run_msgs:
+        sections.append(_make_dated_section(label, run_msgs, start, run_ts))
+    return sections
+
+
+def newest_dated_sections(
+    loaded: list[tuple[str, list[ModelMessage], int]],
+    limit: int,
+    *,
+    fallbacks: Sequence[datetime | None] | None = None,
+) -> tuple[list[Section], int]:
+    """Sections holding the `limit` newest messages by timestamp across `loaded`, preserving contiguous slices."""
+    epoch = datetime.min.replace(tzinfo=UTC)
+    per_entry_ts: list[list[datetime | None]] = [
+        [
+            message_timestamp(message, fallback=fallbacks[entry_idx] if fallbacks is not None else None)
+            for message in messages
+        ]
+        for entry_idx, (_, messages, _) in enumerate(loaded)
+    ]
+    ranked = [
+        (per_entry_ts[entry_idx][offset] or epoch, entry_idx, offset)
+        for entry_idx, (_, messages, _) in enumerate(loaded)
+        for offset in range(len(messages))
+    ]
+    total = len(ranked)
+    if total <= limit:
+        sections = [
+            _make_dated_section(label, messages, first_index, per_entry_ts[entry_idx])
+            for entry_idx, (label, messages, first_index) in enumerate(loaded)
+        ]
+        return sections, total
+    ranked.sort(reverse=True)
+    kept_by_entry: dict[int, set[int]] = {}
+    for _, entry_idx, offset in ranked[:limit]:
+        kept_by_entry.setdefault(entry_idx, set()).add(offset)
+    sections: list[Section] = []
+    for entry_idx, (label, messages, first_index) in enumerate(loaded):
+        if (kept_offsets := kept_by_entry.get(entry_idx)) is not None:
+            sections.extend(_contiguous_sections(label, messages, first_index, per_entry_ts[entry_idx], kept_offsets))
     return sections, total
 
 
@@ -558,12 +790,84 @@ async def without_rewritten_state(
     return {run.run_id: kept[run.run_id] for run in runs if run.run_id in histories}
 
 
+def _validate_toolset_options(
+    *, max_matches: int, context_lines: int, bm25_k1: float, bm25_b: float, max_scanned_messages: int
+) -> None:
+    if max_matches < 0:
+        raise ValueError(f'max_matches must be non-negative, got {max_matches!r}.')
+    if context_lines < 0:
+        raise ValueError(f'context_lines must be non-negative, got {context_lines!r}.')
+    # A negative k1 can zero `bm25_score`'s denominator (k1=-1, b=0, tf=1); `nan`
+    # and `inf` slip past an ordering check (`nan < 0` is false) and turn every
+    # score into `nan`, which the `score > 0` filter then drops as a non-match.
+    # The `bm25_b` range check already excludes both.
+    if not math.isfinite(bm25_k1) or bm25_k1 < 0:
+        raise ValueError(f'bm25_k1 must be a non-negative finite number, got {bm25_k1!r}.')
+    if not 0.0 <= bm25_b <= 1.0:
+        raise ValueError(f'bm25_b must be between 0.0 and 1.0, got {bm25_b!r}.')
+    if max_scanned_messages < 1:
+        raise ValueError(f'max_scanned_messages must be positive, got {max_scanned_messages!r}.')
+
+
+def _build_tool_description(*, use_searchable_desc: bool, search_when: SearchWhen, scope: SearchScope) -> str:
+    description = _SEARCHABLE_DESCRIPTION if use_searchable_desc else SEARCH_HISTORY_DESCRIPTION
+    if search_when == 'always':
+        description = description.replace(_IN_CONTEXT_BULLET, '')
+    if scope == 'conversation':
+        description += _CONVERSATION_SCOPE_NOTE
+    return description + _RESULTS_NOTE
+
+
+def _empty_corpus_message(*, conversation_id: str | None, query: str, since: str | None) -> str:
+    if since is not None:
+        return f'No matches {_query_clause(query, since)} in persisted history.'
+    if conversation_id is not None:
+        # Naming the scope keeps the "pair with `StepPersistence`" advice below from
+        # misdirecting a caller who already did: under conversation scope an empty
+        # corpus usually means the earlier runs carry a different conversation id.
+        # It reveals nothing about whether other conversations exist in the store.
+        return (
+            'No persisted history in this conversation yet. Search covers only runs '
+            "sharing this run's conversation id, which comes from an explicit "
+            '`conversation_id=` argument or is inherited from `message_history`; runs '
+            'started with neither belong to other conversations.'
+        )
+    return (
+        'No persisted conversation history to search yet. History accumulates '
+        'as runs persist their steps (pair this capability with `StepPersistence` '
+        'on a shared store).'
+    )
+
+
+def _slice_runs(
+    searched: Sequence[RunRecord],
+    added: dict[str, list[ModelMessage]],
+    inherited: dict[str, int],
+    since: datetime | None,
+) -> tuple[list[tuple[str, list[ModelMessage], int]], list[datetime | None]]:
+    loaded: list[tuple[str, list[ModelMessage], int]] = []
+    fallbacks: list[datetime | None] = []
+    for run in searched:
+        messages = added[run.run_id]
+        if not messages:
+            continue
+        label = _section_label(run.run_id, run.conversation_id)
+        if since is None:
+            loaded.append((label, messages, inherited[run.run_id]))
+            fallbacks.append(run.started_at)
+        else:
+            for kept, start in filter_messages_since(messages, inherited[run.run_id], since, fallback=run.started_at):
+                loaded.append((label, kept, start))
+                fallbacks.append(run.started_at)
+    return loaded, fallbacks
+
+
 class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
     """A single `search_conversation_history` tool over a history source."""
 
     def __init__(
         self,
-        source: HistorySource | SearchableHistorySource,
+        source: HistorySource | SearchableHistorySource | HistorySourceResolver[AgentDepsT],
         *,
         tool_id: str,
         max_matches: int,
@@ -577,24 +881,23 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
         super().__init__(id=tool_id)
         check_scope(scope)
         check_search_when(search_when)
-        if max_matches < 0:
-            raise ValueError(f'max_matches must be non-negative, got {max_matches!r}.')
-        if context_lines < 0:
-            raise ValueError(f'context_lines must be non-negative, got {context_lines!r}.')
-        # A negative k1 can zero `bm25_score`'s denominator (k1=-1, b=0, tf=1); `nan`
-        # and `inf` slip past an ordering check (`nan < 0` is false) and turn every
-        # score into `nan`, which the `score > 0` filter then drops as a non-match.
-        # The `bm25_b` range check already excludes both.
-        if not math.isfinite(bm25_k1) or bm25_k1 < 0:
-            raise ValueError(f'bm25_k1 must be a non-negative finite number, got {bm25_k1!r}.')
-        if not 0.0 <= bm25_b <= 1.0:
-            raise ValueError(f'bm25_b must be between 0.0 and 1.0, got {bm25_b!r}.')
-        if max_scanned_messages < 1:
-            raise ValueError(f'max_scanned_messages must be positive, got {max_scanned_messages!r}.')
-        searchable = isinstance(source, SearchableHistorySource)
+        _validate_toolset_options(
+            max_matches=max_matches,
+            context_lines=context_lines,
+            bm25_k1=bm25_k1,
+            bm25_b=bm25_b,
+            max_scanned_messages=max_scanned_messages,
+        )
+        static_source = _is_source(source)
+        if not static_source and not callable(source):
+            raise TypeError(
+                '`source` must be a `HistorySource`, a `SearchableHistorySource`, or a callable resolver, '
+                f'got {type(source).__name__}.'
+            )
+        searchable = static_source and isinstance(source, SearchableHistorySource)
         if searchable:
             _reject_scan_options(max_scanned_messages=max_scanned_messages, bm25_k1=bm25_k1, bm25_b=bm25_b)
-        self._source = source
+        self._source: HistorySource | SearchableHistorySource | HistorySourceResolver[AgentDepsT] = source
         self._max_scanned_messages = max_scanned_messages
         # One warning per instance, so a retrying model does not repeat it on every call. A
         # `ConversationSearch` hands its own flag in here and reads it back, since it builds a
@@ -604,14 +907,17 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
         self._context_lines = context_lines
         self._params = Bm25Params(k1=bm25_k1, b=bm25_b)
         self._scope: SearchScope = scope
-        description = _SEARCHABLE_DESCRIPTION if searchable else SEARCH_HISTORY_DESCRIPTION
-        if search_when == 'always':
-            description = description.replace(_IN_CONTEXT_BULLET, '')
-        if scope == 'conversation':
-            description += _CONVERSATION_SCOPE_NOTE
-        description += _RESULTS_NOTE
+        use_searchable_desc = searchable or not static_source
+        description = _build_tool_description(
+            use_searchable_desc=use_searchable_desc, search_when=search_when, scope=scope
+        )
+        exposes_since = _exposes_since(source) and _accepts_since(self.search_conversation_history)
+        if use_searchable_desc:
+            tool_fn = self._search_dated_source_tool if exposes_since else self._search_source_tool
+        else:
+            tool_fn = self.search_conversation_history
         self.add_function(
-            self._search_source_tool if searchable else self.search_conversation_history,
+            tool_fn,
             name='search_conversation_history',
             description=description,
         )
@@ -619,8 +925,9 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
     async def search_conversation_history(
         self,
         ctx: RunContext[AgentDepsT],
-        query: str,
+        query: str = '',
         run_id: str | None = None,
+        since: str | None = None,
     ) -> str:
         """Search persisted conversation history using BM25 ranking.
 
@@ -628,12 +935,16 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
             ctx: The active run context.
             query: Text to search for. Multi-word queries search each word
                 independently -- rare terms score higher than common ones.
-                At most 1,000 characters and 32 unique terms.
+                At most 1,000 characters and 32 unique terms. May be omitted
+                when `since` is set to list the newest entries from that date on.
             run_id: Search only this run's history. Use it to resolve a run
                 another tool or a compaction receipt referenced.
+            since: ISO 8601 date (`YYYY-MM-DD`, UTC) or timestamp; return only
+                entries from this time onward.
         """
-        check_query(query)
-        return await self._search(ctx, query, run_id)
+        if query:
+            check_query(query)
+        return await self._search(ctx, query, run_id, since)
 
     async def _search_source_tool(self, ctx: RunContext[AgentDepsT], query: str, run_id: str | None = None) -> str:
         """Search persisted conversation history.
@@ -647,19 +958,63 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
         # The parameter descriptions the model sees come from this docstring, so they promise no ranking method.
         return await self.search_conversation_history(ctx, query, run_id)
 
-    async def _search(self, ctx: RunContext[AgentDepsT], query: str, run_id: str | None) -> str:
+    async def _search_dated_source_tool(
+        self,
+        ctx: RunContext[AgentDepsT],
+        query: str = '',
+        run_id: str | None = None,
+        since: str | None = None,
+    ) -> str:
+        """Search persisted conversation history.
+
+        Args:
+            ctx: The active run context.
+            query: Text to search for. At most 1,000 characters and 32 unique terms.
+                May be omitted when `since` is set to list the newest entries from that date on.
+            run_id: Search only this run's history. Use it to resolve a run
+                another tool or a compaction receipt referenced.
+            since: ISO 8601 date (`YYYY-MM-DD`, UTC) or timestamp; return only
+                entries from this time onward.
+        """
+        if since is None:
+            return await self.search_conversation_history(ctx, query, run_id)
+        return await self.search_conversation_history(ctx, query, run_id, since=since)
+
+    async def _resolve_source(self, ctx: RunContext[AgentDepsT]) -> HistorySource | SearchableHistorySource:
+        source = self._source
+        if isinstance(source, (HistorySource, SearchableHistorySource)):
+            return source
+        raw: object = source(ctx) if is_async_callable(source) else await run_in_executor(source, ctx)
+        resolved: object = await raw if inspect.isawaitable(raw) else raw
+        if not isinstance(resolved, (HistorySource, SearchableHistorySource)):
+            raise UserError(
+                '`source` resolver must return a `HistorySource` or `SearchableHistorySource`, '
+                f'got {type(resolved).__name__}.'
+            )
+        if isinstance(resolved, SearchableHistorySource):
+            _reject_scan_options(
+                max_scanned_messages=self._max_scanned_messages,
+                bm25_k1=self._params.k1,
+                bm25_b=self._params.b,
+            )
+        return resolved
+
+    async def _search(
+        self, ctx: RunContext[AgentDepsT], query: str, run_id: str | None, since: str | None = None
+    ) -> str:
         # The deadline lives here, in the method `ConversationSearch` replaces with its durable `search`
         # operation, so it runs inside that operation and the engine journals the stopped result. Around the
         # operation, on an engine that runs tools in workflow code, it would cancel the operation instead.
-        with anyio.move_on_after(SEARCH_DEADLINE_SECONDS):
-            return await self._search_within_deadline(ctx, query, run_id)
+        resolved_searchable = isinstance(self._source, SearchableHistorySource)
+        with anyio.move_on_after(SEARCH_DEADLINE_SECONDS), abandon_threads_on_cancel():
+            return await self._search_within_deadline(ctx, query, run_id, since)
         # Not an error: the model gets a result it can act on, and the next turn is unaffected.
         stopped = (
             f'The search stopped after {SEARCH_DEADLINE_SECONDS:g} seconds without finishing, so this is not '
             'evidence that nothing matches.'
         )
-        if isinstance(self._source, SearchableHistorySource):
-            # The time went to the source's own search, not to rebuilding the corpus.
+        if resolved_searchable or not _is_source(self._source):
+            # The time went to the source's own search or resolver, not to rebuilding the corpus.
             return f'{stopped} The history search did not answer in time.'
         if run_id is not None:
             return f"{stopped} This run's history is too large to search in full."
@@ -667,59 +1022,80 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
             f"{stopped} The history in scope is too large to search in full; pass `run_id` to search one run's history."
         )
 
-    async def _search_within_deadline(self, ctx: RunContext[AgentDepsT], query: str, run_id: str | None) -> str:
-        conversation_id: str | None = None
-        if self._scope == 'conversation':
-            # Fail closed. Filtering on `conversation_id is None` would match every
-            # unlabelled run in the store, which is the exposure the scope exists to
-            # prevent, so an unlabelled run searches nothing rather than everything.
-            if ctx.conversation_id is None:
-                return (
-                    'Conversation-scoped search needs a conversation id, and this run has none. '
-                    'Pass `conversation_id=` to `Agent.run(...)` so the search can tell this '
-                    "conversation's history from other conversations in the same store."
-                )
-            conversation_id = ctx.conversation_id
+    async def _search_within_deadline(
+        self, ctx: RunContext[AgentDepsT], query: str, run_id: str | None, since: str | None = None
+    ) -> str:
+        since_dt: datetime | None = None
+        if since is not None:
+            since_dt = parse_since(since)
+            if since_dt is None:
+                return f'{since!r} is not a valid date: pass an ISO date (YYYY-MM-DD) or timestamp.'
+            if not query.strip():
+                query = ''
+        elif not query.strip() and _exposes_since(self._source):
+            return 'Give a `query`, a `since` date, or both.'
 
-        source = self._source
+        conversation_id = self._resolve_conversation_id(ctx)
+        if self._scope == 'conversation' and conversation_id is None:
+            return (
+                'Conversation-scoped search needs a conversation id, and this run has none. '
+                'Pass `conversation_id=` to `Agent.run(...)` so the search can tell this '
+                "conversation's history from other conversations in the same store."
+            )
+
+        source = await self._resolve_source(ctx)
         if isinstance(source, SearchableHistorySource):
-            return await self._search_source(source, query, run_id, conversation_id)
+            return await self._search_source(source, query, run_id, conversation_id, since=since, since_dt=since_dt)
 
-        sections, total_messages = await self._load_sections(source, run_id, conversation_id)
+        sections, total_messages = await self._load_sections(source, run_id, conversation_id, since=since_dt)
         if run_id is not None and not sections:
+            if since is not None:
+                return f'No matches {_query_clause(query, since)} in persisted history.'
             # Same answer whether the run is absent or out of scope: a distinct
             # message would tell the model which run ids exist in other conversations.
             return f"No persisted history for run '{run_id}'."
         if total_messages == 0:
-            if conversation_id is not None:
-                # Naming the scope keeps the "pair with `StepPersistence`" advice below from
-                # misdirecting a caller who already did: under conversation scope an empty
-                # corpus usually means the earlier runs carry a different conversation id.
-                # It reveals nothing about whether other conversations exist in the store.
-                return (
-                    'No persisted history in this conversation yet. Search covers only runs '
-                    "sharing this run's conversation id, which comes from an explicit "
-                    '`conversation_id=` argument or is inherited from `message_history`; runs '
-                    'started with neither belong to other conversations.'
-                )
-            return (
-                'No persisted conversation history to search yet. History accumulates '
-                'as runs persist their steps (pair this capability with `StepPersistence` '
-                'on a shared store).'
-            )
+            return _empty_corpus_message(conversation_id=conversation_id, query=query, since=since)
 
-        return self._render_matches(query, sections, total_messages)
+        return self._render_matches(query, sections, total_messages, since=since)
+
+    def _resolve_conversation_id(self, ctx: RunContext[AgentDepsT]) -> str | None:
+        # Fail closed. Filtering on `conversation_id is None` would match every
+        # unlabelled run in the store, which is the exposure the scope exists to
+        # prevent, so an unlabelled run searches nothing rather than everything.
+        return ctx.conversation_id if self._scope == 'conversation' else None
 
     async def _search_source(
-        self, source: SearchableHistorySource, query: str, run_id: str | None, conversation_id: str | None
+        self,
+        source: SearchableHistorySource,
+        query: str,
+        run_id: str | None,
+        conversation_id: str | None,
+        *,
+        since: str | None = None,
+        since_dt: datetime | None = None,
     ) -> str:
-        matches = await source.search(
-            query,
-            conversation_id=conversation_id,
-            run_id=run_id,
-            limit=self._max_matches,
-            context_lines=self._context_lines,
-        )
+        matches: Sequence[HistoryMatch]
+        if since_dt is not None:
+            if not _accepts_since(source.search):
+                return 'This history source does not support filtering by `since`; search with `query` without `since`.'
+            search_fn: Any = source.search
+            matches = await search_fn(
+                query,
+                conversation_id=conversation_id,
+                run_id=run_id,
+                limit=self._max_matches,
+                context_lines=self._context_lines,
+                since=since_dt,
+            )
+        else:
+            matches = await source.search(
+                query,
+                conversation_id=conversation_id,
+                run_id=run_id,
+                limit=self._max_matches,
+                context_lines=self._context_lines,
+            )
         cut: str | None = None
         if isinstance(matches, HistoryMatches) and (
             matches.total_messages is None or matches.searched_messages < matches.total_messages
@@ -732,19 +1108,17 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
             if (conversation_id is None or match.conversation_id == conversation_id)
             and (run_id is None or match.run_id is None or match.run_id == run_id)
         ][: self._max_matches]
-        echoed = _echo_query(query)
+        clause = _query_clause(query, since)
         if not matches:
-            return f"No matches for '{echoed}' in {cut or 'persisted history'}."
+            return f'No matches {clause} in {cut or "persisted history"}.'
         terms = frozenset(tokenize(query))
         results = [
-            _excerpt_header(
-                _section_label(match.run_id, match.conversation_id), first=match.first_index, count=len(match.messages)
-            )
+            _excerpt_header(*_match_labels(match), first=match.first_index, count=len(match.messages))
             + _render_excerpt(match.messages, terms)
             for match in matches
         ]
         where = '' if cut is None else f' in {cut}'
-        return f"Found {len(results)} match(es) for '{echoed}'{where}:\n\n" + '\n\n---\n\n'.join(results)
+        return f'Found {len(results)} match(es) {clause}{where}:\n\n' + '\n\n---\n\n'.join(results)
 
     def _describe_searched_scope(self, total_messages: int, scanned_messages: int) -> str:
         """Describe the scored corpus, warning once per toolset when the scan limit cut it."""
@@ -767,16 +1141,29 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
             )
         return searched
 
-    def _render_matches(self, query: str, sections: list[Section], total_messages: int) -> str:
+    def _render_matches(
+        self, query: str, sections: list[Section], total_messages: int, *, since: str | None = None
+    ) -> str:
+        clause = _query_clause(query, since)
+        searched = self._describe_searched_scope(total_messages, sum(len(section.index_lines) for section in sections))
+        if not query.strip() and since is not None:
+            recent = recent_windows(sections, limit=self._max_matches, context_lines=self._context_lines)
+            if not recent:
+                return f'No matches {clause} in {searched}.'
+            results = [
+                _excerpt_header(section.label, first=section.first_index + window.start, count=len(window))
+                + _render_excerpt([section.messages[index] for index in window], frozenset())
+                for section, window, _ in recent
+            ]
+            return f'Found {len(results)} match(es) {clause} in {searched}:\n\n' + '\n\n---\n\n'.join(results)
+
         # Rank on the untruncated index text so terms past the excerpt's cut stay
         # findable, then show excerpts cut around the query terms.
         matched, windows = rank_windows(
             query, sections, self._params, limit=self._max_matches, context_lines=self._context_lines
         )
-        echoed = _echo_query(query)
-        searched = self._describe_searched_scope(total_messages, sum(len(section.index_lines) for section in sections))
         if not matched:
-            return f"No matches for '{echoed}' in {searched}."
+            return f'No matches {clause} in {searched}.'
 
         terms = frozenset(tokenize(query))
         results = [
@@ -787,11 +1174,16 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
             for section, window, _, score in windows
         ]
 
-        header = f"Found {len(results)} match(es) for '{echoed}' in {searched}:\n\n"
+        header = f'Found {len(results)} match(es) {clause} in {searched}:\n\n'
         return header + '\n\n---\n\n'.join(results)
 
     async def _load_sections(
-        self, source: HistorySource, run_id: str | None, conversation_id: str | None
+        self,
+        source: HistorySource,
+        run_id: str | None,
+        conversation_id: str | None,
+        *,
+        since: datetime | None = None,
     ) -> tuple[list[Section], int]:
         """The sections to score, newest `max_scanned_messages` only, and how many messages are in scope in total."""
         runs = await source.list_runs()
@@ -810,9 +1202,7 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
             inherited[run.run_id] = inherited_count(keys, seen)
             added[run.run_id] = messages[inherited[run.run_id] :]
         added = await without_rewritten_state(source, runs, added)
-        loaded = [
-            (_section_label(run.run_id, run.conversation_id), added[run.run_id], inherited[run.run_id])
-            for run in searched
-            if added[run.run_id]
-        ]
-        return newest_sections(loaded, self._max_scanned_messages)
+        loaded, fallbacks = _slice_runs(searched, added, inherited, since)
+        if since is None:
+            return newest_sections(loaded, self._max_scanned_messages)
+        return newest_dated_sections(loaded, self._max_scanned_messages, fallbacks=fallbacks)

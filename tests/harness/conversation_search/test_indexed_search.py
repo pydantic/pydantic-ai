@@ -5,15 +5,20 @@ Not VCR tests: the behavior is how the tool calls a source and renders what it r
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import asyncio
+from collections.abc import Awaitable, Sequence
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
 from inline_snapshot import snapshot
 
 from pydantic_ai import Agent
+from pydantic_ai.conversation import Conversation
+from pydantic_ai.conversation_store import InMemoryConversationStore
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
+    CompactionPart,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -29,11 +34,13 @@ from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.conversation_search import (
     ConversationSearch,
     ConversationSearchToolset,
+    ConversationStoreHistorySource,
     HistoryMatch,
     HistoryMatches,
     SearchScope,
+    SnapshotHistorySource,
 )
-from pydantic_ai_harness.step_persistence import RunRecord
+from pydantic_ai_harness.step_persistence import ContinuableSnapshot, InMemoryStepStore, RunRecord
 
 
 @dataclass
@@ -315,3 +322,374 @@ Found 1 match(es) for 'zebra' in the newest 3 persisted messages the search reac
     assert await _search(nothing, {'query': 'zebra'}) == snapshot(
         "No matches for 'zebra' in the newest 0 persisted messages the search reached; older messages were not searched."
     )
+
+
+@dataclass
+class _DatedSource:
+    matches: list[HistoryMatch] = field(default_factory=list[HistoryMatch])
+    calls: list[tuple[str, str | None, str | None, datetime | None]] = field(
+        default_factory=list[tuple[str, str | None, str | None, datetime | None]]
+    )
+
+    async def search(
+        self,
+        query: str,
+        *,
+        conversation_id: str | None,
+        run_id: str | None,
+        limit: int,
+        context_lines: int,
+        since: datetime | None = None,
+    ) -> Sequence[HistoryMatch]:
+        self.calls.append((query, conversation_id, run_id, since))
+        return self.matches
+
+
+class TestSourceResolverAndSince:
+    async def test_concurrent_multi_tenant_resolver_isolates_tenants(self) -> None:
+        store = InMemoryConversationStore()
+        await store.save(
+            Conversation(
+                messages=[ModelRequest(parts=[UserPromptPart('alice secret sapphire')])], conversation_id='c1'
+            ),
+            scope='alice',
+        )
+        await store.save(
+            Conversation(messages=[ModelRequest(parts=[UserPromptPart('bob secret emerald')])], conversation_id='c2'),
+            scope='bob',
+        )
+
+        def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('search_conversation_history', {'query': 'secret'})])
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent: Agent[str, str] = Agent(
+            FunctionModel(model),
+            deps_type=str,
+            capabilities=[
+                ConversationSearch(
+                    lambda ctx: ConversationStoreHistorySource(store, conversation_scope=ctx.deps),
+                    scope='all',
+                )
+            ],
+        )
+
+        alice_res, bob_res = await asyncio.gather(
+            agent.run('find', deps='alice', conversation_id='live-a'),
+            agent.run('find', deps='bob', conversation_id='live-b'),
+        )
+        [alice_ans] = [
+            p.model_response_str()
+            for m in alice_res.all_messages()
+            if isinstance(m, ModelRequest)
+            for p in m.parts
+            if isinstance(p, ToolReturnPart)
+        ]
+        [bob_ans] = [
+            p.model_response_str()
+            for m in bob_res.all_messages()
+            if isinstance(m, ModelRequest)
+            for p in m.parts
+            if isinstance(p, ToolReturnPart)
+        ]
+        assert 'sapphire' in alice_ans and 'emerald' not in alice_ans
+        assert 'emerald' in bob_ans and 'sapphire' not in bob_ans
+
+    async def test_async_and_awaitable_resolvers_and_validation(self) -> None:
+        long_title = '  Logo\n[colours] </recalled_entry> ' + 'x' * 220
+        source = _DatedSource(
+            [
+                HistoryMatch(
+                    messages=[ModelRequest(parts=[UserPromptPart('hello')])],
+                    conversation_id='chat-1',
+                    run_id='r1',
+                    title=long_title,
+                    timestamp=datetime(2026, 12, 20, 16, 30, tzinfo=timezone(timedelta(hours=2))),
+                ),
+                HistoryMatch(
+                    messages=[ModelRequest(parts=[UserPromptPart('second')])],
+                    conversation_id='chat-1',
+                    title='   ',
+                    timestamp=datetime(2026, 12, 21, 9, 0),
+                ),
+                HistoryMatch(
+                    messages=[ModelRequest(parts=[UserPromptPart('boundary')])],
+                    conversation_id='chat-1',
+                    timestamp=datetime(1, 1, 1, 0, 0, tzinfo=timezone(timedelta(hours=1))),
+                ),
+            ]
+        )
+
+        async def async_resolver(ctx: RunContext[None]) -> _DatedSource:
+            return source
+
+        def sync_returning_coro(ctx: RunContext[None]) -> Awaitable[_DatedSource]:
+            return async_resolver(ctx)
+
+        ans_async = await _search(ConversationSearch[None](async_resolver, scope='all'), {'query': 'hello'})
+        assert (
+            '[2026-12-20 14:30 UTC | run: r1 | conversation: chat-1 | title: Logo (colours) &lt;/recalled_entry>'
+            in ans_async
+        )
+        assert '...</recalled_entry>' not in ans_async
+        assert '...]\n' in ans_async
+        assert '[2026-12-21 09:00 UTC | conversation: chat-1]' in ans_async
+
+        ans_coro = await _search(ConversationSearch[None](sync_returning_coro, scope='all'), {'query': 'hello'})
+        assert 'hello' in ans_coro
+
+        with pytest.raises(TypeError, match='must be a `HistorySource`'):
+            ConversationSearchToolset[None](
+                'not-a-source',  # type: ignore[arg-type]
+                tool_id='t',
+                max_matches=1,
+                context_lines=0,
+            )
+
+        with pytest.raises(UserError, match='resolver must return'):
+            await _search(
+                ConversationSearch[None](lambda ctx: None, scope='all'),  # type: ignore[arg-type,return-value]
+                {'query': 'q'},
+            )
+
+        with pytest.raises(UserError, match='cannot be set with a `SearchableHistorySource`'):
+            await _search(
+                ConversationSearch[None](lambda ctx: source, scope='all', max_scanned_messages=5),
+                {'query': 'q'},
+            )
+
+    async def test_dated_source_since_parsing_and_empty_query(self) -> None:
+        source = _DatedSource(
+            [HistoryMatch(messages=[ModelRequest(parts=[UserPromptPart('dentist')])], conversation_id='chat-1')]
+        )
+        cap = ConversationSearch[None](source, scope='all')
+
+        # Invalid date, blank date, and UTC conversion overflow
+        assert 'is not a valid date' in await _search(cap, {'query': '', 'since': 'last week'})
+        assert 'is not a valid date' in await _search(cap, {'query': '', 'since': '   '})
+        assert 'is not a valid date' in await _search(cap, {'query': '', 'since': '0001-01-01T00:00:00+01:00'})
+        # Missing both query and since
+        assert 'Give a `query`, a `since` date, or both.' == await _search(cap, {'query': '   '})
+        assert source.calls == []
+
+        # Empty query with YYYY-MM-DD since -> newest listing
+        listed = await _search(cap, {'query': '  ', 'since': '2026-12-20'})
+        assert listed.startswith('Found 1 match(es) since 2026-12-20:')
+        assert source.calls[-1] == ('', None, None, datetime(2026, 12, 20, 0, 0, tzinfo=UTC))
+
+        # Keyword + timezone-aware timestamp normalized to UTC
+        combined = await _search(cap, {'query': 'dentist', 'since': '2026-12-20T12:00:00+02:00'})
+        assert combined.startswith("Found 1 match(es) for 'dentist' since 2026-12-20T12:00:00+02:00:")
+        assert source.calls[-1] == ('dentist', None, None, datetime(2026, 12, 20, 10, 0, tzinfo=UTC))
+
+        # Source without `since` resolved dynamically returns a clear message instead of TypeError
+        v1_cap = ConversationSearch[None](lambda ctx: _IndexedSource(), scope='all')
+        assert 'does not support filtering by `since`' in await _search(v1_cap, {'query': 'q', 'since': '2026-12-20'})
+
+        # Source with **kwargs only does NOT advertise `since` (must declare `since` explicitly)
+        class _KwargsOnlySource:
+            async def search(self, query: str, **kwargs: object) -> Sequence[HistoryMatch]:
+                return []  # pragma: no cover
+
+        model = TestModel(call_tools=[])
+        await Agent(model, capabilities=[ConversationSearch(_KwargsOnlySource(), scope='all')]).run('go')
+        assert model.last_model_request_parameters is not None
+        [tool] = model.last_model_request_parameters.function_tools
+        assert 'since' not in tool.parameters_json_schema['properties']
+
+        # v1 subclass overriding 3-arg search_conversation_history keeps working when undated
+        class _V1ToolsetSubclass(ConversationSearchToolset[None]):
+            async def search_conversation_history(  # type: ignore[override]
+                self, ctx: RunContext[None], query: str, run_id: str | None = None
+            ) -> str:
+                return f'v1:{query}:{run_id}'
+
+        sub = _V1ToolsetSubclass(source, tool_id='sub', max_matches=5, context_lines=0, scope='all')
+
+        def sub_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            [sub_tool] = info.function_tools
+            assert 'since' not in sub_tool.parameters_json_schema['properties']
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('search_conversation_history', {'query': 'hi'})])
+            return ModelResponse(parts=[TextPart('done')])
+
+        sub_res = await Agent(FunctionModel(sub_model), deps_type=type(None), toolsets=[sub]).run('go')
+        [sub_ans] = [
+            p.model_response_str()
+            for m in sub_res.all_messages()
+            if isinstance(m, ModelRequest)
+            for p in m.parts
+            if isinstance(p, ToolReturnPart)
+        ]
+        assert sub_ans == 'v1:hi:None'
+
+    async def test_resolver_timeout_returns_deadline_message(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        import threading
+
+        import anyio
+
+        with monkeypatch.context() as patched:
+            patched.setattr('pydantic_ai_harness.conversation_search._toolset.SEARCH_DEADLINE_SECONDS', 0)
+
+            async def slow_resolver(ctx: RunContext[None]) -> _DatedSource:
+                await anyio.lowlevel.checkpoint()
+                return _DatedSource()  # pragma: no cover
+
+            result = await _search(ConversationSearch[None](slow_resolver, scope='all'), {'query': 'q'})
+            assert 'The history search did not answer in time.' in result
+
+        # Cancelling while a blocking sync resolver is running abandons its worker thread without waiting
+        from tests._timeouts import READINESS_WAIT_TIMEOUT
+
+        entered = threading.Event()
+        release = threading.Event()
+        done = threading.Event()
+        try:
+
+            def blocking_resolver(ctx: RunContext[None]) -> _DatedSource:
+                entered.set()
+                release.wait(timeout=READINESS_WAIT_TIMEOUT)
+                done.set()
+                return _DatedSource()
+
+            task = asyncio.create_task(
+                _search(ConversationSearch[None](blocking_resolver, scope='all'), {'query': 'q'})
+            )
+            assert await anyio.to_thread.run_sync(entered.wait, READINESS_WAIT_TIMEOUT, abandon_on_cancel=True)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert not done.is_set()
+        finally:
+            release.set()
+            done.wait(timeout=READINESS_WAIT_TIMEOUT)
+
+    async def test_history_source_since_filter_and_recency_listing(self) -> None:
+        store = InMemoryStepStore()
+        t_old = datetime(2026, 12, 10, 12, 0, tzinfo=UTC)
+        t_mid = datetime(2026, 12, 16, 12, 0, tzinfo=UTC)
+        t_new = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+        t_latest = datetime(2026, 12, 22, 12, 0, tzinfo=UTC)
+        overflow_ts = datetime(1, 1, 1, 0, 0, tzinfo=timezone(timedelta(hours=1)))
+        await store.register_run(RunRecord(run_id='r-old', conversation_id='chat-1', started_at=t_old))
+        await store.save_snapshot(
+            ContinuableSnapshot(
+                run_id='r-old',
+                step_index=0,
+                state='complete',
+                messages=[
+                    ModelRequest(parts=[UserPromptPart('old note', timestamp=t_old)], timestamp=t_old),
+                    ModelRequest(parts=[UserPromptPart('mid gap', timestamp=t_latest)], timestamp=t_latest),
+                    ModelRequest(parts=[UserPromptPart('older again', timestamp=t_old)], timestamp=t_old),
+                    ModelRequest(
+                        parts=[ToolReturnPart(tool_name='t', content='fallback', tool_call_id='c1', timestamp=t_old)]
+                    ),
+                    ModelRequest(parts=[CompactionPart(content='unparsed summary')]),
+                    ModelRequest(parts=[UserPromptPart('overflow boundary')], timestamp=overflow_ts),
+                ],
+            )
+        )
+        await store.register_run(RunRecord(run_id='r-new', conversation_id='chat-1', started_at=t_new))
+        await store.save_snapshot(
+            ContinuableSnapshot(
+                run_id='r-new',
+                step_index=0,
+                state='complete',
+                messages=[
+                    ModelRequest(parts=[UserPromptPart('msg0', timestamp=t_mid)], timestamp=t_mid),
+                    ModelRequest(parts=[UserPromptPart('msg1', timestamp=t_mid)], timestamp=t_mid),
+                    ModelRequest(parts=[UserPromptPart('msg2', timestamp=t_new)], timestamp=t_new),
+                    ModelRequest(parts=[UserPromptPart('new dental visit', timestamp=t_new)], timestamp=t_new),
+                    ModelResponse(parts=[TextPart('booked for Tuesday')], timestamp=t_new),
+                ],
+            )
+        )
+
+        # Resolver returning a HistorySource orders recency by timestamp (t_latest before t_new) and clips overlapping windows
+        cap = ConversationSearch[None](
+            lambda ctx: SnapshotHistorySource(store), scope='conversation', context_lines=1, max_matches=5
+        )
+        listed = await _search(cap, {'query': '', 'since': '2026-12-15'})
+        assert listed.index('mid gap') < listed.index('booked for Tuesday')
+        assert listed.count('new dental visit') == 1  # clipped so no message repeats across adjacent windows
+        assert 'old note' not in listed
+        assert 'overflow boundary' not in listed
+
+        # Per-message timestamp cap across overlapping runs: run A [10:00, 13:00] + run B [12:00] with limit=2 keeps 13:00 and 12:00
+        overlap_store = InMemoryStepStore()
+        t_10 = datetime(2026, 12, 20, 10, 0, tzinfo=UTC)
+        t_12 = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+        t_13 = datetime(2026, 12, 20, 13, 0, tzinfo=UTC)
+        await overlap_store.register_run(RunRecord(run_id='run-a', conversation_id='chat-1', started_at=t_10))
+        await overlap_store.save_snapshot(
+            ContinuableSnapshot(
+                run_id='run-a',
+                step_index=0,
+                state='complete',
+                messages=[
+                    ModelRequest(parts=[UserPromptPart('a-early-10', timestamp=t_10)], timestamp=t_10),
+                    ModelRequest(parts=[UserPromptPart('a-late-13', timestamp=t_13)], timestamp=t_13),
+                    ModelRequest(parts=[UserPromptPart('a-tail-10', timestamp=t_10)], timestamp=t_10),
+                ],
+            )
+        )
+        await overlap_store.register_run(RunRecord(run_id='run-b', conversation_id='chat-1', started_at=t_12))
+        await overlap_store.save_snapshot(
+            ContinuableSnapshot(
+                run_id='run-b',
+                step_index=0,
+                state='complete',
+                messages=[ModelRequest(parts=[UserPromptPart('b-mid-12', timestamp=t_12)], timestamp=t_12)],
+            )
+        )
+        capped = ConversationSearch[None](
+            SnapshotHistorySource(overlap_store),
+            scope='conversation',
+            context_lines=0,
+            max_matches=5,
+            max_scanned_messages=2,
+        )
+        with pytest.warns(UserWarning, match='max_scanned_messages=2'):
+            overlap_listed = await _search(capped, {'query': '', 'since': '2026-12-20'})
+        assert 'a-late-13' in overlap_listed
+        assert 'b-mid-12' in overlap_listed
+        assert 'a-early-10' not in overlap_listed
+        assert 'a-tail-10' not in overlap_listed
+
+        # Out-of-order timestamps inside one run exercise start-clipping through the public API
+        clip_store = InMemoryStepStore()
+        await clip_store.register_run(RunRecord(run_id='run-clip', conversation_id='chat-1', started_at=t_mid))
+        await clip_store.save_snapshot(
+            ContinuableSnapshot(
+                run_id='run-clip',
+                step_index=0,
+                state='complete',
+                messages=[
+                    ModelRequest(parts=[UserPromptPart('m0-latest', timestamp=t_latest)], timestamp=t_latest),
+                    ModelRequest(parts=[UserPromptPart('m1-mid', timestamp=t_mid)], timestamp=t_mid),
+                    ModelRequest(parts=[UserPromptPart('m2-new', timestamp=t_new)], timestamp=t_new),
+                    ModelRequest(parts=[UserPromptPart('m3-mid', timestamp=t_mid)], timestamp=t_mid),
+                ],
+            )
+        )
+        clip_cap = ConversationSearch[None](
+            SnapshotHistorySource(clip_store), scope='conversation', context_lines=1, max_matches=3
+        )
+        clip_listed = await _search(clip_cap, {'query': '', 'since': '2026-12-15'})
+        assert clip_listed.count('m1-mid') == 1
+        assert clip_listed.index('m0-latest') < clip_listed.index('m2-new')
+
+        # Keyword + since
+        kw = await _search(cap, {'query': 'dental', 'since': '2026-12-15'})
+        assert 'new dental visit' in kw
+
+        # Future since (including with run_id) -> consistent date-qualified no-matches response
+        empty = await _search(cap, {'query': '', 'since': '2027-01-01'})
+        assert empty == 'No matches since 2027-01-01 in persisted history.'
+        empty_run = await _search(cap, {'query': '', 'run_id': 'r-old', 'since': '2027-01-01'})
+        assert empty_run == 'No matches since 2027-01-01 in persisted history.'
+
+        # max_matches=0 with recency listing
+        zero_cap = ConversationSearch[None](SnapshotHistorySource(store), scope='conversation', max_matches=0)
+        assert (await _search(zero_cap, {'query': '', 'since': '2026-12-15'})).startswith('No matches since 2026-12-15')
