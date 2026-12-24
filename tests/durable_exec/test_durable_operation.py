@@ -1726,16 +1726,14 @@ async def test_runtime_function_toolset_opted_out_with_durable_false_is_allowed(
         await run(False, None, sync_tool)
 
 
-@pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio')
 async def test_mcp_tool_config_dispatches_durable_and_inline_calls(monkeypatch: pytest.MonkeyPatch) -> None:
     pytest.importorskip('mcp')
-    from fastmcp.client.transports import StdioTransport
+    from fastmcp.client.transports import FastMCPTransport
 
     from pydantic_ai.mcp import MCPToolset
+    from tests.mcp_server import mcp as test_mcp_server
 
-    mcp_toolset = MCPToolset(
-        StdioTransport(command='python', args=['-m', 'tests.mcp_server']), id='mcp', init_timeout=READINESS_WAIT_TIMEOUT
-    )
+    mcp_toolset = MCPToolset(FastMCPTransport(test_mcp_server), id='mcp', init_timeout=READINESS_WAIT_TIMEOUT)
     tool = ToolsetTool(
         toolset=mcp_toolset,
         tool_def=ToolDefinition(name='configured'),
@@ -1772,9 +1770,10 @@ async def test_mcp_tool_config_dispatches_durable_and_inline_calls(monkeypatch: 
 
 async def test_discovery_can_run_inline_for_engine_without_journaling(monkeypatch: pytest.MonkeyPatch) -> None:
     pytest.importorskip('mcp')
-    from fastmcp.client.transports import StdioTransport
+    from fastmcp.client.transports import FastMCPTransport
 
     from pydantic_ai.mcp import MCPToolset
+    from tests.mcp_server import mcp as test_mcp_server
 
     class InlineDiscoveryDurability(JournalDurability):
         engine_spec = replace(JournalDurability.engine_spec, journal_discovery=False)
@@ -1795,9 +1794,7 @@ async def test_discovery_can_run_inline_for_engine_without_journaling(monkeypatc
     assert await dynamic.get_tools(ctx) == {}
     assert dynamic_calls == 1
 
-    mcp_toolset = MCPToolset(
-        StdioTransport(command='python', args=['-m', 'tests.mcp_server']), id='mcp', include_instructions=True
-    )
+    mcp_toolset = MCPToolset(FastMCPTransport(test_mcp_server), id='mcp', include_instructions=True)
     get_tools = AsyncMock(return_value={})
     get_instructions = AsyncMock(return_value='instructions')
     monkeypatch.setattr(mcp_toolset, 'get_tools', get_tools)
@@ -1813,9 +1810,10 @@ async def test_discovery_can_run_inline_for_engine_without_journaling(monkeypatc
 
 def _synthetic_toolsets() -> tuple[FunctionToolset[Any], DynamicToolset[Any], Any]:
     pytest.importorskip('mcp')
-    from fastmcp.client.transports import StdioTransport
+    from fastmcp.client.transports import FastMCPTransport
 
     from pydantic_ai.mcp import MCPToolset
+    from tests.mcp_server import mcp as test_mcp_server
 
     # Assembly inspects this tool's definition but never executes its body.
     async def function_tool() -> str: ...  # pragma: no branch
@@ -1823,7 +1821,7 @@ def _synthetic_toolsets() -> tuple[FunctionToolset[Any], DynamicToolset[Any], An
     function_toolset = FunctionToolset(id='functions')
     function_toolset.add_function(function_tool)
     dynamic_toolset = DynamicToolset(lambda _: FunctionToolset(tools=[function_tool]), id='dynamic')
-    mcp_toolset = MCPToolset(StdioTransport(command='python', args=['-m', 'tests.mcp_server']), id='mcp')
+    mcp_toolset = MCPToolset(FastMCPTransport(test_mcp_server), id='mcp')
     return function_toolset, dynamic_toolset, mcp_toolset
 
 

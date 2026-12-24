@@ -509,7 +509,8 @@ class TestRelevanceCompaction:
         assert summary.content == 'the summary'
         # Without an anchor, the earlier summary is summarized again with the steps.
         assert 'previous-summary' not in prompts[0]
-        assert f'<summary_part role="system" step="0" authority="operator">{_SUMMARY}old</summary_part>' in prompts[0]
+        # An earlier release's system-prompt summary is migrated first, so it's summarized as the summary it is.
+        assert '<summary_part role="summary" step="0" authority="none">old</summary_part>' in prompts[0]
 
     async def test_never_drops_a_step_holding_a_user_prompt(self) -> None:
         compaction = RelevanceCompaction(

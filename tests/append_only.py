@@ -34,11 +34,18 @@ from collections.abc import (
     AsyncIterator,
     Awaitable,
     Callable,
+    Generator,
     Iterator,
     Mapping,
     Sequence,
 )
-from contextlib import AbstractAsyncContextManager, asynccontextmanager, nullcontext
+from contextlib import (
+    AbstractAsyncContextManager,
+    AbstractContextManager,
+    asynccontextmanager,
+    contextmanager,
+    nullcontext,
+)
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from functools import cache
@@ -1405,3 +1412,20 @@ def check_conversation(
         pytest.fail(message.strip(), pytrace=False)
     if expected:
         pytest.xfail(f'known: {", ".join(expected)}')
+
+
+@contextmanager
+def collect_provider_xfails() -> Generator[Callable[[Provider], AbstractContextManager[None]], None, None]:
+    """Run per-provider checks without letting an xfail on one provider skip the rest."""
+    xfailed: list[str] = []
+
+    @contextmanager
+    def check_provider(provider: Provider) -> Generator[None, None, None]:
+        try:
+            yield
+        except pytest.xfail.Exception as exc:
+            xfailed.append(f'{provider}: {exc}')
+
+    yield check_provider
+    if xfailed:
+        pytest.xfail('; '.join(xfailed))

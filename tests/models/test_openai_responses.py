@@ -18367,6 +18367,74 @@ async def test_openai_responses_stateless_compaction_leaves_another_model_to_the
     assert result.compactions[0].handler == 'summarize'
 
 
+async def test_openai_responses_stateless_compaction_never_stores_a_request_only_change(allow_model_requests: None):
+    """A hook's change to this request only is sent, but neither compacted nor stored (#11637).
+
+    Not a VCR test: the claim is about what each of two calls is given, which the stubs record.
+    """
+    from pydantic_ai.models.openai import OpenAICompaction
+
+    @dataclass
+    class Reminder(AbstractCapability[Any]):
+        """Adds a reminder to a copy of the last request, for this request only, like `Planning`."""
+
+        async def before_model_request(
+            self, ctx: RunContext[Any], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            *earlier, last = request_context.messages
+            request_context.messages = [*earlier, replace(last, parts=[*last.parts, UserPromptPart('REMINDER')])]
+            return request_context
+
+    client = MockOpenAIResponses.create_mock(
+        response_message(
+            [
+                ResponseOutputMessage(
+                    id='msg_1',
+                    content=[ResponseOutputText(text='Hola.', type='output_text', annotations=[])],
+                    role='assistant',
+                    status='completed',
+                    type='message',
+                )
+            ]
+        )
+    )
+    compacted: list[Any] = []
+
+    async def fake_compact(**kwargs: Any) -> CompactedResponse:
+        compacted.append(kwargs['input'])
+        return CompactedResponse(
+            id='resp-compact',
+            created_at=0,
+            object='response.compaction',
+            output=[ResponseCompactionItem(id='comp-1', encrypted_content='encrypted', type='compaction')],
+            usage=ResponseUsage.model_construct(input_tokens=1, output_tokens=1, total_tokens=2),
+        )
+
+    model = OpenAIResponsesModel('gpt-5.2', provider=OpenAIProvider(openai_client=client))
+    model.client.responses.compact = fake_compact
+    agent = Agent(model, capabilities=[Reminder(), OpenAICompaction(message_count_threshold=2)])
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('first')]),
+        ModelResponse(parts=[TextPart('a')], provider_name='openai'),
+    ]
+    result = await agent.run('second', message_history=history)
+
+    # The compaction is made from the history, without the reminder.
+    assert compacted == snapshot([[{'role': 'user', 'content': 'first'}, {'role': 'assistant', 'content': 'a'}]])
+    # The request sent after it still has the reminder.
+    assert get_mock_responses_kwargs(client)[0]['input'] == snapshot(
+        [
+            {'id': 'comp-1', 'encrypted_content': 'encrypted', 'type': 'compaction'},
+            {'role': 'user', 'content': 'second'},
+            {'role': 'user', 'content': 'REMINDER'},
+        ]
+    )
+    # The history never does.
+    assert [
+        part.content for message in result.all_messages() for part in message.parts if isinstance(part, UserPromptPart)
+    ] == ['second']
+
+
 async def test_openai_responses_phase_non_streamed(allow_model_requests: None):
     """`phase` on ResponseOutputMessage is captured into TextPart.provider_details."""
     c = response_message(
@@ -20552,8 +20620,9 @@ async def test_openai_responses_function_call_grouping_includes_local_tool_searc
                     parts=[
                         ToolCallPart('read', {}, tool_call_id='call-a'),
                         ThinkingPart(content='native item follows'),
-                        NativeToolCallPart('web_search', {}, tool_call_id='native-a', provider_name='other'),
-                        NativeToolReturnPart('web_search', 'result', tool_call_id='native-a', provider_name='other'),
+                        # The provider's own: another provider's native item goes as a frame, which is plain text.
+                        NativeToolCallPart('web_search', {}, tool_call_id='native-a', provider_name='openai'),
+                        NativeToolReturnPart('web_search', 'result', tool_call_id='native-a', provider_name='openai'),
                     ]
                 ),
                 ModelRequest(parts=[ToolReturnPart('read', 'contents', tool_call_id='call-a')]),

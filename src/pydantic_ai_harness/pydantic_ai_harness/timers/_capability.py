@@ -9,22 +9,21 @@ from collections.abc import Awaitable, Callable, Sequence
 from contextlib import ExitStack
 from dataclasses import KW_ONLY, dataclass, field, replace
 from functools import partial
-from typing import TYPE_CHECKING, Self
+from typing import TYPE_CHECKING, ClassVar, Self
 
 import anyio
 
-from pydantic_ai.capabilities import AbstractCapability, AgentNode, NodeResult, on_event
+from pydantic_ai.capabilities import AbstractCapability, AgentNode, CapabilityState, NodeResult, on_event
 from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.in_flight import InFlightWork
-from pydantic_ai.messages import EnqueuedMessagesEvent, ModelMessage, ModelRequest
+from pydantic_ai.messages import EnqueuedMessagesEvent
 from pydantic_ai.output import PendingModelResponse
 from pydantic_ai.tools import AgentDepsT, DeferredToolRequests, RunContext
 from pydantic_ai.toolsets import AgentToolset, FunctionToolset
 from pydantic_ai_harness._combine import one_per_id
-from pydantic_ai_harness._report_delivery import enqueue_while_open
+from pydantic_ai_harness._report_delivery import answers_request, enqueue_while_open
 from pydantic_ai_harness.timers._timers import (
     ScheduledTimer,
-    TimerFiredPart,
     TimerRegistry,
     TimerRunBinding,
     bind_timer_run,
@@ -92,6 +91,8 @@ class Timers(AbstractCapability[AgentDepsT]):
     """This run's live `'drain'` timer work, with the callback that stops settling it."""
     _bound: ExitStack | None = field(default=None, init=False, repr=False, compare=False)
     """Exits this run's registry binding, from `on_activate` to `on_deactivate`."""
+    _unconfirmed: ClassVar[CapabilityState[list[str]]] = CapabilityState(list[str], scope='activation')
+    """Wake-ups delivered into a request the model hasn't answered yet, by enqueue ID (see `answers_request`)."""
 
     def __post_init__(self) -> None:
         if self.max_timers < 1:
@@ -161,7 +162,6 @@ class Timers(AbstractCapability[AgentDepsT]):
                     dequeue=ctx.dequeue,
                     track=partial(self._track, ctx),
                     start=start,
-                    held=_held_wakeups(ctx.messages),
                 )
             )
             stack.callback(self._unbind)
@@ -173,10 +173,13 @@ class Timers(AbstractCapability[AgentDepsT]):
         """Unbind the run, returning its unacknowledged wake-ups to the registry's pending queue.
 
         That's at the run's end, or earlier when the capability is unloaded: then the run stops waiting for this
-        binding's timers, and a run-local registry's timers are cancelled.
+        binding's timers, and a run-local registry's timers are cancelled. Wake-ups a run that didn't fail delivered
+        are acknowledged first, also those in a request no model answered, such as one recorded at a pause.
         """
         bound, self._bound = self._bound, None
         assert bound is not None, '`on_deactivate` only follows an `on_activate` that returned'
+        if ctx.run_error is None:
+            self._acknowledge(ctx)
         bound.close()
 
     def _unbind(self) -> None:
@@ -195,9 +198,14 @@ class Timers(AbstractCapability[AgentDepsT]):
         node: AgentNode[AgentDepsT],
         result: NodeResult[AgentDepsT],
     ) -> NodeResult[AgentDepsT]:
-        """Stop waiting for timers when the run pauses, so a pause hands control back right away."""
+        """Acknowledge wake-ups once the model answers their request, and stop waiting for timers at a pause.
+
+        Stopping at a pause hands control back right away.
+        """
         from pydantic_graph import End
 
+        if answers_request(node):
+            self._acknowledge(ctx)
         if isinstance(result, End) and isinstance(result.data.output, (DeferredToolRequests, PendingModelResponse)):
             for work in list(self._draining):
                 work.cancel()
@@ -205,8 +213,21 @@ class Timers(AbstractCapability[AgentDepsT]):
 
     @on_event(EnqueuedMessagesEvent)
     async def _delivered(self, ctx: RunContext[AgentDepsT], event: EnqueuedMessagesEvent) -> None:
+        if event.already_in_history:
+            self._acknowledge_ids([event.enqueue_id])
+        else:
+            self._unconfirmed(ctx).append(event.enqueue_id)
+
+    def _acknowledge(self, ctx: RunContext[AgentDepsT]) -> None:
+        """Acknowledge the wake-ups delivered into a request the model hasn't answered yet."""
+        unconfirmed = self._unconfirmed(ctx)
+        self._acknowledge_ids(unconfirmed)
+        unconfirmed.clear()
+
+    def _acknowledge_ids(self, enqueue_ids: list[str]) -> None:
         if self._binding is not None:  # pragma: no branch
-            self._binding.acknowledge(event.enqueue_id)
+            for enqueue_id in enqueue_ids:
+                self._binding.acknowledge(enqueue_id)
 
     def _track(self, ctx: RunContext[AgentDepsT], record: ScheduledTimer) -> None:
         """Register a timer of an external registry as the run's in-flight work; run-local timers are started there.
@@ -240,21 +261,6 @@ class Timers(AbstractCapability[AgentDepsT]):
         if self._binding is None:
             raise UserError('Timer tools require an active run with `Timers` loaded.')
         return self._binding.registry
-
-
-def _held_wakeups(messages: Sequence[ModelMessage]) -> set[str]:
-    """The `record_id` of each timer wake-up `messages` already hold.
-
-    A run that fails before its queued wake-up is acknowledged leaves it in the request it saved; queuing it again on
-    each retry would add another copy to that request every time.
-    """
-    return {
-        part.record_id
-        for message in messages
-        if isinstance(message, ModelRequest)
-        for part in message.parts
-        if isinstance(part, TimerFiredPart)
-    }
 
 
 class _TimersToolset(FunctionToolset[AgentDepsT]):

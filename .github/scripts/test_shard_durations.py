@@ -31,7 +31,7 @@ BASELINES: list[tuple[str, int]] = [
     ('3.12-lowest-versions', 4),
     ('3.13-all-extras', 2),
     ('3.13-lowest-versions', 4),
-    ('3.14-all-extras', 2),
+    ('3.14-all-extras', 3),
     ('3.14-lowest-versions', 4),
     ('3.15-all-extras', 2),
     ('3.11-durable-exec-locked', 2),
@@ -474,18 +474,44 @@ def test_select_ignores_the_other_shards_modules(
         return ['tests/test_fast.py', 'tests/test_slow.py']
 
     monkeypatch.setattr(shard_durations, 'find_test_modules', find_test_modules)
-    args = ['select', '--durations', str(durations), '--shards', '2', '--shard', '1']
+    ignore_file = tmp_path / 'shard-ignore.txt'
+    args = ['select', '--durations', str(durations), '--shards', '2', '--shard', '1', '--ignore-file', str(ignore_file)]
     assert shard_durations.main(args) == 0
     out, err = capsys.readouterr()
-    assert out.split() == ['--ignore=tests/test_fast.py']
+    assert out == ''
+    assert ignore_file.read_text(encoding='utf-8') == 'tests/test_fast.py\n'
     assert '* shard 1: 1 modules, estimated 10s' in err
+
+
+def test_compact_ignored_prunes_unowned_subdirectories():
+    kept = ['tests/test_root.py', 'tests/harness/memory/test_kept.py']
+    ignored = [
+        'tests/test_other.py',
+        'tests/harness/memory/test_ignored.py',
+        'tests/harness/pixeltable/test_store.py',
+        'tests/harness/pixeltable/sub/test_nested.py',
+        'tests/pax/test_cli.py',
+    ]
+    assert shard_durations.compact_ignored(kept, ignored) == [
+        'tests/harness/memory/test_ignored.py',
+        'tests/harness/pixeltable',
+        'tests/pax',
+        'tests/test_other.py',
+    ]
+    # Respects deeper `--path` roots so the root itself is never pruned.
+    assert shard_durations.compact_ignored(
+        ['tests/durable_exec/test_dbos.py'],
+        ['tests/durable_exec/test_prefect.py', 'tests/durable_exec/temporal/test_agent.py'],
+        root_path='tests/durable_exec',
+    ) == ['tests/durable_exec/temporal', 'tests/durable_exec/test_prefect.py']
 
 
 def test_find_test_modules_lists_this_repo():
     root = Path(__file__).parents[2]
-    modules = shard_durations.find_test_modules(root, ['tests/durable_exec'])
+    modules = shard_durations.find_test_modules(root, ['tests/durable_exec', 'tests/test_examples.py'])
     assert 'tests/test_agent.py' in modules
     assert 'tests/conftest.py' not in modules
+    assert 'tests/test_examples.py' not in modules
     assert not any(path.startswith('tests/durable_exec/') for path in modules)
 
 

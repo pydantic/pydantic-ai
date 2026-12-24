@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from pydantic_ai.messages import DataCapabilityPart
+from pydantic_ai.messages import CompactionSurvival, DataCapabilityPart
 
 
 @dataclass(kw_only=True)
@@ -36,11 +36,13 @@ class SkillPart(
     name='skill',
     tag='skill',
     note='The accompanying {frame} holds the instructions of a skill you loaded with `load_skill`.',
+    compaction_survival=CompactionSurvival(keep_latest_by=('skill',)),
 ):
     """The instructions of a skill at `'user'` authority, as `load_skill` adds them to the conversation.
 
     They go in right after the tool's result. The skill's `SKILL.md` is at `'user'`
-    [authority][pydantic_ai.workspaces.Workspace.authority_of].
+    [authority][pydantic_ai.workspaces.Workspace.authority_of]. The latest part of each skill is kept across
+    compaction, as a skill loaded with `load_capability` stays loaded.
 
     Framed data on the user channel, with a note attributing it to the user's file, never in the instructions or a tool
     result.
