@@ -689,7 +689,7 @@ class CompactionPlugin(Plugin[CompactionSettings]):
         self._summarization_model: Model | str | None = None
         """The summarization model `prepare` resolved for a plain `claude-agent:` name, else unset to use the setting."""
         self._summarization_off = False
-        """Whether resolving that name failed, leaving the sliding window, after the in-context record with `in_context`."""
+        """Whether resolving that name failed, leaving the sliding window and, with `in_context`, the record."""
 
     async def prepare(self) -> None:
         if self.settings.strategy == 'reset':  # A reset calls no model: no judge leads it.
