@@ -756,14 +756,20 @@ class _RejectDraftCalls(AbstractCapability[None]):
         return response
 
 
-_FIRST_CHUNK: ContextVar[anyio.Event] = ContextVar('_FIRST_CHUNK')
-"""Set once the stream `_ReplaceStreamedResponse` stops has sent its first chunk."""
+@dataclass
+class _CutOff:
+    first_chunk: anyio.Event = field(default_factory=anyio.Event)
+    """Set once the stream `_ReplaceStreamedResponse` stops has sent its first chunk."""
+
+
+_CUT_OFF: ContextVar[_CutOff] = ContextVar('_CUT_OFF')
+"""The run's `_CutOff`, set in `wrap_run`: the model's stream doesn't run in a copy of `wrap_model_request`'s context."""
 
 
 async def _cut_off_call_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
     """A frontend tool call, then nothing until `_ReplaceStreamedResponse` stops the stream."""
     yield {0: DeltaToolCall(name='show_map', json_args='{"city": "Paris"}', tool_call_id=f'map-{len(messages)}')}
-    _FIRST_CHUNK.get().set()
+    _CUT_OFF.get().first_chunk.set()
     await anyio.Event().wait()
     yield 'never'  # pragma: no cover
 
@@ -771,22 +777,25 @@ async def _cut_off_call_stream(messages: list[ModelMessage], info: AgentInfo) ->
 class _ReplaceStreamedResponse(AbstractCapability[None]):
     """Stops the model's stream once its first chunk arrived, and answers with a response of its own (#13260)."""
 
+    async def wrap_run(self, ctx: RunContext[None], *, handler: WrapRunHandler) -> AgentRunResult[Any]:
+        token = _CUT_OFF.set(_CutOff())
+        try:
+            return await handler()
+        finally:
+            _CUT_OFF.reset(token)
+
     async def wrap_model_request(
         self, ctx: RunContext[None], *, request_context: ModelRequestContext, handler: WrapModelRequestHandler
     ) -> ModelResponse:
-        first_chunk = anyio.Event()
+        cut_off = _CUT_OFF.get()
+        cut_off.first_chunk = anyio.Event()
 
         async def stream() -> None:
             await handler(request_context)
 
         async with anyio.create_task_group() as task_group:
-            token = _FIRST_CHUNK.set(first_chunk)
-            try:
-                # The task gets a copy of the context, with the event the stream sets.
-                task_group.start_soon(stream)
-            finally:
-                _FIRST_CHUNK.reset(token)
-            await first_chunk.wait()
+            task_group.start_soon(stream)
+            await cut_off.first_chunk.wait()
             task_group.cancel_scope.cancel()
         return ModelResponse(parts=[TextPart('Here is Paris instead.')])
 
