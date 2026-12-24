@@ -23,6 +23,7 @@ from pydantic_ai.workspaces import Workspace
 from pydantic_ai.workspaces.windows import WindowsWorkspaceBackend
 from pydantic_ai_harness import Coder
 from pydantic_ai_harness.file_system import FileSystem
+from pydantic_ai_harness.freehand import Freehand
 from pydantic_ai_harness.shell import Shell, ShellToolset
 from pydantic_ai_harness.shell._jobs import JobClaimedError
 from pydantic_ai_harness.tool_output_limits import Band, Spill, ToolOutputLimits, WorkspaceOverflowStore
@@ -30,6 +31,15 @@ from pydantic_ai_harness.tool_output_limits import Band, Spill, ToolOutputLimits
 from .._tool_calls import call_tool, call_tools
 
 windows_only = pytest.mark.skipif(sys.platform != 'win32', reason='runs PowerShell')
+
+
+def _acl(path: Path) -> str:
+    return subprocess.run(['icacls', str(path)], check=True, capture_output=True, text=True).stdout
+
+
+def _let_users_read(path: Path) -> None:
+    subprocess.run(['icacls', str(path), '/grant', '*S-1-5-32-545:(OI)(CI)R'], check=True, capture_output=True)
+    assert 'BUILTIN\\Users' in _acl(path)
 
 
 class _CountsRefusals(WindowsWorkspaceBackend):
@@ -377,22 +387,28 @@ class TestToolOutputLimitsOnWindows:
 
     async def test_spills_are_owner_only(self, tmp_path: Path) -> None:
         """A spill doesn't inherit the working directory's ACL, and one from an earlier release loses what it inherited."""
-
-        def acl(path: Path) -> str:
-            return subprocess.run(['icacls', str(path)], check=True, capture_output=True, text=True).stdout
-
-        grant = ['icacls', str(tmp_path), '/grant', '*S-1-5-32-545:(OI)(CI)R']
-        await anyio.run_process(grant)
+        _let_users_read(tmp_path)
         old = tmp_path / '.pydantic-ai-harness' / 'tool-output' / 'run' / 'call.0'
         old.parent.mkdir(parents=True)
         old.write_bytes(b'old')
-        assert 'BUILTIN\\Users' in acl(old)
+        assert 'BUILTIN\\Users' in _acl(old)
 
         workspace = Workspace(WindowsWorkspaceBackend(tmp_path))
         store = WorkspaceOverflowStore()
         new = Path(await store.write(workspace, 'run/call.1', b'new'))
 
         for path in (old, new, *new.parents[:3]):
-            assert 'BUILTIN\\Users' not in acl(path), path
+            assert 'BUILTIN\\Users' not in _acl(path), path
         assert await store.read(workspace, 'run/call.0') == b'old'
         assert await store.read(workspace, str(new)) == b'new'
+
+
+@windows_only
+async def test_the_freehand_transcript_is_owner_only(tmp_path: Path) -> None:
+    _let_users_read(tmp_path)
+    agent = Agent(TestModel(call_tools=[]), capabilities=[WindowsWorkspace(tmp_path), Freehand()])
+    await agent.run('hi', conversation_id='conv')
+    [transcript] = tmp_path.glob('.pydantic-ai-harness/freehand/*/transcript.json')
+    assert b'hi' in transcript.read_bytes()
+    for path in (transcript, *transcript.parents[:3]):
+        assert 'BUILTIN\\Users' not in _acl(path), path

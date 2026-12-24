@@ -128,6 +128,9 @@ def make_directory_private(directory: str | Path) -> None:
     current, private = ctypes.c_void_p(), ctypes.c_void_p()
     text = wintypes.LPWSTR()
     try:
+        if not _has_acls(handle):
+            return
+
         # `FileAttributeTagInfo`: the attributes, then the reparse tag. Only a tag with the name surrogate bit leads
         # elsewhere; OneDrive's folders have another.
         tag_info = (wintypes.DWORD * 2)()
@@ -146,9 +149,7 @@ def make_directory_private(directory: str | Path) -> None:
             handle, 1, information, ctypes.byref(owner), None, None, None, ctypes.byref(current)
         ):  # pragma: no cover - the handle has `READ_CONTROL`
             raise OSError(None, 'could not read the owner', directory, status)
-        # `WinWorldSid`, which Windows reports as the owner on a filesystem without ACLs. Elsewhere, only a privileged
-        # account can make Everyone the owner.
-        if not (advapi32.IsWellKnownSid(owner, 1) or _is_current_account(owner)):
+        if not _is_current_account(owner):
             raise PermissionError(errno.EACCES, 'is not owned by the current user; refusing to use it', directory)
 
         advapi32.ConvertSecurityDescriptorToStringSecurityDescriptorW(
@@ -175,6 +176,17 @@ def make_directory_private(directory: str | Path) -> None:
         for allocated in (text, current, private):
             kernel32.LocalFree(allocated)
         kernel32.CloseHandle(handle)
+
+
+def _has_acls(handle: object) -> bool:
+    """Whether the filesystem `handle` is on stores ACLs; `True` when Windows can't tell."""
+    import ctypes
+    from ctypes import wintypes
+
+    win_dll: type[ctypes.CDLL] = getattr(ctypes, 'WinDLL')
+    flags = wintypes.DWORD()
+    known = win_dll('kernel32').GetVolumeInformationByHandleW(handle, None, 0, None, None, ctypes.byref(flags), None, 0)
+    return not known or bool(flags.value & 0x8)  # `FILE_PERSISTENT_ACLS`
 
 
 def _is_current_account(sid: object) -> bool:

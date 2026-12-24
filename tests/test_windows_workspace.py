@@ -229,11 +229,38 @@ class TestMakeDirectoryPrivate:
         make_directory_private(private)
         assert 'BUILTIN\\Users' in _icacls(shared)
 
-    def test_a_directory_another_account_owns_is_refused(self, shared: Path) -> None:
-        _icacls(shared, '/setowner', '*S-1-5-19')
+    @pytest.mark.parametrize('owner', ['*S-1-5-19', '*S-1-1-0'], ids=['local-service', 'everyone'])
+    def test_a_directory_another_account_owns_is_refused(self, shared: Path, owner: str) -> None:
+        _icacls(shared, '/setowner', owner)
         with pytest.raises(PermissionError, match='not owned by the current user'):
             make_directory_private(shared)
         assert 'BUILTIN\\Users' in _icacls(shared)
+
+    def test_a_filesystem_without_acls_is_left_alone(self, tmp_path: Path) -> None:
+        def diskpart(*commands: str) -> None:
+            script = tmp_path / 'diskpart.txt'
+            script.write_text('\n'.join(commands))
+            subprocess.run(['diskpart', '/s', str(script)], check=True, capture_output=True)
+
+        disk, mount = tmp_path / 'disk.vhd', tmp_path / 'mount'
+        mount.mkdir()
+        diskpart(f'create vdisk file="{disk}" maximum=32')
+        select = f'select vdisk file="{disk}"'
+        try:
+            diskpart(
+                select,
+                'attach vdisk',
+                'create partition primary',
+                'format fs=exfat quick',
+                f'assign mount="{mount}"',
+            )
+            directory = mount / 'directory'
+            directory.mkdir()
+            assert shutil.disk_usage(directory).total < 32 * 1024 * 1024
+            make_directory_private(directory)
+            (directory / 'file.txt').write_text('still writable')
+        finally:
+            diskpart(select, 'detach vdisk')
 
     def test_a_missing_directory(self, tmp_path: Path) -> None:
         with pytest.raises(FileNotFoundError):
