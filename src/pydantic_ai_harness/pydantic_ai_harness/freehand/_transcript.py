@@ -110,7 +110,7 @@ _MAX_EDITED_MESSAGES: Final = 2_000
 _MAX_EDITED_PARTS: Final = 10_000
 _SANDBOX_COMMAND_TIMEOUT: Final = 60
 _MAX_SANDBOX_APPEND_BYTES: Final = 48 * 1024
-"""Keeps an append, as base64, within the 64 KiB core sends in one command."""
+"""Keeps an append, as base64, at 64 KiB: half of what Linux allows in one environment variable."""
 _SHA256_FUNCTION: Final = 'h() { [ -f "$1" ] && { sha256sum < "$1" || shasum -a 256 < "$1"; } 2>/dev/null; }; '
 _SHA256_OUTPUT_RE: Final = re.compile(r'([0-9a-f]{64})\s')
 _TRUSTED_ONLY_REQUEST_PART_TYPES = (

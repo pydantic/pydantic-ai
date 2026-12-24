@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import shutil
@@ -588,10 +589,14 @@ class TestFreehandMeter:
 class _CommandsOnlySandbox(WorkspaceBackend, SupportsCommands):
     """A remote sandbox reached only through commands, which counts what crosses the connection."""
 
-    def __init__(self, root: Path, *, missing: str | None = None, drops_env: bool = False) -> None:
+    def __init__(
+        self, root: Path, *, missing: str | None = None, drops_env: bool = False, before_append: str | None = None
+    ) -> None:
         self._local = LocalWorkspaceBackend(root)
+        self._root = root
         self._missing = missing
         self._drops_env = drops_env
+        self._before_append = before_append
         self.transferred = 0
         self.commands: list[str] = []
 
@@ -611,6 +616,9 @@ class _CommandsOnlySandbox(WorkspaceBackend, SupportsCommands):
         timeout: float | None = None,
     ) -> CommandResult:
         self.commands.append(str(command))
+        if self._before_append is not None and 'FREEHAND_ADDED' in str(command):
+            await asyncio.to_thread((self._root / 'transcript.json').write_text, self._before_append, encoding='utf-8')
+            self._before_append = None
         self.transferred += len(str(command)) + len(str(env))
         if self._missing is not None and self._missing in str(command):
             raise WorkspaceError(f'{self._missing} failed')
@@ -3293,6 +3301,53 @@ class TestFreehandEditableTranscript:
         persisted = ModelMessagesTypeAdapter.validate_json(transcript_file.read_bytes())
         assert [m.parts for m in persisted] == [m.parts for m in result.all_messages()]
         assert [path.name for path in tmp_path.iterdir()] == ['transcript.json']
+
+    @pytest.mark.skipif(sys.platform == 'win32', reason='The sandbox runs POSIX commands.')
+    @pytest.mark.moves_cache_prefix(reason='The model edits an earlier entry in the sandbox.')
+    async def test_edit_inside_a_remote_sandbox_is_adopted_and_appended_to(self, tmp_path: Path) -> None:
+        transcript_file = tmp_path / 'transcript.json'
+        sandbox = _CommandsOnlySandbox(tmp_path)
+        requests: list[list[ModelMessage]] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            requests.append(list(messages))
+            if len(requests) < 4:
+                return ModelResponse(parts=[ToolCallPart('note', {'edit': len(requests) == 2})])
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(FunctionModel(respond), capabilities=[Freehand(transcript_path='transcript.json', meter=False)])
+
+        @agent.tool_plain
+        def note(edit: bool) -> str:
+            if edit:
+                data = json.loads(transcript_file.read_text(encoding='utf-8'))
+                data[2]['parts'][0]['content'] = 'SHORTENED'
+                transcript_file.write_text(json.dumps(data), encoding='utf-8')
+                sandbox.commands.clear()
+            return 'NOISY'
+
+        result = await agent.run('hi', workspace=sandbox)
+        assert _note_texts(result.all_messages()) == [
+            'Loaded edited transcript (3 -> 3 messages; kept 2 current-turn message(s) after it).'
+        ]
+        returns = [p.content for m in requests[2] for p in m.parts if isinstance(p, ToolReturnPart)]
+        assert returns == ['SHORTENED', 'NOISY']
+        assert any('FREEHAND_ADDED' in command for command in sandbox.commands)
+        persisted = ModelMessagesTypeAdapter.validate_json(transcript_file.read_bytes())
+        returns = [p.content for m in persisted for p in m.parts if isinstance(p, ToolReturnPart)]
+        assert returns == ['SHORTENED', 'NOISY', 'NOISY']
+        assert persisted[-1].parts == result.all_messages()[-1].parts
+
+    @pytest.mark.skipif(sys.platform == 'win32', reason='The sandbox runs POSIX commands.')
+    async def test_sandbox_append_refuses_a_file_that_changed_since_the_check(self, tmp_path: Path) -> None:
+        agent = Agent(
+            TestModel(call_tools=[], custom_output_text='done'),
+            capabilities=[Freehand(transcript_path='transcript.json', meter=False)],
+        )
+        sandbox = _CommandsOnlySandbox(tmp_path, before_append='[' + ' ' * 5_000 + ']')
+        result = await agent.run('hi', workspace=sandbox)
+        persisted = ModelMessagesTypeAdapter.validate_json((tmp_path / 'transcript.json').read_bytes())
+        assert [m.parts for m in persisted] == [m.parts for m in result.all_messages()]
 
     @pytest.mark.skipif(sys.platform == 'win32', reason='The sandbox runs POSIX commands.')
     async def test_append_survives_a_sandbox_that_drops_the_environment(self, tmp_path: Path) -> None:
