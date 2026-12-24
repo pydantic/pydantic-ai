@@ -1431,17 +1431,15 @@ class CarriedLayers(AbstractCapability[Any]):
     """Owns the managed layers a delegation carries into its durable units.
 
     Not `Permissions` itself: a unit's agent may lack the `Permissions` the run was given. Core's
-    `durable_exec/_run_context.py` finds the layers by this `id` and the state's name, which engines record.
+    `durable_exec/_run_context.py` finds the layers by `_CALL_LAYERS`'s `id` and the state's name, which engines record.
     """
-
-    id: str | None = 'pydantic_ai_harness.permissions'
 
     layers: ClassVar[CapabilityState[list[CarriedLayer]]] = CapabilityState(
         list[CarriedLayer], scope='tool_call', tool_access='copy'
     )
 
 
-_CALL_LAYERS = CarriedLayers()
+_CALL_LAYERS = CarriedLayers(id='pydantic_ai_harness.permissions')
 
 
 def call_layers(ctx: RunContext[Any]) -> list[CarriedLayer] | None:
