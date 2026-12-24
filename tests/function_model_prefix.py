@@ -126,6 +126,7 @@ class RequestRecorder:
 
 
 _active_recorder: RequestRecorder | None = None
+_session_recorder_installed: bool = False
 _RECORDED_MODEL_CLASSES: tuple[type[Model], ...] = (FunctionModel, TestModel, ReplayModel)
 
 
@@ -182,16 +183,22 @@ def _wrap_model_methods(
 @contextmanager
 def install_session_recorder() -> Generator[None, None, None]:
     """Patch `FunctionModel`, `TestModel`, and `ReplayModel` once per session for O(1) per-test recording."""
+    global _session_recorder_installed
+    if _session_recorder_installed:
+        yield
+        return
     originals: list[tuple[type[Model], str, Any]] = []
     for model_class in _RECORDED_MODEL_CLASSES:
         for attr, wrapper, original in _wrap_model_methods(model_class, lambda: _active_recorder):
             setattr(model_class, attr, wrapper)
             originals.append((model_class, attr, original))
+    _session_recorder_installed = True
     try:
         yield
     finally:
         for model_class, attr, original in originals:
             setattr(model_class, attr, original)
+        _session_recorder_installed = False
 
 
 @contextmanager

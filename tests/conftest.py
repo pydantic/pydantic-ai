@@ -45,7 +45,6 @@ from pydantic_ai import (
     BinaryContent,
     BinaryImage,
     DeferredToolRequests,
-    DeprecatedModelWarning,
     Embedder,
     ImageGenerator,
     Transcriber,
@@ -215,10 +214,8 @@ def _configure_shard_ignore(config: pytest.Config) -> None:
 
 
 def _configure_deprecated_model_warning_filters(config: pytest.Config) -> None:
-    if config.getoption('record_mode', default=None) in (None, 'none'):
-        deprecated_pattern, anthropic_pattern = _deprecated_model_warning_patterns(DEPRECATED_MODELS_IN_RECORDINGS)
-        config.addinivalue_line('filterwarnings', f'ignore:{deprecated_pattern}:pydantic_ai.DeprecatedModelWarning')
-        config.addinivalue_line('filterwarnings', f'ignore:{anthropic_pattern}:DeprecationWarning')
+    for line in deprecated_model_warning_filters(config.getoption('record_mode', default=None)):
+        config.addinivalue_line('filterwarnings', line)
 
 
 def pytest_configure(config: pytest.Config) -> None:
@@ -1338,32 +1335,25 @@ DEPRECATED_MODELS_IN_RECORDINGS: tuple[str, ...] = (
 """Models the suite's recordings and mocks use, which their providers have since deprecated.
 
 Grouped by the provider's announcement, each group with its retirement date and the issue tracking the move of its
-tests to a current model. See `ignore_deprecated_models_in_recordings`.
+tests to a current model. See `deprecated_model_warning_filters`.
 """
 
 
-@cache
-def _deprecated_model_warning_patterns(model_ids: tuple[str, ...]) -> tuple[str, str]:
-    joined = '|'.join(map(re.escape, model_ids))
-    # Avoid literal `:` so the patterns are valid inside pytest's colon-delimited `filterwarnings` lines.
-    return (
-        f"Model '[^']*\\x3a({joined})' is deprecated",
-        f"The model '({joined})' is deprecated",
-    )
-
-
-def ignore_deprecated_models_in_recordings(record_mode: str | None) -> None:
-    """Ignore the deprecation warnings for `DEPRECATED_MODELS_IN_RECORDINGS`, unless the run records cassettes.
+def deprecated_model_warning_filters(record_mode: str | None) -> tuple[str, ...]:
+    """Pytest `filterwarnings` lines that ignore deprecation warnings for `DEPRECATED_MODELS_IN_RECORDINGS` during playback.
 
     Replaying an existing recording against one of these models is fine, but recording a new one must fail, so a test
     moves to a current model before it's re-recorded. That covers Pydantic AI's `DeprecatedModelWarning` and the
     `anthropic` SDK's own `DeprecationWarning` for the models in its table, which pytest shows.
     """
     if record_mode not in (None, 'none'):
-        return
-    deprecated_pattern, anthropic_pattern = _deprecated_model_warning_patterns(DEPRECATED_MODELS_IN_RECORDINGS)
-    warnings.filterwarnings('ignore', deprecated_pattern, DeprecatedModelWarning)
-    warnings.filterwarnings('ignore', anthropic_pattern, DeprecationWarning)
+        return ()
+    joined = '|'.join(map(re.escape, DEPRECATED_MODELS_IN_RECORDINGS))
+    # Avoid literal `:` so the patterns are valid inside pytest's colon-delimited `filterwarnings` lines.
+    return (
+        f"ignore:Model '[^']*\\x3a({joined})' is deprecated:pydantic_ai.DeprecatedModelWarning",
+        f"ignore:The model '({joined})' is deprecated:DeprecationWarning",
+    )
 
 
 def drop_root_log_handlers_on_closed_streams() -> None:
@@ -1666,6 +1656,9 @@ def fail_cache_prefix_violations(request: pytest.FixtureRequest, vcr: Cassette |
 @pytest.fixture(scope='session', autouse=True)
 def _install_function_model_recorder() -> Iterator[None]:
     """Patch `FunctionModel`, `TestModel`, and `ReplayModel` once per worker session."""
+    if os.getenv('FUNCTION_MODEL_PREFIX_CHECK') == 'false':
+        yield
+        return
     with install_session_recorder():
         yield
 

@@ -2211,7 +2211,7 @@ class TestCrossScopeThinkingOverrideWarning:
     runs in `tests/test_thinking_wire_contract.py` already pin the model, agent and direct-request scopes. Assertions
     keep only `UserWarning`s, since `simplefilter('always')` also records a `ResourceWarning` for any socket another
     test left for the garbage collector, and leave out the `DeprecatedModelWarning` for `gpt-5`, which the
-    session-level `ignore_deprecated_models_in_recordings` filters otherwise ignore.
+    session-level `filterwarnings` lines from `_configure_deprecated_model_warning_filters` otherwise ignore.
     """
 
     async def test_agent_thinking_overridden_by_model_setting(self, allow_model_requests: None):

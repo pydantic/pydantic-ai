@@ -169,26 +169,27 @@ async def test_session_recorder_records_only_while_active() -> None:
     messages: list[ModelMessage] = [_request('hi')]
     params = _tools()
 
-    # Inactive path: `_active_recorder is None` delegates to the underlying model without recording.
-    previous = function_model_prefix._active_recorder  # pyright: ignore[reportPrivateUsage]
-    function_model_prefix._active_recorder = None  # pyright: ignore[reportPrivateUsage]
-    try:
-        prepared = model.prepare_messages(messages, params)
-        assert prepared == messages
-        response = await model.request(prepared, None, params)
-        assert response.parts
-        async with model.request_stream(prepared, None, params) as stream:
-            stream_events = [event async for event in stream]
-        assert stream_events
-    finally:
-        function_model_prefix._active_recorder = previous  # pyright: ignore[reportPrivateUsage]
+    with function_model_prefix.install_session_recorder(), function_model_prefix.install_session_recorder():
+        # Inactive path: `_active_recorder is None` delegates to the underlying model without recording.
+        previous = function_model_prefix._active_recorder  # pyright: ignore[reportPrivateUsage]
+        function_model_prefix._active_recorder = None  # pyright: ignore[reportPrivateUsage]
+        try:
+            prepared = model.prepare_messages(messages, params)
+            assert prepared == messages
+            response = await model.request(prepared, None, params)
+            assert response.parts
+            async with model.request_stream(prepared, None, params) as stream:
+                stream_events = [event async for event in stream]
+            assert stream_events
+        finally:
+            function_model_prefix._active_recorder = previous  # pyright: ignore[reportPrivateUsage]
 
-    # Active path: `record_requests()` captures prepare_messages, request, and request_stream.
-    with function_model_prefix.record_requests() as recorder:
-        prepared = model.prepare_messages(messages, params)
-        await model.request(prepared, None, params)
-        async with model.request_stream(prepared, None, params) as stream:
-            async for _ in stream:
-                pass
-    assert len(recorder.requests) == 2
-    assert id(model) in recorder.authored
+        # Active path: `record_requests()` captures prepare_messages, request, and request_stream without double-recording.
+        with function_model_prefix.record_requests() as recorder:
+            prepared = model.prepare_messages(messages, params)
+            await model.request(prepared, None, params)
+            async with model.request_stream(prepared, None, params) as stream:
+                async for _ in stream:
+                    pass
+        assert len(recorder.requests) == 2
+        assert id(model) in recorder.authored

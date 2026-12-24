@@ -169,12 +169,33 @@ def test_blockbuster_disabled_when_explicitly_configured(monkeypatch: pytest.Mon
 def test_function_model_prefix_check_disabled_when_explicitly_configured(
     request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv('FUNCTION_MODEL_PREFIX_CHECK', 'false')
-    fixture = conftest.fail_function_model_prefix_violations._fixture_function(request, None)  # pyright: ignore[reportPrivateUsage]
+    installed: list[bool] = []
 
+    @contextmanager
+    def fake_install() -> Generator[None]:
+        installed.append(True)
+        yield
+
+    monkeypatch.setattr(conftest, 'install_session_recorder', fake_install)
+    monkeypatch.setenv('FUNCTION_MODEL_PREFIX_CHECK', 'false')
+
+    session_fixture = conftest._install_function_model_recorder._fixture_function()  # pyright: ignore[reportPrivateUsage]
+    assert next(session_fixture) is None
+    with pytest.raises(StopIteration):
+        next(session_fixture)
+    assert installed == []
+
+    fixture = conftest.fail_function_model_prefix_violations._fixture_function(request, None)  # pyright: ignore[reportPrivateUsage]
     assert next(fixture) is None
     with pytest.raises(StopIteration):
         next(fixture)
+
+    monkeypatch.delenv('FUNCTION_MODEL_PREFIX_CHECK', raising=False)
+    enabled_fixture = conftest._install_function_model_recorder._fixture_function()  # pyright: ignore[reportPrivateUsage]
+    assert next(enabled_fixture) is None
+    with pytest.raises(StopIteration):
+        next(enabled_fixture)
+    assert installed == [True]
 
 
 @pytest.mark.subprocess(reason='asserts what a fresh interpreter imports')
@@ -617,6 +638,38 @@ def test_fresh_logfire_skips_redundant_shutdown_and_resets_otel_context(
         otel_context.detach(outer_token)
 
 
+def test_pytest_runtest_setup_restores_session_event_loop(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`pytest_runtest_setup` restores `_session_event_loop` only when AnyIO has no active runner."""
+    import anyio.pytest_plugin as anyio_pytest_plugin
+
+    original_loop = asyncio.get_event_loop()
+    session_loop = asyncio.new_event_loop()
+    other_loop = asyncio.new_event_loop()
+    try:
+        monkeypatch.setattr(conftest, '_session_event_loop', session_loop)
+        monkeypatch.setattr(anyio_pytest_plugin, '_current_runner', None)
+        asyncio.set_event_loop(None)
+        conftest.pytest_runtest_setup()
+        assert asyncio.get_event_loop() is session_loop
+
+        # Active AnyIO runner: keep the runner's current loop untouched.
+        monkeypatch.setattr(anyio_pytest_plugin, '_current_runner', object())
+        asyncio.set_event_loop(other_loop)
+        conftest.pytest_runtest_setup()
+        assert asyncio.get_event_loop() is other_loop
+
+        # No session loop recorded yet: leave the current loop untouched.
+        monkeypatch.setattr(conftest, '_session_event_loop', None)
+        monkeypatch.setattr(anyio_pytest_plugin, '_current_runner', None)
+        asyncio.set_event_loop(other_loop)
+        conftest.pytest_runtest_setup()
+        assert asyncio.get_event_loop() is other_loop
+    finally:
+        asyncio.set_event_loop(original_loop)
+        session_loop.close()
+        other_loop.close()
+
+
 def test_configure_deprecated_model_warning_filters_skips_when_recording() -> None:
     """Session-level deprecated-model warning filters are installed only for playback, not recording."""
     lines: list[tuple[str, str]] = []
@@ -634,5 +687,4 @@ def test_configure_deprecated_model_warning_filters_skips_when_recording() -> No
     assert lines == []
 
     conftest._configure_deprecated_model_warning_filters(make_config('none'))  # pyright: ignore[reportPrivateUsage]
-    assert len(lines) == 2
-    assert all(name == 'filterwarnings' for name, _ in lines)
+    assert lines == [('filterwarnings', line) for line in conftest.deprecated_model_warning_filters('none')]
