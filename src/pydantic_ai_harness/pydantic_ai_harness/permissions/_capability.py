@@ -47,6 +47,11 @@ from pydantic_ai.tools import (
 from pydantic_ai.toolsets import DynamicToolset
 from pydantic_ai.workspaces import Workspace, WorkspaceError, WorkspacePaths, WorkspaceRef
 from pydantic_ai_harness._capabilities import wrapper_chain
+from pydantic_ai_harness._command_readings import (
+    GLOBAL_OPTIONS_BY_PROGRAM,
+    PROGRAM_END,
+    command_readings,
+)
 from pydantic_ai_harness._ipython_code_mode_kinds import IPYTHON_RUN_CODE_KIND
 from pydantic_ai_harness._judge import SerializableToolSelector
 from pydantic_ai_harness._shell_command import shell_command, shell_command_arg
@@ -102,8 +107,8 @@ annotated `ToolAnnotations(read_only=False)`."""
 
 _WHAT: dict[PermissionAction, str] = {'command': 'command', 'write': 'file write', 'tool': 'tool call'}
 
-_PROGRAM_END = r"""(\.(exe|cmd|bat))?["']?"""
-"""What may follow a program's name before its arguments: a Windows suffix such as `.exe`, and a closing quote."""
+_PROGRAM_END = PROGRAM_END
+"""What may follow a program's name before its arguments, as in `_command_readings.PROGRAM_END`."""
 
 DEFAULT_ASK_COMMANDS: tuple[str, ...] = (
     rf'\brm{_PROGRAM_END}\s+(-\S*[rRf]|--recursive\b|--force\b)',
@@ -117,29 +122,10 @@ DEFAULT_ASK_COMMANDS: tuple[str, ...] = (
 )
 """Regular expressions for the commands `'auto'` asks about: forced or recursive deletes, `git push` and
 history rewrites, `sudo`, network clients, and package installs. Each is searched for anywhere in the command,
-ignoring case, and again with the options `git` takes before its subcommand removed, so `git -C repo push` asks.
-A command in a form that removal does not follow, such as an unquoted `$(git rev-parse --show-toplevel)` value, can
-still hide the subcommand. A program's name may end in a Windows suffix such as `.exe`, or be quoted, as in
-`git.exe push`."""
-
-_GIT_VALUE_OPTIONS = r'-[Cc]|--(?:git-dir|work-tree|namespace|config-env|attr-source|shallow-file|super-prefix)'
-"""The options `git` takes before its subcommand whose value is the next word, as in `-C repo` or `--git-dir .git`."""
-_GIT_GLOBAL_OPTIONS = tuple(
-    re.compile(
-        rf'((?<!\.)\bgit{_PROGRAM_END})(?:\s++(?:(?:{_GIT_VALUE_OPTIONS})\s++(?:{part})++|-(?:{part})++))++\s*+',
-        re.IGNORECASE,
-    )
-    for part in (
-        r"""[^\s"'\\;&|<>]|\\.|"(?:[^"\\]|\\.)*+"|'[^']*'""",
-        r"""[^\s"';&|<>]|"[^"]*"|'[^']*'""",
-    )
-)
-"""`git` and one or more options before its subcommand, each with its value when it takes one, quoted or not.
-
-The first pattern reads a backslash as escaping the next character, as POSIX shells do, and the second as part of a
-value, as in the Windows path `C:\\repo\\`. Any other option counts as taking no value, and `.git` is a folder, not
-the program. Every repeat is possessive, so each word has one reading and a command is read once, in linear time.
-"""
+ignoring case, and again with the options `git` and the install programs take before their subcommands removed, so
+`git -C repo push` and `npm --prefix /tmp install left-pad` ask. A command in a form that removal does not follow,
+such as an unquoted `$(git rev-parse --show-toplevel)` value, can still hide the subcommand. A program's name may
+end in a Windows suffix such as `.exe`, or be quoted, as in `git.exe push`."""
 
 _REVIEW_REASON = 'Auto mode asks about this command: no rule allows it, and no review cleared it.'
 _TOOL_REVIEW_REASON = 'Auto mode asks about this tool call: no rule allows it, and no review cleared it.'
@@ -388,11 +374,14 @@ class Permissions(AbstractCapability[AgentDepsT]):
     Each is searched for as written and ignoring case, as macOS and Windows find programs by default, so `GIT push`
     asks like `git push`.
 
-    Each is also searched for in the command with the options `git` takes before its subcommand removed, so
-    `git -C repo push` asks like `git push`. A command in a form that removal does not follow, such as an unquoted
-    `$(git rev-parse --show-toplevel)` value, can still hide the subcommand. A pattern that exempts a spelling with a
-    negative lookahead, such as `^(?!git -C repo status$).+`, does not exempt the command without the options, so that
-    command asks.
+    Each is also searched for in the command with the options `git` and the install programs (`pip`, `npm`,
+    `pnpm`, `yarn`, `gem`, `cargo`, `brew`, `apt`, `apt-get`, `uv`) take before their subcommands removed, so
+    `git -C repo push` asks like `git push` and `npm --prefix /tmp install left-pad` asks like `npm install`.
+    Removal knows a fixed list of each program's options that take a value. Any other option counts as taking
+    none, so a value it does take, as in `npm --scope @x install left-pad`, can still hide the subcommand. A command
+    in a form that removal does not follow, such as an unquoted `$(git rev-parse --show-toplevel)` value, can still
+    hide the subcommand. A pattern that exempts a spelling with a negative lookahead, such as
+    `^(?!git -C repo status$).+`, does not exempt the command without the options, so that command asks.
     """
 
     review: Callable[[RunContext[AgentDepsT], ToolCallPart], Awaitable[bool]] | None = field(
@@ -891,9 +880,10 @@ class Permissions(AbstractCapability[AgentDepsT]):
         if mode == 'read-only' and not allowed:
             reason = f'{label} asks before every {what}.'
             return _Asked(action='command', subject=command, reason=reason, person_only=ceiling)
-        # `git -C repo --no-pager push` runs `git push`, so each pattern also sees the command without those options.
-        # The space keeps what follows them a word of its own, as in `git -C repo"push`.
-        readings = dict.fromkeys((command, *(options.sub(r'\1 ', command) for options in _GIT_GLOBAL_OPTIONS)))
+        # `git -C repo --no-pager push` runs `git push` and `npm --prefix /tmp install x` runs `npm install`, so each
+        # pattern also sees the command without those options. The space keeps what follows them a word of its own,
+        # as in `git -C repo"push`.
+        readings = command_readings(command, GLOBAL_OPTIONS_BY_PROGRAM)
         if any(pattern.search(reading) for reading, pattern in itertools.product(readings, self._patterns)):
             reason = f'{label} asks before {what}s that delete, push, install, or reach the network.'
             return _Asked(action='command', subject=command, reason=reason, person_only=ceiling)

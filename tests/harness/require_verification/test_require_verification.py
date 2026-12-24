@@ -183,6 +183,11 @@ class TestRequireVerification:
             'echo 2 >> app.py',
             'cd pkg\nruff format .',
             'git checkout -- src/',
+            'git -C sub reset --hard',
+            'git --no-pager reset --hard',
+            'git -C sub checkout -- src/',
+            'git -C "sub dir" reset --hard',
+            "git -C '$repo' checkout -- src/",
             'git stash pop',
             'mv app.py main.py',
             'rm app.py',
@@ -213,6 +218,9 @@ class TestRequireVerification:
             'ls > /dev/null 2>&1',
             'echo x->y',
             "git log --format='%h > %s'",
+            'git -C sub status',
+            'git --no-pager log --oneline',
+            'git -C reset status',
         ],
     )
     async def test_read_only_commands_are_not_edits(self, tmp_path: Path, command: str) -> None:

@@ -197,6 +197,195 @@ class _DynamicUnitDurability(RecordingDurability):
     engine_spec = replace(RecordingDurability.engine_spec, wrapped_toolset_kinds=frozenset({'dynamic'}))
 
 
+_INSTALL_PROGRAM_OPTIONS: tuple[tuple[str, tuple[str, ...], str], ...] = (
+    (
+        'pip',
+        (
+            '--python',
+            '--log',
+            '--log-file',
+            '--local-log',
+            '--keyring-provider',
+            '--proxy',
+            '--retries',
+            '--timeout',
+            '--exists-action',
+            '--trusted-host',
+            '--cert',
+            '--client-cert',
+            '--cache-dir',
+            '--use-feature',
+            '--use-deprecated',
+            '--resume-retries',
+        ),
+        'install requests',
+    ),
+    (
+        'npm',
+        (
+            '-c',
+            '-C',
+            '-L',
+            '-m',
+            '-w',
+            '--call',
+            '--message',
+            '--prefix',
+            '--location',
+            '--cache',
+            '--registry',
+            '--userconfig',
+            '--globalconfig',
+            '--proxy',
+            '--https-proxy',
+            '--noproxy',
+            '--cafile',
+            '--cert',
+            '--key',
+            '--ca',
+            '--loglevel',
+            '--workspace',
+            '--include',
+            '--omit',
+            '--only',
+            '--tag',
+            '--before',
+            '--save-prefix',
+            '--fetch-retries',
+            '--fetch-retry-factor',
+            '--fetch-retry-mintimeout',
+            '--fetch-retry-maxtimeout',
+            '--fetch-timeout',
+            '--maxsockets',
+            '--otp',
+            '--editor',
+            '--shell',
+            '--script-shell',
+        ),
+        'install left-pad',
+    ),
+    (
+        'pnpm',
+        (
+            '-C',
+            '-F',
+            '--dir',
+            '--filter',
+            '--store-dir',
+            '--state-dir',
+            '--npmrc-auth-file',
+            '--userconfig',
+            '--workspace-packages',
+            '--registry',
+            '--https-proxy',
+            '--http-proxy',
+            '--no-proxy',
+            '--reporter',
+            '--loglevel',
+            '--filter-prod',
+            '--test-pattern',
+            '--changed-files-ignore-pattern',
+            '--workspace-concurrency',
+            '--env-file',
+        ),
+        'add left-pad',
+    ),
+    (
+        'yarn',
+        (
+            '--cache-folder',
+            '--cwd',
+            '--global-folder',
+            '--https-proxy',
+            '--link-folder',
+            '--modules-folder',
+            '--mutex',
+            '--network-concurrency',
+            '--network-timeout',
+            '--otp',
+            '--preferred-cache-folder',
+            '--proxy',
+            '--registry',
+            '--use-yarnrc',
+            '--emoji',
+            '--prod',
+            '--production',
+            '--scripts-prepend-node-path',
+        ),
+        'add left-pad',
+    ),
+    ('gem', ('-C', '--config-file'), 'install rake'),
+    ('cargo', ('--color', '--config', '--explain', '-Z', '-C'), 'install ripgrep'),
+    (
+        'apt',
+        (
+            '-o',
+            '-c',
+            '-t',
+            '-a',
+            '-P',
+            '-S',
+            '--option',
+            '--config-file',
+            '--target-release',
+            '--default-release',
+            '--host-architecture',
+            '--build-profiles',
+            '--snapshot',
+            '--comment',
+            '--cli-version',
+            '-e',
+            '--error-on',
+            '--with-source',
+        ),
+        'install nano',
+    ),
+    (
+        'apt-get',
+        (
+            '-o',
+            '-c',
+            '-t',
+            '-a',
+            '-P',
+            '-S',
+            '--option',
+            '--config-file',
+            '--target-release',
+            '--default-release',
+            '--host-architecture',
+            '--build-profiles',
+            '--snapshot',
+            '--comment',
+            '--cli-version',
+            '-e',
+            '--error-on',
+            '--with-source',
+        ),
+        'install nano',
+    ),
+    (
+        'uv',
+        (
+            '--cache-dir',
+            '--color',
+            '--allow-insecure-host',
+            '--trusted-host',
+            '--tls-ca-store',
+            '--directory',
+            '--project',
+            '--config-file',
+            '--preview-features',
+            '--python-preference',
+            '--python-fetch',
+        ),
+        'add httpx',
+    ),
+)
+"""Each install program, the options it takes before its subcommand with a separate value, and the subcommand
+they precede. `brew` takes no value before `install`, so it has no rows here."""
+
+
 class TestPermissions:
     async def test_full_runs_everything_without_asking(self, tmp_path: Path) -> None:
         (tmp_path / 'doomed').mkdir()
@@ -752,12 +941,16 @@ class TestPermissions:
             (['\\bgit\\s+-C\\b'], 'git -C sub status', 'ask'),
             (['\\brm\\b'], 'git -C sub push', 'allow'),
             ([], 'git -C sub push', 'allow'),
+            (['\\bnpm\\s+test\\b'], 'npm --prefix /tmp test', 'ask'),
+            (['\\bnpm\\s+test\\b'], 'npm --prefix /tmp install left-pad', 'allow'),
+            ([], 'npm --prefix /tmp install left-pad', 'allow'),
         ],
     )
-    async def test_own_ask_commands_skip_git_global_options(
+    async def test_own_ask_commands_skip_global_options(
         self, ask_commands: list[str], command: str, verdict: str
     ) -> None:
-        """A caller's own patterns are searched for the same way, and a list without the git patterns asks about none."""
+        """A caller's own patterns are searched for the same way, for git and install commands alike, and a list
+        without the patterns asks about none."""
         agent = Agent[None, 'str | DeferredToolRequests'](
             _calls(('run_command', {'command': command})),
             deps_type=type(None),
@@ -769,6 +962,103 @@ class TestPermissions:
         result = await agent.run('go')
 
         assert ('ask' if isinstance(result.output, DeferredToolRequests) else 'allow') == verdict
+
+    @pytest.mark.parametrize(
+        ('command', 'verdict'),
+        [
+            ('npm --prefix /tmp install left-pad', 'ask'),
+            ('pnpm --dir /tmp add left-pad', 'ask'),
+            ('pip --quiet install requests', 'ask'),
+            ('uv --directory pkg add httpx', 'ask'),
+            ('cargo --color always install ripgrep', 'ask'),
+            ('apt-get -o Debug::pkgProblemResolver=yes install nano', 'ask'),
+            ('pip3 --cache-dir /tmp/cache install requests', 'ask'),
+            ('npm -C /tmp install left-pad', 'ask'),
+            ('npm -C/tmp install left-pad', 'ask'),
+            ('npm --prefix=/tmp install left-pad', 'ask'),
+            ('npm --color install left-pad', 'ask'),
+            ('npm -l install left-pad', 'ask'),
+            ('apt-get -s install nano', 'ask'),
+            ('npm -gC /tmp install left-pad', 'ask'),
+            ('apt-get -yo Dpkg::Options::=--force-confold install nano', 'ask'),
+            ('cargo -qC /tmp install ripgrep', 'ask'),
+            ('cargo -vZ unstable-options install ripgrep', 'ask'),
+            ('pnpm -rF pkg add left-pad', 'ask'),
+            ('pnpm -gC /tmp add left-pad', 'ask'),
+            ('yarn --emoji true add left-pad', 'ask'),
+            ('npm --tmp install left-pad', 'ask'),
+            ('gıt -C repo push', 'ask'),
+            ('gİt -C repo push', 'ask'),
+            ('pnpm -C /tmp add left-pad', 'ask'),
+            ('pnpm --color install left-pad', 'ask'),
+            ('yarn --cwd /tmp add left-pad', 'ask'),
+            ('yarn --cache-folder=/tmp/cache install', 'ask'),
+            ('gem --config-file /tmp/gemrc install rake', 'ask'),
+            ('gem --quiet install rake', 'ask'),
+            ('cargo +nightly install ripgrep', 'ask'),
+            ('cargo +nightly --color always install ripgrep', 'ask'),
+            ('cargo -Z unstable-options install ripgrep', 'ask'),
+            ('cargo -Zunstable-options install ripgrep', 'ask'),
+            ('brew -v install wget', 'ask'),
+            ('brew --verbose install wget', 'ask'),
+            ('apt -o k=v install nano', 'ask'),
+            ('apt-get -t stable install nano', 'ask'),
+            ('apt-get -tunstable install nano', 'ask'),
+            ('apt -ttrixie install nano', 'ask'),
+            ('uv --directory pkg pip install httpx', 'ask'),
+            ('uv --project pkg tool install ruff', 'ask'),
+            ('npm --prefix "my dir" install left-pad', 'ask'),
+            ("npm --prefix 'my dir' install left-pad", 'ask'),
+            ('npm --prefix /tmp --loglevel error install left-pad', 'ask'),
+            ('cd sub && npm --prefix /tmp install left-pad', 'ask'),
+            ('npm --prefix install install left-pad', 'ask'),
+            ('NPM --PREFIX /tmp INSTALL left-pad', 'ask'),
+            ('npm.cmd --prefix /tmp install left-pad', 'ask'),
+            ('npm --prefix /tmp run install', 'allow'),
+            ('npm --prefix /tmp test', 'allow'),
+            ('pip --quiet list', 'allow'),
+            ('pip --python install list', 'allow'),
+            ('npm --unknown value install left-pad', 'allow'),
+            ('cargo --color always check', 'allow'),
+            ('cargo +nightly test', 'allow'),
+            ('uv --directory pkg sync', 'allow'),
+            ('yarn --cwd /tmp remove left-pad', 'allow'),
+            ('yarn --production install', 'ask'),
+            ('yarn --prod install --frozen-lockfile', 'ask'),
+            ('yarn --prod --cwd /tmp add left-pad', 'ask'),
+            ('yarn --emoji add left-pad', 'allow'),
+            ('npm --scope @x install left-pad', 'allow'),
+            ('gem --quiet list', 'allow'),
+            ('brew -v list', 'allow'),
+            ('apt-get -o k=v check', 'allow'),
+            ('npm --prefix /tmp; echo install', 'allow'),
+            ('npm --prefix /tmp installx', 'allow'),
+            ('legit --prefix /tmp install', 'allow'),
+            ('git -C sub status', 'allow'),
+        ],
+    )
+    async def test_ask_commands_skip_install_global_options(self, command: str, verdict: str) -> None:
+        """An install spelled with its program's global options asks like the bare spelling.
+
+        An option outside its program's value-taking options takes no value, so `npm --unknown value install` is
+        not an install, and an option's value is never read as the subcommand, as in `pip --python install list`.
+        """
+        assert await _verdict(command, [], 'auto') == verdict
+
+    @pytest.mark.parametrize(
+        'command',
+        [
+            pytest.param(f'{program} {option} value {subcommand}', id=f'{program} {option}')
+            for program, options, subcommand in _INSTALL_PROGRAM_OPTIONS
+            for option in options
+        ],
+    )
+    async def test_ask_commands_skip_each_install_value_option(self, command: str) -> None:
+        """Each value-taking option of each install program, in its separate-word spelling, is read out with its value.
+
+        The option lists are this test's own copy, so dropping one from the implementation fails here.
+        """
+        assert await _verdict(command, [], 'auto') == 'ask'
 
 
 def _run_command(command: str) -> str:
