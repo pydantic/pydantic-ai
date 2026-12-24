@@ -20,9 +20,8 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 import anyio
 
 from pydantic_ai import AgentStreamEvent, CapabilityEvent, ModelRequestNode, capture_run_messages
-from pydantic_ai._run_context import permission_layers  # Private core waiver, #18151.
 
-# Private import, under a recorded waiver until #18151's public shape: there is no public read of the tool calls
+# Private import, under a recorded waiver until #18246's public shape: there is no public read of the tool calls
 # reserved against a shared usage.
 from pydantic_ai._usage_reservations import reserved_requests, reserved_tool_calls, reserving_all
 from pydantic_ai._utils import replace_no_init
@@ -101,7 +100,7 @@ from pydantic_ai_harness._usage import run_with_count_tokens_fallback
 from pydantic_ai_harness.deny_unanswered._capability import find_deny_unanswered
 from pydantic_ai_harness.permissions._capability import (
     CarriedLayer,
-    carried_layers,
+    call_layers,
     carrying_managed_layer,
     inherited_managed_permissions,
     managed_layer_specs,
@@ -1187,8 +1186,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         self, name: str, tool_args: dict[str, Any], ctx: RunContext[AgentDepsT], tool: ToolsetTool[AgentDepsT]
     ) -> Any:
         """Run a tool with the managed layer the call carried into its durable unit, if any, in effect."""
-        layers = permission_layers(ctx)
-        with carrying_managed_layer(None if layers is None else carried_layers(layers)):
+        with carrying_managed_layer(call_layers(ctx)):
             return await self._call_marking_unstarted(name, tool_args, ctx, tool)
 
     def _prepare_control(self, ctx: RunContext[AgentDepsT], tool_def: ToolDefinition) -> ToolDefinition | None:

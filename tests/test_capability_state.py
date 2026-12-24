@@ -21,6 +21,7 @@ import anyio.lowlevel
 import pytest
 
 from pydantic_ai import Agent, AgentRunResult, RunContext
+from pydantic_ai._run_context import get_current_run_context
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.capabilities import (
     AbstractCapability,
@@ -915,6 +916,83 @@ async def test_parallel_tool_calls_changing_different_states_or_only_reading_don
     # The reading call started before the writing one finished, so it read the value from before.
     assert read == [[]]
     assert notebook.reports == [(['page'], ['margin'], 2)]
+
+
+@dataclass
+class Trail(AbstractCapability[None]):
+    """Records what each call's hooks and tool see of its `scope='tool_call'` state."""
+
+    seen: list[tuple[str, list[str]]] = field(default_factory=list[tuple[str, list[str]]])
+
+    steps: ClassVar[CapabilityState[list[str]]] = CapabilityState(list[str], scope='tool_call', tool_access='copy')
+
+    async def for_run(self, ctx: RunContext[None]) -> AbstractCapability[None]:
+        return copy(self)
+
+    async def before_tool_execute(
+        self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+    ) -> ValidatedToolArgs:
+        self.steps(ctx).append(f'before {call.tool_name}')
+        return args
+
+    async def after_tool_execute(
+        self,
+        ctx: RunContext[None],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: ValidatedToolArgs,
+        result: object,
+    ) -> object:
+        self.seen.append((f'after {call.tool_name}', list(self.steps(ctx))))
+        return result
+
+
+async def test_tool_call_state_is_fresh_for_each_call_and_not_written_back() -> None:
+    trail = Trail()
+    agent = Agent(FunctionModel(_calls('outer', 2)), capabilities=[trail], deps_type=type(None))
+
+    @agent.tool
+    async def outer(ctx: RunContext[None]) -> str:
+        # `trail` is the instance the agent was built with, and the hooks ran on the run's copy of it.
+        trail.steps(ctx).append('in outer')
+        ambient = get_current_run_context()
+        assert ambient is not None and trail.steps(ambient) is trail.steps(ctx)
+        trail.seen.append(('outer', list(trail.steps(ctx))))
+        assert ctx.tool_manager is not None
+        return str(await ctx.tool_manager.handle_call(ToolCallPart('inner', {})))
+
+    @agent.tool
+    async def inner(ctx: RunContext[None]) -> str:
+        trail.seen.append(('inner', list(trail.steps(ctx))))
+        return 'done'
+
+    await agent.run('go')
+    assert (
+        trail.seen
+        == [
+            ('outer', ['before outer', 'in outer']),
+            ('inner', ['before inner']),
+            ('after inner', ['before inner']),
+            ('after outer', ['before outer']),
+        ]
+        * 2
+    )
+
+
+async def test_tool_call_state_outside_a_tool_call_raises() -> None:
+    @dataclass
+    class ReadsTooEarly(Trail):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            self.steps(ctx)
+
+    with pytest.raises(UserError, match=r"`Trail.steps` has `scope='tool_call'`, so it's only available during a tool"):
+        await Agent(TestModel(), capabilities=[ReadsTooEarly()], deps_type=type(None)).run('go')
+
+
+def test_tool_call_state_needs_copy_access() -> None:
+    with pytest.raises(UserError, match="needs `tool_access='copy'`"):
+        CapabilityState(list[str], scope='tool_call')
 
 
 async def test_parallel_sync_tools_reading_state_first_get_one_value() -> None:

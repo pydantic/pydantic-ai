@@ -80,7 +80,7 @@ from pydantic_ai import (
 )
 from pydantic_ai._capability_state import CapabilityStateValues
 from pydantic_ai._instrumentation import include_content_ctx
-from pydantic_ai._run_context import AnchoredEvidence, get_current_run_context, set_permission_layers
+from pydantic_ai._run_context import AnchoredEvidence, get_current_run_context
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.capabilities import (
     MCP,
@@ -4399,16 +4399,21 @@ async def test_cache_policy_empty_inputs():
     assert result is None
 
 
-def test_cache_key_projects_permission_layers_only_when_set():
-    """A delegation under another managed layer can end differently, so the layer forks the key; none leaves it as it was.
+def test_cache_key_projects_tool_call_state_only_when_set():
+    """A tool can read what its call's hooks set, so another value forks the key; none leaves it as it was.
 
     A unit test: no provider response shows a cache key, so the projection is asserted directly.
     """
-    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
-    assert '_permission_layers' not in projected_cache_inputs({'ctx': ctx})['ctx']
-    layer: list[dict[str, Any]] = [{'max_mode': 'auto', 'managed_rules': [], 'ask_commands': []}]
-    set_permission_layers(ctx, layer)
-    assert projected_cache_inputs({'ctx': ctx})['ctx']['_permission_layers'] == layer
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage()).with_capability_state()
+    notes = _CallNotes()
+    assert notes.lines(ctx) == []
+    assert '_tool_call_state' not in projected_cache_inputs({'ctx': ctx})['ctx']
+    notes.lines(ctx).append('noted')
+    assert projected_cache_inputs({'ctx': ctx})['ctx']['_tool_call_state'] == {'_CallNotes.lines': ['noted']}
+
+
+class _CallNotes(AbstractCapability[None]):
+    lines: ClassVar[CapabilityState[list[str]]] = CapabilityState(list[str], scope='tool_call', tool_access='copy')
 
 
 def test_cache_key_projects_model_request_parameters_only_when_set():
@@ -4516,7 +4521,7 @@ def test_cache_key_run_context_projection_is_exhaustive():
         '_tool_name_path',  # so keys of toolsets listed outside a name-changing wrapper don't change
         'deadline',  # so keys of runs without a `timeout=` don't change
         'user_id',  # so keys of runs without one don't change
-        '_permission_layers',  # so keys of calls without a managed layer don't change
+        '_tool_call_state',  # so keys of calls whose hooks set no `scope='tool_call'` state don't change
         'model_request_parameters',  # set only while `process_history` runs, so keys of tool tasks don't change
     }
     ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())

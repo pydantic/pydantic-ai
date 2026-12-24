@@ -11,6 +11,7 @@ exchange shows, so the model is a `FunctionModel`.
 from __future__ import annotations
 
 import asyncio
+from copy import copy
 from dataclasses import dataclass, field, replace
 from typing import ClassVar
 
@@ -155,6 +156,75 @@ async def test_tool_changes_to_copy_state_survive_a_replay():
     await build(replayed).run('Go')
     assert tool_runs == []
     assert replayed.reports == first.reports
+
+
+@dataclass
+class Limits(AbstractCapability[None]):
+    """A hook limits each call, and reports the limits the call is left with."""
+
+    reports: list[tuple[str, list[str]]] = field(default_factory=list[tuple[str, list[str]]])
+
+    limits: ClassVar[CapabilityState[list[str]]] = CapabilityState(list[str], scope='tool_call', tool_access='copy')
+
+    async def for_run(self, ctx: RunContext[None]) -> AbstractCapability[None]:
+        return copy(self)
+
+    async def before_tool_execute(
+        self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+    ) -> ValidatedToolArgs:
+        self.limits(ctx).append(f'limits {call.tool_name}')
+        return args
+
+    async def after_tool_execute(
+        self,
+        ctx: RunContext[None],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: ValidatedToolArgs,
+        result: object,
+    ) -> object:
+        self.reports.append((call.tool_name, list(self.limits(ctx))))
+        return result
+
+
+async def test_tool_call_state_reaches_the_calls_unit_and_isnt_recorded_in_its_result():
+    journal: dict[tuple[str, int], object] = {}
+    seen: list[tuple[str, list[str]]] = []
+
+    def build(limits: Limits) -> Agent[None, str]:
+        agent = Agent(
+            FunctionModel(_sequential_calls('outer')),
+            name='limited',
+            deps_type=type(None),
+            capabilities=[limits, JournalDurability(journal)],
+        )
+
+        @agent.tool
+        async def outer(ctx: RunContext[None]) -> str:
+            assert limits.limits(ctx) == ['limits outer']
+            limits.limits(ctx).append('changed in the unit')
+            assert ctx.tool_manager is not None
+            return str(await ctx.tool_manager.handle_call(ToolCallPart('inner', {}, tool_call_id='nested')))
+
+        @agent.tool
+        def inner(ctx: RunContext[None]) -> str:
+            seen.append(('inner', list(limits.limits(ctx))))
+            return 'done'
+
+        return agent
+
+    first = Limits()
+    await build(first).run('Go')
+    assert seen == [('inner', ['limits inner'])]
+    assert first.reports == [('inner', ['limits inner']), ('outer', ['limits outer'])]
+    tool_payloads = [payload for (name, _), payload in journal.items() if 'call_tool' in name]
+    assert tool_payloads and not any('capability_state' in str(payload) for payload in tool_payloads)
+
+    replayed = Limits()
+    await build(replayed).run('Go')
+    assert len(seen) == 1
+    assert replayed.reports == [('outer', ['limits outer'])]
 
 
 async def test_refused_state_inside_a_unit_names_the_copy_option():

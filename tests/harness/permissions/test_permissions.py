@@ -65,6 +65,7 @@ from pydantic_ai.toolsets import (
     PrefixedToolset,
     RenamedToolset,
 )
+from pydantic_ai.usage import RunUsage
 from pydantic_ai.workspaces import (
     CommandResult,
     LocalWorkspaceBackend,
@@ -188,6 +189,20 @@ class _ToolUnitDurability(SerializedContextDurability):
     """Runs function tool calls in units of their own too, as Temporal does."""
 
     engine_spec = replace(SerializedContextDurability.engine_spec, wrapped_toolset_kinds=frozenset({'function'}))
+
+
+class _EditedPayloadDurability(_ToolUnitDurability):
+    """Changes the payload each unit's context is rebuilt from, as a worker on another version would."""
+
+    def __init__(self, edit: Callable[[dict[str, object]], None]) -> None:
+        super().__init__(name='edited_payload', isolated=True)
+        self._edit = edit
+
+    def _durable_run_context(self, ctx: RunContext[object]) -> RunContext[object]:
+        payload = DurableRunContext.serialize_run_context(ctx)
+        if ctx.tool_name == 'delegate_task':
+            self._edit(payload)
+        return DurableRunContext.restore(payload, deps=ctx.deps, agent=ctx.agent, engine_spec=self.engine_spec)
 
 
 class _AgentlessUnitDurability(SerializedContextDurability):
@@ -4408,7 +4423,7 @@ class TestInheritedBySubAgents:
         [tool_unit] = [key for name, key in durability.calls if 'check' in name]
         contexts: list[RunContext[object]] = [value for value in tool_unit if isinstance(value, RunContext)]
         [ctx] = contexts
-        assert '_permission_layers' not in DurableRunContext.serialize_run_context(ctx)
+        assert '_tool_call_state' not in DurableRunContext.serialize_run_context(ctx)
 
     @staticmethod
     async def _durable_delegation(
@@ -4517,6 +4532,50 @@ class TestInheritedBySubAgents:
                 'A managed permission rule denied this tool call, so it did not run. Do not retry it. Reason: Checks are off.'
             ]
         )
+
+    @staticmethod
+    async def _delegation_in_a_tool_unit(edit: Callable[[dict[str, object]], None]) -> list[str]:
+        """What a denied tool told a delegate whose delegation ran in a tool unit, its payload changed by `edit`."""
+        observed: list[str] = []
+
+        def check() -> str:
+            return 'ran'  # pragma: no cover
+
+        child = Agent[object, str](
+            call_then_echo('check', {}, 'c1', 'child done', observed), deps_type=object, tools=[Tool(check)]
+        )
+        parent = Agent[object, str](
+            call_then_echo('delegate_task', {'agent_name': 'child', 'task': 'go'}, 'd1', 'parent done'),
+            deps_type=object,
+            capabilities=[
+                SubAgents[object](agents=[SubAgent(child, name='child')], agent_folders=None),
+                _EditedPayloadDurability(edit),
+                Permissions[object](managed_rules=[PermissionRule('deny', tools=['check'])]),
+            ],
+        )
+        assert (await parent.run('go')).output == 'parent done'
+        return observed
+
+    @pytest.mark.parametrize('other_version_key', ['_tool_call_state', '_permission_layers'])
+    async def test_a_layer_holds_between_workers_on_2_84_and_later(self, other_version_key: str) -> None:
+        """In a rolling deploy either side may dispatch the unit, and a dropped layer would lift the limits."""
+
+        def drop_key(payload: dict[str, object]) -> None:
+            del payload[other_version_key]
+
+        assert await self._delegation_in_a_tool_unit(drop_key) == snapshot(
+            ['A managed permission rule denied this tool call, so it did not run. Do not retry it.']
+        )
+
+    async def test_a_unit_whose_layers_cannot_be_read_is_refused(self) -> None:
+        """In a unit, no answer must not read as no limits."""
+
+        def not_a_tool_call(payload: dict[str, object]) -> None:
+            del payload['_tool_call_state'], payload['_permission_layers']
+            payload['tool_call_id'] = None
+
+        with pytest.raises(UserError, match='only available during a tool call'):
+            await self._delegation_in_a_tool_unit(not_a_tool_call)
 
     async def test_a_metadata_match_json_would_change_is_refused(self) -> None:
         managed = Permissions[object](managed_rules=[PermissionRule('deny', tools={'tags': ('abc',)})])
@@ -4737,6 +4796,15 @@ class TestInheritedInDurableUnits:
             TemporalRunContext[object](deps=None, tool_name='delegate_task'), 'worker', 'hello'
         )
         assert result == 'worker'
+
+    async def test_an_application_may_call_the_toolset_itself(self) -> None:
+        """A context built by hand has no layers to lose, so the delegation runs."""
+        worker = Agent[object, str](TestModel(custom_output_text='worker done'), name='worker', deps_type=object)
+        toolset = self._toolset(worker)
+        ctx = RunContext[object](deps=None, model=TestModel(), usage=RunUsage())
+        tool = (await toolset.get_tools(ctx))['delegate_task']
+        args = {'agent_name': 'worker', 'task': 'go'}
+        assert 'worker done' in str(await toolset.call_tool('delegate_task', args, ctx, tool))
 
 
 class TestReviewerApprovals:

@@ -1,0 +1,5 @@
+{
+  "against": "v2.84.0",
+  "reason": "Removes the private `RunContext._permission_layers`, documented as not part of the public API, which only the harness set through private helpers. `CapabilityState` with `scope='tool_call'` replaces it, and payloads that carry it are still read.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/20196"
+}

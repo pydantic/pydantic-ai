@@ -32,7 +32,7 @@ from pydantic_ai._instrumentation import DEFAULT_INSTRUMENTATION_VERSION
 from . import _utils, messages as _messages
 from ._appended_messages import AppendedMessages
 from ._cancel import current_run_clock
-from ._capability_state import CapabilityStateValues
+from ._capability_state import CapabilityStateValues, ToolCallState
 from ._compaction_requests import CompactionRequests, RequestedCompaction
 from ._context_size import context_tokens
 from ._deferred_capabilities import CodeUnloadedCache
@@ -272,18 +272,6 @@ def context_window_fraction(messages: Sequence[_messages.ModelMessage], context_
             tokens = context_tokens(message)
             return tokens / context_window if tokens else None
     return None
-
-
-@dataclasses.dataclass
-class _PermissionLayers:
-    """Private implementation detail -- not part of the public API.
-
-    The managed permission layers one tool call carries into the durable units it starts, as JSON-able data set by
-    the harness `Permissions` and `SubAgents` capabilities. A dedicated type rather than a general bag, so no other
-    capability's value can pass for a permission layer.
-    """
-
-    layers: list[dict[str, Any]] | None = None
 
 
 @dataclasses.dataclass(repr=False, kw_only=True)
@@ -724,12 +712,12 @@ class RunContext(Generic[RunContextAgentDepsT]):
     too. Not carried into a durable unit: a run started there is started in the unit's context.
     """
 
-    _permission_layers: _PermissionLayers = field(default_factory=_PermissionLayers, repr=False, compare=False)
+    _tool_call_state: ToolCallState | None = field(default=None, repr=False, compare=False)
     """Private implementation detail — not part of the public API; do not read or write.
 
-    Fresh for every tool call's execution context, so a layer set while one call runs never reaches another; the
-    `dataclasses.replace` copies made within one call share it, as intended. Read through `permission_layers`, also
-    inside a durable unit, where it arrives only when it was set.
+    The current tool call's `scope='tool_call'` [`CapabilityState`][pydantic_ai.capabilities.CapabilityState] values.
+    Fresh for every tool call's execution context, so a value set for one call never reaches another. `None` outside a
+    tool call.
     """
 
     _tool_name_path: ToolNamePath = field(default=(), repr=False, compare=False)
@@ -1400,10 +1388,14 @@ class RunContext(Generic[RunContextAgentDepsT]):
         Reuse the returned context across calls that belong to one test run. Copies made with
         [`attributed_to`][pydantic_ai.tools.RunContext.attributed_to] share its state. This doesn't run
         activation or teardown hooks. An agent run already supplies its own state.
+
+        State with `scope='tool_call'` acts as a single tool call's on the returned context, whichever hooks you call
+        with it. To test that a second call starts fresh, run an agent that makes two.
         """
         if self._run_state is not None:
             raise UserError('This context already has capability state. Use a hand-built `RunContext` instead.')
-        return replace(self, _run_state=CapabilityStateValues())
+        run_state = CapabilityStateValues()
+        return replace(self, _run_state=run_state, _tool_call_state=run_state.new_tool_call_state())
 
     def attributed_to(self, capability: AbstractCapability[RunContextAgentDepsT]) -> RunContext[RunContextAgentDepsT]:
         """A copy of this context that acts as `capability`'s own, as the context its hooks receive during a run does.
@@ -2137,17 +2129,6 @@ def _run_context_init_with_capability_loaded(
 # keyword is invisible to `replace()`, and `@wraps` keeps `inspect.signature` resolving to the real
 # one. `TemporalRunContext` defines its own `__init__` and is unaffected either way.
 RunContext.__init__ = _run_context_init_with_capability_loaded
-
-
-def permission_layers(ctx: RunContext[Any]) -> list[dict[str, Any]] | None:
-    """Private: the managed permission layers the current tool call carries, `None` when none were set."""
-    holder = getattr(ctx, '_permission_layers', None)
-    return holder.layers if isinstance(holder, _PermissionLayers) else None
-
-
-def set_permission_layers(ctx: RunContext[Any], layers: list[dict[str, Any]]) -> None:
-    """Private: carry `layers` into the durable units the current tool call starts."""
-    ctx._permission_layers.layers = layers  # pyright: ignore[reportPrivateUsage]
 
 
 def with_tool_name_path(ctx: RunContext[AgentDepsT], path: ToolNamePath) -> RunContext[AgentDepsT]:
