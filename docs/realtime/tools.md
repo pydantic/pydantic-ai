@@ -27,15 +27,18 @@ the session goes on receiving: a consumer that catches it and iterates again kee
 asked for afterwards is answered as usual. Otherwise the session stops receiving, the audio and transcript views
 end, and the exception is raised when the session closes. If the receive side has already ended, an outbound session
 method raises the failure instead; it is delivered only once.
-A [`UsageLimitExceeded`][pydantic_ai.exceptions.UsageLimitExceeded] sends nothing, as the result would ask for
-another request: the model never gets it, so the exchange the call was part of ends with a
-`RealtimeTurnCompleteEvent` after the exception (see [the turn boundary](events.md#the-turn-boundary)), as it does
-when the failure can't be sent.
-The failed call is recorded with `outcome='failed'`, so the settled history can be passed to
+A tool that raised is recorded with `outcome='failed'`, so the settled history can be passed to
 [`Agent.run(message_history=...)`][pydantic_ai.agent.AbstractAgent.run].
 To give the model something better to go on than the generic failure, raise `ToolFailed` from the tool, or use the
 general [`on_tool_execute_error`][pydantic_ai.capabilities.AbstractCapability.on_tool_execute_error] capability hook,
 which also applies in realtime and can turn an exception into a replacement result or `ModelRetry`.
+
+A tool that returned is recorded with what it returned, and gets its `FunctionToolResultEvent`, even when its result
+can't be delivered: the link drops as the result, or what goes out ahead of it, is sent, or the result would ask for
+a request past a [usage limit](../agent.md#usage-limits), in which case nothing is sent. No failure is sent in its
+place, the exception is raised to you, and as the model never gets the result, the exchange the call was part of ends
+with a `RealtimeTurnCompleteEvent` after the exception (see [the turn boundary](events.md#the-turn-boundary)), as it
+does when a failed tool's result can't be sent.
 
 Tool return values reach the model exactly as in a
 [standard run](../tools-advanced.md#advanced-tool-returns): the model receives the string rendering
@@ -102,7 +105,7 @@ says which:
 | --- | --- | --- |
 | `'always'` | OpenAI (GPT-Live and gpt-realtime), Azure OpenAI, xAI, `gemini-3.8-live-extended-thinking` | The model keeps talking; there's no mode that waits |
 | `'optional'` | Gemini native-audio models, `gemini-3.8-live`, `gemini-4-live` | The model waits for the result, unless the session asks otherwise |
-| `'never'` | Other Gemini Live models, ElevenLabs Agents | The model waits for the result |
+| `'never'` | Other Gemini Live models, ElevenLabs Agents, Fish Audio Agents | The model waits for the result |
 
 On an `'optional'` model, set the shared
 [`async_tool_calls`][pydantic_ai.realtime.RealtimeModelSettings.async_tool_calls] setting to `True` to
@@ -201,7 +204,10 @@ with no handler, the model is told the tool cannot complete during a realtime se
 never runs.
 
 The handler resolves each call inline: approve it (the tool then runs and returns normally), deny it
-(recorded with `outcome='denied'`), substitute a result, or request a retry. This handler approves
+(recorded with `outcome='denied'`), substitute a result, or request a retry. As in a standard run, an
+approved call counts toward a [`tool_calls_limit`](../agent.md#usage-limits) and a denied one doesn't.
+A call approved past the limit doesn't run: it's recorded with `outcome='interrupted'` and the session
+raises [`UsageLimitExceeded`][pydantic_ai.exceptions.UsageLimitExceeded]. This handler approves
 small refunds from policy and denies the rest:
 
 ```python

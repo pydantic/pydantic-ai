@@ -11,7 +11,7 @@ import pytest
 from pydantic import JsonValue
 from rich.console import Console
 
-from pydantic_ai import Agent
+from pydantic_ai import Agent, models
 from pydantic_ai.capabilities import AgentCapability
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
@@ -132,7 +132,10 @@ async def test_the_model_consults_an_advisor_built_by_pax(tmp_path: Path) -> Non
     assert (usage.requests, usage.input_tokens, usage.output_tokens) == (3, 1020, 710)
 
 
-async def test_the_advisor_model_s_saved_settings_reach_each_consultation() -> None:
+@pytest.mark.parametrize('left_to_core', [False, True])
+async def test_the_advisor_model_s_saved_settings_reach_each_consultation(
+    monkeypatch: pytest.MonkeyPatch, left_to_core: bool
+) -> None:
     """What `/model settings` saved for the advisor model, such as a `store: false` opt-out, applies to its requests."""
     seen: list[object] = []
 
@@ -140,8 +143,15 @@ async def test_the_advisor_model_s_saved_settings_reach_each_consultation() -> N
         seen.append(info.model_settings)
         return ModelResponse(parts=[TextPart('Patch it.')])
 
+    wise = FunctionModel(advise, settings={'temperature': 0.9, 'timeout': 30})
+
+    def infer_model(model: Model | str) -> Model:
+        return model if isinstance(model, Model) else wise
+
+    monkeypatch.setattr(models, 'infer_model', infer_model)
+
     async def resolve(name: str) -> Model | str:
-        return FunctionModel(advise, settings={'temperature': 0.9, 'timeout': 30})
+        return name if left_to_core else wise
 
     saved: ModelSettings = {'temperature': 0.2, 'extra_body': {'store': False}}
     settings: dict[str, JsonValue] = {'model': 'fixture:wise'}

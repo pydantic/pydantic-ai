@@ -18,15 +18,14 @@ As with any capability event, a listener that raises aborts the parent run.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Annotated, ClassVar, Literal, TypeAlias
 
 from pydantic import AliasChoices, Field, model_validator
-from typing_extensions import deprecated
 
 from pydantic_ai import AgentStreamEvent, CapabilityEvent
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.usage import RunUsage, UsageLimits
-from pydantic_ai_harness._warn import HarnessDeprecationWarning
 from pydantic_ai_harness.sub_agents._parent_message import TaskAuthority
 
 SUB_AGENTS_EVENTS = 'sub_agents'
@@ -77,13 +76,6 @@ class DelegationStartedEvent(CapabilityEvent, namespace=SUB_AGENTS_EVENTS, name=
     task_id: str | None = None
     parent_task_id: _ParentTaskId = None
     """The task whose run started this one, or `None` when the top-level run did."""
-    inherits_tools: bool
-    """Whether the parent's own tools were passed to the child run (`SubAgents.inherit_tools`)."""
-
-    @property
-    @deprecated('`parent_id` is deprecated, use `parent_task_id` instead.', category=HarnessDeprecationWarning)
-    def parent_id(self) -> str | None:
-        return self.parent_task_id
 
 
 @dataclass(kw_only=True)
@@ -110,6 +102,8 @@ class DelegationFinishedEvent(CapabilityEvent, namespace=SUB_AGENTS_EVENTS, name
     """The task whose run started this one, or `None` when the top-level run did."""
     duration_ms: float
     """Wall-clock milliseconds from just after the start event was emitted until the delegation settled."""
+    error_summary: str | None = None
+    """Framework-authored one-line summary for a classified model/provider error, or `None`."""
 
     @model_validator(mode='before')
     @classmethod
@@ -122,20 +116,6 @@ class DelegationFinishedEvent(CapabilityEvent, namespace=SUB_AGENTS_EVENTS, name
         ):
             return {**data, 'duration_ms': seconds * 1000}
         return data
-
-    @property
-    @deprecated(
-        '`duration_seconds` is deprecated, use `duration_ms` instead, which is in milliseconds.',
-        category=HarnessDeprecationWarning,
-    )
-    def duration_seconds(self) -> float:
-        """Deprecated: `duration_ms` in seconds."""
-        return self.duration_ms / 1000
-
-    @property
-    @deprecated('`parent_id` is deprecated, use `parent_task_id` instead.', category=HarnessDeprecationWarning)
-    def parent_id(self) -> str | None:
-        return self.parent_task_id
 
 
 @dataclass(kw_only=True)
@@ -252,7 +232,17 @@ class TaskRequestEvent(ParentMessageEvent, abstract=True):
     """Whether the sub-agent's stream events are forwarded as `TaskProgressEvent`s."""
 
     usage_limits: UsageLimits | None = None
-    """The delegating run's usage limits, which a worker in another process applies to the sub-agent's own usage."""
+    """The delegating run's usage limits, which a worker in another process applies to the sub-agent's own usage.
+
+    With `SubAgents(forward_usage=True)`, the default, it's what's left of them when the task is sent, as the worker's
+    usage starts from zero and is added to the delegating run's only when the task settles."""
+
+    deadline: datetime | None = None
+    """When the delegating run must finish by (its `RunContext.deadline`), which a worker in another process applies
+    to the sub-agent's run, or `None` if it has none.
+
+    The worker turns it into a timeout with its own clock, so clock skew between the two machines moves it. A worker that
+    reaches it reports the task as failed."""
 
     trace_context: dict[str, str] = field(default_factory=dict[str, str])
     """W3C trace context of the delegation, so a worker in another process continues the delegating run's trace."""
@@ -444,8 +434,3 @@ class AgentCreatedEvent(_Vetoable, CapabilityEvent, namespace=SUB_AGENTS_EVENTS,
 
     model: str | None
     """The `SubAgents.models` key the sub-agent runs on, or `None` for the delegating run's model."""
-
-    @property
-    @deprecated('`name` is deprecated, use `agent_name` instead.', category=HarnessDeprecationWarning)
-    def name(self) -> str:
-        return self.agent_name

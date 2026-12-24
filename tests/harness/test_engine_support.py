@@ -10,7 +10,7 @@ import ast
 import importlib.util
 import re
 import sys
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from types import ModuleType
 
@@ -30,6 +30,7 @@ from ..append_only import discover_capabilities
 from ..capability_cases import (
     DURABLE_ABSURD,
     DURABLE_AWS_LAMBDA,
+    DURABLE_AZURE_DURABLE_TASK,
     DURABLE_DBOS,
     DURABLE_PGTASK,
     DURABLE_PREFECT,
@@ -78,6 +79,7 @@ SUITES: Mapping[Engine, tuple[str, str]] = {
     'aws_lambda': ('tests/harness/test_durable_aws_lambda.py', 'TestAWSLambda'),
     'absurd': ('tests/harness/test_durable_absurd.py', 'TestAbsurd'),
     'pgtask': ('tests/harness/test_durable_pgtask.py', 'TestPGTask'),
+    'azure_durable_task': ('tests/harness/test_durable_azure_durable_task.py', 'TestAzureDurableTask'),
 }
 """The `DurableEngineSuite` subclass of each engine that runs the suite: its module and class."""
 
@@ -155,7 +157,7 @@ def test_every_durability_capability_has_a_suite() -> None:
     """
     assert set(SUITES).isdisjoint(PENDING_ENGINES)
     assert {*SUITES, *PENDING_ENGINES} == set(ENGINES) == set(ENGINE_CAPABILITIES)
-    assert PENDING_ENGINES == snapshot(('azure_durable_task', 'render', 'hatchet'))
+    assert PENDING_ENGINES == snapshot(('render', 'hatchet'))
     assert set(ENGINE_SUPPORT_MODULES) == set(ENGINES)
     for path, class_name in SUITES.values():
         tree = ast.parse((REPO_ROOT / path).read_text())
@@ -183,13 +185,13 @@ def test_measured_cells_only_go_up() -> None:
     }
     assert counts == snapshot(
         {
-            'dbos': 68,
-            'temporal': 68,
-            'prefect': 68,
-            'aws_lambda': 68,
-            'absurd': 68,
-            'pgtask': 68,
-            'azure_durable_task': 1,
+            'dbos': 70,
+            'temporal': 70,
+            'prefect': 70,
+            'aws_lambda': 70,
+            'absurd': 70,
+            'pgtask': 70,
+            'azure_durable_task': 70,
             'render': 1,
             'hatchet': 1,
         }
@@ -208,13 +210,13 @@ def test_pending_engines_keep_their_measured_scenarios() -> None:
         engine: sorted(name for name in SCENARIOS if name in _table(engine).support) for engine in PENDING_ENGINES
     }
     every = [
+        'BackgroundTools.reports_in_call_order',
         'BackgroundTools.runs_in_background',
         'BackgroundTools.survives_approval_wait',
         'FunctionToolset.returns_file_shaped_data',
     ]
     assert listed == snapshot(
         {
-            'azure_durable_task': every,
             'render': every,
             'hatchet': ['FunctionToolset.returns_file_shaped_data'],
         }
@@ -285,6 +287,7 @@ def test_the_d1_exemptions_are_the_cases_a_table_refuses_or_breaks() -> None:
         'aws_lambda': DURABLE_AWS_LAMBDA,
         'absurd': DURABLE_ABSURD,
         'pgtask': DURABLE_PGTASK,
+        'azure_durable_task': DURABLE_AZURE_DURABLE_TASK,
     }
     for engine, contract in contracts.items():
         cells = _table(engine).support
@@ -319,25 +322,58 @@ def test_a_declaration_says_what_it_needs(make: Callable[[], object], error: str
         make()
 
 
-@pytest.mark.parametrize('engine', ENGINES)
-def test_foreground_under_agrees_with_the_tables(engine: Engine) -> None:
-    """`BackgroundTools`' `foreground_under` names an engine exactly when it runs the suite and its table runs
+def _assigns_true(node: ast.stmt, name: str) -> bool:
+    """Whether `node` sets the class attribute `name` to `True`, annotated or not."""
+    targets: Sequence[ast.expr]
+    if isinstance(node, ast.Assign):
+        targets = node.targets
+        value = node.value
+    elif isinstance(node, ast.AnnAssign) and node.value is not None:
+        targets = [node.target]
+        value = node.value
+    else:
+        return False
+    named = any(isinstance(target, ast.Name) and target.id == name for target in targets)
+    return named and isinstance(value, ast.Constant) and value.value is True
+
+
+def test_a_suite_setting_is_found_however_it_is_assigned() -> None:
+    """`background_in_foreground` is read from a plain or an annotated assignment, and only when it's `True`.
+
+    It parses source, with no provider exchange to record, so it isn't a VCR test.
+    """
+    for source, expected in (
+        ('background_in_foreground = True', True),
+        ('background_in_foreground: ClassVar[bool] = True', True),
+        ('background_in_foreground = False', False),
+        ('background_in_foreground: bool', False),
+        ('other = True', False),
+        ('pass', False),
+    ):
+        [node] = ast.parse(source).body
+        assert _assigns_true(node, 'background_in_foreground') is expected, source
+
+
+@pytest.mark.parametrize('engine', tuple(SUITES))
+def test_background_in_foreground_agrees_with_the_tables(engine: Engine) -> None:
+    """An engine's suite sets `background_in_foreground` exactly when its table runs
     `BackgroundTools.runs_in_background` in the foreground: `limited`, checked by `ran_in_foreground`.
 
-    The case can't read the tables itself, as importing one imports its engine's SDK, so a pending engine that joins
-    the suite fails here until the case says how it runs the calls. A pending engine runs no case, so it's never named.
+    The suite checks the same against the cells when it runs the `BackgroundTools` case. This reads the suite's
+    class from its source, as importing its module imports the engine's SDK, so it holds even where the suite skips,
+    such as without the database an engine needs.
 
     It reads test tables, docs or source, with no provider exchange to record, so it isn't a VCR test.
     """
-    declared = engine in HARNESS_CASES['BackgroundTools'].foreground_under
-    if engine in PENDING_ENGINES:
-        assert not declared, f'{engine} runs no case yet, so `foreground_under` names it for nothing'
-        return
+    path, class_name = SUITES[engine]
+    tree = ast.parse((REPO_ROOT / path).read_text())
+    [suite] = [node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == class_name]
+    declared = any(_assigns_true(node, 'background_in_foreground') for node in suite.body)
     cell = _table(engine).support.get('BackgroundTools.runs_in_background', Support('supported'))
     foreground = cell.level == 'limited' and cell.check is ran_in_foreground
     assert declared == foreground, (
         f'{engine} runs `BackgroundTools` in the {"foreground" if foreground else "background"} by its table, '
-        f'so its case {"must" if foreground else "must not"} list it in `foreground_under`'
+        f'so its suite {"must" if foreground else "must not"} set `background_in_foreground = True`'
     )
 
 
@@ -387,7 +423,7 @@ def test_test_only_cases_only_shrink() -> None:
 
     It reads test tables, docs or source, with no provider exchange to record, so it isn't a VCR test.
     """
-    built_in = suite_cases(DURABLE_DBOS, 'dbos')
+    built_in = suite_cases(DURABLE_DBOS)
     assert set(HarnessDurableEngineSuite.cases) <= set(built_in)
     assert sorted(set(built_in) - set(HarnessDurableEngineSuite.cases)) == snapshot(
         [

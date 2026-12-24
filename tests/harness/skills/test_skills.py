@@ -51,7 +51,8 @@ from pydantic_ai.workspaces import AuthorityWorkspace, LocalWorkspaceBackend, Wo
 from pydantic_ai_harness import ArtifactScanner
 from pydantic_ai_harness.artifact_scanning import ArtifactFinding, ArtifactScanResult
 from pydantic_ai_harness.coder import Coder
-from pydantic_ai_harness.skills import DuplicateNames, Skills, SkippedSkill
+from pydantic_ai_harness.compaction import SlidingWindowCompaction
+from pydantic_ai_harness.skills import DuplicateNames, Skills, SkippedSkill, skill_source
 from tests.harness._authority import untrusted
 from tests.harness._bundled_skills import shrink_bundled_skills_budget
 from tests.harness._recording_durability import RecordingDurability
@@ -761,6 +762,24 @@ class TestUntrustedWorkspaces:
         assert 'vendored' not in (requests[0].instructions or '')
         assert _tool_results(requests) == [{'skills': {'vendored': 'Vendored help.'}}]
 
+    async def test_skill_source_gives_a_host_the_level_a_run_uses(self, tmp_path: Path) -> None:
+        _write_skill(tmp_path / 'repo' / 'skills', 'own', description='Own help.')
+        _write_skill(tmp_path / 'repo' / 'skills', 'vendored', description='Vendored help.')
+        _write_skill(tmp_path / 'shared', 'team', description='Team help.')
+        workspace = AuthorityWorkspace(
+            Workspace(LocalWorkspaceBackend(tmp_path / 'repo')), authority={'skills/vendored': 'none'}
+        )
+
+        catalog = await Skills(['skills', str(tmp_path / 'shared')]).load(workspace)
+        sources = {skill.name: await skill_source(workspace, skill.path) for skill in catalog.skills}
+
+        # A library outside the working directory is the operator's too, unless an `authority` entry covers it.
+        assert {name: (source.authority, source.path) for name, source in sources.items()} == {
+            'own': ('operator', 'SKILL.md'),
+            'vendored': ('none', 'SKILL.md'),
+            'team': ('operator', 'SKILL.md'),
+        }
+
     async def test_read_skill_file_reads_a_skill_list_skills_lists(self, tmp_path: Path) -> None:
         # A lowered skill is never loaded with `load_capability`, so the tool takes one `list_skills` lists, and its
         # files reach the model as tool output, like its instructions from `load_skill`.
@@ -998,6 +1017,27 @@ class TestUserLevelSkills:
         listings = _parts_of(second.all_messages(), 'skills.listing')
         assert [part.content for part in listings] == ['alpha: Alpha help.', 'alpha: Alpha help.']
         assert _parts_of(post_compaction_window(second.all_messages()), 'skills.listing') == listings[1:]
+
+    async def test_a_loaded_user_skill_survives_a_compaction_that_drops_its_load(self, tmp_path: Path) -> None:
+        _write_skill(tmp_path / 'skills', 'alpha', description='Alpha help.', body='Alpha directions.')
+        model, _, _ = _calling(ToolCallPart('load_skill', {'name': 'alpha'}))
+        agent = Agent(model, capabilities=[Skills('skills'), LocalWorkspace(tmp_path, authority='user')])
+        first = await agent.run('go')
+        [loaded] = _parts_of(first.all_messages(), 'skills.skill')
+        history = [*first.all_messages(), ModelRequest(parts=[UserPromptPart('more')])]
+
+        sliding = SlidingWindowCompaction(keep_messages=1, preserve_first_user_message=False)
+        result = await Agent(TestModel(), capabilities=[sliding]).compact_history(history)
+
+        # The `load_skill` call and its result are dropped, but the skill's instructions are kept after the compaction.
+        assert result.compactions
+        compacted = result.all_messages()
+        assert not any(
+            isinstance(part, ToolCallPart | ToolReturnPart) and part.tool_name == 'load_skill'
+            for message in compacted
+            for part in message.parts
+        )
+        assert _parts_of(post_compaction_window(compacted), 'skills.skill') == [loaded]
 
     async def test_each_skill_takes_its_own_tier(self, tmp_path: Path) -> None:
         _write_skill(tmp_path / 'skills', 'own', description='Own help.', body='Own directions.')

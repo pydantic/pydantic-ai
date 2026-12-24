@@ -15,6 +15,7 @@ from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterable, S
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import timedelta
+from functools import cache
 from importlib.util import find_spec
 from inspect import FrameInfo, currentframe, unwrap
 from pathlib import Path
@@ -32,6 +33,7 @@ from pytest_examples import CodeExample, EvalExample, find_examples
 from pytest_examples.config import ExamplesConfig as BaseExamplesConfig
 from pytest_examples.run_code import Arg, MockPrintFunction, PrintStatement, parent_frame_id
 from pytest_mock import MockerFixture
+from ruff.__main__ import find_ruff_bin
 
 from pydantic_ai import (
     AbstractToolset,
@@ -121,6 +123,18 @@ def blockbuster_enabled(request: pytest.FixtureRequest) -> bool:
     return True
 
 
+@cache
+def _ruff_base_args() -> tuple[str, ...]:
+    pyproject = Path(__file__).parent.parent / 'pyproject.toml'
+    lint = tomllib.loads(pyproject.read_text(encoding='utf-8'))['tool']['ruff']['lint']
+    held = ', '.join(
+        f'{json.dumps(name)} = {{ msg = {json.dumps(ban["msg"])} }}'
+        for name, ban in lint['flake8-tidy-imports']['banned-api'].items()
+        if name not in ExamplesConfig.asyncio_bans
+    )
+    return ('--config', str(pyproject), '--config', f'lint.flake8-tidy-imports.banned-api = {{ {held} }}')
+
+
 @dataclass
 class ExamplesConfig(BaseExamplesConfig):
     known_first_party: list[str] = field(default_factory=list[str])
@@ -144,15 +158,7 @@ class ExamplesConfig(BaseExamplesConfig):
     def ruff_config(self) -> tuple[str, ...]:
         config = super().ruff_config()
         config = tuple(arg for arg in config if not arg.startswith('--config='))
-        pyproject = Path(__file__).parent.parent / 'pyproject.toml'
-        config = (*config, '--config', str(pyproject))
-        lint = tomllib.loads(pyproject.read_text(encoding='utf-8'))['tool']['ruff']['lint']
-        held = ', '.join(
-            f'{json.dumps(name)} = {{ msg = {json.dumps(ban["msg"])} }}'
-            for name, ban in lint['flake8-tidy-imports']['banned-api'].items()
-            if name not in self.asyncio_bans
-        )
-        config = (*config, '--config', f'lint.flake8-tidy-imports.banned-api = {{ {held} }}')
+        config = (*config, *_ruff_base_args())
         if self.known_first_party:  # pragma: no branch
             config = (*config, '--config', f'lint.isort.known-first-party = {self.known_first_party}')
         if self.known_local_folder:
@@ -259,6 +265,8 @@ def find_filter_examples() -> Iterable[ParameterSet]:
                 )
             if title in _MOVES_CACHE_PREFIX:
                 marks.append(pytest.mark.moves_cache_prefix(reason=_MOVES_CACHE_PREFIX[title]))
+            if _HEAVY_IMPORTS.search(ex.source):
+                marks.append(pytest.mark.xdist_group(name='torch'))
             yield pytest.param(ex, id=test_id, marks=marks)
 
 
@@ -417,8 +425,8 @@ _TYPECHECK_TIMEOUT = 600
 def _typecheck_enabled() -> bool:
     """Whether to type-check the examples: pyright is installed and `TYPECHECK_EXAMPLES` isn't `false`.
 
-    Pyright comes with the default `lint` dependency group. CI leaves the check on only in the docs-only
-    job and the Python 3.14 all-extras jobs, rather than repeating it across the matrix.
+    Pyright comes with the default `lint` dependency group. CI leaves the check on only in the `docs-only`
+    job and the Python 3.14 `test-examples` leg, rather than repeating it across the matrix.
     """
     return os.getenv('TYPECHECK_EXAMPLES') != 'false' and find_spec('pyright') is not None
 
@@ -518,6 +526,42 @@ def _check_types(example: CodeExample, examples_type_errors: dict[str, list[str]
         pytest.fail('pyright failed:\n' + indent('\n'.join(type_errors), '  '), pytrace=False)
 
 
+def _run_once_across_workers(
+    tmp_path_factory: pytest.TempPathFactory,
+    name: str,
+    timeout: float,
+    poll_interval: float,
+    compute: Callable[[], dict[str, list[str]]],
+) -> dict[str, list[str]]:
+    if os.environ.get('PYTEST_XDIST_WORKER') is None:
+        return compute()  # pragma: lax no cover
+
+    # All workers of a session share the parent of their base temp directory.
+    shared_dir = tmp_path_factory.getbasetemp().parent
+    result_file = shared_dir / f'{name}.json'
+    try:
+        os.close(os.open(shared_dir / f'{name}.lock', os.O_CREAT | os.O_EXCL))
+    except FileExistsError:
+        deadline = time.monotonic() + timeout
+        while not result_file.exists():
+            if time.monotonic() > deadline:  # pragma: no cover
+                raise TimeoutError(f'Timed out waiting for another xdist worker to finish {name}')
+            time.sleep(poll_interval)
+    else:
+        try:
+            result: dict[str, object] = {'errors': compute()}
+        except Exception as e:  # pragma: no cover
+            result = {'failure': repr(e)}
+        tmp_file = result_file.with_suffix('.tmp')
+        tmp_file.write_text(json.dumps(result), encoding='utf-8')
+        tmp_file.replace(result_file)
+
+    cached_result = json.loads(result_file.read_text(encoding='utf-8'))
+    if failure := cached_result.get('failure'):  # pragma: no cover
+        raise RuntimeError(f'{name} failed: {failure}')
+    return cached_result['errors']
+
+
 @pytest.fixture(scope='session')
 def examples_type_errors(
     request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory
@@ -543,34 +587,14 @@ def examples_type_errors(
             ):
                 examples.append(example)
 
-    if os.environ.get('PYTEST_XDIST_WORKER') is None:
-        return _typecheck_examples(examples, tmp_path_factory.mktemp('pyright'))  # pragma: lax no cover
-
-    # All workers of a session share the parent of their base temp directory.
-    shared_dir = tmp_path_factory.getbasetemp().parent
-    result_file = shared_dir / 'docs-examples-pyright.json'
-    try:
-        os.close(os.open(shared_dir / 'docs-examples-pyright.lock', os.O_CREAT | os.O_EXCL))
-    except FileExistsError:
-        # Allow for the other worker's writing and pyright's startup on top of its own deadline.
-        deadline = time.monotonic() + _TYPECHECK_TIMEOUT + 60
-        while not result_file.exists():
-            if time.monotonic() > deadline:  # pragma: no cover
-                raise TimeoutError('Timed out waiting for another xdist worker to type-check the examples')
-            time.sleep(0.5)
-    else:
-        try:
-            result: dict[str, object] = {'errors': _typecheck_examples(examples, tmp_path_factory.mktemp('pyright'))}
-        except Exception as e:  # pragma: no cover
-            result = {'failure': repr(e)}
-        tmp_file = result_file.with_suffix('.tmp')
-        tmp_file.write_text(json.dumps(result), encoding='utf-8')
-        tmp_file.replace(result_file)
-
-    cached_result = json.loads(result_file.read_text(encoding='utf-8'))
-    if failure := cached_result.get('failure'):  # pragma: no cover
-        raise RuntimeError(f'Type-checking the examples failed: {failure}')
-    return cached_result['errors']
+    # Allow for the other worker's writing and pyright's startup on top of its own deadline.
+    return _run_once_across_workers(
+        tmp_path_factory,
+        'docs-examples-pyright',
+        _TYPECHECK_TIMEOUT + 60,
+        0.5,
+        lambda: _typecheck_examples(examples, tmp_path_factory.mktemp('pyright')),
+    )
 
 
 def test_typecheck_examples_shares_worker_result(
@@ -619,6 +643,153 @@ def test_typecheck_examples_reports_errors_at_their_source(tmp_path: Path, monke
         _check_types(example, errors)
 
 
+def _example_ruff_config(example: CodeExample) -> ExamplesConfig:
+    prefix_settings = example.prefix_settings()
+    python_version = prefix_settings.get('py')
+    ruff_target_version = 'py311'
+    if python_version:
+        python_version_info = tuple(int(v) for v in python_version.split('.'))
+        ruff_target_version = f'py{python_version_info[0]}{python_version_info[1]}'
+
+    requires = prefix_settings.get('requires')
+    known_local_folder = [Path(req).stem for req in requires.split(',')] if requires else []
+
+    known_first_party = ['pydantic_ai', 'pydantic_evals', 'pydantic_graph']
+    if _is_harness_page(example.path) or example.path.name == 'build-coding-agent.md':
+        # Harness pages and the coding-agent guide group harness imports with Pydantic AI's, like their package READMEs.
+        known_first_party.append('pydantic_ai_harness')
+
+    ruff_ignore: list[str] = ['D', 'Q001']
+    # `from bank_database import DatabaseConn` wrongly sorted in imports
+    # waiting for https://github.com/pydantic/pytest-examples/issues/43
+    # and https://github.com/pydantic/pytest-examples/issues/46
+    if 'import DatabaseConn' in example.source:
+        ruff_ignore.append('I001')
+
+    if noqa := prefix_settings.get('noqa', ''):
+        ruff_ignore.extend(noqa.upper().split())
+
+    line_length = int(prefix_settings.get('line_length', '88'))
+    return ExamplesConfig(
+        ruff_ignore=ruff_ignore,
+        target_version=ruff_target_version,  # type: ignore[reportArgumentType]
+        line_length=line_length,
+        isort=True,
+        upgrade=True,
+        quotes='single',
+        known_first_party=known_first_party,
+        known_local_folder=known_local_folder,
+    )
+
+
+def _lint_examples(examples: Sequence[CodeExample], work_dir: Path) -> dict[str, list[str]]:
+    """Lint all `examples` in batched ruff runs grouped by ruff config, returning errors by `_example_key`."""
+    by_config: dict[tuple[str, ...], list[CodeExample]] = {}
+    for example in examples:
+        by_config.setdefault(_example_ruff_config(example).ruff_config(), []).append(example)
+
+    ruff = find_ruff_bin()
+    errors: dict[str, list[str]] = {}
+    for group_idx, (ruff_args, group) in enumerate(by_config.items()):
+        group_dir = work_dir / f'group_{group_idx}'
+        group_dir.mkdir(parents=True, exist_ok=True)
+        by_name: dict[str, CodeExample] = {}
+        files: list[str] = []
+        for idx, example in enumerate(group):
+            file_path = group_dir / f'ex_{idx:04d}.py'
+            file_path.write_text(example.source, encoding='utf-8')
+            by_name[file_path.name] = example
+            files.append(str(file_path))
+
+        completed = subprocess.run(
+            [ruff, 'check', '--output-format=json', *ruff_args, *files],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        if completed.returncode not in (0, 1):  # pragma: no cover
+            raise RuntimeError(
+                f'Error running ruff, return code {completed.returncode}:\n{completed.stderr or completed.stdout}'
+            )
+        if completed.returncode == 1:
+            diagnostics: list[dict[str, Any]] = json.loads(completed.stdout)
+            for diag in diagnostics:
+                example = by_name[Path(diag['filename']).name]
+                line_no = int(diag['location']['row']) + example.start_line
+                col = int(diag['location']['column'])
+                code = diag.get('code') or ''
+                message = diag['message']
+                errors.setdefault(_example_key(example), []).append(f'{example.path}:{line_no}:{col}: {code} {message}')
+    return errors
+
+
+def _check_lint(example: CodeExample, lint_errors: dict[str, list[str]]) -> None:
+    if example_errors := lint_errors.get(_example_key(example)):
+        pytest.fail('ruff failed:\n' + indent('\n'.join(example_errors), '  '), pytrace=False)
+
+
+@pytest.fixture(scope='session')
+def examples_lint_errors(
+    request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory
+) -> dict[str, list[str]]:
+    """The ruff lint errors of all selected examples, run once per session in config-grouped batches."""
+    examples: list[CodeExample] = []
+    for item in request.session.items:
+        if (
+            isinstance(item, pytest.Function)
+            and item.originalname == 'test_docs_examples'
+            and isinstance(example := item.callspec.params['example'], CodeExample)
+        ):
+            prefix_settings = example.prefix_settings()
+            if not prefix_settings.get('lint', '').startswith('skip') and not _python_version_skip_reason(
+                prefix_settings.get('py'), prefix_settings.get('max_py')
+            ):
+                examples.append(example)
+
+    return _run_once_across_workers(
+        tmp_path_factory,
+        'docs-examples-ruff',
+        180,
+        0.1,
+        lambda: _lint_examples(examples, tmp_path_factory.mktemp('ruff')),
+    )
+
+
+def test_lint_examples_reports_errors_at_their_source(tmp_path: Path):
+    """Batched ruff linting reports errors at the example's markdown line offset and passes clean snippets."""
+    bad = CodeExample.create('import os\n\nx = 1\n', path=Path('docs/example.md'), start_line=10)
+    good = CodeExample.create('x = 1\n', path=Path('docs/example.md'), start_line=20)
+
+    errors = _lint_examples([bad, good], tmp_path)
+
+    assert errors == {'docs/example.md:10': [IsStr(regex=r'docs/example\.md:11:8: F401 .*')]}
+    _check_lint(good, errors)
+    with pytest.raises(pytest.fail.Exception, match='ruff failed:'):
+        _check_lint(bad, errors)
+
+
+def test_lint_examples_shares_worker_result(
+    tmp_path: Path, tmp_path_factory: pytest.TempPathFactory, mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch
+):
+    """The lock owner publishes lint errors once, and another worker reuses them without running ruff."""
+    worker_dir = tmp_path / 'worker'
+    worker_dir.mkdir()
+    mocker.patch.object(tmp_path_factory, 'getbasetemp', return_value=worker_dir)
+    example = CodeExample.create('x = 1\n')
+    example_params: dict[str, CodeExample] = {'example': example}
+    item = mocker.Mock(spec=pytest.Function, originalname='test_docs_examples')
+    item.callspec = mocker.Mock(params=example_params)
+    fixture_request = mocker.Mock(spec=pytest.FixtureRequest)
+    fixture_request.session.items = [item]
+    monkeypatch.setenv('PYTEST_XDIST_WORKER', 'gw0')
+    errors: dict[str, list[str]] = {'docs/example.md:10': ['lint error']}
+    lint = mocker.patch(f'{__name__}._lint_examples', return_value=errors)
+
+    assert unwrap(examples_lint_errors)(fixture_request, tmp_path_factory) == errors
+    assert unwrap(examples_lint_errors)(fixture_request, tmp_path_factory) == errors
+    lint.assert_called_once_with([example], mocker.ANY)
+
+
 @pytest.mark.parametrize('example', list(find_filter_examples()))
 def test_docs_examples(
     example: CodeExample,
@@ -628,9 +799,38 @@ def test_docs_examples(
     env: TestEnv,
     tmp_path_cwd: Path,
     vertex_provider_auth: None,
+    examples_lint_errors: dict[str, list[str]],
     examples_type_errors: dict[str, list[str]] | None,
     request: pytest.FixtureRequest,
 ):
+    prefix_settings = example.prefix_settings()
+    opt_test = prefix_settings.get('test', '')
+    opt_lint = prefix_settings.get('lint', '')
+    python_version = prefix_settings.get('py')
+    max_python_version = prefix_settings.get('max_py')
+    dunder_name = prefix_settings.get('dunder_name', '__main__')
+    requires = prefix_settings.get('requires')
+
+    _check_python_version(python_version, max_python_version)
+
+    if opt_test.startswith('skip') and opt_lint.startswith('skip'):
+        pytest.skip('both running code and lint skipped')
+
+    if not opt_lint.startswith('skip'):
+        # ruff and seem to black disagree here, not sure if that's easily fixable
+        if eval_example.update_examples:  # pragma: lax no cover
+            eval_example.config = _example_ruff_config(example)
+            eval_example.format_ruff(example)
+        else:
+            _check_lint(example, examples_lint_errors)
+
+    _check_types(example, examples_type_errors)
+
+    if opt_test.startswith('skip'):
+        pytest.skip(opt_test[4:].lstrip(' -') or 'running code skipped')
+    elif opt_test.startswith('ci_only') and os.getenv('GITHUB_ACTIONS', '').lower() != 'true':
+        pytest.skip(opt_test[7:].lstrip(' -') or 'running code skipped in local tests')  # pragma: lax no cover
+
     mocker.patch('pydantic_ai.agent.models.infer_model', side_effect=mock_infer_model)
     mocker.patch('pydantic_ai.embeddings.infer_embedding_model', side_effect=mock_infer_embedding_model)
     mocker.patch('pydantic_ai.images.infer_image_generation_model', side_effect=mock_infer_image_generation_model)
@@ -717,6 +917,7 @@ def test_docs_examples(
     env.set('XAI_API_KEY', 'testing')
     env.set('ELEVENLABS_API_KEY', 'testing')
     env.set('DEEPGRAM_API_KEY', 'testing')
+    env.set('FISH_API_KEY', 'testing')
     env.set('TAVILY_API_KEY', 'testing')
     env.set('EXA_API_KEY', 'testing')
     env.set('ZAI_API_KEY', 'testing')
@@ -737,93 +938,31 @@ def test_docs_examples(
     )
     env.set('CODEX_HOME', str(codex_home))
 
-    prefix_settings = example.prefix_settings()
-    opt_test = prefix_settings.get('test', '')
-    opt_lint = prefix_settings.get('lint', '')
-    noqa = prefix_settings.get('noqa', '')
-    python_version = prefix_settings.get('py')
-    max_python_version = prefix_settings.get('max_py')
-    dunder_name = prefix_settings.get('dunder_name', '__main__')
-    requires = prefix_settings.get('requires')
-
-    _check_python_version(python_version, max_python_version)
-
-    ruff_target_version: str = 'py311'
-    if python_version:
-        python_version_info = tuple(int(v) for v in python_version.split('.'))
-        ruff_target_version = f'py{python_version_info[0]}{python_version_info[1]}'
-
-    if opt_test.startswith('skip') and opt_lint.startswith('skip'):
-        pytest.skip('both running code and lint skipped')
-
-    known_local_folder: list[str] = []
     if requires:
         for req in requires.split(','):
-            known_local_folder.append(Path(req).stem)
             if ex := code_examples.get(req):
                 (tmp_path_cwd / req).write_text(resolve_model_aliases(ex.source), encoding='utf-8')
             else:  # pragma: no cover
                 raise KeyError(f'Example {req} not found, check the `requires` header of this example.')
 
-    known_first_party = ['pydantic_ai', 'pydantic_evals', 'pydantic_graph']
-    if _is_harness_page(example.path) or example.path.name == 'build-coding-agent.md':
-        # Harness pages and the coding-agent guide group harness imports with Pydantic AI's, like their package READMEs.
-        known_first_party.append('pydantic_ai_harness')
-
-    ruff_ignore: list[str] = ['D', 'Q001']
-    # `from bank_database import DatabaseConn` wrongly sorted in imports
-    # waiting for https://github.com/pydantic/pytest-examples/issues/43
-    # and https://github.com/pydantic/pytest-examples/issues/46
-    if 'import DatabaseConn' in example.source:
-        ruff_ignore.append('I001')
-
-    if noqa:
-        ruff_ignore.extend(noqa.upper().split())
-
-    line_length = int(prefix_settings.get('line_length', '88'))
-
-    eval_example.config = ExamplesConfig(
-        ruff_ignore=ruff_ignore,
-        target_version=ruff_target_version,  # type: ignore[reportArgumentType]
-        line_length=line_length,
-        isort=True,
-        upgrade=True,
-        quotes='single',
-        known_first_party=known_first_party,
-        known_local_folder=known_local_folder,
-    )
+    eval_example.config = _example_ruff_config(example)
     eval_example.print_callback = print_callback
     eval_example.include_print = custom_include_print
 
     call_name = prefix_settings.get('call_name', 'main')
+    test_globals: dict[str, str] = {'__name__': dunder_name}
 
-    if not opt_lint.startswith('skip'):
-        # ruff and seem to black disagree here, not sure if that's easily fixable
+    # Lint the example as written, but run it against the models its aliases stand for.
+    source = example.source
+    example.source = resolved = resolve_model_aliases(source)
+    try:
         if eval_example.update_examples:  # pragma: lax no cover
-            eval_example.format_ruff(example)
+            module_dict = eval_example.run_print_update(example, call=call_name, module_globals=test_globals)
         else:
-            eval_example.lint_ruff(example)
-
-    _check_types(example, examples_type_errors)
-
-    if opt_test.startswith('skip'):
-        pytest.skip(opt_test[4:].lstrip(' -') or 'running code skipped')
-    elif opt_test.startswith('ci_only') and os.getenv('GITHUB_ACTIONS', '').lower() != 'true':
-        pytest.skip(opt_test[7:].lstrip(' -') or 'running code skipped in local tests')  # pragma: lax no cover
-    else:
-        test_globals: dict[str, str] = {'__name__': dunder_name}
-
-        # Lint the example as written, but run it against the models its aliases stand for.
-        source = example.source
-        example.source = resolved = resolve_model_aliases(source)
-        try:
-            if eval_example.update_examples:  # pragma: lax no cover
-                module_dict = eval_example.run_print_update(example, call=call_name, module_globals=test_globals)
-            else:
-                module_dict = eval_example.run_print_check(example, call=call_name, module_globals=test_globals)
-            _run_agent_setting(prefix_settings, module_dict)
-        finally:
-            example.source = restore_model_aliases(source, resolved, example.source)
+            module_dict = eval_example.run_print_check(example, call=call_name, module_globals=test_globals)
+        _run_agent_setting(prefix_settings, module_dict)
+    finally:
+        example.source = restore_model_aliases(source, resolved, example.source)
 
 
 def _run_agent_setting(prefix_settings: dict[str, str], module_dict: dict[str, Any]) -> list[ModelMessage] | None:

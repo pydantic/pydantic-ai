@@ -94,6 +94,12 @@ class PermissionRule(Generic[AgentDepsT]):
 
     Each value is matched as given and as a normalized path: an `'allow'` rule needs both to match, others either,
     ignoring case, and also match the end of a longer path, so `'secrets/*'` covers `/project/SECRETS/key`.
+
+    On a `FileSystem` tool's `path`, an `'ask'` or `'deny'` rule also matches the file the call reaches: the path
+    resolved against the working directory, and where it leads with symlinks followed, each relative to the working
+    directory when inside it. So `'export/*'` also covers a link into `export/`, but not every file of a workspace
+    that is itself inside an `export` folder. An `'allow'` rule matches only the path as given, so
+    resolving never widens what it allows.
     """
 
     reason: str | None = None
@@ -579,14 +585,21 @@ def _arg_holds(
     *,
     args: Mapping[str, Any],
     sent: Mapping[str, Any],
+    resolved: Mapping[str, Sequence[tuple[str, str]]],
     posix: bool,
     takes: Callable[[PermissionRule[Any], str], bool],
 ) -> bool:
-    """Whether a call's argument `name` matches `rule`'s `glob`; see `decide` for `sent` and `takes`."""
+    """Whether a call's argument `name` matches `rule`'s `glob`; see `decide` for `sent`, `resolved` and `takes`."""
     value = args.get(name)
     if rule.verdict == 'allow':
         return _arg_matches(rule, value, glob, posix=posix)
     if _arg_matches(rule, value, glob, posix=posix) or _arg_matches(rule, sent.get(name), glob, posix=posix):
+        return True
+    # An absolute glob matches the absolute location; any other the location relative to the working directory, so
+    # matching the end of a longer path can't reach the folders the workspace itself is in.
+    anchored = glob.startswith(('/', '\\')) or (not posix and ntpath.splitdrive(glob)[0] != '')
+    locations = resolved.get(name, ())
+    if any(_arg_matches(rule, location[anchored], glob, posix=posix) for location in locations):
         return True
     # No glob can match this argument, so the rule could never fire on this tool; a parameter left at `None` still can.
     unmatchable = name not in sent and _text(rule, value) is None and (name not in args or value is not None)
@@ -602,6 +615,7 @@ def decide(
     posix: bool,
     sent: Mapping[str, Any],
     takes: Callable[[PermissionRule[Any], str], bool],
+    resolved: Mapping[str, Sequence[tuple[str, str]]] | None = None,
     strict: bool = False,
 ) -> PermissionRule[Any] | None:
     """The rule deciding a call to a tool `rules` all apply to, or `None` when no rule does.
@@ -609,19 +623,27 @@ def decide(
     With `strict`, as for managed rules, a deny matched only inside quoted text in `command` stays a deny.
 
     An ask or deny rule also globs the value the model `sent`, which is the text of one validation turned into
-    another type, such as a URL, and holds a function tool parameter by its alias. One that names its tools also
-    matches on an argument no glob could match, missing or not text, that the model didn't send and that `takes`
-    says no tool the rule names declares: a misspelled name, or an aliased parameter named by its Python name.
+    another type, such as a URL, and holds a function tool parameter by its alias. The caller adds to `sent` the schema
+    default of each argument the call leaves out, which an allow rule, reading only `args`, never matches. One that
+    names its tools also matches on an argument no glob could match, missing or not text, that the model didn't send
+    and that `takes` says no tool the rule names declares: a misspelled name, or an aliased parameter named by its
+    Python name.
+
+    An ask or deny rule also globs each of the `resolved` locations of an argument, such as where a file tool's
+    `path` leads once resolved against the working directory and with symlinks followed: an absolute glob the
+    second of each pair, an absolute path, and any other the first, relative to the working directory when inside
+    it. An allow rule doesn't, so resolving can only make a call stricter.
 
     An allow rule that globs the shell command argument (`command_arg`) is skipped: only `command` splits a command.
     With `posix=False`, for a Windows workspace, a command is never split, since PowerShell quotes differently.
     """
+    resolved = resolved or {}
     applicable = [
         rule
         for rule in rules
         if not (rule.verdict == 'allow' and command_arg in rule.args)
         and all(
-            _arg_holds(rule, name, glob, args=args, sent=sent, posix=posix, takes=takes)
+            _arg_holds(rule, name, glob, args=args, sent=sent, resolved=resolved, posix=posix, takes=takes)
             for name, glob in rule.args.items()
         )
     ]
@@ -634,10 +656,10 @@ def decide(
     return _strictest(found)
 
 
-def command_matches(rules: Sequence[PermissionRule[Any]], command: str, *, posix: bool) -> bool:
-    """Whether one of the ask `rules` matches `command`, not counting the ask for a command too complex to split."""
+def matching_rule(rules: Sequence[PermissionRule[Any]], command: str, *, posix: bool) -> PermissionRule[Any] | None:
+    """The one of the ask `rules` that matches `command`, not counting the ask for a command too complex to split."""
     found = _command_rule(rules, command, posix=posix, assigned=True) if rules else None
-    return found is not None and found is not _UNSPLITTABLE_RULE
+    return None if found is _UNSPLITTABLE_RULE else found
 
 
 def command_segments(command: str) -> list[tuple[list[str], bool]] | None:

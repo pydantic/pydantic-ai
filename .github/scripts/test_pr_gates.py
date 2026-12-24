@@ -2978,13 +2978,17 @@ def test_gate_reads_the_attribution_of_an_engine_earlier_model(
 
 
 @pytest.mark.parametrize('state', ['open', 'moved', 'closed'])
-def test_publisher_checks_live_head_before_publication(monkeypatch: pytest.MonkeyPatch, state: str):
+def test_publisher_checks_live_head_before_publication(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, state: str):
+    # A closed or moved PR needs no result, so the publisher must not read the missing file.
+    result_file = tmp_path / 'result.json'
+    if state == 'open':
+        result_file.write_text('{"verdict":"APPROVE","comments":[],"discussion":""}', encoding='utf-8')
     for key, value in {
         **ENV,
         'GH_TOKEN': 'token',
         'PR_NUMBER': '7',
         'REVIEW_ENGINE': 'claude',
-        'REVIEW_RESULT': '{"verdict":"APPROVE","comments":[],"discussion":""}' if state == 'open' else '',
+        'REVIEW_RESULT_FILE': str(result_file),
     }.items():
         monkeypatch.setenv(key, value)
     calls: list[list[str]] = []
@@ -3011,9 +3015,68 @@ def test_publisher_checks_live_head_before_publication(monkeypatch: pytest.Monke
 
 
 @pytest.mark.parametrize(
+    ('content', 'message'), [(None, 'No douwebot review result at'), ('', 'is empty'), (' \n', 'is empty')]
+)
+def test_publisher_fails_loudly_without_a_review_result(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, content: str | None, message: str
+):
+    """A missing or empty artifact names the cause instead of failing JSON validation of an empty string."""
+    result_file = tmp_path / 'result.json'
+    if content is not None:
+        result_file.write_text(content, encoding='utf-8')
+    for key, value in {
+        **ENV,
+        'PR_NUMBER': '7',
+        'REVIEW_ENGINE': 'claude',
+        'REVIEW_RESULT_FILE': str(result_file),
+    }.items():
+        monkeypatch.setenv(key, value)
+    posts: list[list[str]] = []
+
+    def fake_run(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if args[-1].startswith('"'):
+            return subprocess.CompletedProcess(args, 0, f'open at {HEAD}', '')
+        posts.append(args)
+        return subprocess.CompletedProcess(args, 0, '', '')
+
+    monkeypatch.setattr(publish_douwebot_review.subprocess, 'run', fake_run)
+    with pytest.raises(SystemExit) as raised:
+        publish_douwebot_review.main()
+    assert isinstance(raised.value.code, str)
+    assert message in raised.value.code
+    assert posts == []
+
+
+@pytest.mark.parametrize('legacy', ['', '{"verdict":"APPROVE","comments":[],"discussion":""}'])
+def test_publisher_still_reads_a_legacy_job_output(monkeypatch: pytest.MonkeyPatch, legacy: str):
+    """A PR whose `bots.yml` predates the artifact passes `REVIEW_RESULT`; an empty one fails with its cause."""
+    monkeypatch.delenv('REVIEW_RESULT_FILE', raising=False)
+    for key, value in {**ENV, 'PR_NUMBER': '7', 'REVIEW_ENGINE': 'claude', 'REVIEW_RESULT': legacy}.items():
+        monkeypatch.setenv(key, value)
+    posts: list[list[str]] = []
+
+    def fake_run(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if args[-1].startswith('"'):
+            return subprocess.CompletedProcess(args, 0, f'open at {HEAD}', '')
+        posts.append(args)
+        return subprocess.CompletedProcess(args, 0, '', '')
+
+    monkeypatch.setattr(publish_douwebot_review.subprocess, 'run', fake_run)
+    if legacy:
+        publish_douwebot_review.main()
+        assert len(posts) == 1
+    else:
+        with pytest.raises(SystemExit, match='dropped the job output because it matched a secret'):
+            publish_douwebot_review.main()
+        assert posts == []
+
+
+@pytest.mark.parametrize(
     ('verdict', 'moved'), [('APPROVE', False), ('REQUEST_CHANGES', False), ('REQUEST_CHANGES', True)]
 )
-def test_rejected_inline_positions_preserve_the_review(monkeypatch: pytest.MonkeyPatch, verdict: str, moved: bool):
+def test_rejected_inline_positions_preserve_the_review(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, verdict: str, moved: bool
+):
     result = ReviewResult.model_validate(
         {
             'verdict': verdict,
@@ -3021,11 +3084,13 @@ def test_rejected_inline_positions_preserve_the_review(monkeypatch: pytest.Monke
             'discussion': 'Existing discussion',
         }
     )
+    result_file = tmp_path / 'result.json'
+    result_file.write_text(result.model_dump_json(), encoding='utf-8')
     for key, value in {
         **ENV,
         'GITHUB_RUN_ID': '20',
         'PR_NUMBER': '7',
-        'REVIEW_RESULT': result.model_dump_json(),
+        'REVIEW_RESULT_FILE': str(result_file),
     }.items():
         monkeypatch.setenv(key, value)
     posted: list[str] = []
@@ -3065,14 +3130,16 @@ def test_rejected_inline_positions_preserve_the_review(monkeypatch: pytest.Monke
     ('status', 'comments', 'attempts'), [(403, True, 1), (500, True, 1), (422, False, 1), (422, True, 2)]
 )
 def test_review_publication_errors_fail_closed(
-    monkeypatch: pytest.MonkeyPatch, status: int, comments: bool, attempts: int
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, status: int, comments: bool, attempts: int
 ):
     result = ReviewResult(
         verdict='APPROVE',
         discussion='',
         comments=[Finding(path='a.py', line=999, side='RIGHT', body='Finding')] if comments else [],
     )
-    for key, value in {**ENV, 'PR_NUMBER': '7', 'REVIEW_RESULT': result.model_dump_json()}.items():
+    result_file = tmp_path / 'result.json'
+    result_file.write_text(result.model_dump_json(), encoding='utf-8')
+    for key, value in {**ENV, 'PR_NUMBER': '7', 'REVIEW_RESULT_FILE': str(result_file)}.items():
         monkeypatch.setenv(key, value)
     posts: list[list[str]] = []
 
@@ -4284,6 +4351,69 @@ def test_many_changed_workflow_files_need_the_approval_instead_of_failing_the_ga
     ]
     verdict = verdicts(github)['cooldown']
     assert bool(verdict.failures) is triggers
+
+
+@pytest.mark.parametrize(
+    ('status', 'patch', 'triggers'),
+    [
+        pytest.param('added', '@@ -0,0 +1 @@\n+{"against": "v2.83.0"}', False, id='added'),
+        pytest.param('removed', '@@ -1 +0,0 @@\n-{"against": "v2.83.0"}', False, id='removed'),
+        pytest.param('added', '@@ -0,0 +1 @@\n+exclude-newer = false', True, id='added-mentioning'),
+        # Git ends a line only at LF, so a setting after a CR or a Unicode line separator is still on the added line.
+        pytest.param('added', '@@ -0,0 +1 @@\n+  true "\u2028"; uv sync --no-config', True, id='after-line-separator'),
+        pytest.param('added', '@@ -0,0 +1 @@\n+  true "\r"; uv sync --no-config', True, id='after-carriage-return'),
+        pytest.param('added', None, True, id='added-without-patch'),
+    ],
+)
+def test_added_and_removed_files_past_the_compare_budget_are_judged_by_their_patch(
+    status: str, patch: str | None, triggers: bool
+) -> None:
+    """An added or removed file's patch holds every line, so it needs no comparison and no share of the budget."""
+    github = cooldown_github(None, None, reviews=[])
+    github.files = [
+        ChangedFile(filename=f'.github/waivers/w{n}.json', status=status, patch=patch)
+        for n in range(review_gates.MAX_TEXT_COMPARES + 1)
+    ]
+    regular = {file.filename: '100644 blob' for file in github.files}
+    github.trees |= {HEAD: regular, OLD_HEAD: regular}
+    verdict = verdicts(github)['cooldown']
+    assert bool(verdict.failures) is triggers
+
+
+@pytest.mark.parametrize(
+    ('status', 'patch'),
+    [('added', '@@ -0,0 +1 @@\n+{}'), ('removed', '@@ -1 +0,0 @@\n-{}')],
+    ids=['added', 'removed'],
+)
+def test_more_added_or_removed_files_than_the_read_budget_pass_without_the_approval(status: str, patch: str) -> None:
+    """Whether each file is a link comes from one read of the tree at each end, not one read a file."""
+    github = cooldown_github(None, None, reviews=[])
+    github.files = [
+        ChangedFile(filename=f'.github/waivers/w{n}.json', status=status, patch=patch)
+        for n in range(review_gates.MAX_COOLDOWN_READS + 1)
+    ]
+    regular = {file.filename: '100644 blob' for file in github.files}
+    github.trees |= {HEAD: regular, OLD_HEAD: regular}
+    assert not verdicts(github)['cooldown'].failures
+
+
+@pytest.mark.parametrize(
+    ('status', 'patch', 'commit'),
+    [
+        pytest.param('added', '@@ -0,0 +1 @@\n+../../../scripts/setup.yml', HEAD, id='added'),
+        pytest.param('removed', '@@ -1 +0,0 @@\n-../../../scripts/setup.yml', OLD_HEAD, id='removed'),
+    ],
+)
+def test_an_added_or_removed_symlink_is_compared_instead_of_judged_by_its_patch(
+    status: str, patch: str, commit: str
+) -> None:
+    """A symbolic link's patch holds only its target, while the runner reads the file the link points to."""
+    path = '.github/actions/setup/action.yml'
+    github = cooldown_github(None, None, reviews=[])
+    github.files = [ChangedFile(filename=path, status=status, patch=patch)]
+    github.trees |= {HEAD: {}, OLD_HEAD: {}, commit: {path: '120000 link'}}
+    github.texts[path, commit] = 'runs:\n  env:\n    UV_EXCLUDE_NEWER: 2026-01-01\n'
+    assert verdicts(github)['cooldown'].failures
 
 
 def test_a_branch_with_too_many_files_to_read_is_refused() -> None:

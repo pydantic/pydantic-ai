@@ -129,15 +129,15 @@ with try_import() as imports_successful:
     from pydantic_ai.ui.ag_ui import AGUIAdapter
     from pydantic_ai.ui.vercel_ai import VercelAIAdapter, VercelAIEventStream
 
+    from ..models.mock_anthropic import (
+        MockAnthropic,
+        completion_message as anthropic_completion,
+        get_mock_chat_completion_kwargs as anthropic_request_kwargs,
+    )
     from ..models.mock_openai import (
         MockOpenAI,
         completion_message as openai_completion,
         get_mock_chat_completion_kwargs as openai_request_kwargs,
-    )
-    from ..models.test_anthropic import (
-        MockAnthropic,
-        completion_message as anthropic_completion,
-        get_mock_chat_completion_kwargs as anthropic_request_kwargs,
     )
 
 pytestmark = [
@@ -160,7 +160,8 @@ PATHS: tuple[Path, ...] = ('dump', 'stream')
 
 # Never sent to the model: `metadata` is application data, timestamps are re-minted on load, and a capability
 # part's `record_id` only names it, which the id of a lowered system prompt, derived from its timestamp, follows.
-_INVISIBLE_PART_FIELDS = frozenset({'timestamp', 'metadata', 'part_kind', 'record_id'})
+# A tool reveal's `_private_tools` only decides what a client is sent.
+_INVISIBLE_PART_FIELDS = frozenset({'timestamp', 'metadata', 'part_kind', 'record_id', '_private_tools'})
 
 
 def _project_part(part: ModelRequestPart | ModelResponsePart) -> dict[str, Any]:

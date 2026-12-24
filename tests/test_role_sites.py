@@ -52,6 +52,10 @@ _REASONING_EVENT = (
     'a UI event, not a system or developer message'
 )
 ROLE_SITES: dict[Site, str] = {
+    (CORE + '_system_voice.py', 'system_voice', SYSTEM_PART): (
+        'the typed constructor core renderers build system-voice text with: its content is a string literal or '
+        '`OperatorText` its caller vouched for, and each caller is listed here with its reason'
+    ),
     # The operator's own prompts and what core renders from capability parts by authority.
     (CORE + '_system_prompt.py', 'resolve_system_prompts', SYSTEM_PART): (
         "the agent's own static prompts and `@agent.system_prompt` functions: operator-authored"
@@ -123,6 +127,11 @@ ROLE_SITES: dict[Site, str] = {
     (CORE + 'models/__init__.py', '_translate_retry_parts.translate', SYSTEM_FRAME): (
         'the same fixed no-output feedback, `<system>`-tagged user text in the standing run '
         '(`_retry_feedback_speaks_for_the_harness`)'
+    ),
+    (CORE + 'models/__init__.py', 'Model._native_tool_parts_as_tool_calls', SYSTEM_PART): (
+        "the framework's fixed `NATIVE_TOOL_HISTORY_ANNOUNCEMENT` with the first response with another provider's "
+        'native tool calls; a fixed line that quotes no one. The calls themselves are assistant tool calls, and their '
+        'results tool returns'
     ),
     (CORE + 'models/__init__.py', 'Model._insert_inline_announcement#2', SYSTEM_PART): (
         "the framework's own announcement (`lookalike_note_announcement`) next to the first statement of state, where "
@@ -340,6 +349,7 @@ ROLE_SITES: dict[Site, str] = {
     ),
     # UI adapters.
     (CORE + 'ui/ag_ui/_adapter.py', '_flush_system_content', ROLE_LITERAL): _UI_DUMP,
+    (CORE + 'ui/ag_ui/_adapter.py', '_dump_system_prompt_part', ROLE_LITERAL): _UI_DUMP,
     (CORE + 'ui/ag_ui/_adapter.py', '_dump_retry_part', ROLE_LITERAL): (
         "dumps harness `'no_output'` feedback in its system voice for the UI client; a client's system messages are "
         "dropped on the way back unless the operator chose `manage_system_prompt='client'`"
@@ -347,29 +357,25 @@ ROLE_SITES: dict[Site, str] = {
     (CORE + 'ui/ag_ui/_thinking_0_11.py', 'handle_thinking_start', ROLE_LITERAL): _REASONING_EVENT,
     (CORE + 'ui/ag_ui/_thinking_0_11.py', 'handle_thinking_delta', ROLE_LITERAL): _REASONING_EVENT,
     (CORE + 'ui/ag_ui/_thinking_0_11.py', 'handle_thinking_end', ROLE_LITERAL): _REASONING_EVENT,
-    (CORE + 'ui/ag_ui/_adapter.py', '_load_system_message', SYSTEM_PART): _UI_LOAD,
+    (CORE + 'ui/_adapter.py', 'system_prompt_from_payload', SYSTEM_PART): _UI_LOAD,
+    (CORE + 'ui/_adapter.py', 'system_prompt_from_payload#2', SYSTEM_PART): _UI_LOAD,
     (CORE + 'ui/vercel_ai/_adapter.py', 'VercelAIAdapter._dump_request_message', ROLE_LITERAL): _UI_DUMP,
     (CORE + 'ui/vercel_ai/_adapter.py', 'VercelAIAdapter._dump_request_ui_messages', ROLE_LITERAL): (
         'wraps the segments `_dump_request_message` produced, a `system` one included, as UI messages: ' + _UI_DUMP
     ),
-    (CORE + 'ui/vercel_ai/_adapter.py', '_load_system_message', SYSTEM_PART): _UI_LOAD,
     # Harness.
     (HARNESS + 'browser_use/_model.py', '_map_messages', SYSTEM_PART): (
         "UNVERIFIED: maps the browser-use sub-agent's own `SystemMessage` 1:1; browser-use keeps page state in user "
         'messages, which was not checked against its source (the package is not installed here)'
     ),
-    (HARNESS + 'compaction/_summarizing_compaction.py', '_request_part_element', ROLE_LITERAL): (
-        'labels a `SystemPromptPart` `role="system"` in the transcript the summarizer reads as a user turn; not a '
-        'role on the wire'
-    ),
-    (HARNESS + 'compaction/_summarizing_compaction.py', '_capability_part_element', ROLE_LITERAL): (
-        'labels only a capability part with `effective_authority(part) == \'operator\'` as `role="system"` in the '
-        'summarizer transcript; below it the transcript uses a `<harness_data>` element'
-    ),
     (HARNESS + 'conversation_search/_fts.py', '_keys_fingerprint', SYSTEM_PART): (
         "builds a fixed `'probe'` message only to fingerprint how the search index derives its keys; it is never sent"
     ),
     (HARNESS + 'conversation_search/_fts.py', '_keys_fingerprint#2', SYSTEM_PART): (
+        'builds a fixed request-scoped probe only to fingerprint how the search index renders its words; it is never '
+        'sent'
+    ),
+    (HARNESS + 'conversation_search/_fts.py', '_keys_fingerprint#3', SYSTEM_PART): (
         'builds a fixed probe of a compaction summary only to fingerprint how the search index derives its keys; it '
         'is never sent'
     ),

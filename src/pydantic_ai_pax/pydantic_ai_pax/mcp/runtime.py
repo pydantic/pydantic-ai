@@ -24,7 +24,7 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-from anyio import to_thread
+from anyio import CancelScope, get_cancelled_exc_class, to_thread
 
 from pydantic_ai import RunContext
 from pydantic_ai.capabilities import MCP, AbstractCapability, CombinedCapability
@@ -195,6 +195,12 @@ class MCPServers:
         try:
             await stack.enter_async_context(connection.toolset)
             listed = await connection.toolset.list_tools()
+        except get_cancelled_exc_class():
+            # Shielded, like `MCPToolset.__aexit__`: a cancelled AnyIO scope would cut the close short and orphan a
+            # stdio server, which `stop` and `close` can't reach before `connection.stack` is set.
+            with CancelScope(shield=True):
+                await stack.aclose()
+            raise
         except Exception as exc:  # noqa: BLE001 -- any connection failure is reported, not raised.
             await stack.aclose()
             required = _sign_in_required(exc)
@@ -484,7 +490,7 @@ class _OnDemandToolset(AbstractToolset[None]):
     attach: Callable[[], Awaitable[AbstractToolset[None] | None]]
 
     @property
-    def id(self) -> str | None:  # pragma: no cover -- only durable execution, which Pax does not use, asks.
+    def id(self) -> str | None:
         return None
 
     async def get_tools(self, ctx: RunContext[None]) -> dict[str, ToolsetTool[None]]:

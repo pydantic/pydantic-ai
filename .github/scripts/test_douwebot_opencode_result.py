@@ -147,16 +147,24 @@ def test_incomplete_or_invalid_review_fails(tmp_path: Path, events: list[dict[st
 
 def test_rejected_review_exits_with_its_reason(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The job log says why the answer was rejected without repeating it, and no result reaches the publisher."""
-    output = tmp_path / 'github-output'
-    output.touch()
-    monkeypatch.setenv('GITHUB_OUTPUT', str(output))
-    monkeypatch.setattr(sys, 'argv', ['douwebot_opencode_result.py', str(_stream(tmp_path, 'Private finding.'))])
+    output = tmp_path / 'result' / 'result.json'
+    monkeypatch.setattr(
+        sys, 'argv', ['douwebot_opencode_result.py', str(_stream(tmp_path, 'Private finding.')), str(output)]
+    )
     with pytest.raises(SystemExit) as raised:
         main()
     assert raised.value.code == (
         'OpenCode returned an invalid review: validation failed: json_invalid (expected value at line 1 column 1)'
     )
-    assert output.read_text(encoding='utf-8') == ''
+    assert not output.exists()
+
+
+def test_valid_review_is_written_to_the_result_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The result goes to a file the workflow uploads as an artifact, not to a job output GitHub may drop."""
+    output = tmp_path / 'result' / 'result.json'
+    monkeypatch.setattr(sys, 'argv', ['douwebot_opencode_result.py', str(_stream(tmp_path, _RESULT)), str(output)])
+    main()
+    assert output.read_text(encoding='utf-8') == _RESULT
 
 
 @pytest.mark.parametrize(
@@ -177,3 +185,13 @@ def test_json_parser_message_names_only_a_position(parsed: str, reason: str) -> 
         'ReviewResult', [{'type': 'json_invalid', 'loc': (), 'input': 'Private finding', 'ctx': {'error': parsed}}]
     )
     assert rejection_reason(error) == reason
+
+
+def test_legacy_workflow_still_gets_a_job_output(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A PR whose `bots.yml` predates the artifact passes no result path and reads the job output."""
+    output = tmp_path / 'github-output'
+    output.touch()
+    monkeypatch.setenv('GITHUB_OUTPUT', str(output))
+    monkeypatch.setattr(sys, 'argv', ['douwebot_opencode_result.py', str(_stream(tmp_path, _RESULT))])
+    main()
+    assert output.read_text(encoding='utf-8') == f'result={_RESULT}\n'

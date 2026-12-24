@@ -1329,8 +1329,8 @@ class PlaywrightBrowserSession:
                         # fix a capability that was never started, so this one ends
                         # the run rather than becoming a tool result.
                         raise RuntimeError(
-                            'PlaywrightBrowser is not running: PlaywrightBrowser.wrap_run must be active before any '
-                            'browser tool.'
+                            'PlaywrightBrowser is not running: browser tools need a run with PlaywrightBrowser active, '
+                            'or an entered PlaywrightBrowserSession.'
                         )
                     await self._launch()
             if self.launch_error is not None:
@@ -1780,8 +1780,8 @@ class PlaywrightBrowserSession:
     ) -> None:
         # Chromium rejects a message whose id is still in flight, so each gets its own.
         for index, session_id in enumerate(reversed(path)):
-            msg_id = message_id if index == 0 and message_id is not None else next(self._message_ids)
-            message = json.dumps({'id': msg_id, 'method': method, 'params': params})
+            resolved_message_id = message_id if index == 0 and message_id is not None else next(self._message_ids)
+            message = json.dumps({'id': resolved_message_id, 'method': method, 'params': params})
             method, params = 'Target.sendMessageToTarget', {'sessionId': session_id, 'message': message}
         await cdp.send(method, params)
 

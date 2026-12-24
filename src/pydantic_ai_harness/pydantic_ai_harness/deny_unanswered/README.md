@@ -11,8 +11,6 @@ Any other deferred call stays deferred for its own handler. Without `DenyUnanswe
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/deny_unanswered/)
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](https://pydantic.dev/docs/ai/harness/#version-policy).
-
 ```mermaid
 flowchart TB
     accTitle: Deny Unanswered: deferred calls nobody attended get results inside the run
@@ -56,9 +54,11 @@ deny = DenyUnanswered(
 )
 ```
 
+Two `DenyUnanswered` on one agent share the default `id` `'deny_unanswered'` and combine into one: the later custom `message` and `question_message` win, so a custom message survives a later plain `DenyUnanswered()`. A `DenyUnanswered` passed to a run replaces the agent's. To keep two apart, give one its own `id`.
+
 ## Forwarding to children
 
-`SubAgents` delegations and `DynamicWorkflow` child runs carry the parent run's `DenyUnanswered` into the child's capabilities when it is present, so a delegate that asks a question or requests approval is denied inside the child run too, and the delegation finishes instead of returning a pending child. The handler runs innermost, after every handler that may ask the user, so a present human still wins.
+`SubAgents` delegations and `DynamicWorkflow` child runs carry the parent run's `DenyUnanswered` into the child's capabilities when it is present, so a delegate that asks a question or requests approval is denied inside the child run too, and the delegation finishes instead of returning a pending child. The handler runs innermost, after every handler that may ask the user, so a present human still wins. The parent's `DenyUnanswered` is passed to the child run, so it replaces a `DenyUnanswered` the child's agent carries.
 
 This forwarding is specific to `DenyUnanswered` for now: a general way for capabilities to pass themselves on to child runs is being designed in [#13135](https://github.com/pydantic/pydantic-ai/issues/13135) and will replace it.
 

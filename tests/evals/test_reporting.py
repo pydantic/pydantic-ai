@@ -15,11 +15,13 @@ with try_import() as imports_successful:
     from pydantic_evals.evaluators import EvaluationResult, Evaluator, EvaluatorContext
     from pydantic_evals.evaluators.evaluator import EvaluatorFailure
     from pydantic_evals.reporting import (
+        ConfusionMatrix,
         EvaluationRenderer,
         EvaluationReport,
         ReportCase,
         ReportCaseAggregate,
         ReportCaseFailure,
+        TableResult,
     )
 
 pytestmark = [pytest.mark.skipif(not imports_successful(), reason='pydantic-evals not installed')]
@@ -1455,6 +1457,219 @@ async def test_render_shows_bracketed_text_verbatim(mock_evaluator: Evaluator[Ta
 """)
 
 
+async def test_render_table_result_shows_bracketed_text_verbatim():
+    """A `TableResult` title, columns and cells containing square brackets are shown as written.
+
+    An unmatched closing tag like `[/b]` used to make rendering raise `MarkupError`, and text that looks like a tag,
+    like `[bold]...[/bold]` or `list[int]`, was parsed as markup and dropped.
+    """
+    report = EvaluationReport(
+        cases=[],
+        analyses=[
+            TableResult(
+                title='Summary[/b]',
+                columns=['list[int]', '[bold]Column[/bold]'],
+                rows=[['accuracy', '[/b]'], ['[/b]', None]],
+            )
+        ],
+        name='table_report',
+    )
+
+    output = report.render(width=120)
+
+    assert trim_trailing_whitespace(output) == snapshot("""\
+ Evaluation Summary:
+     table_report
+┏━━━━━━━━━┳━━━━━━━━━━┓
+┃ Case ID ┃ Duration ┃
+┡━━━━━━━━━╇━━━━━━━━━━┩
+└─────────┴──────────┘
+            Summary[/b]
+┏━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━┓
+┃ list[int] ┃ [bold]Column[/bold] ┃
+┡━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━┩
+│ accuracy  │ [/b]                │
+├───────────┼─────────────────────┤
+│ [/b]      │                     │
+└───────────┴─────────────────────┘
+""")
+
+
+async def test_render_confusion_matrix_shows_bracketed_text_verbatim():
+    """A `ConfusionMatrix` title, class labels and cells containing square brackets are shown as written.
+
+    An unmatched closing tag like `[/b]` used to make rendering raise `MarkupError`, and text that looks like a tag,
+    like `[bold]...[/bold]` or `list[int]`, was parsed as markup and dropped.
+    """
+    report = EvaluationReport(
+        cases=[],
+        analyses=[
+            ConfusionMatrix(
+                title='[bold]Matrix[/bold][/b]',
+                class_labels=['list[int]', '[/b]'],
+                matrix=[[2, 1], [0, 3]],
+            )
+        ],
+        name='confusion_matrix_report',
+    )
+
+    output = report.render(width=120)
+
+    assert trim_trailing_whitespace(output) == snapshot("""\
+ Evaluation Summary:
+confusion_matrix_repor
+          t
+┏━━━━━━━━━┳━━━━━━━━━━┓
+┃ Case ID ┃ Duration ┃
+┡━━━━━━━━━╇━━━━━━━━━━┩
+└─────────┴──────────┘
+          [bold]Matrix[/bold][/b]
+┏━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━┳━━━━━━┓
+┃ Expected \\ Predicted ┃ list[int] ┃ [/b] ┃
+┡━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━╇━━━━━━┩
+│ list[int]            │         2 │    1 │
+├──────────────────────┼───────────┼──────┤
+│ [/b]                 │         0 │    3 │
+└──────────────────────┴───────────┴──────┘
+""")
+
+
+async def test_render_shows_bracketed_report_name_verbatim():
+    """A report name containing square brackets is shown as written in the summary table title.
+
+    An unmatched closing tag like `[/b]` used to make rendering raise `MarkupError`.
+    """
+    report = EvaluationReport(name='x[/b]', cases=[])
+
+    output = report.render(width=120)
+
+    assert trim_trailing_whitespace(output) == snapshot("""\
+ Evaluation Summary:
+        x[/b]
+┏━━━━━━━━━┳━━━━━━━━━━┓
+┃ Case ID ┃ Duration ┃
+┡━━━━━━━━━╇━━━━━━━━━━┩
+└─────────┴──────────┘
+""")
+
+
+async def test_render_diff_shows_bracketed_report_names_verbatim():
+    """Baseline and report names containing square brackets are shown as written in the diff table title.
+
+    Text that looks like a tag, like `[bold]new[/bold]` or `list[int]`, was parsed as markup and dropped.
+    """
+    report = EvaluationReport(name='[bold]new[/bold]', cases=[])
+    baseline = EvaluationReport(name='list[int]', cases=[])
+
+    output = report.render(width=120, baseline=baseline)
+
+    assert trim_trailing_whitespace(output) == snapshot("""\
+   Evaluation Diff:
+     list[int] →
+   [bold]new[/bold]
+┏━━━━━━━━━┳━━━━━━━━━━┓
+┃ Case ID ┃ Duration ┃
+┡━━━━━━━━━╇━━━━━━━━━━┩
+└─────────┴──────────┘
+""")
+
+
+async def test_render_metadata_panel_shows_bracketed_report_name_verbatim():
+    """Report names containing square brackets are shown as written in the metadata panel title, summary and diff."""
+    report = EvaluationReport(name='x[/b]', cases=[], experiment_metadata={'env': 'test'})
+
+    output = report.render(width=120)
+
+    assert trim_trailing_whitespace(output) == snapshot("""\
+╭─ Evaluation Summary: x[/b] ─╮
+│ env: test                   │
+╰─────────────────────────────╯
+┏━━━━━━━━━┳━━━━━━━━━━┓
+┃ Case ID ┃ Duration ┃
+┡━━━━━━━━━╇━━━━━━━━━━┩
+└─────────┴──────────┘
+""")
+
+    baseline = EvaluationReport(name='base[/b]', cases=[], experiment_metadata={'env': 'prod'})
+    diff_output = report.render(width=120, baseline=baseline)
+
+    assert trim_trailing_whitespace(diff_output) == snapshot("""\
+╭─ Evaluation Diff: base[/b] → x[/b] ─╮
+│ env: prod → test                    │
+╰─────────────────────────────────────╯
+┏━━━━━━━━━┳━━━━━━━━━━┓
+┃ Case ID ┃ Duration ┃
+┡━━━━━━━━━╇━━━━━━━━━━┩
+└─────────┴──────────┘
+""")
+
+
+async def test_render_emoji_shortcode_in_bracketed_text_verbatim():
+    """Bracketed text containing an emoji shortcode shows the brackets as written and the emoji as an emoji.
+
+    `list[int]` is shown as written while an emoji shortcode still becomes an emoji, in the report name,
+    the `TableResult` title, column and cell, and the `ConfusionMatrix` label.
+    """
+    text = 'list[int] :warning:'
+    report = EvaluationReport(
+        name=text,
+        cases=[],
+        analyses=[
+            TableResult(title=text, columns=[text], rows=[[text]]),
+            ConfusionMatrix(title='Matrix', class_labels=[text], matrix=[[1]]),
+        ],
+    )
+
+    output = report.render(width=120)
+
+    assert trim_trailing_whitespace(output) == snapshot("""\
+ Evaluation Summary:
+     list[int] ⚠
+┏━━━━━━━━━┳━━━━━━━━━━┓
+┃ Case ID ┃ Duration ┃
+┡━━━━━━━━━╇━━━━━━━━━━┩
+└─────────┴──────────┘
+  list[int] ⚠
+┏━━━━━━━━━━━━━┓
+┃ list[int] ⚠ ┃
+┡━━━━━━━━━━━━━┩
+│ list[int] ⚠ │
+└─────────────┘
+                Matrix
+┏━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━┓
+┃ Expected \\ Predicted ┃ list[int] ⚠ ┃
+┡━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━┩
+│ list[int] ⚠          │           1 │
+└──────────────────────┴─────────────┘
+""")
+
+
+async def test_render_table_result_shows_backslash_brackets_verbatim():
+    """A trailing backslash after a bracketed tag and a hand-escaped bracket are shown as written."""
+    report = EvaluationReport(
+        name='backslash_report',
+        cases=[],
+        analyses=[TableResult(title='[b]x\\', columns=['\\[b]x', '[b]x\\'], rows=[['[b]x\\', '\\[b]x']])],
+    )
+
+    output = report.render(width=120)
+
+    assert trim_trailing_whitespace(output) == snapshot("""\
+ Evaluation Summary:
+   backslash_report
+┏━━━━━━━━━┳━━━━━━━━━━┓
+┃ Case ID ┃ Duration ┃
+┡━━━━━━━━━╇━━━━━━━━━━┩
+└─────────┴──────────┘
+      [b]x\\
+┏━━━━━━━┳━━━━━━━┓
+┃ \\[b]x ┃ [b]x\\ ┃
+┡━━━━━━━╇━━━━━━━┩
+│ [b]x\\ │ \\[b]x │
+└───────┴───────┘
+""")
+
+
 async def test_render_diff_shows_bracketed_text_verbatim(sample_report_case: ReportCase):
     """A diff between values that differ only inside square brackets still shows both values."""
     baseline_case = replace(
@@ -1774,6 +1989,134 @@ async def test_assertions_diff_keeps_compact_marks_for_same_order(sample_report_
 │ test_case │ score1: 2.50 │ label1: hello │ accuracy: 0.950 │ ✔✗ → ✗✔    │
 └───────────┴──────────────┴───────────────┴─────────────────┴────────────┘
 """)
+
+
+def _repeated_case(
+    base: ReportCase,
+    name: str,
+    source_case_name: str,
+    *,
+    assertions: dict[str, bool],
+    score: float | None = None,
+    label: str | None = None,
+    metric: float | None = None,
+    task_duration: float | None = None,
+    total_duration: float | None = None,
+) -> ReportCase:
+    score_source = base.scores['score1'].source
+    label_source = base.labels['label1'].source
+    return replace(
+        _assertion_case(base, **assertions),
+        name=name,
+        source_case_name=source_case_name,
+        scores={'score1': EvaluationResult(name='score1', value=score, reason=None, source=score_source)}
+        if score is not None
+        else {},
+        labels={'label1': EvaluationResult(name='label1', value=label, reason=None, source=label_source)}
+        if label is not None
+        else {},
+        metrics={'accuracy': metric} if metric is not None else {},
+        task_duration=base.task_duration if task_duration is None else task_duration,
+        total_duration=base.total_duration if total_duration is None else total_duration,
+    )
+
+
+def _averages_rows(output: str) -> str:
+    lines = output.splitlines()
+    start = next(i for i, line in enumerate(lines) if 'Averages' in line)
+    return '\n'.join(lines[start : start + 2])
+
+
+async def test_diff_averages_match_summary_for_repeated_cases(sample_report_case: ReportCase):
+    """A report compared with itself shows the summary's assertion average, whatever each case's assertion count."""
+    passing_one = [_repeated_case(sample_report_case, f'A [{i}/2]', 'A', assertions={'one': True}) for i in (1, 2)]
+    failing_three = [
+        _repeated_case(sample_report_case, f'B [{i}/2]', 'B', assertions={'one': False, 'two': False, 'three': False})
+        for i in (1, 2)
+    ]
+    passing_three = [
+        _repeated_case(sample_report_case, f'A [{i}/2]', 'A', assertions={'one': True, 'two': True, 'three': True})
+        for i in (1, 2)
+    ]
+    failing_one = [_repeated_case(sample_report_case, f'B [{i}/2]', 'B', assertions={'one': False}) for i in (1, 2)]
+    for cases in ([*passing_one, *failing_three], [*passing_three, *failing_one]):
+        report = EvaluationReport(cases=cases, name='test_report')
+        averages = report.averages()
+        assert averages is not None and averages.assertions == 0.5
+        assert _averages_rows(report.render(width=200, include_durations=False, baseline=report)) == snapshot("""\
+│ Averages │ 50.0% ✔    │
+└──────────┴────────────┘\
+""")
+
+
+async def test_diff_averages_weight_filtered_baseline_by_original_case(sample_report_case: ReportCase):
+    """The baseline side is filtered to the new report's cases first, then weighted by original case like the new side."""
+    passing = [_repeated_case(sample_report_case, f'A [{i}/2]', 'A', assertions={'one': True}) for i in (1, 2)]
+    failing = [
+        _repeated_case(sample_report_case, f'B [{i}/2]', 'B', assertions={'one': False, 'two': False, 'three': False})
+        for i in (1, 2)
+    ]
+    removed = [_repeated_case(sample_report_case, f'C [{i}/2]', 'C', assertions={'one': True}) for i in (1, 2)]
+    baseline = EvaluationReport(cases=[*passing, *failing, *removed], name='baseline_report')
+    report = EvaluationReport(cases=[*passing, *failing], name='test_report')
+
+    # Filtered to A and B on both sides: each original case weighs the same, so both sides show 50%.
+    # Flat counting over the filtered cases would show 25%; including the removed case C would show 66.7% on the baseline side.
+    assert _averages_rows(report.render(width=200, include_durations=False, baseline=baseline)) == snapshot("""\
+│ Averages │ 50.0% ✔    │
+└──────────┴────────────┘\
+""")
+
+
+async def test_diff_averages_match_summary_for_scores_labels_metrics_and_durations(sample_report_case: ReportCase):
+    """With unequal group sizes, the diff's score, label, metric and duration averages match the summary's."""
+    cases = [
+        *(
+            _repeated_case(
+                sample_report_case,
+                f'A [{i}/2]',
+                'A',
+                assertions={'one': True},
+                score=0.0,
+                label='x',
+                metric=0.0,
+                task_duration=0.0,
+                total_duration=0.0,
+            )
+            for i in (1, 2)
+        ),
+        _repeated_case(
+            sample_report_case,
+            'B [1/1]',
+            'B',
+            assertions={'one': True},
+            score=9.0,
+            label='y',
+            metric=9.0,
+            task_duration=9.0,
+            total_duration=9.0,
+        ),
+    ]
+    report = EvaluationReport(cases=cases, name='test_report')
+    averages = report.averages()
+    assert averages is not None
+    assert averages.scores == {'score1': 4.5}
+    assert averages.labels == {'label1': {'x': 0.5, 'y': 0.5}}
+    assert averages.metrics == {'accuracy': 4.5}
+    assert averages.task_duration == 4.5
+
+    assert _averages_rows(report.render(width=200, baseline=report)) == snapshot("""\
+│ Averages │ score1: 4.50  │ label1: {'x': 0.5, 'y': 0.5} │ accuracy: 4.50  │ 100.0% ✔   │     4.5s │
+└──────────┴───────────────┴──────────────────────────────┴─────────────────┴────────────┴──────────┘\
+""")
+
+
+async def test_diff_table_has_no_averages_row_when_the_baseline_side_is_empty(sample_report_case: ReportCase):
+    """A diff with no matching baseline cases renders no Averages row (the helper returns `None` for an empty list)."""
+    report = EvaluationReport(cases=[sample_report_case], name='test_report')
+    baseline = EvaluationReport(cases=[replace(sample_report_case, name='other_case')], name='baseline_report')
+
+    assert 'Averages' not in report.render(width=200, baseline=baseline)
 
 
 async def test_assertions_diff_names_assertions_dropped_by_the_new_run(sample_report_case: ReportCase):

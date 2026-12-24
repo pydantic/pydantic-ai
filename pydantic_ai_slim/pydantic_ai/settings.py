@@ -206,7 +206,8 @@ class ModelSettings(TypedDict, total=False):
 
     * OpenAI
     * Anthropic (not sent with thinking, unless it is `1`)
-    * Google
+    * Google (not sent for Gemini 3.5 Flash and 3.5 Flash-Lite on the Gemini API, or for Gemini 3.6 Flash,
+      3.7 Flash, 3.8 Flash or Gemini 4 models, which Google documents as ignoring it)
     * Groq
     * Cohere
     * Mistral
@@ -240,7 +241,8 @@ class ModelSettings(TypedDict, total=False):
     * OpenAI
     * Anthropic (not sent below `0.95` with thinking, nor together with a temperature on Claude Haiku 4.5,
       Sonnet 4.5 and 4.6, and Opus 4.5 and 4.6)
-    * Google
+    * Google (not sent for Gemini 3.5 Flash and 3.5 Flash-Lite on the Gemini API, or for Gemini 3.6 Flash,
+      3.7 Flash, 3.8 Flash or Gemini 4 models, which Google documents as ignoring it)
     * Groq
     * Cohere
     * Mistral
@@ -270,6 +272,8 @@ class ModelSettings(TypedDict, total=False):
 
     * Anthropic (not sent with thinking)
     * Google GenerateContent
+      (not sent for Gemini 3.5 Flash and 3.5 Flash-Lite on the Gemini API, or for Gemini 3.6 Flash,
+      3.7 Flash, 3.8 Flash or Gemini 4 models, which Google documents as ignoring it)
     * Cohere
     * Bedrock (Anthropic and Amazon Nova models only, and not with thinking on Claude)
     """
@@ -382,8 +386,14 @@ class ModelSettings(TypedDict, total=False):
       text added. Models then follow a `<system>`-tagged change less reliably. The lookalike notes are still added.
 
     A model with a native mid-conversation system role gets a shorter announcement as a system message in the
-    first request with a frame or a note, with `'when_needed'` and `'always'` alike, and none with `'never'`. The
-    setting is applied by Pydantic AI for every model and is not sent to the provider. See
+    first request with a frame or a note, with `'when_needed'` and `'always'` alike, and none with `'never'`.
+
+    When [another provider's native tool calls](../message-history.md#sending-history-to-another-provider)
+    are sent as function tool calls, both `'when_needed'` and `'always'` announce them before
+    the first such response. Models with a native mid-conversation system role get a system message. Other
+    models get a `<system>` block in a user message. `'never'` omits this announcement too.
+
+    Pydantic AI applies this setting for every model without sending it to the provider. See
     [When the announcement is sent](../message-history.md#when-the-announcement-is-sent).
     """
 
@@ -723,7 +733,9 @@ class ModelSettings(TypedDict, total=False):
     * Anthropic (as `thinking.display`)
     * Bedrock (Claude models as `thinking.display`; GPT-5.6 and GPT-6 only take `True`, as
       `reasoning.summary='auto'`; `gpt-oss` models only take `False`, as `include_reasoning`)
-    * Google (as `thinking_config.include_thoughts`)
+    * Google GenerateContent (as `thinking_config.include_thoughts`)
+    * Google Interactions (as `generation_config.thinking_summaries`, sent only when thinking is set;
+      `google_interactions_thinking_summaries` takes precedence)
     * Groq (as `reasoning_format`)
     * OpenAI (the Responses API only takes `True`, as `reasoning.summary='auto'` when the request reasons;
       Chat Completions only takes `False`, and only from the vLLM provider, as `include_reasoning`)
@@ -789,8 +801,9 @@ class ModelSettings(TypedDict, total=False):
     * Anthropic (as `anthropic_cache_instructions`, `anthropic_cache_tool_definitions` and
       `anthropic_cache`, with `anthropic_cache_messages` instead of `anthropic_cache` on the Bedrock
       and Vertex SDK clients)
-    * Bedrock (Anthropic and Amazon Nova models only; as `bedrock_cache_instructions`,
-      `bedrock_cache_tool_definitions` and `bedrock_cache_messages`)
+    * Bedrock (Anthropic and Amazon Nova models; as `bedrock_cache_instructions`,
+      `bedrock_cache_tool_definitions` and `bedrock_cache_messages`; Amazon Ergo models instructions only,
+      as `bedrock_cache_instructions` without an explicit `ttl`)
     * OpenRouter (Anthropic and Gemini models only; as `openrouter_cache_instructions`,
       `openrouter_cache_tool_definitions` and `openrouter_cache_messages`)
     * OpenAI (GPT-5.6 and later on the OpenAI API and the Azure OpenAI v1 API; as `openai_prompt_cache_options` and

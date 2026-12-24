@@ -81,6 +81,19 @@ class TestShellOnWindows:
         )
         assert output.endswith(f'"exit_code": {code}}}')
 
+    async def test_typographic_quotes_in_the_command_and_the_workspace_path_stay_in_the_job(
+        self, project: Path
+    ) -> None:
+        """PowerShell ends a single-quoted string at a typographic single quote too, so the launcher doubles those."""
+        root = project / 'it\u2019s \u2018a\u201a\u201b'
+        root.mkdir()
+        output = await call_tool(
+            [Shell[None](tools=['shell']), WindowsWorkspace[None](root)],
+            'shell',
+            {'command': 'Write-Output (([int[]][char[]]"\u2018\u2019\u201a\u201b") -join \',\'); exit 3'},
+        )
+        assert '8216,8217,8218,8219' in output and output.endswith('"exit_code": 3}')
+
     async def test_a_foreground_command_still_running_at_the_timeout_reports_no_exit_code(self, project: Path) -> None:
         output = await call_tool(
             [Shell[None](tools=['shell']), WindowsWorkspace[None](project)],
