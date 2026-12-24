@@ -1949,9 +1949,8 @@ def _who_holds(alive: weakref.ref[AsyncTaskContext]) -> str:  # pragma: no cover
         for ref in referrers:
             if id(ref) in skipped or (inspect.isframe(ref) and ref.f_code.co_name in {'walk', '_who_holds'}):
                 continue
-            if len(lines) == 200:
+            if len(lines) >= 200:
                 # Deep enough to reach a `Task` behind a context, so bounded in breadth instead.
-                lines.append(f'{indent}...')
                 return
             lines.append(f'{indent}{describe(ref)}')
             if depth > 1:
@@ -1962,6 +1961,8 @@ def _who_holds(alive: weakref.ref[AsyncTaskContext]) -> str:  # pragma: no cover
     if (target := alive()) is None:
         return "The attempt's task context was freed after the check, so it was released late rather than leaked"
     walk(target, 6, '')
+    if len(lines) >= 200:
+        lines.append('... (cut at 200 referrers)')
     if not lines:
         return (
             "The attempt's task context is still alive, with no referrer visible to `gc.get_referrers()`: its holder "
