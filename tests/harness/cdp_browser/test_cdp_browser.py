@@ -1005,7 +1005,7 @@ async def socks_reply(port: int, destination: bytes) -> bytes:
 
 
 class TestConnectionGuard:
-    """Under an enforced policy, Chrome sends `http` and `https` to a proxy, which applies the private-address block."""
+    """Under an enforced policy, Chrome sends `http` and `https` to a proxy, which applies the address block if it is on."""
 
     @pytest.mark.parametrize(
         ('policy', 'proxied'),
