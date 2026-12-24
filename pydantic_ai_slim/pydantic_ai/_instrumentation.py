@@ -487,7 +487,9 @@ def _replace_binary_content(
                     'kind': value.kind,
                 }
             case ToolDenied():
-                return replace(value, metadata=walk(value.metadata))
+                return replace(
+                    value, metadata=walk(redact_mcp_metadata_binary(value.metadata) if redact else value.metadata)
+                )
             case BaseToolReturnPart():
                 # A capability that runs tools itself, like `CodeMode`, keeps their return parts in its own
                 # `ToolReturn.metadata`, MCP Apps records included. A part keeps its own serialization, so
