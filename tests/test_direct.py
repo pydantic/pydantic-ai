@@ -49,6 +49,7 @@ from pydantic_ai.messages import (
     TextPartDelta,
     ToolAvailabilityDeltaPart,
     ToolCallPart,
+    ToolReturnPart,
     UserPromptPart,
 )
 from pydantic_ai.models import ModelRequestParameters, StreamedResponse
@@ -541,8 +542,23 @@ async def test_model_request_sends_another_providers_native_tool_parts_as_tool_c
 
     [sent] = received
     assert (sent == history) is (provider_name is None)
-    tool_calls = [part.tool_name for message in sent for part in message.parts if isinstance(part, ToolCallPart)]
-    assert tool_calls == ([] if provider_name is None else ['code_execution'])
+    tool_calls = [
+        (part.tool_name, part.tool_call_id, part.args)
+        for message in sent
+        for part in message.parts
+        if isinstance(part, ToolCallPart)
+    ]
+    tool_returns = [
+        (part.tool_name, part.tool_call_id, part.content)
+        for message in sent
+        for part in message.parts
+        if isinstance(part, ToolReturnPart)
+    ]
+    if provider_name is None:
+        assert (tool_calls, tool_returns) == ([], [])
+    else:
+        assert tool_calls == [('code_execution', 'call', {'code': '1+1'})]
+        assert tool_returns == [('code_execution', 'call', '"2"')]
 
 
 @dataclass(kw_only=True)
