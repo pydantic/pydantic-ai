@@ -2,13 +2,28 @@ from __future__ import annotations
 
 import copy
 import inspect
+import types
 import warnings
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Sequence
 from dataclasses import KW_ONLY, dataclass, field, fields, replace
 from functools import partial, update_wrapper, wraps
 from itertools import accumulate
-from typing import TYPE_CHECKING, Any, Generic, ParamSpec, Self, TypeVar, cast, get_type_hints
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Generic,
+    ParamSpec,
+    Self,
+    TypeVar,
+    Union,
+    cast,
+    get_args,
+    get_origin,
+    get_type_hints,
+)
 from weakref import WeakKeyDictionary
+
+from typing_extensions import TypeAliasType
 
 from pydantic_ai._enqueue import RecordedSideEffects
 from pydantic_ai._function_schema import (
@@ -745,6 +760,19 @@ def _marked_methods(
     return handlers
 
 
+def _accepts_model_request_context_return(annotation: object) -> bool:
+    """Whether a declared return annotation admits the `ModelRequestContext` the operation returns."""
+    if annotation is Any or annotation is object or annotation is ModelRequestContext:
+        return True
+    if isinstance(annotation, TypeAliasType):
+        return _accepts_model_request_context_return(annotation.__value__)
+    if hasattr(annotation, '__metadata__'):
+        return _accepts_model_request_context_return(get_args(annotation)[0])
+    if get_origin(annotation) is Union or isinstance(annotation, types.UnionType):
+        return any(_accepts_model_request_context_return(arg) for arg in get_args(annotation))
+    return False
+
+
 def _declaration(
     capability: AbstractCapability[Any], operation_name: str, handler: Callable[..., Awaitable[Any]]
 ) -> CapabilityMethodDeclaration:
@@ -778,14 +806,12 @@ def _declaration(
         model_request_parameter is not None
         and hook_return_hint is None
         and declared_return is not None
-        and declared_return is not Any
-        and declared_return is not ModelRequestContext
+        and not _accepts_model_request_context_return(declared_return)
     ):
         raise UserError(
             f'Durable operation {operation_name!r} takes a `ModelRequestContext`, so returning {declared_return!r} is '
             'not supported: durable dispatch projects the context down to its serializable fields to send it across '
-            'the engine boundary, which discards any other value. Return the same `ModelRequestContext` you were '
-            'given, or annotate the return as `Any` to keep the declared type.'
+            'the engine boundary, which discards any other value. Return the same `ModelRequestContext` you were given.'
         )
     returns_model_request_context = model_request_parameter is not None and (
         hook_return_hint is None or hook_return_hint is ModelRequestContext

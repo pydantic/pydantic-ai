@@ -21,11 +21,12 @@ from collections.abc import (
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Annotated, Any, cast
 
 import pytest
 from inline_snapshot import snapshot
 from pydantic_core import PydanticSerializationError
+from typing_extensions import TypeAliasType
 
 from pydantic_ai import Agent, AgentStreamEvent, FinalResultEvent, ModelMessage, ModelSettings
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
@@ -3061,12 +3062,14 @@ def test_custom_operation_dict_return_raises_user_error_at_bind() -> None:
             request.messages = [ModelRequest(parts=[UserPromptPart('custom replacement')])]  # pragma: no cover
             return {}  # pragma: no cover
 
-    with pytest.raises(UserError, match=r'returning dict\[str, typing\.Any\] is not supported'):
+    with pytest.raises(UserError, match=r'returning dict\[str, typing\.Any\] is not supported') as exc_info:
         Agent(
             TestModel(call_tools=[]),
             name='dict_return',
             capabilities=[DictReturningCustomModelRequestOperation(), RecordingDurability()],
         )
+
+    assert 'annotate the return as `Any`' not in str(exc_info.value)
 
 
 def test_custom_operation_none_return_raises_user_error_at_bind() -> None:
@@ -3103,6 +3106,102 @@ def test_custom_operation_model_response_return_raises_user_error_at_bind() -> N
             name='model_response_return',
             capabilities=[ModelResponseReturningCustomModelRequestOperation(), RecordingDurability()],
         )
+
+
+def test_custom_operation_optional_context_return_binds() -> None:
+    class OptionalContextReturningCustomModelRequestOperation(CustomModelRequestOperation):
+        id = 'optional_context_return'
+
+        @durable_operation('rewrite_request')
+        async def rewrite_request(  # pyright: ignore[reportIncompatibleMethodOverride]
+            self, ctx: RunContext[Any], request: ModelRequestContext
+        ) -> ModelRequestContext | None:
+            request.messages = [ModelRequest(parts=[UserPromptPart('custom replacement')])]
+            return request
+
+    Agent(
+        TestModel(call_tools=[]),
+        name='optional_context_return',
+        capabilities=[OptionalContextReturningCustomModelRequestOperation(), RecordingDurability()],
+    )
+
+
+def test_custom_operation_annotated_context_return_binds() -> None:
+    class AnnotatedContextReturningCustomModelRequestOperation(CustomModelRequestOperation):
+        id = 'annotated_context_return'
+
+        @durable_operation('rewrite_request')
+        async def rewrite_request(
+            self, ctx: RunContext[Any], request: ModelRequestContext
+        ) -> Annotated[ModelRequestContext, 'the request context']:
+            request.messages = [ModelRequest(parts=[UserPromptPart('custom replacement')])]
+            return request
+
+    Agent(
+        TestModel(call_tools=[]),
+        name='annotated_context_return',
+        capabilities=[AnnotatedContextReturningCustomModelRequestOperation(), RecordingDurability()],
+    )
+
+
+def test_custom_operation_object_return_binds() -> None:
+    class ObjectReturningCustomModelRequestOperation(CustomModelRequestOperation):
+        id = 'object_return'
+
+        @durable_operation('rewrite_request')
+        async def rewrite_request(  # pyright: ignore[reportIncompatibleMethodOverride]
+            self, ctx: RunContext[Any], request: ModelRequestContext
+        ) -> object:
+            request.messages = [ModelRequest(parts=[UserPromptPart('custom replacement')])]
+            return request
+
+    Agent(
+        TestModel(call_tools=[]),
+        name='object_return',
+        capabilities=[ObjectReturningCustomModelRequestOperation(), RecordingDurability()],
+    )
+
+
+OptionalModelRequestContext = ModelRequestContext | None
+
+
+def test_custom_operation_context_alias_return_binds() -> None:
+    class AliasReturningCustomModelRequestOperation(CustomModelRequestOperation):
+        id = 'alias_context_return'
+
+        @durable_operation('rewrite_request')
+        async def rewrite_request(  # pyright: ignore[reportIncompatibleMethodOverride]
+            self, ctx: RunContext[Any], request: ModelRequestContext
+        ) -> OptionalModelRequestContext:
+            request.messages = [ModelRequest(parts=[UserPromptPart('custom replacement')])]
+            return request
+
+    Agent(
+        TestModel(call_tools=[]),
+        name='alias_context_return',
+        capabilities=[AliasReturningCustomModelRequestOperation(), RecordingDurability()],
+    )
+
+
+OptionalModelRequestContextAlias = TypeAliasType('OptionalModelRequestContextAlias', ModelRequestContext | None)
+
+
+def test_custom_operation_type_alias_context_return_binds() -> None:
+    class TypeAliasReturningCustomModelRequestOperation(CustomModelRequestOperation):
+        id = 'type_alias_context_return'
+
+        @durable_operation('rewrite_request')
+        async def rewrite_request(  # pyright: ignore[reportIncompatibleMethodOverride]
+            self, ctx: RunContext[Any], request: ModelRequestContext
+        ) -> OptionalModelRequestContextAlias:
+            request.messages = [ModelRequest(parts=[UserPromptPart('custom replacement')])]
+            return request
+
+    Agent(
+        TestModel(call_tools=[]),
+        name='type_alias_context_return',
+        capabilities=[TypeAliasReturningCustomModelRequestOperation(), RecordingDurability()],
+    )
 
 
 async def test_decorated_model_request_hook_round_trips_registered_model_replacement() -> None:
