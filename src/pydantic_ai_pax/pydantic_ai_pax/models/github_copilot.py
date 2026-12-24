@@ -153,8 +153,11 @@ def default_model(names: list[str]) -> str:
 
 def _version(name: str) -> tuple[int, ...]:
     """The first dotted version in a model id, else its first digit, as Copilot writes Opus 4.1 as `claude-opus-41`."""
-    found = re.search(r'\d+(?:\.\d+)+|\d', name)
-    return tuple(map(int, found.group().split('.'))) if found else ()
+    found = re.search(r'\d+(?:\.\d+)*', name)
+    if found is None:
+        return ()
+    version = found.group()
+    return tuple(map(int, version.split('.'))) if '.' in version else (int(version[0]),)
 
 
 async def ensure_login(*, console: Console) -> bool:

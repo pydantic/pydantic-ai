@@ -103,6 +103,17 @@ from pydantic_ai_pax.ui.rendering.command_syntax import Segment, command_segment
             [("echo $'it\\'s'; ls;# don't\ncat <<EOF\n", 'bash'), ('body\n', None), ('EOF', 'bash')],
             id='after-ansi-c-quotes-and-a-comment',
         ),
+        pytest.param(
+            'echo "a \\\nb" <<SQL\nx\nSQL',
+            [('echo "a \\\nb" <<SQL\n', 'bash'), ('x\n', 'sql'), ('SQL', 'bash')],
+            id='after-a-line-continuation-in-quotes',
+        ),
+        pytest.param(
+            'echo "a"#b c\\ #d <<SQL\nx\nSQL',
+            [('echo "a"#b c\\ #d <<SQL\n', 'bash'), ('x\n', 'sql'), ('SQL', 'bash')],
+            id='after-hashes-inside-words',
+        ),
+        pytest.param("echo $'it\\'s <<SQL\n'\nls", [("echo $'it\\'s <<SQL\n'\nls", 'bash')], id='in-ansi-c-quotes'),
         pytest.param('', [], id='empty'),
     ],
 )
