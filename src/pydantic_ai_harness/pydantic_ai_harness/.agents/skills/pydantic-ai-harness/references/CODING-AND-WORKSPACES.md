@@ -421,7 +421,8 @@ watcher = ShellJobWatcher(
 | `CommandBackgroundedEvent` | Stream event emitted when `shell` or `start_command` leaves a job running (carries in-process `job`). |
 | `CommandCollectedEvent` | Stream event emitted when `check_command` collects a finished job or `stop_command` stops one. |
 | `BackgroundShellJob` | Protocol for a watched job (`job_id`, `command`, `pid`, `launch_tool`, `tool_call_id`, `conversation_id`, `output_path`, `status_path`, `status()`, `is_alive()`). |
-| `ShellJobWatcher` | Host-owned watcher polling `status()` and throttled `is_alive()`, queuing notices per conversation and calling `wake()`. |
+| `StoppableShellJob` | A `BackgroundShellJob` with `kill()`, as every job `Shell` starts is. |
+| `ShellJobWatcher` | Host-owned watcher polling `status()` and throttled `is_alive()`, queuing notices per conversation and calling `wake()`; `running(conversation_id)` lists watched jobs and `stop(job_id)` kills a `StoppableShellJob`. |
 | `ShellJobFinishedPart` | `InstructionCapabilityPart` (`namespace='shell'`, `name='job_finished'`) naming the finished job and where to read its output. |
 | `ShellLaunchTool` | `Literal['shell', 'start_command']` naming the launching tool. |
 | `ShellJobReports` | `ShellJobWatcher.reports()` delivery capability: enqueues job notices as `'asap'` at run start and `'when_idle'` before a run ends, acknowledges them once the model answers the request that carries them or the run ends without failing, settles jobs on `CommandCollectedEvent`. |

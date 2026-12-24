@@ -96,6 +96,7 @@ __all__ = (
     'AccountUsage',
     'Action',
     'AuxiliaryUsage',
+    'BackgroundWork',
     'ChoicePreview',
     'CloseMenu',
     'Command',
@@ -413,6 +414,21 @@ class SidePanel:
     title: str
     view: Callable[[], Awaitable[PanelView]]
     icon: PanelIcon = 'panel'
+
+
+@dataclass(frozen=True, kw_only=True)
+class BackgroundWork:
+    """Work that outlives its turn, which Ctrl+X offers to stop after Esc; return it from `Plugin.background_work`."""
+
+    id: str
+    """Unique among work of its `kind`, from every plugin: pick a `kind` specific to yours, or a random ID."""
+    kind: str
+    """What it is, in the singular, such as `timer`."""
+    name: str
+    """What tells it apart to the user, such as a command or a timer's prompt."""
+    stop: Callable[[], Awaitable[None]]
+    plural: str | None = None
+    """The plural of `kind`, where adding an `s` is wrong."""
 
 
 PluginOrigin = Literal['built-in', 'project', 'drop-in', 'installed']
@@ -1959,6 +1975,10 @@ class Plugin(Generic[SettingsT, DepsT]):
 
     def get_side_panels(self) -> Sequence[SidePanel]:
         """Pages the web UI offers beside the conversation, such as a live view of this session's traces."""
+        return ()
+
+    def background_work(self) -> Sequence[BackgroundWork]:
+        """What this plugin has running or scheduled for the conversation now, read whenever Pax lists or stops it."""
         return ()
 
     def render(self, event: AgentStreamEvent) -> RenderableType | None:

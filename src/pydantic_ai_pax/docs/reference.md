@@ -2258,8 +2258,10 @@ you ask, and that it should check the effects of tool calls that were running be
 it retries any. `run.interrupt_note` replaces the wording. When nothing is queued,
 automated wake-ups (timers, background task reports, background shell job
 completions, and peer messages) pause instead of immediately restarting the agent;
-Pax lists any still-running background tasks or shell jobs and shows waiting items
-in the footer (`Waiting while paused: ... Enter continues.`). Press Enter on an empty
+Pax lists what still runs in the background (tasks, tool calls, shell jobs, and timers) and shows waiting items
+in the footer (`Waiting while paused: ... Enter continues.`). To stop all of it, press **Ctrl+X**: the footer
+names what will stop (or only counts it, in a narrow terminal), and a second Ctrl+X stops exactly that. Any other key drops the offer. Your own background
+`!` lines keep running. The model hears of stopped tasks and shell jobs in its next turn, but not of cancelled timers. Press Enter on an empty
 draft to run waiting wake-ups, or type a prompt to resume normally. When Pax reads
 lines (its console is not a terminal), for a session the terminal is not showing, or
 while wake-ups are paused after an error, only a prompt resumes, and the line says

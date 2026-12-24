@@ -52,6 +52,7 @@ from pydantic_ai_pax.models.profiles import provider_of
 from pydantic_ai_pax.pkce import PKCESignIn
 from pydantic_ai_pax.plugins import (
     _HANDLERS,  # pyright: ignore[reportPrivateUsage] -- same package
+    BackgroundWork,
     ComposerAnswerer,
     Conversation,
     ConversationChanged,
@@ -793,6 +794,16 @@ class SessionPlugins(Generic[DepsT]):
     def status_segments(self) -> list[StatusSegment]:
         """Appended to the status row, in load order."""
         return [segment for loaded in self._loaded.values() for segment in loaded.status_segments]
+
+    def background_work(self) -> list[BackgroundWork]:
+        """What plugins have running or scheduled now, in load order; a plugin that raises lists nothing."""
+        found: list[BackgroundWork] = []
+        for name, loaded in self._loaded.items():
+            try:
+                found += loaded.plugin.background_work()
+            except Exception:
+                _LOGGER.exception('Plugin %s failed to list its background work', name)
+        return found
 
     def spinners(self) -> list[Spinner]:
         """Plugin spinners, in load order, so a later plugin wins a name collision."""
