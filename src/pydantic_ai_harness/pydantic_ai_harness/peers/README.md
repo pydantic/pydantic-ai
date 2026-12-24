@@ -85,7 +85,7 @@ Both built-in networks keep deduplication history (`max_pending * 4` recent ackn
 
 For receive-only agents that accept messages delivered by the host (for example from Slack, a webhook, or a CLI) without giving the model peer tools, pass `tools=()`. The host writes incoming messages with `await network.deliver(...)`, and `Peers` delivers them into the run as untrusted `PeerMessagePart` items without adding peer tools or extra instructions. You can also expose a subset of `PEER_TOOL_NAMES`, such as `tools=['list_peers']` or `tools=['send_message']`.
 
-A message that arrives during a run is read at its next model request. To let the run finish its work first, pass `priority='when_idle'` to `deliver(...)`: the run reads the message once it would otherwise end. Messages already waiting when a run starts are read at its first request either way.
+A message that arrives during a run is read at its next model request. To let the run finish its work first, pass `priority='when_idle'` to `deliver(...)`: the run reads the message once it would otherwise end, or the next run does if this one ends streamed (`run_stream()`) or paused. Messages already waiting when a run starts are read at its first request either way.
 
 ## Multi-process and custom networks
 
