@@ -365,11 +365,10 @@ class TemporalOperationBackend(RegisteredOperationBackend[TemporalOperationConfi
                 try:
                     result = cast(Awaitable[CallToolResult], operation.handler(semantic_params))
                     return cast(ResultT, await record_child_workflow_usage(call.ctx, result))
-                except ApplicationError as e:
-                    if (carried := with_failed_unit_side_effects(e)) is not None:
+                except TemporalError as e:
+                    # A tool's own `ApplicationError` carries what it enqueued and emitted as one more detail.
+                    if isinstance(e, ApplicationError) and (carried := with_failed_unit_side_effects(e)) is not None:
                         raise carried from e.__cause__
-                    raise
-                except TemporalError:
                     raise
                 except Exception as e:
                     # Like an exception in an activity, fail this child workflow (subject to its retry policy) so

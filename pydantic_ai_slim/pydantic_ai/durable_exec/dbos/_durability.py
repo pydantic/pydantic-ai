@@ -142,6 +142,10 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
     # DBOS tool-call step names deliberately carry no tool name (every tool in a toolset shares one
     # step), so per-tool config would be first-tool-wins.
 
+    # A step's error is raised in the workflow's process, and DBOS pickles the one it records, attributes included,
+    # so a recovery raises it with what the step enqueued and emitted too.
+    _delivers_failed_unit_side_effects = True
+
     def __init__(
         self,
         *,

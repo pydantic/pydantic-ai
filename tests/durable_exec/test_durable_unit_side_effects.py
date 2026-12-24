@@ -116,6 +116,9 @@ class JournalDurability(BaseDurabilityCapability[Any]):
         codec=JSON_CODEC,
     )
 
+    # The body's error is raised here, and a failed unit isn't journaled, so a replay runs it again.
+    _delivers_failed_unit_side_effects = True
+
     def __init__(self, journal: dict[tuple[str, int], object]) -> None:
         super().__init__()
         self.journal = journal
@@ -399,6 +402,39 @@ async def test_tool_that_enqueues_then_raises_delivers_its_message_when_the_run_
     replay_messages, _ = await _run(build(JournalDurability(journal)))
     assert tool_runs == ['look_up', 'look_up', 'look_up']
     assert _shape(replay_messages) == _shape(plain_messages)
+
+
+class _ForgetfulJournal(JournalDurability):
+    """An engine whose recorded failure wouldn't keep the error's attributes, so it doesn't deliver them at all."""
+
+    _delivers_failed_unit_side_effects = False
+
+
+async def test_an_engine_that_doesnt_deliver_failed_side_effects_drops_them():
+    """A recovery would raise the recorded error without them, so the first run doesn't deliver them either.
+
+    Not a VCR test: it reads the history a `FunctionModel` run records.
+    """
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('look_up', {}, tool_call_id='call-1')])
+        return ModelResponse(parts=[TextPart('looked up')])
+
+    agent = Agent(
+        FunctionModel(model),
+        name='forgetful',
+        deps_type=type(None),
+        capabilities=[Hooks[None](tool_execute_error=_recovered), _ForgetfulJournal({})],
+    )
+
+    @agent.tool
+    async def look_up(ctx: RunContext[None]) -> str:
+        ctx.enqueue('The lookup service is flaky today.')
+        raise RuntimeError('lookup failed')
+
+    result = await agent.run('Look it up')
+    assert _shape(result.all_messages())[2] == [('tool-return', 'Recovered from RuntimeError.')]
 
 
 class _StatusCheck(AbstractCapability[Any]):

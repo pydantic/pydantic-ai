@@ -2303,15 +2303,25 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             return unwrap_recorded_tool_call_result(payload)
         return unwrap_tool_call_result(payload)
 
+    _delivers_failed_unit_side_effects: ClassVar[bool] = False
+    """Whether the run gets what a failed unit's body enqueued and emitted from the error itself.
+
+    Only for engines that raise the body's error in this process, or a copy that keeps its attributes, both on the
+    first run and on a recovery, like DBOS's pickled step errors. Otherwise a recovery, which raises the recorded
+    error, would deliver less than the first run did. Engines that send the error across a process boundary override
+    `_failed_unit_side_effects` instead.
+    """
+
     def _failed_unit_side_effects(self, error: Exception) -> UnitSideEffects | None:
         """What the durable unit body that raised `error` enqueued and emitted, taken off the error.
 
-        Found on the error itself on engines that raise it in this process, or a copy of it (see
-        `carrying_unit_side_effects`). Engines that raise their own error for a unit that failed on another worker
-        override this to read them from it.
+        `None` unless the engine delivers them (see `_delivers_failed_unit_side_effects` and
+        `carrying_unit_side_effects`).
         """
         payload = failed_unit_side_effects(error)
-        return None if payload is None else load_failed_unit_side_effects(payload)
+        if payload is None or not self._delivers_failed_unit_side_effects:
+            return None
+        return load_failed_unit_side_effects(payload)
 
     @asynccontextmanager
     async def _delivering_failed_unit_side_effects(
