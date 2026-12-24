@@ -957,3 +957,90 @@ class TestSnapshotDeltas:
         assert [snapshot.messages for snapshot in inline] == [inline_history]
         whole = _whole_snapshots(db)
         assert [whole[seq] for seq in sorted(whole)[:3]] == [True, True, True]
+
+
+async def _full(db: Path, saved: list[ContinuableSnapshot]) -> SqliteStepStore:
+    """A `SqliteStepStore` holding `saved` with a reference per message for every snapshot, as builds before deltas did.
+
+    A direct `save_snapshot` gets no incremental hint, so it references the whole history, independently of the run.
+    """
+    store = SqliteStepStore(database=db, media_store=None)
+    for snapshot in saved:
+        await store.save_snapshot(snapshot)
+    return store
+
+
+class TestCompactSnapshotDeltas:
+    """`SqliteStepStore.compact_snapshot_deltas()` rewrites the full-reference snapshots older builds wrote into deltas.
+
+    Each test writes a run both ways -- incrementally, which stores it as deltas, and whole, as a build before deltas
+    would -- then checks that compacting the whole one reproduces the incremental store's layout and reads.
+    """
+
+    @pytest.mark.parametrize('capture_frontier', [False, True])
+    async def test_rewrites_full_references_to_the_incremental_layout(
+        self, tmp_path: Path, capture_frontier: bool
+    ) -> None:
+        incremental_db = tmp_path / 'incremental.db'
+        incremental = _mirrored(incremental_db)
+        await _run(incremental, steps=8, history=growing_histories(3)[-1], capture_frontier=capture_frontier)
+        saved = await _saved(incremental)
+
+        full_db = tmp_path / 'full.db'
+        full = await _full(full_db, saved)
+        # Every snapshot kept one reference per message, so references grew with snapshot count times history.
+        assert all(_whole_snapshots(full_db).values())
+        assert _ref_count(full_db) == sum(len(snapshot.messages) for snapshot in saved)
+        assert _ref_count(full_db) > _ref_count(incremental_db)
+
+        rewritten = await full.compact_snapshot_deltas()
+        assert rewritten == sum(not whole for whole in _whole_snapshots(incremental_db).values())
+        # The rewrite reproduces the incremental store's layout, down to which rows stay whole, and its reads.
+        assert _whole_snapshots(full_db) == _whole_snapshots(incremental_db)
+        assert _ref_count(full_db) == _ref_count(incremental_db)
+        assert all(_whole_snapshots(full_db)[seq] for seq in _newest_seqs(full_db))
+        await _assert_reads_match(full, incremental.mirror)
+        # Idempotent: a second pass finds every run already stored as deltas.
+        assert await full.compact_snapshot_deltas() == 0
+
+    @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+    async def test_a_snapshot_sharing_no_prefix_with_its_successor_stays_whole(self, tmp_path: Path) -> None:
+        incremental_db = tmp_path / 'incremental.db'
+        incremental = _mirrored(incremental_db)
+        await _run(incremental, steps=6, history=growing_histories(3)[-1], compact_at=4)
+        saved = await _saved(incremental)
+
+        full = await _full(tmp_path / 'full.db', saved)
+        await full.compact_snapshot_deltas()
+
+        whole = _whole_snapshots(tmp_path / 'full.db')
+        assert whole == _whole_snapshots(incremental_db)
+        # The snapshot a mid-run compaction cut the history at shares no prefix with the next, so it keeps its own.
+        assert {seq for seq, kept in whole.items() if kept} - _newest_seqs(tmp_path / 'full.db')
+        await _assert_reads_match(full, incremental.mirror)
+
+    async def test_deleting_a_base_after_the_rewrite_keeps_histories_whole(self, tmp_path: Path) -> None:
+        incremental = _mirrored(tmp_path / 'incremental.db')
+        await _run(incremental, steps=6, capture_frontier=True)
+        saved = await _saved(incremental)
+
+        full_db = tmp_path / 'full.db'
+        full = await _full(full_db, saved)
+        assert await full.compact_snapshot_deltas()
+
+        # Another process deletes a snapshot the one before it is now a delta of.
+        with closing(sqlite3.connect(full_db)) as conn:
+            seqs = [seq for (seq,) in conn.execute('SELECT seq FROM snapshots ORDER BY seq')]
+            middle = seqs[len(seqs) // 2]
+            conn.execute('DELETE FROM snapshots WHERE seq = ?', (middle,))
+            conn.commit()
+        kept = [snapshot for seq, snapshot in zip(seqs, saved) if seq != middle]
+        await _assert_reads_match(full, await _whole(kept))
+
+        # Then the rest but the first, newest first, so each delta's base goes before it does.
+        with closing(sqlite3.connect(full_db)) as conn:
+            for seq in reversed(seqs[1:]):
+                conn.execute('DELETE FROM snapshots WHERE seq = ?', (seq,))
+            conn.commit()
+        await _assert_reads_match(full, await _whole(saved[:1]))
+        assert _ref_count(full_db) == len(saved[0].messages)
