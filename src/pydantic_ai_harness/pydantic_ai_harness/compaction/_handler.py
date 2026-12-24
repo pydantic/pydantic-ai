@@ -28,7 +28,6 @@ from pydantic_ai.messages import (
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.usage import RequestUsage, RunUsage
 from pydantic_ai_harness._usage import leaves_a_turn_after_nested_request
-from pydantic_ai_harness._warn import register_init_shim
 from pydantic_ai_harness.compaction._receipts import (
     RECEIPT_EVENT_NAME,
     ReceiptInfo,
@@ -107,8 +106,7 @@ def reject_trigger_fields(
     It raises `loads_option_removed` for `preserve_loaded_capabilities` too.
 
     *removed* maps other removed fields to the message of the `TypeError` they raise, checked first. *unset* maps a
-    field to the value that counts as not passing it, as the field's old default did. Apply it above
-    `positional_args_deprecated`, so it sees the keyword arguments the caller passed.
+    field to the value that counts as not passing it, as the field's old default did.
     """
     others = dict(removed or {})
     defaults = dict(unset or {})
@@ -121,7 +119,6 @@ def reject_trigger_fields(
             init(self, *args, **{name: value for name, value in kwargs.items() if name not in defaults})
 
         functools.update_wrapper(__init__, init)
-        register_init_shim(__init__.__code__)
         setattr(cls, '__init__', __init__)
         return cls
 
@@ -256,6 +253,13 @@ def with_part(standing: Sequence[SystemPromptPart], part: CompactionPart) -> Mod
 CLEARED_NOTE_METADATA = 'pydantic-ai-harness.compaction.cleared-results.v1'
 """`CompactionPart.metadata` key holding how many tool results the in-place handlers cleared behind the part."""
 
+NOTE_METADATA = 'pydantic-ai-harness.compaction.note.v1'
+"""`CompactionPart.metadata` key holding the notes a handler put after the part's earlier text, such as a summary.
+
+A note says what a handler left out or cleared, so it is taken off before that text is carried into a new part or
+updated as the previous summary.
+"""
+
 
 def latest_compaction(messages: Sequence[ModelMessage]) -> tuple[int, CompactionPart] | None:
     """The index of the message holding the latest `CompactionPart` in *messages*, and the part, or `None`."""
@@ -278,31 +282,53 @@ def cleared_note(count: int) -> str:
     return f'{cleared} cleared to save context. Call the tool again if you need its result.'
 
 
+def split_note(part: CompactionPart) -> tuple[str, str]:
+    """*part*'s text before the notes a handler put after it, such as a summary, and the notes."""
+    text = part.content or ''
+    metadata = part.metadata or {}
+    note = metadata.get(NOTE_METADATA)
+    if not isinstance(note, str):
+        # A part written before its notes were recorded: a cleared note is the one that can be found, by its count.
+        cleared = metadata.get(CLEARED_NOTE_METADATA)
+        note = cleared_note(cleared) if isinstance(cleared, int) else ''
+    if not note or not text.endswith(note):
+        return text, ''
+    return text.removesuffix(note).removesuffix('\n\n'), note
+
+
 def with_cleared_note(messages: list[ModelMessage], cleared: int) -> tuple[list[ModelMessage], CompactionPart]:
     """*messages*, whose tool results were cleared in place, with a note saying *cleared* of them were.
 
     Every model is sent the history from the latest request-side `CompactionPart` on, so the note can't go after
     one, or what it marks would be left out: it takes the latest one's place, carrying its text, such as an earlier
     summary, ahead of the note and adding up the counts of earlier notes. Without one, it goes right after the
-    standing system prompt.
+    standing system prompt. The notes are recorded, so the earlier text can be told apart from them. With
+    *cleared* at `0`, as when only call arguments were blanked, the latest one is copied as it is; there has to be
+    one.
     """
     latest = latest_compaction(messages)
     if latest is None:
+        note = cleared_note(cleared)
         part = CompactionPart(
-            content=cleared_note(cleared), kind='truncation', metadata={CLEARED_NOTE_METADATA: cleared}
+            content=note, kind='truncation', metadata={CLEARED_NOTE_METADATA: cleared, NOTE_METADATA: note}
         )
         standing, rest = split_standing_prompt(messages)
         return [with_part(standing, part), *rest], part
     index, previous = latest
-    metadata = dict(previous.metadata or {})
-    earlier = metadata.get(CLEARED_NOTE_METADATA)
-    text = previous.content or ''
-    if isinstance(earlier, int):
-        text = text.removesuffix(cleared_note(earlier)).removesuffix('\n\n')
-        cleared += earlier
-    metadata[CLEARED_NOTE_METADATA] = cleared
-    note = cleared_note(cleared)
-    part = CompactionPart(content=f'{text}\n\n{note}' if text else note, kind=previous.kind, metadata=metadata)
+    if cleared:
+        metadata = dict(previous.metadata or {})
+        earlier = metadata.get(CLEARED_NOTE_METADATA)
+        text, notes = split_note(previous)
+        if isinstance(earlier, int):
+            notes = notes.removesuffix(cleared_note(earlier)).removesuffix('\n\n')
+            cleared += earlier
+        note = cleared_note(cleared)
+        notes = f'{notes}\n\n{note}' if notes else note
+        metadata[CLEARED_NOTE_METADATA] = cleared
+        metadata[NOTE_METADATA] = notes
+        part = CompactionPart(content=f'{text}\n\n{notes}' if text else notes, kind=previous.kind, metadata=metadata)
+    else:
+        part = replace(previous)
     holder = messages[index]
     assert isinstance(holder, ModelRequest), 'the caller declines after a provider compaction'
     rebuilt = replace(holder, parts=[part if p is previous else p for p in holder.parts])

@@ -227,7 +227,7 @@ from pydantic_ai_harness import KeenableSearch
 agent = Agent('anthropic:claude-sonnet-5', capabilities=[KeenableSearch(max_results=5)])
 ```
 
-Fields: `max_results=5` (1 to 50; `num_results` is its deprecated name), `max_snippet_chars=500`
+Fields: `max_results=5` (1 to 50), `max_snippet_chars=500`
 (per-hit excerpt cap), `max_page_chars=10_000` (`get_page` cap; the truncation marker counts
 against it, and a budget too small to hold the marker ends the page with `…` instead),
 `guidance=None`, `client=None`.
@@ -347,7 +347,8 @@ Gotchas:
   Secret values, and their JSON-escaped and `quote_plus`-encoded forms, are replaced with
   their placeholder in the `browse_web` result. Screenshots are not redacted.
 - `session_scope='agent'` reuses one browser across calls (serialized); close with `aclose()` or
-  `async with BrowserUse(...) as browser:`. Durable execution needs the default `'call'` scope.
+  `async with BrowserUse(...) as browser:`. Any durability capability refuses `'agent'` scope with
+  `UserError` at `Agent(...)`: use the default `'call'` scope.
 - Without `llm`, an engine that runs tools in another process (Temporal, Hatchet, Render Workflows,
   Azure Durable Task) refuses the agent: the tool's unit has no run's model. Set `llm` there.
   Under DBOS, recovery reruns the browser agent (#14885): keep its tasks read-only or idempotent.
@@ -361,6 +362,8 @@ Gotchas:
 - browser-use's per-run telemetry event (task, visited URLs, result) is off for the capability's
   agents; `browser_use_telemetry=True` sends it. Set `ANONYMIZED_TELEMETRY=false` to also stop
   browser-use's process-wide PostHog client (which captures uncaught exceptions).
+
+Two on one agent share the default `id` `'browser_use'`: they become one when they agree and raise `UserError` when the agent is built if they differ. To keep two, give each its own `id` and wrap them in `PrefixTools`.
 
 ## PlaywrightBrowser
 

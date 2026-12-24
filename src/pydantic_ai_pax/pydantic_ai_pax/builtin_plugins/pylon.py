@@ -154,6 +154,7 @@ def _text(value: bool) -> str:
 class PylonPlugin(Plugin[PylonSettings, DepsT]):
     """A per-run `Pylon` built from the current settings, its settings menu, and `/pylon`."""
 
+    _mcp_server = 'Pylon'
     credentials = (_KEY_SLOT, SIGN_IN)
 
     def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:

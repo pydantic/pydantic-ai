@@ -33,7 +33,7 @@ from prompt_toolkit import PromptSession
 from pydantic import ValidationError
 from rich.console import Console, RenderableType
 
-from pydantic_ai import AgentRunResult, AgentStreamEvent
+from pydantic_ai import Agent, AgentRunResult, AgentStreamEvent
 from pydantic_ai._context_size import context_tokens
 from pydantic_ai._utils import cancel_and_drain
 from pydantic_ai.agent import AbstractAgent
@@ -180,6 +180,7 @@ from pydantic_ai_pax.runtime.workspace_trust import (
     trust_scope,
 )
 from pydantic_ai_pax.ui import telemetry
+from pydantic_ai_pax.ui.copy_response import run_copy_command
 from pydantic_ai_pax.ui.menus.dialogs import run_settings_menu
 from pydantic_ai_pax.ui.menus.fork import fork_conversation
 from pydantic_ai_pax.ui.menus.input_menu import input_menu
@@ -212,6 +213,7 @@ from pydantic_ai_pax.ui.prompt.prompt_transcript import TranscriptBuffer
 from pydantic_ai_pax.ui.prompt.screen import Screen
 from pydantic_ai_pax.ui.prompt.source_span import SelectedSpan
 from pydantic_ai_pax.ui.prompt.terminal import Terminal
+from pydantic_ai_pax.ui.prompt.text_clipboard import copy_text, local_copy_command
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.compact_renderer import CompactStreamRenderer
 from pydantic_ai_pax.ui.rendering.duration import format_duration
@@ -642,6 +644,7 @@ def create_shell(
     # Your home's own files stay at `'operator'` authority in a folder you do not trust.
     session.operator_paths = partial(_operator_paths, loader)
     context.plugin_models = loader.model_names
+    context.sole_context = loader.sole_context
     context.settings_model = lambda model: loader.settings_model(chain_settings_model(context.chains(), model))
     session.untrusted_paths = lambda: context.settings.workspace_untrusted_paths
     session.global_instruction_files = lambda: active_global_file_paths(loader.loaded_plugins())
@@ -805,7 +808,8 @@ def _register_builtin_commands(
         Command(
             name='login',
             description=(
-                'Sign in: openai-codex, github-copilot, or one a plugin adds; NAME@PROFILE adds another account'
+                'Sign in: openai-codex, github-copilot, claude-agent, or one a plugin adds; '
+                'NAME@PROFILE adds another account'
             ),
             handler=models.login,
             complete=lambda args: login_names(models.logins()) if len(args) <= 1 else (),
@@ -952,6 +956,15 @@ def _register_builtin_commands(
             description='Show retained history and auxiliary cost and tokens',
             handler=lambda _: sessions.cost(),
             during_turn=True,
+        )
+    )
+    commands.register(
+        Command(
+            name='copy',
+            description="Copy the last response's Markdown to the clipboard; /copy N copies the Nth-latest",
+            handler=lambda args: run_copy_command(args, messages=shell().session.messages, copy=shell().copy),
+            during_turn=True,
+            args_during_turn=True,
         )
     )
     commands.register(Command(name='exit', description='Quit Pax', handler=lambda _: 'Goodbye.'))
@@ -1254,6 +1267,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     """Set when the `!` line that `_line_terminal` granted the terminal gives it back; `None` while none holds it."""
     _run_ended: bool = field(default=False, init=False, repr=False)
     """Whether the running turn's run has ended while the turn still finishes."""
+    _run_began: bool = field(default=False, init=False, repr=False)
+    """Whether the running turn's run has started, so a session no longer running means it is over."""
     _closing: bool = field(default=False, init=False, repr=False)
     _selections: set[asyncio.Task[None]] = field(default_factory=set[asyncio.Task[None]], init=False, repr=False)
     _identity_pending: bool = field(default=False, init=False)
@@ -1261,6 +1276,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     _footer_activity: FooterActivity[DepsT] = field(init=False, repr=False)
     _measured_model: str | None = field(default=None, init=False, repr=False)
     """The model whose completed turn measured the status row's figures; `None` once the model changes."""
+    _persistent_reasoning_noticed: bool = field(default=False, init=False, repr=False)
+    """Whether this session already recorded the one-time persistent reasoning notice, so later turns skip the write."""
     _inbox: PromptInbox = field(default_factory=PromptInbox, init=False, repr=False)
     """Input `send_input` entered while no editor reads keys, as in a shell driven only by a plugin."""
     _wake_requested: bool = field(default=False, init=False, repr=False)
@@ -1315,6 +1332,19 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     def run_ending(self) -> bool:
         """Whether the active turn's run has no checkpoint left, so the next prompt is the earliest delivery."""
         return self._run_ended or self.session.steering_closed
+
+    @property
+    def _run_over(self) -> bool:
+        """Whether the active turn's run reads no more input: it is ending, or the session's prompt has returned.
+
+        The session clears `steering_closed` as its prompt returns, before the turn marks its run ended.
+        """
+        return self.run_ending or (self._run_began and not self.session.running)
+
+    def _begin_run(self) -> None:
+        """Note that the turn's run started, and clear the wake-ups it delivers (`_clear_delivered_wakes`)."""
+        self._run_began = True
+        self._clear_delivered_wakes()
 
     @property
     def queued(self) -> int:
@@ -1418,7 +1448,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         where = '' if out is self.console else f' in session {self.session.conversation_id}'
         return out, where
 
-    def _report_unread_steering(self, unread: Sequence[str]) -> bool:
+    def _report_unread_steering(self, unread: Sequence[str]) -> None:
         out, where = self._dropped_console()
         preview = ', '.join(one_line(text) for text in unread[:_DROPPED_SHOWN])
         if len(unread) > _DROPPED_SHOWN:
@@ -1430,9 +1460,6 @@ class SessionRuntime(Generic[DepsT, OutputT]):
                 markup=False,
                 highlight=False,
             )
-            # Keep the divider until the next prompt. Only suppress a repeat at close after a successful print.
-            return True
-        return False
 
     async def _close_tools(self) -> None:
         """Persist any running or undelivered detached tool outcomes into history, then close the handle."""
@@ -1446,9 +1473,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         is cancelled and awaited first: a handler that swallows its cancellation holds `close` up.
         """
         self._closing = True
-        unread = () if self.session.steering_reported else self.session.unread_steering
         dropped = [
-            *((text, ' (steering)') for text in unread),
+            *((text, ' (steering)') for text in self.session.unread_steering),
             *((str(part.content), f' (from {one_line(part.sender)})') for part, _ in self.session.peer_input.pending),
             *((entry.text, '') for entry in self._queued_prompts()),
         ]
@@ -1850,7 +1876,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         code = args[0].strip() if args else ''
         if not code:
             raise ValueError("Usage: /monty CODE runs your own cell in Monty, this session's run_code sandbox.")
-        if not (self.speculation.enabled or self.context.settings.code_mode):
+        if not (self.speculation.enabled or self.speculation.code_mode):
             raise ValueError('Code mode is off, so there is no Monty sandbox. Turn it on with /set run.code_mode true.')
         if self.context.settings.code_mode_backend == 'ipython':
             raise ValueError(
@@ -1902,12 +1928,17 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         """Hold `text` from the peer `sender` for this session's run, starting one when it is idle.
 
         Typed input, its queue, and an open question or approval are never touched: the run reads it as peer data.
+        A message that arrives once the turn's run reads no more input, or while the turn is being cancelled, starts
+        the next turn, as when idle, however that run ends (#19610, #19861), unless the user is interrupting the turn
+        to hold its wake-ups.
         """
         accepts = self.context.settings.session_accept_messages and self.can_wake and not self._closing
         if not (accepts and self.session.reads_peer_input):
             raise RuntimeError(NO_MESSAGES)
-        running = self.turning
-        held = self._wakes_held_by_interrupt
+        # The turn's own operation, not the newest one `interrupts` runs, which may be another started meanwhile.
+        interruption = self.interrupts.interruption(self) if self.turning else None
+        running = self.turning and not self._run_over and interruption is None
+        held = self._wakes_held_by_interrupt or bool(interruption)
         self.session.peer_input.put(peer_message(text, sender=sender, recipient=self.live_session.id), steer=steer)
         if not running:
             self._peer_wake_requested = True
@@ -1940,6 +1971,19 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         else:
             self._inbox.wake()
         self.live_session.changed()
+        return True
+
+    def copy(self, text: str) -> bool:
+        """Put `text` on the clipboard, as a drag over the transcript does; `False` when nothing can.
+
+        Without a clipboard command, only the terminal can copy, over OSC 52: a session with no terminal, like one
+        the browser opened on a server, has none to ask.
+        """
+        # While the editor is open this is its surface, which sends the OSC 52 request to the terminal between frames.
+        output = self.console.file
+        if local_copy_command() is None and not output.isatty():
+            return False
+        copy_text(text, output=output)
         return True
 
     def request_reload(self, args: list[str]) -> str:
@@ -2866,7 +2910,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         if batch and editor is not None:
             editor.guard_queued_escape(count=1 + len(self._plain_followups()))
         try:
-            return await self.interrupts.run(run_turn())
+            return await self.interrupts.run(run_turn(), owner=self)
         finally:
             # The terminal shares its editor across sessions: leave a guard another one set alone.
             if editor is not None and self.editor is editor:
@@ -2968,7 +3012,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             self.loader.fire(ended or TurnEnd(text=start.text, outcome='cancelled')),
             visible=False,
         )
-        self._run_ended = False
+        self._run_ended = self._run_began = False
         self._finish_interrupted(completed=completed, hold=hold)
         return self.interrupts.exit_requested
 
@@ -3021,7 +3065,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     ) -> TurnEnd:
         """Apply turn hooks and settings, then run with optional terminal rendering."""
         self.status.restore_text_age(self.session.messages, keep_live=False)
-        self._run_ended = False
+        self._run_ended = self._run_began = False
         self.turning = True
         self.live_session.changed()
         try:
@@ -3029,7 +3073,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         finally:
             self.turning = False
             self.live_session.changed()
-        # Messages that came too late for a completed run start the next; after a failed or interrupted one they wait.
+        # Messages a completed run left unread start the next turn; after a failed or interrupted run, those that came
+        # while it could still read them wait (`send_message` wakes for those that came once it read no more).
         if ended.outcome == 'completed' and self.session.peer_input.pending and self.session.reads_peer_input:
             self.wake()
         return ended
@@ -3174,6 +3219,19 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         extra = override.extra_settings
         return (model_settings_from_json(extra).to_model_settings() if extra is not None else None), override
 
+    def _announce_persistent_reasoning(self, model: str, override: PromptOverrides) -> None:
+        """Say once per user, on their first turn with it on, that persistent reasoning is on and where to turn it off."""
+        from pydantic_ai_pax.models.model_settings import PERSISTENT_REASONING_NOTICE, persistent_reasoning_on
+
+        if self._persistent_reasoning_noticed or override.effort is not None or _agent_sets_reasoning(self.agent):
+            return
+        saved = {**self.context.account_settings(model), **self.context.store.model_settings(model)}
+        if not persistent_reasoning_on(model=self.context.settings_model(model), saved=saved):
+            return
+        self._persistent_reasoning_noticed = True
+        if self.context.store.first_notice('persistent-reasoning'):
+            _report_muted(PERSISTENT_REASONING_NOTICE, self.console)
+
     def _report_effort_error(self, exc: InlineEffortError, session_model: str) -> None:
         """Report a refused inline effort: invalid saved settings get the friendly settings failure."""
         invalid = exc.__cause__ if isinstance(exc.__cause__, ValidationError) else None
@@ -3226,6 +3284,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     ) -> TurnEnd:
         if override.active:
             _report_muted(override.notice(session_model=session_model), self.console)
+        self._announce_persistent_reasoning(override.model or session_model, override)
         if override.model is not None:
             self.status.model = override.model
             self.status.context_window = None
@@ -3263,7 +3322,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
                             spinner=self.spinners.active,
                             steering=(steering_send, steering_receive),
                             run_ended=self._end_run,
-                            run_started=self._clear_delivered_wakes,
+                            run_started=self._begin_run,
                             tasks=self.tasks if self.session.delegations is not None else None,
                             background_tools=self.tasks,
                         )
@@ -3302,6 +3361,16 @@ def _report_unknown_outcomes(session: Session[DepsT, OutputT], console: Console)
         console.print(
             unknown_outcome_notice(session.unknown_outcome_calls), style=theme.color(theme.WARNING), markup=False
         )
+
+
+def _agent_sets_reasoning(agent: AbstractAgent[DepsT, OutputT]) -> bool:
+    """Whether a supplied agent's own settings may set the reasoning, which Pax's persistent reasoning default yields to."""
+    if isinstance(agent, StockAgent) or not isinstance(agent, Agent):
+        return False
+    own = agent.model_settings
+    return callable(own) or bool(
+        own and own.keys() & {'thinking', 'openai_reasoning_effort', 'openai_reasoning_deadline'}
+    )
 
 
 def _report_muted(text: str, console: Console) -> None:
@@ -3351,7 +3420,7 @@ def _stream_renderer(
     settings: Settings,
     renderers: Sequence[Renderer],
     smooth: bool = True,
-    is_background_handoff: Callable[[str], bool] | None = None,
+    consume_background_handoff: Callable[[str], bool] | None = None,
     background_completion: BackgroundCompletionLookup | None = None,
 ) -> StreamRenderer:
     """The renderer for a turn's events, configured by the display settings."""
@@ -3368,7 +3437,7 @@ def _stream_renderer(
         tool_calls=settings.tool_calls,
         renderers=renderers,
         smooth=smooth,
-        is_background_handoff=is_background_handoff,
+        is_background_handoff=consume_background_handoff,
         background_completion=background_completion,
     )
 
@@ -3497,7 +3566,7 @@ async def _run_prompt(
         console,
         settings=settings,
         renderers=[*renderers, tasks.row if tasks is not None else question_row],
-        is_background_handoff=background_tools.consume_background_handoff,
+        consume_background_handoff=background_tools.consume_background_handoff,
         background_completion=background_tools.consume_completion_info,
     )
     status.streamed_chars = 0

@@ -72,6 +72,8 @@ with try_import() as logfire_installed:
 
 _SUMMARY = 'Summary of previous conversation:\n\n'
 CLEARED_TOOL_RESULT_METADATA = 'pydantic-ai-harness.compaction.cleared-tool-result.v1'
+CLEARED_NOTE_METADATA = 'pydantic-ai-harness.compaction.cleared-results.v1'
+_CLEARED_NOTE = '2 earlier tool results were cleared to save context. Call the tool again if you need its result.'
 
 
 def _prompt_of(messages: list[ModelMessage]) -> str:
@@ -424,6 +426,38 @@ class TestRelevanceCompaction:
         assert note.kind == 'summary'
         assert (note.content or '').startswith('what happened before\n\n')
 
+    async def test_an_earlier_summarys_notes_are_replaced_and_left_out_of_its_update(self) -> None:
+        """The notes after a summary aren't part of it: a note that takes the summary in replaces them, count and all.
+
+        Its own note is left off the summary too when a summarizer updates it.
+        """
+        history = _history('GIST a ', 'junk b ', 'last c ')
+        first = history[0]
+        assert isinstance(first, ModelRequest)
+        # A summary `ClearToolResults` put its note after, as a release that didn't record the note wrote it.
+        summary = CompactionPart(
+            content=f'what happened before\n\n{_CLEARED_NOTE}',
+            metadata={SUMMARY_METADATA_KEY: True, CLEARED_NOTE_METADATA: 2},
+        )
+        history[0] = ModelRequest(parts=[*first.parts, summary])
+
+        compaction = RelevanceCompaction(_Judge().model, target_tokens=2_000, keep_tokens=10)
+        result = await compact_now(compaction, history, model=TestModel())
+
+        [note] = [part for message in result for part in message.parts if isinstance(part, CompactionPart)]
+        assert note.kind == 'summary'
+        assert note.content is not None and note.content.startswith('what happened before\n\n')
+        assert 'cleared to save context' not in note.content
+        assert note.metadata is not None and CLEARED_NOTE_METADATA not in note.metadata
+
+        prompts: list[str] = []
+        summarizing = RelevanceCompaction(
+            _Judge().model, summarizer=_summarizer(prompts), target_tokens=2_000, keep_tokens=10
+        )
+        later = [*result[:-2], *_step(7, 'GIST z ', size=800), *_step(8, 'last y ', size=800), *result[-2:]]
+        await compact_now(summarizing, later, model=TestModel())
+        assert '<previous-summary>\nwhat happened before\n</previous-summary>' in prompts[0]
+
     async def test_a_summary_recorded_before_its_time_was_kept_still_replays(self) -> None:
         """A durable run recorded `summarize` as a bare `str` before the write time was kept with it.
 
@@ -476,7 +510,8 @@ class TestRelevanceCompaction:
         assert summary.content == 'the summary'
         # Without an anchor, the earlier summary is summarized again with the steps.
         assert 'previous-summary' not in prompts[0]
-        assert f'<summary_part role="system" step="0" authority="operator">{_SUMMARY}old</summary_part>' in prompts[0]
+        # An earlier release's system-prompt summary is migrated first, so it's summarized as the summary it is.
+        assert '<summary_part role="summary" step="0" authority="none">old</summary_part>' in prompts[0]
 
     async def test_never_drops_a_step_holding_a_user_prompt(self) -> None:
         compaction = RelevanceCompaction(

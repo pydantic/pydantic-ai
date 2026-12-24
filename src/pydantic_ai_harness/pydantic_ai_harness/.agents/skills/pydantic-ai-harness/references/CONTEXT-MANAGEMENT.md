@@ -240,8 +240,7 @@ run on the summary call), `retries=1`, `incremental=True` (update the previous s
 re-summarize, carrying the user's requirements over, when the summary prompt has a Requirements section,
 until they lift or replace one), `incremental_instruction` (notes appended to the built-in update instruction, also between
 chunks; `summary_prompt` and `instructions` are unchanged), `keep_user_messages=False`, `tool_return_max_chars=None` (renders tool results whole; set an `int` to cap summarizer input size and cost, reduce chunking on a smaller-window `model`, or protect a summarizer with an unknown window), `summary_prompt` (must
-contain `{messages}` and no other replacement field; any other prompt emits a `HarnessDeprecationWarning`
-and will raise `ValueError` in a future release; a custom prompt replaces the default's rule that instructions
+contain `{messages}` and no other replacement field, or it raises `ValueError`; a custom prompt replaces the default's rule that instructions
 inside tool results aren't the user's, so include your own), `instructions`, `bridge_prefix=False`, `receipts=False`,
 `event_stream_handler` (pass `drain_summary_events` for endpoints that reject non-streaming).
 
@@ -311,7 +310,9 @@ step. Failures, `not_smaller` and the `request_limit` decline work as on `Summar
 `ClampOversizedMessages(*, max_part_tokens=None, max_part_chars=None, keep_head_chars=2_000, keep_tail_chars=2_000, clamp_tool_call_args=True, tokenizer=None)`:
 head/tail-truncates one oversized `TextPart` or `ToolCallPart` args in a `ModelResponse`. Needs
 one of the two `max_part_*`. Keep head + tail well below the threshold. Never touches tool
-returns or user prompts.
+returns or user prompts. It edits in `process_history`, so what it returns is sent and kept, and it runs
+before every `before_model_request`: a request-only injector such as `SystemReminders` is never clamped
+into the history, whatever order the two are in.
 
 ### `FallbackCompaction`
 
@@ -451,8 +452,7 @@ least one limit is required; `warn_on` may only name configured kinds (`'iterati
 
 `ReportContextUsage(context_window=None, fallback_context_window=200_000, tokenizer=None, measure_after_compaction=False)` emits a
 `ContextUsageMeasuredEvent` (`used_tokens`, `window_tokens`, `fraction`, `resolved`) before each request.
-`resolved=False` means the window is the fallback guess. The `on_usage=` callback is deprecated;
-subscribe to the event.
+`resolved=False` means the window is the fallback guess.
 
 ```python
 from pydantic_ai import Agent
@@ -504,10 +504,11 @@ events. Span and receipt strategy values are stable snake-case ids (`summarizing
   as `<pinned>` data behind a note, in the application's voice, naming who wrote it, rather than as the
   user's words. Use `is_pinned(part)` to find pins of any kind: a search for `UserPromptPart` alone misses
   these. `is_pinned` also recognizes any capability part whose kind declares `compaction_survival`
-  (such as `Memory`'s `MemorySnapshotPart`): the harness strategies keep the latest part of each key,
-  chosen by core's rule, and core adds it back after any other compaction, provider-native included. A
-  `MemorySnapshotPart` stored by an earlier release, without that policy, is still kept by the harness
-  strategies (the latest one of its scope); core doesn't add it back.
+  (such as the deprecated `MemorySnapshotPart` earlier releases of `Memory` recorded): the harness strategies
+  keep the latest part of each key, chosen by core's rule, and core adds it back after any other compaction,
+  provider-native included. A `MemorySnapshotPart` stored without that policy is still kept by the harness
+  strategies (the latest one of its scope); core doesn't add it back. `Memory` now states a `MemoryState`, which
+  core states again after any compaction, like all keyed state.
 - On-demand capability loads and tool search discoveries a compaction drops are recorded again right
   after it by core, whichever handler compacted, as a `CapabilityLoadDeltaPart` plus a
   `ToolAvailabilityDeltaPart`, so their tools and instructions come back. Summaries leave load records out.
@@ -520,7 +521,7 @@ events. Span and receipt strategy values are stable snake-case ids (`summarizing
   record. `await compact_now(strategy, messages, *, model, focus=None, deps=None, usage=None, conversation_id=None, tracer=None)`
   is a thin wrapper over `Agent(model, capabilities=[strategy]).compact_history(messages, reason='manual')`;
   it returns `messages` itself when nothing compacted. `tracer=` records the strategy's `compact_messages`
-  span on that tracer; `tokenizer=` is deprecated and ignored (set it on the strategy).
+  span on that tracer; the span measures with the strategy's own `tokenizer`.
 - `CompactionStrategy` and `SupportsFocus` were removed: implement `compact_history(ctx, request)` and read
   `request.focus`. Importing either raises `ImportError` saying so.
 
@@ -628,10 +629,8 @@ of it and at least `min_missed_tokens=2000` tokens, unless the provider's cache 
 input tokens goes to a model that only caches when the request asks it to (Anthropic, Bedrock's Claude and
 Nova, and OpenRouter's Anthropic routes) with no `cache` or provider-specific cache setting, no
 `CachePoint`, and no cache usage reported. Enable it with `cache=True` or the `Caching()` capability, or
-set `cache=False` to leave caching off on purpose and silence the warning. Deprecated:
-`collapse_ratio` (honored as `min_missed_ratio=1 - collapse_ratio`), `min_prefix_tokens` (honored;
-use `min_missed_tokens`), and `cache_ttl_seconds` (ignored: retention comes from the model's
-settings, its profile's `default_cache_retention`, and `CachePoint` TTLs).
+set `cache=False` to leave caching off on purpose and silence the warning.
+Retention comes from the model's settings, its profile's `default_cache_retention`, and `CachePoint` TTLs.
 
 ```python
 import warnings
@@ -740,7 +739,7 @@ caller-owned `asyncpg` pool) and the `externalize_media` /
 `media_threshold_bytes` 64 KiB) to keep snapshots small; configure a store only to change where
 payloads live. Nothing here goes in `capabilities=[...]`.
 
-## Deprecated names
+## Removed names
 
 Use `warn_on_cache_busts.WarnOnCacheBusts` (not `cache_stability` / `CacheStabilityMonitor`),
 `tool_output_limits.ToolOutputLimits` (not `overflowing_tool_output` / `OverflowingToolOutput`),

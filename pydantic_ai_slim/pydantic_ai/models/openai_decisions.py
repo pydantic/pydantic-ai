@@ -40,6 +40,7 @@ from ..messages import (
     ToolCallPart,
     ToolReturnPart,
     UserPromptPart,
+    _retry_feedback_speaks_for_the_harness,  # pyright: ignore[reportPrivateUsage]
     _translate_legacy_retry_part,  # pyright: ignore[reportPrivateUsage]
     is_multi_modal_content,
 )
@@ -452,9 +453,15 @@ class _Conversation:
         elif isinstance(part, ToolReturnPart):
             self._tool_return(part, calls)
         elif isinstance(part, RetryFeedbackPart):
-            # The application speaking, after the latest request: as a user message it would read as a newer
-            # request, the one under judgement.
-            self._message('developer', part.model_response())
+            if _retry_feedback_speaks_for_the_harness(part):
+                # The framework's fixed text, after the latest request: as a bare user message it would read as a
+                # newer request, the one under judgement.
+                self._message('developer', part.model_response())
+            else:
+                # It quotes the model's own output, so it has no authority to go in the `developer` role. It goes
+                # in the user voice, fenced behind the line saying the application is speaking, as on every other
+                # model, which also keeps it from reading as a newer request.
+                self._user([part.model_response()])
         # TODO(v3): remove `RetryPromptPart`
         elif isinstance(part, RetryPromptPart):  # pyright: ignore[reportDeprecated]
             # A direct `request()` skips `prepare_messages`; send the deprecated part as what it always meant.
