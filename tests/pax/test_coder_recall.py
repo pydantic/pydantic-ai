@@ -717,7 +717,8 @@ async def test_a_saved_session_that_never_loads_does_not_hold_up_listing_or_newe
     )
     loads: list[str] = []
 
-    async def hanging_saved(conversation_id: str) -> SavedConversation:  # pragma: no cover -- only if listing loads
+    # Only reached if listing loads saved sessions.
+    async def hanging_saved(conversation_id: str) -> SavedConversation:  # pragma: no cover
         loads.append(conversation_id)
         await anyio.Event().wait()
         raise AssertionError('unreachable')
