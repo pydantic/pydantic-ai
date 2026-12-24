@@ -75,7 +75,7 @@ _SHUTDOWN_WAIT_SECONDS = 5.0
 """How long `shutdown()` waits for a running cell, before interrupting it and again before killing its kernel."""
 
 _KILLED_EXIT_WAIT_SECONDS = 30.0
-"""How long to wait for a killed kernel process to exit, once jupyter-client has given up on it."""
+"""How long to wait for a killed kernel process to exit, on top of the 5 seconds jupyter-client waits."""
 
 _ANSI_ESCAPE = re.compile(r'\x1b\[[0-9;?]*[A-Za-z]')
 
@@ -403,8 +403,8 @@ class IPythonKernel:
 
         Shielded, so a run ending in cancellation still stops the process. A cell another run is still
         running gets 5 seconds to finish, is then interrupted, and 5 seconds later its kernel is killed,
-        so this returns within about 10 seconds. It waits up to 35 seconds more for a killed process that is slow to
-        exit, for example because it is blocked on a network drive that doesn't respond.
+        so this normally returns within about 10 seconds. If the killed process is slow to exit, for example
+        because it is blocked on a network drive that doesn't respond, this waits up to 35 seconds for it.
         """
         with anyio.CancelScope(shield=True):
             if not await self._acquire_lock_within(_SHUTDOWN_WAIT_SECONDS):
