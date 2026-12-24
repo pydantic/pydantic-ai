@@ -1928,6 +1928,7 @@ def _who_holds(alive: weakref.ref[AsyncTaskContext]) -> str:  # pragma: no cover
     (#19288), and doesn't fail when repeated on its own, so the failure says what held it. The suite freezes the
     objects that existed before each test (`tests/gc_isolation.py`), which hides them from `gc.get_referrers()`, so
     they're unfrozen for the walk, which runs only once the test has failed: the holder may well be one of them.
+    They're frozen again afterwards, so the walk leaves the suite's garbage handling as it found it.
     """
     skipped: set[int] = set()
     lines: list[str] = []
