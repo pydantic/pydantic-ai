@@ -171,6 +171,7 @@ SECRETS = {
     'compaction_summary': 'SENTINEL-compaction-summary',
     'compaction_metadata_key': 'SENTINEL-compaction-metadata-key',
     'compaction_metadata_value': 'SENTINEL-compaction-metadata-value',
+    'compaction_provider_name': 'SENTINEL-compaction-provider-name',
     'state_key': 'SENTINEL-key-of-state',
     'unowned_capability_id': 'SENTINEL-unowned-capability-id',
     'content_capability_id': 'SENTINEL-content-capability-id',
@@ -1515,6 +1516,15 @@ async def test_no_content_reaches_telemetry_from_part_provenance(include_content
         return ModelResponse(parts=[TextPart(SECRETS['model_text'])])
 
     history: list[ModelMessage] = [
+        # A client can set a compaction part's provider name to any text. This model can't send another provider's
+        # compaction, so it only reaches the trace.
+        ModelRequest(
+            parts=[
+                UserPromptPart('Start.'),
+                CompactionPart('Earlier.', id='c1', provider_name=SECRETS['compaction_provider_name']),
+            ]
+        ),
+        ModelResponse(parts=[TextPart('Started.')]),
         ModelRequest(
             parts=[
                 CompactionPart(
@@ -1553,6 +1563,7 @@ async def test_no_content_reaches_telemetry_from_part_provenance(include_content
             'model_text',
             'compaction_summary',
             'compaction_metadata_key',
+            'compaction_provider_name',
             'source_author',
             'imported_harness',
             'state_key',
