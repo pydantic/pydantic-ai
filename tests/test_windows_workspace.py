@@ -198,6 +198,21 @@ def test_make_directory_private_only_runs_on_windows(tmp_path: Path) -> None:
         make_directory_private(tmp_path)
 
 
+def _main_make_private(directory: str) -> str:
+    import ctypes
+    from ctypes import wintypes
+
+    win_dll: Any = getattr(ctypes, 'WinDLL')
+    advapi32 = win_dll('advapi32', use_last_error=True)
+    descriptor = ctypes.c_void_p()
+    convert = advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW
+    convert.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p)
+    assert convert('D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)', 1, ctypes.byref(descriptor), None)
+    advapi32.SetFileSecurityW.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, ctypes.c_void_p)
+    done = advapi32.SetFileSecurityW(directory, 0x80000004, descriptor)
+    return f'returned {done}, last error {getattr(ctypes, "get_last_error")()}'
+
+
 @windows_only
 class TestMakeDirectoryPrivate:
     @pytest.fixture
@@ -216,8 +231,9 @@ class TestMakeDirectoryPrivate:
         for _ in range(2):  # The second call finds it private already.
             make_directory_private(shared)
             for path in (shared, file.parent, file):
-                acl = _icacls(path)
-                assert 'BUILTIN\\Users' not in acl and 'OWNER RIGHTS:' in acl
+                entries = _icacls(path).replace(str(path), '').splitlines()
+                accounts = {entry.split(':(')[0].strip().split('\\')[-1] for entry in entries if ':(' in entry}
+                assert accounts == {'SYSTEM', 'Administrators', 'OWNER RIGHTS'}
         assert file.read_text() == 'secret'
 
     def test_a_junction_is_refused_and_one_inside_is_not_followed(self, tmp_path: Path, shared: Path) -> None:
@@ -237,7 +253,7 @@ class TestMakeDirectoryPrivate:
             make_directory_private(shared)
         assert 'BUILTIN\\Users' in _icacls(shared)
 
-    def test_a_filesystem_without_acls_is_refused(self, tmp_path: Path) -> None:
+    def test_a_filesystem_without_acls_is_refused(self, tmp_path: Path, capfd: pytest.CaptureFixture[str]) -> None:
         def diskpart(*commands: str) -> None:
             script = tmp_path / 'diskpart.txt'
             script.write_text('\n'.join(commands))
@@ -261,6 +277,10 @@ class TestMakeDirectoryPrivate:
             with pytest.raises(OSError) as raised:
                 make_directory_private(directory)
             assert raised.value.errno == errno.ENOTSUP
+            # Temporary: what `_make_private` on `main` does here, for the compatibility note.
+            result = _main_make_private(str(directory))
+            with capfd.disabled():
+                print(f'\nPROBE-18752 SetFileSecurityW on exFAT: {result}')
         finally:
             diskpart(select, 'detach vdisk')
 

@@ -153,6 +153,7 @@ def make_directory_private(directory: str | Path) -> None:
         if not _is_current_account(advapi32, owner):
             raise PermissionError(errno.EACCES, 'is not owned by the current user; refusing to use it', directory)
 
+        # A failure leaves `text` null, which counts as not private yet.
         advapi32.ConvertSecurityDescriptorToStringSecurityDescriptorW(
             current, 1, _DACL_SECURITY_INFORMATION, ctypes.byref(text), None
         )

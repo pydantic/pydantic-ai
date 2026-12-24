@@ -34,13 +34,19 @@ from .._tool_calls import call_tool, call_tools
 windows_only = pytest.mark.skipif(sys.platform != 'win32', reason='runs PowerShell')
 
 
-def _acl(path: Path) -> str:
-    return subprocess.run(['icacls', str(path)], check=True, capture_output=True, text=True).stdout
+def _accounts(path: Path) -> set[str]:
+    """The accounts `path`'s ACL names."""
+    acl = subprocess.run(['icacls', str(path)], check=True, capture_output=True, text=True).stdout
+    entries = acl.replace(str(path), '').splitlines()
+    return {entry.split(':(')[0].strip().split('\\')[-1] for entry in entries if ':(' in entry}
+
+
+_PRIVATE = {'SYSTEM', 'Administrators', 'OWNER RIGHTS'}
 
 
 def _let_users_read(path: Path) -> None:
     subprocess.run(['icacls', str(path), '/grant', '*S-1-5-32-545:(OI)(CI)R'], check=True, capture_output=True)
-    assert 'BUILTIN\\Users' in _acl(path)
+    assert 'Users' in _accounts(path)
 
 
 class _CountsRefusals(WindowsWorkspaceBackend):
@@ -392,14 +398,14 @@ class TestToolOutputLimitsOnWindows:
         old = tmp_path / '.pydantic-ai-harness' / 'tool-output' / 'run' / 'call.0'
         old.parent.mkdir(parents=True)
         old.write_bytes(b'old')
-        assert 'BUILTIN\\Users' in _acl(old)
+        assert 'Users' in _accounts(old)
 
         workspace = Workspace(WindowsWorkspaceBackend(tmp_path))
         store = WorkspaceOverflowStore()
         new = Path(await store.write(workspace, 'run/call.1', b'new'))
 
         for path in (old, new, *new.parents[:3]):
-            assert 'BUILTIN\\Users' not in _acl(path), path
+            assert _accounts(path) == _PRIVATE, path
         assert await store.read(workspace, 'run/call.0') == b'old'
         assert await store.read(workspace, str(new)) == b'new'
 
@@ -441,4 +447,4 @@ async def test_the_freehand_transcript_is_owner_only(tmp_path: Path) -> None:
     [transcript] = tmp_path.glob('.pydantic-ai-harness/freehand/*/transcript.json')
     assert b'hi' in transcript.read_bytes()
     for path in (transcript, *transcript.parents[:3]):
-        assert 'BUILTIN\\Users' not in _acl(path), path
+        assert _accounts(path) == _PRIVATE, path
