@@ -433,7 +433,7 @@ class _ConsumerError:
         self.error = exc_value
 
     @asynccontextmanager
-    async def raising(self, run: AbstractAsyncContextManager[T]) -> AsyncIterator[T]:
+    async def raising(self, run: AbstractAsyncContextManager[T]) -> AsyncGenerator[T]:
         """Enter `run`, and once it has exited without raising the block's exception, raise that exception again.
 
         The exception is dropped from `self` either way: its traceback holds the `run_stream()` frame, which holds
