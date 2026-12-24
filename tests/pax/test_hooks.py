@@ -6,6 +6,7 @@ import json
 import os
 import signal
 import sys
+from contextlib import nullcontext
 from functools import partial
 from pathlib import Path
 from typing import NoReturn
@@ -922,8 +923,10 @@ async def test_a_pinned_command_takes_a_folder_and_a_file_a_tool_call_fills(tmp_
 
 
 @pytest.mark.parametrize('over', [0, 1], ids=['at-the-limit', 'past-it'])
-@pytest.mark.parametrize('limit', ['entries', 'bytes', 'depth'])
-async def test_a_pinned_script_in_a_folder_past_the_limits_is_refused(tmp_path: Path, limit: str, over: int) -> None:
+@pytest.mark.parametrize('limit', ['entries', 'bytes', 'script', 'depth'])
+async def test_a_pinned_script_in_a_folder_past_the_limits_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limit: str, over: int
+) -> None:
     repo = repository(tmp_path, 'repo', {'turn_end': [{'command': ['sh', 'scripts/mark.sh'], 'pin': True}]})
     script = repo / 'scripts' / 'mark.sh'
     script.parent.mkdir()
@@ -934,12 +937,29 @@ async def test_a_pinned_script_in_a_folder_past_the_limits_is_refused(tmp_path: 
     elif limit == 'bytes':
         with (script.parent / 'large').open('wb') as large:
             large.truncate(PIN_BYTES - script.stat().st_size + over)
+    elif limit == 'script':  # Two bytes over, the budget left for a sibling would be -1, which reads it whole.
+        script.write_text('touch ran\nexit\n'.ljust(PIN_BYTES + 2 * over, '\n'))
+        (script.parent / 'before').touch()
     else:
         script.parent.joinpath(*['deeper'] * (PIN_DEPTH + over)).mkdir(parents=True)
     store = SettingsStore(tmp_path / 'config.db')
     settings = await approve_project_table(store, repo)
-    output = io.StringIO()
+    output, read, scandir = io.StringIO(), hooks_module.read_regular_file, os.scandir
+    budgets: list[int] = []
+
+    def record_budget(path: Path, *, follow_symlinks: bool = True, size: int = -1) -> bytes:
+        if not follow_symlinks:  # A sibling being copied.
+            budgets.append(size)
+        return read(path, follow_symlinks=follow_symlinks, size=size)
+
+    def by_name(path: Path) -> nullcontext[list[os.DirEntry[str]]]:
+        with scandir(path) as found:
+            return nullcontext(sorted(found, key=lambda entry: entry.name))
+
+    monkeypatch.setattr(os, 'scandir', by_name)
+    monkeypatch.setattr(hooks_module, 'read_regular_file', record_budget)
     await hooks_plugin(repo, settings, output, store.path).dispatch(TurnEnd(text='hello', outcome='completed'))
+    assert all(budget > 0 for budget in budgets), 'no sibling is read without a limit'
     assert ('is too large to copy' in ' '.join(output.getvalue().split())) is bool(over)
     assert (repo / 'ran').exists() is not bool(over)
     assert list((hooks_module.state_dir() / 'hooks').iterdir()) == [], 'a partial copy is removed'

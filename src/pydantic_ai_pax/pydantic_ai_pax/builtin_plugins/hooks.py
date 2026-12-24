@@ -192,7 +192,9 @@ def _copy(file: Path, contents: bytes, root: Path, copies: Path) -> Path:
     else:
         copy = copies / folder.name / file.name
         _copy_folder(folder, copy.parent, script=file.name, size=len(contents))
-        copy.unlink(missing_ok=True)  # There under another case, it may be a symlink, which writing would follow.
+        # The walk copied it if it became a symlink since the check, which writing would follow, or if the command
+        # spells its name in another case on a case-insensitive filesystem.
+        copy.unlink(missing_ok=True)
     copy.write_bytes(contents)
     copy.chmod(0o700)
     return copy
@@ -212,20 +214,18 @@ def _copy_folder(folder: Path, copied: Path, *, script: str, size: int) -> None:
     folders = [(folder, copied, 0)]
     while folders:
         source, target, depth = folders.pop()
-        if depth > PIN_DEPTH:
+        if depth > PIN_DEPTH or size > PIN_BYTES:
             raise too_large
         target.mkdir(mode=0o700)
         with os.scandir(source) as found:
             for entry in found:
                 entries += 1
                 path, copy = Path(entry), target / entry.name
-                if path == folder / script:
-                    pass
-                elif entry.is_symlink():
+                if entry.is_symlink():
                     copy.symlink_to(source / os.readlink(path))
                 elif entry.is_dir(follow_symlinks=False):
                     folders.append((path, copy, depth + 1))
-                else:
+                elif path != folder / script:
                     contents = read_regular_file(path, follow_symlinks=False, size=PIN_BYTES - size + 1)
                     size += len(contents)
                     copy.write_bytes(contents)
