@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Literal
@@ -21,7 +22,7 @@ from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCall
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RunUsage
-from pydantic_ai.workspaces import LocalWorkspaceBackend, Workspace
+from pydantic_ai.workspaces import LocalWorkspaceBackend, Workspace, WorkspaceError, WorkspaceUnavailableError
 from pydantic_ai_harness.pydantic_ai_docs import PydanticAIDocs, PydanticAIDocsToolset, PydanticAIDocsTopic
 from tests.docs_model_aliases import ALIAS_RE, resolve_model_aliases
 from tests.harness._recording_durability import FunctionToolsetRejectingDurability
@@ -387,6 +388,36 @@ class TestPydanticAIDocsToolset:
         result = await _call_docs_tool(toolset, workspace, 'read_pyai_docs', topic=PydanticAIDocsTopic.hooks)
 
         assert result == '# Remote'
+
+    @pytest.mark.parametrize(
+        ('error', 'expectation'),
+        [
+            (WorkspaceError('no readlink'), nullcontext()),
+            (WorkspaceUnavailableError('gone'), pytest.raises(WorkspaceUnavailableError, match='gone')),
+        ],
+        ids=['unreadable-link', 'workspace-gone'],
+    )
+    async def test_failure_to_resolve_links(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        error: WorkspaceError,
+        expectation: AbstractContextManager[object],
+    ) -> None:
+        """A link that can't be read is fetched instead, but a workspace that is gone still raises."""
+
+        class _FailingRealpath(LocalWorkspaceBackend):
+            async def realpath(self, path: str) -> str:
+                raise error
+
+        _install_fake_httpx(monkeypatch, text='# Remote')
+        (tmp_path / 'hooks.md').write_text('# Local', encoding='utf-8')
+        workspace = Workspace(_FailingRealpath(working_dir=tmp_path))
+        toolset = PydanticAIDocsToolset[object](local_docs_path=tmp_path, cache=None)
+
+        with expectation:
+            result = await _call_docs_tool(toolset, workspace, 'read_pyai_docs', topic=PydanticAIDocsTopic.hooks)
+            assert result == '# Remote'
 
     async def test_workspace_that_cannot_resolve_links_is_not_read(self, monkeypatch: pytest.MonkeyPatch) -> None:
         _install_fake_httpx(monkeypatch, text='# Remote')

@@ -13,6 +13,7 @@ import pydantic_ai
 from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import FunctionToolset
+from pydantic_ai.workspaces import WorkspaceError, WorkspaceUnavailableError
 from pydantic_ai_harness._workspace import resolve_contained, resolves_symlinks, workspace_path
 
 _REMOTE_BASE = 'https://raw.githubusercontent.com/pydantic/pydantic-ai/{ref}/docs'
@@ -181,7 +182,13 @@ class PydanticAIDocsToolset(FunctionToolset[AgentDepsT]):
         docs = await workspace.resolve(workspace_path(local_docs_path))
         path: str | None = workspace.paths.join(docs, file)
         if await replay_patched(ctx, CONFINED_READS_PATCH):
-            path = await resolve_contained(workspace, docs, file) if resolves_symlinks(workspace) else None
+            try:
+                path = await resolve_contained(workspace, docs, file) if resolves_symlinks(workspace) else None
+            except WorkspaceUnavailableError:
+                raise
+            except WorkspaceError:
+                # A link that can't be read, as in a shell without `readlink`, can't be shown to stay inside.
+                return None
         if path is None:
             return None
         try:
