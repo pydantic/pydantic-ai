@@ -2508,9 +2508,10 @@ class BedrockConverseModel(Model[BaseClient]):
         try:
             format = item.format
         except ValueError as e:
+            feature = 'audio_input' if item.media_type.startswith('audio/') else file_input_feature(item)
             raise ModelFeatureUnsupportedError(
                 self.model_name,
-                file_input_feature(item),
+                feature,
                 f'Unsupported media type for Bedrock UploadedFile: {item.media_type}',
             ) from e
 

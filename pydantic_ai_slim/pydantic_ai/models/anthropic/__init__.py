@@ -4600,9 +4600,12 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
                 ),
                 include_citations,
             )
-        raise UserError(
+        feature = 'audio_input' if item.media_type.startswith('audio/') else file_input_feature(item)
+        raise ModelFeatureUnsupportedError(
+            self.model_name,
+            feature,
             f'Unsupported media type {item.media_type!r} for Anthropic file upload. '
-            'Only image and document (text/application) types are supported.'
+            'Only image and document (text/application) types are supported.',
         )
 
     def _requested_native_computer(

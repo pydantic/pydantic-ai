@@ -581,6 +581,34 @@ async def test_fallback_model_moves_past_a_chat_model_that_cannot_reference_an_u
     assert 'Referencing an uploaded image by `file_id` is not supported by OpenAIChatModel' in attempt.error
 
 
+@needs_anthropic
+async def test_fallback_model_moves_past_an_anthropic_uploaded_file_with_an_unsupported_media_type():
+    """Anthropic takes no audio `UploadedFile` and rejects it while mapping, so the chain falls past it.
+
+    Not a VCR test: the first model rejects the file before any request is sent, and the backup is a `FunctionModel`.
+    """
+    seen: list[ModelMessage] = []
+
+    def answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.extend(messages)
+        return ModelResponse(parts=[TextPart('saw the file')])
+
+    first = AnthropicModel('claude-sonnet-4-5', provider=AnthropicProvider(api_key='test', base_url=LOCAL_BASE_URL))
+    model = FallbackModel(first, FunctionModel(answer, model_name='backup'))
+    result = await Agent(model).run(
+        ['Listen to this file', UploadedFile(file_id='file-123', provider_name='anthropic', media_type='audio/mpeg')]
+    )
+
+    assert result.output == 'saw the file'
+    response = result.all_messages()[-1]
+    assert isinstance(response, ModelResponse)
+    assert response.failed_attempts is not None
+    [attempt] = response.failed_attempts
+    assert attempt.model_name == 'claude-sonnet-4-5'
+    assert attempt.error is not None
+    assert "Unsupported media type 'audio/mpeg' for Anthropic file upload" in attempt.error
+
+
 @needs_cohere
 @pytest.mark.parametrize(
     'item, feature',

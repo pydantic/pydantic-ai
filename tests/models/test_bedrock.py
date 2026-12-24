@@ -8311,6 +8311,19 @@ async def test_uploaded_file_audio_not_supported(allow_model_requests: None, bed
     assert exc_info.value.feature == 'audio_input'
     assert exc_info.value.model_name == 'us.amazon.nova-pro-v1:0'
 
+    # Audio types with no Bedrock format take the unsupported-media-type branch but still report `audio_input`.
+    with pytest.raises(
+        ModelFeatureUnsupportedError, match='Unsupported media type for Bedrock UploadedFile: audio/mp4'
+    ) as exc_info:
+        await agent.run(
+            [
+                'Transcribe this audio',
+                UploadedFile(file_id='s3://bucket/audio.m4a', provider_name='bedrock', media_type='audio/mp4'),
+            ]
+        )
+    assert exc_info.value.feature == 'audio_input'
+    assert exc_info.value.model_name == 'us.amazon.nova-pro-v1:0'
+
 
 @pytest.mark.vcr()
 @pytest.mark.parametrize(
