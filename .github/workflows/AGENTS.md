@@ -923,7 +923,8 @@ it depends on, including the jobs of `pax-web.yml`, except `harness-bubblewrap-i
 `harness-kubernetes-integration`. It also sets the label of the `latest-versions-canary.yml` jobs
 that `latest-versions-canary-tag.yml` runs on tags. Those two reusable workflows read it wherever
 they run, so it also moves the build that `pax-bleeding.yml` publishes, the scheduled canary of
-`latest-versions-canary-nightly.yml`, and the PR canary of `latest-versions-canary-pr.yml`. A fork or other copy sets it when GitHub's standard runners
+`latest-versions-canary-nightly.yml`, and the PR canary of `latest-versions-canary-pr.yml`. The
+`import-examples` job of `examples-nightly.yml` reads it too. A fork or other copy sets it when GitHub's standard runners
 are too small or unavailable for those jobs. Leave it unset in pydantic/pydantic-ai: unset, each
 job runs on its fallback label: `ubuntu-24.04` for `test-all-extras` and the jobs that restore its
 `all-extras` uv cache (see below), and `ubuntu-latest` for the rest.
@@ -944,7 +945,8 @@ starts none of them.
 
 The merge queue runs the whole `ci.yml` matrix on the commit that then lands on `main`. On the `push`, `classify`
 outputs `reuse`, so only the jobs that feed later runs run, and `check` allows the other jobs to skip. `quality` is
-one of them: `pyright_trend.py` reads its Pyright step's timing from `main` runs. A run on `main` is still what saves
+one of them: `pyright_trend.py` reads its Pyright step's timing from `main` runs. `workflow-checks` is another: its
+policy check fetches gh-aw's current compatibility file. A run on `main` is still what saves
 the uv caches and the test-durations baseline, so the whole matrix runs when no merge-group run succeeded on the
 commit, when the push changes a file that keys those caches, on the first push of each six hours, and when a lookup
 fails.
@@ -963,13 +965,13 @@ Give a new uv cache key only to an environment that no job caches yet. A job tha
 job's environment, or all but a few packages of it, restores that job's key with
 `save-cache: false`. Only the job whose environment holds the others' saves the shared key, because
 the first save fixes the key's contents. `test-all-extras` saves the `all-extras` key at each
-Python, about 3 GB each below Python 3.14, and `quality`, `docs-only`, `test-examples` and
-`test-harness-browser-use` restore it.
+Python, about 3 GB each below Python 3.14, and `quality`, `workflow-checks`, `docs-only`,
+`test-examples` and `test-harness-browser-use` restore it. So does `examples-nightly.yml`.
 
 setup-uv puts the runner's OS in the key, so a job that restores another job's key must run on that
 job's image: on another one it never finds the key and downloads the whole environment again. For
 `all-extras` that means torch's CUDA wheels, which outlast `test-examples`'s 10-minute limit.
-`test_ci_matrix.py` checks that every job using the `all-extras` key shares `test-all-extras`'s
+`test_ci_matrix.py` checks that every job of `ci.yml` and `examples-nightly.yml` using the `all-extras` key shares `test-all-extras`'s
 `runs-on`, so moving `test-all-extras` to another image moves them all.
 
 # `PRIORITY_SLA_POST` turns on the scheduled priority SLA comments
@@ -1040,7 +1042,7 @@ To change the runtime, import a later commit of `src/pydantic_ai_harness/gh-aw/p
 its `lock_version`, and recompile. The release run recompiles the definition's lock with `--upgrade` for each final
 release, so moving the import to a later commit also moves the rest of the closure. No Dependabot entry names the
 lock's directory.
-The `quality` job of `ci.yml` installs the imported commit's lock and imports the workflow policy on it, so it fails when
+The `workflow-checks` job of `ci.yml` installs the imported commit's lock and imports the workflow policy on it, so it fails when
 the lock leaves out a package the policy needs.
 Each workflow targets Refuseless (`https://api.refuseless.com/v1`, secret `REFUSELESS_API_KEY`) via `OPENAI_BASE_URL`
 and `OPENAI_API_KEY` injected by the AWF api-proxy, with model expression

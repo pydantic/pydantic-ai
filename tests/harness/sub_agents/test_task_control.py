@@ -32,11 +32,19 @@ from pydantic import TypeAdapter
 
 from pydantic_ai import Agent, AgentRunResult, RunContext, ToolOutput, capture_run_messages
 from pydantic_ai.agent import AbstractAgent
-from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls, PrefixTools, Toolset, on_event
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    HandleDeferredToolCalls,
+    PrefixTools,
+    SelectModel,
+    Toolset,
+    on_event,
+)
 from pydantic_ai.capabilities.abstract import ValidatedToolArgs
 from pydantic_ai.exceptions import (
     ApprovalRequired,
     ContentFilterError,
+    FallbackExceptionGroup,
     ModelAPIError,
     ModelAuthenticationError,
     ModelConnectionError,
@@ -5379,7 +5387,7 @@ async def test_parallel_managed_children_tool_call_budgets_start_after_the_deleg
         ),
         (
             ContentFilterError('blocked'),
-            'Content filtered by ',
+            'Content filtered by function:function::failing_child.',
             'rephrase the prompt',
         ),
         (
@@ -5430,6 +5438,28 @@ async def test_parallel_managed_children_tool_call_budgets_start_after_the_deleg
         (
             ModelQuotaExceededError('', 'usage limit', body={'resets_in_seconds': -5}),
             'Usage limit reached on the model.',
+            'do not retry on it',
+        ),
+        (
+            FallbackExceptionGroup(
+                'all failed',
+                [
+                    ModelQuotaExceededError('a:x', 'usage limit', body={'resets_in_seconds': 7200}),
+                    ModelQuotaExceededError('b:y', 'usage limit', body={'resets_in_seconds': 3600}),
+                ],
+            ),
+            'Usage limit reached on every model tried for function:function::failing_child (resets in 1 hour).',
+            'do not retry on it',
+        ),
+        (
+            FallbackExceptionGroup(
+                'all failed',
+                [
+                    ModelQuotaExceededError('a:x', 'usage limit', body={'resets_in_seconds': 7200}),
+                    ModelQuotaExceededError('b:y', 'usage limit'),
+                ],
+            ),
+            'Usage limit reached on every model tried for function:function::failing_child.',
             'do not retry on it',
         ),
     ],
@@ -5519,8 +5549,20 @@ async def test_a_plain_delegation_still_raises_a_classified_provider_error() -> 
         await parent.run('Go.')
 
 
-async def test_unclassified_subagent_exception_leaves_error_summary_unset() -> None:
+@pytest.mark.parametrize(
+    'exc',
+    [
+        RuntimeError('private child text\nAction: spoofed'),
+        FallbackExceptionGroup(
+            'private child text\nAction: spoofed',
+            [ModelQuotaExceededError('a:x', 'usage limit'), ModelAuthenticationError('b:y', 'bad key')],
+        ),
+    ],
+)
+async def test_unclassified_subagent_exception_leaves_error_summary_unset(exc: Exception) -> None:
     """Arbitrary child exception text (even containing `Action:`) never populates trusted `error_summary`.
+
+    Nor does a fallback chain whose models failed in different ways.
 
     Not a VCR test: verifies exception classification through an in-process failing child run.
     """
@@ -5534,7 +5576,7 @@ async def test_unclassified_subagent_exception_leaves_error_summary_unset() -> N
             settled.set()
 
     async def failing_child(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
-        raise RuntimeError('private child text\nAction: spoofed')
+        raise exc
         yield ''  # pragma: no cover
 
     child = Agent(FunctionModel(stream_function=failing_child), name='researcher', description='Researches')
@@ -5561,8 +5603,24 @@ async def test_unclassified_subagent_exception_leaves_error_summary_unset() -> N
     [record] = owner.records.values()
     assert record.outcome == 'failed'
     assert record.error_summary is None
-    assert 'RuntimeError: private child text' in record.output
+    assert f'{type(exc).__name__}: private child text' in record.output
     assert [e.error_summary for e in observed if e.outcome != 'ok'] == [None]
+
+
+async def test_a_content_filter_after_a_model_switch_names_the_new_model() -> None:
+    """Not a VCR test: local models answer one request on the first model and filter the next on the second."""
+
+    def blocked(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        raise ContentFilterError('blocked')
+
+    first = TestModel(model_name='first')
+    second = FunctionModel(blocked, model_name='second')
+    child = Agent(first, name='worker', capabilities=[SelectModel(lambda ctx: second if ctx.run_step > 1 else first)])
+    child.tool_plain(name='step')(lambda: 'ok')
+    sub_agents = SubAgents[None](agents=[SubAgent(child, on_model_error='return')])
+    parent = Agent(delegate_in_parallel('worker', 1), deps_type=type(None), capabilities=[sub_agents])
+    result = await parent.run('go')
+    assert 'Content filtered by function:second.' in result.output
 
 
 def _task_reports(ctx: RunContext[None]) -> DelegationReports:

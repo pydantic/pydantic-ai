@@ -64,6 +64,7 @@ from pydantic_ai_harness.sub_agents import DelegationTask, TaskOutputPart
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from ...conftest import try_import
+from .._nested_settings import nested
 from .._recording_durability import SerializedContextDurability
 from ._compact import handled
 
@@ -320,7 +321,7 @@ class TestRelevanceCompaction:
             model_settings=run_settings,
         )
 
-        assert observed_settings == [ModelSettings(extra_headers={'x-tenant': 'acme'}), run_settings]
+        assert observed_settings == [nested(ModelSettings(extra_headers={'x-tenant': 'acme'})), run_settings]
 
     @pytest.mark.parametrize('isolated', [False, True])
     async def test_durable_summary_gets_resolve_model_settings_without_recording_them(self, isolated: bool) -> None:
@@ -364,7 +365,10 @@ class TestRelevanceCompaction:
         assert any(name.endswith('.summarize') for name, _ in bound.calls)
         # The whole recorded input, run context included, and every recorded result.
         assert secret not in repr(bound.calls) + repr(bound.results)
-        assert observed_settings == [{'extra_headers': {'Authorization': secret}}] * 2
+        assert observed_settings == [
+            nested({'extra_headers': {'Authorization': secret}}),
+            {'extra_headers': {'Authorization': secret}},
+        ]
 
     async def test_summary_input_is_bounded(self) -> None:
         prompts: list[str] = []

@@ -54,6 +54,7 @@ from pydantic_ai.usage import RequestUsage, RunUsage
 from pydantic_ai.workspaces import WorkspaceRef
 from pydantic_ai_harness.compaction import (
     FallbackCompaction,
+    InContextCompaction,
     RelevanceCompaction,
     ResetCompaction,
     ResetNoticePart,
@@ -943,6 +944,78 @@ async def test_automatic_compaction_is_native_first(
     assert model.summaries == int(contents == ['the gist'])
 
 
+class RecordModel(NativeModel):
+    """Writes an in-context compaction record when asked for one, `the gist` for any other summary."""
+
+    def __init__(self, *, record: str = '<summary>the record</summary>') -> None:
+        super().__init__(native=False)
+        self.record = record
+        self.records = 0
+
+    def _summarize(self, messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        last = messages[-1]
+        if isinstance(last, ModelRequest) and '<summary>' in str(last.parts):
+            self.records += 1
+            return ModelResponse(parts=[TextPart(self.record)])
+        return super()._summarize(messages, info)
+
+
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+@pytest.mark.parametrize(
+    ('model', 'settings', 'summary', 'records', 'summaries'),
+    [
+        pytest.param(RecordModel(), {'in_context': True}, 'the record', 1, 0, id='in-context'),
+        pytest.param(RecordModel(record='no record'), {'in_context': True}, 'the gist', 1, 1, id='unusable-record'),
+        pytest.param(RecordModel(), {}, 'the gist', 0, 1, id='off'),
+    ],
+)
+async def test_in_context_compaction_writes_the_summary_with_the_conversations_model_first(
+    model: RecordModel, settings: dict[str, JsonValue], summary: str, records: int, summaries: int
+) -> None:
+    """With `in_context`, the conversation's model writes the record; an unusable one falls back (#19165)."""
+    session = Session(Agent(model), deps=None)
+    plugin = make_plugin(session, context_window=1000, protected_tokens=0, **settings)
+    session.plugins = plugin.capabilities
+    session.replace_messages(
+        [
+            ModelRequest.user_text_prompt('first'),
+            ModelResponse(parts=[TextPart('reply')]),
+            ModelRequest.user_text_prompt('old ' * 1000),
+            ModelResponse(parts=[TextPart('reply')]),
+        ]
+    )
+    await session.prompt('new')
+    assert any(summary in (content or '') for content in compaction_contents(session.messages))
+    assert (model.records, model.summaries) == (records, summaries)
+    # The record request that compacted, or else the summary, counts as `compaction` usage; an unusable record doesn't.
+    assert [entry.source for entry in session.auxiliary_usage] == ['compaction']
+    assert session.auxiliary_usage[0].usage.requests == 1
+
+
+def test_in_context_compaction_stays_when_the_summarization_model_is_dropped() -> None:
+    """It doesn't use `summarization_model`, so a `claude-agent:` one that couldn't be built leaves it in the chain.
+
+    Not a VCR test: it checks which strategies the chain is built from, before any model request.
+    """
+    built = build_chain(CompactionSettings(in_context=True, native=False), drop_summarizer=True)
+    assert [type(strategy) for strategy in built.fallback_chain] == [InContextCompaction, SlidingWindowCompaction]
+
+
+def test_relevance_compaction_runs_before_the_in_context_record() -> None:
+    """With `run.decision_model` set, relevance compaction comes after native compaction and before the record.
+
+    Not a VCR test: it checks which strategies the chain is built from, before any model request.
+    """
+    built = build_chain(CompactionSettings(in_context=True), judge=StubDecisionModel())
+    assert [type(strategy) for strategy in built.fallback_chain] == [
+        NativeFirst,
+        RelevanceCompaction,
+        InContextCompaction,
+        SummarizingCompaction,
+        SlidingWindowCompaction,
+    ]
+
+
 @pytest.mark.parametrize(
     ('model', 'command', 'settings', 'contents'),
     [
@@ -1010,6 +1083,18 @@ async def test_compact_falls_to_the_chain_when_native_compaction_has_nothing_to_
         ({}, True, [SummarizingCompaction, SlidingWindowCompaction]),
         ({'native': False}, False, [SummarizingCompaction, SlidingWindowCompaction]),
         ({'strategy': 'sliding_window'}, False, [SlidingWindowCompaction]),
+        (
+            {'in_context': True},
+            False,
+            [NativeFirst, InContextCompaction, SummarizingCompaction, SlidingWindowCompaction],
+        ),
+        ({'in_context': True}, True, [SummarizingCompaction, SlidingWindowCompaction]),
+        (
+            {'in_context': True, 'native': False},
+            False,
+            [InContextCompaction, SummarizingCompaction, SlidingWindowCompaction],
+        ),
+        ({'in_context': True, 'strategy': 'sliding_window'}, False, [SlidingWindowCompaction]),
     ],
 )
 def test_native_compaction_leads_only_the_automatic_summarizing_chain(
@@ -1370,7 +1455,7 @@ def test_settings_source_shows_validates_saves_and_resets() -> None:
         save_settings=saved.append,
     )
     source = CompactionSource(host)
-    compact_at, strategy, protected, window, summarizer, search, native = source.rows()
+    compact_at, strategy, protected, window, summarizer, search, native, in_context = source.rows()
     assert [source.current(row) for row in source.rows()] == [
         '85%',
         'summarization',
@@ -1379,6 +1464,7 @@ def test_settings_source_shows_validates_saves_and_resets() -> None:
         '(not set)',
         'false',
         'true',
+        'false',
     ]
     assert [row.default for row in source.rows()] == [
         '85%',
@@ -1388,9 +1474,12 @@ def test_settings_source_shows_validates_saves_and_resets() -> None:
         '(not set)',
         'false',
         'true',
+        'false',
     ]
     assert search.choices == ('true', 'false') and not search.allow_custom
     assert native.choices == ('true', 'false') and not native.allow_custom
+    assert in_context.choices == ('true', 'false') and not in_context.allow_custom
+    assert 'Inactive' not in in_context.description
     assert strategy.choices == ('summarization', 'sliding_window', 'reset') and not strategy.allow_custom
     assert source.problem(protected, '2.5') == 'Input should be a valid integer'
     assert source.apply(window, '200000') == 'Saved Context window.'
@@ -1398,6 +1487,7 @@ def test_settings_source_shows_validates_saves_and_resets() -> None:
     assert source.apply(strategy, 'sliding_window') == 'Saved Strategy.'
     assert source.apply(search, 'true') == 'Saved Search history.'
     assert source.apply(native, 'false') == 'Saved Native compaction.'
+    assert source.apply(in_context, 'true') == 'Saved In-context compaction.'
     assert source.apply(compact_at, '70%') == 'Saved Compact at.'
     assert saved[-1] == {
         'protected_tokens': 0,
@@ -1406,11 +1496,20 @@ def test_settings_source_shows_validates_saves_and_resets() -> None:
         'strategy': 'truncation',
         'search_history': True,
         'native': False,
+        'in_context': True,
         'threshold': 0.7,
     }, 'only chosen settings are saved, so later default changes still apply'
     assert source.current(window) == '200000'
     assert source.reset(window) == 'Reset Context window.'
     assert 'context_window' not in saved[-1] and source.current(window) == '(not set)'
+
+
+@pytest.mark.parametrize('strategy', ['sliding_window', 'reset'])
+def test_the_in_context_row_says_it_applies_only_to_summarization(strategy: str) -> None:
+    """Not a VCR test: the settings menu row is built from saved settings, with no model request."""
+    host = PluginHost[None](name='compaction', console=Console(file=io.StringIO()), settings={'strategy': strategy})
+    [row] = [row for row in CompactionSource(host).rows() if row.key == 'in_context']
+    assert row.description.endswith('Inactive: it applies only to the summarization strategy.')
 
 
 def test_compact_at_row_steps_through_shares_or_takes_a_token_count() -> None:
@@ -1751,12 +1850,14 @@ async def test_feature_settings_are_tagged_for_older_builds(tmp_path: Path) -> N
                 threshold_tokens=150_000,
                 search_history=True,
                 native=False,
+                in_context=True,
             )
         )
         assert store.plugin_requirements('compaction') == {
             'threshold_tokens': ['compaction-threshold-tokens'],
             'search_history': ['compaction-search-history'],
             'native': ['compaction-native'],
+            'in_context': ['compaction-in-context'],
         }
     finally:
         await plugins.close('exit')

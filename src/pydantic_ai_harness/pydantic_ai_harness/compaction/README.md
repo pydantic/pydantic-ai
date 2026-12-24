@@ -544,9 +544,11 @@ It clamps two kinds of part in each `ModelResponse`:
   `clamp_tool_call_args=False` to clamp response text only. A typed call (`run_code`,
   `search_tools`, `load_capability`, ...) keeps its args' shape, since its args are validated when
   persisted history is restored (for example a `StepPersistence` resume), which the `_clamped`
-  object would fail: each long string in them is clamped. Args that aren't a JSON object, such as
-  a call cut off mid-stream, are cut as one raw string, and valid args that would still be
-  oversized are left as they are.
+  object would fail: each long string in them is clamped, or, if that isn't enough, each argument
+  as a whole (a list becomes a list of one clamped string). When neither fits the args' shape, such
+  as a huge map of numbers, the call becomes a plain `ToolCallPart` with `_clamped` args, still
+  paired with its return. Args that aren't a JSON object, such as a call cut off mid-stream, are
+  cut as one raw string.
 
 Request-side parts (user prompts, tool *returns*, system prompts) are out of scope: user input
 should not be rewritten, and oversized tool returns are for
@@ -605,7 +607,8 @@ handler after `InContextCompaction` for what it leaves to the next one, such as 
 `'context_overflow'`.
 
 The summary goes in a request-side `CompactionPart`, sent as historical context, and the quotes
-follow it as unverified data in `<compaction_quote>` tags. Under tool output the request no longer
+follow it as unverified data in `<compaction_quote>` tags. The part sets `own_model=True`, so its
+`source` records that the conversation's own model wrote it; its authority stays `'none'`. Under tool output the request no longer
 forces a tool call, which Anthropic counts as a cache miss on the history; native and prompted
 output are dropped. The compacted history is the standing system prompt, the `CompactionPart`,
 pinned parts and the turn being answered: the summary carries the first user message.
@@ -1144,6 +1147,11 @@ preserved as `'none'`. Output-shaping, timeout, retry, reasoning, enabled tool, 
 server-side conversation settings are not inherited, and a summarizer with its own `model` inherits
 nothing. Of the `claude_agent_*` settings, only `claude_agent_config_dir` is inherited:
 `claude_agent_inherit_mcp_servers` and `claude_agent_keep_transcripts` are not.
+
+A summary on the run's model also turns off provider-side continuation and provider-native tools set
+on the model itself, such as `openai_conversation_id` and `openai_native_tools`; set them in
+`model_settings` to turn them back on. The model's own `extra_body` is
+still sent.
 
 `model_settings` merges over the inherited settings and the summary model's defaults without
 mutating the model or the dictionary. `summarization_capabilities` attaches capabilities to the

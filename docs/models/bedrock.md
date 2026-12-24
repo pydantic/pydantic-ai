@@ -22,9 +22,9 @@ To choose between the models Bedrock serves, compare their prices and benchmark 
 
 ## OpenAI model routes {#bedrock-openai-model-routes}
 
-GPT-OSS, GPT-5.6 Sol/Luna/Terra, GPT-6 Sol/Luna/Astra, GPT-6.1 Sol/Terra, and GPT-6.2 Sol/Astra are available through both routes. GPT-5.4, GPT-5.5, and GPT-5.6 Cyber are available only through Mantle.
+GPT-OSS, GPT-5.6 Sol/Luna/Terra, GPT-6 Sol/Luna/Astra, GPT-6.1 Sol/Terra, GPT-6.2 Sol/Astra, and GPT-6.3 Astra are available through both routes. GPT-5.4, GPT-5.5, and GPT-5.6 Cyber are available only through Mantle.
 
-On Converse, GPT-5.6 requires a cross-region inference-profile model ID. Sol supports `us.openai.gpt-5.6-sol` and `global.openai.gpt-5.6-sol`. Luna and Terra support `us.`, `in.`, and `global.` IDs. GPT-6 Sol, Luna, Astra, GPT-6.1 Sol/Terra, and GPT-6.2 Sol/Astra support `us.` and `global.` IDs, such as `global.openai.gpt-6-sol`. See the AWS model cards for [GPT-5.6 Sol](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-56-sol.html), [GPT-5.6 Luna](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-56-luna.html), [GPT-5.6 Terra](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-56-terra.html), [GPT-6 Sol](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-sol.html), [GPT-6 Luna](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-luna.html), [GPT-6 Astra](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-astra.html), [GPT-6.1 Sol](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-1-sol.html), [GPT-6.1 Terra](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-1-terra.html), [GPT-6.2 Sol](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-2-sol.html), and [GPT-6.2 Astra](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-2-astra.html) for current endpoint and regional availability.
+On Converse, GPT-5.6 requires a cross-region inference-profile model ID. Sol supports `us.openai.gpt-5.6-sol` and `global.openai.gpt-5.6-sol`. Luna and Terra support `us.`, `in.`, and `global.` IDs. GPT-6 Sol, Luna, Astra, GPT-6.1 Sol/Terra, GPT-6.2 Sol/Astra, and GPT-6.3 Astra support `us.` and `global.` IDs, such as `global.openai.gpt-6-sol`. See the AWS model cards for [GPT-5.6 Sol](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-56-sol.html), [GPT-5.6 Luna](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-56-luna.html), [GPT-5.6 Terra](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-56-terra.html), [GPT-6 Sol](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-sol.html), [GPT-6 Luna](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-luna.html), [GPT-6 Astra](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-astra.html), [GPT-6.1 Sol](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-1-sol.html), [GPT-6.1 Terra](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-1-terra.html), [GPT-6.2 Sol](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-2-sol.html), [GPT-6.2 Astra](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-2-astra.html), and [GPT-6.3 Astra](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-3-astra.html) for current endpoint and regional availability.
 
 The model cards also say Converse rejects documents for these models, and images inside a tool result. So on Converse, an image a tool returns is sent after the tool result instead, and a document a tool returns is replaced by a note saying the model can't read it. A document in the prompt is still sent, and Converse rejects the request. For documents, the cards point to the Responses API, which [Mantle](#bedrock-mantle) uses for these models, and [`FileUnderstanding`](../capabilities/file-understanding.md) can describe them on Converse.
 
@@ -172,9 +172,9 @@ The output mode is chosen on the run's first request and kept for the rest of th
 setting that changes from step to step doesn't add or remove the output tool between requests and
 [invalidate the prompt cache](../capabilities/caching.md#what-invalidates-a-cache). A Claude run that starts with tool
 output keeps it once thinking turns on, with the output tool offered under `toolChoice={'auto': {}}`. OpenAI GPT-5.6,
-GPT-6, GPT-6.1 and GPT-6.2 accept output tools while they think, so they keep tool output, with the same `toolChoice`
+GPT-6, GPT-6.1, GPT-6.2 and GPT-6.3 accept output tools while they think, so they keep tool output, with the same `toolChoice`
 as without thinking (see [OpenAI GPT tool choice](#openai-gpt-tool-choice)). Models other than Claude, xAI Grok, and
-OpenAI GPT-5.6, GPT-6, GPT-6.1 and GPT-6.2 don't accept output tools alongside thinking, so there a request that thinks switches
+OpenAI GPT-5.6, GPT-6, GPT-6.1, GPT-6.2 and GPT-6.3 don't accept output tools alongside thinking, so there a request that thinks switches
 to [`NativeOutput`][pydantic_ai.output.NativeOutput] or [`PromptedOutput`][pydantic_ai.output.PromptedOutput].
 
 xAI Grok 4.6 and 4.7 (`us.xai.grok-4.6`, `global.xai.grok-4.6`, `us.xai.grok-4.7`, `global.xai.grok-4.7`) always
@@ -184,8 +184,8 @@ while it reasons. A `thinking` setting does not change this: `tool_choice='requi
 
 ### OpenAI GPT tool choice
 
-On Converse, Pydantic AI sends a `toolChoice` to GPT-5.6 Sol, GPT-6 Sol and Astra, GPT-6.1 Sol and Terra, and GPT-6.2
-Sol and Astra, with or without thinking: `tool_choice='required'`, a single forced tool, and an output tool send a forced `toolChoice`, and
+On Converse, Pydantic AI sends a `toolChoice` to GPT-5.6 Sol, GPT-6 Sol and Astra, GPT-6.1 Sol and Terra, GPT-6.2
+Sol and Astra, and GPT-6.3 Astra, with or without thinking: `tool_choice='required'`, a single forced tool, and an output tool send a forced `toolChoice`, and
 function tools in a run that can end with text are offered under `toolChoice={'auto': {}}`.
 
 GPT-5.6 Terra, GPT-5.6 Luna and GPT-6 Luna accept a forced `toolChoice` too, but Pydantic AI doesn't send one to them:
