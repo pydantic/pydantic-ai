@@ -1817,6 +1817,7 @@ class TestIPythonCodeModeKernelLifecycle:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """jupyter-client waits 5 seconds for the process it killed, then returns whether or not it has exited."""
+        monkeypatch.setattr('pydantic_ai_harness.ipython_code_mode._kernel._KILLED_EXIT_POLL_SECONDS', 0)
         is_alive = KernelManager._async_is_alive  # pyright: ignore[reportPrivateUsage]
         polls = 0
 
@@ -1843,6 +1844,7 @@ class TestIPythonCodeModeKernelLifecycle:
         async def never_exits(manager: AsyncKernelManager) -> bool:
             nonlocal polls
             polls += 1
+            assert polls == 1, '`shutdown()` kept waiting past its bound'
             return True
 
         kernel = IPythonKernel()

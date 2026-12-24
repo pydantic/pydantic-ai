@@ -77,6 +77,9 @@ _SHUTDOWN_WAIT_SECONDS = 5.0
 _KILLED_EXIT_WAIT_SECONDS = 30.0
 """How long to wait for a killed kernel process to exit, on top of the 5 seconds jupyter-client waits."""
 
+_KILLED_EXIT_POLL_SECONDS = 0.1
+"""How often that wait checks whether the process has exited."""
+
 _ANSI_ESCAPE = re.compile(r'\x1b\[[0-9;?]*[A-Za-z]')
 
 # Runs once in each new kernel. Defines how injected functions reach the host: a call sends an
@@ -404,7 +407,8 @@ class IPythonKernel:
         Shielded, so a run ending in cancellation still stops the process. A cell another run is still
         running gets 5 seconds to finish, is then interrupted, and 5 seconds later its kernel is killed,
         so this normally returns within about 10 seconds. If the killed process is slow to exit, for example
-        because it is blocked on a network drive that doesn't respond, this waits up to 35 seconds for it.
+        because it is blocked on a network drive that doesn't respond, this waits up to 35 seconds for it, then
+        returns even if the process is still there.
         """
         with anyio.CancelScope(shield=True):
             if not await self._acquire_lock_within(_SHUTDOWN_WAIT_SECONDS):
@@ -448,7 +452,7 @@ class IPythonKernel:
             # may never exit.
             with anyio.move_on_after(_KILLED_EXIT_WAIT_SECONDS):
                 while await manager.is_alive():
-                    await anyio.sleep(0.1)
+                    await anyio.sleep(_KILLED_EXIT_POLL_SECONDS)
 
     @cached_property
     def _lock(self) -> anyio.Lock:
