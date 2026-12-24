@@ -559,6 +559,11 @@ async def test_destroying_the_last_workspace_of_a_clone_deletes_the_clone(direct
     await workspaces.destroy(third.id)
     assert (clone / '.git').is_dir(), 'a stash no remote has'
     git(clone, 'stash', 'drop')
+    git(clone, 'switch', '--detach')
+    git(clone, *identity, 'commit', '--allow-empty', '-m', 'Detached')
+    await workspaces.destroy((await workspaces.create(kind='clones')).id)
+    assert (clone / '.git').is_dir(), 'a commit only a detached `HEAD` reaches'
+    git(clone, 'switch', 'main')
     await workspaces.destroy((await workspaces.create(kind='clones')).id)
     assert [path.name for path in (directory / 'clones').iterdir()] == ['.locks']
 
@@ -602,17 +607,3 @@ async def test_a_clone_whose_deletion_fails_does_not_block_the_next_workspace(
     monkeypatch.setattr(backend, 'remove_checkout', interrupted)
     await workspaces.destroy((await workspaces.create(kind='clones')).id)
     assert (await workspaces.create(kind='clones')).path.is_dir()
-
-
-async def test_a_commit_only_a_detached_head_reaches_keeps_the_clone(directory: Path, repository: Path) -> None:
-    """Not a VCR test: local Git clones and worktrees, with no model request."""
-    workspaces = workspaces_in(directory, clones=WorktreeKind(repo=repository.as_uri()))
-    workspace = await workspaces.create(kind='clones')
-    [clone] = clones(directory)
-    git(clone, 'switch', '--detach')
-    git(clone, '-c', 'user.name=Pax', '-c', 'user.email=pax@example.com', 'commit', '--allow-empty', '-m', 'Unpushed')
-    await workspaces.destroy(workspace.id)
-    assert clones(directory) == [clone]
-    git(clone, 'switch', 'main')
-    await workspaces.destroy((await workspaces.create(kind='clones')).id)
-    assert clones(directory) == [], 'no commit is only in the clone any more'
