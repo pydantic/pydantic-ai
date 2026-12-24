@@ -793,11 +793,13 @@ async def test_a_cancelled_scoped_warm_up_leaves_the_scope_unready(
     assert not index.scope_warmed(await scope())
 
 
-async def test_a_failed_scoped_warm_up_is_retried_and_then_warms_the_scope(
+async def test_a_failing_scoped_warm_up_does_not_hold_up_the_full_build(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A scoped warm-up that fails leaves the scope unready; the build retries and the retry warms it."""
-    monkeypatch.setattr(search_index_module, '_INDEX_RETRY_SECONDS', 0.01)
+    """A scoped warm-up that keeps failing leaves its scope unready, and the full build still runs.
+
+    Not a VCR test: indexing local SQLite state makes no model request.
+    """
     store = SqliteSessionStore(database=tmp_path / 'sessions.db')
     steps = _indexed_steps(store)
     catalog = _StoreCatalog(store)
@@ -807,21 +809,69 @@ async def test_a_failed_scoped_warm_up_is_retried_and_then_warms_the_scope(
     assert index is not None
 
     real = index.source.search
+
+    async def fail_every_scope(query: str, **kwargs: object) -> object:
+        if kwargs.get('conversation_ids') is not None:
+            raise OSError('disk I/O error')
+        return await real(query, **kwargs)  # pyright: ignore[reportArgumentType]
+
+    monkeypatch.setattr(index.source, 'search', fail_every_scope)
+    scope = _scope(catalog, repo)
+    index.start(_OWNER, scope=scope)
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        await index.wait()
+    assert index.ready
+    assert not index.scope_warmed(await scope())
+    await index.stop(_OWNER)
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='the build lock is a POSIX `fcntl` lock')
+async def test_a_failed_scoped_warm_up_is_retried_and_then_warms_the_scope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A scoped warm-up that fails leaves the scope unready; while another process builds, the retry warms it.
+
+    Not a VCR test: indexing local SQLite state makes no model request.
+    """
+    import fcntl
+
+    monkeypatch.setattr(search_index_module, '_INDEX_RETRY_SECONDS', 0.01)
+    database = tmp_path / 'sessions.db'
+    store = SqliteSessionStore(database=database)
+    steps = _indexed_steps(store)
+    catalog = _StoreCatalog(store)
+    repo = _init_repo(tmp_path / 'repo')
+    await _save(store, steps, 'here', repo)
+    index = search_index(steps)
+    assert index is not None
+
+    real = index.source.search
     failures: list[str] = []
+    warmed = anyio.Event()
 
     async def fail_scope_once(query: str, **kwargs: object) -> object:
         if kwargs.get('conversation_ids') is not None and not failures:
             failures.append(query)
             raise OSError('disk I/O error')
-        return await real(query, **kwargs)  # pyright: ignore[reportArgumentType]
+        result = await real(query, **kwargs)  # pyright: ignore[reportArgumentType]
+        if kwargs.get('conversation_ids') is not None:
+            warmed.set()
+        return result
 
     monkeypatch.setattr(index.source, 'search', fail_scope_once)
     scope = _scope(catalog, repo)
-    index.start(_OWNER, scope=scope)
+
+    with (database.parent / 'sessions.db.search-index.lock').open('a') as other_process:
+        fcntl.flock(other_process, fcntl.LOCK_EX)
+        index.start(_OWNER, scope=scope)
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await warmed.wait()
+        assert failures == ['index']
+        assert index.scope_warmed(await scope())
+        assert not index.ready
+        fcntl.flock(other_process, fcntl.LOCK_UN)
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         await index.wait()
-    assert failures == ['index']
-    assert index.scope_warmed(await scope())
     assert index.ready
     await index.stop(_OWNER)
 
