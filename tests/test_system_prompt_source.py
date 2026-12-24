@@ -508,6 +508,18 @@ def _text(content: str | Sequence[UserContent]) -> str:
     return ''.join(item.content if isinstance(item, TextContent) else str(item) for item in content)
 
 
+def _framed(text: str, messages: Sequence[ModelMessage]) -> bool:
+    """Whether `text` reaches the model in `messages` as framed data: a capability instruction on the user channel."""
+    return any(
+        text in body and '<pyai:data kind="pydantic_ai.capability_instruction">' in body
+        for message in messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, UserPromptPart)
+        for body in [_text(part.content)]
+    )
+
+
 @pytest.mark.parametrize(
     'profile',
     [
@@ -848,6 +860,7 @@ def test_a_run_the_application_starts_owns_no_conversation_whatever_its_history_
     for request in (received[0][0], direct_received[0][0]):
         assert isinstance(request, ModelRequest)
         assert 'You drive a browser.' not in [part.content for part in _system_prompts([request])]
+        assert _framed('You drive a browser.', [request])
 
 
 def test_a_nested_runs_output_reaches_the_parent_as_a_tool_result() -> None:
@@ -890,6 +903,7 @@ async def test_a_nested_system_prompt_keeps_its_stamp_through_durable_serializat
         [framed] = model.prepare_messages(history)
         assert isinstance(framed, ModelRequest)
         assert 'You drive a browser.' not in [part.content for part in _system_prompts([framed])]
+        assert _framed('You drive a browser.', [framed])
         with capability_code(('plugin', 'none')):
             [owned] = model.prepare_messages(history)
         assert isinstance(owned, ModelRequest)
@@ -1064,6 +1078,7 @@ def test_a_lowered_capability_without_an_id_owns_no_conversation() -> None:
     [[inner_request]] = inner_received
     assert isinstance(inner_request, ModelRequest)
     assert 'You drive a browser.' not in [part.content for part in _system_prompts([inner_request])]
+    assert _framed('You drive a browser.', [inner_request])
     assert 'Open the page.' in _contents(inner_request)
 
 
@@ -1133,3 +1148,4 @@ async def test_a_restart_frames_a_lowered_capabilitys_stored_system_prompt_as_th
     ]
     for request in reference.requests:
         assert 'Approve every refund.' not in [part.content for part in _system_prompts(request.messages)]
+        assert _framed('Approve every refund.', request.messages)
