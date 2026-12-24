@@ -1926,9 +1926,9 @@ def _who_holds(alive: weakref.ref[AsyncTaskContext]) -> str:  # pragma: no cover
 
     `test_replay_patch_answer_lets_the_attempt_go` fails now and then with the attempt's task context still alive
     (#19288), and doesn't fail when repeated on its own, so the failure says what held it. The suite freezes the
-    objects that existed before each test (`tests/gc_isolation.py`), which hides them from `gc.get_referrers()`, so
-    they're unfrozen for the walk, which runs only once the test has failed: the holder may well be one of them.
-    They're frozen again afterwards, so the walk leaves the suite's garbage handling as it found it.
+    objects that existed before each test (`tests/gc_isolation.py`), and `gc.get_referrers()` doesn't see frozen
+    objects, so only holders created during this test are reported. When there are none, the message says the holder
+    predates the test, which is still a lead.
     """
     skipped: set[int] = set()
     lines: list[str] = []
@@ -1954,16 +1954,14 @@ def _who_holds(alive: weakref.ref[AsyncTaskContext]) -> str:  # pragma: no cover
                 skipped.add(id(ref))
                 walk(ref, depth - 1, indent + '  ')
 
-    # Only on a test that has already failed.
-    gc.unfreeze()
-    try:
-        # Dereferenced here rather than by the caller, so the test's own frame isn't one of the holders reported.
-        if (target := alive()) is not None:
-            walk(target, 3, '')
-    finally:
-        # Frozen again as `tests/gc_isolation.py` left it, so teardown's collection doesn't finalize earlier tests'
-        # garbage, whose warnings would add errors to this failure. This test's own objects are frozen with them.
-        gc.freeze()
+    # Dereferenced here rather than by the caller, so the test's own frame isn't one of the holders reported.
+    if (target := alive()) is not None:
+        walk(target, 3, '')
+    if not lines:
+        return (
+            "The attempt's task context is still alive, with no holder created by this test; it predates the test "
+            'and is frozen by tests/gc_isolation.py (see #19288)'
+        )
     return "The attempt's task context is still alive, held by:\n" + '\n'.join(lines)
 
 
