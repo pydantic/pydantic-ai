@@ -7408,7 +7408,11 @@ class TestMultiTenantCallables:
     ) -> None:
         cm = _install_fake_driver(monkeypatch, _FakePage())
         args = {'url': 'https://example.com/'} if tool_name == 'navigate' else {}
-        kwargs: dict[str, object] = {field_name: lambda ctx: bad_value}
+
+        def bad_fn(ctx: RunContext[None]) -> object:
+            return bad_value
+
+        kwargs: dict[str, object] = {field_name: bad_fn}
         cap = PlaywrightBrowser[None](**kwargs)  # pyright: ignore[reportArgumentType]
         agent = Agent(
             _scripted_model([[ToolCallPart(tool_name, args, tool_call_id='c')]]),
@@ -7430,14 +7434,14 @@ class TestMultiTenantCallables:
         with pytest.raises(UserError, match='not both'):
             PlaywrightBrowser[None](policy=noop, block_private_addresses=False)  # pyright: ignore[reportArgumentType]
         with pytest.raises(UserError, match='storage_state'):
-            PlaywrightBrowser[None](cdp_url='http://localhost:9222', cdp_context='default', storage_state=noop)  # pyright: ignore[reportArgumentType]
+            PlaywrightBrowser[None](cdp_url='http://localhost:9222', cdp_context='default', storage_state=noop)
         with pytest.raises(UserError, match='storage_state'):
             PlaywrightBrowserSession(cdp_url='http://localhost:9222', cdp_context='default', storage_state=lambda: None)
         with pytest.raises(UserError, match='EgressPolicy'):
             PlaywrightBrowser[None](policy='bad')  # pyright: ignore[reportArgumentType]
         with pytest.raises(UserError, match='EgressPolicy'):
             PlaywrightBrowserSession(policy='bad')  # pyright: ignore[reportArgumentType]
-        assert 'storage_state' not in repr(PlaywrightBrowser[None](storage_state=noop))  # pyright: ignore[reportArgumentType]
+        assert 'storage_state' not in repr(PlaywrightBrowser[None](storage_state=noop))
 
         class CallablePolicy(EgressPolicy):
             def __call__(self, *args: object) -> EgressPolicy:
@@ -7460,7 +7464,7 @@ class TestMultiTenantCallables:
             assert t_a is not None and t_a == t_b and 'application-defined network policy' in t_a
         static_text = PlaywrightBrowser[str](allowed_domains=['example.com'], storage_state=noop).get_instructions()(
             ctx_a
-        )  # pyright: ignore[reportArgumentType]
+        )
         assert static_text is not None and 'Allowed domains: example.com' in static_text
 
     async def test_session_freezing_timeouts_reentry_assignable_and_error_span(
