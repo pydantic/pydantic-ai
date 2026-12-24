@@ -1822,7 +1822,9 @@ count and cost. Turns are derived from retained messages and auxiliary usage is
 stored per conversation beside the saved history (so the model's history stays
 unchanged). `/new` resets them, and a cancelled turn's partial responses are
 counted. Compaction drops older foreground responses from retained history while
-recording its own summary and relevance-judgement requests as auxiliary usage.
+recording its own summary, relevance-judgement and in-context record requests as auxiliary usage. An in-context
+record that isn't used (unreadable, or no smaller than the history) is counted in the run's usage limits but not in
+`/usage`, `/cost` or the footer.
 Conversations named by an earlier Pax version have no `naming` cost breakdown;
 `/usage` still notes their recorded naming tokens. These are not lifetime
 spending totals or a billing ledger.
@@ -3381,7 +3383,7 @@ It uses harness's `FallbackCompaction` with
 `SummarizingCompaction` first and `SlidingWindowCompaction` as the fallback
 (the `reset` strategy works differently: [below](#resetting-the-conversation)).
 It protects the most recent 50,000 tokens (`protected_tokens`) from summarising and
-truncation, counted as the provider reported them, thinking included. `coder`'s own tool-result clearing is separate: above 70% of the window it
+truncation (native and in-context compaction keep only the turn being answered), counted as the provider reported them, thinking included. `coder`'s own tool-result clearing is separate: above 70% of the window it
 empties tool results older than its last three tool calls once that frees at least a quarter of the
 history, or the history passes 90% of the window. If there's too little to clear, `coder` waits.
 It doesn't trigger a summary before the threshold you set with `/auto-compact`.
@@ -3397,6 +3399,28 @@ compacts the history in one request sent with the conversation's own settings, t
 the prompt cache, and replaces it with an opaque compaction, keeping only the turn being answered rather than
 `protected_tokens`. Anywhere else, on a provider error, with `/compact` and a focus, or
 with `native` set to `false`, the chain above runs instead.
+
+#### In-context compaction
+
+With `in_context` set to `true`, automatic compaction asks the model running the conversation for the summary
+itself, after native and relevance compaction, with harness [`InContextCompaction`](../../../docs/harness/compaction.md#incontextcompaction-the-conversations-model-compacts-in-place): the request is the conversation's
+own history and settings plus one message asking for a record, so on a warm prompt cache only that message and the
+record are new tokens. The record replaces the older messages as a summary with verbatim quotes, keeping only the
+turn being answered: `protected_tokens` doesn't apply to it, since the request has to be the conversation's own
+cached history. It's cheaper only while the cache is warm, and it ignores `summarization_model`, so it still runs
+when a `claude-agent:` `summarization_model` couldn't be built. The cost of a record it uses is recorded as `compaction` usage. Automatic
+compaction then tries, in order, until one compacts:
+
+1. native compaction, while `native` is on and the model compacts on demand;
+2. relevance compaction, while `run.decision_model` names a model ([A decision model](#a-decision-model)); it writes its
+   summaries with `summarization_model`, and once it compacts, the in-context record doesn't run;
+3. the in-context record;
+4. the summary, written by `summarization_model` or the model in use;
+5. the sliding window, which drops the oldest messages.
+
+A failed record request, a record that can't be read, or a record no smaller than the history moves on to the
+summary. `/compact` skips the in-context record, so a focus it is given reaches the summary. `in_context` applies
+only to the `summarization` strategy: the settings menu says so under the others.
 
 The chain runs automatically before requests above `threshold` (85% of the context
 window by default). While automatic compaction runs, the status row shows `compacting` and both the
@@ -3465,11 +3489,12 @@ You can also redeclare the plugin with your own settings;
 | `strategy` | `"summarization"` | `"sliding_window"` (saved as `"truncation"`, its old name, which older builds read) skips the summary and only drops older messages; `"reset"` clears the conversation and points the model at a work log of its earlier tool calls ([below](#resetting-the-conversation)) |
 | `threshold` | `0.85` | fraction of the window above which the fallback chain runs |
 | `threshold_tokens` | unset | tokens above which the fallback chain runs, in place of `threshold` |
-| `protected_tokens` | `50000` | tokens of the most recent messages never compacted; `reset` keeps the last two messages instead |
+| `protected_tokens` | `50000` | tokens of the most recent messages never compacted; `reset` keeps the last two messages instead, and native and in-context compaction keep the turn being answered |
 | `context_window` | unset | overrides the catalog when it is wrong or silent for your model |
-| `summarization_model` | unset | a cheaper model to write the summary; unset uses the one in use. A `claude-agent:` model is built when the plugin loads: if that fails, Pax warns and compacts with the sliding window alone until the plugin reloads |
+| `summarization_model` | unset | a cheaper model to write the summary; unset uses the one in use. A `claude-agent:` model is built when the plugin loads: if that fails, Pax warns and compacts with the sliding window alone (after the in-context record, with `in_context` on) until the plugin reloads |
 | `search_history` | `false` | give the model a tool that searches what compaction dropped from this conversation ([below](#searching-what-compaction-dropped)) |
 | `native` | `true` | with `summarization`, a model that compacts on demand (OpenAI Responses, Azure OpenAI, Anthropic) compacts the history itself first, into the provider's opaque compaction instead of a visible summary; `/compact` with a focus still summarizes |
+| `in_context` | `false` | with `summarization`, the model running the conversation writes the summary first, as one more request on the conversation's own history, so it reads the prompt cache ([below](#in-context-compaction)); automatic compaction only |
 
 The status row shows compact used/max context tokens, such as `128k/1m`.
 The maximum comes from the request's model or the `context_window` override.

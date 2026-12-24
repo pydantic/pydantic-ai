@@ -1886,7 +1886,10 @@ which every build reads. With `summarization` and `native` on (the default, tagg
 `compaction-native`), core `NativeCompaction` leads the chain, and `/compact` without a focus first runs it
 through `host.conversation.compact_history`, so the provider's compaction request reads the conversation's
 prompt cache; it declines on a model without `supports_compaction_on_demand`, a `FallbackModel`, or a focus,
-and a provider error falls back to the summary. With `search_history` on and saved sessions, it also binds
+and a provider error falls back to the summary. With `summarization` and `in_context` on (off by default, tagged
+`compaction-in-context`), harness `InContextCompaction` comes just before the summary in the automatic chain, so the
+conversation's model writes the record from its own cached request; `/compact` leaves it out, so a focus still
+reaches the summary. With `search_history` on and saved sessions, it also binds
 harness `ConversationSearch(<session step store's search index>, scope='conversation')`, which indexes the
 current conversation's changed runs on each search, so the model can search what compaction dropped from the
 current conversation only; it starts no build of every conversation's index, which only `coder`'s search needs.
