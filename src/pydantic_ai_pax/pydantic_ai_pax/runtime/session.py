@@ -24,7 +24,7 @@ from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path, PurePath
 from time import monotonic
-from typing import TYPE_CHECKING, Generic, Literal, TypeVar, cast
+from typing import TYPE_CHECKING, ClassVar, Generic, Literal, TypeVar, cast
 from uuid import uuid4
 
 from anyio import CancelScope, Lock, get_cancelled_exc_class, move_on_after, to_thread
@@ -49,6 +49,7 @@ from pydantic_ai.capabilities import (
     AgentNode,
     Capability,
     CapabilityOrdering,
+    CapabilityState,
     CombinedCapability,
     DynamicCapability,
     LocalWorkspace,
@@ -57,7 +58,7 @@ from pydantic_ai.capabilities import (
     WindowsWorkspace,
     WrapperCapability,
 )
-from pydantic_ai.exceptions import UserError
+from pydantic_ai.exceptions import FallbackExceptionGroup, ModelAPIError, RetryModelRequest, UserError
 from pydantic_ai.messages import (
     SYNTHESIZED_TOOL_RETURN_METADATA_KEY,
     Authority,
@@ -433,6 +434,62 @@ class ClampOversizedParts(ClampOversizedMessages[DepsT]):
     def get_ordering(self) -> CapabilityOrdering:
         """Outermost, so compaction and every other hook sees the clamped history."""
         return CapabilityOrdering(position='outermost')
+
+
+def _string_too_long(error: Exception) -> bool:
+    """Whether OpenAI, or an OpenAI-compatible provider, rejected a string as over its length limit."""
+    if isinstance(error, FallbackExceptionGroup):
+        return any(_string_too_long(each) for each in error.exceptions)
+    # The `code` of OpenAI's 400 error, as seen from the Responses API in https://github.com/pydantic/pydantic-ai/issues/18312.
+    return isinstance(error, ModelAPIError) and error.provider_error_code == 'string_above_max_length'
+
+
+@dataclass
+class _LoweredLimit:
+    max_part_chars: int | None = None
+
+
+@dataclass
+class RetryOversizedParts(AbstractCapability[DepsT]):
+    """Clamp further, and send again, a request OpenAI rejected for a string over its length limit."""
+
+    _lowered: ClassVar[CapabilityState[_LoweredLimit]] = CapabilityState(_LoweredLimit)
+
+    def get_ordering(self) -> CapabilityOrdering:
+        """Innermost, so it sees the rejection before a `ModelFallback` moves to another model."""
+        return CapabilityOrdering(position='innermost')
+
+    async def prepare_model_request(
+        self, ctx: RunContext[DepsT], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        """Clamp the request to the lowered limit."""
+        if (limit := self._lowered(ctx).max_part_chars) is not None:
+            clamp = ClampOversizedMessages[DepsT](max_part_chars=limit)
+            request_context.messages = await clamp.compact(request_context.messages, ctx)
+        return request_context
+
+    async def after_model_request(
+        self, ctx: RunContext[DepsT], *, request_context: ModelRequestContext, response: ModelResponse
+    ) -> ModelResponse:
+        """Clamp the history too once that worked, so a later turn isn't rejected and a failed retry loses nothing."""
+        if (limit := self._lowered(ctx).max_part_chars) is not None:
+            ctx.messages[:] = await ClampOversizedMessages[DepsT](max_part_chars=limit).compact(ctx.messages, ctx)
+        return response
+
+    async def on_model_request_error(
+        self, ctx: RunContext[DepsT], *, request_context: ModelRequestContext, error: Exception
+    ) -> ModelResponse:
+        """Lower the limit until it clamps something in the request, and send it again, or raise `error`."""
+        lowered = self._lowered(ctx)
+        if _string_too_long(error):
+            for limit in (262_144, 65_536, 16_384):
+                clamp = ClampOversizedMessages[DepsT](max_part_chars=limit)
+                if await clamp.compact(request_context.messages, ctx) != request_context.messages:
+                    lowered.max_part_chars = limit
+                    raise RetryModelRequest() from error
+        # A fallback model starts from the whole history.
+        lowered.max_part_chars = None
+        raise error
 
 
 def _prompt_content(text: str | None, images: Sequence[BinaryContent]) -> str | Sequence[UserContent]:
@@ -2498,7 +2555,7 @@ class Session(Generic[DepsT, OutputT]):
                 run_capabilities.extend(capabilities)
                 # As in `_bind_prompt`: beside a sole group, an append makes core flatten it (#16708).
                 if not _would_flatten_group(run_capabilities):
-                    run_capabilities.append(ClampOversizedParts[DepsT]())
+                    run_capabilities += [ClampOversizedParts[DepsT](), RetryOversizedParts[DepsT]()]
                 result = await self.agent.compact_history(
                     self._messages,
                     focus=focus,
@@ -3397,7 +3454,11 @@ class Session(Generic[DepsT, OutputT]):
         peers = Peers[DepsT](
             self.peer_input, address='session', tools=(), max_received_per_request=None, id='pax_peer_input'
         )
-        capabilities[before_workspace:before_workspace] = [peers, ClampOversizedParts[DepsT]()]
+        capabilities[before_workspace:before_workspace] = [
+            peers,
+            ClampOversizedParts[DepsT](),
+            RetryOversizedParts[DepsT](),
+        ]
         if self.shell_jobs is not None:
             capabilities.append(self.shell_jobs.reports())
         if (calls := self.running_calls()) is not None:
