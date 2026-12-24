@@ -1056,6 +1056,54 @@ Say more.
 
         assert sent == ['parent']
 
+    async def test_automatic_judging_runs_when_a_sibling_reservation_leaves_room(self) -> None:
+        usage = RunUsage()
+        limits = UsageLimits(request_limit=4)
+        sibling_in_flight = anyio.Event()
+        release = anyio.Event()
+
+        async def sibling(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            sibling_in_flight.set()
+            await release.wait()
+            return ModelResponse(parts=[TextPart('done')])
+
+        async def run_sibling() -> None:
+            await Agent(FunctionModel(sibling)).run('hi', usage=usage, usage_limits=limits)
+
+        sent: list[str] = []
+
+        def judge(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            sent.append('judge')
+            return ModelResponse(
+                parts=[ToolCallPart(info.output_tools[0].name, {'needed_verbatim': 0.1, 'still_matters': 0.8})]
+            )
+
+        def parent(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            sent.append('parent')
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(
+            FunctionModel(parent),
+            capabilities=[RelevanceCompaction(FunctionModel(judge), keep_tokens=1)],
+        )
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(run_sibling)
+            try:
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await sibling_in_flight.wait()
+                await agent.run(
+                    'next please',
+                    compact={'reason': 'threshold'},
+                    message_history=_history('KEEP a ', 'GIST b ')[:-1],
+                    usage=usage,
+                    usage_limits=limits,
+                )
+            finally:
+                release.set()
+
+        assert sent == ['judge', 'judge', 'parent']
+
     async def test_judges_a_compaction_without_usage_limits(self) -> None:
         """A handler called with a context of its own, rather than in a run, has no limits to check the judge against."""
         judge = _Judge()

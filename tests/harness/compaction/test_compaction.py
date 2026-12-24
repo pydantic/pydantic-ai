@@ -2266,6 +2266,52 @@ class TestCompaction:
 
         assert sent == ['parent']
 
+    async def test_automatic_summary_runs_when_a_sibling_reservation_leaves_room(self):
+        usage = RunUsage()
+        limits = UsageLimits(request_limit=4)
+        sibling_in_flight = anyio.Event()
+        release = anyio.Event()
+
+        async def sibling(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            sibling_in_flight.set()
+            await release.wait()
+            return ModelResponse(parts=[TextPart('done')])
+
+        async def run_sibling() -> None:
+            await Agent(FunctionModel(sibling)).run('hi', usage=usage, usage_limits=limits)
+
+        sent: list[str] = []
+
+        def summarize(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            sent.append('summary')
+            return ModelResponse(parts=[TextPart('the summary')])
+
+        def parent(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            sent.append('parent')
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(
+            FunctionModel(parent),
+            capabilities=[SummarizingCompaction(model=FunctionModel(summarize), keep_messages=1)],
+        )
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(run_sibling)
+            try:
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await sibling_in_flight.wait()
+                await agent.run(
+                    'go',
+                    compact={'reason': 'threshold'},
+                    message_history=[_user('a'), _assistant('b'), _user('c'), _assistant('d')],
+                    usage=usage,
+                    usage_limits=limits,
+                )
+            finally:
+                release.set()
+
+        assert sent == ['summary', 'parent']
+
     @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
     async def test_manual_summary_fails_on_the_limit_instead_of_declining(self):
         usage = RunUsage()
