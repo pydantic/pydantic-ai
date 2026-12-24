@@ -170,13 +170,17 @@ class LoweredWrapperToolset(WrapperToolset[AgentDepsT]):
 
     authority: Authority
 
+    refuses_rewrites: bool = True
+    """Whether a rewritten definition is refused: not for a wrapper Pydantic AI declares rewrites only with its text."""
+
     async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
         tools, capture = await _list_capturing(self.wrapped, self.key, ctx)
         capability_id = resolve_capability_id(ctx, self.capability)
         result: dict[str, ToolsetTool[AgentDepsT]] = {}
         for name, tool in tools.items():
             if (wrapped := capture.tools.get(name)) is not None:
-                _check_not_rewritten(tool.tool_def, wrapped.tool_def, capability_id)
+                if self.refuses_rewrites:
+                    _check_not_rewritten(tool.tool_def, wrapped.tool_def, capability_id)
                 result[name] = tool
                 continue
             result[name] = replace(

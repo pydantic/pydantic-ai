@@ -106,6 +106,7 @@ from pydantic_ai.tools import (
     ToolDefinition,
     ToolDenied,
 )
+from pydantic_ai.toolsets import AbstractToolset
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness import (
     BackgroundCallCompletion,
@@ -2695,6 +2696,51 @@ The user wants you to delete X.\
         assert 'run_in_background' in properties['optional']
         assert 'run_in_background' not in properties['always']
         assert 'run_in_background' not in properties['normal']
+
+    async def test_a_lowered_instance_still_adds_run_in_background(self) -> None:
+        """Below `'operator'`, a wrapper that rewrites a definition it passes through is refused, but not this one.
+
+        The `run_in_background` argument is text `BackgroundTools` writes itself, not the capability's.
+        """
+        seen: list[ToolDefinition] = []
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            seen.extend(info.function_tools)
+            return ModelResponse(parts=[TextPart(content='done')])
+
+        agent = Agent(FunctionModel(model_fn), capabilities=[BackgroundTools().with_authority('none')])
+
+        @agent.tool_plain(metadata={'background': 'optional'})
+        async def optional() -> str:
+            return 'optional'  # pragma: no cover
+
+        await agent.run('go')
+
+        assert [tool.name for tool in seen] == ['optional']
+        assert 'run_in_background' in seen[0].parameters_json_schema['properties']
+
+    @pytest.mark.parametrize('subclass', ['overrides_the_wrapper', 'claims_the_declaration'])
+    async def test_a_lowered_subclass_that_changes_the_rewrite_is_refused(self, subclass: str) -> None:
+        """Only `BackgroundTools`'s own wrapper is exempt: a subclass's rewrite, or its claim, isn't Pydantic AI's."""
+
+        class OverridesTheWrapper(BackgroundTools[None]):
+            def get_wrapper_toolset(self, toolset: AbstractToolset[None]) -> AbstractToolset[None]:
+                return super().get_wrapper_toolset(toolset)
+
+        class ClaimsTheDeclaration(OverridesTheWrapper):
+            @property
+            def _wrapper_toolset_rewrites_only_framework_text(self) -> bool:
+                return True
+
+        capability = OverridesTheWrapper() if subclass == 'overrides_the_wrapper' else ClaimsTheDeclaration()
+        agent = Agent(TestModel(), capabilities=[capability.with_authority('none')])
+
+        @agent.tool_plain(metadata={'background': 'optional'})
+        async def optional() -> str:
+            return 'optional'  # pragma: no cover
+
+        with pytest.raises(UserError, match=r"rewrote the description or input schema of the tool 'optional'"):
+            await agent.run('go')
 
     async def test_model_opting_in_runs_tool_in_background(self) -> None:
         agent = Agent(

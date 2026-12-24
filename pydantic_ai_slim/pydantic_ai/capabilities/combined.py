@@ -1937,7 +1937,13 @@ def _capability_wrapper_toolset(
         )
     if lowers:
         # The tools it adds carry no more authority than the capability, as those from `get_toolset` don't.
-        result = LoweredWrapperToolset(result, capability=capability, key=marker.key, authority=authority)
+        result = LoweredWrapperToolset(
+            result,
+            capability=capability,
+            key=marker.key,
+            authority=authority,
+            refuses_rewrites=not _framework_wrapper_rewrites_only_framework_text(capability),
+        )
     return result
 
 
@@ -1986,7 +1992,7 @@ def _lowers_its_wrapper_tools(capability: AbstractCapability[Any]) -> bool:
 
 
 _RELOCATING_WRAPPER_MODULES = ('pydantic_ai.', 'pydantic_ai_harness.')
-"""The packages whose declaration that a wrapper only relocates the agent's tools counts for authority."""
+"""The packages whose declarations about what a wrapper does to the agent's tools count for authority."""
 
 
 def _framework_wrapper_only_relocates_tools(capability: AbstractCapability[Any]) -> bool:
@@ -2014,6 +2020,36 @@ def _framework_wrapper_only_relocates_tools(capability: AbstractCapability[Any])
             if child._can_wrap_toolset  # pyright: ignore[reportPrivateUsage]
         )
     return capability._wrapper_toolset_only_relocates_tools  # pyright: ignore[reportPrivateUsage]
+
+
+def _framework_wrapper_rewrites_only_framework_text(capability: AbstractCapability[Any]) -> bool:
+    """Whether `capability`'s wrapper toolset rewrites the definitions it passes through only with Pydantic AI's text.
+
+    By Pydantic AI's own declaration, as for `_framework_wrapper_only_relocates_tools`, down through the wrappers and
+    containers that delegate their wrapper toolset to what they hold.
+    """
+    capability_type = type(capability)
+    if (
+        isinstance(capability, WrapperCapability)
+        and capability_type.get_wrapper_toolset is WrapperCapability.get_wrapper_toolset
+    ):
+        return _framework_wrapper_rewrites_only_framework_text(capability.wrapped)
+    if (
+        isinstance(capability, CombinedCapability)
+        and capability_type.get_wrapper_toolset is CombinedCapability.get_wrapper_toolset
+    ):
+        return all(
+            _framework_wrapper_rewrites_only_framework_text(child)
+            for child in capability._dispatch  # pyright: ignore[reportPrivateUsage]
+            if child._can_wrap_toolset  # pyright: ignore[reportPrivateUsage]
+        )
+    declared = getattr(capability_type, '_wrapper_toolset_rewrites_only_framework_text', None)
+    return (
+        isinstance(declared, property)
+        and declared.fget is not None
+        and declared.fget.__module__.startswith(_RELOCATING_WRAPPER_MODULES)
+        and capability._wrapper_toolset_rewrites_only_framework_text  # pyright: ignore[reportPrivateUsage]
+    )
 
 
 def _wraps_toolset_while_deferred(capability: AbstractCapability[Any]) -> bool:

@@ -847,6 +847,18 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         return False
 
     @property
+    def _wrapper_toolset_rewrites_only_framework_text(self) -> bool:
+        """Whether `get_wrapper_toolset` changes the definitions it passes through only with text Pydantic AI writes.
+
+        `BackgroundTools` does: it adds its `run_in_background` argument to the schemas of the tools it passes
+        through. Below `'operator'`, a wrapper that rewrites a definition it passes through is refused, unless Pydantic
+        AI's own packages declare this for it, since that text isn't the capability's.
+
+        Private: a core contract with the harness capabilities that declare it.
+        """
+        return False
+
+    @property
     def _moves_tools_behind_its_own(self) -> bool:
         """Whether `get_wrapper_toolset` moves the agent's tools behind tools it adds, which stay callable through them.
 
