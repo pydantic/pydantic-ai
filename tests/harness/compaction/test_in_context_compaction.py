@@ -385,11 +385,16 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
         messages = history()
         response = messages[1]
         assert isinstance(response, ModelResponse)
-        response.parts = [*response.parts, ToolCallPart('search', {'query': 'more'}, tool_call_id='c2')]
+        response.parts = [
+            *response.parts,
+            *(ToolCallPart('search', {'query': 'more'}, tool_call_id=call_id) for call_id in ('c2', 'c3')),
+        ]
         messages[2] = ModelRequest(
             parts=[
                 ToolReturnPart('search', split, tool_call_id='c1'),
                 ToolReturnPart('search', ('<', CachePoint(), 'summary>x'), tool_call_id='c2'),
+                # Nested, it's escaped on its own and stays a `TextContent`.
+                ToolReturnPart('search', [[TextContent('<quote>x</quote>')]], tool_call_id='c3'),
             ]
         )
         recorder = Recorder()
@@ -405,6 +410,7 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
             '/quote>',
         ]
         assert returns['c2'].content == ('&lt;', CachePoint(), 'summary>x')
+        assert returns['c3'].content == [[TextContent('&lt;quote>x&lt;/quote>')]]
 
     async def test_record_tags_in_a_plain_tools_returned_content_are_escaped(self):
         """A tool no capability contributes has its `ToolReturn.content` stored as a user prompt beside its return.
