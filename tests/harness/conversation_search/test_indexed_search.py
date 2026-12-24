@@ -6,10 +6,9 @@ Not VCR tests: the behavior is how the tool calls a source and renders what it r
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Sequence
+from collections.abc import Awaitable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta, timezone
-from typing import Any
 
 import pytest
 from inline_snapshot import snapshot
@@ -19,6 +18,7 @@ from pydantic_ai.conversation import Conversation
 from pydantic_ai.conversation_store import InMemoryConversationStore
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
+    CompactionPart,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -419,7 +419,7 @@ class TestSourceResolverAndSince:
         async def async_resolver(ctx: RunContext[None]) -> _DatedSource:
             return source
 
-        def sync_returning_coro(ctx: RunContext[None]) -> Any:
+        def sync_returning_coro(ctx: RunContext[None]) -> Awaitable[_DatedSource]:
             return async_resolver(ctx)
 
         ans_async = await _search(ConversationSearch[None](async_resolver, scope='all'), {'query': 'hello'})
@@ -484,7 +484,7 @@ class TestSourceResolverAndSince:
 
         # Source with **kwargs only does NOT advertise `since` (must declare `since` explicitly)
         class _KwargsOnlySource:
-            async def search(self, query: str, **kwargs: Any) -> Sequence[HistoryMatch]:
+            async def search(self, query: str, **kwargs: object) -> Sequence[HistoryMatch]:
                 return []  # pragma: no cover
 
         model = TestModel(call_tools=[])
@@ -524,16 +524,14 @@ class TestSourceResolverAndSince:
 
         import anyio
 
-        from pydantic_ai_harness.conversation_search import _toolset
-
-        monkeypatch.setattr(_toolset, 'SEARCH_DEADLINE_SECONDS', 0.01)
+        monkeypatch.setattr('pydantic_ai_harness.conversation_search._toolset.SEARCH_DEADLINE_SECONDS', 0)
 
         async def slow_resolver(ctx: RunContext[None]) -> _DatedSource:
-            await anyio.Event().wait()
+            await anyio.lowlevel.checkpoint()
             return _DatedSource()  # pragma: no cover
 
-        ans = await _search(ConversationSearch[None](slow_resolver, scope='all'), {'query': 'q'})
-        assert 'The history search did not answer in time.' in ans
+        result = await _search(ConversationSearch[None](slow_resolver, scope='all'), {'query': 'q'})
+        assert 'The history search did not answer in time.' in result
 
         # Blocking sync resolver also respects the deadline via abandon_threads_on_cancel
         from tests._timeouts import READINESS_WAIT_TIMEOUT
@@ -545,8 +543,8 @@ class TestSourceResolverAndSince:
                 release.wait(timeout=READINESS_WAIT_TIMEOUT)
                 return _DatedSource()
 
-            sync_ans = await _search(ConversationSearch[None](blocking_resolver, scope='all'), {'query': 'q'})
-            assert 'The history search did not answer in time.' in sync_ans
+            sync_result = await _search(ConversationSearch[None](blocking_resolver, scope='all'), {'query': 'q'})
+            assert 'The history search did not answer in time.' in sync_result
         finally:
             release.set()
 
@@ -556,6 +554,7 @@ class TestSourceResolverAndSince:
         t_mid = datetime(2026, 12, 16, 12, 0, tzinfo=UTC)
         t_new = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
         t_latest = datetime(2026, 12, 22, 12, 0, tzinfo=UTC)
+        overflow_ts = datetime(1, 1, 1, 0, 0, tzinfo=timezone(timedelta(hours=1)))
         await store.register_run(RunRecord(run_id='r-old', conversation_id='chat-1', started_at=t_old))
         await store.save_snapshot(
             ContinuableSnapshot(
@@ -569,6 +568,8 @@ class TestSourceResolverAndSince:
                     ModelRequest(
                         parts=[ToolReturnPart(tool_name='t', content='fallback', tool_call_id='c1', timestamp=t_old)]
                     ),
+                    ModelRequest(parts=[CompactionPart(content='unparsed summary')]),
+                    ModelRequest(parts=[UserPromptPart('overflow boundary')], timestamp=overflow_ts),
                 ],
             )
         )
@@ -596,13 +597,71 @@ class TestSourceResolverAndSince:
         assert listed.index('mid gap') < listed.index('booked for Tuesday')
         assert listed.count('new dental visit') == 1  # clipped so no message repeats across adjacent windows
         assert 'old note' not in listed
+        assert 'overflow boundary' not in listed
 
-        # max_matches=1 + max_scanned_messages=1 still keeps t_latest ahead of later-stored t_new
-        capped = ConversationSearch[None](
-            SnapshotHistorySource(store), scope='conversation', context_lines=0, max_matches=1, max_scanned_messages=1
+        # Per-message timestamp cap across overlapping runs: run A [10:00, 13:00] + run B [12:00] with limit=2 keeps 13:00 and 12:00
+        overlap_store = InMemoryStepStore()
+        t_10 = datetime(2026, 12, 20, 10, 0, tzinfo=UTC)
+        t_12 = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+        t_13 = datetime(2026, 12, 20, 13, 0, tzinfo=UTC)
+        await overlap_store.register_run(RunRecord(run_id='run-a', conversation_id='chat-1', started_at=t_10))
+        await overlap_store.save_snapshot(
+            ContinuableSnapshot(
+                run_id='run-a',
+                step_index=0,
+                state='complete',
+                messages=[
+                    ModelRequest(parts=[UserPromptPart('a-early-10', timestamp=t_10)], timestamp=t_10),
+                    ModelRequest(parts=[UserPromptPart('a-late-13', timestamp=t_13)], timestamp=t_13),
+                    ModelRequest(parts=[UserPromptPart('a-tail-10', timestamp=t_10)], timestamp=t_10),
+                ],
+            )
         )
-        with pytest.warns(UserWarning, match='max_scanned_messages=1'):
-            assert 'mid gap' in await _search(capped, {'query': '', 'since': '2026-12-15'})
+        await overlap_store.register_run(RunRecord(run_id='run-b', conversation_id='chat-1', started_at=t_12))
+        await overlap_store.save_snapshot(
+            ContinuableSnapshot(
+                run_id='run-b',
+                step_index=0,
+                state='complete',
+                messages=[ModelRequest(parts=[UserPromptPart('b-mid-12', timestamp=t_12)], timestamp=t_12)],
+            )
+        )
+        capped = ConversationSearch[None](
+            SnapshotHistorySource(overlap_store),
+            scope='conversation',
+            context_lines=0,
+            max_matches=5,
+            max_scanned_messages=2,
+        )
+        with pytest.warns(UserWarning, match='max_scanned_messages=2'):
+            overlap_listed = await _search(capped, {'query': '', 'since': '2026-12-20'})
+        assert 'a-late-13' in overlap_listed
+        assert 'b-mid-12' in overlap_listed
+        assert 'a-early-10' not in overlap_listed
+        assert 'a-tail-10' not in overlap_listed
+
+        # Out-of-order timestamps inside one run exercise start-clipping through the public API
+        clip_store = InMemoryStepStore()
+        await clip_store.register_run(RunRecord(run_id='run-clip', conversation_id='chat-1', started_at=t_mid))
+        await clip_store.save_snapshot(
+            ContinuableSnapshot(
+                run_id='run-clip',
+                step_index=0,
+                state='complete',
+                messages=[
+                    ModelRequest(parts=[UserPromptPart('m0-latest', timestamp=t_latest)], timestamp=t_latest),
+                    ModelRequest(parts=[UserPromptPart('m1-mid', timestamp=t_mid)], timestamp=t_mid),
+                    ModelRequest(parts=[UserPromptPart('m2-new', timestamp=t_new)], timestamp=t_new),
+                    ModelRequest(parts=[UserPromptPart('m3-mid', timestamp=t_mid)], timestamp=t_mid),
+                ],
+            )
+        )
+        clip_cap = ConversationSearch[None](
+            SnapshotHistorySource(clip_store), scope='conversation', context_lines=1, max_matches=3
+        )
+        clip_listed = await _search(clip_cap, {'query': '', 'since': '2026-12-15'})
+        assert clip_listed.count('m1-mid') == 1
+        assert clip_listed.index('m0-latest') < clip_listed.index('m2-new')
 
         # Keyword + since
         kw = await _search(cap, {'query': 'dental', 'since': '2026-12-15'})
@@ -617,39 +676,3 @@ class TestSourceResolverAndSince:
         # max_matches=0 with recency listing
         zero_cap = ConversationSearch[None](SnapshotHistorySource(store), scope='conversation', max_matches=0)
         assert (await _search(zero_cap, {'query': '', 'since': '2026-12-15'})).startswith('No matches since 2026-12-15')
-
-        # Timestamp fallback on a ModelRequest with a non-timestamped part + recent_windows without section.timestamps
-        from pydantic_ai.messages import CompactionPart
-        from pydantic_ai_harness.conversation_search._toolset import Section, message_timestamp, recent_windows
-
-        assert message_timestamp(ModelRequest(parts=[CompactionPart(content='summary')])) is None
-        assert message_timestamp(ModelRequest(parts=[]), fallback=t_new) == t_new
-        overflow_ts = datetime(1, 1, 1, 0, 0, tzinfo=timezone(timedelta(hours=1)))
-        assert message_timestamp(ModelRequest(parts=[], timestamp=overflow_ts)) is None
-        raw_sec = Section(
-            label='c',
-            messages=[
-                ModelRequest(parts=[UserPromptPart('a', timestamp=t_mid)], timestamp=t_mid),
-                ModelRequest(parts=[UserPromptPart('b', timestamp=t_new)], timestamp=t_new),
-                ModelRequest(parts=[UserPromptPart('c', timestamp=t_mid)], timestamp=t_mid),
-            ],
-            index_lines=['a', 'b', 'c'],
-            first_index=0,
-        )
-        # Window around b (index 1) with context_lines=0 then around c (index 2) with context_lines=1 exercises start-clipping
-        w_b_first = recent_windows([raw_sec], limit=3, context_lines=1)
-        assert [list(w) for _, w, _ in w_b_first] == [[0, 1, 2]]
-        # Now with 4 messages where index 0 is newest and index 2 is second newest -> start gets clipped when expanding left
-        raw_sec2 = Section(
-            label='c',
-            messages=[
-                ModelRequest(parts=[UserPromptPart('m0', timestamp=t_latest)], timestamp=t_latest),
-                ModelRequest(parts=[UserPromptPart('m1', timestamp=t_old)], timestamp=t_old),
-                ModelRequest(parts=[UserPromptPart('m2', timestamp=t_new)], timestamp=t_new),
-                ModelRequest(parts=[UserPromptPart('m3', timestamp=t_old)], timestamp=t_old),
-            ],
-            index_lines=['m0', 'm1', 'm2', 'm3'],
-            first_index=0,
-        )
-        w2 = recent_windows([raw_sec2], limit=3, context_lines=1)
-        assert [list(w) for _, w, _ in w2] == [[0, 1], [2, 3]]

@@ -272,16 +272,27 @@ async def test_store_source_since_and_empty_query_listing() -> None:
             ModelResponse(parts=[TextPart('new reply')], timestamp=t_new),
         ],
     )
-    await _save(store, 'all-old', [ModelRequest(parts=[UserPromptPart('ancient', timestamp=t_old)], timestamp=t_old)])
-    source = ConversationStoreHistorySource(store, conversation_scope=None, max_scanned_messages=2)
-
-    # Naive `since` is normalized to UTC, and slice order within a conversation is preserved (keeps new, not mid)
-    found = await source.search(
-        'zebra', conversation_id=None, run_id=None, limit=10, context_lines=0, since=datetime(2026, 12, 15)
+    await _save(
+        store, 'all-old', [ModelRequest(parts=[UserPromptPart('ancient zebra', timestamp=t_old)], timestamp=t_old)]
     )
-    assert _texts(found) == [('chat', 2, ['new zebra'])]
 
-    listed = await source.search(
-        '', conversation_id=None, run_id=None, limit=1, context_lines=0, since=datetime(2026, 12, 15, tzinfo=UTC)
+    # Full scan (no truncation): naive `since` is normalized to UTC and actually filters out pre-cutoff messages & runs
+    full_source = ConversationStoreHistorySource(store, conversation_scope=None)
+    filtered = await full_source.search(
+        'zebra', conversation_id=None, run_id=None, limit=10, context_lines=0, since=datetime(2026, 12, 19)
     )
-    assert _texts(listed) == [('chat', 3, ['new reply'])]
+    assert _texts(filtered) == [('chat', 2, ['new zebra'])]
+    assert (filtered.searched_messages, filtered.total_messages) == (2, 2)
+
+    listed_all = await full_source.search(
+        '', conversation_id=None, run_id=None, limit=10, context_lines=0, since=datetime(2026, 12, 19, tzinfo=UTC)
+    )
+    assert _texts(listed_all) == [('chat', 3, ['new reply']), ('chat', 2, ['new zebra'])]
+
+    # Bounded scan: with 3 post-cutoff messages split across two slices, cap=2 retains the two Dec 20 messages
+    bounded_source = ConversationStoreHistorySource(store, conversation_scope=None, max_scanned_messages=2)
+    bounded = await bounded_source.search(
+        'zebra', conversation_id=None, run_id=None, limit=10, context_lines=0, since=datetime(2026, 12, 15, tzinfo=UTC)
+    )
+    assert _texts(bounded) == [('chat', 2, ['new zebra'])]
+    assert (bounded.searched_messages, bounded.total_messages) == (2, 3)

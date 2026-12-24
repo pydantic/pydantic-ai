@@ -409,8 +409,8 @@ def _recency_candidates(sections: list[Section]) -> list[tuple[datetime, int, in
     epoch = datetime.min.replace(tzinfo=UTC)
     candidates: list[tuple[datetime, int, int]] = []
     for section_index, section in enumerate(sections):
-        for line_index, message in enumerate(section.messages):
-            ts = section.timestamps[line_index] if section.timestamps is not None else message_timestamp(message)
+        assert section.timestamps is not None
+        for line_index, ts in enumerate(section.timestamps):
             candidates.append((ts or epoch, section_index, line_index))
     candidates.sort(reverse=True)
     return candidates
@@ -551,13 +551,7 @@ class Section:
     timestamps: list[datetime | None] | None = None
 
 
-def newest_sections(
-    loaded: list[tuple[str, list[ModelMessage], int]],
-    limit: int,
-    *,
-    fallbacks: Sequence[datetime | None] | None = None,
-    include_timestamps: bool = False,
-) -> tuple[list[Section], int]:
+def newest_sections(loaded: list[tuple[str, list[ModelMessage], int]], limit: int) -> tuple[list[Section], int]:
     """Sections holding the newest `limit` of the `(label, messages, first_index)` runs, and the total message count.
 
     Runs arrive oldest first, so this walks them backwards and cuts the oldest run that crosses
@@ -565,25 +559,96 @@ def newest_sections(
     """
     total = sum(len(messages) for _, messages, _ in loaded)
     sections: list[Section] = []
-    for index in range(len(loaded) - 1, -1, -1):
-        label, messages, first_index = loaded[index]
+    for label, messages, first_index in reversed(loaded):
         if limit == 0:
             break
         skipped = max(0, len(messages) - limit)
         kept = messages[skipped:]
         limit -= len(kept)
-        fallback = fallbacks[index] if fallbacks is not None else None
-        timestamps = [message_timestamp(message, fallback=fallback) for message in kept] if include_timestamps else None
         sections.append(
             Section(
                 label=label,
                 messages=kept,
                 index_lines=[format_message(message) for message in kept],
                 first_index=first_index + skipped,
-                timestamps=timestamps,
             )
         )
     sections.reverse()
+    return sections, total
+
+
+def _make_dated_section(
+    label: str, messages: list[ModelMessage], first_index: int, timestamps: list[datetime | None]
+) -> Section:
+    return Section(
+        label=label,
+        messages=messages,
+        index_lines=[format_message(message) for message in messages],
+        first_index=first_index,
+        timestamps=timestamps,
+    )
+
+
+def _contiguous_sections(
+    label: str,
+    messages: list[ModelMessage],
+    first_index: int,
+    timestamps: list[datetime | None],
+    kept_offsets: set[int],
+) -> list[Section]:
+    sections: list[Section] = []
+    run_msgs: list[ModelMessage] = []
+    run_ts: list[datetime | None] = []
+    start = first_index
+    for offset, (message, ts) in enumerate(zip(messages, timestamps, strict=True)):
+        if offset in kept_offsets:
+            if not run_msgs:
+                start = first_index + offset
+            run_msgs.append(message)
+            run_ts.append(ts)
+        elif run_msgs:
+            sections.append(_make_dated_section(label, run_msgs, start, run_ts))
+            run_msgs, run_ts = [], []
+    if run_msgs:
+        sections.append(_make_dated_section(label, run_msgs, start, run_ts))
+    return sections
+
+
+def newest_dated_sections(
+    loaded: list[tuple[str, list[ModelMessage], int]],
+    limit: int,
+    *,
+    fallbacks: Sequence[datetime | None] | None = None,
+) -> tuple[list[Section], int]:
+    """Sections holding the `limit` newest messages by timestamp across `loaded`, preserving contiguous slices."""
+    epoch = datetime.min.replace(tzinfo=UTC)
+    per_entry_ts: list[list[datetime | None]] = [
+        [
+            message_timestamp(message, fallback=fallbacks[entry_idx] if fallbacks is not None else None)
+            for message in messages
+        ]
+        for entry_idx, (_, messages, _) in enumerate(loaded)
+    ]
+    ranked = [
+        (per_entry_ts[entry_idx][offset] or epoch, entry_idx, offset)
+        for entry_idx, (_, messages, _) in enumerate(loaded)
+        for offset in range(len(messages))
+    ]
+    total = len(ranked)
+    if total <= limit:
+        sections = [
+            _make_dated_section(label, messages, first_index, per_entry_ts[entry_idx])
+            for entry_idx, (label, messages, first_index) in enumerate(loaded)
+        ]
+        return sections, total
+    ranked.sort(reverse=True)
+    kept_by_entry: dict[int, set[int]] = {}
+    for _, entry_idx, offset in ranked[:limit]:
+        kept_by_entry.setdefault(entry_idx, set()).add(offset)
+    sections: list[Section] = []
+    for entry_idx, (label, messages, first_index) in enumerate(loaded):
+        if (kept_offsets := kept_by_entry.get(entry_idx)) is not None:
+            sections.extend(_contiguous_sections(label, messages, first_index, per_entry_ts[entry_idx], kept_offsets))
     return sections, total
 
 
@@ -771,31 +836,27 @@ def _empty_corpus_message(*, conversation_id: str | None, query: str, since: str
     )
 
 
-def _slice_max_timestamp(messages: list[ModelMessage], fallback: datetime | None) -> datetime:
-    epoch = datetime.min.replace(tzinfo=UTC)
-    return max((message_timestamp(message, fallback=fallback) or epoch for message in messages), default=epoch)
-
-
 def _slice_runs(
     searched: Sequence[RunRecord],
     added: dict[str, list[ModelMessage]],
     inherited: dict[str, int],
     since: datetime | None,
 ) -> tuple[list[tuple[str, list[ModelMessage], int]], list[datetime | None]]:
-    items: list[tuple[tuple[str, list[ModelMessage], int], datetime | None]] = []
+    loaded: list[tuple[str, list[ModelMessage], int]] = []
+    fallbacks: list[datetime | None] = []
     for run in searched:
         messages = added[run.run_id]
         if not messages:
             continue
         label = _section_label(run.run_id, run.conversation_id)
         if since is None:
-            items.append(((label, messages, inherited[run.run_id]), run.started_at))
+            loaded.append((label, messages, inherited[run.run_id]))
+            fallbacks.append(run.started_at)
         else:
             for kept, start in filter_messages_since(messages, inherited[run.run_id], since, fallback=run.started_at):
-                items.append(((label, kept, start), run.started_at))
-    if since is not None:
-        items.sort(key=lambda item: _slice_max_timestamp(item[0][1], item[1]))
-    return [entry for entry, _ in items], [fb for _, fb in items]
+                loaded.append((label, kept, start))
+                fallbacks.append(run.started_at)
+    return loaded, fallbacks
 
 
 class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
@@ -1139,6 +1200,6 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
             added[run.run_id] = messages[inherited[run.run_id] :]
         added = await without_rewritten_state(source, runs, added)
         loaded, fallbacks = _slice_runs(searched, added, inherited, since)
-        return newest_sections(
-            loaded, self._max_scanned_messages, fallbacks=fallbacks, include_timestamps=since is not None
-        )
+        if since is None:
+            return newest_sections(loaded, self._max_scanned_messages)
+        return newest_dated_sections(loaded, self._max_scanned_messages, fallbacks=fallbacks)

@@ -23,6 +23,7 @@ from pydantic_ai_harness.conversation_search._toolset import (
     DEFAULT_BM25_K1,
     DEFAULT_MAX_SCANNED_MESSAGES,
     filter_messages_since,
+    newest_dated_sections,
     newest_sections,
     normalize_utc,
     rank_windows,
@@ -134,9 +135,10 @@ class ConversationStoreHistorySource:
     def _rank(
         self, query: str, loaded: _Loaded, limit: int, context_lines: int, since: datetime | None = None
     ) -> HistoryMatches:
-        sections, total_messages = newest_sections(
-            loaded, self._max_scanned_messages, include_timestamps=since is not None
-        )
+        if since is None:
+            sections, total_messages = newest_sections(loaded, self._max_scanned_messages)
+        else:
+            sections, total_messages = newest_dated_sections(loaded, self._max_scanned_messages)
         if not query.strip() and since is not None:
             recent = recent_windows(sections, limit=limit, context_lines=context_lines)
             return HistoryMatches(
