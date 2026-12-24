@@ -3,6 +3,7 @@ from __future__ import annotations as _annotations
 import asyncio
 import dataclasses
 import inspect
+import itertools
 import time
 import warnings
 import weakref
@@ -2304,7 +2305,8 @@ class UserPromptNode(AgentNode[DepsT, NodeRunEndT]):
         answering it would record a response after the paused calls, so their results could never be given. It
         raises before anything is recorded, as for a history that ends on the paused response.
         """
-        messages = _clean_message_history(stored, keep_client_loads_apart=True)
+        resends_tail = self.deferred_tool_results is None and self.user_prompt is None
+        messages = _history_to_start(stored, resends_tail=resends_tail)
         if self.deferred_tool_results is not None:
             return messages, None
         answered = _answered_at_pause(messages)
@@ -2594,6 +2596,24 @@ def final_tool_results_request(
     return request
 
 
+def _history_to_start(stored: list[_messages.ModelMessage], *, resends_tail: bool) -> list[_messages.ModelMessage]:
+    """The cleaned history a run starts on; when it `resends_tail`, a merged trailing request keeps its run's id.
+
+    A run resumed without a prompt or tool results sends the trailing request again, and fills in its own `run_id` if
+    the request has none. The cleanup leaves it unset when it merges several requests, so the reveals in them would
+    count as this run's rather than those of the earlier run that recorded them (#20061). Only that request keeps the
+    id: the rest is cleaned as before. A trail whose requests don't all carry the same id keeps none.
+    """
+    messages = _clean_message_history(stored, keep_client_loads_apart=True)
+    tail = messages[-1] if messages else None
+    if resends_tail and isinstance(tail, _messages.ModelRequest) and tail.run_id is None:
+        trailing = itertools.takewhile(lambda message: isinstance(message, _messages.ModelRequest), reversed(stored))
+        run_ids = {message.run_id for message in trailing}
+        if len(run_ids) == 1 and (run_id := run_ids.pop()) is not None:
+            messages[-1] = replace(tail, run_id=run_id)
+    return messages
+
+
 def _resumed_request(request: _messages.ModelRequest) -> _messages.ModelRequest:
     """The request a run resuming from `request` without a new prompt sends, before its instructions are added."""
     return _messages.ModelRequest(
@@ -2634,7 +2654,8 @@ def first_step_selection_messages(
     parts on a fresh run and its instructions. It shares `UserPromptNode`'s history cleanup and
     prompt extraction so the two can't drift.
     """
-    messages = _clean_message_history(list(message_history or []), keep_client_loads_apart=True)
+    resends_tail = not has_deferred_tool_results and user_prompt is None
+    messages = _history_to_start(list(message_history or []), resends_tail=resends_tail)
     if has_deferred_tool_results:
         # The first request holds the results of tools that run with the selected model.
         return messages, user_prompt
