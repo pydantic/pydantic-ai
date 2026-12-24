@@ -938,9 +938,13 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
                 continue
             # `ctx.messages` is the history the run started from. Until the run's first node replaces it, the run keeps
             # it, and what the hook appends there stays, whether it recovers or raises. Once replaced, nothing
-            # appended there is stored, so nothing is held, as after `wrap_run`'s handler returns.
-            kept = cap_ctx.messages is _kept_run_history.get()
-            history = _RunHistory.held_by(cap_ctx, _held_to_ceiling(cap_ctx, 'on_run_error')) if kept else None
+            # appended there is stored, but the history the run keeps shares the messages it holds, so a part changed
+            # in place in one of those is held, as after `wrap_run`'s handler returns. A realtime session that opened
+            # keeps a history of its own, so nothing is held there.
+            kept = _kept_run_history.get()
+            history = None if kept is None else _RunHistory.held_by(cap_ctx, _held_to_ceiling(cap_ctx, 'on_run_error'))
+            if history is not None:
+                history.replaced = cap_ctx.messages is not kept
             try:
                 recovered = await capability.on_run_error(cap_ctx, error=error)
             except BaseException as new_error:
@@ -2203,8 +2207,9 @@ class _RunHistory:
     # The capability that runs the hook, and its ceiling.
     held: tuple[str, Authority]
     # Set once `ctx.messages` is the history the run started from, which the run has replaced: after `wrap_run`'s
-    # handler returns, and in `after_run`. A message appended there isn't stored, so it isn't held, but the stored
-    # history still holds the messages the hook received there, so a part changed in place in one of those is.
+    # handler returns, in `after_run`, and in `on_run_error` once the run's first node ran. A message appended there
+    # isn't stored, so it isn't held, but the stored history still holds the messages the hook received there, so a
+    # part changed in place in one of those is.
     replaced: bool = False
 
     @classmethod
