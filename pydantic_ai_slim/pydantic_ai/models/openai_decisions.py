@@ -172,7 +172,12 @@ class OpenAIDecisionsModel(DecisionModel[AsyncOpenAI]):
     supports_image_input: ClassVar[bool] = True
 
     native_instructions: ClassVar[bool] = True
-    """The agent's instructions go once, as a leading `developer` message, rather than in every question."""
+    """The agent's instructions go once, as a leading `developer` message, rather than in every question.
+
+    The endpoint takes a `developer` input message and caches it as a prefix: in the live cold/warm runs on
+    https://github.com/pydantic/pydantic-ai/issues/13428, the leading `developer` block was read from cache on every
+    warm call with default settings.
+    """
 
     max_images: ClassVar[int | None] = 128
     """The API accepts at most 128 image parts across all input messages; a 129th returns HTTP 400.
