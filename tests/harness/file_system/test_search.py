@@ -772,7 +772,8 @@ async def test_an_incomplete_list_of_files_over_the_size_limit_says_so(
     (bin_dir / 'rg').symlink_to(rg)
     no_find = LocalWorkspaceBackend(root, env={'PATH': str(bin_dir)})
     result = await tools.search_files('needle', workspace=no_find)
-    assert result == '[files skipped (too large or unreadable) could not be listed]'
+    # Nothing is known to be skipped, so the search still says it found nothing, then that the list is missing.
+    assert result == 'No matches found.\n[files over 50 bytes may have been skipped and could not be listed]'
 
 
 async def test_posix_search_checks_the_size_of_the_file_a_symlink_points_to(

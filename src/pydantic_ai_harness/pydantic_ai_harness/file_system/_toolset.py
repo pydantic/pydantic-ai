@@ -461,13 +461,22 @@ def _skipped_note(skipped: list[str], *, incomplete: bool = False) -> str:
 
     `incomplete` marks a list that may leave out some of the files skipped.
     """
-    if not skipped:
-        return '[files skipped (too large or unreadable) could not be listed]'
     shown = [*skipped[:10], *(['...'] if len(skipped) > 10 or incomplete else [])]
     return (
         f'[{len(skipped)} files skipped (too large or unreadable): {", ".join(shown)}'
         f'{" (list incomplete)" if incomplete else ""}]'
     )
+
+
+def _search_limit() -> str:
+    """`_MAX_SEARCH_FILE_BYTES` as a note states it."""
+    mib = _MAX_SEARCH_FILE_BYTES / (1 << 20)
+    return f'{mib:g} MiB' if mib >= 1 else f'{_MAX_SEARCH_FILE_BYTES} bytes'
+
+
+def _unlisted_note() -> str:
+    """The caveat for a search whose files over the size limit could not be listed, so may have been skipped."""
+    return f'[files over {_search_limit()} may have been skipped and could not be listed]'
 
 
 def _over_search_limit(entry: FileEntry) -> bool:
@@ -1916,8 +1925,7 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
             return [], []
         if scope.workspace.platform == 'windows':
             # Without a shell, the files' sizes cannot be checked in the workspace, so the files are not named.
-            limit = f'{_MAX_SEARCH_FILE_BYTES / (1 << 20):g} MiB'
-            return [], [f"[files over {limit} aren't searched on this workspace and aren't named]"]
+            return [], [f"[files over {_search_limit()} aren't searched on this workspace and aren't named]"]
         records, incomplete = await ripgrep_files_over(
             scope.workspace,
             _search_files_filters(include_glob, prefix=prefix, fnmatch_only=fnmatch_only, hidden_flag=hidden_flag),
@@ -1926,6 +1934,9 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
             max_bytes=_MAX_SEARCH_FILE_BYTES,
             limit=_MAX_SKIPPED_LISTED,
         )
+        if not records and incomplete:
+            # The size check didn't run, so nothing is known to be skipped: a caveat, after the result.
+            return [], [_unlisted_note()]
         notes = await self._too_large_notes(
             scope,
             cwd,
@@ -1981,7 +1992,10 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
             and permitted(record)
             and (path := self._ripgrep_entry(scope, cwd, record, include_hidden=include_hidden)) is not None
         ]
-        return [_skipped_note(skipped, incomplete=incomplete)] if skipped or incomplete else []
+        if not skipped:
+            # Nothing the search may show was skipped, or nothing could be listed: either way none is named.
+            return [_unlisted_note()] if incomplete else []
+        return [_skipped_note(skipped, incomplete=incomplete)]
 
     async def _selected_match(
         self,
