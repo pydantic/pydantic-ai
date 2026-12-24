@@ -29,13 +29,14 @@ from datetime import timedelta
 import pytest
 from pydantic.errors import PydanticUserError
 
-from pydantic_ai import Agent
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai import Agent, RunContext
+from pydantic_ai.capabilities import AbstractCapability, Hooks, ValidatedToolArgs
 from pydantic_ai.durable_exec import NON_RETRYABLE_ERRORS
 from pydantic_ai.exceptions import FallbackExceptionGroup, UserError
-from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart
+from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
-from pydantic_ai.workspaces import WorkspaceOutputLimitError
+from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.workspaces import WorkspaceOutputLimitError, WorkspaceTimeoutError
 
 from ..conftest import try_import
 from ..durable_exec.test_non_retryable_errors import ERRORS, LISTED_ERRORS
@@ -139,6 +140,46 @@ def failing_tool_agent(
         raise make_error()
 
     return agent, calls
+
+
+def enqueue_then_raise_agent(capability: AbstractCapability[None]) -> tuple[Agent[None, str], list[str]]:
+    """An agent whose `act` tool enqueues a message, then raises an error a retry can't fix, which a hook recovers."""
+    calls: list[str] = []
+
+    async def recover(
+        ctx: RunContext[None],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: ValidatedToolArgs,
+        error: Exception,
+    ) -> str:
+        return f'Recovered from {type(error).__name__}.'
+
+    agent = Agent(
+        FunctionModel(tool_then_text),
+        name='enqueue_then_raise',
+        deps_type=type(None),
+        capabilities=[Hooks[None](tool_execute_error=recover), capability],
+    )
+
+    @agent.tool
+    async def act(ctx: RunContext[None]) -> str:
+        calls.append('act')
+        ctx.enqueue('The workspace was slow.')
+        raise WorkspaceTimeoutError('slow')
+
+    return agent, calls
+
+
+def user_prompts(messages: list[ModelMessage]) -> list[object]:
+    return [
+        part.content
+        for message in messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, UserPromptPart)
+    ]
 
 
 @pytest.mark.skipif(not temporal_installed(), reason='temporalio not installed')
@@ -313,6 +354,23 @@ class TestAbsurd:
                 absurd_sdk._current_task_context.reset(token)  # pyright: ignore[reportPrivateUsage]
         assert calls == ['act']
 
+    async def test_journaled_failure_delivers_what_the_tool_enqueued_on_every_attempt(self) -> None:
+        """A recovered run gets what the tool enqueued before it raised, from the checkpoint on a retry.
+
+        Not a VCR test: it reads the history a `FunctionModel` run records, on the first attempt and a retried one.
+        """
+        agent, calls = enqueue_then_raise_agent(AbsurdDurability())
+        checkpoints: dict[str, absurd_sdk.JsonValue] = {}
+        prompts: list[list[object]] = []
+        for attempt in (1, 2):
+            token = absurd_sdk._current_task_context.set(_AbsurdTask(checkpoints, attempt))  # pyright: ignore[reportPrivateUsage]
+            try:
+                prompts.append(user_prompts((await agent.run('go')).all_messages()))
+            finally:
+                absurd_sdk._current_task_context.reset(token)  # pyright: ignore[reportPrivateUsage]
+        assert calls == ['act']
+        assert prompts == [['go', 'The workspace was slow.']] * 2
+
 
 async def run_pgtask_task_twice(make_error: Callable[[], Exception]) -> list[str]:
     """Run a task whose tool raises `make_error()`, then its retry, returning the record of each time the tool ran."""
@@ -345,6 +403,23 @@ class TestPGTask:
     ) -> None:
         """An error that can't be rebuilt from its message isn't checkpointed, so the retried task runs the tool again."""
         assert await run_pgtask_task_twice(make_error) == ['act', 'act']
+
+    async def test_saved_failure_delivers_what_the_tool_enqueued_on_every_attempt(self) -> None:
+        """A recovered run gets what the tool enqueued before it raised, from the saved step on a retry.
+
+        Not a VCR test: it reads the history a `FunctionModel` run records, on the first attempt and a retried one.
+        """
+        agent, calls = enqueue_then_raise_agent(PGTaskDurability())
+        checkpoints: dict[tuple[str, int], object] = {}
+        prompts: list[list[object]] = []
+        for attempt in (1, 2):
+            token = pgtask.client._current_task.set(_PGTaskTask(checkpoints, attempt))  # pyright: ignore[reportPrivateUsage,reportArgumentType]
+            try:
+                prompts.append(user_prompts((await agent.run('go')).all_messages()))
+            finally:
+                pgtask.client._current_task.reset(token)  # pyright: ignore[reportPrivateUsage]
+        assert calls == ['act']
+        assert prompts == [['go', 'The workspace was slow.']] * 2
 
 
 @pytest.mark.skipif(not azure_durable_task_installed(), reason='durabletask not installed')
