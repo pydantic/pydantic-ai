@@ -161,7 +161,7 @@ def test_real_environment_can_still_move_pax_folders(tmp_path: Path, monkeypatch
         ),
     ],
 )
-def test_dotenv_cannot_set_browser_telemetry_or_web_handoff(
+def test_dotenv_cannot_set_browser_telemetry_or_handoff(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], name: str, reason: str
 ) -> None:
     monkeypatch.delenv(name, raising=False)
