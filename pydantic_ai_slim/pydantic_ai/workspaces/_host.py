@@ -31,6 +31,7 @@ from .protocol import (
     SupportsCopy,
     SupportsFilesystem,
     SupportsMove,
+    SupportsReadRange,
     SupportsRealpath,
     WorkspaceBackend,
     WorkspaceCommand,
@@ -230,7 +231,13 @@ async def _wait_for(event: threading.Event) -> None:
 
 
 class HostWorkspaceBackend(
-    WorkspaceBackend, SupportsCommands, SupportsFilesystem, SupportsRealpath, SupportsMove, SupportsCopy
+    WorkspaceBackend,
+    SupportsCommands,
+    SupportsFilesystem,
+    SupportsReadRange,
+    SupportsRealpath,
+    SupportsMove,
+    SupportsCopy,
 ):
     """What `LocalWorkspaceBackend` and `WindowsWorkspaceBackend` share: subprocesses and files on this machine.
 
@@ -341,6 +348,12 @@ class HostWorkspaceBackend(
     # File operations run in a thread: filesystem calls block, and must not stall the event loop.
 
     async def read_bytes(self, path: str) -> bytes:
+        return await self._read(path)
+
+    async def read_range(self, path: str, *, offset: int = 0, length: int) -> bytes:
+        return await self._read(path, offset, length)
+
+    async def _read(self, path: str, offset: int = 0, length: int = -1) -> bytes:
         def read() -> bytes:
             self._ensure_alive()
             fd = self._open_for_read(self._path(path))
@@ -352,7 +365,8 @@ class HostWorkspaceBackend(
                 if not stat_module.S_ISREG(mode):
                     raise OSError(f'not a regular file: {path!r}')
                 with open(fd, 'rb', closefd=False) as file:
-                    return file.read()
+                    file.seek(offset)
+                    return file.read(length)
             finally:
                 os.close(fd)
 

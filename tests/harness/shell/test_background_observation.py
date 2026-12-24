@@ -44,6 +44,7 @@ from pydantic_ai_harness.shell import (
     ShellJobWatcher,
     ShellToolset,
 )
+from pydantic_ai_harness.shell._jobs import Job
 
 from ..._timeouts import READINESS_WAIT_TIMEOUT
 from .._recording_durability import RecordingDurability
@@ -86,8 +87,8 @@ class _WindowsWorkspaceBackend:
         self.started: bytes | None = b'134000000000000000'
         self.status: bytes = b'{"pid": 42, "exit_code": null}'
         self.commands: list[WorkspaceCommand] = []
-        self.reads: list[str] = []
-        self.sizes_known = True
+        self.loaded: list[int] = []
+        """The size of each read."""
         self.liveness_at: list[int] = []
         """`status.json` reads so far at each liveness check."""
         self.status_reads = 0
@@ -105,22 +106,25 @@ class _WindowsWorkspaceBackend:
         return path.endswith('.gitignore')
 
     async def read_bytes(self, path: str) -> bytes:
-        self.reads.append(path)
         if path.endswith('status.json'):
             self.status_reads += 1
             return self.status
-        assert self.started is not None  # `stat` already raised for a missing start time
+        assert self.started is not None  # `read_range` already raised for a missing start time
         return self.started
+
+    async def read_range(self, path: str, *, offset: int = 0, length: int) -> bytes:
+        if not path.endswith('status.json') and self.started is None:
+            raise FileNotFoundError(path)
+        data = (await self.read_bytes(path))[offset : offset + length]
+        self.loaded.append(len(data))
+        return data
 
     async def write_bytes(self, path: str, data: bytes) -> None:
         raise NotImplementedError
 
     async def stat(self, path: str) -> FileEntry:
-        if not path.endswith('status.json') and self.started is None:
-            raise FileNotFoundError(path)
         data = self.status if path.endswith('status.json') else self.started
-        size = len(data or b'') if self.sizes_known else None
-        return FileEntry(name=path.rsplit('\\', 1)[-1], path=path, is_dir=False, size=size)
+        return FileEntry(name=path.rsplit('\\', 1)[-1], path=path, is_dir=False, size=len(data or b''))
 
     async def list_dir(self, path: str) -> Sequence[FileEntry]:
         raise NotImplementedError
@@ -143,6 +147,28 @@ class _WindowsWorkspaceBackend:
             self.liveness_at.append(self.status_reads)
             return CommandResult(stdout='', stderr='', exit_code=0 if self.alive else 1)
         return CommandResult(stdout='42 -\n', stderr='', exit_code=0)
+
+
+async def test_a_status_swapped_for_a_large_one_is_not_loaded(tmp_path: Path) -> None:
+    """A command can replace `status.json` at any time, so a size checked before the read bounds nothing."""
+    status = anyio.Path(tmp_path / 'status.json')
+    await status.write_text('{"pid": 1, "exit_code": null}')
+    loaded: list[int] = []
+
+    class SwappingBackend(LocalWorkspaceBackend):
+        async def stat(self, path: str) -> FileEntry:  # pragma: no cover
+            entry = await super().stat(path)
+            await status.write_bytes(b' ' * 1024 * 1024)
+            return entry
+
+        async def read_bytes(self, path: str) -> bytes:  # pragma: no cover
+            data = await super().read_bytes(path)
+            loaded.append(len(data))
+            return data
+
+    job = Job(workspace=Workspace(SwappingBackend(tmp_path)), directory=str(tmp_path), pid=1, pgid=None, combined=True)
+    assert await job.watched_status() == (True, None)
+    assert not loaded
 
 
 async def _wait_finished(job: BackgroundShellJob) -> int | None:
@@ -509,17 +535,10 @@ class TestShellBackgroundEvents:
         job = recorder.backgrounded[0].job
         assert job is not None
         for status in (b'[' * 20_000 + b']' * 20_000, b' ' * 5000 + b'{"pid": 42, "exit_code": 0}'):
-            backend.reads.clear()
+            backend.loaded.clear()
             backend.status = status
             assert await job.status() == (True, None)
-            assert not backend.reads  # never loaded
-        # A backend reporting no size is not read either: the watcher cannot bound what it would load.
-        backend.status = b'{"pid": 42, "exit_code": 0}'
-        backend.sizes_known = False
-        backend.reads.clear()
-        assert await job.status() == (True, None)
-        assert not backend.reads
-        backend.sizes_known = True
+            assert backend.loaded == [4097]  # one read, no larger than it takes to refuse the file
         # Under the size cap, nesting deep enough to exhaust the parser on some Pythons still reads as running.
         backend.status = b'[' * 2000 + b']' * 2000
         assert await job.status() == (True, None)

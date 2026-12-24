@@ -3362,11 +3362,11 @@ def test_cache_policy_keys_for_unset_unforced_tool_choice_are_pinned():
     assert key_for(replace(parameters, _unforced_tool_choice=True)) == snapshot('4a482cb5a4b8ae4b60edd010a6ed042d')
 
 
-def test_cache_policy_keys_for_workspace_calls_without_a_destination_are_pinned():
-    """An unset `WorkspaceCall.destination` stays out of the key, so a flow retried across the upgrade that added it
-    hits for every workspace call other than `move` and `copy`.
+def test_cache_policy_keys_for_workspace_calls_without_newer_fields_are_pinned():
+    """An unset `WorkspaceCall.destination`, `offset` or `length` stays out of the key, so a flow retried across the
+    upgrade that added it hits for every workspace call other than `move`, `copy` and `read_range`.
 
-    The digests were computed before the field existed.
+    The digests were computed before the fields existed.
     """
     from pydantic_ai.durable_exec._workspace import WorkspaceCall
 
@@ -3382,6 +3382,8 @@ def test_cache_policy_keys_for_workspace_calls_without_a_destination_are_pinned(
     )
     move = WorkspaceCall(method='move', path='a.txt', destination='b.txt')
     assert key_for(move) != key_for(replace(move, destination='c.txt'))
+    read = WorkspaceCall(method='read_range', path='a.txt', length=1)
+    assert len({key_for(read), key_for(replace(read, length=2)), key_for(replace(read, offset=1))}) == 3
 
 
 def test_cache_policy_key_for_an_operator_instruction_change_is_pinned():

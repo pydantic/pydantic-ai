@@ -576,7 +576,7 @@ class Job:
     async def status_text(self, *, bounded: bool = False) -> str | None:
         """`status.json` as the wrapper published it, or `None` before the first publication.
 
-        `bounded` stats it first and skips an oversized one, for a watcher polling on its own schedule.
+        `bounded` reads no more than a published one needs, for a watcher polling on its own schedule.
         """
         if self._final_status is not None:
             return self._final_status
@@ -612,7 +612,7 @@ class Job:
         return exit_code is None, exit_code
 
     async def watched_status(self) -> tuple[bool, int | None]:
-        """`status()` for a watcher: an oversized `status.json`, which the command can write, is never read."""
+        """`status()` for a watcher: an oversized `status.json`, which the command can write, reads as running."""
         exit_code = _parse_exit_code(await self.status_text(bounded=True))
         return exit_code is None, exit_code
 
@@ -638,10 +638,7 @@ class Job:
 
     async def _read_small(self, path: str) -> bytes | None:
         """`path`, a job file the command can rewrite, or `None` when it grew past what the wrappers publish."""
-        size = (await self.workspace.stat(path)).size
-        if size is None or size > _STATUS_MAX_BYTES:
-            return None
-        data = await self.workspace.read_bytes(path)
+        data = await self.workspace.read_range(path, length=_STATUS_MAX_BYTES + 1)
         return data if len(data) <= _STATUS_MAX_BYTES else None
 
     async def size(self, path: str) -> int:
@@ -769,7 +766,7 @@ def metadata_exit_code(metadata: object) -> int | None:
 
 
 _STATUS_MAX_BYTES = 4096
-"""Larger than any `status.json` or `wrapper.started` the wrappers write; a command that rewrites one bigger is not read."""
+"""Larger than any `status.json` or `wrapper.started` the wrappers write; a bigger one, rewritten by a command, is ignored."""
 
 
 def _parse_exit_code(text: str | None) -> int | None:

@@ -81,6 +81,8 @@ def file_agent(capabilities: Sequence[AbstractCapability[object]] = ()) -> Agent
         # A buffer that isn't `bytes` is sized too, as callers pass one and backends accept it.
         await ctx.workspace.write_bytes('docs/notes.txt', bytearray(b'hello'))  # pyright: ignore[reportArgumentType]
         text = await ctx.workspace.read_text('docs/notes.txt')
+        # Part of a file isn't its size, so none is recorded.
+        await ctx.workspace.read_range('docs/notes.txt', length=2)
         await ctx.workspace.stat('docs/notes.txt')
         await ctx.workspace.copy('docs/notes.txt', 'docs/copy.txt')
         await ctx.workspace.move('docs/copy.txt', 'docs/moved.txt')
@@ -107,6 +109,7 @@ async def test_operations_are_traced(tmp_path: Path, instrumented: Instrumented)
             {'name': 'workspace make_dir', 'status': 'UNSET', 'file.path': '<root>/docs'},
             {'name': 'workspace write_bytes', 'status': 'UNSET', 'file.path': '<root>/docs/notes.txt', 'file.size': 5},
             {'name': 'workspace read_bytes', 'status': 'UNSET', 'file.path': '<root>/docs/notes.txt', 'file.size': 5},
+            {'name': 'workspace read_range', 'status': 'UNSET', 'file.path': '<root>/docs/notes.txt'},
             {'name': 'workspace stat', 'status': 'UNSET', 'file.path': '<root>/docs/notes.txt'},
             {'name': 'workspace copy', 'status': 'UNSET', 'file.path': '<root>/docs/notes.txt'},
             {'name': 'workspace move', 'status': 'UNSET', 'file.path': '<root>/docs/copy.txt'},

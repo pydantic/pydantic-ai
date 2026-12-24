@@ -188,6 +188,8 @@ agent = Agent(
   [`write_text`][pydantic_ai.workspaces.Workspace.write_text] read and write text.
 - [`read_bytes`][pydantic_ai.workspaces.Workspace.read_bytes] and
   [`write_bytes`][pydantic_ai.workspaces.Workspace.write_bytes] read and write exact bytes.
+- [`read_range`][pydantic_ai.workspaces.Workspace.read_range] reads part of a file, so a file of unknown size
+  can't fill memory: `read_range(path, length=4097)` returns at most 4,097 bytes.
 - [`read_file`][pydantic_ai.workspaces.Workspace.read_file] reads a file as
   [`BinaryContent`][pydantic_ai.messages.BinaryContent], with its media type, to hand on to a user or a model.
   See [Get files out of the workspace](#get-files-out).
