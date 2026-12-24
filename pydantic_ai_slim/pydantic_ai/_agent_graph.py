@@ -8483,17 +8483,23 @@ async def _record_changes_before_resumed_calls(
     run without it. Everything queued so far comes from there.
     """
     queue = _run_queue(ctx)
-    if not queue.has_capability_changes():
-        return
+    # With only unloads queued, both paths record the same, so the patch isn't asked. Nothing is deactivated here on
+    # either: a resumed run activates its capabilities only after this, so an unloaded one is never activated.
+    if queue.has_capability_loads() and not await _resumed_calls_see_loads(ctx):
+        # A durable run recorded before recorded only the unloads here and left the loads for the first request, so
+        # its replay finds the calls' units next.
+        records = queue.pop_capability_unloads()
+    else:
+        records = queue.pop_capability_loads()
+    await _record_capability_changes_before_calls(ctx, records)
+
+
+async def _resumed_calls_see_loads(ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, Any]]) -> bool:
+    """Whether the loads queued before a resumed run's calls are recorded ahead of them, unlike in runs recorded before."""
     from .durable_exec._base import RESUMED_CALLS_SEE_CAPABILITY_CHANGES_PATCH
     from .durable_exec._patches import replay_patched
 
-    if await replay_patched(build_run_context(ctx), RESUMED_CALLS_SEE_CAPABILITY_CHANGES_PATCH):
-        await _record_capability_changes_before_calls(ctx, queue.pop_capability_loads())
-    else:
-        # A durable run recorded before recorded only the unloads here, still active, and left the loads for the first
-        # request, so its replay finds the calls' units next.
-        await _record_capability_changes_before_calls(ctx, queue.pop_capability_unloads(), deactivate=False)
+    return await replay_patched(build_run_context(ctx), RESUMED_CALLS_SEE_CAPABILITY_CHANGES_PATCH)
 
 
 async def _record_host_changes_before_calls(ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, Any]]) -> None:
@@ -8510,8 +8516,6 @@ async def _record_host_changes_before_calls(ctx: GraphRunContext[GraphAgentState
 async def _record_capability_changes_before_calls(
     ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, Any]],
     records: list[_enqueue.CapabilityLoadRecord],
-    *,
-    deactivate: bool = True,
 ) -> None:
     """Record capability loads and unloads ahead of the calls of the history's last response, which run next.
 
@@ -8539,8 +8543,9 @@ async def _record_capability_changes_before_calls(
     ctx.deps.tool_manager = await ctx.deps.tool_manager.for_run_step(run_context)
     await _record_prepared_tools_of_unloads(ctx, run_context, records, resolved=ctx.deps.tool_manager.tool_defs)
     records = _reveal_tools_of_loads_before_run(ctx, request, records)
-    if deactivate:
-        await _deactivate_unloads(run_context, records)
+    # Finds something activated only for the application's changes `_record_host_changes_before_calls` records: a
+    # resumed run activates its capabilities after recording its changes.
+    await _deactivate_unloads(run_context, records)
     ctx.state.event_stream_buffer.extend(
         _messages.CapabilityLoadDeltaEvent(part=part)
         if isinstance(part, _messages.CapabilityLoadDeltaPart)

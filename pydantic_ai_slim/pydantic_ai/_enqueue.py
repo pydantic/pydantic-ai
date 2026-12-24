@@ -724,10 +724,12 @@ class PendingMessageQueue(list[PendingMessage]):
         with self._lock:
             self._loaded_at_boundary = frozenset(capability_ids)
 
-    def has_capability_changes(self) -> bool:
-        """Whether a capability load or unload is queued."""
+    def has_capability_loads(self) -> bool:
+        """Whether a capability load is queued."""
         with self._lock:
-            return bool(self._capability_loads)
+            return any(
+                isinstance(record, CapabilityLoadDeltaPart) and record.loaded for record in self._capability_loads
+            )
 
     def has_host_capability_changes(self) -> bool:
         """Whether a load or unload from `AgentRun.load_capability` or `AgentRun.unload_capability` is queued."""
