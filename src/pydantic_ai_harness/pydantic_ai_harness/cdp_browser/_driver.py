@@ -178,7 +178,7 @@ class PageDriver:
         timeout: ModelSettings = {'timeout': REQUEST_TIMEOUT_SECONDS}
         if model is not self.ctx.model:
             return timeout
-        return merge_model_settings(timeout, inherited_run_settings(self.ctx.model_settings)) or timeout
+        return merge_model_settings(timeout, inherited_run_settings(self.ctx)) or timeout
 
     async def handle_dialog(self, session_id: str, params: dict[str, object]) -> None:
         """Answer a JS dialog opened during `browser_drive`: accept an `alert`, ask the model about the rest.

@@ -2,18 +2,22 @@
 
 Data-handling, safety/compliance, attribution/metadata, residency/routing settings and request headers carry over,
 so a choice such as `openai_store=False` holds for every request a run makes. Output-shaping, timeout, retry,
-reasoning, tool and server-side conversation settings stay scoped to the outer run.
+reasoning, tool and server-side conversation settings stay scoped to the outer run. Provider-side continuation and
+provider-native tools are turned off, so the model's own defaults don't bring them back.
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping
 from functools import cache
+from typing import cast
 
 from pydantic import ConfigDict, TypeAdapter, with_config
 
+from pydantic_ai.messages import ModelResponse
 from pydantic_ai.realtime.settings import RealtimeModelSettings
 from pydantic_ai.settings import ModelSettings, ToolOrOutput
+from pydantic_ai.tools import AgentDepsT, RunContext
 
 
 @with_config(ConfigDict(arbitrary_types_allowed=True))
@@ -51,8 +55,25 @@ _INHERITED_RUN_SETTINGS: frozenset[str] = (
 ) | {'extra_headers'}
 
 
+# What a nested request turns off, so defaults on the run's model, which the run may have overridden, don't make it
+# continue a stored conversation or offer provider-native tools.
+_ISOLATED_SETTINGS = cast(
+    ModelSettings,
+    {
+        'openai_conversation_id': None,
+        'openai_previous_response_id': None,
+        'openai_native_tools': [],
+        'anthropic_previous_message_id': None,
+        'anthropic_container': False,
+        'xai_previous_response_id': None,
+        'google_interactions_native_tools': [],
+        'claude_agent_inherit_mcp_servers': False,
+    },
+)
+
+
 @cache
-def inherited_settings_adapter() -> TypeAdapter[_InheritedRunSettings]:
+def _inherited_settings_adapter() -> TypeAdapter[_InheritedRunSettings]:
     return TypeAdapter(_InheritedRunSettings)
 
 
@@ -74,7 +95,30 @@ def inherit_run_model_settings(
     return inherited or None
 
 
-def inherited_run_settings(ctx_settings: ModelSettings | RealtimeModelSettings | None) -> ModelSettings | None:
-    """`inherit_run_model_settings`, validated as `ModelSettings` for a nested agent."""
-    inherited = inherit_run_model_settings(ctx_settings)
-    return inherited_settings_adapter().validate_python(inherited) if inherited else None
+def nested_run_settings(inherited: Mapping[str, object] | None) -> ModelSettings:
+    """The settings of a nested request on the run's model: `inherited`, without continuation or provider-native tools."""
+    return _ISOLATED_SETTINGS | _inherited_settings_adapter().validate_python(inherited or {})
+
+
+def inherited_run_settings(ctx: RunContext[AgentDepsT]) -> ModelSettings:
+    """The settings of a nested request a tool call makes on `ctx.model`."""
+    inherited = inherit_run_model_settings(ctx.model_settings) or {}
+    if 'extra_headers' in inherited and not _model_endpoint_answered(ctx):
+        del inherited['extra_headers']
+    return nested_run_settings(inherited)
+
+
+def _model_endpoint_answered(ctx: RunContext[AgentDepsT]) -> bool:
+    """Whether the latest response came from `ctx.model`'s endpoint.
+
+    After a fallback, `ctx.model` stays the step's model while `ctx.model_settings` holds the fallback's settings.
+    """
+    response = next((message for message in reversed(ctx.messages) if isinstance(message, ModelResponse)), None)
+    # Built as a response, so it's redacted the way a recorded `provider_url` is.
+    endpoint = ModelResponse(parts=[], provider_url=ctx.model.base_url).provider_url
+    # A model without a URL, such as a `FunctionModel`, is told apart by its ID.
+    return (
+        response is not None
+        and response.provider_url == endpoint
+        and (endpoint is not None or response.model_id == ctx.model.model_id)
+    )

@@ -173,6 +173,7 @@ from pydantic_ai_harness.sub_agents import DelegationTask, is_task_report
 from pydantic_ai_harness.work_log import InMemoryWorkLogStore, WorkLog
 from tests.conftest import IsDatetime, legacy_retry_prompt_part, try_import
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
+from tests.harness._nested_settings import nested
 from tests.harness._recording_durability import SerializedContextDurability
 from tests.harness.compaction._compact import CompactPastMessages, compacted, handled
 from tests.harness.conftest import agent_run_names
@@ -1671,7 +1672,10 @@ class TestCompaction:
         self, summary_settings: ModelSettings | None, run_settings: ModelSettings, expected: ModelSettings | None
     ):
         """Allowlisted data-handling and transport settings reach the summary request while other run settings do not."""
-        assert await _run_summary_settings(run_settings, summary_settings=summary_settings) == [expected, run_settings]
+        assert await _run_summary_settings(run_settings, summary_settings=summary_settings) == [
+            nested(expected),
+            run_settings,
+        ]
 
     @pytest.mark.skipif(not openai_imports(), reason='openai not installed')
     async def test_summary_inherits_openai_and_openrouter_allowlisted_settings(self):
@@ -1697,9 +1701,9 @@ class TestCompaction:
             openai_safety_identifier='safe-1',
             openai_moderation={'model': 'omni-moderation-latest'},
         )
-        assert await _run_summary_settings(openai_run) == [openai_expected, openai_run]
+        assert await _run_summary_settings(openai_run) == [nested(openai_expected), openai_run]
 
-        # When `model.settings` carries native tools and the run disables tools, the summary keeps them off.
+        # Native tools carried by `model.settings` stay off the summary, along with a tools-off choice.
         model_observed: list[ModelSettings | None] = []
 
         def respond(_messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -1717,7 +1721,7 @@ class TestCompaction:
             model_settings=ModelSettings(tool_choice=ToolOrOutput(function_tools=[])),
         )
         assert model_observed == [
-            OpenAIResponsesModelSettings(openai_native_tools=[{'type': 'web_search'}], tool_choice='none'),
+            nested(ModelSettings(tool_choice='none')),
             OpenAIResponsesModelSettings(
                 openai_native_tools=[{'type': 'web_search'}], tool_choice=ToolOrOutput(function_tools=[])
             ),
@@ -1728,7 +1732,7 @@ class TestCompaction:
             openrouter_reasoning={'effort': 'high'},
         )
         openrouter_expected = OpenRouterModelSettings(openrouter_provider={'data_collection': 'deny'})
-        assert await _run_summary_settings(openrouter_run) == [openrouter_expected, openrouter_run]
+        assert await _run_summary_settings(openrouter_run) == [nested(openrouter_expected), openrouter_run]
 
     @pytest.mark.skipif(not anthropic_imports(), reason='anthropic not installed')
     async def test_summary_inherits_anthropic_allowlisted_settings(self):
@@ -1743,7 +1747,7 @@ class TestCompaction:
             anthropic_context_management={'edits': []},
         )
         expected = AnthropicModelSettings(anthropic_inference_geo='us', anthropic_metadata={'user_id': 'user-1'})
-        assert await _run_summary_settings(run_settings) == [expected, run_settings]
+        assert await _run_summary_settings(run_settings) == [nested(expected), run_settings]
 
     @pytest.mark.skipif(not xai_imports(), reason='xai not installed')
     async def test_summary_inherits_xai_allowlisted_settings(self):
@@ -1755,7 +1759,7 @@ class TestCompaction:
             xai_reasoning_effort='high',
         )
         expected = XaiModelSettings(xai_store_messages=False, xai_user='user-1')
-        assert await _run_summary_settings(run_settings) == [expected, run_settings]
+        assert await _run_summary_settings(run_settings) == [nested(expected), run_settings]
 
     @pytest.mark.skipif(not google_imports(), reason='google not installed')
     async def test_summary_inherits_google_allowlisted_settings(self):
@@ -1782,7 +1786,7 @@ class TestCompaction:
             ],
             google_model_armor_config={'prompt_template_name': 'projects/p/locations/l/templates/t'},
         )
-        assert await _run_summary_settings(google_run) == [google_expected, google_run]
+        assert await _run_summary_settings(google_run) == [nested(google_expected), google_run]
 
         interactions_run = GoogleInteractionsModelSettings(
             google_labels={'env': 'prod'},
@@ -1795,13 +1799,13 @@ class TestCompaction:
             google_labels={'env': 'prod'},
             google_interactions_safety_settings=[{'type': 'hate_speech', 'threshold': 'block_low_and_above'}],
         )
-        assert await _run_summary_settings(interactions_run) == [interactions_expected, interactions_run]
+        assert await _run_summary_settings(interactions_run) == [nested(interactions_expected), interactions_run]
 
     @pytest.mark.skipif(not claude_agent_imports(), reason='claude-agent not installed')
     async def test_summary_inherits_claude_agent_config_directory(self, tmp_path: Path):
         settings = ClaudeAgentModelSettings(claude_agent_config_dir=tmp_path, claude_agent_inherit_mcp_servers=True)
         assert await _run_summary_settings(settings) == [
-            ClaudeAgentModelSettings(claude_agent_config_dir=tmp_path),
+            nested(ClaudeAgentModelSettings(claude_agent_config_dir=tmp_path)),
             settings,
         ]
 
@@ -1819,7 +1823,7 @@ class TestCompaction:
             bedrock_guardrail_config={'guardrailIdentifier': 'guard-1', 'guardrailVersion': '1'},
             bedrock_inference_profile='us.anthropic.claude-sonnet-4-5-20250929-v1:0',
         )
-        assert await _run_summary_settings(run_settings) == [expected, run_settings]
+        assert await _run_summary_settings(run_settings) == [nested(expected), run_settings]
 
     @pytest.mark.parametrize(
         'run_model_settings',
@@ -1886,7 +1890,7 @@ class TestCompaction:
 
         expected_primary_run = merge_model_settings(primary_defaults, run_model_settings)
         expected_primary_summary = merge_model_settings(expected_primary_run, summary_settings)
-        assert primary_observed == [expected_primary_summary, expected_primary_run]
+        assert primary_observed == [nested(expected_primary_summary), expected_primary_run]
         assert fallback_observed == [expected_fallback]
 
     def test_every_core_model_setting_is_classified_for_summary_inheritance(self):
@@ -1992,7 +1996,7 @@ class TestCompaction:
             model_settings=run_settings,
         )
 
-        assert primary_observed == [expected_primary_summary, expected_primary_run]
+        assert primary_observed == [nested(expected_primary_summary), expected_primary_run]
         assert fallback_observed == [ModelSettings(extra_headers={'X-Route': 'fallback'})]
 
     @pytest.mark.skipif(not openai_imports(), reason='openai not installed')
@@ -2018,7 +2022,7 @@ class TestCompaction:
         )
 
         assert observed_settings == [
-            OpenAIResponsesModelSettings(openai_store=False, openai_user='user-1'),
+            nested(OpenAIResponsesModelSettings(openai_store=False, openai_user='user-1')),
             run_settings,
         ]
 
@@ -2062,7 +2066,7 @@ class TestCompaction:
             model_settings=ModelSettings(extra_headers={'x-api-key': 'run-model-key'}),
         )
 
-        assert observed_settings == [request_settings, request_settings]
+        assert observed_settings == [nested(request_settings), request_settings]
 
     async def test_compaction_replaces_old_messages(self):
         comp = SummarizingCompaction(model='test:m', keep_messages=1)
