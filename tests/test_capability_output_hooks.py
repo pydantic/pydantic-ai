@@ -1362,6 +1362,100 @@ class TestWrapOutputValidate:
         # The wrap recovery bypasses Pydantic validation, so the output is the raw dict
         assert result.output == {'value': 0}
 
+    async def test_multiple_handlers_returning_first_result_keeps_picked_member(self):
+        """Returning the first handler result runs the first member, even after validating another member."""
+
+        def first(x: int) -> str:
+            return f'first:{x}'
+
+        def second(x: int) -> str:
+            return f'second:{x}'
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(parts=[TextPart(content='{"result":{"kind":"first","data":{"x":1}}}')])
+
+        @dataclass
+        class TryBothCap(AbstractCapability[Any]):
+            async def wrap_output_validate(
+                self,
+                ctx: RunContext[Any],
+                *,
+                output_context: OutputContext,
+                output: str | dict[str, Any],
+                handler: Any,
+            ) -> Any:
+                first_validated = await handler(output)
+                await handler('{"result":{"kind":"second","data":{"x":2}}}')
+                return first_validated
+
+        agent = Agent(FunctionModel(model_fn), output_type=PromptedOutput([first, second]), capabilities=[TryBothCap()])
+        result = await agent.run('hello')
+        assert result.output == 'first:1'
+
+    async def test_multiple_handlers_returning_earlier_result_keeps_its_member(self):
+        """Returning the earlier of two handler results runs that result's member, not the last validation's."""
+
+        def first(x: int) -> str:
+            return f'first:{x}'
+
+        def second(x: int) -> str:
+            return f'second:{x}'
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(parts=[TextPart(content='{"result":{"kind":"first","data":{"x":1}}}')])
+
+        @dataclass
+        class TryBothReverseCap(AbstractCapability[Any]):
+            async def wrap_output_validate(
+                self,
+                ctx: RunContext[Any],
+                *,
+                output_context: OutputContext,
+                output: str | dict[str, Any],
+                handler: Any,
+            ) -> Any:
+                second_validated = await handler('{"result":{"kind":"second","data":{"x":2}}}')
+                await handler(output)
+                return second_validated
+
+        agent = Agent(
+            FunctionModel(model_fn), output_type=PromptedOutput([first, second]), capabilities=[TryBothReverseCap()]
+        )
+        result = await agent.run('hello')
+        assert result.output == 'second:2'
+
+    async def test_multiple_handlers_returning_modified_first_result_keeps_first_member(self):
+        """A modified first handler result is processed by the first member while its type still matches."""
+
+        def first(x: int) -> str:
+            return f'first:{x}'
+
+        def second(x: int) -> str:
+            return f'second:{x}'
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(parts=[TextPart(content='{"result":{"kind":"first","data":{"x":1}}}')])
+
+        @dataclass
+        class ModifyFirstCap(AbstractCapability[Any]):
+            async def wrap_output_validate(
+                self,
+                ctx: RunContext[Any],
+                *,
+                output_context: OutputContext,
+                output: str | dict[str, Any],
+                handler: Any,
+            ) -> Any:
+                first_validated = await handler(output)
+                await handler('{"result":{"kind":"second","data":{"x":2}}}')
+                return first_validated + 10
+
+        agent = Agent(
+            FunctionModel(model_fn), output_type=PromptedOutput([first, second]), capabilities=[ModifyFirstCap()]
+        )
+        result = await agent.run('hello')
+        assert result.output == 'first:11'
+
 
 class TestAfterOutputProcess:
     """after_output_process can transform the final result after execution."""

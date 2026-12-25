@@ -107,15 +107,29 @@ def _build_output_handlers(
     per-invocation state (e.g. the resolved union member) flows through the closure.
     """
     state: Any = None
+    validated: list[tuple[Any, Any]] = []
 
     async def do_validate(data: RawOutput) -> Any:
         nonlocal state
         semantic, state = processor.hook_validate(data, run_context=run_context, allow_partial=allow_partial)
+        validated.append((semantic, state))
         return semantic
 
     async def do_process(output: Any) -> Any:
+        # A hook may call the handler more than once and return one result, so the last
+        # validation's state is not necessarily the returned value's. Dispatch on the kind
+        # of the validation that produced this exact value when that is unique; otherwise
+        # on the first validation's kind, which is the model-picked member in the usual
+        # `handler(output)`-first flow. With one validation both rules give its kind, and
+        # with none the state stays as it was. `hook_execute` still re-resolves by type
+        # when the value no longer matches that kind, and passes it through when nothing matches.
+        matched_kinds: list[Any] = []
+        for validated_output, validated_state in validated:
+            if validated_output is output and validated_state not in matched_kinds:
+                matched_kinds.append(validated_state)
+        resolved_state = matched_kinds[0] if len(matched_kinds) == 1 else validated[0][1] if validated else state
         return await processor.hook_execute(
-            output, state, run_context=run_context, wrap_validation_errors=wrap_validation_errors
+            output, resolved_state, run_context=run_context, wrap_validation_errors=wrap_validation_errors
         )
 
     return do_validate, do_process
