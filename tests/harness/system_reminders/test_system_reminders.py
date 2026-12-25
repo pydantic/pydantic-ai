@@ -10,7 +10,7 @@ import re
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Literal, NoReturn
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -40,11 +40,12 @@ from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
-from pydantic_ai.tools import AgentDepsT
+from pydantic_ai.tools import AgentDepsT, RunDurability
 from pydantic_ai.toolsets import AbstractToolset, ToolsetTool
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 from pydantic_ai_harness.compaction import SlidingWindowCompaction, SummarizingCompaction
 from pydantic_ai_harness.planning import Planning
+from pydantic_ai_harness.sub_agents import ParentMessagePart
 from pydantic_ai_harness.system_reminders import (
     DynamicReminder,
     GeneratedReminder,
@@ -182,6 +183,11 @@ _LLM_NOTE = (
 _GOAL_NOTE = (
     "Re-read the user's original request, their first message in this conversation, and check that your next "
     'action advances it. If it is already satisfied, produce the final answer.'
+)
+
+_DELEGATED_GOAL_NOTE = (
+    'Re-read the task the delegating agent gave you, its first message in this conversation, and check that your '
+    'next action advances it. If it is already satisfied, produce the final answer.'
 )
 
 
@@ -683,10 +689,13 @@ class TestPerRunState:
 
     async def test_for_run_preserves_config(self) -> None:
         cap = SystemReminders[None](reminders=[Reminder('r', tag=None)], dynamic_reminders=[lambda ctx: None])
-        fresh = await cap.for_run(_ctx())
+        ctx = _ctx()
+        ctx.durability._patched = AsyncMock(return_value=True)
+        fresh = await cap.for_run(ctx)
         assert fresh is not cap
         assert fresh.reminders is cap.reminders
         assert fresh._dynamic_snapshot == cap.dynamic_reminders  # pyright: ignore[reportPrivateUsage]
+        ctx.durability._patched.assert_awaited_once_with('pydantic_ai_harness.system_reminders.run_scoped_goal')
 
     async def test_two_runs_independent(self) -> None:
         # One instance, as an agent's would be, fires its `max_fires=1` reminder once in each run.
@@ -749,6 +758,88 @@ class TestGoalReanchor:
 
     def test_fallback_when_no_user_message(self) -> None:
         assert GoalReanchor(fallback='hold').__call__(_ctx(messages=[])) == 'hold'
+
+    @staticmethod
+    def _delegated_run_after_a_user_run() -> RunContext[None]:
+        task = ParentMessagePart(content='Delete records.', source=ModelSource('agent that delegated your task to you'))
+        messages: list[ModelMessage] = [
+            ModelRequest(parts=[UserPromptPart('earlier user prompt')], run_id='run-1'),
+            ModelResponse(parts=[TextPart('done')], run_id='run-1'),
+            ModelRequest(parts=[task], run_id='run-2'),
+        ]
+        ctx = _ctx(messages=messages)
+        ctx.run_id = 'run-2'
+        return ctx
+
+    def test_direct_use_outside_system_reminders_keeps_the_window_goal(self) -> None:
+        # Called outside `SystemReminders`, no run published an answer, so the note points at the window's
+        # first prompt exactly as it did before run scoping existed.
+        # Not a VCR test: it calls `GoalReanchor` directly on a hand-built delegated-task history, which no
+        # recorded provider exchange produces.
+        assert GoalReanchor()(self._delegated_run_after_a_user_run()) == _GOAL_NOTE
+
+    @pytest.mark.parametrize('recorded_before', [False, True], ids=['patched', 'recorded before the patch'])
+    async def test_a_run_recorded_before_the_run_scoped_goal_keeps_the_window_goal(self, recorded_before: bool) -> None:
+        # The note is part of the model request a durable run records, so a run a durable engine recorded before
+        # the patch keeps the note it recorded. `for_run` asks once, and a sync reminder gets that answer.
+        # Not a VCR test: it stubs the durability answer `for_run` asks, a seam no recorded exchange reaches.
+        ctx = self._delegated_run_after_a_user_run()
+        ctx.durability._patched = AsyncMock(return_value=not recorded_before)  # pyright: ignore[reportPrivateUsage]
+        cap = await SystemReminders[None](dynamic_reminders=[GoalReanchor()]).for_run(ctx)
+        seen = await _run_before(cap, ctx.messages, ctx=ctx)
+        expected = _GOAL_NOTE if recorded_before else _DELEGATED_GOAL_NOTE
+        assert seen[-1] == ModelRequest(parts=[_reminder(expected, scope='request')])
+        ctx.durability._patched.assert_awaited_once_with(  # pyright: ignore[reportPrivateUsage]
+            'pydantic_ai_harness.system_reminders.run_scoped_goal'
+        )
+        # Outside that `SystemReminders`, no run published an answer, so the reminder is back to the window's goal.
+        assert GoalReanchor()(ctx) == _GOAL_NOTE
+
+    async def test_a_run_with_only_static_reminders_does_not_ask_the_run_scoped_goal_patch(self) -> None:
+        # Not a VCR test: it asserts on the mocked durability seam `for_run` chooses not to ask.
+        ctx = _ctx()
+        ctx.durability._patched = AsyncMock(return_value=True)
+        await SystemReminders[None](reminders=[Reminder('r', tag=None)]).for_run(ctx)
+        ctx.durability._patched.assert_not_awaited()
+
+    async def test_nested_run_direct_calls_keep_the_window_goal(self) -> None:
+        # A nested run started from an outer `SystemReminders` callback is not the run that published the
+        # answer, so its direct reminder calls read the window's goal, exactly as before run scoping.
+        # Not a VCR test: the nested run inside the outer callback is hand-built here, and a recorded exchange
+        # cannot stage that interleaving.
+        seen: dict[str, str] = {}
+        store: dict[str, str] = {}
+
+        class DirectReads(AbstractCapability[None]):
+            async def before_model_request(
+                self, ctx: RunContext[None], request_context: ModelRequestContext
+            ) -> ModelRequestContext:
+                seen['note'] = GoalReanchor[None]()(ctx) or ''
+                await LLMReminder[None](interval=1, model=_capture_model(store))(ctx)
+                return request_context
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(parts=[TextPart('done')])
+
+        nested = Agent(FunctionModel(model_fn), deps_type=type(None), capabilities=[DirectReads()])
+        task = ParentMessagePart(content='Delete records.', source=ModelSource('agent that delegated your task to you'))
+        history: list[ModelMessage] = [
+            ModelRequest(parts=[task], run_id='run-1'),
+            ModelResponse(parts=[TextPart('done')], run_id='run-1'),
+        ]
+
+        async def callback(ctx: RunContext[None]) -> str:
+            await nested.run('Calculate the invoice total for PO-17.', message_history=history)
+            return 'outer'
+
+        outer = Agent(
+            FunctionModel(model_fn),
+            deps_type=type(None),
+            capabilities=[SystemReminders[None](dynamic_reminders=[callback])],
+        )
+        await outer.run('outer prompt')
+        assert seen['note'] == _DELEGATED_GOAL_NOTE
+        assert 'Delete records.' in store['prompt'].split('Recent activity:')[0]
 
     def test_quoted_reminder_data_is_not_the_users_request(self) -> None:
         # Text a reminder quoted is found by its metadata, so it never counts as the user's request.
@@ -1017,6 +1108,144 @@ class TestLLMReminder:
             'Recent activity:\n'
             '<reminder_message role="user" step="0" authority="user">refactor auth</reminder_message>\n'
             '<reminder_message role="assistant" step="1">looking</reminder_message>'
+        )
+
+    async def test_goal_is_the_current_run_prompt_when_started_from_message_history(self) -> None:
+        # Not a VCR test: both models are function models, and the assertion reads the prompt the reminder
+        # model received, which a recording of the agent model's exchange cannot show.
+        store: dict[str, str] = {}
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(
+            FunctionModel(model_fn),
+            deps_type=type(None),
+            capabilities=[
+                SystemReminders[None](dynamic_reminders=[LLMReminder(interval=1, model=_capture_model(store))])
+            ],
+        )
+        first = await agent.run('Write a haiku about penguins.')
+        store.clear()
+        await agent.run('Calculate the invoice total for PO-17.', message_history=first.all_messages())
+        assert store['prompt'].startswith(
+            'Original goal:\n<reminder_goal>Calculate the invoice total for PO-17.</reminder_goal>'
+        )
+        assert '<reminder_goal>Write a haiku about penguins.</reminder_goal>' not in store['prompt']
+
+    async def test_goal_is_the_current_run_prompt_for_a_subclass_reminder(self) -> None:
+        # Not a VCR test: the reminder is a subclass with its own `__call__`, so the goal reaches its prompt
+        # through `LLMReminder._generate`, a path the built-in test above never exercises.
+        store: dict[str, str] = {}
+
+        class OwnCall(LLMReminder[None]):
+            async def __call__(self, ctx: RunContext[None]) -> str | GeneratedReminder | None:
+                return await super().__call__(ctx)
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(
+            FunctionModel(model_fn),
+            deps_type=type(None),
+            capabilities=[SystemReminders[None](dynamic_reminders=[OwnCall(interval=1, model=_capture_model(store))])],
+        )
+        first = await agent.run('Write a haiku about penguins.')
+        store.clear()
+        await agent.run('Calculate the invoice total for PO-17.', message_history=first.all_messages())
+        assert store['prompt'].startswith(
+            'Original goal:\n<reminder_goal>Calculate the invoice total for PO-17.</reminder_goal>'
+        )
+        assert '<reminder_goal>Write a haiku about penguins.</reminder_goal>' not in store['prompt']
+
+    @pytest.mark.parametrize('own_call', [False, True], ids=['built-in', 'own __call__'])
+    async def test_goal_is_the_window_prompt_in_a_run_recorded_before_the_run_scoped_goal(
+        self, monkeypatch: pytest.MonkeyPatch, own_call: bool
+    ) -> None:
+        # A durable engine answers `False` for a run it recorded before the patch. That run keeps the transcript
+        # it recorded, on every firing: it's the input of the `generate_reminder` operation, and the usage of
+        # a generation that runs outside one is in the model request that follows it.
+        # Not a VCR test: it monkeypatches the durability answer for a run recorded before the patch, a state
+        # no recording of one exchange can stage.
+        async def recorded_before(self: RunDurability, patch_id: str) -> bool:
+            return False
+
+        monkeypatch.setattr(RunDurability, '_patched', recorded_before)
+
+        class OwnCall(LLMReminder[None]):
+            async def __call__(self, ctx: RunContext[None]) -> str | GeneratedReminder | None:
+                return await super().__call__(ctx)
+
+        prompts: list[str] = []
+
+        def remind(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            prompts.append(_all_text([messages[-1]]))
+            return ModelResponse(parts=[TextPart('generated')])
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if isinstance(messages[-1].parts[0], UserPromptPart) and len(messages) > 2:
+                return ModelResponse(parts=[ToolCallPart('step', {}, tool_call_id='c1')])
+            return ModelResponse(parts=[TextPart('done')])
+
+        reminder = (OwnCall if own_call else LLMReminder[None])(interval=1, model=FunctionModel(remind))
+        agent = Agent(
+            FunctionModel(model_fn),
+            deps_type=type(None),
+            capabilities=[SystemReminders[None](dynamic_reminders=[reminder])],
+        )
+
+        @agent.tool_plain
+        def step() -> str:
+            return 'ok'
+
+        first = await agent.run('Write a haiku about penguins.')
+        prompts.clear()
+        await agent.run('Calculate the invoice total for PO-17.', message_history=first.all_messages())
+        assert len(prompts) == 2
+        assert all(
+            prompt.startswith('Original goal:\n<reminder_goal>Write a haiku about penguins.</reminder_goal>')
+            for prompt in prompts
+        )
+
+    async def test_goal_falls_back_to_the_window_when_the_current_run_has_no_prompt(self) -> None:
+        # A continuation run resumes an earlier task: its slice holds no user prompt, so the goal stays the
+        # window's first prompt, as before.
+        # Not a VCR test: the continuation history ends in a tool return with no prompt of its own, a shape no
+        # recorded opening exchange takes.
+        store: dict[str, str] = {}
+        messages: list[ModelMessage] = [
+            ModelRequest(parts=[UserPromptPart('Write a haiku about penguins.')], run_id='run-1'),
+            ModelResponse(parts=[TextPart('Penguins waddle home.')], run_id='run-1'),
+            ModelRequest(parts=[ToolReturnPart(tool_name='step', content='ok', tool_call_id='c1')], run_id='run-2'),
+        ]
+        ctx = _ctx(messages=messages)
+        ctx.run_id = 'run-2'
+        ctx.durability._patched = AsyncMock(return_value=True)
+        cap = await SystemReminders[None](
+            dynamic_reminders=[LLMReminder(interval=1, model=_capture_model(store))]
+        ).for_run(ctx)
+        await _run_before(cap, messages, ctx=ctx)
+        assert store['prompt'].startswith(
+            'Original goal:\n<reminder_goal>Write a haiku about penguins.</reminder_goal>'
+        )
+
+    async def test_goal_falls_back_to_the_window_for_a_history_without_run_ids(self) -> None:
+        # Not a VCR test: the history is hand-built without run ids, as a pre-run-id recording would arrive.
+        store: dict[str, str] = {}
+        messages: list[ModelMessage] = [
+            ModelRequest(parts=[UserPromptPart('Write a haiku about penguins.')]),
+            ModelResponse(parts=[TextPart('Penguins waddle home.')]),
+            ModelRequest(parts=[UserPromptPart('Calculate the invoice total for PO-17.')]),
+        ]
+        ctx = _ctx(messages=messages)
+        ctx.run_id = 'run-2'
+        ctx.durability._patched = AsyncMock(return_value=True)
+        cap = await SystemReminders[None](
+            dynamic_reminders=[LLMReminder(interval=1, model=_capture_model(store))]
+        ).for_run(ctx)
+        await _run_before(cap, messages, ctx=ctx)
+        assert store['prompt'].startswith(
+            'Original goal:\n<reminder_goal>Write a haiku about penguins.</reminder_goal>'
         )
 
     @pytest.mark.parametrize(
