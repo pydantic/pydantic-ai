@@ -323,6 +323,12 @@ def test_code_from_paste_state_binding() -> None:
     assert code_from_paste(text='https://x/cb?state=s&code=c', state='s') == 'c'
     with pytest.raises(UserError, match='different login'):
         code_from_paste(text='https://x/cb?code=c', state='s')
+    with pytest.raises(UserError, match='different login'):
+        code_from_paste(text='https://x/cb?state=other&code=c', state='s')
+    with pytest.raises(UserError, match='different login'):
+        code_from_paste(text='https://x/cb?state=café&code=c', state='s')
+    with pytest.raises(UserError, match='different login'):
+        code_from_paste(text='https://x/cb?state=' + chr(0xDCFF) + '&code=c', state='s')
 
 
 async def test_auth_failures(monkeypatch: pytest.MonkeyPatch) -> None:
