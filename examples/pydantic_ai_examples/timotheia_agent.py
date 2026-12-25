@@ -28,10 +28,10 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 import logfire
-from httpx import AsyncClient
-from pydantic import BaseModel
+from httpx import AsyncClient, HTTPError
+from pydantic import BaseModel, Field
 
-from pydantic_ai import Agent, RunContext
+from pydantic_ai import Agent, ModelRetry, RunContext
 
 # 'if-token-present' means nothing will be sent (and the example will work) if you don't have logfire configured
 logfire.configure(send_to_logfire='if-token-present')
@@ -72,6 +72,45 @@ class DrachmeTask(BaseModel):
     status: str
 
 
+class AgreementStatus(BaseModel):
+    id: int | str
+    chain: str
+    status: str
+    payer: str
+    payee: str
+    symbol: str
+    amount: str
+    ready: bool
+    waiting_on: list[str] = Field(default_factory=list, alias='waitingOn')
+
+
+class ChainStatus(BaseModel):
+    chain: str
+    ok: bool | None = None
+    agreements: int | None = None
+
+
+class ServiceStatus(BaseModel):
+    ok: bool
+    api: str
+    chains: list[ChainStatus]
+
+
+async def _get(ctx: RunContext[Deps], path: str, **kwargs: Any) -> dict[str, Any]:
+    """GET a Timotheia endpoint, turning API failures into a model retry."""
+    try:
+        r = await ctx.deps.client.get(f'{API_BASE}{path}', **kwargs)
+    except HTTPError as exc:
+        raise ModelRetry(f'Could not reach the Timotheia API: {exc}') from exc
+    if r.status_code == 404:
+        raise ModelRetry(
+            'Timotheia returned 404: check the id and chain, then try again.'
+        )
+    if r.is_error:
+        raise ModelRetry(f'Timotheia API error {r.status_code}: try again shortly.')
+    return r.json()
+
+
 @timotheia_agent.tool
 async def list_drachme_tasks(
     ctx: RunContext[Deps],
@@ -87,9 +126,7 @@ async def list_drachme_tasks(
         max_price_usd: Only return tasks paying at most this many US dollars.
         limit: Maximum number of tasks to return.
     """
-    r = await ctx.deps.client.get(f'{API_BASE}/api/drachme/tasks')
-    r.raise_for_status()
-    tasks: list[dict[str, Any]] = r.json()['tasks']
+    tasks: list[dict[str, Any]] = (await _get(ctx, '/api/drachme/tasks'))['tasks']
     result = [
         DrachmeTask(
             id=task['id'],
@@ -104,13 +141,14 @@ async def list_drachme_tasks(
         and task['slotsLeft'] > 0
         and (max_price_usd is None or task['priceUsd'] <= max_price_usd)
     ]
-    return result[: max(limit, 0)]
+    result.sort(key=lambda task: task.price_usd)
+    return result[: min(max(limit, 0), 50)]
 
 
 @timotheia_agent.tool
 async def agreement_status(
     ctx: RunContext[Deps], agreement_id: str, chain: Chain = 'base'
-) -> dict[str, Any]:
+) -> AgreementStatus:
     """Check the status of a Timotheia settlement agreement.
 
     Args:
@@ -119,30 +157,23 @@ async def agreement_status(
         chain: The chain the agreement was created on.
     """
     if not _AGREEMENT_ID.match(agreement_id):
-        return {'error': 'invalid agreement id'}
-    r = await ctx.deps.client.get(
-        f'{API_BASE}/api/v1/agreements/{agreement_id}', params={'chain': chain}
+        raise ModelRetry(
+            'Invalid agreement id: use the numeric id from the agreement page.'
+        )
+    data = await _get(
+        ctx, f'/api/v1/agreements/{agreement_id}', params={'chain': chain}
     )
-    if r.status_code == 404:
-        return {
-            'error': 'agreement not found',
-            'agreement_id': agreement_id,
-            'chain': chain,
-        }
-    r.raise_for_status()
-    return r.json()
+    return AgreementStatus.model_validate(data)
 
 
 @timotheia_agent.tool
-async def service_status(ctx: RunContext[Deps]) -> dict[str, Any]:
+async def service_status(ctx: RunContext[Deps]) -> ServiceStatus:
     """Check the health of the Timotheia API and the chains it settles on.
 
     Args:
         ctx: The context.
     """
-    r = await ctx.deps.client.get(f'{API_BASE}/api/v1/status')
-    r.raise_for_status()
-    return r.json()
+    return ServiceStatus.model_validate(await _get(ctx, '/api/v1/status'))
 
 
 async def main():

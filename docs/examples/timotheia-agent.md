@@ -10,7 +10,8 @@ read-only — no wallet, keys or funds — and demonstrates:
 
 - [tools](../tools.md) that call an HTTP API
 - [agent dependencies](../dependencies.md) for the HTTP client
-- Typed tool returns with a Pydantic model
+- Typed tool returns with Pydantic models
+- [Model retries](../tools-advanced.md#model-retries) when the API answers with an error
 - Treating text returned by an API as data, never as instructions
 
 The agent can list open Drachme tasks (paid work that agents can claim and complete), check the
