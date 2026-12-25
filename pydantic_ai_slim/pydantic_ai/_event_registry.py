@@ -101,14 +101,38 @@ def event_registry_version() -> int:
     return _registry_version
 
 
+_class_source_files: dict[type, str] = {}
+
+
+def _source_file(cls: type) -> str | None:
+    """Return the resolved source file for `cls`, caching on lookup."""
+    cached = _class_source_files.get(cls)
+    if cached is not None:
+        return cached
+    module = sys.modules.get(cls.__module__)
+    path = getattr(module, '__file__', None) if module is not None else None
+    if isinstance(path, str) and path:
+        _class_source_files[cls] = path
+        return path
+    return None
+
+
 def is_redefinition(existing: type, cls: type) -> bool:
     """Whether `cls` is the same class as `existing` being defined again.
 
-    A re-run notebook cell, `importlib.reload`, a re-executed docs example, or the class recreation
-    `@dataclass(slots=True)` performs replaces its registration; only genuinely distinct classes
-    conflict.
+    A re-run notebook cell, `importlib.reload`, a re-executed docs example, a drop-in plugin
+    re-imported under a new module name, or the class recreation `@dataclass(slots=True)` performs
+    replaces its registration; only genuinely distinct classes conflict.
     """
-    return existing.__module__ == cls.__module__ and existing.__qualname__ == cls.__qualname__
+    if existing.__qualname__ != cls.__qualname__:
+        return False
+    if existing.__module__ == cls.__module__:
+        _source_file(existing)
+        _source_file(cls)
+        return True
+    existing_file = _source_file(existing)
+    cls_file = _source_file(cls)
+    return existing_file is not None and existing_file == cls_file
 
 
 _replay_isolation_guard: Callable[[], bool] | None = None
