@@ -1,6 +1,6 @@
 ## Area labeler
 
-This check does not look for vulnerabilities or bugs. It decides which review areas the pull request touches, so that each area is reviewed by someone who knows it. A label that proves unnecessary costs a short review. A missing label costs a change that nobody who knows the area checked. When unsure, include the area.
+This check does not look for vulnerabilities or bugs. It decides which review areas the pull request touches, so that each area is reviewed by someone who knows it. A label that proves unnecessary costs a short review. A missing label costs a change that nobody who knows the area checked. When unsure, include the area, unless its scope below says otherwise.
 
 Read the pull request title and body in `pr-details.json`, the changed file list, and the diffs. Judge each area by what the change does, not only by which paths it edits. A change outside an area's usual paths touches the area when it changes behavior the area owns: a new field on a message part touches message history even if it lives in a provider file, a change to how a model class builds its request touches models and providers, and a change to what a replayed call does touches durable execution. A change can touch several areas. A pull request that only mentions an area's topic without changing its behavior does not touch it.
 
