@@ -1818,23 +1818,20 @@ class TestIPythonCodeModeKernelLifecycle:
     ) -> None:
         """jupyter-client waits 5 seconds for the process it killed, then returns whether or not it has exited."""
         monkeypatch.setattr('pydantic_ai_harness.ipython_code_mode._kernel._KILLED_EXIT_POLL_SECONDS', 0)
-        is_alive = KernelManager._async_is_alive  # pyright: ignore[reportPrivateUsage]
-        polls = 0
+        managers: list[AsyncKernelManager] = []
 
-        async def give_up(manager: KernelManager, pollinterval: float = 0.1) -> None:
-            raise TimeoutError
-
-        async def alive_on_the_first_poll(manager: AsyncKernelManager) -> bool:
-            nonlocal polls
-            polls += 1
-            return await is_alive(manager) or polls == 1
+        async def give_up(manager: AsyncKernelManager, now: bool = False) -> None:
+            # Kept, as collecting the manager would reap the process.
+            managers.append(manager)
+            assert manager.provisioner is not None
+            await manager.provisioner.kill()
 
         kernel = IPythonKernel()
         [pid] = await _run(IPythonCodeMode(kernel=kernel), 'import os\nos.getpid()')
-        monkeypatch.setattr(KernelManager, '_async_wait', give_up)
-        monkeypatch.setattr(AsyncKernelManager, 'is_alive', alive_on_the_first_poll)
+        monkeypatch.setattr(AsyncKernelManager, 'shutdown_kernel', give_up)
         await kernel.shutdown()
         _assert_process_gone(pid)
+        assert len(managers) == 1
 
     async def test_shutdown_returns_when_the_killed_process_never_exits(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """A process blocked in the operating system can outlive `SIGKILL`; `shutdown()` is shielded, so it must give up."""
