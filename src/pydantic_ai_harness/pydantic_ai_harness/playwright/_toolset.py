@@ -1128,6 +1128,17 @@ CdpContextMode = Literal['new', 'default']
 """Whether a CDP-attached session creates an isolated context or uses the browser's default one."""
 
 
+def _normalize_session_policy(
+    policy: EgressPolicy | Callable[[], EgressPolicy | Awaitable[EgressPolicy]] | None,
+) -> tuple[EgressPolicy | None, Callable[[], EgressPolicy | Awaitable[EgressPolicy]] | None]:
+    """Split a static `EgressPolicy` from a dynamic policy resolver, rejecting other values."""
+    if policy is None or isinstance(policy, EgressPolicy):
+        return policy, None
+    if callable(policy):
+        return None, policy
+    raise UserError(f'`policy` must be an `EgressPolicy` or a callable returning one, got {type(policy).__name__}.')
+
+
 class PlaywrightBrowserSession:
     """One agent run's Chromium: how a page is obtained, guarded, and released.
 
@@ -1144,17 +1155,18 @@ class PlaywrightBrowserSession:
         page = await session.ensure_page()
     ```
 
-    `cdp_url` can also be a function, sync or async, that takes no arguments and
-    returns the endpoint: the first connect calls it, and its result is reused
-    until the session is entered again.
+    `policy`, `storage_state`, and `cdp_url` can each be a function, sync or
+    async, that takes no arguments and returns the value for this session: the
+    first browser tool call resolves them lazily under the launch lock, and
+    their results are reused until the session is entered again.
     """
 
     def __init__(
         self,
         *,
-        policy: EgressPolicy | None = None,
+        policy: EgressPolicy | Callable[[], EgressPolicy | Awaitable[EgressPolicy]] | None = None,
         headless: bool = True,
-        storage_state: StorageState | None = None,
+        storage_state: StorageState | Callable[[], StorageState | None | Awaitable[StorageState | None]] | None = None,
         cdp_url: str | Callable[[], str | Awaitable[str]] | None = None,
         cdp_context: CdpContextMode = 'new',
         auto_install_chromium: bool = False,
@@ -1168,10 +1180,24 @@ class PlaywrightBrowserSession:
                 raise UserError('`cdp_context="default"` requires `cdp_url`.')
             if storage_state is not None:
                 raise UserError('`storage_state` cannot be applied to the default CDP context.')
+        static_policy, self._policy_function = _normalize_session_policy(policy)
+        self._unresolved_policy: EgressPolicy | None = (
+            EgressPolicy(allowed_domains=[]) if self._policy_function is not None else None
+        )
+        self._resolved_dynamic_policy: EgressPolicy | None = None
+        policy = self._unresolved_policy if self._unresolved_policy is not None else static_policy
         self.policy = policy if policy is not None else EgressPolicy()
-        """Egress policy the route guard enforces, and the default for a toolset built on this session."""
+        """Egress policy the route guard enforces, and the default for a toolset built on this session.
+
+        When a callable policy is supplied, starts as a fail-closed deny-all `EgressPolicy(allowed_domains=[])`
+        until resolved lazily on first use (`ensure_page()` or `decide()`).
+        """
         self._headless = headless
-        self._storage_state = storage_state
+        self._storage_state_function: Callable[[], StorageState | None | Awaitable[StorageState | None]] | None = (
+            storage_state if callable(storage_state) else None
+        )
+        self._storage_state: StorageState | None = None if callable(storage_state) else storage_state
+        self._storage_state_resolved: bool = not callable(storage_state)
         self._cdp_url_function = None if cdp_url is None or isinstance(cdp_url, str) else cdp_url
         self._cdp_url = cdp_url if isinstance(cdp_url, str) else None
         self._cdp_context: CdpContextMode = cdp_context
@@ -1236,6 +1262,55 @@ class PlaywrightBrowserSession:
         operation's span cannot be recovered from the OpenTelemetry context there.
         The toolset publishes it here for the length of an operation instead.
         """
+
+    @property
+    def _policy_needs_resolution(self) -> bool:
+        return self._policy_function is not None and self.policy is self._unresolved_policy
+
+    async def resolve_policy(self) -> EgressPolicy:
+        """Return the session's egress policy, resolving a dynamic policy function once under `_launch_lock`."""
+        if not self._policy_needs_resolution:
+            return self.policy
+        async with self._launch_lock:
+            return await self._resolve_policy_unlocked()
+
+    async def _resolve_policy_unlocked(self) -> EgressPolicy:
+        """Resolve a dynamic `policy` function while `_launch_lock` is held; failures are not cached."""
+        if not self._policy_needs_resolution:
+            return self.policy
+        assert self._policy_function is not None
+        raw = self._policy_function()
+        resolved: object = await self._bounded(raw) if isinstance(raw, Awaitable) else raw
+        if not isinstance(resolved, EgressPolicy):
+            raise UserError(f'`policy` callable must return an `EgressPolicy`, got {type(resolved).__name__}.')
+        self.policy = resolved
+        self._resolved_dynamic_policy = resolved
+        return resolved
+
+    async def _resolve_storage_state_unlocked(self) -> StorageState | None:
+        """Resolve a dynamic `storage_state` function while `_launch_lock` is held; failures are not cached."""
+        if self._storage_state_resolved:
+            return self._storage_state
+        assert self._storage_state_function is not None
+        raw = self._storage_state_function()
+        resolved = await self._bounded(raw) if isinstance(raw, Awaitable) else raw
+        if resolved is not None and not isinstance(resolved, dict):
+            raise UserError(
+                f'`storage_state` callable must return a storage state dict or `None`, got {type(resolved).__name__}.'
+            )
+        self._storage_state = resolved
+        self._storage_state_resolved = True
+        return resolved
+
+    async def _resolve_cdp_url_unlocked(self) -> str | None:
+        """Resolve a dynamic `cdp_url` function while `_launch_lock` is held; failures are not cached."""
+        if self._cdp_url is None and self._cdp_url_function is not None:
+            endpoint = self._cdp_url_function()
+            resolved: object = await self._bounded(endpoint) if isinstance(endpoint, Awaitable) else endpoint
+            if not isinstance(resolved, str) or not resolved.strip():
+                raise UserError('`cdp_url` callable must return a non-empty URL string.')
+            self._cdp_url = resolved
+        return self._cdp_url
 
     def record(self, event: BrowserEvent) -> None:
         """Log a browser event and attach it to the operation that was running.
@@ -1467,6 +1542,10 @@ class PlaywrightBrowserSession:
         is the documented exception.
         """
         assert self._driver_cm is not None
+        # Resolve policy and storage state before starting the driver or launching/attaching to a browser,
+        # so an invalid resolver fails closed without launching Chromium or provisioning a remote browser.
+        await self._resolve_policy_unlocked()
+        await self._resolve_storage_state_unlocked()
         if self._driver is None:
             self._driver = await self._driver_cm.__aenter__()
             self._driver_entered = True
@@ -1570,6 +1649,11 @@ class PlaywrightBrowserSession:
     def cdp_context(self) -> CdpContextMode:
         """Which browser context the session uses."""
         return self._cdp_context
+
+    @property
+    def launch_timeout_ms(self) -> int:
+        """Deadline in milliseconds for browser launch, CDP attachment, and per-run resolver calls."""
+        return self._launch_timeout_ms
 
     def withholds_subframe(self, url: str) -> bool:
         """Whether the session keeps a subframe showing `url` from the agent.
@@ -1954,18 +2038,16 @@ class PlaywrightBrowserSession:
         gets `_enforced_policy_launch_args`, and `_launch_proxy` decides what it
         connects through.
         """
-        if self._cdp_url is None and self._cdp_url_function is not None:
-            endpoint = self._cdp_url_function()
-            self._cdp_url = await self._bounded(endpoint) if isinstance(endpoint, Awaitable) else endpoint
-        if self._cdp_url is not None:
+        cdp_url = await self._resolve_cdp_url_unlocked()
+        if cdp_url is not None:
             try:
                 # Without `no_defaults`, Playwright makes the default context save downloads to
                 # its own temporary directory and emulates focus in the user's tabs.
                 return await pw.chromium.connect_over_cdp(
-                    self._cdp_url, timeout=self._launch_timeout_ms, no_defaults=self._cdp_context == 'default'
+                    cdp_url, timeout=self._launch_timeout_ms, no_defaults=self._cdp_context == 'default'
                 )
             except PlaywrightError as exc:
-                raise PlaywrightError(_without_endpoint_credentials(str(exc), self._cdp_url)) from exc
+                raise PlaywrightError(_without_endpoint_credentials(str(exc), cdp_url)) from exc
         if await anyio.Path(pw.chromium.executable_path).exists():
             return await self._launch_chromium(pw)
         # Binary genuinely absent: raise a clear install hint, or fetch it when
@@ -2076,7 +2158,8 @@ class PlaywrightBrowserSession:
         is asked about: the route guard, the socket guard, the `navigate`
         pre-check, and the post-action re-check.
         """
-        return await refusal_reason(self.policy, request)
+        policy = await self.resolve_policy()
+        return await refusal_reason(policy, request)
 
     async def _route_guard(self, route: PlaywrightRoute, request: PlaywrightRequest) -> None:
         """Network-layer egress policy: abort what the policy refuses, pass the rest.
@@ -2307,6 +2390,15 @@ class PlaywrightBrowserSession:
         self._driver_cm = async_playwright()
         self._driver = None
         self._driver_entered = False
+        if (
+            self._policy_function is not None
+            and self._unresolved_policy is not None
+            and self.policy is self._resolved_dynamic_policy
+        ):
+            self.policy = self._unresolved_policy
+        if self._storage_state_function is not None:
+            self._storage_state = None
+            self._storage_state_resolved = False
         if self._cdp_url_function is not None:
             self._cdp_url = None
         self.launch_error = None
@@ -2800,6 +2892,21 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
             embedded frames. When `screenshot_on_navigate` is set, a screenshot is
             attached as image content for vision models.
         """
+        if (error := self._timeout_error(timeout_ms)) is not None:
+            return error
+        try:
+            await self._session.resolve_policy()
+        except PlaywrightTimeoutError as exc:
+            # `resolve_policy()` bounds the policy resolver with the session's `launch_timeout_ms`,
+            # not the per-call `timeout_ms` or toolset `navigation_timeout_ms`.
+            return await self._refuse(
+                'navigate', timeout_ms, self._playwright_error('navigate', exc, self._session.launch_timeout_ms)
+            )
+        except Exception:
+            with self._session.tracer.start_as_current_span(
+                'browser navigate', attributes={'browser.action': 'navigate', 'browser.outcome': 'error'}
+            ):
+                raise
         reason = await self._session.decide(EgressRequest(url=url, kind='navigation'))
         if reason is not None:
             # Refused before `_in_operation`, so a disallowed URL never launches Chromium.

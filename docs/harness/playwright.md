@@ -179,8 +179,8 @@ not raised to abort the agent run.
 | Option | Default | Purpose |
 |---|---|---|
 | `headless` | `True` | Run Chromium without a visible window (suits servers and CI). |
-| `allowed_domains` | `None` | Egress allowlist for navigation and data requests; `None` allows every public host (see [Egress](#egress-and-ssrf)). |
-| `policy` | `None` | Full `EgressPolicy`, for rules the two shorthands cannot express. Mutually exclusive with them. |
+| `allowed_domains` | `None` | Egress allowlist (or a function of the run context returning one) for navigation and data requests; `None` allows every public host (see [Egress](#egress-and-ssrf)). |
+| `policy` | `None` | Full `EgressPolicy` (or a function of the run context returning one), for rules the two shorthands cannot express. Mutually exclusive with them. |
 | `block_private_addresses` | `True` | Refuse private, loopback, link-local and other reserved addresses, whether written as an IP or reached through a hostname that resolves to one (see [Egress](#egress-and-ssrf)). |
 | `screenshot_on_navigate` | `False` | Attach a screenshot to every `navigate` result. |
 | `max_content_tokens` | `4000` | Approximate token budget for every textual tool result. |
@@ -188,7 +188,7 @@ not raised to abort the agent run.
 | `navigation_timeout_ms` | `60000` | Default deadline for navigation and load settling, and for starting or attaching to the browser. `0` disables it. |
 | `chromium_sandbox` | `True` | Run the launched Chromium with its renderer sandbox. Turn it off only where the sandbox cannot start (a container without the kernel privileges it needs). Ignored when attaching over CDP (`cdp_url`). |
 | `auto_install_chromium` | `False` | Fetch Chromium automatically when the binary is missing. |
-| `storage_state` | `None` | Playwright storage state (cookies + localStorage) loaded at launch; see [Authenticated sites](#authenticated-sites). |
+| `storage_state` | `None` | Playwright storage state (cookies + localStorage), or a function of the run context returning one (or `None`), loaded at launch; see [Authenticated sites](#authenticated-sites). |
 | `cdp_url` | `None` | Attach to a Chromium already running at this CDP endpoint, or at the one a function of the run context returns, instead of launching one; see [Attaching to a running browser](#attaching-to-a-running-browser). |
 | `cdp_context` | `'new'` | Choose `'new'` for an isolated context or `'default'` for the default context's sign-ins and tabs. Only `'default'` requires a CDP endpoint and excludes `storage_state`. |
 
@@ -382,6 +382,67 @@ disconnects, so record what the function created on the run's deps as soon as
 the provider returns it, and delete or sleep it once `agent.run` returns, as
 above. A spec cannot carry a function, so `from_spec` takes only an endpoint
 string.
+
+### Multi-tenant per-run configuration
+
+`storage_state`, `allowed_domains`, and `policy` also accept a sync or async
+function of `RunContext[Deps]`, so one shared `Agent` can serve concurrent
+tenants with isolated browsers, cookies, and egress rules:
+
+```python {run_agent="agent"}
+from dataclasses import dataclass
+
+from playwright.async_api import StorageState
+
+from pydantic_ai import Agent, RunContext
+from pydantic_ai_harness.playwright import PlaywrightBrowser
+
+
+@dataclass
+class TenantDeps:
+    tenant_id: str
+    cdp_url: str
+    cookies: StorageState | None
+    allowed_domains: list[str]
+
+
+async def tenant_cdp_url(ctx: RunContext[TenantDeps]) -> str:
+    return ctx.deps.cdp_url
+
+
+async def tenant_storage_state(ctx: RunContext[TenantDeps]) -> StorageState | None:
+    return ctx.deps.cookies
+
+
+def tenant_domains(ctx: RunContext[TenantDeps]) -> list[str]:
+    return ctx.deps.allowed_domains
+
+
+agent = Agent(
+    '{{ anthropic:medium }}',
+    deps_type=TenantDeps,
+    capabilities=[
+        PlaywrightBrowser(
+            cdp_url=tenant_cdp_url,
+            storage_state=tenant_storage_state,
+            allowed_domains=tenant_domains,
+        ),
+    ],
+)
+```
+
+For rules beyond an allowlist, pass `policy=lambda ctx: EgressPolicy(...)`
+instead of `allowed_domains`. Each function is resolved lazily on the first
+browser tool call of a run under the session's launch lock and frozen for that
+run (`navigation_timeout_ms` bounds async functions only; make a function async
+if it performs I/O). A `storage_state` function may return `None` for an
+unauthenticated context and fails closed with `UserError` on any non-`dict`
+non-`None` value. `cdp_url`, `allowed_domains`, and `policy` functions all fail
+closed with `UserError` if they return `None` or an invalid value (a blank
+string for `cdp_url`; return `[]` from `allowed_domains` to deny all domains).
+When `allowed_domains` or `policy` is a function, the capability's system
+instructions use a fixed, cache-stable notice rather than invoking the function
+before the run browses.
 
 ## Lifecycle
 

@@ -7,9 +7,9 @@ recorded in the `_toolset` module docstring.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Awaitable, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeGuard
 
 from pydantic_ai import AgentRunResult, RunContext
 from pydantic_ai.capabilities import AbstractCapability, WrapRunHandler
@@ -27,11 +27,37 @@ from pydantic_ai_harness.playwright._toolset import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Callable
 
     from playwright.async_api import StorageState
 
     from pydantic_ai.durable_exec import DurabilityEngineSpec
+
+_DYNAMIC_POLICY_DESCRIPTION = (
+    'restricted by an application-defined network policy '
+    '(if a request is blocked, do not retry or try to work around it)'
+)
+
+
+def _is_object_sequence(value: object) -> TypeGuard[Sequence[object]]:
+    return not isinstance(value, (str, bytes, bytearray)) and isinstance(value, Sequence)
+
+
+def _validate_allowed_domains(value: object) -> list[str]:
+    """Validate the return value of a dynamic `allowed_domains` callable, failing closed with `UserError`."""
+    if not _is_object_sequence(value):
+        raise UserError(
+            '`allowed_domains` callable must return a list of domain strings (use `[]` to block all domains).'
+        )
+    domains: list[str] = []
+    for item in value:
+        if not isinstance(item, str):
+            raise UserError(
+                '`allowed_domains` callable must return a list of domain strings (use `[]` to block all domains).'
+            )
+        domains.append(item)
+    return domains
+
 
 _INSTRUCTIONS = """\
 You have a real web browser powered by Playwright. Use it for pages the lighter tools cannot handle:
@@ -138,8 +164,10 @@ class PlaywrightBrowser(AbstractCapability[AgentDepsT]):
     headless: bool = True
     """Run Chromium without a visible window. `True` suits servers and CI."""
 
-    allowed_domains: list[str] | None = None
-    """Egress allowlist. `None` (default) allows every public host -- see the egress note above.
+    allowed_domains: list[str] | Callable[[RunContext[AgentDepsT]], list[str] | Awaitable[list[str]]] | None = None
+    """Egress allowlist, or a sync/async function of the run context returning one.
+
+    `None` (default) allows every public host -- see the egress note above.
 
     Each entry matches its exact host and any subdomain, so `example.com` reaches
     `api.example.com`. It bounds top-level navigation and the requests a page's
@@ -152,18 +180,26 @@ class PlaywrightBrowser(AbstractCapability[AgentDepsT]):
     interception checks redirect hops and worker HTTP requests the route guard
     misses.
 
+    Also accepts a sync/async `(ctx: RunContext) -> list[str]` resolved lazily once
+    per run (an async function is bounded by `navigation_timeout_ms`; `[]` denies
+    all, invalid returns raise `UserError`).
+
     For anything this does not express -- a denylist, apex-only matching, locking
     down every request type, a rule of your own -- pass an `EgressPolicy` as
     `policy` instead.
     """
 
-    policy: EgressPolicy | None = None
-    """Full egress policy, for rules the two shorthands above cannot express.
+    policy: EgressPolicy | Callable[[RunContext[AgentDepsT]], EgressPolicy | Awaitable[EgressPolicy]] | None = None
+    """Full egress policy, or a sync/async function of the run context returning one.
 
     Mutually exclusive with `allowed_domains` and `block_private_addresses`, which
     build the default policy when this is unset. Subclass `EgressPolicy` and
     override `refuse` for a decision the fields do not cover. Absent from
     `from_spec`, since a policy can carry arbitrary code.
+
+    Also accepts a sync/async `(ctx: RunContext) -> EgressPolicy` resolved lazily
+    once per run (an async function is bounded by `navigation_timeout_ms`; invalid
+    returns raise `UserError`).
     """
 
     block_private_addresses: bool = True
@@ -216,8 +252,10 @@ class PlaywrightBrowser(AbstractCapability[AgentDepsT]):
     download instead.
     """
 
-    storage_state: StorageState | None = field(default=None, repr=False)
-    """Playwright storage state (cookies, localStorage) loaded into the browser context at launch.
+    storage_state: (
+        StorageState | Callable[[RunContext[AgentDepsT]], StorageState | None | Awaitable[StorageState | None]] | None
+    ) = field(default=None, repr=False)
+    """Playwright storage state (cookies, localStorage) loaded into the browser context at launch, or a function returning one.
 
     Obtain it in your own code -- `await context.storage_state()`, or
     `json.loads(Path('auth.json').read_text())` for a file written by
@@ -225,6 +263,10 @@ class PlaywrightBrowser(AbstractCapability[AgentDepsT]):
     it and the credentials never have to reach wherever the agent runs. This is
     session material equivalent to the account: keep it out of source control
     and out of logs, and discard it when the session expires.
+
+    Also accepts a sync/async `(ctx: RunContext) -> StorageState | None` resolved
+    lazily once per run (an async function is bounded by `navigation_timeout_ms`;
+    `None` skips saved state, any other non-`dict` raises `UserError`).
 
     An object rather than a path so the capability never assumes a filesystem it
     can read: agents often run where the local disk is neither durable nor
@@ -244,9 +286,11 @@ class PlaywrightBrowser(AbstractCapability[AgentDepsT]):
     and its endpoint is reused for the rest of that run, including connection
     retries; a run without browser calls never calls it. `navigation_timeout_ms`
     bounds an async call: one that times out is a tool error, and the next
-    browser tool call tries again. An exception the function raises ends the
-    run. At run end the capability only disconnects, so a browser the function
-    created is the app's to delete, for example from a handle it kept on
+    browser tool call tries again. Returning `None`, a blank string, or a
+    non-string fails closed with `UserError` instead of launching a local
+    browser. An exception the function raises ends the run. At run end the
+    capability only disconnects, so a browser the function created is the app's
+    to delete, for example from a handle it kept on
     `ctx.deps`. A function cannot be supplied through a serializable spec.
     """
 
@@ -293,7 +337,7 @@ class PlaywrightBrowser(AbstractCapability[AgentDepsT]):
     # the same way compare equal, which is what lets `combine` treat them as one.
     _session: PlaywrightBrowserSession = field(init=False, repr=False, compare=False)
     _toolset: PlaywrightBrowserToolset[AgentDepsT] = field(init=False, repr=False, compare=False)
-    _policy: EgressPolicy = field(init=False, repr=False, compare=False)
+    _static_policy: EgressPolicy | None = field(init=False, repr=False, compare=False)
     _run_ctx: RunContext[AgentDepsT] | None = field(default=None, init=False, repr=False, compare=False)
     _held_by_run: bool = field(default=False, init=False, repr=False, compare=False)
     """Whether `wrap_run` holds the session, which it does unless this copy was loaded mid-run."""
@@ -306,13 +350,29 @@ class PlaywrightBrowser(AbstractCapability[AgentDepsT]):
                 'Pass either policy or the allowed_domains/block_private_addresses shorthands, not both: '
                 'set those fields on the policy instead, so one object decides.'
             )
-        self._policy = self.policy or EgressPolicy(
-            allowed_domains=self.allowed_domains, block_private_addresses=self.block_private_addresses
-        )
+        session_policy: EgressPolicy | Callable[[], EgressPolicy | Awaitable[EgressPolicy]]
+        if isinstance(self.policy, EgressPolicy):
+            self._static_policy = self.policy
+            session_policy = self.policy
+        elif callable(self.policy):
+            self._static_policy = None
+            session_policy = self._call_policy
+        elif self.policy is not None:
+            raise UserError(
+                f'`policy` must be an `EgressPolicy` or a callable returning one, got {type(self.policy).__name__}.'
+            )
+        elif callable(self.allowed_domains):
+            self._static_policy = None
+            session_policy = self._call_allowed_domains_policy
+        else:
+            self._static_policy = EgressPolicy(
+                allowed_domains=self.allowed_domains, block_private_addresses=self.block_private_addresses
+            )
+            session_policy = self._static_policy
         self._session = PlaywrightBrowserSession(
-            policy=self._policy,
+            policy=session_policy,
             headless=self.headless,
-            storage_state=self.storage_state,
+            storage_state=self._call_storage_state if callable(self.storage_state) else self.storage_state,
             cdp_url=self._call_cdp_url if callable(self.cdp_url) else self.cdp_url,
             cdp_context=self.cdp_context,
             auto_install_chromium=self.auto_install_chromium,
@@ -331,6 +391,26 @@ class PlaywrightBrowser(AbstractCapability[AgentDepsT]):
         """Call the `cdp_url` function with the context of the run this instance serves."""
         assert callable(self.cdp_url) and self._run_ctx is not None
         return self.cdp_url(self._run_ctx)
+
+    def _call_storage_state(self) -> StorageState | None | Awaitable[StorageState | None]:
+        """Call the `storage_state` function with the context of the run this instance serves."""
+        assert callable(self.storage_state) and self._run_ctx is not None
+        return self.storage_state(self._run_ctx)
+
+    def _call_policy(self) -> EgressPolicy | Awaitable[EgressPolicy]:
+        """Call the `policy` function with the context of the run this instance serves."""
+        assert callable(self.policy) and not isinstance(self.policy, EgressPolicy) and self._run_ctx is not None
+        return self.policy(self._run_ctx)
+
+    async def _call_allowed_domains_policy(self) -> EgressPolicy:
+        """Call the `allowed_domains` function with the run context and build the session's `EgressPolicy`."""
+        assert callable(self.allowed_domains) and self._run_ctx is not None
+        raw = self.allowed_domains(self._run_ctx)
+        resolved: object = await raw if isinstance(raw, Awaitable) else raw
+        return EgressPolicy(
+            allowed_domains=_validate_allowed_domains(resolved),
+            block_private_addresses=self.block_private_addresses,
+        )
 
     @classmethod
     def combine(cls, capabilities: Sequence[AbstractCapability[AgentDepsT]]) -> AbstractCapability[AgentDepsT]:
@@ -354,11 +434,12 @@ class PlaywrightBrowser(AbstractCapability[AgentDepsT]):
 
     def get_instructions(self) -> Callable[[RunContext[AgentDepsT]], str | None]:
         """When-to-use guidance for the browser."""
+        allowed_domains = (
+            self._static_policy.describe() if self._static_policy is not None else _DYNAMIC_POLICY_DESCRIPTION
+        )
 
         def _instructions(ctx: RunContext[AgentDepsT]) -> str | None:
-            return _INSTRUCTIONS.format(
-                max_content_tokens=self.max_content_tokens, allowed_domains=self._policy.describe()
-            )
+            return _INSTRUCTIONS.format(max_content_tokens=self.max_content_tokens, allowed_domains=allowed_domains)
 
         return _instructions
 
