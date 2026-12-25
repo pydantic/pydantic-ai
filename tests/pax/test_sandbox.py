@@ -2790,6 +2790,64 @@ class TestAgent37:
         await provider.close(backend)
         await provider.delete(ref)
 
+    async def test_github_token_absent_from_telemetry(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+        """With Pax's observability plugin on and content included, the GitHub token reaches no exported span."""
+        from tests.pax.test_logfire import Recorder, close as close_plugin, load_logfire, make_host
+
+        save_key(name='AGENT37_API_KEY', value=AGENT37_KEY)
+        recorder = Recorder()
+        monkeypatch.setattr('pydantic_ai_pax.builtin_plugins.logfire.logfire.configure', recorder.configure)
+        # The transport delegates to the wire before instrumentation wraps it, as in test_logfire's httpx tests:
+        # a MockTransport would bypass the instrumentor's class-level wrap and trace nothing.
+        wire = FakeAgent37Wire(home=str(tmp_path / 'home'), working_dir=str(tmp_path / 'workspace'))
+
+        async def handle_async_request(
+            transport: httpx2.AsyncHTTPTransport, request: httpx2.Request
+        ) -> httpx2.Response:
+            del transport
+            return await wire.handle(request)
+
+        monkeypatch.setattr(httpx2.AsyncHTTPTransport, 'handle_async_request', handle_async_request)
+
+        real_client = httpx2.AsyncClient
+
+        def client(*args: object, **kwargs: object) -> httpx2.AsyncClient:
+            del args, kwargs
+            made = real_client(transport=httpx2.AsyncHTTPTransport())
+            wire.clients.append(made)
+            return made
+
+        plugin = load_logfire(make_host(httpx=True, include_content=True, ui_events=False))
+        await plugin.dispatch(SessionStart(agent=Agent(TestModel())))
+        monkeypatch.setattr(httpx2, 'AsyncClient', client)
+        provider = agent37_provider.Agent37Provider(working_dir=wire.working_dir)
+        try:
+            ref, backend = await provider.create(github=GITHUB)
+            await give_github_login(backend, GITHUB)
+        finally:
+            await close_plugin(plugin)
+        serialized = json.dumps(
+            [
+                {
+                    'name': span.name,
+                    'attributes': dict(span.attributes or {}),
+                    'events': [
+                        {'name': event.name, 'attributes': dict(event.attributes or {})} for event in span.events
+                    ],
+                }
+                for span in recorder.spans()
+            ],
+            default=str,
+        )
+        # The exec requests really were traced...
+        assert 'sandbox.agent37.app' in serialized
+        # ...but the token is in none of it, plain or base64-encoded.
+        assert GITHUB.token not in serialized
+        assert base64.b64encode(GITHUB.token.encode()).decode() not in serialized
+        await provider.close(backend)
+        await provider.delete(ref)
+        assert all(client.is_closed for client in wire.clients)
+
     async def test_a_create_that_never_reaches_agent37_leaves_nothing_behind(
         self, fake_agent37: FakeAgent37Wire
     ) -> None:
