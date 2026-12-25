@@ -2,8 +2,10 @@
 
 The harness backend offers no proxy that could sign requests, and no secret to hold the token for one: it takes
 an API key and an HTTP client, and create options for metadata, sleeping and auto-deleting. So `give_github_login`
-writes the token into the instance's home, through the backend's file operations, and it goes when the instance
-is deleted. An instance keeps its files until it is deleted.
+writes the token into the instance's home. The backend has no file API, so the token reaches the instance
+base64-encoded inside the exec request's body sent to Agent37's API, never in a URL, as `Workspace` writes files
+there; anyone who can read those requests, or anything run in the instance, can read it too. It goes when the
+instance is deleted. An instance keeps its files until it is deleted.
 
 The harness backend takes each command's environment on the command itself, inside the launch argument of the
 exec request's body, so a key `request_env` sets travels that way and reaches no URL. Pax's backend below merges
