@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import importlib.util
 import io
 import logging
 import os
@@ -599,8 +598,9 @@ _FIXTURES_OF_EVERY_TEST = {
     '_finalize_this_tests_garbage',
     # pytest and its plugins
     'cassette',
-    # `devtools` stopped shipping a pytest plugin in 0.13; the lowest-versions CI legs install an older one
-    *(['insert_assert_maybe_fail'] if importlib.util.find_spec('devtools.pytest_plugin') else []),
+    # `devtools` stopped shipping a pytest plugin in 0.13; the lowest-versions CI legs install an older one, which pytest
+    # loads before it collects this module. `find_spec` would import `devtools`, and with it part of `sqlalchemy`.
+    *(['insert_assert_maybe_fail'] if 'devtools.pytest_plugin' in sys.modules else []),
     'monkeypatch',
     'snapshot_check',
     'vcr',
