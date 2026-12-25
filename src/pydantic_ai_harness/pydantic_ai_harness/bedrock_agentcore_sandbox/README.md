@@ -60,7 +60,7 @@ The follow-up run finds the session in the message history and works in it, so t
 
 ## Choose the tools
 
-For a narrower agent, use [`Shell`](../shell/) and [`FileSystem`](../filesystem/) instead of `Coder`, or write your own tool:
+For a narrower agent, use [`Shell`](../shell/) and [`FileSystem`](../file_system/) instead of `Coder`, or write your own tool:
 
 ```python {names="defined"}
 from pydantic_ai import Agent, RunContext
