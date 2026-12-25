@@ -103,12 +103,15 @@ class OAuthFlow(ABC, Generic[CredentialsT]):
                     return
                 params = {name: values[0] for name, values in parse_qs(url.query).items()}
                 # Compared in constant time on encoded bytes: the supplied `state` comes from
-                # whoever sends the request, and `compare_digest` on `str` raises on non-ASCII.
+                # whoever sends the request, `compare_digest` on `str` raises on non-ASCII, and
+                # `surrogatepass` keeps any lone surrogate from raising on encode.
                 supplied_state = params.get('state')
                 if (
                     url.path == callback_path
                     and supplied_state is not None
-                    and secrets.compare_digest(supplied_state.encode(), expected_state.encode())
+                    and secrets.compare_digest(
+                        supplied_state.encode(errors='surrogatepass'), expected_state.encode(errors='surrogatepass')
+                    )
                 ):
                     if params.get('code'):
                         callback.update(params)

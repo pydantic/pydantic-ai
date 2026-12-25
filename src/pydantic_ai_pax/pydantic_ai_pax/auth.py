@@ -261,9 +261,12 @@ def code_from_paste(*, text: str, state: str) -> str:
     params = {name: values[0] for name, values in parse_qs(urlparse(text).query).items()}
     if 'code' not in params and 'error' not in params:
         return text
-    # Compared in constant time on encoded bytes, so a non-ASCII `state` cannot raise.
+    # Compared in constant time on encoded bytes, so a non-ASCII `state` cannot raise; a pasted
+    # lone surrogate (from undecodable stdin bytes) encodes under `surrogatepass` instead.
     supplied_state = params.get('state')
-    if supplied_state is None or not secrets.compare_digest(supplied_state.encode(), state.encode()):
+    if supplied_state is None or not secrets.compare_digest(
+        supplied_state.encode(errors='surrogatepass'), state.encode(errors='surrogatepass')
+    ):
         raise UserError('That URL belongs to a different login attempt. Run /login openai-codex again.')
     if error := params.get('error'):
         raise UserError(f'Authorization failed: {error}')

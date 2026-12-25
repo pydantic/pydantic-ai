@@ -413,13 +413,17 @@ async def test_codex_nested_refresh_token_reused_says_to_sign_in_again():
             await client.get(CODEX_URL)
 
 
-async def test_credential_source_save_survives_cancellation():
-    """Cancelling the request during a slow `save()` still persists the rotated set.
+@pytest.mark.parametrize('native_cancel', [False, True])
+async def test_credential_source_save_survives_cancellation(native_cancel: bool):
+    """A cancellation during `save()` must not make the next refresh re-spend the spent grant.
 
-    On main the cancellation interrupts `save()`, the store keeps the spent token, and the next
-    refresh adopts it back instead of spending the rotated one.
+    Without the fix, the cancellation interrupts `save()` before `_unsaved_predecessor` is set,
+    so the next 401 refresh adopts the store's spent set over the in-memory rotation instead of
+    spending the rotated `refresh-2`. Covered for both an anyio scope cancel and a native
+    `task.cancel()`, which pierces anyio shields.
     """
     grants: list[str] = []
+    new_token_calls: list[int] = []
     save_started = anyio.Event()
     save_released = anyio.Event()
 
@@ -427,7 +431,10 @@ async def test_credential_source_save_survives_cancellation():
         if request.url.host == 'auth.openai.com':
             grants.append(dict(parse_qsl(request.content.decode()))['refresh_token'])
             return httpx2.Response(200, json=TOKEN_RESPONSE)
-        return httpx2.Response(200)
+        if request.headers['authorization'] == f'Bearer {TOKEN_RESPONSE["access_token"]}':
+            new_token_calls.append(1)
+            return httpx2.Response(401 if len(new_token_calls) == 1 else 200)
+        return httpx2.Response(401)
 
     class SlowSource(FakeCredentialSource):
         async def save(self, credentials: OpenAICodexCredentials) -> None:
@@ -438,19 +445,26 @@ async def test_credential_source_save_survives_cancellation():
     source = SlowSource(make_credentials(exp=time.time() - 100))
     async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as client:
         provider = OpenAICodexProvider(credential_source=source, http_client=client)
-        with anyio.fail_after(READINESS_WAIT_TIMEOUT), anyio.CancelScope() as scope:
-            async with anyio.create_task_group() as tg:
-                tg.start_soon(client.get, CODEX_URL)
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            if native_cancel:
+                request_task = asyncio.create_task(client.get(CODEX_URL))
                 await save_started.wait()
-                # Cancel the triggering request while `save()` is in flight, then let the
-                # shielded save finish: the rotated set must still land in the store.
-                scope.cancel()
+                request_task.cancel()
                 save_released.set()
-        assert source.credentials.refresh_token == 'refresh-2'
+                with pytest.raises(asyncio.CancelledError):
+                    await request_task
+            else:
+                with anyio.CancelScope() as scope:
+                    async with anyio.create_task_group() as tg:
+                        tg.start_soon(client.get, CODEX_URL)
+                        await save_started.wait()
+                        scope.cancel()
+                        save_released.set()
         assert provider.credentials.refresh_token == 'refresh-2'
+        # The next 401 spends the in-memory rotation, not the spent set still in the store.
         assert (await client.get(CODEX_URL)).status_code == 200
 
-    assert grants == ['refresh-1']
+    assert grants == ['refresh-1', 'refresh-2']
     assert source.saves == ['access-new']
 
 
