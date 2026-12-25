@@ -1476,6 +1476,8 @@ The details:
 
     Cancellation is terminal: a hook may observe it and clean up, but returning a result to recover the run does not work. The run re-asserts the cancellation at the next step boundary.
 
+    The `CancelledError` is the same whoever stopped the run. [`RunContext.cancel_requested`][pydantic_ai.tools.RunContext.cancel_requested] tells a stop Pydantic AI made itself, which ends the run with [`RunCancelled`][pydantic_ai.exceptions.RunCancelled], from a cancellation that came from outside. [`RunContext.timed_out`][pydantic_ai.tools.RunContext.timed_out] tells that the run's [deadline](../timeouts.md#bounding-a-whole-run) passed, so it ends with [`RunTimedOut`][pydantic_ai.exceptions.RunTimedOut].
+
     Under an `anyio` cancellation, such as an `anyio.fail_after()` deadline around the run, cleanup that awaits in `on_run_error`, `after_run`, or after `handler()` in `wrap_run` or `wrap_node_run` is cut at its next `await`. Run cleanup that must finish inside `anyio.CancelScope(shield=True)`. Bound shielded cleanup that does I/O with `anyio.move_on_after(..., shield=True)` instead, so a hung call can't hang the run indefinitely.
 
 ### Node hooks

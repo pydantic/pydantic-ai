@@ -33,6 +33,7 @@ from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.models.wrapper import WrapperModel
+from pydantic_ai.run import AgentRunResult
 from pydantic_ai.usage import RequestUsage, RunUsage
 
 from .conftest import IsDatetime, IsNow, IsStr
@@ -356,6 +357,74 @@ async def test_deadline_and_remaining_time_on_run_context():
     seen.clear()
     await agent.run('go')
     assert seen == [(None, None)]
+
+
+@dataclass
+class _StopReasons(AbstractCapability[object]):
+    """Records what `on_run_error` can tell about the stop of a run from its `RunContext`."""
+
+    seen: list[tuple[str, bool, bool]]
+
+    async def on_run_error(self, ctx: RunContext[object], *, error: BaseException) -> AgentRunResult[object]:
+        self.seen.append((type(error).__name__, ctx.cancel_requested, ctx.timed_out))
+        raise error
+
+
+async def test_run_context_tells_a_timed_out_run_in_on_run_error():
+    """A deadline reaches `on_run_error` as a bare `CancelledError`: the context says the run timed out."""
+    seen: list[tuple[str, bool, bool]] = []
+    agent = Agent(FunctionModel(_never_returns), capabilities=[_StopReasons(seen)])
+
+    with pytest.raises(RunTimedOut):
+        await agent.run('go', timeout=SHORT_TIMEOUT)
+
+    assert seen == [('CancelledError', True, True)]
+
+
+async def test_run_context_tells_a_cancelled_run_from_a_timed_out_one():
+    seen: list[tuple[str, bool, bool]] = []
+    agent = Agent(TestModel(), capabilities=[_StopReasons(seen)])
+
+    @agent.tool
+    async def stop(ctx: RunContext[object]) -> str:
+        ctx.cancel()
+        await asyncio.Event().wait()
+        raise AssertionError('unreachable')  # pragma: no cover
+
+    with pytest.raises(RunCancelled):
+        await agent.run('go', timeout=LONG_TIMEOUT)
+
+    assert seen == [('CancelledError', True, False)]
+
+
+async def test_run_context_tells_an_external_cancellation_from_a_first_party_one():
+    """An external cancellation is the same `CancelledError`, with a deadline still ahead: the context names neither."""
+    seen: list[tuple[str, bool, bool]] = []
+    agent = Agent(FunctionModel(_never_returns), capabilities=[_StopReasons(seen)])
+
+    task = asyncio.create_task(agent.run('go', timeout=LONG_TIMEOUT))
+    await asyncio.sleep(SHORT_TIMEOUT)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert seen == [('CancelledError', False, False)]
+
+
+async def test_run_context_names_no_stop_on_a_run_that_finishes_or_without_a_run():
+    seen: list[tuple[bool, bool]] = []
+    agent = Agent(TestModel())
+
+    @agent.tool
+    def check(ctx: RunContext[object]) -> str:
+        seen.append((ctx.cancel_requested, ctx.timed_out))
+        return 'ok'
+
+    await agent.run('go', timeout=LONG_TIMEOUT)
+    assert seen == [(False, False)]
+
+    synthetic = RunContext[object](deps=None, model=TestModel(), usage=RunUsage())
+    assert (synthetic.cancel_requested, synthetic.timed_out) == (False, False)
 
 
 def _delegating_agent(sub_agent: Agent[object, str], *, sub_timeout: float | None) -> Agent[object, str]:

@@ -2058,6 +2058,32 @@ class RunContext(Generic[RunContextAgentDepsT]):
         cancellation.cancel_from_run_work()
 
     @property
+    def cancel_requested(self) -> bool:
+        """Whether Pydantic AI is stopping this run itself, so it ends with [`RunCancelled`][pydantic_ai.exceptions.RunCancelled].
+
+        `True` once [`cancel`][pydantic_ai.tools.RunContext.cancel], a
+        [`CancellationToken`][pydantic_ai.CancellationToken] or the run's
+        [`deadline`][pydantic_ai.tools.RunContext.deadline] requested the stop, and for the rest of the run.
+        `False` for a cancellation that comes from outside, such as `asyncio.timeout()` or a task group,
+        which reaches a capability as the same `asyncio.CancelledError`.
+
+        Always `False` when this `RunContext` isn't backed by a running agent, or across a
+        durable-execution serialization boundary such as a Temporal activity.
+        """
+        cancellation: RunCancellation | None = self._in_unit().__dict__.get('_cancellation')
+        return cancellation is not None and cancellation.cancel_requested
+
+    @property
+    def timed_out(self) -> bool:
+        """Whether this run is being stopped because its [`deadline`][pydantic_ai.tools.RunContext.deadline] passed, so it ends with [`RunTimedOut`][pydantic_ai.exceptions.RunTimedOut].
+
+        Implies [`cancel_requested`][pydantic_ai.tools.RunContext.cancel_requested], and is `False`
+        wherever that is.
+        """
+        cancellation: RunCancellation | None = self._in_unit().__dict__.get('_cancellation')
+        return cancellation is not None and cancellation.timed_out
+
+    @property
     def in_flight(self) -> InFlightRegistry:
         """The run's registry of [work that outlives the step that started it](../capabilities/custom.md#in-flight-work).
 
