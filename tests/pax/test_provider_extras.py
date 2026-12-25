@@ -64,8 +64,9 @@ def _extras(path: Path) -> dict[str, list[str]]:
 
 def _pin(dependencies: list[str], package: str) -> str:
     """The version pin Pax's dependency on `package` uses, such as `==1.{{ minor }}...`."""
-    [requirement] = [dependency for dependency in dependencies if dependency.startswith(f'{package}[')]
-    return requirement.partition(']')[2]
+    [requirement] = [dependency for dependency in dependencies if dependency.startswith(package)]
+    # The bracketless spelling has no `]` of its own to split on; the pin follows the package name.
+    return requirement.partition(']')[2] if requirement.startswith(f'{package}[') else requirement[len(package) :]
 
 
 SLIM = _extras(ROOT / 'pydantic_ai_slim' / 'pyproject.toml')
@@ -93,6 +94,10 @@ def test_pax_mirrors_every_slim_extra_it_does_not_exclude() -> None:
 
 
 def test_all_installs_every_extra_but_local() -> None:
+    # `agent37` is excluded here on purpose, not by the bracket filter alone: its dependency carries no
+    # bracketed extra, because the base harness package already ships its backend, so `all` names no
+    # `agent37` for it to install and every Pax install already has it.
+    assert PAX['agent37'][0].startswith('pydantic-ai-harness==')
     sandboxes = sorted(
         name for name, deps in PAX.items() if name != LOCAL and deps[0].startswith('pydantic-ai-harness[')
     )
@@ -109,7 +114,8 @@ def test_pax_versions_and_pins_the_harness_like_the_harness_versions_itself() ->
     ]['format-jinja']
     assert PAX_PROJECT['tool']['uv-dynamic-versioning']['format-jinja'] == harness_format
     requirements = [*PAX_HOOK['dependencies'], *(dep for deps in PAX.values() for dep in deps)]
-    pins = {_pin([dep], 'pydantic-ai-harness') for dep in requirements if dep.startswith('pydantic-ai-harness[')}
+    # Both spellings: `pydantic-ai-harness[...]`, and the bracketless pin `agent37` uses.
+    pins = {_pin([dep], 'pydantic-ai-harness') for dep in requirements if dep.startswith('pydantic-ai-harness')}
     assert pins == {f'=={harness_format}'}
 
 

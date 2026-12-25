@@ -854,7 +854,7 @@ async def test_the_command_saves_the_setting_for_every_conversation(
         assert await commands.execute_async('/workspace') == (
             'This conversation runs on this machine. /workspace local smol or /workspace local boxlite or '
             '/workspace e2b or /workspace boxd or /workspace daytona or /workspace opensandbox or /workspace modal '
-            'or /workspace render or /workspace sprites or /workspace kubernetes moves a new conversation into a '
+            'or /workspace render or /workspace sprites or /workspace kubernetes or /workspace agent37 moves a new conversation into a '
             'sandbox. Its commands run in a bubblewrap wrapper around this folder; /workspace bubblewrap off turns '
             'it off.'
         )

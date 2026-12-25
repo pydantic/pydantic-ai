@@ -2746,6 +2746,9 @@ class TestAgent37:
     def test_missing(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv(agent37_provider.KEY_NAME, raising=False)
         provider = agent37_provider.Agent37Provider()
+        assert provider.missing(desktop=True) == (
+            'Agent37 has no desktop for /computer-use. Use another provider, such as e2b or daytona.'
+        )
         assert provider.missing() == (
             'Add your Agent37 API key in /keys as AGENT37_API_KEY. '
             'Make one at https://www.agent37.com/docs/agents-api/concepts#two-planes-one-key.'
@@ -2787,7 +2790,11 @@ class TestAgent37:
         await provider.close(backend)
         await provider.delete(ref)
 
-    async def test_a_failed_create_leaves_nothing_behind(self, fake_agent37: FakeAgent37Wire) -> None:
+    async def test_a_create_that_never_reaches_agent37_leaves_nothing_behind(
+        self, fake_agent37: FakeAgent37Wire
+    ) -> None:
+        # A connect error: nothing was sent, so no instance can exist. A response lost after Agent37
+        # received the create is not covered here; closing that case needs a harness change.
         save_key(name='AGENT37_API_KEY', value=AGENT37_KEY)
         fake_agent37.create_error = True
         with pytest.raises(WorkspaceError, match='The Agent37 control request failed\\.'):
@@ -4316,6 +4323,21 @@ async def test_e2b_create_and_delete_read_keys_off_the_event_loop(
     ref, _ = await e2b.create(github=None)
     assert reads == [False]
     await e2b.delete(ref)
+    assert reads == [False, False]
+
+
+@pytest.mark.skipif(find_spec('httpx2') is None, reason='httpx2 not installed')
+async def test_agent37_create_and_delete_read_keys_off_the_event_loop(
+    fake_agent37: FakeAgent37Wire, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Agent37, through its fake control and exec planes."""
+    save_key(name='AGENT37_API_KEY', value=AGENT37_KEY)
+    reads = _key_reads(monkeypatch, agent37_provider)
+    provider = agent37_provider.Agent37Provider(working_dir=fake_agent37.working_dir)
+    ref, backend = await provider.create(github=None)
+    assert reads == [False]
+    await provider.close(backend)
+    await provider.delete(ref)
     assert reads == [False, False]
 
 
