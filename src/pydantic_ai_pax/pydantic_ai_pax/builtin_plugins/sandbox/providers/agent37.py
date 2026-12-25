@@ -1,8 +1,8 @@
 """`/workspace agent37`: the GitHub token is written into the instance, where anything run there can read it.
 
 The harness backend offers no proxy that could sign requests, and no secret to hold the token for one: it takes
-an API key and an HTTP client, and create options for metadata, sleeping and auto-deleting. So `give_github_login`
-writes the token into the instance's home. The backend has no file API, so the token reaches the instance
+an API key and an HTTP client, and create options for metadata, sleeping and its idle timeout, and auto-deleting.
+So `give_github_login` writes the token into the instance's home. The backend has no file API, so the token reaches the instance
 base64-encoded inside the exec request's body sent to Agent37's API, never in a URL, as `Workspace` writes files
 there; anyone who can read those requests, or anything run in the instance, can read it too. It goes when the
 instance is deleted. An instance keeps its files until it is deleted.
@@ -73,6 +73,7 @@ class Agent37Provider(ClientProvider['httpx2.AsyncClient']):
     ) -> SandboxBackend:
         from pydantic_ai_harness.agent37_sandbox import Agent37SandboxBackend
 
+        # The subclass is built here because the harness import is deferred, as in the sibling providers.
         class _Agent37Backend(Agent37SandboxBackend):
             """The harness backend with `SANDBOX_ENV` under each command's own environment, taken per command."""
 

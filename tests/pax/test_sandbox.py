@@ -2739,7 +2739,6 @@ def fake_agent37(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[Fa
     assert all(client.is_closed for client in wire.clients)
 
 
-@pytest.mark.skipif(find_spec('httpx2') is None, reason='httpx2 not installed')
 class TestAgent37:
     """Agent37, through a fake of its control and exec planes."""
 
@@ -4326,7 +4325,6 @@ async def test_e2b_create_and_delete_read_keys_off_the_event_loop(
     assert reads == [False, False]
 
 
-@pytest.mark.skipif(find_spec('httpx2') is None, reason='httpx2 not installed')
 async def test_agent37_create_and_delete_read_keys_off_the_event_loop(
     fake_agent37: FakeAgent37Wire, monkeypatch: pytest.MonkeyPatch
 ) -> None:
