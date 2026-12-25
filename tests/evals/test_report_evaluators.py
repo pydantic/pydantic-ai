@@ -369,6 +369,22 @@ def test_precision_recall_evaluator_downsamples():
     assert len(curve.points) == 3
 
 
+def test_precision_recall_evaluator_downsamples_to_one_point():
+    cases = [_make_report_case(f'c{i}', scores={'s': i * 0.1}, assertions={'p': i >= 5}) for i in range(10)]
+    report = _make_report(cases)
+    evaluator = PrecisionRecallEvaluator(
+        score_from='scores',
+        score_key='s',
+        positive_from='assertions',
+        positive_key='p',
+        n_thresholds=1,
+    )
+    ctx = ReportEvaluatorContext(name='test', report=report, experiment_metadata=None)
+    pr_result = evaluator.evaluate(ctx)[0]
+    assert isinstance(pr_result, PrecisionRecall)
+    assert len(pr_result.curves[0].points) == 1
+
+
 def test_precision_recall_evaluator_empty():
     report = _make_report([])
     evaluator = PrecisionRecallEvaluator(

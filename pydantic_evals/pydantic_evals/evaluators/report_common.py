@@ -119,8 +119,10 @@ def _iter_threshold_counts_by_scan(
 
 def _downsample(points: list[_PointT], n: int) -> list[_PointT]:
     """Downsample a list of points to at most n evenly spaced entries."""
-    if len(points) <= n or n <= 1:
+    if len(points) <= n:
         return points
+    if n <= 1:
+        return points[: max(n, 0)]
     indices = sorted({int(i * (len(points) - 1) / (n - 1)) for i in range(n)})
     return [points[i] for i in indices]
 
