@@ -924,8 +924,8 @@ SCENARIOS = [
             ),
             **_gaps(
                 "a part's `provider_details` keys continuing the conversation reads are the only ones sent to the "
-                'client, and `@ag-ui/client` leaves `activity` messages out of every request it sends, so the file '
-                'part itself never comes back; server-held history keeps it whole',
+                'client, and the harness dumps and loads without `preserve_file_data`, so the file part itself is '
+                'never emitted; server-held history keeps it whole',
                 ('load', 'dump', 'agui'),
                 ('load', 'stream', 'agui'),
             ),
