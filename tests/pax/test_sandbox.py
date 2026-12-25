@@ -2780,6 +2780,8 @@ class TestAgent37:
         assert (
             await reopened.run(['printenv', 'GIT_TERMINAL_PROMPT'], env={'GIT_TERMINAL_PROMPT': '1'})
         ).stdout == '1\n'
+        # Every launch ran in the provider's working directory, so its `working_dir` reached the backend.
+        assert {cwd for cwd, _, _ in fake_agent37.launches} == {fake_agent37.working_dir}
         await provider.close(reopened)
         await provider.close(backend)
         await provider.close(backend)  # Closing again has nothing left to close.
