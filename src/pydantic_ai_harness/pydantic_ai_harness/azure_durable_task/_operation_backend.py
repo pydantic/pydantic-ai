@@ -36,6 +36,7 @@ from pydantic_ai.durable_exec import (
 from pydantic_ai.exceptions import UserError
 
 from .._model_errors import (
+    ERROR_CARRYING_MODEL_OPERATION_IDS,
     ModelErrorCrossing,
     fails_every_attempt,
     model_error_in,
@@ -184,7 +185,7 @@ class _BoundOperation(BoundDurableOperation[ParamsT, WireT, ResultT], Generic[Pa
         except task.TaskFailedError as failed:
             # A model activity raised a `ModelErrorCrossing`, whose message the failure keeps.
             if (
-                isinstance(self.operation.operation_id, MODEL_OPERATION_IDS)
+                isinstance(self.operation.operation_id, ERROR_CARRYING_MODEL_OPERATION_IDS)
                 and (model_error := model_error_in(failed)) is not None
             ):
                 raise model_error from failed

@@ -40,9 +40,19 @@ from pydantic_ai.exceptions import (
 )
 from pydantic_ai.messages import ModelResponse
 
+from pydantic_ai.durable_exec import ModelCountTokensId
+
 from ._retry_after import MODEL_OPERATION_IDS
 
+ERROR_CARRYING_MODEL_OPERATION_IDS = (*MODEL_OPERATION_IDS, ModelCountTokensId)
+"""Model operations whose `ModelAPIError` subclass is carried across durable step boundaries.
+
+Includes `ModelCountTokensId` so token-count errors keep their class on AWS Lambda, Render, and
+Azure Durable Task without adding `retry_after` waits to Absurd or pgtask journals.
+"""
+
 __all__ = (
+    'ERROR_CARRYING_MODEL_OPERATION_IDS',
     'ModelErrorCrossing',
     'fails_every_attempt',
     'model_error_in',
@@ -139,7 +149,7 @@ class ModelErrorCrossing(Exception):
     @classmethod
     def from_unit(cls, operation_id: object, error: Exception) -> ModelErrorCrossing | None:
         """The crossing for the model error a model unit failed with, or `None` for any other unit or error."""
-        if not isinstance(error, ModelAPIError) or not isinstance(operation_id, MODEL_OPERATION_IDS):
+        if not isinstance(error, ModelAPIError) or not isinstance(operation_id, ERROR_CARRYING_MODEL_OPERATION_IDS):
             return None
         return cls.of(error)
 

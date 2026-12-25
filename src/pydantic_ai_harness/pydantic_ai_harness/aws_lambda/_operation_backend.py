@@ -29,7 +29,12 @@ from pydantic_ai.durable_exec._toolset import FAILED_UNIT_SIDE_EFFECTS_KEY, fail
 from pydantic_ai.exceptions import ModelAPIError, RetryModelRequest, UserError
 from pydantic_ai.toolsets import ToolsetTool
 
-from .._model_errors import ModelErrorCrossing, fails_every_attempt, model_error_in
+from .._model_errors import (
+    ERROR_CARRYING_MODEL_OPERATION_IDS,
+    ModelErrorCrossing,
+    fails_every_attempt,
+    model_error_in,
+)
 from .._retry_after import MINIMUM_RETRY_AFTER_CAP, MODEL_OPERATION_IDS
 from ._bridge import ENGINE_NAME, StepBridge, current_bridge, current_step_attempt
 
@@ -127,7 +132,7 @@ class AWSLambdaOperationBackend(JournalCallableOperationBackend[StepConfig | Non
         bridge = current_bridge()
         # Execution in a durable context guarantees a bridge.
         assert bridge is not None
-        if not isinstance(operation_id, MODEL_OPERATION_IDS):
+        if not isinstance(operation_id, ERROR_CARRYING_MODEL_OPERATION_IDS):
             return await _run_unit_step(bridge, name, body, config)
         config = _deciding_on_model_errors(
             _waiting_retry_after(_not_retrying_non_retryable(config, fails_every_attempt))

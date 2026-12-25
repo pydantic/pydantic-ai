@@ -20,8 +20,12 @@ from pydantic_ai.durable_exec import (
 )
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
-from pydantic_ai_harness._model_errors import ModelErrorCrossing, fails_every_attempt, model_error_in
-from pydantic_ai_harness._retry_after import MODEL_OPERATION_IDS
+from pydantic_ai_harness._model_errors import (
+    ERROR_CARRYING_MODEL_OPERATION_IDS,
+    ModelErrorCrossing,
+    fails_every_attempt,
+    model_error_in,
+)
 from pydantic_ai_harness._typeguards import is_object_dict
 
 from ._compat import (
@@ -146,7 +150,7 @@ class RenderBoundOperation(
         except Exception as error:
             # A failed model task's message holds the `ModelErrorCrossing` it raised.
             if (
-                isinstance(self._operation.operation_id, MODEL_OPERATION_IDS)
+                isinstance(self._operation.operation_id, ERROR_CARRYING_MODEL_OPERATION_IDS)
                 and (model_error := model_error_in(error)) is not None
             ):
                 raise model_error from error
