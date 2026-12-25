@@ -316,9 +316,7 @@ def _path_span(path: str) -> str:
     return f'`{" ".join(path.replace("`", "").replace("<!--", "&lt;!--").split())}`'
 
 
-def area_labels(
-    github: ReviewChecksGitHub, result: CheckResult | None, existing: set[str]
-) -> dict[str, str]:
+def area_labels(github: ReviewChecksGitHub, result: CheckResult | None, existing: set[str]) -> dict[str, str]:
     """Add the `area-review:<id>` labels the labeler's claims call for, and return the new ones with their evidence.
 
     This only adds. A label a `User` with write access removed stays off, because that removal is a decision.
