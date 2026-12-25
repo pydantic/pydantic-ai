@@ -30,6 +30,7 @@ from pydantic_ai.workspaces import (
     WorkspaceReadOnlyError,
     WorkspaceUnavailableError,
     WrapperWorkspace,
+    workspace_span,
 )
 
 from .conftest import Instrumented, try_import
@@ -610,3 +611,133 @@ async def test_nothing_is_traced_without_instrumentation_or_outside_the_run(
     assert not await result.workspace.exists('docs')
 
     assert [span['name'] for span in workspace_spans(exporter, tmp_path)] == ['workspace exists']
+
+
+class _SetsUpOnce(WrapperWorkspace):
+    """Runs a host command before its first command, as its own step, and fails that step when told to."""
+
+    ready = False
+    setup_error: Exception | None = None
+
+    async def run(
+        self,
+        command: WorkspaceCommand,
+        *,
+        shell: bool = False,
+        env: Mapping[str, str] | None = None,
+        timeout: float | None = None,
+        cwd: str | None = None,
+    ) -> CommandResult:
+        if not self.ready:
+            with workspace_span('example setup'):
+                await self.wrapped.run(['true'])
+                if self.setup_error is not None:
+                    raise self.setup_error
+                self.ready = True
+        return await self.wrapped.run(command, shell=shell, env=env, timeout=timeout, cwd=cwd)
+
+
+def span_tree(exporter: InMemorySpanExporter) -> list[tuple[str, str | None, dict[str, object]]]:
+    """Each span below the run's tool call, as its name, its parent's name and its attributes, in start order.
+
+    The workspace's identity is left out: `test_operations_are_traced` checks it once.
+    """
+    spans = sorted(exporter.get_finished_spans(), key=lambda span: span.start_time or 0)
+    names = {span.context.span_id: span.name for span in spans if span.context}
+    return [
+        (
+            span.name,
+            names.get(span.parent.span_id) if span.parent else None,
+            {
+                key: value
+                for key, value in (span.attributes or {}).items()
+                if key not in ('pydantic_ai.workspace.provider', 'pydantic_ai.workspace.id')
+            },
+        )
+        for span in spans
+        if span.name.startswith('workspace ') or span.name == 'example setup'
+    ]
+
+
+async def test_a_wrapper_step_is_a_span_under_the_call(tmp_path: Path, instrumented: Instrumented) -> None:
+    """The step is a child of the call that ran it, records only its name, and the call it makes adds no span.
+
+    Outside a run it records nothing and the step runs the same.
+    """
+    workspace = _SetsUpOnce(Workspace(LocalWorkspaceBackend(tmp_path)))
+    instrumentation, exporter = instrumented(True)
+    agent = Agent(TestModel(call_tools=['use']), capabilities=[instrumentation])
+
+    @agent.tool
+    async def use(ctx: RunContext[object]) -> int:
+        await ctx.workspace.run(['true'])
+        return (await ctx.workspace.run(['true'])).exit_code
+
+    await agent.run('go', workspace=workspace)
+
+    assert span_tree(exporter) == snapshot(
+        [
+            ('workspace run', 'execute_tool use', {'process.command_args': ('true',), 'process.exit.code': 0}),
+            ('example setup', 'workspace run', {}),
+            ('workspace run', 'execute_tool use', {'process.command_args': ('true',), 'process.exit.code': 0}),
+        ]
+    )
+
+    exporter.clear()
+    outside = _SetsUpOnce(Workspace(LocalWorkspaceBackend(tmp_path)))
+    assert (await outside.run(['true'])).exit_code == 0
+    assert outside.ready
+    assert exporter.get_finished_spans() == ()
+
+
+@pytest.mark.parametrize('include_content', [False, True])
+async def test_a_failed_step_is_an_error_with_its_message_only_with_content(
+    tmp_path: Path, instrumented: Instrumented, include_content: bool
+) -> None:
+    """The step's error is recorded on the step and on the call it fails, with its message only with content on."""
+    workspace = _SetsUpOnce(Workspace(LocalWorkspaceBackend(tmp_path)))
+    workspace.setup_error = WorkspaceUnavailableError('setup failed reading /home/secret')
+    instrumentation, exporter = instrumented(include_content)
+    agent = Agent(TestModel(call_tools=['use']), capabilities=[instrumentation])
+
+    @agent.tool
+    async def use(ctx: RunContext[object]) -> str:
+        with pytest.raises(WorkspaceUnavailableError):
+            await ctx.workspace.run(['true'])
+        return 'failed'
+
+    await agent.run('go', workspace=workspace)
+
+    error_type = {'error.type': 'pydantic_ai.workspaces.protocol.WorkspaceUnavailableError'}
+    assert [
+        (name, parent, {k: v for k, v in attrs.items() if k == 'error.type'})
+        for name, parent, attrs in span_tree(exporter)
+    ] == [
+        ('workspace run', 'execute_tool use', error_type),
+        ('example setup', 'workspace run', error_type),
+    ]
+    for name in ('workspace run', 'example setup'):
+        span = next(span for span in exporter.get_finished_spans() if span.name == name)
+        assert span.status.status_code.name == 'ERROR'
+        exported = str([span.status.description, *(event.attributes for event in span.events)])
+        assert ('/home/secret' in exported) is include_content
+
+
+async def test_a_step_outside_a_call_leaves_the_calls_in_it_traced(tmp_path: Path, instrumented: Instrumented) -> None:
+    """Used in a tool, the step is a plain span on the run, and the calls in it keep their own spans."""
+    instrumentation, exporter = instrumented(True)
+    agent = Agent(TestModel(call_tools=['use']), capabilities=[instrumentation])
+
+    @agent.tool
+    async def use(ctx: RunContext[object]) -> int:
+        with workspace_span('example setup'):
+            return (await ctx.workspace.run(['true'])).exit_code
+
+    await agent.run('go', workspace=LocalWorkspaceBackend(tmp_path))
+
+    assert span_tree(exporter) == snapshot(
+        [
+            ('example setup', 'execute_tool use', {}),
+            ('workspace run', 'example setup', {'process.command_args': ('true',), 'process.exit.code': 0}),
+        ]
+    )
