@@ -166,7 +166,7 @@ with try_import() as imports_successful:
     )
 
 pytestmark = [
-    pytest.mark.skipif(not imports_successful(), reason='hatchet-sdk not installed'),
+    pytest.mark.skipif(not imports_successful(), reason='hatchet-sdk or psycopg not installed'),
     pytest.mark.xdist_group(name='hatchet'),
 ]
 
@@ -2839,8 +2839,7 @@ async def _replay_cut_short(app: App, workflow_run_id: str) -> dict[str, Any]:
     run of this durable task and take its place as the latest state, cutting that run's stream short.
 
     Callers call `finished_in_olap` before `aio_result()`, while the run still has its child tasks to go: opened
-    afterwards its stream ends at once on their status. The wait also leaves the run's last event log entries
-    in place for the reads below (#19684).
+    afterwards its stream ends at once on their status.
     """
     outputs = app.cut_short.outputs
     # Every earlier execution put its output before it returned, so these are all from runs that finished.

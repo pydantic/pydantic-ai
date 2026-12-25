@@ -65,7 +65,7 @@ with try_import() as imports_successful:
     )
 
 pytestmark = [
-    pytest.mark.skipif(not imports_successful(), reason='hatchet-sdk not installed'),
+    pytest.mark.skipif(not imports_successful(), reason='hatchet-sdk or psycopg not installed'),
     pytest.mark.xdist_group(name='hatchet'),
 ]
 
