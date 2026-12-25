@@ -302,7 +302,7 @@ class InContextCompaction(MigratesLegacySummaries[AgentDepsT], AbstractCapabilit
             return None
         response, record = answered
         if record is None:
-            _count_unused(ctx, response)
+            _count_unused(ctx, request, response)
             model_name = request.conversation_request.model.model_name
             error = UnexpectedModelBehavior(f'{model_name!r} returned no compaction record with a `<summary>`.')
             if is_manual(request.reason):
@@ -317,7 +317,7 @@ class InContextCompaction(MigratesLegacySummaries[AgentDepsT], AbstractCapabilit
         compacted = reinject_pinned(messages, compacted, protected_tail=len(tail))
         result = handler_result(self.strategy_id, request, compacted, part, usage=response.usage)
         if not (is_manual(request.reason) or is_smaller(ctx, self.strategy_id, messages, result, None)):
-            _count_unused(ctx, response)
+            _count_unused(ctx, request, response)
             return None
         record_span_attributes(
             {
@@ -467,7 +467,7 @@ async def _counted_over_limit(
     return None
 
 
-def _count_unused(ctx: RunContext[AgentDepsT], response: ModelResponse) -> None:
+def _count_unused(ctx: RunContext[AgentDepsT], request: CompactionRequest, response: ModelResponse) -> None:
     """Count the tokens of a record request whose record isn't used in the run, priced if the response wasn't.
 
     No `CompactionResult` carries them, so they're counted here, and checked against the run's usage limits.
@@ -477,6 +477,7 @@ def _count_unused(ctx: RunContext[AgentDepsT], response: ModelResponse) -> None:
         with suppress(LookupError):
             usage.cost = response.cost().total_price
     ctx.usage.incr(usage)
+    request._usage_responses.append(response)  # pyright: ignore[reportPrivateUsage]
     # An agent run always has usage limits.
     if ctx.usage_limits is not None:  # pragma: no branch
         ctx.usage_limits.check_tokens(ctx.usage)

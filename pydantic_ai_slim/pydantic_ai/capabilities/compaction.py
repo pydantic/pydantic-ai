@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from pydantic_ai.messages import CompactionPart, CompactionReason, ModelMessage
+from pydantic_ai.messages import CompactionPart, CompactionReason, ModelMessage, ModelResponse
 from pydantic_ai.usage import RequestUsage
 
 if TYPE_CHECKING:
@@ -85,6 +85,9 @@ class CompactionRequest:
 
     fallback: bool = False
     """Whether the other capabilities may compact once [`capabilities`][pydantic_ai.capabilities.CompactionRequest.capabilities] declined."""
+
+    _usage_responses: list[ModelResponse] = field(default_factory=list[ModelResponse], repr=False, compare=False)
+    """The enclosing request's ledger of billed responses, including those counted outside a `CompactionResult`."""
 
 
 @dataclass(kw_only=True)

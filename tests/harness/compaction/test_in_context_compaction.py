@@ -53,6 +53,7 @@ from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 from pydantic_ai_harness.background_tools import BackgroundToolResultPart
 from pydantic_ai_harness.compaction import InContextCompaction, pin
 from pydantic_ai_harness.memory import MemorySnapshotPart
+from pydantic_ai_harness.spend_limits import Budget, SpendLimits
 from tests._inline_snapshot import snapshot
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.conftest import try_import
@@ -956,16 +957,24 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
         assert isinstance(last := sent[-1], ModelRequest)
         assert last.conversation_id == 'conv-1'
 
-    async def test_a_skipped_record_is_priced(self):
-        unpriced = ModelResponse(
-            parts=[TextPart('no record')], usage=copy(RECORD_USAGE), model_name='gpt-4o', provider_name='openai'
-        )
-        model = FunctionModel(Recorder(record=unpriced), model_name='gpt-4o')
-        agent = Agent(model, capabilities=[InContextCompaction(), Summarize()])
+    @pytest.mark.parametrize(
+        'record', ['no record', f'<summary>{"too long " * 200}</summary>'], ids=['no_summary', 'not_smaller']
+    )
+    async def test_a_skipped_record_counts_toward_spend_limits(self, record: str):
+        record_response = ModelResponse(parts=[TextPart(record)], usage=copy(RECORD_USAGE), provider_name='openai')
+        model = FunctionModel(Recorder(record=record_response), model_name='gpt-4o')
+        spend = SpendLimits(budgets=[Budget(window='total')])
+        agent = Agent(model, capabilities=[InContextCompaction(), spend])
 
         result = await agent.run('next', message_history=history(), compact={'reason': 'threshold'})
 
-        assert result.usage.cost
+        assert not result.compactions
+        [status] = await spend.status()
+        tokens = RECORD_USAGE.total_tokens + result.response.usage.total_tokens
+        cost = record_response.cost().total_price + (result.response.usage.cost or 0)
+        assert status.spent.requests == result.usage.requests == 2
+        assert status.spent.tokens == result.usage.total_tokens == tokens
+        assert status.spent.usd == result.usage.cost == cost
 
     async def test_a_skipped_record_with_a_cost_is_not_repriced(self):
         priced = ModelResponse(
@@ -1026,7 +1035,8 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
     async def test_a_skipped_record_counts_against_usage_limits(self):
         recorder = Recorder(record='no record')
         summarize = Summarize()
-        agent = Agent(FunctionModel(recorder), capabilities=[InContextCompaction(), summarize])
+        spend = SpendLimits(budgets=[Budget(window='total')])
+        agent = Agent(FunctionModel(recorder), capabilities=[InContextCompaction(), summarize, spend])
 
         with pytest.raises(UsageLimitExceeded, match='output_tokens_limit of 10'):
             await agent.run(
@@ -1036,6 +1046,9 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
                 usage_limits=UsageLimits(output_tokens_limit=10),
             )
         assert summarize.calls == 0
+        [status] = await spend.status()
+        assert status.spent.requests == 1
+        assert status.spent.tokens == RECORD_USAGE.total_tokens
 
     @pytest.mark.parametrize(
         ('limits', 'usage'),

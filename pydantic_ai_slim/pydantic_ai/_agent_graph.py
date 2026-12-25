@@ -6634,6 +6634,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             capabilities=requested.capabilities,
             fallback=requested.fallback,
             messages=list(view.messages),
+            _usage_responses=request_context._usage_response_ledger.responses,  # pyright: ignore[reportPrivateUsage]
             conversation_request=CompactionModelRequest(
                 model=model, settings=prepared.model_settings, parameters=prepared.model_request_parameters
             ),
