@@ -1,0 +1,109 @@
+"""`/workspace agent37`: the GitHub token is written into the instance, where anything run there can read it.
+
+The harness backend offers no proxy that could sign requests, and no secret to hold the token for one: it takes
+an API key and an HTTP client, and create options for metadata and sleeping. So `give_github_login` writes the
+token into the instance's home, through the backend's file operations, and it goes when the instance is deleted.
+An instance keeps its files until it is deleted.
+
+The harness backend takes each command's environment on the command itself, inside the launch argument of the
+exec request's body, so a key `request_env` sets travels that way and reaches no URL. Pax's backend below merges
+`SANDBOX_ENV` under each command's own environment, as the other providers' `env=` does.
+"""
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+
+import httpx2
+from anyio import to_thread
+
+from pydantic_ai.workspaces import CommandResult, WorkspaceCommand, WorkspaceRef
+from pydantic_ai_harness.agent37_sandbox import Agent37Sandbox, Agent37SandboxBackend
+from pydantic_ai_pax.builtin_plugins.sandbox.providers.base import (
+    SANDBOX_ENV,
+    ClientProvider,
+    GitHubCredential,
+    not_installed,
+    saved_key,
+)
+from pydantic_ai_pax.builtin_plugins.sandbox.seed import SandboxBackend
+
+KEY_NAME = 'AGENT37_API_KEY'
+
+
+class _Agent37Backend(Agent37SandboxBackend):
+    """The harness backend with `SANDBOX_ENV` under each command's own environment, which it takes per command."""
+
+    async def run(
+        self,
+        command: WorkspaceCommand,
+        *,
+        shell: bool = False,
+        env: Mapping[str, str] | None = None,
+        timeout: float | None = None,
+    ) -> CommandResult:
+        return await super().run(command, shell=shell, env={**SANDBOX_ENV, **(env or {})}, timeout=timeout)
+
+
+@dataclass(frozen=True)
+class Agent37Provider(ClientProvider[httpx2.AsyncClient]):
+    """[Agent37](https://www.agent37.com/docs/) instances, with the key from `/keys` or the `AGENT37_API_KEY` environment variable."""
+
+    name: str = 'agent37'
+    title: str = 'Agent37'
+    working_dir: str = '/home/node/workspace'
+    token_in_sandbox: bool = True
+    desktop_at_create: bool = False
+
+    def missing(self, *, desktop: bool = False) -> str | None:
+        del desktop
+        if (
+            missing := not_installed(
+                title=self.title, extra='agent37', modules=('pydantic_ai_harness.agent37_sandbox',)
+            )
+        ) is not None:
+            return missing
+        if saved_key(KEY_NAME) is None:
+            return (
+                f'Add your Agent37 API key in /keys as {KEY_NAME}. '
+                'Make one at https://www.agent37.com/docs/agents-api/concepts#two-planes-one-key.'
+            )
+        return None
+
+    def _client(self) -> httpx2.AsyncClient:
+        return httpx2.AsyncClient()
+
+    async def _aclose(self, client: httpx2.AsyncClient) -> None:
+        await client.aclose()
+
+    def _backend(self, client: httpx2.AsyncClient, ref: WorkspaceRef | None = None) -> _Agent37Backend:
+        # The key is read here, though it may be only in `/keys`, which a backend left to read the environment
+        # would not see.
+        backend = _Agent37Backend(
+            api_key=saved_key(KEY_NAME), http_client=client, ref=ref, working_dir=self.working_dir
+        )
+        self._track(backend, client)
+        return backend
+
+    async def create(
+        self, *, github: GitHubCredential | None, desktop: bool = False
+    ) -> tuple[WorkspaceRef, SandboxBackend]:
+        del github, desktop
+        client = await to_thread.run_sync(self._client)
+        backend = self._backend(client)
+        try:
+            await backend.working_dir()  # Creates the instance, waits until it runs, and makes `working_dir`.
+        except BaseException:
+            # The instance may exist already: the backend waits for it and makes the working folder after creating it.
+            await self._rollback(client, backend)
+            raise
+        assert backend.ref is not None
+        return backend.ref, backend
+
+    def reopen(self, ref: WorkspaceRef, *, desktop: bool = False) -> SandboxBackend:
+        del desktop
+        return self._backend(self._client(), ref)
+
+    async def _destroy(self, client: httpx2.AsyncClient, ref: WorkspaceRef) -> None:
+        await Agent37Sandbox[None](api_key=await to_thread.run_sync(saved_key, KEY_NAME), http_client=client).destroy(
+            ref
+        )

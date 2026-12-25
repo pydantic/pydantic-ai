@@ -112,6 +112,8 @@ cerebras = ["pydantic-ai-slim[cerebras]=={{ major }}.{{ minor }}.{{ patch }}{% i
 typesafe = ["pydantic-ai-slim[typesafe]=={{ major }}.{{ minor }}.{{ patch }}{% if distance %}.dev{{ distance }}+{{ commit }}{% endif %}"]
 huggingface = ["pydantic-ai-slim[huggingface]=={{ major }}.{{ minor }}.{{ patch }}{% if distance %}.dev{{ distance }}+{{ commit }}{% endif %}"]
 # `/workspace PROVIDER`: each installs the harness backend for that provider.
+# Agent37's backend ships in the base harness package, so its extra installs no sub-extra and `all` does not name it.
+agent37 = ["pydantic-ai-harness==1.{{ [minor - 84, 0] | max }}.{{ patch }}{% if distance %}.dev{{ distance }}+{{ commit }}{% endif %}"]
 boxd = ["pydantic-ai-harness[boxd]==1.{{ [minor - 84, 0] | max }}.{{ patch }}{% if distance %}.dev{{ distance }}+{{ commit }}{% endif %}"]
 daytona = ["pydantic-ai-harness[daytona]==1.{{ [minor - 84, 0] | max }}.{{ patch }}{% if distance %}.dev{{ distance }}+{{ commit }}{% endif %}"]
 e2b = ["pydantic-ai-harness[e2b]==1.{{ [minor - 84, 0] | max }}.{{ patch }}{% if distance %}.dev{{ distance }}+{{ commit }}{% endif %}"]

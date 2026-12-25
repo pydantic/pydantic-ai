@@ -135,6 +135,7 @@ def test_harness_and_pax_versions_render_from_the_pydantic_ai_tag() -> None:  # 
 
 def test_every_pax_extra_is_a_provider_a_sandbox_or_all() -> None:
     """So the two tests above see every extra: a new kind of extra needs a decision about `all`."""
-    kinds = {name: deps[0].partition('[')[0] for name, deps in PAX.items() if name != 'all' and len(deps) == 1}
+    # A dependency with no bracketed extra (`pydantic-ai-harness==...` for `agent37`) is still the harness kind.
+    kinds = {name: re.split(r'\[|==', deps[0])[0] for name, deps in PAX.items() if name != 'all' and len(deps) == 1}
     assert set(kinds) | {'all'} == set(PAX)
     assert set(kinds.values()) == {'pydantic-ai-slim', 'pydantic-ai-harness'}
