@@ -620,14 +620,14 @@ def _assert_per_test_fixtures(request: pytest.FixtureRequest, expected: set[str]
 
 
 def test_fixtures_every_sync_test_sets_up(request: pytest.FixtureRequest) -> None:
-    """A sync test sets up a known set of fixtures, and no event loop.
+    """A sync test sets up a known set of fixtures, and none of them on an event loop.
 
-    AnyIO only builds an event loop for a fixture when the test's fixtures include `anyio_backend`, and
-    `pytest_collection_modifyitems` adds that to every test with an async fixture.
+    AnyIO only runs a fixture on its event loop when the test's fixtures include `anyio_backend`, and
+    `pytest_collection_modifyitems` in `tests/conftest.py` adds that to every test with an async fixture.
     """
     assert 'anyio_backend' not in request.fixturenames, (
-        'An async autouse fixture makes every sync test create and close an event loop. Make it a sync fixture, or '
-        'let the tests that need it request it; see "Test cost" in `tests/AGENTS.md`.'
+        'An async autouse fixture makes every sync test set up fixtures on an event loop. Let the tests that need it '
+        'request it, or make it a sync fixture with `session` or `module` scope; see "Test cost" in `tests/AGENTS.md`.'
     )
     _assert_per_test_fixtures(request, _FIXTURES_OF_EVERY_TEST)
 
