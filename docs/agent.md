@@ -1132,7 +1132,7 @@ The download goes to `genai-prices.pydantic.dev` and sends the `genai-prices` ve
 Pydantic AI offers a [`UsageLimits`][pydantic_ai.usage.UsageLimits] structure to help you limit your
 usage (tokens, requests, tool calls, and cost) on model runs.
 
-You can apply these settings by passing the `usage_limits` argument to the `run{_sync,_stream}` functions.
+You can apply these settings by passing the `usage_limits` argument to the `run{_sync,_stream}` functions. To apply them to every run of an agent, pass `usage_limits` to the [`Agent`][pydantic_ai.agent.Agent] constructor: the limits a run is given replace them for that run.
 
 The limits are checked against the run's [`RunUsage`][pydantic_ai.usage.RunUsage], which starts from the usage the run carries in. A run given [`conversation=`](message-history.md#carrying-a-conversation-whole) or `usage=` counts on from that usage, so its limits cover the earlier runs as well as this one. A run given only `message_history=` starts from zero. To limit what each turn of a conversation adds, see [Limiting each turn of a conversation](#limiting-each-turn-of-a-conversation).
 

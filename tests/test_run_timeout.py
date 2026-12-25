@@ -335,6 +335,34 @@ async def test_run_finishing_before_its_deadline_is_unaffected():
     assert not cancellation.cancel_requested
 
 
+async def test_agent_timeout_bounds_a_run_that_names_none():
+    agent = Agent(FunctionModel(_never_returns), timeout=SHORT_TIMEOUT)
+
+    with pytest.raises(RunTimedOut):
+        await agent.run('go')
+
+
+async def test_run_timeout_replaces_the_agent_one():
+    """The run's own `timeout=` wins over the agent's, whether it is shorter or longer."""
+    blocked = Agent(FunctionModel(_never_returns), timeout=LONG_TIMEOUT)
+
+    with pytest.raises(RunTimedOut):
+        await blocked.run('go', timeout=SHORT_TIMEOUT)
+
+    seen: list[float | None] = []
+    agent = Agent(TestModel(), timeout=SHORT_TIMEOUT)
+
+    @agent.tool
+    def check_deadline(ctx: RunContext[object]) -> str:
+        seen.append(ctx.remaining_time())
+        return 'ok'
+
+    await agent.run('go', timeout=LONG_TIMEOUT)
+    [remaining] = seen
+    assert remaining is not None
+    assert SHORT_TIMEOUT < remaining <= LONG_TIMEOUT
+
+
 async def test_deadline_and_remaining_time_on_run_context():
     seen: list[tuple[datetime | None, float | None]] = []
     agent = Agent(TestModel())

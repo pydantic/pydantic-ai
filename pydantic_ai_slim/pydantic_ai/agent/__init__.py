@@ -1074,6 +1074,8 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
     _max_output_retries: int = dataclasses.field(repr=False)
     _max_tool_retries: int = dataclasses.field(repr=False)
     _tool_timeout: float | None = dataclasses.field(repr=False)
+    _usage_limits: _usage.UsageLimits | None = dataclasses.field(repr=False)
+    _timeout: float | None = dataclasses.field(repr=False)
     _validation_context: Any | Callable[[RunContext[AgentDepsT]], Any] = dataclasses.field(repr=False)
 
     _event_stream_handler: EventStreamHandler[AgentDepsT] | None = dataclasses.field(repr=False)
@@ -1116,6 +1118,8 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         end_strategy: EndStrategy = 'graceful',
         metadata: AgentMetadata[AgentDepsT] | None = None,
         tool_timeout: float | None = None,
+        usage_limits: _usage.UsageLimits | None = None,
+        timeout: float | None = None,
         max_concurrency: _concurrency.AnyConcurrencyLimit = None,
         max_tool_concurrency: _concurrency.AnyConcurrencyLimit = None,
         capabilities: Sequence[AgentCapability[AgentDepsT]] | None = None,
@@ -1141,6 +1145,8 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         end_strategy: EndStrategy = 'graceful',
         metadata: AgentMetadata[AgentDepsT] | None = None,
         tool_timeout: float | None = None,
+        usage_limits: _usage.UsageLimits | None = None,
+        timeout: float | None = None,
         max_concurrency: _concurrency.AnyConcurrencyLimit = None,
         max_tool_concurrency: _concurrency.AnyConcurrencyLimit = None,
         capabilities: Sequence[AgentCapability[AgentDepsT]] | None = None,
@@ -1165,6 +1171,8 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         end_strategy: EndStrategy = 'graceful',
         metadata: AgentMetadata[AgentDepsT] | None = None,
         tool_timeout: float | None = None,
+        usage_limits: _usage.UsageLimits | None = None,
+        timeout: float | None = None,
         max_concurrency: _concurrency.AnyConcurrencyLimit = None,
         max_tool_concurrency: _concurrency.AnyConcurrencyLimit = None,
         capabilities: Sequence[AgentCapability[AgentDepsT]] | None = None,
@@ -1227,6 +1235,12 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             tool_timeout: Default timeout in seconds for tool execution. If a tool takes longer than this,
                 the tool is considered to have failed and a retry prompt is returned to the model (counting towards the retry limit).
                 Individual tools can override this with their own timeout. Defaults to None (no timeout).
+            usage_limits: Default limits on model request count or token usage for each run of this agent.
+                `usage_limits` passed to a run method replaces it for that run. Defaults to None, which leaves a run
+                on the default [`UsageLimits`][pydantic_ai.usage.UsageLimits].
+            timeout: Default maximum duration, in seconds, of each whole run of this agent. When it passes, the run
+                is cancelled and raises [`RunTimedOut`][pydantic_ai.exceptions.RunTimedOut]. `timeout` passed to a run
+                method replaces it for that run. Defaults to None (no timeout).
             max_concurrency: Optional limit on concurrent agent runs. Can be an integer for simple limiting,
                 a [`ConcurrencyLimit`][pydantic_ai.ConcurrencyLimit] for advanced configuration with backpressure,
                 a [`ConcurrencyLimiter`][pydantic_ai.ConcurrencyLimiter] for sharing limits across
@@ -1314,6 +1328,8 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         self._tool_timeout = tool_timeout
         if self._tool_timeout is not None and self._tool_timeout <= 0:
             raise exceptions.UserError(f'tool_timeout must be > 0, got {self._tool_timeout}')
+        self._usage_limits = usage_limits
+        self._timeout = timeout
 
         self._validation_context = validation_context
 
@@ -2343,6 +2359,11 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         )
         _request_initial_compaction(state, compact)
 
+        # The agent's own defaults bound a run that names neither limits nor a timeout.
+        if timeout is None:
+            timeout = self._timeout
+        if usage_limits is None:
+            usage_limits = self._usage_limits
         run_clock, deadline = await _run_clock_and_deadline(bootstrap_capability, resolved_run_id, timeout)
         warn_near_request_limit = usage_limits is None
         usage_limits = usage_limits or _usage.UsageLimits()

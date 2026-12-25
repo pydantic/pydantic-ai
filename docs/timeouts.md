@@ -138,6 +138,8 @@ async def main():
 
 1. [`all_messages()`][pydantic_ai.exceptions.RunCancelled.all_messages] includes the completed tool results and the partial response of an interrupted stream. Pass it as `message_history` to a new run to resume.
 
+To bound every run of an agent, pass `timeout=` to the [`Agent`][pydantic_ai.agent.Agent] constructor. A run method's own `timeout=` replaces it for that run, whether it is shorter or longer.
+
 `RunTimedOut` subclasses [`RunCancelled`][pydantic_ai.exceptions.RunCancelled], so `except RunCancelled` handles every way a run can be stopped on purpose. It also subclasses `TimeoutError`, the error `asyncio.timeout()` raises. Unlike `asyncio.timeout()`, it doesn't need the run's state recovered from the exception chain, and the deadline is visible inside the run:
 
 - [`RunContext.deadline`][pydantic_ai.tools.RunContext.deadline] is the time the run has to finish by, in UTC, and [`RunContext.remaining_time()`][pydantic_ai.tools.RunContext.remaining_time] returns the seconds left, so a tool can size its own work or timeouts to fit.

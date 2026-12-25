@@ -72,6 +72,29 @@ def test_genai_prices():
     assert calc_price(usage, model_ref='gpt-4o').total_price == snapshot(Decimal('0.00075'))
 
 
+def test_agent_usage_limits_bound_a_run_that_names_none() -> None:
+    agent = Agent(TestModel(), usage_limits=UsageLimits(request_limit=1))
+
+    @agent.tool_plain
+    def ping() -> str:
+        return 'pong'
+
+    with pytest.raises(UsageLimitExceeded, match='request_limit of 1'):
+        agent.run_sync('go')
+
+
+def test_run_usage_limits_replace_the_agent_ones() -> None:
+    agent = Agent(TestModel(), usage_limits=UsageLimits(request_limit=1))
+
+    @agent.tool_plain
+    def ping() -> str:
+        return 'pong'
+
+    result = agent.run_sync('go', usage_limits=UsageLimits(request_limit=2))
+
+    assert result.usage.requests == 2
+
+
 def test_request_token_limit() -> None:
     test_agent = Agent(TestModel())
 
