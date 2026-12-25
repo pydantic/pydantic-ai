@@ -403,7 +403,7 @@ def function_schema(
 
     core_config = config_wrapper.core_config(None)
 
-    schema, single_field_name, single_arg_name, single_arg_keys = _build_schema(
+    schema, single_field_name, single_arg_name, single_arg = _build_schema(
         schema_context.fields, schema_context.var_kwargs_schema, core_config
     )
     schema = gen_schema.clean_schema(schema)
@@ -435,11 +435,15 @@ def function_schema(
         arguments, core_config, lambda node: bool(node.get('computed_fields'))
     )
 
-    if single_arg_keys is not None:
+    if single_arg is not None:
         # For a single model-like arg the tool's JSON schema *is* the model's, so its property names
         # are exactly the top-level keys the model accepts (aliases already resolved by Pydantic).
         # `_validate_single_arg` reads this to tell unwrapped input from a wrapper envelope.
-        single_arg_keys.update(json_schema.get('properties', {}))
+        single_arg.accepted_keys.update(json_schema.get('properties', {}))
+        [single_arg_schema] = arguments.parameters.values()
+        single_arg.json_validator = SchemaValidator(
+            _with_definitions(single_arg_schema, arguments.definitions), core_config
+        )
     elif not json_schema.get('properties'):
         # The model wasn't asked for a field the JSON schema leaves out, so the validated args stay whole.
         single_field_name = None
@@ -1040,10 +1044,17 @@ def _argument_schemas(
     return {name: td_field['schema'] for name, td_field in schema['fields'].items()}, schema.get('extras_schema')
 
 
+def _with_definitions(
+    schema: core_schema.CoreSchema, definitions: list[core_schema.CoreSchema]
+) -> core_schema.CoreSchema:
+    """`schema` with the `definitions` it may refer to."""
+    return core_schema.definitions_schema(schema, definitions) if definitions else schema
+
+
 def _serializer(
     schema: core_schema.CoreSchema, definitions: list[core_schema.CoreSchema], core_config: core_schema.CoreConfig
 ) -> SchemaSerializer:
-    return SchemaSerializer(core_schema.definitions_schema(schema, definitions) if definitions else schema, core_config)
+    return SchemaSerializer(_with_definitions(schema, definitions), core_config)
 
 
 def _contains_schema(
@@ -1181,7 +1192,7 @@ def _build_schema(
     fields: dict[str, core_schema.TypedDictField],
     var_kwargs_schema: core_schema.CoreSchema | None,
     core_config: core_schema.CoreConfig,
-) -> tuple[core_schema.CoreSchema, str | None, str | None, set[str] | None]:
+) -> tuple[core_schema.CoreSchema, str | None, str | None, _SingleArg | None]:
     """Generate a typed dict schema for function parameters.
 
     Args:
@@ -1190,11 +1201,11 @@ def _build_schema(
         core_config: The core configuration.
 
     Returns:
-        tuple of (generated core schema, single field name, single arg name, single arg model keys).
+        tuple of (generated core schema, single field name, single arg name, single arg).
         The single field name is set when there is exactly one field and no `**kwargs`, and the single
         arg name only when that field is also model-like. `function_schema` drops the single field name
-        when the generated JSON schema leaves a primitive field out. The keys set is empty here and filled
-        in by `function_schema` from the generated JSON schema.
+        when the generated JSON schema leaves a primitive field out. The single arg is empty here and
+        filled in by `function_schema` from the cleaned schema and the generated JSON schema.
     """
     single_field_name: str | None = None
     if len(fields) == 1 and var_kwargs_schema is None:
@@ -1209,18 +1220,18 @@ def _build_schema(
             # Use a wrap validator so we also accept the already-wrapped `{name: value}` shape, which
             # a caller re-validating previously validated args after a serialization round-trip passes
             # unless it goes through `FunctionSchema.revalidate`.
-            # `accepted_keys` lets the validator tell that wrapper shape apart from genuine unwrapped
-            # input for a model with a field (or alias) named `name`; `function_schema` fills it from
-            # the generated JSON schema so we don't rebuild the model's schema just to read its keys.
-            accepted_keys: set[str] = set()
+            # `single_arg.accepted_keys` lets the validator tell that wrapper shape apart from genuine
+            # unwrapped input for a model with a field (or alias) named `name`; `function_schema` fills
+            # it from the generated JSON schema so we don't rebuild the model's schema just to read its keys.
+            single_arg = _SingleArg()
             return (
-                core_schema.no_info_wrap_validator_function(
-                    partial(_validate_single_arg, name=name, accepted_keys=accepted_keys),
+                core_schema.with_info_wrap_validator_function(
+                    partial(_validate_single_arg, name=name, single_arg=single_arg),
                     td_field['schema'],
                 ),
                 name,
                 name,
-                accepted_keys,
+                single_arg,
             )
 
     extra_behavior: Literal['allow', 'forbid'] = 'allow' if var_kwargs_schema else 'forbid'
@@ -1240,6 +1251,16 @@ class _Revalidated:
     value: Any
 
 
+@dataclass
+class _SingleArg:
+    """What `_validate_single_arg` reads about a single model-like argument, filled in by `function_schema`."""
+
+    accepted_keys: set[str] = field(default_factory=set[str])
+    """The top-level keys the argument's model accepts."""
+    json_validator: SchemaValidator | None = None
+    """A validator of the argument alone."""
+
+
 def _is_wrapped_single_arg(value: Any, name: str) -> TypeIs[dict[Any, Any]]:
     return isinstance(value, dict) and list(cast(dict[Any, Any], value)) == [name]
 
@@ -1247,28 +1268,39 @@ def _is_wrapped_single_arg(value: Any, name: str) -> TypeIs[dict[Any, Any]]:
 def _validate_single_arg(
     value: Any,
     handler: core_schema.ValidatorFunctionWrapHandler,
+    info: core_schema.ValidationInfo,
     *,
     name: str,
-    accepted_keys: set[str],
+    single_arg: _SingleArg,
 ) -> dict[str, Any]:
     if isinstance(value, _Revalidated):
         return {name: handler(value.value)}
+
+    def validate(content: Any) -> Any:
+        if info.mode == 'json' and single_arg.json_validator is not None:
+            # A wrap validator receives JSON input parsed into Python objects, and `handler` validates
+            # what it is given as Python input. A strict model takes a `date` or a `UUID` from a string
+            # only when it validates JSON, so the content is validated as JSON, as the arguments of a
+            # function with several parameters are.
+            return single_arg.json_validator.validate_json(to_json(content), context=info.context)
+        return handler(content)
+
     if not _is_wrapped_single_arg(value, name):
         # Plain unwrapped model input, as emitted against the flattened JSON schema.
-        return {name: handler(value)}
-    if name not in accepted_keys:
+        return {name: validate(value)}
+    if name not in single_arg.accepted_keys:
         # `name` isn't a key the model accepts, so `{name: ...}` can only be a wrapper envelope (e.g.
         # re-validated args after a serialization round-trip). Unwrap it; a bad payload still raises here.
-        return {name: handler(value[name])}
+        return {name: validate(value[name])}
     # `name` is a real field or alias, so `{name: ...}` is normally genuine unwrapped input. Validate it
     # as-is, falling back to unwrapping the envelope only when that fails (the round-trip of such a model).
     # If the field accepts both shapes (e.g. it's typed `Any`) the two are indistinguishable; we prefer
     # the unwrapped reading, so re-validating such a model's envelope here isn't idempotent. Callers that
     # know they hold an envelope use `FunctionSchema.revalidate`, which doesn't guess.
     try:
-        return {name: handler(value)}
+        return {name: validate(value)}
     except ValidationError:
-        return {name: handler(value[name])}
+        return {name: validate(value[name])}
 
 
 def extract_return_schema_type(return_annotation: Any, function: Callable[..., Any]) -> Any:

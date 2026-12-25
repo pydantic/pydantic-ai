@@ -5855,6 +5855,41 @@ def test_single_base_model_arg_tool_call_accepts_wrapped_input_with_defaults():
     assert received == [Payload(name='actual_name', value=42)]
 
 
+@pytest.mark.parametrize(
+    'args',
+    [
+        pytest.param('{"name": "Apollo", "when": "2026-11-03"}', id='unwrapped'),
+        pytest.param('{"launch": {"name": "Apollo", "when": "2026-11-03"}}', id='wrapped'),
+    ],
+)
+def test_single_strict_base_model_arg_tool_call_validates_json_args_as_json(args: str):
+    """A strict model takes a `date` from a string when it validates JSON, not when it validates Python input.
+
+    The arguments of a tool call arrive as JSON, so a single strict model parameter accepts what
+    `Launch.model_validate_json` accepts, as it does next to a second parameter.
+    """
+
+    class Launch(BaseModel, strict=True):
+        name: str
+        when: datetime.date
+
+    received: list[Launch] = []
+
+    def model(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart(tool_name='record', args=args, tool_call_id='call-1')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    def record(launch: Launch) -> str:
+        received.append(launch)
+        return 'ok'
+
+    result = Agent(FunctionModel(model), tools=[record]).run_sync('go')
+
+    assert result.output == 'done'
+    assert received == [Launch(name='Apollo', when=datetime.date(2026, 11, 3))]
+
+
 def test_tool_ctx_agent():
     """ctx.agent gives tools access to the running agent's properties."""
     agent = Agent('test', name='my_agent', output_type=int)
