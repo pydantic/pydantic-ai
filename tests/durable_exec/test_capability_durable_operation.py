@@ -48,7 +48,7 @@ from pydantic_ai.capabilities import (
     durable_operation,
 )
 from pydantic_ai.capabilities.abstract import AgentModel, CapabilityOrdering, leaf_capabilities
-from pydantic_ai.durable_exec import DurabilityEngineSpec
+from pydantic_ai.durable_exec import DurabilityEngineSpec, ModelRequestParams
 from pydantic_ai.durable_exec._base import BaseDurabilityCapability
 from pydantic_ai.durable_exec._capability_operation import (
     CapabilityMethodDeclaration,
@@ -78,6 +78,9 @@ from pydantic_ai.messages import (
     ModelMessagesTypeAdapter,
     ModelRequest,
     ModelResponse,
+    ModelResponseEndEvent,
+    ModelResponseStartEvent,
+    PartStartEvent,
     TextPart,
     ToolCallPart,
     ToolReturnPart,
@@ -1010,6 +1013,76 @@ async def test_durable_stream_replay_classifies_a_failed_stream_as_the_unit_prep
     durable = await final_result_tool_names_until_failure(agent([RecordingDurability()]))
     assert durable == await final_result_tool_names_until_failure(agent([]))
     assert durable == snapshot(['final_result'])
+
+
+async def test_durable_unit_end_event_response_carries_the_model_id_the_run_records() -> None:
+    """The unit builds its end event's response itself, so it carries the `model_id` the run records in history.
+
+    The run adds no boundary events of its own around a stream a durable unit already sent, so the end event the
+    `event_stream_handler` gets is the unit's.
+
+    Not a VCR test: the claim is the unit's own event stream, with an in-process `RecordingDurability` and
+    `FunctionModel`, and no provider request to record.
+    """
+
+    async def stream_hello(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'hello'
+
+    agent = Agent(
+        FunctionModel(stream_function=stream_hello), name='durability_end_event', capabilities=[RecordingDurability()]
+    )
+    unit_ends: list[ModelResponseEndEvent] = []
+
+    async def handler(ctx: RunContext[object], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        async for event in stream:
+            if isinstance(event, ModelResponseEndEvent):
+                unit_ends.append(event)
+
+    result = await agent.run('hello', event_stream_handler=handler)
+
+    (unit_end,) = unit_ends
+    assert unit_end.response is not None
+    assert result.response.model_id == 'function:function::stream_hello'
+    assert unit_end.response.model_id == result.response.model_id
+
+
+async def test_durable_stream_unit_outside_an_agent_run_streams_without_boundary_events() -> None:
+    """Without a `run_id` to stamp them with, a unit's events pass through without boundary events of its own.
+
+    Not a VCR test: it checks what the unit omits, with an in-process `FunctionModel` and no provider request.
+    """
+
+    async def stream_hello(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'hello'
+
+    model = FunctionModel(stream_function=stream_hello)
+    agent = Agent(model, name='durability_no_run_id', capabilities=[RecordingDurability()])
+    durability = RecordingDurability.from_agent(agent)
+    assert durability is not None
+    events: list[AgentStreamEvent] = []
+
+    async def record_events(ctx: RunContext[Any], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        events.extend([event async for event in stream])
+
+    durability._event_stream_handler = record_events  # pyright: ignore[reportPrivateUsage]
+    operations = durability._bind_model_operations(  # pyright: ignore[reportPrivateUsage]
+        durability.get_durable_operation_backend(), model_id=None, model_name=model.model_name
+    )
+    result = await operations.request_stream(
+        ModelRequestParams(
+            None,
+            messages=[ModelRequest(parts=[UserPromptPart('hello')])],
+            model_settings=None,
+            model_request_parameters=ModelRequestParameters(),
+            run_context=RunContext[None](deps=None, model=model, usage=RunUsage()),
+        )
+    )
+
+    assert isinstance(result, ModelResponse)
+    assert result.parts == [TextPart('hello')]
+    assert events
+    assert not any(isinstance(event, (ModelResponseStartEvent, ModelResponseEndEvent)) for event in events)
+    assert any(isinstance(event, PartStartEvent) for event in events)
 
 
 async def test_durable_model_scope_manages_inferred_models(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -3421,7 +3494,8 @@ async def test_durable_model_request_hook_result_recorded_before_history_changes
     durability = durability_type()
     hook = ChangeHistoryBeforeModelRequest('change_last_request_in_place')
     agent = Agent(TestModel(call_tools=[]), name='history_change', capabilities=[hook, durability])
-    await agent.run('hello')
+    async with agent.run_stream('hello') as streamed:
+        await streamed.get_output()
     bound = JournalReplayingDurability.from_agent(agent)
     assert bound is not None
     old_fields = ['messages', 'model_settings', 'model_request_parameters', 'model_id', 'streaming', 'attempt']

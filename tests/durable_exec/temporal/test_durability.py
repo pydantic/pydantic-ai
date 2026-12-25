@@ -1590,6 +1590,9 @@ async def test_durability_complex_agent_logfire_span_tree(
                                             children=[
                                                 BasicSpan(content='ctx.run_step=1'),
                                                 BasicSpan(
+                                                    content='{"model_name": "gpt-4o-2024-08-06", "provider_name": "openai", "replaces": null, "event_kind": "model_response_start"}'
+                                                ),
+                                                BasicSpan(
                                                     content='{"index": 0, "part": {"tool_name": "get_country", "args": "", "tool_call_id": null, "tool_kind": null, "ui_visibility": null, "id": null, "provider_name": null, "provider_details": null, "part_kind": "tool-call"}, "previous_part_kind": null, "canonical_system": null, "event_kind": "part_start"}'
                                                 ),
                                                 BasicSpan(
@@ -1606,6 +1609,11 @@ async def test_durability_complex_agent_logfire_span_tree(
                                                 ),
                                                 BasicSpan(
                                                     content='{"index": 1, "part": {"tool_name": "get_product_name", "args": "{}", "tool_call_id": null, "tool_kind": null, "ui_visibility": null, "id": null, "provider_name": null, "provider_details": null, "part_kind": "tool-call"}, "next_part_kind": null, "canonical_system": null, "event_kind": "part_end"}'
+                                                ),
+                                                BasicSpan(
+                                                    content=IsStr(
+                                                        regex=r'\{"status": "complete", "response": .*"event_kind": "model_response_end"\}'
+                                                    )
                                                 ),
                                             ],
                                         )
@@ -1697,6 +1705,9 @@ async def test_durability_complex_agent_logfire_span_tree(
                                             children=[
                                                 BasicSpan(content='ctx.run_step=2'),
                                                 BasicSpan(
+                                                    content='{"model_name": "gpt-4o-2024-08-06", "provider_name": "openai", "replaces": null, "event_kind": "model_response_start"}'
+                                                ),
+                                                BasicSpan(
                                                     content='{"index": 0, "part": {"tool_name": "get_weather", "args": "", "tool_call_id": null, "tool_kind": null, "ui_visibility": null, "id": null, "provider_name": null, "provider_details": null, "part_kind": "tool-call"}, "previous_part_kind": null, "canonical_system": null, "event_kind": "part_start"}'
                                                 ),
                                                 BasicSpan(
@@ -1719,6 +1730,11 @@ async def test_durability_complex_agent_logfire_span_tree(
                                                 ),
                                                 BasicSpan(
                                                     content='{"index": 0, "part": {"tool_name": "get_weather", "args": "{\\"city\\":\\"Mexico City\\"}", "tool_call_id": null, "tool_kind": null, "ui_visibility": null, "id": null, "provider_name": null, "provider_details": null, "part_kind": "tool-call"}, "next_part_kind": null, "canonical_system": null, "event_kind": "part_end"}'
+                                                ),
+                                                BasicSpan(
+                                                    content=IsStr(
+                                                        regex=r'\{"status": "complete", "response": .*"event_kind": "model_response_end"\}'
+                                                    )
                                                 ),
                                             ],
                                         )
@@ -1777,6 +1793,9 @@ async def test_durability_complex_agent_logfire_span_tree(
                                             content='RunActivity:agent__durability_complex_agent_logfire__model_request_stream',
                                             children=[
                                                 BasicSpan(content='ctx.run_step=3'),
+                                                BasicSpan(
+                                                    content='{"model_name": "gpt-4o-2024-08-06", "provider_name": "openai", "replaces": null, "event_kind": "model_response_start"}'
+                                                ),
                                                 BasicSpan(
                                                     content='{"index": 0, "part": {"tool_name": "final_result", "args": "", "tool_call_id": null, "tool_kind": "output", "ui_visibility": null, "id": null, "provider_name": null, "provider_details": null, "part_kind": "tool-call"}, "previous_part_kind": null, "canonical_system": null, "event_kind": "part_start"}'
                                                 ),
@@ -1905,6 +1924,11 @@ async def test_durability_complex_agent_logfire_span_tree(
                                                 ),
                                                 BasicSpan(
                                                     content='{"index": 0, "part": {"tool_name": "final_result", "args": "{\\"answers\\":[{\\"label\\":\\"Capital of the country\\",\\"answer\\":\\"Mexico City\\"},{\\"label\\":\\"Weather in the capital\\",\\"answer\\":\\"Sunny\\"},{\\"label\\":\\"Product Name\\",\\"answer\\":\\"Pydantic AI\\"}]}", "tool_call_id": null, "tool_kind": "output", "ui_visibility": null, "id": null, "provider_name": null, "provider_details": null, "part_kind": "tool-call"}, "next_part_kind": null, "canonical_system": null, "event_kind": "part_end"}'
+                                                ),
+                                                BasicSpan(
+                                                    content=IsStr(
+                                                        regex=r'\{"status": "complete", "response": .*"event_kind": "model_response_end"\}'
+                                                    )
                                                 ),
                                             ],
                                         )

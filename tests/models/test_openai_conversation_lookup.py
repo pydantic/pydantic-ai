@@ -20,6 +20,7 @@ from pydantic_ai import (
     AgentStreamEvent,
     ModelAPIError,
     ModelResponse,
+    ModelResponseStartEvent,
     PartStartEvent,
     RunContext,
     ToolCallPart,
@@ -49,8 +50,10 @@ class _ToolCallStarted(Exception):
 
 
 async def _stop_at_tool_call(ctx: RunContext[object], events: AsyncIterable[AgentStreamEvent]) -> None:
-    """Stop at the response's first event, which starts its function call."""
-    event = await anext(aiter(events))
+    """Stop at the response's first part event, which starts its function call."""
+    iterator = aiter(events)
+    assert isinstance(await anext(iterator), ModelResponseStartEvent)
+    event = await anext(iterator)
     assert isinstance(event, PartStartEvent) and isinstance(event.part, ToolCallPart)
     raise _ToolCallStarted
 

@@ -15,6 +15,7 @@ from decimal import Decimal
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal, cast
+from unittest.mock import ANY
 
 import httpx2
 import pytest
@@ -38,6 +39,8 @@ from pydantic_ai import (
     ModelMessagesTypeAdapter,
     ModelRequest,
     ModelResponse,
+    ModelResponseEndEvent,
+    ModelResponseStartEvent,
     NativeToolCallPart,
     NativeToolReturnPart,
     PartDeltaEvent,
@@ -3978,6 +3981,7 @@ async def test_openai_responses_model_web_search_tool_stream(allow_model_request
 
     assert event_parts == snapshot(
         [
+            ModelResponseStartEvent(origin=ANY, model_name='gpt-5-2025-08-07', provider_name='openai'),
             PartStartEvent(
                 index=0,
                 part=ThinkingPart(
@@ -4255,6 +4259,7 @@ async def test_openai_responses_model_web_search_tool_stream(allow_model_request
                 ),
                 canonical_system='openai',
             ),
+            ModelResponseEndEvent(origin=ANY, status='complete', response=ANY),
         ]
     )
 
@@ -8400,6 +8405,7 @@ async def test_openai_responses_thinking_with_code_execution_tool_stream(
 
     assert event_parts == snapshot(
         [
+            ModelResponseStartEvent(origin=ANY, model_name='gpt-5-2025-08-07', provider_name='openai'),
             PartStartEvent(
                 index=0,
                 part=ThinkingPart(
@@ -9700,6 +9706,7 @@ I\
                 ),
                 canonical_system='openai',
             ),
+            ModelResponseEndEvent(origin=ANY, status='complete', response=ANY),
         ]
     )
 
@@ -10262,6 +10269,7 @@ async def test_openai_responses_code_execution_return_image_stream(allow_model_r
     )
     assert event_parts == snapshot(
         [
+            ModelResponseStartEvent(origin=ANY, model_name='gpt-5-2025-08-07', provider_name='openai'),
             PartStartEvent(
                 index=0,
                 part=ThinkingPart(
@@ -11664,6 +11672,7 @@ async def test_openai_responses_code_execution_return_image_stream(allow_model_r
                 ),
                 canonical_system='openai',
             ),
+            ModelResponseEndEvent(origin=ANY, status='complete', response=ANY),
         ]
     )
 
@@ -11909,6 +11918,7 @@ async def test_openai_responses_image_generation_stream(allow_model_requests: No
     )
     assert event_parts == snapshot(
         [
+            ModelResponseStartEvent(origin=ANY, model_name='gpt-5-2025-08-07', provider_name='openai'),
             PartStartEvent(
                 index=0,
                 part=ThinkingPart(
@@ -11985,6 +11995,7 @@ async def test_openai_responses_image_generation_stream(allow_model_requests: No
                 previous_part_kind='file',
                 canonical_system='openai',
             ),
+            ModelResponseEndEvent(origin=ANY, status='complete', response=ANY),
         ]
     )
 
@@ -15550,6 +15561,7 @@ async def test_openai_responses_model_file_search_tool_stream(
 
         assert event_parts == snapshot(
             [
+                ModelResponseStartEvent(origin=ANY, model_name='gpt-4o-2024-08-06', provider_name='openai'),
                 PartStartEvent(
                     index=0,
                     part=NativeToolCallPart(
@@ -15623,6 +15635,7 @@ async def test_openai_responses_model_file_search_tool_stream(
                     ),
                     canonical_system='openai',
                 ),
+                ModelResponseEndEvent(origin=ANY, status='complete', response=ANY),
             ]
         )
 
@@ -18775,6 +18788,7 @@ async def test_openai_responses_phase_streamed_without_deltas(allow_model_reques
     # part, and the completed part carries it too.
     assert events == snapshot(
         [
+            ModelResponseStartEvent(origin=ANY, model_name='gpt-5.5', provider_name='openai'),
             PartStartEvent(
                 index=0,
                 part=TextPart(content='', provider_name='openai', provider_details={'phase': 'final_answer'}),
@@ -18786,6 +18800,7 @@ async def test_openai_responses_phase_streamed_without_deltas(allow_model_reques
                 part=TextPart(content='', provider_name='openai', provider_details={'phase': 'final_answer'}),
                 canonical_system='openai',
             ),
+            ModelResponseEndEvent(origin=ANY, status='complete', response=ANY),
         ]
     )
 

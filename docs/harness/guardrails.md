@@ -541,6 +541,8 @@ A replacement changes only the event stream, not message history or run output: 
 
 A [`ModelResponseRejectedEvent`](../agent.md#rejected-responses) passes with its response's text, thinking, and tool-call parts removed (the stream already carried what the guard released) and its `provider_details` and retry feedback `content` left empty, since those could quote screened parts.
 
+A `ModelResponseEndEvent` passes with its response rebuilt from the screened parts, without a part the guard never saw complete: every response loses its `history_digest`, which covers the history before it as sent, earlier runs' included, and a response the guard changed loses its `provider_details` too. A `'failed'` end's `error`, and the `error` of each of the response's `failed_attempts`, keep only the exception's type, as these can quote what was screened.
+
 Adding `StreamGuardrail` makes `run()` and `run_sync()` stream every model request, so the guard runs (and `block` raises) even when nothing reads the events. A model that cannot stream fails with `UserError`.
 
 `StreamGuardrail` raises `UserError` under durable execution, where model requests stream to the durability handler before any capability wraps them, and in realtime sessions, whose single event stream lasts the whole session so holding a tool call would stall every later event.
