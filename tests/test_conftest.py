@@ -579,6 +579,64 @@ async def test_close_httpx_clients_attaches_to_async_tests(request: pytest.Fixtu
     assert 'anyio_backend' in request.node.fixturenames
 
 
+_FIXTURES_OF_EVERY_TEST = {
+    # `tests/conftest.py`
+    'blockbuster',
+    'blockbuster_enabled',
+    'blockbuster_excluded_modules',
+    'clear_huggingface_provider_cache',
+    'fail_cache_prefix_violations',
+    'fail_function_model_prefix_violations',
+    'fail_partially_used_vcr_cassettes',
+    'fresh_cache_mark_store',
+    'no_instrumentation_by_default',
+    'no_root_log_handlers_on_closed_streams',
+    'prices_as_of_a_fixed_date',
+    'track_httpx_clients',
+    *(['fresh_logfire'] if hasattr(conftest, 'fresh_logfire') else []),  # only defined where `logfire` is installed
+    # `tests/gc_isolation.py`
+    '_finalize_this_tests_garbage',
+    # pytest and its plugins
+    'cassette',
+    'monkeypatch',
+    'snapshot_check',
+    'vcr',
+}
+
+
+def _assert_per_test_fixtures(request: pytest.FixtureRequest, expected: set[str]) -> None:
+    """Compare the fixtures set up again for each test, which leaves out those a module or the session shares.
+
+    `class` scope counts, because pytest sets such a fixture up again for each test outside a class.
+    """
+    fixture_defs = request._fixture_defs  # pyright: ignore[reportPrivateUsage]
+    actual = {name for name, fixture_def in fixture_defs.items() if fixture_def.scope in ('function', 'class')}
+    assert actual == expected, (
+        f'Every test now sets up {sorted(actual - expected)} and no longer sets up {sorted(expected - actual)}. '
+        'The whole suite pays for a fixture listed here, on every CI leg. Instead of adding one, let the tests that '
+        'need it request it, give it `session` or `module` scope, or use a hook; see "Test cost" in `tests/AGENTS.md`. '
+        'If you removed one, remove it from `_FIXTURES_OF_EVERY_TEST`.'
+    )
+
+
+def test_fixtures_every_sync_test_sets_up(request: pytest.FixtureRequest) -> None:
+    """A sync test sets up a known set of fixtures, and no event loop.
+
+    AnyIO only builds an event loop for a fixture when the test's fixtures include `anyio_backend`, and
+    `pytest_collection_modifyitems` adds that to every test with an async fixture.
+    """
+    assert 'anyio_backend' not in request.fixturenames, (
+        'An async autouse fixture makes every sync test create and close an event loop. Make it a sync fixture, or '
+        'let the tests that need it request it; see "Test cost" in `tests/AGENTS.md`.'
+    )
+    _assert_per_test_fixtures(request, _FIXTURES_OF_EVERY_TEST)
+
+
+async def test_fixtures_every_async_test_sets_up(request: pytest.FixtureRequest) -> None:
+    """An async test also closes its HTTP clients on its own event loop."""
+    _assert_per_test_fixtures(request, _FIXTURES_OF_EVERY_TEST | {'close_httpx_clients'})
+
+
 @pytest.fixture
 async def _sample_async_fixture() -> AsyncIterator[int]:
     client = pydantic_ai.models.create_async_http_client()
