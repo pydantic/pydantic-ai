@@ -10,6 +10,7 @@ if TYPE_CHECKING:
     from .adaptive_reasoning import AdaptiveReasoning
     from .advisor import Advisor
     from .agent37_sandbox import Agent37Sandbox, Agent37SandboxBackend
+    from .annotations import Annotations
     from .announce_current_time import AnnounceCurrentTime
     from .announce_working_directory import AnnounceWorkingDirectory
     from .approval_reviewer import ApprovalReviewer
@@ -185,6 +186,7 @@ __all__ = [
     'Advisor',
     'Agent37Sandbox',
     'Agent37SandboxBackend',
+    'Annotations',
     'AnnounceCurrentTime',
     'AnnounceWorkingDirectory',
     'ApprovalReviewer',
@@ -384,6 +386,7 @@ _LAZY_EXPORTS = {
     'Advisor': 'advisor',
     'Agent37Sandbox': 'agent37_sandbox',
     'Agent37SandboxBackend': 'agent37_sandbox',
+    'Annotations': 'annotations',
     'AnnounceCurrentTime': 'announce_current_time',
     'AnnounceWorkingDirectory': 'announce_working_directory',
     'ApprovalReviewer': 'approval_reviewer',

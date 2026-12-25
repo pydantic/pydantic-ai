@@ -108,6 +108,7 @@ from pydantic_ai_harness import (
     WorkLog,
     WrapUpAtLimits,
 )
+from pydantic_ai_harness.annotations import Annotation, Annotations
 from pydantic_ai_harness.ask_user import AskUserRequest, AskUserResponse
 from pydantic_ai_harness.conformance import CALLS
 from pydantic_ai_harness.conversation_search import ConversationSearch, SnapshotHistorySource
@@ -456,6 +457,14 @@ def _check_benchmark_instructions(merged: BenchmarkInstructions[None]) -> None:
 
 def _check_working_directory(merged: AnnounceWorkingDirectory[None]) -> None:
     assert merged.id == 'announce_working_directory'
+
+
+async def _no_annotations(ctx: RunContext[None]) -> list[Annotation]:
+    return []  # pragma: no cover
+
+
+async def _later_annotations(ctx: RunContext[None]) -> list[Annotation]:
+    return []  # pragma: no cover
 
 
 def _check_current_time(merged: AnnounceCurrentTime[None]) -> None:
@@ -2116,6 +2125,24 @@ CASES: dict[str, CapabilityCase] = {
                 'capability__ask_user.ask',
             ),
             requests=('ask_user.answer',),
+        ),
+    ),
+    'Annotations': CapabilityCase(
+        Narrows(
+            'one pending store per id; keeping one of two would leave the other undelivered',
+            lambda cls: (cls(pending=_no_annotations), cls(pending=_later_annotations)),
+        ),
+        build=lambda _: Annotations(),
+        streams=(
+            Stream('instructions', 'operator', 'operator', None),
+            # A reply would follow its quote as a plain `UserPromptPart` in the user's words, which no channel covers.
+            Stream(
+                'capability_parts',
+                'model',
+                'none',
+                None,
+                unsent='the case has no `pending` store, so nothing is delivered',
+            ),
         ),
     ),
     'Peers': CapabilityCase(
