@@ -1362,8 +1362,31 @@ class TestWrapOutputValidate:
         # The wrap recovery bypasses Pydantic validation, so the output is the raw dict
         assert result.output == {'value': 0}
 
-    async def test_multiple_handlers_returning_first_result_keeps_picked_member(self):
-        """Returning the first handler result runs the first member, even after validating another member."""
+    @pytest.mark.parametrize(
+        'hook_mode,transform,expected',
+        [
+            pytest.param('return_first_result', None, 'first:1', id='earlier-result'),
+            pytest.param('return_second_result_first', None, 'second:2', id='earlier-result-reversed-order'),
+            pytest.param('return_later_result', None, 'second:2', id='later-result'),
+            pytest.param('return_later_result_equal_args', None, 'second:1', id='later-result-equal-args'),
+            pytest.param('return_modified_later_result', None, 'second:12', id='modified-later-result'),
+            pytest.param('return_first_result', 'after_validate', 'first:11', id='earlier-result-after-transformed'),
+            pytest.param(
+                'return_first_result', 'before_process', 'first:11', id='earlier-result-before-process-transformed'
+            ),
+        ],
+    )
+    async def test_wrap_multiple_handler_calls_dispatches_to_returned_results_member(
+        self, hook_mode: str, transform: str | None, expected: str
+    ):
+        """A hook calling its handler repeatedly dispatches to the returned result's member.
+
+        Not a VCR test: no recorded provider response can produce the hook's second
+        candidate, so the repeated handler calls are driven by a `FunctionModel`.
+        """
+        first_json = '{"result":{"kind":"first","data":{"x":1}}}'
+        second_json = '{"result":{"kind":"second","data":{"x":2}}}'
+        second_equal_json = '{"result":{"kind":"second","data":{"x":1}}}'
 
         def first(x: int) -> str:
             return f'first:{x}'
@@ -1371,11 +1394,10 @@ class TestWrapOutputValidate:
         def second(x: int) -> str:
             return f'second:{x}'
 
-        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            return ModelResponse(parts=[TextPart(content='{"result":{"kind":"first","data":{"x":1}}}')])
-
         @dataclass
-        class TryBothCap(AbstractCapability[Any]):
+        class RepeatedHandlerCap(AbstractCapability[Any]):
+            mode: str
+
             async def wrap_output_validate(
                 self,
                 ctx: RunContext[Any],
@@ -1384,77 +1406,72 @@ class TestWrapOutputValidate:
                 output: str | dict[str, Any],
                 handler: Any,
             ) -> Any:
-                first_validated = await handler(output)
-                await handler('{"result":{"kind":"second","data":{"x":2}}}')
-                return first_validated
-
-        agent = Agent(FunctionModel(model_fn), output_type=PromptedOutput([first, second]), capabilities=[TryBothCap()])
-        result = await agent.run('hello')
-        assert result.output == 'first:1'
-
-    async def test_multiple_handlers_returning_earlier_result_keeps_its_member(self):
-        """Returning the earlier of two handler results runs that result's member, not the last validation's."""
-
-        def first(x: int) -> str:
-            return f'first:{x}'
-
-        def second(x: int) -> str:
-            return f'second:{x}'
-
-        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            return ModelResponse(parts=[TextPart(content='{"result":{"kind":"first","data":{"x":1}}}')])
-
-        @dataclass
-        class TryBothReverseCap(AbstractCapability[Any]):
-            async def wrap_output_validate(
-                self,
-                ctx: RunContext[Any],
-                *,
-                output_context: OutputContext,
-                output: str | dict[str, Any],
-                handler: Any,
-            ) -> Any:
-                second_validated = await handler('{"result":{"kind":"second","data":{"x":2}}}')
+                if self.mode == 'return_first_result':
+                    result = await handler(output)
+                    await handler(second_json)
+                    return result
+                if self.mode == 'return_second_result_first':
+                    result = await handler(second_json)
+                    await handler(output)
+                    return result
+                if self.mode == 'return_later_result':
+                    await handler(output)
+                    return await handler(second_json)
+                if self.mode == 'return_later_result_equal_args':
+                    await handler(output)
+                    return await handler(second_equal_json)
                 await handler(output)
-                return second_validated
-
-        agent = Agent(
-            FunctionModel(model_fn), output_type=PromptedOutput([first, second]), capabilities=[TryBothReverseCap()]
-        )
-        result = await agent.run('hello')
-        assert result.output == 'second:2'
-
-    async def test_multiple_handlers_returning_modified_first_result_keeps_first_member(self):
-        """A modified first handler result is processed by the first member while its type still matches."""
-
-        def first(x: int) -> str:
-            return f'first:{x}'
-
-        def second(x: int) -> str:
-            return f'second:{x}'
-
-        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            return ModelResponse(parts=[TextPart(content='{"result":{"kind":"first","data":{"x":1}}}')])
+                return await handler(second_json) + 10
 
         @dataclass
-        class ModifyFirstCap(AbstractCapability[Any]):
-            async def wrap_output_validate(
+        class AfterValidateTransformCap(AbstractCapability[Any]):
+            async def after_output_validate(
                 self,
                 ctx: RunContext[Any],
                 *,
                 output_context: OutputContext,
-                output: str | dict[str, Any],
-                handler: Any,
+                output: Any,
             ) -> Any:
-                first_validated = await handler(output)
-                await handler('{"result":{"kind":"second","data":{"x":2}}}')
-                return first_validated + 10
+                return output + 10
 
-        agent = Agent(
-            FunctionModel(model_fn), output_type=PromptedOutput([first, second]), capabilities=[ModifyFirstCap()]
+        @dataclass
+        class BeforeProcessTransformCap(AbstractCapability[Any]):
+            async def before_output_process(
+                self,
+                ctx: RunContext[Any],
+                *,
+                output_context: OutputContext,
+                output: Any,
+            ) -> Any:
+                return output + 10
+
+        extra_cap: AbstractCapability[Any] | None = (
+            AfterValidateTransformCap()
+            if transform == 'after_validate'
+            else BeforeProcessTransformCap()
+            if transform == 'before_process'
+            else None
         )
+        capabilities = [RepeatedHandlerCap(hook_mode), *([extra_cap] if extra_cap is not None else [])]
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(parts=[TextPart(content=first_json)])
+
+        agent = Agent(FunctionModel(model_fn), output_type=PromptedOutput([first, second]), capabilities=capabilities)
         result = await agent.run('hello')
-        assert result.output == 'first:11'
+        assert result.output == expected
+
+        async def stream_fn(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            yield first_json
+
+        stream_agent = Agent(
+            FunctionModel(stream_function=stream_fn),
+            output_type=PromptedOutput([first, second]),
+            capabilities=capabilities,
+        )
+        async with stream_agent.run_stream('hello') as stream:
+            outputs = [output async for output in stream.stream_output(debounce_by=None)]
+        assert outputs[-1] == expected
 
 
 class TestAfterOutputProcess:
