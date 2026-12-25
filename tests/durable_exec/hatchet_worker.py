@@ -53,12 +53,6 @@ def one_run_per_prompt() -> TTLBasedIdempotencyConfig:
     return TTLBasedIdempotencyConfig(key_expression='input.trigger_id', ttl=timedelta(hours=1))
 
 
-# Connection settings of the bundled Postgres instance the sidecar starts for this test engine.
-_BUNDLED_POSTGRES_USER = 'postgres'
-_BUNDLED_POSTGRES_PASSWORD = 'postgres'
-_BUNDLED_POSTGRES_DATABASE = 'hatchet'
-
-
 class DurableEventLogKind(StrEnum):
     RUN = 'RUN'
     WAIT_FOR = 'WAIT_FOR'
@@ -73,33 +67,27 @@ class DurableEventLogEntry:
     kind: DurableEventLogKind
 
 
-def _bundled_postgres_port(data_dir: Path) -> int:
-    """The port the bundled Postgres recorded at startup, from its `postmaster.opts` in the data directory."""
-    args = shlex.split((data_dir / 'data' / 'postmaster.opts').read_text())
-    return int(args[args.index('-p') + 1])
-
-
 async def durable_event_log(hatchet: Hatchet, task_external_id: str) -> list[DurableEventLogEntry]:
-    """Read the durable event log from the engine's bundled Postgres.
+    """Read the durable event log from the engine's Postgres.
 
     Joins the entry rows to their task row by external id, in the database the engine was configured with.
     """
 
     def list_entries() -> list[DurableEventLogEntry]:
-        embedded = hatchet.runs.client_config.embedded
-        if embedded is None:
-            raise RuntimeError('durable_event_log needs the embedded engine configuration')
-        # With no database_url of its own, the engine serves from its bundled Postgres instance.
-        if embedded.database_url:
-            conn_context = psycopg.connect(embedded.database_url)
-        else:
-            assert embedded.postgres_data_dir is not None
+        config = hatchet.runs.client_config.embedded
+        assert config is not None
+        if config.database_url:
+            conn_context = psycopg.connect(config.database_url)
+        # CI always sets `HATCHET_CLIENT_EMBEDDED_DATABASE_URL`, so only local runs use the bundled Postgres defaults.
+        else:  # pragma: lax no cover
+            assert config.postgres_data_dir is not None
+            args = shlex.split((Path(config.postgres_data_dir) / 'data' / 'postmaster.opts').read_text())
             conn_context = psycopg.connect(
                 host='127.0.0.1',
-                port=_bundled_postgres_port(Path(embedded.postgres_data_dir)),
-                user=_BUNDLED_POSTGRES_USER,
-                password=_BUNDLED_POSTGRES_PASSWORD,
-                dbname=_BUNDLED_POSTGRES_DATABASE,
+                port=int(args[args.index('-p') + 1]),
+                user='postgres',
+                password='postgres',
+                dbname='hatchet',
             )
         with conn_context as conn:
             rows = conn.execute(
@@ -120,7 +108,7 @@ async def durable_event_log(hatchet: Hatchet, task_external_id: str) -> list[Dur
     return await anyio.to_thread.run_sync(list_entries)
 
 
-async def reset_durable_task(hatchet: Hatchet, task_external_id: str, *, node_id: int, branch_id: int = 1) -> None:
+async def reset_durable_task(hatchet: Hatchet, task_external_id: str, *, node_id: int, branch_id: int) -> None:
     """Reset a durable task to replay from `node_id`, through the `BranchDurableTask` gRPC."""
 
     def reset() -> None:
@@ -137,14 +125,13 @@ async def reset_durable_task(hatchet: Hatchet, task_external_id: str, *, node_id
 
 
 async def finished_in_olap(hatchet: Hatchet, workflow_run_id: str) -> None:
-    """Wait until Hatchet's OLAP tables hold a single-task run's final status, so `durable_event_log` can read it.
+    """Wait until Hatchet's OLAP tables hold a single-task run's final status.
 
-    `aio_result()` returns once the engine's core tables hold the result, but the entry rows
-    `durable_event_log` reads are filled in afterwards, so a read right after `aio_result()` can miss the run's
-    last entries. The run's event stream ends on the `workflow-run-finished` event the OLAP controller
-    publishes once it has committed the task's final status. Call this before `aio_result()`, while the run
-    still has its child tasks to go: opened after the core tables finalize the run, the stream ends at once on
-    their status.
+    The run's event stream ends on the `workflow-run-finished` event the OLAP controller publishes once it has
+    committed the task's final status. Call this before `aio_result()`, while the run still has its child tasks
+    to go: opened after the core tables finalize the run, the stream ends at once on their status. The tests
+    that read a result or an event log after a run call it first; a failure seen without it was not pinned to a
+    cause in three whole-file runs without it, so the wait stays.
     """
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         async for _ in RunEventListener(hatchet.runs.client_config, workflow_run_id=workflow_run_id):
