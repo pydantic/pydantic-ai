@@ -38,11 +38,11 @@ import os
 import re
 import subprocess
 import warnings
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
+from functools import cache
 from pathlib import Path
 
 import pytest
-from _pytest.mark import ParameterSet
 from pytest_examples import CodeExample, find_examples
 from ruff.__main__ import find_ruff_bin
 
@@ -62,16 +62,15 @@ def test_coder_explains_sandbox_creation_timing() -> None:
         'docs/harness/index.md',
     ):
         text = (_ROOT / path).read_text(encoding='utf-8')
-        assert 'Coder(repo_context=False)' in text
-        assert 'sandbox' in text.lower()
+        assert "creates the sandbox before the model's first request" in text
 
 
 def test_durable_guidance_lives_in_the_workspace_guide() -> None:
     guide = (_ROOT / 'docs/workspace.md').read_text()
     assert 'FileChangeRequestedEvent' in guide
     assert '.pydantic-ai-harness/shell/run-state/' in guide
-    temporal = (_ROOT / 'docs/durable_execution/temporal.md').read_text()
-    assert 'agent_folders=None' in temporal and 'start_to_close_timeout=timedelta(minutes=30)' in temporal
+    temporal = (_ROOT / 'docs/harness/temporal.md').read_text()
+    assert 'leave `agent_folders` unset' in temporal and 'start_to_close_timeout=timedelta(minutes=30)' in temporal
     for name, module in (('coder', 'coder'), ('filesystem', 'file_system'), ('shell', 'shell')):
         for page, link in (
             (f'docs/harness/{name}.md', '(../workspace.md#durable-execution)'),
@@ -160,36 +159,46 @@ def _snippet_problem(source: str) -> str | None:
     return None
 
 
-def _doc_snippets() -> Iterable[ParameterSet]:
+@cache
+def _doc_snippets() -> tuple[CodeExample, ...]:
     # `find_examples` yields only Python fenced blocks and wants paths relative to
     # the cwd, so pin it to the repo root (matches `test_skill_examples.py`).
     os.chdir(_ROOT)
     readmes = sorted(str(p.relative_to(_ROOT)) for p in _ROOT.glob(f'src/{_HARNESS}/{_HARNESS}/**/README.md'))
-    for ex in find_examples(*readmes, 'docs/harness'):
-        yield pytest.param(ex, id=f'{ex.path}:{ex.start_line}')
+    return tuple(find_examples(*readmes, 'docs/harness'))
 
 
-@pytest.mark.parametrize('example', list(_doc_snippets()))
-def test_doc_snippet_valid(example: CodeExample) -> None:
-    if example.prefix_settings().get('test', '').startswith('skip'):
-        pytest.skip('illustrative signature block; not runnable Python')
-    problem = _snippet_problem(example.source)
-    assert problem is None, (
-        f'{example.path}:{example.start_line} {problem}. '
-        'Fix the snippet, or mark the fence `{test="skip"}` if it is illustrative signature pseudo-code.'
-    )
+def _doc_snippets_by_path() -> list[tuple[Path, tuple[CodeExample, ...]]]:
+    by_path: dict[Path, list[CodeExample]] = {}
+    for example in _doc_snippets():
+        by_path.setdefault(example.path, []).append(example)
+    return [(path, tuple(examples)) for path, examples in by_path.items()]
+
+
+@pytest.mark.parametrize('path,examples', _doc_snippets_by_path(), ids=lambda v: str(v) if isinstance(v, Path) else '')
+def test_doc_snippets_valid(path: Path, examples: tuple[CodeExample, ...]) -> None:
+    failures: list[str] = []
+    for example in examples:
+        if example.prefix_settings().get('test', '').startswith('skip'):
+            continue
+        if problem := _snippet_problem(example.source):  # pragma: no cover
+            failures.append(
+                f'{path}:{example.start_line} {problem}. '
+                'Fix the snippet, or mark the fence `{test="skip"}` if it is illustrative signature pseudo-code.'
+            )
+    assert not failures, '\n'.join(failures)
 
 
 def test_doc_snippets_discovered() -> None:
     # Guard against a discovery break silently making the check vacuous.
-    assert sum(1 for _ in _doc_snippets()) >= 100
+    assert len(_doc_snippets()) >= 100
 
 
-_F821 = re.compile(r'^-:(\d+):(\d+): (F821 .+)$', re.MULTILINE)
+_F821_FILE = re.compile(r'^(.+?):(\d+):(\d+): (F821 .+)$', re.MULTILINE)
 
 
-def _undefined_names(example: CodeExample) -> list[str]:
-    """`path:line:column` and ruff's message for every name the snippet uses but never binds.
+def _undefined_names_batch(examples: Sequence[CodeExample], tmp_path: Path) -> list[str]:
+    """`path:line:column` and ruff's message for every name any snippet uses but never binds.
 
     Ruff rather than `exec`, because an `exec` sees neither shape of this bug.
     Annotations: a plain `exec` inherits this module's `from __future__ import
@@ -199,6 +208,16 @@ def _undefined_names(example: CodeExample) -> list[str]:
     repo's own ruff config out of the verdict, so a snippet is judged the way a
     reader's fresh file would be.
     """
+    if not examples:
+        return []
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    by_name: dict[str, CodeExample] = {}
+    files: list[str] = []
+    for idx, example in enumerate(examples):
+        file_path = tmp_path / f'snippet_{idx:04d}.py'
+        file_path.write_text(example.source, encoding='utf-8')
+        by_name[file_path.name] = example
+        files.append(str(file_path))
     result = subprocess.run(
         [
             find_ruff_bin(),
@@ -211,33 +230,31 @@ def _undefined_names(example: CodeExample) -> list[str]:
             'py311',
             '--output-format',
             'concise',
-            '-',
+            *files,
         ],
-        input=example.source,
         capture_output=True,
         text=True,
-        # A snippet measures ~12ms, so this cannot flake; it bounds a wedged ruff well
+        # A batch measures milliseconds, so this cannot flake; it bounds a wedged ruff well
         # under the CI job's own timeout.
         timeout=60,
     )
     if result.returncode > 1:  # pragma: no cover - ruff itself failed, not the snippet
-        raise RuntimeError(f'ruff failed on {example.path}:{example.start_line}: {result.stderr or result.stdout}')
-    # ruff numbers the snippet from 1; the fence line is `start_line`, so its first
-    # line of code is the next one. `indent` is what `find_examples` dedented away.
-    problems = [
-        f'{example.path}:{example.start_line + int(row)}:{int(column) + example.indent} {message}'
-        for row, column, message in _F821.findall(result.stdout)
-    ]
-    if result.returncode == 1 and not problems:
-        raise RuntimeError(f'ruff reported a violation this cannot read: {result.stdout}')
-    return problems
+        raise RuntimeError(f'ruff failed on doc snippets: {result.stderr or result.stdout}')
+    if result.returncode == 1:
+        # ruff numbers each snippet from 1; the fence line is `start_line`, so its first
+        # line of code is the next one. `indent` is what `find_examples` dedented away.
+        problems: list[str] = []
+        for raw_path, row, column, message in _F821_FILE.findall(result.stdout):
+            example = by_name[Path(raw_path).name]
+            problems.append(f'{example.path}:{example.start_line + int(row)}:{int(column) + example.indent} {message}')
+        if not problems:
+            raise RuntimeError(f'ruff reported a violation this cannot read: {result.stdout}')
+        return problems
+    return []
 
 
-def _name_checked_snippets() -> Iterable[ParameterSet]:
-    for parameter in _doc_snippets():
-        example = parameter.values[0]
-        if isinstance(example, CodeExample) and example.prefix_settings().get('names') == 'defined':
-            yield parameter
+def _name_checked_snippets() -> list[CodeExample]:
+    return [example for example in _doc_snippets() if example.prefix_settings().get('names') == 'defined']
 
 
 def test_name_checked_snippets_discovered() -> None:
@@ -248,44 +265,46 @@ def test_name_checked_snippets_discovered() -> None:
     bug ships green. `prefix_settings()` is a free-form `key="value"` parse with no key
     validation, so a misspelled directive reads as no directive at all.
     """
-    marked = {parameter.id for parameter in _name_checked_snippets()}
-    annotating: set[str] = set()
-    for parameter in _doc_snippets():
-        example = parameter.values[0]
-        if isinstance(example, CodeExample) and 'SpendLimits[None]' in example.source:
-            annotating.add(f'{example.path}:{example.start_line}')
+    marked = {f'{example.path}:{example.start_line}' for example in _name_checked_snippets()}
+    annotating = {
+        f'{example.path}:{example.start_line}' for example in _doc_snippets() if 'SpendLimits[None]' in example.source
+    }
     assert annotating, 'discovery found no `SpendLimits[None]` blocks at all; the check has gone vacuous'
     assert annotating <= marked, (
         f'`SpendLimits[None]` blocks with no `{{names="defined"}}` fence directive: {sorted(annotating - marked)}'
     )
 
 
-@pytest.mark.parametrize('example', list(_name_checked_snippets()))
-def test_name_checked_snippet_binds_every_name(example: CodeExample) -> None:
-    problems = _undefined_names(example)
+def test_name_checked_snippets_bind_every_name(tmp_path: Path) -> None:
+    problems = _undefined_names_batch(_name_checked_snippets(), tmp_path)
     assert not problems, (
         '\n'.join(problems) + '\nImport or define the name in the snippet, '
         'or drop the `{names="defined"}` fence directive if the block continues an earlier one.'
     )
 
 
-def test_undefined_names_detects_both_shapes() -> None:
+def test_undefined_names_detects_both_shapes(tmp_path: Path) -> None:
+    assert _undefined_names_batch([], tmp_path) == []
     annotated = CodeExample.create('def report(limits: SpendLimits[None]) -> None: ...\n', start_line=40)
-    assert _undefined_names(annotated) == ['testing.md:41:20 F821 Undefined name `SpendLimits`']
     in_body = CodeExample.create('async def start() -> None:\n    await workflow_handle.execute()\n', start_line=40)
-    assert _undefined_names(in_body) == ['testing.md:42:11 F821 Undefined name `workflow_handle`']
-    assert _undefined_names(CodeExample.create('x = 1\nprint(x)\n')) == []
+    clean = CodeExample.create('x = 1\nprint(x)\n')
     # `find_examples` dedents an indented fence, so the column has to be shifted back onto it.
     indented = CodeExample.create('print(undefined_here)\n', start_line=40, indent=2)
-    assert _undefined_names(indented) == ['testing.md:41:9 F821 Undefined name `undefined_here`']
+
+    assert _undefined_names_batch([annotated, in_body, clean, indented], tmp_path / 'mixed') == [
+        'testing.md:41:20 F821 Undefined name `SpendLimits`',
+        'testing.md:42:11 F821 Undefined name `workflow_handle`',
+        'testing.md:41:9 F821 Undefined name `undefined_here`',
+    ]
+    assert _undefined_names_batch([clean], tmp_path / 'clean') == []
 
 
-def test_undefined_names_refuses_a_verdict_it_cannot_read() -> None:
+def test_undefined_names_refuses_a_verdict_it_cannot_read(tmp_path: Path) -> None:
     # ruff exits 1 on a snippet it cannot parse and emits no `F821` at all, because it
     # cannot resolve names in a file it cannot parse. Returning `[]` would report that
     # snippet clean -- and so would an output format that has moved.
     with pytest.raises(RuntimeError, match='cannot read'):
-        _undefined_names(CodeExample.create('x: Foo = 1\ndef (:\n'))
+        _undefined_names_batch([CodeExample.create('x: Foo = 1\ndef (:\n')], tmp_path)
 
 
 def test_snippet_problem_detects_each_failure_mode() -> None:

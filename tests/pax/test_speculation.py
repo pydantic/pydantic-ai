@@ -152,16 +152,36 @@ class TestSandboxCallOrder:
 
         output = io.StringIO()
         renderer = StreamRenderer(Console(file=output), stop_loading=lambda: None, renderers=[plugin])
+        code = ToolCallPart(tool_name='run_code', args={'code': 'await read_file(path="a.py")'}, tool_call_id='parent')
+        await renderer.on_stream_event(FunctionToolCallEvent(code))
         call = ToolCallPart(tool_name='read_file', args={'path': 'a.py'}, tool_call_id='parent__1')
         await renderer.on_stream_event(SandboxCallStartedEvent(tool_call_id='parent__1', call=call))
         assert seen == ['run_code', 'read_file']
         assert output.getvalue().count('drawn by plugin') == 2
 
+    async def test_inner_calls_shown_first_leave_no_argless_run_code_header(self) -> None:
+        output = io.StringIO()
+        renderer = StreamRenderer(Console(file=output, width=80), stop_loading=lambda: None)
+        call = ToolCallPart(tool_name='read_file', args={'path': 'a.py'}, tool_call_id='eager__1')
+        await renderer.on_stream_event(SandboxCallStartedEvent(call=call))
+        code = ToolCallPart(tool_name='run_code', args={'code': 'await read_file(path="a.py")'}, tool_call_id='eager')
+        await renderer.on_stream_event(FunctionToolCallEvent(code))
+        await renderer.finish()
+        assert output.getvalue() == '● read_file a.py\n\n'
+
+    async def test_run_code_without_inner_calls_shows_its_code(self) -> None:
+        output = io.StringIO()
+        renderer = StreamRenderer(Console(file=output, width=80), stop_loading=lambda: None)
+        code = ToolCallPart(tool_name='run_code', args={'code': 'print(1)'}, tool_call_id='plain')
+        await renderer.on_stream_event(FunctionToolCallEvent(code))
+        await renderer.finish()
+        assert output.getvalue() == '● run_code code="print(1)"\n\n'
+
     def test_each_run_code_header_renders_once(self) -> None:
         order = SandboxCallOrder()
         call = ToolCallPart(tool_name='read_file', tool_call_id='eager__1')
-        assert len(order.tool_events(SandboxCallStartedEvent(call=call)) or []) == 2
-        assert len(order.tool_events(SandboxCallStartedEvent(call=call)) or []) == 1
+        assert order.tool_events(SandboxCallStartedEvent(call=call)) == [FunctionToolCallEvent(call)]
+        assert order.tool_events(SandboxCallStartedEvent(call=call)) == [FunctionToolCallEvent(call)]
         late = FunctionToolCallEvent(ToolCallPart(tool_name='run_code', tool_call_id='eager'))
         assert order.tool_events(late) == []
 
@@ -217,6 +237,21 @@ class TestChord:
             assert toggles == ['toggled']
             assert live.buffer.text == 'a'
             assert plain(live.frame()[-1]).startswith('ready')
+
+    def test_a_chord_prefix_can_act_on_its_own_and_again_after_another_key(self) -> None:
+        """Ctrl+X acts, and completes its own chord only when pressed twice in a row.
+
+        Not a VCR test: `LivePrompt` key handling, with no model request.
+        """
+        chords = {'ctrl-x': lambda: 'offered', 'ctrl-x ctrl-x': lambda: 'confirmed', 'ctrl-b': lambda: 'moved'}
+        with live_prompt(height=24, pinned=lambda: '', chords=chords) as live:
+            seen: list[str] = []
+            for key in ('ctrl-x', 'ctrl-x', 'ctrl-x', 'ctrl-b', 'ctrl-x'):
+                live.feed(key)
+                seen.append(live.notice)
+            assert seen == ['offered', 'confirmed', 'offered', 'moved', 'offered']
+            live.feed('a')
+            assert (live.notice, live.buffer.text) == ('', 'a')
 
     def test_a_single_key_chord_acts_at_once_and_keeps_the_draft(self) -> None:
         presses: list[str] = []

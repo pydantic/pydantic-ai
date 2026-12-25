@@ -18,20 +18,22 @@ from __future__ import annotations as _annotations
 
 import warnings
 from enum import Enum, IntEnum
-from importlib.metadata import version
 from typing import Annotated, Any, Literal
 
 import pytest
-from packaging.version import Version
 from pydantic import BaseModel, Field
 
 from pydantic_ai import BoolCriteria, Choices, UseEnumMemberDocstrings
+from pydantic_ai._json_schema import JsonSchema
+from pydantic_ai.exceptions import UserError
 from pydantic_ai.tools import GenerateToolJsonSchema
 
 from .._inline_snapshot import Is, snapshot
 from ..conftest import try_import
 
 with try_import() as imports_successful:
+    from anthropic import AsyncAnthropicBedrock, AsyncAnthropicGoogleCloud
+
     from pydantic_ai.models.anthropic import AnthropicModel
     from pydantic_ai.native_tools import (
         AdvisorTool,
@@ -43,7 +45,14 @@ with try_import() as imports_successful:
     )
     from pydantic_ai.native_tools._tool_search import ToolSearchTool
     from pydantic_ai.profiles.anthropic import anthropic_model_profile
-    from pydantic_ai.providers.anthropic import AnthropicJsonSchemaTransformer, AnthropicProvider
+    from pydantic_ai.providers.anthropic import (
+        AnthropicJsonSchemaTransformer,
+        AnthropicProvider,
+        _ClaudeAPIJsonSchemaTransformer,  # pyright: ignore[reportPrivateUsage]
+    )
+    from pydantic_ai.providers.bedrock import BedrockProvider
+    from pydantic_ai.providers.gateway import gateway_provider
+    from pydantic_ai.providers.openrouter import OpenRouterProvider
 
 pytestmark = [
     pytest.mark.skipif(not imports_successful(), reason='anthropic not installed'),
@@ -168,9 +177,8 @@ class Weight(UseEnumMemberDocstrings, Enum):
 
 
 def _enum_schema(type_: str, value: str | int | float, *, description: str | None = None) -> dict[str, Any]:
-    """Expected literal constraint: SDK 2.7.0 drops the redundant type beside an enum."""
-    schema: dict[str, Any] = {'type': type_} if Version(version('anthropic')) < Version('2.7.0') else {}
-    schema['enum'] = [value]
+    """Expected literal constraint from `AnthropicJsonSchemaTransformer`: keeps `type` beside `enum` on 1.x and 2.x."""
+    schema: dict[str, Any] = {'type': type_, 'enum': [value]}
     if description is not None:
         schema['description'] = description
     return schema
@@ -294,6 +302,31 @@ def test_strict_true_typed_const():
     )
 
 
+def test_strict_true_string_enum_keeps_type():
+    """With strict=True, an `enum` of strings keeps its `type`, so the model answers a string.
+
+    From SDK 2.x, `transform_schema()` drops the `type` beside an `enum`, and given `{'enum': ['1', '2', '3']}`
+    `claude-haiku-5-5` answers `2`, which fails validation. `AnthropicJsonSchemaTransformer` puts the `type` back for
+    all Anthropic clients so 2.x matches locked 1.x. Unit (not VCR): the SDK version decides the schema, and the locked
+    SDK keeps the `type`; `tests/models/anthropic/test_strict_schema_warning.py` simulates 2.x on the locked SDK too.
+    """
+
+    class Clearance(BaseModel):
+        device_class: Literal['1', '2', '3'] | None
+
+    expected = snapshot(
+        {
+            'type': 'object',
+            'properties': {'device_class': {'anyOf': [{'type': 'string', 'enum': ['1', '2', '3']}, {'type': 'null'}]}},
+            'additionalProperties': False,
+            'required': ['device_class'],
+        }
+    )
+
+    assert AnthropicJsonSchemaTransformer(Clearance.model_json_schema(), strict=True).walk() == expected
+    assert _ClaudeAPIJsonSchemaTransformer(Clearance.model_json_schema(), strict=True).walk() == expected
+
+
 # =============================================================================
 # Transformer Tests - strict=False (transformation disabled)
 # =============================================================================
@@ -375,6 +408,324 @@ def test_strict_none_simple_schema():
 
 
 # =============================================================================
+# Transformer Tests - draft-07 `definitions`
+# =============================================================================
+
+
+def _tree_schema(definitions_key: Literal['$defs', 'definitions']) -> JsonSchema:
+    """A schema with a recursive subschema and a `const`, both kept under `definitions_key`.
+
+    zod v4, through the MCP TypeScript SDK, keeps recursive subschemas under draft-07 `definitions`.
+    """
+    ref = f'#/{definitions_key}/'
+    return {
+        'type': 'object',
+        'properties': {'root': {'$ref': f'{ref}Node'}, 'kind': {'$ref': f'{ref}Kind'}},
+        'required': ['root', 'kind'],
+        definitions_key: {
+            'Node': {
+                'type': 'object',
+                'title': 'Node',
+                'properties': {
+                    'name': {'type': 'string'},
+                    'children': {'type': 'array', 'items': {'$ref': f'{ref}Node'}},
+                },
+                'required': ['name', 'children'],
+            },
+            'Kind': {'type': 'string', 'const': 'tree'},
+        },
+    }
+
+
+def test_strict_true_draft07_definitions():
+    """With strict=True, a root draft-07 `definitions` is transformed like `$defs`, so every `$ref` still resolves.
+
+    Anthropic's `transform_schema()` keeps `$defs`, but moves `definitions`, like any keyword it doesn't support,
+    into the description. A unit test: the loss happens in `walk()`, before any request is built.
+    """
+    transformed = _ClaudeAPIJsonSchemaTransformer(_tree_schema('definitions'), strict=True).walk()
+
+    assert transformed == AnthropicJsonSchemaTransformer(_tree_schema('$defs'), strict=True).walk()
+    assert transformed == snapshot(
+        {
+            '$defs': {
+                'Node': {
+                    'type': 'object',
+                    'properties': {
+                        'name': {'type': 'string'},
+                        'children': {'type': 'array', 'items': {'$ref': '#/$defs/Node'}},
+                    },
+                    'additionalProperties': False,
+                    'required': ['name', 'children'],
+                },
+                'Kind': {'type': 'string', 'enum': ['tree']},
+            },
+            'type': 'object',
+            'properties': {'root': {'$ref': '#/$defs/Node'}, 'kind': {'$ref': '#/$defs/Kind'}},
+            'additionalProperties': False,
+            'required': ['root', 'kind'],
+        }
+    )
+
+
+def test_strict_true_draft07_definitions_name_collision():
+    """With strict=True, a `definitions` entry named like a `$defs` entry gets a fresh name, and its `$ref`s follow.
+
+    Anthropic rejects a strict schema that has both `$defs` and `definitions`, so they can't stay apart. The fresh
+    name skips names `definitions` itself uses, and a JSON pointer `$ref` into an entry keeps its path. Every entry
+    moves, `Spare`, which nothing points into, included. A `$ref` to a name `definitions` doesn't have is left as
+    written, rather than bound to the `$defs` entry of that name.
+    """
+    schema: JsonSchema = {
+        'type': 'object',
+        'properties': {
+            'count': {'$ref': '#/$defs/W'},
+            'point': {'$ref': '#/definitions/W'},
+            'label': {'$ref': '#/definitions/W/properties/x'},
+            'flag': {'$ref': '#/definitions/W_1'},
+            'gone': {'$ref': '#/definitions/V'},
+        },
+        'required': ['count', 'point', 'label', 'flag', 'gone'],
+        '$defs': {'W': {'type': 'integer'}, 'V': {'type': 'number'}},
+        'definitions': {
+            'W': {'type': 'object', 'properties': {'x': {'type': 'string'}}, 'required': ['x']},
+            'W_1': {'type': 'boolean'},
+            'Spare': {'type': 'null'},
+        },
+    }
+
+    transformed = _ClaudeAPIJsonSchemaTransformer(schema, strict=True).walk()
+
+    assert transformed == snapshot(
+        {
+            '$defs': {
+                'W': {'type': 'integer'},
+                'W_2': {
+                    'type': 'object',
+                    'properties': {'x': {'type': 'string'}},
+                    'additionalProperties': False,
+                    'required': ['x'],
+                },
+                'W_1': {'type': 'boolean'},
+                'Spare': {'type': 'null'},
+                'V': {'type': 'number'},
+            },
+            'type': 'object',
+            'properties': {
+                'count': {'$ref': '#/$defs/W'},
+                'point': {'$ref': '#/$defs/W_2'},
+                'label': {'$ref': '#/$defs/W_2/properties/x'},
+                'flag': {'$ref': '#/$defs/W_1'},
+                'gone': {'$ref': '#/definitions/V'},
+            },
+            'additionalProperties': False,
+            'required': ['count', 'point', 'label', 'flag', 'gone'],
+        }
+    )
+
+
+def test_strict_true_draft07_definitions_escaped_name():
+    """A moved `definitions` entry whose name contains `/` and `~` keeps them escaped in its `$ref`s' JSON pointers.
+
+    A unit test: the `$ref`s are repointed in `walk()`, before any request is built.
+    """
+    schema: JsonSchema = {
+        'type': 'object',
+        'properties': {
+            'item': {'$ref': '#/definitions/a~1b~0c'},
+            'label': {'$ref': '#/definitions/a~1b~0c/properties/x'},
+        },
+        'required': ['item', 'label'],
+        'definitions': {'a/b~c': {'type': 'object', 'properties': {'x': {'type': 'string'}}, 'required': ['x']}},
+    }
+
+    assert _ClaudeAPIJsonSchemaTransformer(schema, strict=True).walk() == snapshot(
+        {
+            '$defs': {
+                'a/b~c': {
+                    'type': 'object',
+                    'properties': {'x': {'type': 'string'}},
+                    'additionalProperties': False,
+                    'required': ['x'],
+                }
+            },
+            'type': 'object',
+            'properties': {
+                'item': {'$ref': '#/$defs/a~1b~0c'},
+                'label': {'$ref': '#/$defs/a~1b~0c/properties/x'},
+            },
+            'additionalProperties': False,
+            'required': ['item', 'label'],
+        }
+    )
+
+
+def test_strict_true_unreferenced_draft07_definitions():
+    """With strict=True, a root `definitions` that no `$ref` outside it points into is left to `transform_schema()`.
+
+    It moves into the description, which Anthropic accepts. Under `$defs`, its untyped entry would make
+    `transform_schema()` raise.
+    """
+    schema: JsonSchema = {
+        'type': 'object',
+        'properties': {'name': {'type': 'string'}},
+        'required': ['name'],
+        'definitions': {'Anything': {}, 'Alias': {'$ref': '#/definitions/Anything'}},
+    }
+
+    assert _ClaudeAPIJsonSchemaTransformer(schema, strict=True).walk() == snapshot(
+        {
+            'type': 'object',
+            'properties': {'name': {'type': 'string'}},
+            'additionalProperties': False,
+            'required': ['name'],
+            'description': "{definitions: {'Anything': {}, 'Alias': {'$ref': '#/definitions/Anything'}}}",
+        }
+    )
+
+
+def test_strict_true_referenced_untyped_draft07_definition():
+    """With strict=True, a referenced `definitions` entry `transform_schema()` can't type keeps the schema as written.
+
+    Under `$defs`, `transform_schema()` rejects `{}`. Left in place, `definitions` folds into the description and its
+    `$ref` dangles, which Anthropic accepts in a tool the model gets without `strict`, and rejects with a 400 in a tool
+    sent with it. A unit test: the fallback happens in `walk()`, and the models whose requests go out without `strict`
+    can't be recorded here.
+    """
+    schema: JsonSchema = {
+        'type': 'object',
+        'properties': {'value': {'$ref': '#/definitions/Anything'}},
+        'required': ['value'],
+        'definitions': {'Anything': {}},
+    }
+
+    assert _ClaudeAPIJsonSchemaTransformer(schema, strict=True).walk() == snapshot(
+        {
+            'type': 'object',
+            'properties': {'value': {'$ref': '#/definitions/Anything'}},
+            'additionalProperties': False,
+            'required': ['value'],
+            'description': "{definitions: {'Anything': {}}}",
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    ('entry', 'description'),
+    [
+        pytest.param('x', "{definitions: {'Bad': 'x'}}", id='str'),
+        pytest.param({'type': 5}, "{definitions: {'Bad': {'type': 5}}}", id='int-type'),
+        pytest.param([1], "{definitions: {'Bad': [1]}}", id='list'),
+        pytest.param(None, "{definitions: {'Bad': None}}", id='none'),
+        pytest.param(3, "{definitions: {'Bad': 3}}", id='int'),
+    ],
+)
+def test_strict_true_referenced_malformed_draft07_definition(entry: object, description: str):
+    """With strict=True, a referenced `definitions` entry that isn't a schema keeps the schema as written.
+
+    Under `$defs`, the walk rejects such an entry with `UserError`. Left in place, `definitions` folds into the
+    description and its `$ref` dangles. A unit test: the fallback happens in `walk()`, and the models whose requests go
+    out without `strict` can't be recorded here.
+    """
+    schema: JsonSchema = {
+        'type': 'object',
+        'properties': {'a': {'$ref': '#/definitions/Bad'}},
+        'required': ['a'],
+        'definitions': {'Bad': entry},
+    }
+
+    assert _ClaudeAPIJsonSchemaTransformer(schema, strict=True).walk() == {
+        'type': 'object',
+        'properties': {'a': {'$ref': '#/definitions/Bad'}},
+        'additionalProperties': False,
+        'required': ['a'],
+        'description': description,
+    }
+
+
+def test_strict_true_draft07_definitions_fallback_raises_as_written_error():
+    """When the schema as written also fails `transform_schema()`, the fallback raises that error.
+
+    A unit test: the error is raised in `walk()`, before any request is built.
+    """
+    schema: JsonSchema = {
+        'type': 'object',
+        'properties': {'value': {'$ref': '#/definitions/Anything'}, 'extra': {}},
+        'required': ['value', 'extra'],
+        'definitions': {'Anything': {}},
+    }
+
+    with pytest.raises(ValueError, match="Schema must have a 'type', 'anyOf', 'oneOf', or 'allOf' field"):
+        _ClaudeAPIJsonSchemaTransformer(schema, strict=True).walk()
+
+
+@pytest.mark.parametrize('strict', [False, None])
+def test_draft07_definitions_kept_without_strict(strict: bool | None):
+    """Without strict=True, a root draft-07 `definitions` is left as written."""
+    transformed = _ClaudeAPIJsonSchemaTransformer(_tree_schema('definitions'), strict=strict).walk()
+
+    assert transformed == _tree_schema('definitions')
+
+
+@pytest.mark.parametrize('strict', [None, False, True])
+@pytest.mark.parametrize('root', [[1, 2], 'x', None], ids=['list', 'str', 'none'])
+def test_malformed_root_raises_user_error(root: object, strict: bool | None):
+    """A root that isn't an object or a boolean raises `JsonSchemaTransformer`'s `UserError`, whatever `strict` is.
+
+    Such a root can arrive from a plain-dict tool schema. A unit test: the error is raised in the constructor, before
+    any request is built.
+    """
+    with pytest.raises(UserError, match='Invalid JSON Schema at `<root>`: a schema must be an object or a boolean'):
+        _ClaudeAPIJsonSchemaTransformer(root, strict=strict)  # pyright: ignore[reportArgumentType]
+
+
+def test_strict_true_draft07_definitions_subclass_overrides():
+    """A subclass's `transform` and `_handle_object` overrides apply to moved `definitions` as they do to `$defs`.
+
+    A unit test: the overrides run in `walk()`, before any request is built.
+    """
+
+    class Marking(_ClaudeAPIJsonSchemaTransformer):
+        def transform(self, schema: JsonSchema) -> JsonSchema:
+            schema = super().transform(schema)
+            if schema.get('type') == 'string':
+                schema['description'] = 'marked by transform'
+            return schema
+
+        def _handle_object(self, schema: JsonSchema) -> JsonSchema:
+            schema = super()._handle_object(schema)
+            schema['description'] = 'marked by _handle_object'
+            return schema
+
+    transformed = Marking(_tree_schema('definitions'), strict=True).walk()
+
+    assert transformed == Marking(_tree_schema('$defs'), strict=True).walk()
+    node = transformed['$defs']['Node']
+    assert (transformed['description'], node['description'], node['properties']['name']['description']) == snapshot(
+        ('marked by _handle_object', 'marked by _handle_object', 'marked by transform')
+    )
+
+
+def test_strict_true_draft07_definitions_subclass_constructor():
+    """A subclass whose constructor takes other arguments keeps the schema as written.
+
+    A unit test: the moved schema's transformer is built in `walk()`, before any request is built.
+    """
+
+    class NeedsMarker(_ClaudeAPIJsonSchemaTransformer):
+        def __init__(self, schema: JsonSchema, *, marker: str, strict: bool | None = None):
+            super().__init__(schema, strict=strict)
+            self.marker = marker
+
+    schema = _tree_schema('definitions')
+
+    assert (
+        NeedsMarker(schema, marker='x', strict=True).walk()
+        == AnthropicJsonSchemaTransformer(schema, strict=True).walk()
+    )
+
+
+# =============================================================================
 # Transformer Tests - dict field warnings
 # =============================================================================
 
@@ -431,6 +782,58 @@ def test_strict_true_warns_on_basemodel_with_any_dict_field():
     schema = ModelWithAnyDict.model_json_schema()
     with pytest.warns(UserWarning, match='`dict` fields are not supported by Anthropic in strict mode'):
         AnthropicJsonSchemaTransformer(schema, strict=True).walk()
+
+
+def _dict_field_warnings(transformer: AnthropicJsonSchemaTransformer) -> list[str]:
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        transformer.walk()
+    return [str(warning.message) for warning in caught]
+
+
+@pytest.mark.parametrize(
+    ('properties', 'definitions', 'warned'),
+    [
+        pytest.param({}, {'A': {'type': 'object', 'additionalProperties': True}, 'B': {}}, 0, id='dict-in-entry'),
+        pytest.param({'m': {'type': 'object', 'additionalProperties': True}}, {'B': {}}, 1, id='dict-outside'),
+    ],
+)
+def test_strict_true_unmoved_draft07_definitions_dict_field_warnings(
+    properties: JsonSchema, definitions: JsonSchema, warned: int
+):
+    """`definitions` that can't move leave the warnings to the schema as written, whose `definitions` aren't walked.
+
+    A unit test: the warnings are emitted in `walk()`, before any request is built.
+    """
+    schema: JsonSchema = {
+        'type': 'object',
+        'properties': {**properties, **{name: {'$ref': f'#/definitions/{name}'} for name in definitions}},
+        'definitions': definitions,
+    }
+
+    emitted = _dict_field_warnings(_ClaudeAPIJsonSchemaTransformer(schema, strict=True))
+
+    assert emitted == _dict_field_warnings(AnthropicJsonSchemaTransformer(schema, strict=True))
+    assert len(emitted) == warned
+
+
+def test_strict_true_moved_draft07_definitions_dict_field_warning():
+    """A `dict` field in a moved `definitions` entry emits one warning, as it does under `$defs`.
+
+    A unit test: the warning is emitted in `walk()`, before any request is built.
+    """
+    entry: JsonSchema = {'type': 'object', 'additionalProperties': True}
+    moved: JsonSchema = {
+        'type': 'object',
+        'properties': {'a': {'$ref': '#/definitions/A'}},
+        'definitions': {'A': entry},
+    }
+    written: JsonSchema = {'type': 'object', 'properties': {'a': {'$ref': '#/$defs/A'}}, '$defs': {'A': entry}}
+
+    emitted = _dict_field_warnings(_ClaudeAPIJsonSchemaTransformer(moved, strict=True))
+
+    assert emitted == _dict_field_warnings(AnthropicJsonSchemaTransformer(written, strict=True))
+    assert len(emitted) == 1
 
 
 # =============================================================================
@@ -519,6 +922,8 @@ def test_model_profile_fable_5():
         ('claude-sonnet-5', True, False),
         ('claude-opus-5-5', True, True),
         ('claude-sonnet-5-5', True, False),
+        ('claude-opus-5-6', True, True),
+        ('claude-sonnet-5-6', True, True),
         ('claude-haiku-5-5', True, False),
         ('claude-fable-5', True, True),
         ('claude-fable-5-1', True, True),
@@ -559,8 +964,10 @@ def test_model_profile_thinking_defaults(model_name: str, thinks_by_default: boo
         ('claude-mythos-5', True),
         ('claude-mythos-preview', True),
         ('claude-opus-5-5', False),
+        ('claude-opus-5-6', False),
         ('claude-opus-5', True),
         ('claude-sonnet-5-5', False),
+        ('claude-sonnet-5-6', False),
         ('claude-haiku-5-5', True),
         ('claude-sonnet-5', True),
     ],
@@ -624,6 +1031,7 @@ def test_model_profile_fable_5_1():
             'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
             'thinking_tags': ('<thinking>', '</thinking>'),
             'mimics_assistant_message_formatting': True,
+            'drops_carried_thinking': True,
             'supports_json_schema_output': True,
             'anthropic_supports_fast_speed': False,
             'supports_thinking': True,
@@ -637,6 +1045,8 @@ def test_model_profile_fable_5_1():
             'anthropic_supports_max_effort': True,
             'anthropic_disallows_budget_thinking': True,
             'anthropic_disallows_sampling_settings': True,
+            'anthropic_disallows_temperature_with_top_p': False,
+            'anthropic_restricts_sampling_with_thinking': True,
             'anthropic_disallows_top_effort_when_thinking_disabled': False,
             'anthropic_disables_thinking_with_between_tools': False,
             'anthropic_distrusts_system_after_tool_result': False,
@@ -647,6 +1057,9 @@ def test_model_profile_fable_5_1():
             'supports_forced_tool_choice': False,
             'anthropic_binds_thinking_blocks': True,
             'anthropic_max_output_tokens': 128000,
+            'anthropic_max_strict_optional_parameters': 24,
+            'anthropic_max_strict_tools': 20,
+            'anthropic_max_strict_union_parameters': 16,
             'anthropic_rejects_max_tokens_beyond_context_window': False,
             'tool_deferral_mode': 'standalone',
             'supported_native_tools': frozenset(
@@ -730,6 +1143,7 @@ def test_model_profile_opus_5():
             'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
             'thinking_tags': ('<thinking>', '</thinking>'),
             'mimics_assistant_message_formatting': True,
+            'drops_carried_thinking': True,
             'supports_json_schema_output': True,
             'anthropic_supports_fast_speed': True,
             'supports_thinking': True,
@@ -743,6 +1157,8 @@ def test_model_profile_opus_5():
             'anthropic_supports_max_effort': True,
             'anthropic_disallows_budget_thinking': True,
             'anthropic_disallows_sampling_settings': True,
+            'anthropic_disallows_temperature_with_top_p': False,
+            'anthropic_restricts_sampling_with_thinking': True,
             'anthropic_disallows_top_effort_when_thinking_disabled': True,
             'anthropic_disables_thinking_with_between_tools': False,
             'anthropic_distrusts_system_after_tool_result': False,
@@ -753,6 +1169,9 @@ def test_model_profile_opus_5():
             'supports_forced_tool_choice': True,
             'anthropic_binds_thinking_blocks': False,
             'anthropic_max_output_tokens': 128000,
+            'anthropic_max_strict_optional_parameters': 24,
+            'anthropic_max_strict_tools': 20,
+            'anthropic_max_strict_union_parameters': 16,
             'anthropic_rejects_max_tokens_beyond_context_window': False,
             'tool_deferral_mode': 'standalone',
             'supported_native_tools': frozenset(
@@ -824,6 +1243,127 @@ def test_model_profile_sonnet_5_5():
     }
 
 
+def test_model_profile_opus_5_6():
+    """Claude Opus 5.6 carries Opus 5's capability surface plus the forcing, binding, and always-on changes.
+
+    Verified live against the Anthropic API by probing `claude-opus-5-6` side by side with `claude-opus-5` and
+    `claude-opus-5-5`: both 5.6 models reject sampling settings, budget-based thinking, `disabled` and
+    `between_tools` thinking, and a forced `tool_choice`, and both accept adaptive thinking at every effort
+    level (`low` to `max`), task budgets, json-schema output, strict tools, tool search, the advisor tool,
+    code execution `20260120`, and web search `20260209`. Opus 5.6 rejects `speed: 'fast'` on the Claude API
+    where Opus 5.5 accepts it, and the Gateway relays the same rejection (both verified live), so the shared
+    profile excludes fast mode for it; Anthropic documents fast mode for Opus 5.6 on Claude Models on Google
+    Cloud first, where the Google Cloud client opts it back in (see `test_opus_5_6_fast_speed_by_client_kind`).
+    Both bind thinking blocks on every account: a replay after the `system`
+    prompt changes returns a 400 with the behavior unset and explicit, and the `drop_block` retry shape
+    (`adaptive` plus `block_binding`) drops the block.
+
+    [What's new in Claude Opus 5.6](https://platform.claude.com/docs/en/models/opus-5-6/whats-new-opus-5-6) and
+    its [migration guide](https://platform.claude.com/docs/en/models/opus-5-6/migration-guide).
+    """
+    profile = anthropic_model_profile('claude-opus-5-6')
+    opus_5 = anthropic_model_profile('claude-opus-5')
+    assert profile is not None
+    assert opus_5 is not None
+    assert profile == {
+        **opus_5,
+        'thinking_always_enabled': True,
+        'anthropic_disallows_top_effort_when_thinking_disabled': False,
+        'supports_forced_tool_choice': False,
+        'anthropic_binds_thinking_blocks': True,
+        'anthropic_supports_fast_speed': False,
+    }
+
+
+def test_model_profile_sonnet_5_6():
+    """Claude Sonnet 5.6 carries Sonnet 5's capability surface plus the forcing, binding, and always-on changes.
+
+    Verified live against the Anthropic API by probing `claude-sonnet-5-6` side by side with `claude-sonnet-5`
+    and `claude-sonnet-5-5`: Sonnet 5.6 rejects sampling settings, budget-based thinking, `disabled` and
+    `between_tools` thinking (Sonnet 5.5's way to turn thinking off), `speed: 'fast'`, and a forced
+    `tool_choice`, and it accepts adaptive thinking at every effort level, task budgets, and json-schema
+    output. Unlike Sonnet 5.5, it honours a native mid-conversation `system` entry (6 of 6 live runs against
+    an opposing top-level instruction, where Sonnet 5 and 5.5 honoured it on none), so it keeps Sonnet 5's
+    unsealed rendering. Both 5.6 models bind thinking blocks on every account, like Opus 5.6.
+
+    [What's new in Claude Sonnet 5.6](https://platform.claude.com/docs/en/models/sonnet-5-6/whats-new-sonnet-5-6) and
+    its [migration guide](https://platform.claude.com/docs/en/models/sonnet-5-6/migration-guide).
+    """
+    profile = anthropic_model_profile('claude-sonnet-5-6')
+    sonnet_5 = anthropic_model_profile('claude-sonnet-5')
+    assert profile is not None
+    assert sonnet_5 is not None
+    assert profile == {
+        **sonnet_5,
+        'thinking_always_enabled': True,
+        'supports_forced_tool_choice': False,
+        'anthropic_binds_thinking_blocks': True,
+    }
+
+
+def test_opus_5_6_fast_speed_by_client_kind():
+    """Fast mode for Claude Opus 5.6 is off in the shared profile and on only for the Google Cloud client.
+
+    The Claude API rejects `speed: 'fast'` on Opus 5.6 (400, verified live), and the Pydantic AI Gateway
+    relays the same rejection (verified live; Opus 5.5 through the Gateway still accepts fast mode), so
+    `anthropic_model_profile` excludes `claude-opus-5-6` from the `claude-opus-5` prefix. Anthropic
+    documents fast mode for Opus 5.6 on Claude Models on Google Cloud first, so the Google Cloud client
+    opts it back in; Bedrock (both transports) and OpenRouter surfaces read the shared profile's `False`.
+    """
+    shared = anthropic_model_profile('claude-opus-5-6')
+    assert shared is not None
+    assert shared.get('anthropic_supports_fast_speed') is False
+
+    direct = AnthropicModel('claude-opus-5-6', provider=AnthropicProvider(api_key='test'))
+    assert direct.profile.get('anthropic_supports_fast_speed') is False
+    direct_5_5 = AnthropicModel('claude-opus-5-5', provider=AnthropicProvider(api_key='test'))
+    assert direct_5_5.profile.get('anthropic_supports_fast_speed') is True
+
+    # Explicit stub credentials, so constructing the client never falls back to ADC / the metadata server.
+    from google.auth.credentials import Credentials
+
+    class _StubCredentials(Credentials):
+        token = 'test-token'
+
+        @property
+        def expired(self) -> Literal[False]:  # pragma: no cover
+            return False
+
+        def refresh(self, request: Any) -> None: ...  # pragma: no cover
+
+    google_cloud = AnthropicModel(
+        'claude-opus-5-6',
+        provider=AnthropicProvider(
+            anthropic_client=AsyncAnthropicGoogleCloud(
+                project='test-project', location='us-east5', workspace_id='ws-test', credentials=_StubCredentials()
+            )
+        ),
+    )
+    assert google_cloud.profile.get('anthropic_supports_fast_speed') is True
+
+    bedrock_messages = AnthropicModel(
+        'global.anthropic.claude-opus-5-6',
+        provider=AnthropicProvider(anthropic_client=AsyncAnthropicBedrock(api_key='test', aws_region='us-east-1')),
+    )
+    assert bedrock_messages.profile.get('anthropic_supports_fast_speed') is False
+
+    bedrock_converse = BedrockProvider(api_key='test', region_name='us-east-1').model_profile(
+        'global.anthropic.claude-opus-5-6'
+    )
+    assert bedrock_converse is not None
+    assert bedrock_converse.get('anthropic_supports_fast_speed') is False
+
+    gateway = AnthropicModel(
+        'claude-opus-5-6',
+        provider=gateway_provider('anthropic', api_key='x', base_url='https://gateway.example.com/proxy'),
+    )
+    assert gateway.profile.get('anthropic_supports_fast_speed') is False
+
+    openrouter = OpenRouterProvider(api_key='api-key').model_profile('anthropic/claude-opus-5.6')
+    assert openrouter is not None
+    assert openrouter.get('anthropic_supports_fast_speed') is False
+
+
 def test_model_profile_haiku_5_5():
     """Haiku 5.5 uses Opus 5's existing defaults with two model-specific overrides.
 
@@ -878,6 +1418,8 @@ def test_anthropic_tool_deferral_mode_tracks_tool_search_support(model_name: str
         ('claude-sonnet-4-5', False),
         ('claude-sonnet-5', False),
         ('claude-sonnet-5-5', True),
+        ('claude-sonnet-5-6', False),
+        ('claude-opus-5-6', False),
         ('claude-opus-5', False),
         ('claude-haiku-4-5', False),
     ],

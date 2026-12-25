@@ -1,0 +1,5 @@
+{
+  "against": "v2.81.0",
+  "reason": "`TEXT_TIME` now writes the `pax_last_text_at` response metadata key instead of `clai2_last_text_at` (#17961). `Status` reads it through `saved_metadata`, which still finds the `clai2_last_text_at` key that histories saved before carry.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/18064"
+}

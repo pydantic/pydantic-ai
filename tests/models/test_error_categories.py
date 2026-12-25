@@ -8,11 +8,16 @@ Mock transports use `localhost` base URLs, which VCR ignores.
 
 from __future__ import annotations as _annotations
 
+import binascii
 import json
+import struct
+import sys
 from collections.abc import AsyncIterator, Callable
-from dataclasses import dataclass, field
+from contextlib import nullcontext
+from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
 from types import SimpleNamespace
-from typing import Any, Literal, cast
+from typing import Any, Literal, NoReturn, cast
 
 import httpx2
 import pytest
@@ -33,10 +38,14 @@ from pydantic_ai import (
     ModelTimeoutError,
     ModelUnavailableError,
 )
+from pydantic_ai._model_errors import aws_credential_retrieval_errors
 from pydantic_ai.capabilities import ModelFallback
+from pydantic_ai.exceptions import UnsupportedSettingWarning
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart
 from pydantic_ai.models import Model, ModelRequestContext, ModelRequestParameters
+from pydantic_ai.models.batch import Batch, BatchRequest
 from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.usage import UsageLimits
 
 from ..conftest import gave_up_on, retrying_client, try_import
 
@@ -47,11 +56,22 @@ with try_import() as imports_successful:
     from botocore.exceptions import (
         BotoCoreError,
         ClientError,
+        CredentialRetrievalError,
         EndpointConnectionError,
         EventStreamError,
+        HTTPClientError,
+        MetadataRetrievalError,
         ReadTimeoutError,
     )
     from cohere import AsyncClientV2
+    from google.auth.exceptions import (
+        ReauthFailError as GoogleAuthReauthFailError,
+        RefreshError as GoogleAuthRefreshError,
+        TransportError as GoogleAuthTransportError,
+    )
+    from google.genai import Client as GoogleClient
+    from google.genai.types import HttpOptions, HttpRetryOptions
+    from google.oauth2.credentials import Credentials as GoogleCredentials
     from groq import AsyncGroq
     from huggingface_hub import AsyncInferenceClient
     from huggingface_hub.errors import HfHubHTTPError
@@ -60,6 +80,7 @@ with try_import() as imports_successful:
     from pydantic_ai.models.anthropic import AnthropicModel
     from pydantic_ai.models.cohere import CohereModel
     from pydantic_ai.models.google import GoogleModel
+    from pydantic_ai.models.google_interactions import GoogleInteractionsModel
     from pydantic_ai.models.groq import GroqModel
     from pydantic_ai.models.huggingface import HuggingFaceModel
     from pydantic_ai.models.mistral import MistralModel
@@ -72,6 +93,7 @@ with try_import() as imports_successful:
     from pydantic_ai.providers.azure import AzureProvider
     from pydantic_ai.providers.cohere import CohereProvider
     from pydantic_ai.providers.google import GoogleProvider
+    from pydantic_ai.providers.google_cloud import GoogleCloudProvider
     from pydantic_ai.providers.groq import GroqProvider
     from pydantic_ai.providers.huggingface import HuggingFaceProvider
     from pydantic_ai.providers.mistral import MistralProvider
@@ -199,6 +221,26 @@ def _bedrock_invoke_error(status_code: int, code: str, message: str) -> Handler:
     )
 
 
+def _bedrock_invoke_stream_exception(code: str, message: str) -> Handler:
+    """A Bedrock InvokeModel stream that fails with an AWS event stream `exception` message, as Bedrock documents one.
+
+    `AsyncAnthropicBedrock` raises it as a stream `error` event whose `type` is the code.
+    """
+    headers = b''
+    header_values = {':exception-type': code, ':content-type': 'application/json', ':message-type': 'exception'}
+    for name, value in header_values.items():
+        headers += struct.pack('>B', len(name)) + name.encode() + struct.pack('>BH', 7, len(value)) + value.encode()
+    payload = json.dumps({'message': message}).encode()
+    prelude = struct.pack('>II', 16 + len(headers) + len(payload), len(headers))
+    frame = prelude + struct.pack('>I', binascii.crc32(prelude)) + headers + payload
+    content = frame + struct.pack('>I', binascii.crc32(frame))
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, content=content, headers={'content-type': 'application/vnd.amazon.eventstream'})
+
+    return handler
+
+
 def _groq(handler: Handler) -> Model:
     client = AsyncGroq(
         api_key='test',
@@ -215,6 +257,57 @@ def _google(handler: Handler) -> Model:
         'gemini-2.5-flash',
         provider=GoogleProvider(api_key='test', http_client=http_client, base_url='http://localhost'),
     )
+
+
+def _legacy_google(handler: Handler) -> Model:
+    """`_google` on a deprecated legacy `httpx.AsyncClient`, whose errors `google.genai` lets through unwrapped."""
+    client = GoogleClient(
+        api_key='test',
+        http_options=HttpOptions(
+            base_url='http://localhost',
+            httpx_async_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+            # `google.genai` retries a transport error, waiting out its backoff, unless told to try once.
+            retry_options=HttpRetryOptions(attempts=1),
+        ),
+    )
+    return GoogleModel('gemini-2.5-flash', provider=GoogleProvider(client=client))
+
+
+def _legacy_openai_client(handler: Handler) -> AsyncOpenAI:
+    """An `openai` client on a deprecated legacy `httpx.AsyncClient`, which `openai` takes at runtime only."""
+    return AsyncOpenAI(
+        api_key='test',
+        base_url='http://localhost/v1',
+        max_retries=0,
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),  # pyright: ignore[reportArgumentType]
+    )
+
+
+def _legacy_openai(handler: Handler) -> Model:
+    return OpenAIChatModel('gpt-5.2', provider=OpenAIProvider(openai_client=_legacy_openai_client(handler)))
+
+
+def _legacy_openai_responses(handler: Handler) -> Model:
+    return OpenAIResponsesModel('gpt-5.2', provider=OpenAIProvider(openai_client=_legacy_openai_client(handler)))
+
+
+def _google_interactions(handler: Handler | httpx2.AsyncClient) -> Model:
+    if isinstance(handler, httpx2.AsyncClient):
+        return GoogleInteractionsModel(
+            'gemini-3.8-flash',
+            provider=GoogleProvider(api_key='test', http_client=handler, base_url='http://localhost'),
+        )
+    # The Interactions SDK retries a 429 or 5xx and waits out its `Retry-After`, and `google-genai` won't take
+    # `attempts=0`, so it retries only a status no case returns: the first response is the one classified.
+    client = GoogleClient(
+        api_key='test',
+        http_options=HttpOptions(
+            base_url='http://localhost',
+            httpx_async_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
+            retry_options=HttpRetryOptions(http_status_codes=[599]),
+        ),
+    )
+    return GoogleInteractionsModel('gemini-3.8-flash', provider=GoogleProvider(client=client))
 
 
 def _mistral(handler: Handler) -> Model:
@@ -280,6 +373,11 @@ def _raise(kind: Literal['connect', 'timeout', 'pool']) -> Handler:
     return handler
 
 
+def _reject_header(request: httpx2.Request) -> NoReturn:
+    """What the HTTP client raises for a header value it can't send, echoing the value, as for a key with a trailing newline."""
+    raise httpx2.LocalProtocolError("Illegal header value b'Bearer sk-SECRET-KEY-1234\\n'")
+
+
 class _ErrorBodyBreakingOff(httpx2.AsyncByteStream):
     def __init__(self, kind: Literal['protocol', 'timeout']) -> None:
         self.kind = kind
@@ -287,6 +385,20 @@ class _ErrorBodyBreakingOff(httpx2.AsyncByteStream):
     async def __aiter__(self) -> AsyncIterator[bytes]:
         yield b'{"error": {"mess'
         raise (httpx2.RemoteProtocolError if self.kind == 'protocol' else httpx2.ReadTimeout)('failed')
+
+
+def _legacy_body_breaking_off(first_chunk: bytes, error: Exception) -> httpx.AsyncByteStream:
+    """A legacy `httpx` response body that breaks off with `error` after its first chunk.
+
+    The class is defined on call, as legacy `httpx` is only importable with the provider SDKs.
+    """
+
+    class BreakingOff(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield first_chunk
+            raise error
+
+    return BreakingOff()
 
 
 def _error_body_breaking_off(kind: Literal['protocol', 'timeout']) -> Handler:
@@ -297,6 +409,10 @@ def _error_body_breaking_off(kind: Literal['protocol', 'timeout']) -> Handler:
     """
 
     def handler(request: Any) -> Any:
+        if isinstance(request, httpx.Request):
+            error = (httpx.RemoteProtocolError if kind == 'protocol' else httpx.ReadTimeout)('failed')
+            stream = _legacy_body_breaking_off(b'{"error": {"mess', error)
+            return httpx.Response(503, headers={'content-type': 'application/json'}, stream=stream)
         return httpx2.Response(503, headers={'content-type': 'application/json'}, stream=_ErrorBodyBreakingOff(kind))
 
     return handler
@@ -358,6 +474,16 @@ _ANTHROPIC_MESSAGE_START: tuple[str, dict[str, Any]] = (
     },
 )
 
+# Recorded from the live API, which sends it for a request and a stream alike.
+_MISTRAL_INVALID_MODEL: dict[str, object] = {
+    'object': 'error',
+    'message': 'Invalid model: mistral-nonexistent-xyz',
+    'type': 'invalid_model',
+    'param': None,
+    'code': '1500',
+    'raw_status_code': 400,
+}
+
 _GEMINI_FREE_TIER_RATE_LIMIT: dict[str, Any] = {
     'error': {
         'code': 429,
@@ -410,6 +536,41 @@ def _google_retry_info_body(retry_delay: object) -> dict[str, Any]:
             'details': [{'@type': 'type.googleapis.com/google.rpc.RetryInfo', 'retryDelay': retry_delay}],
         }
     }
+
+
+_UPSTREAM_OVERFLOW = "Input length (100000) exceeds the model's maximum context length (8192)."
+
+
+_UPSTREAM_OVERFLOW_JSON = json.dumps({'error': {'message': _UPSTREAM_OVERFLOW}})
+_DEEPLY_NESTED_RAW = '[' * 1_000 + ']' * 1_000
+"""Past `pydantic_core.from_json`'s depth limit, and deep enough that `json.loads` raises `RecursionError` on Python 3.11."""
+
+
+def _openrouter_metadata_raw_error(raw: object, code: int | str = 400, **metadata: object) -> dict[str, object]:
+    """An OpenRouter error that forwards the upstream provider's error in `metadata.raw`."""
+    return {'error': {'code': code, 'message': 'Provider returned error', 'metadata': {'raw': raw, **metadata}}}
+
+
+_BEDROCK_STREAM_EXCEPTIONS: list[tuple[str, str, str, set[type[ModelAPIError]], int]] = [
+    ('rate-limit', 'throttlingException', 'Too many tokens, please wait.', {ModelHTTPError, ModelRateLimitError}, 429),
+    ('unavailable', 'serviceUnavailableException', 'Unavailable.', {ModelHTTPError, ModelUnavailableError}, 503),
+    ('internal', 'internalServerException', 'Internal server error.', {ModelHTTPError, ModelServerError}, 500),
+    ('validation', 'validationException', 'Malformed input request.', _REJECTED, 400),
+    ('context-window', 'validationException', 'Input is too long for requested model.', _CONTEXT_WINDOW, 400),
+    ('model-stream-error', 'modelStreamErrorException', 'Stream failed.', {ModelHTTPError, ModelServerError}, 424),
+    (
+        'model-timeout',
+        'modelTimeoutException',
+        'The model took too long.',
+        {ModelHTTPError, ModelConnectionError, ModelTimeoutError},
+        408,
+    ),
+]
+"""Each exception Bedrock documents inside an InvokeModel stream, with the error it raises on `AsyncAnthropicBedrock`.
+
+That's the status and category Bedrock documents for it, as `BedrockConverseModel` raises it (see
+`test_bedrock_error_category`), not a bare `ModelAPIError`.
+"""
 
 
 CASES = [
@@ -606,6 +767,242 @@ CASES = [
         categories=_CONTEXT_WINDOW,
         attrs={'status_code': 400, 'provider_error_code': '400'},
     ),
+    # OpenRouter forwards the upstream provider's overflow in `metadata.raw`, as JSON or plain text, behind a generic
+    # message.
+    Case(
+        id='openrouter-http-metadata-raw-context-window-json',
+        model=_openrouter,
+        handler=_json(400, _openrouter_metadata_raw_error(_UPSTREAM_OVERFLOW_JSON)),
+        categories=_CONTEXT_WINDOW,
+        attrs={'status_code': 400, 'provider_error_code': '400'},
+    ),
+    Case(
+        id='openrouter-http-metadata-raw-context-window-json-stream',
+        model=_openrouter,
+        handler=_json(400, _openrouter_metadata_raw_error(_UPSTREAM_OVERFLOW_JSON)),
+        categories=_CONTEXT_WINDOW,
+        attrs={'status_code': 400, 'provider_error_code': '400'},
+        stream=True,
+    ),
+    Case(
+        id='openrouter-http-metadata-raw-context-window-plain',
+        model=_openrouter,
+        handler=_json(400, _openrouter_metadata_raw_error(_UPSTREAM_OVERFLOW)),
+        categories=_CONTEXT_WINDOW,
+        attrs={'status_code': 400, 'provider_error_code': '400'},
+    ),
+    Case(
+        id='openrouter-http-metadata-raw-context-window-plain-stream',
+        model=_openrouter,
+        handler=_json(400, _openrouter_metadata_raw_error(_UPSTREAM_OVERFLOW)),
+        categories=_CONTEXT_WINDOW,
+        attrs={'status_code': 400, 'provider_error_code': '400'},
+        stream=True,
+    ),
+    # Any other error keeps its category whatever `metadata.raw` says: like `openai`, a status a retrying transport gave
+    # up on is classified from the error's `message`, not from the whole body.
+    Case(
+        id='openrouter-http-metadata-raw-context-window-401',
+        model=_openrouter,
+        handler=_json(401, _openrouter_metadata_raw_error(_UPSTREAM_OVERFLOW_JSON, 401)),
+        categories=_AUTHENTICATION,
+        attrs={'status_code': 401, 'provider_error_code': '401'},
+    ),
+    Case(
+        id='openrouter-http-metadata-raw-context-window-401-stream',
+        model=_openrouter,
+        handler=_json(401, _openrouter_metadata_raw_error(_UPSTREAM_OVERFLOW_JSON, 401)),
+        categories=_AUTHENTICATION,
+        attrs={'status_code': 401, 'provider_error_code': '401'},
+        stream=True,
+    ),
+    Case(
+        id='openrouter-http-metadata-raw-context-window-403',
+        model=_openrouter,
+        handler=_json(403, _openrouter_metadata_raw_error(_UPSTREAM_OVERFLOW_JSON, 403)),
+        categories=_AUTHENTICATION,
+        attrs={'status_code': 403, 'provider_error_code': '403'},
+    ),
+    Case(
+        id='openrouter-http-metadata-raw-context-window-403-flagged-input',
+        model=_openrouter,
+        handler=_json(
+            403,
+            _openrouter_metadata_raw_error(_UPSTREAM_OVERFLOW_JSON, 403, flagged_input='text', reasons=['violence']),
+        ),
+        categories=_REJECTED,
+        attrs={'status_code': 403, 'provider_error_code': '403'},
+    ),
+    Case(
+        id='openrouter-http-metadata-raw-context-window-403-flagged-input-stream',
+        model=_openrouter,
+        handler=_json(
+            403,
+            _openrouter_metadata_raw_error(_UPSTREAM_OVERFLOW_JSON, 403, flagged_input='text', reasons=['violence']),
+        ),
+        categories=_REJECTED,
+        attrs={'status_code': 403, 'provider_error_code': '403'},
+        stream=True,
+    ),
+    Case(
+        id='openrouter-http-metadata-raw-context-window-404',
+        model=_openrouter,
+        handler=_json(404, _openrouter_metadata_raw_error(_UPSTREAM_OVERFLOW_JSON, 404)),
+        categories=_NOT_FOUND,
+        attrs={'status_code': 404, 'provider_error_code': '404'},
+    ),
+    Case(
+        id='openrouter-http-metadata-raw-context-window-404-stream',
+        model=_openrouter,
+        handler=_json(404, _openrouter_metadata_raw_error(_UPSTREAM_OVERFLOW_JSON, 404)),
+        categories=_NOT_FOUND,
+        attrs={'status_code': 404, 'provider_error_code': '404'},
+        stream=True,
+    ),
+    Case(
+        id='openrouter-http-metadata-raw-context-window-402',
+        model=_openrouter,
+        handler=_json(402, _openrouter_metadata_raw_error(_UPSTREAM_OVERFLOW_JSON, 402)),
+        categories={ModelHTTPError, ModelQuotaExceededError},
+        attrs={'status_code': 402, 'provider_error_code': '402'},
+    ),
+    Case(
+        id='openrouter-http-metadata-raw-context-window-402-stream',
+        model=_openrouter,
+        handler=_json(402, _openrouter_metadata_raw_error(_UPSTREAM_OVERFLOW_JSON, 402)),
+        categories={ModelHTTPError, ModelQuotaExceededError},
+        attrs={'status_code': 402, 'provider_error_code': '402'},
+        stream=True,
+    ),
+    Case(
+        id='openrouter-http-metadata-raw-context-window-429',
+        model=_openrouter,
+        handler=_json(429, _openrouter_metadata_raw_error(_UPSTREAM_OVERFLOW_JSON, 429)),
+        categories={ModelHTTPError, ModelRateLimitError},
+        attrs={'status_code': 429, 'provider_error_code': '429'},
+    ),
+    Case(
+        id='openrouter-http-metadata-raw-context-window-429-stream',
+        model=_openrouter,
+        handler=_json(429, _openrouter_metadata_raw_error(_UPSTREAM_OVERFLOW_JSON, 429)),
+        categories={ModelHTTPError, ModelRateLimitError},
+        attrs={'status_code': 429, 'provider_error_code': '429'},
+        stream=True,
+    ),
+    Case(
+        id='openrouter-http-metadata-raw-context-window-503',
+        model=_openrouter,
+        handler=_json(503, _openrouter_metadata_raw_error(_UPSTREAM_OVERFLOW_JSON, 503)),
+        categories={ModelHTTPError, ModelUnavailableError},
+        attrs={'status_code': 503, 'provider_error_code': '503'},
+    ),
+    Case(
+        id='openrouter-http-metadata-raw-context-window-503-stream',
+        model=_openrouter,
+        handler=_json(503, _openrouter_metadata_raw_error(_UPSTREAM_OVERFLOW_JSON, 503)),
+        categories={ModelHTTPError, ModelUnavailableError},
+        attrs={'status_code': 503, 'provider_error_code': '503'},
+        stream=True,
+    ),
+    Case(
+        id='openrouter-http-metadata-raw-context-window-model-not-found',
+        model=_openrouter,
+        handler=_json(400, _openrouter_metadata_raw_error(_UPSTREAM_OVERFLOW_JSON, 'model_not_found')),
+        categories=_NOT_FOUND,
+        attrs={'status_code': 400, 'provider_error_code': 'model_not_found'},
+    ),
+    Case(
+        id='openrouter-http-metadata-raw-object',
+        model=_openrouter,
+        handler=_json(400, _openrouter_metadata_raw_error({'error': {'message': _UPSTREAM_OVERFLOW}})),
+        categories=_REJECTED,
+        attrs={'status_code': 400, 'provider_error_code': '400'},
+    ),
+    Case(
+        id='openrouter-http-metadata-raw-generic-nested-type',
+        model=_openrouter,
+        handler=_json(
+            400, _openrouter_metadata_raw_error(json.dumps({'error': {'type': 'BadRequestError', 'code': 400}}))
+        ),
+        categories=_REJECTED,
+        attrs={'status_code': 400, 'provider_error_code': '400'},
+    ),
+    Case(
+        id='openrouter-http-metadata-raw-deeply-nested',
+        model=_openrouter,
+        handler=_json(400, _openrouter_metadata_raw_error(_DEEPLY_NESTED_RAW)),
+        categories=_REJECTED,
+        attrs={'status_code': 400, 'provider_error_code': '400'},
+    ),
+    Case(
+        id='openrouter-http-metadata-raw-overloaded',
+        model=_openrouter,
+        handler=_json(
+            503,
+            _openrouter_metadata_raw_error(
+                'litellm.InternalServerError: The provider is overloaded, please try again later.', 503
+            ),
+        ),
+        categories={ModelHTTPError, ModelUnavailableError},
+        attrs={'status_code': 503, 'provider_error_code': '503'},
+    ),
+    Case(
+        id='openai-http-metadata-raw-context-window-401',
+        model=_openai,
+        handler=_json(
+            401,
+            {'error': {'message': 'Invalid API key provided.', 'metadata': {'raw': _UPSTREAM_OVERFLOW_JSON}}},
+        ),
+        categories=_AUTHENTICATION,
+        attrs={'status_code': 401},
+    ),
+    Case(
+        id='openai-http-metadata-raw-context-window-403',
+        model=_openai,
+        handler=_json(
+            403,
+            {
+                'error': {
+                    'message': 'Your API key does not have access to this model.',
+                    'metadata': {'raw': _UPSTREAM_OVERFLOW_JSON},
+                }
+            },
+        ),
+        categories=_AUTHENTICATION,
+        attrs={'status_code': 403},
+    ),
+    Case(
+        id='openai-http-metadata-raw-context-window-404',
+        model=_openai,
+        handler=_json(
+            404,
+            {
+                'error': {
+                    'code': 'model_not_found',
+                    'message': 'No endpoints found matching your request.',
+                    'metadata': {'raw': _UPSTREAM_OVERFLOW_JSON},
+                }
+            },
+        ),
+        categories=_NOT_FOUND,
+        attrs={'status_code': 404, 'provider_error_code': 'model_not_found'},
+    ),
+    Case(
+        id='openai-http-metadata-raw-context-window-model-not-found',
+        model=_openai,
+        handler=_json(
+            400,
+            {
+                'error': {
+                    'code': 'model_not_found',
+                    'message': 'We could not route your request.',
+                    'metadata': {'raw': _UPSTREAM_OVERFLOW_JSON},
+                }
+            },
+        ),
+        categories=_NOT_FOUND,
+        attrs={'status_code': 400, 'provider_error_code': 'model_not_found'},
+    ),
     Case(
         id='openrouter-body-rate-limit',
         model=_openrouter,
@@ -621,6 +1018,14 @@ CASES = [
             200,
             {'error': {'code': 400, 'message': "This endpoint's maximum context length is 128000 tokens."}},
         ),
+        categories=_CONTEXT_WINDOW,
+        attrs={'status_code': 400, 'provider_error_code': '400'},
+        has_cause=False,
+    ),
+    Case(
+        id='openrouter-body-metadata-raw-context-window',
+        model=_openrouter,
+        handler=_json(200, _openrouter_metadata_raw_error(_UPSTREAM_OVERFLOW_JSON)),
         categories=_CONTEXT_WINDOW,
         attrs={'status_code': 400, 'provider_error_code': '400'},
         has_cause=False,
@@ -768,6 +1173,17 @@ CASES = [
         handler=_bedrock_invoke_error(400, 'ValidationException', 'Malformed input request, please reformat.'),
         categories=_REJECTED,
         attrs={'status_code': 400, 'provider_error_code': 'ValidationException'},
+    ),
+    *(
+        Case(
+            id=f'anthropic-bedrock-stream-{case_id}',
+            model=_anthropic_bedrock,
+            handler=_bedrock_invoke_stream_exception(code, message),
+            categories=categories,
+            attrs={'status_code': status_code, 'in_stream': True, 'provider_error_code': code},
+            stream=True,
+        )
+        for case_id, code, message, categories, status_code in _BEDROCK_STREAM_EXCEPTIONS
     ),
     Case(
         id='anthropic-stream-overloaded',
@@ -1195,11 +1611,86 @@ CASES = [
         attrs={'status_code': 422, 'provider_error_code': '3051'},
     ),
     Case(
+        id='mistral-invalid-model',
+        model=_mistral,
+        handler=_json(400, _MISTRAL_INVALID_MODEL),
+        categories=_NOT_FOUND,
+        attrs={'status_code': 400, 'provider_error_code': '1500', 'provider_error_type': 'invalid_model'},
+    ),
+    Case(
+        id='mistral-invalid-model-stream',
+        model=_mistral,
+        handler=_json(400, _MISTRAL_INVALID_MODEL),
+        categories=_NOT_FOUND,
+        attrs={'status_code': 400, 'provider_error_code': '1500', 'provider_error_type': 'invalid_model'},
+        stream=True,
+    ),
+    Case(
+        id='mistral-echoed-header-value-redacted',
+        model=_mistral,
+        handler=_reject_header,
+        categories={ModelConnectionError},
+        attrs={'message': "Illegal header value '[redacted]'"},
+    ),
+    Case(
         id='mistral-rate-limit',
         model=_mistral,
         handler=_json(429, {'object': 'error', 'message': 'Requests rate limit exceeded', 'type': 'rate_limited'}),
         categories={ModelHTTPError, ModelRateLimitError},
         attrs={'status_code': 429, 'provider_error_code': None, 'provider_error_type': 'rate_limited'},
+    ),
+    Case(
+        id='mistral-context-window-token-budget-untouched',
+        model=_mistral,
+        handler=_json(
+            429,
+            {
+                'object': 'error',
+                'message': 'Rate limit exceeded',
+                'type': 'rate_limited',
+                'param': None,
+                'code': '1300',
+                'raw_status_code': 429,
+            },
+            headers={'x-ratelimit-limit-tokens-minute': '500000', 'x-ratelimit-remaining-tokens-minute': '500000'},
+        ),
+        categories=_CONTEXT_WINDOW,
+        attrs={'status_code': 429, 'provider_error_code': '1300', 'provider_error_type': 'rate_limited'},
+    ),
+    Case(
+        id='mistral-rate-limit-token-budget-partly-used',
+        model=_mistral,
+        handler=_json(
+            429,
+            {
+                'object': 'error',
+                'message': 'Rate limit exceeded',
+                'type': 'rate_limited',
+                'param': None,
+                'code': '1300',
+                'raw_status_code': 429,
+            },
+            headers={'x-ratelimit-limit-tokens-minute': '500000', 'x-ratelimit-remaining-tokens-minute': '120000'},
+        ),
+        categories={ModelHTTPError, ModelRateLimitError},
+        attrs={'status_code': 429, 'provider_error_code': '1300', 'provider_error_type': 'rate_limited'},
+    ),
+    Case(
+        id='mistral-rate-limit-1300-without-headers',
+        model=_mistral,
+        handler=_json(
+            429,
+            {
+                'object': 'error',
+                'message': 'Rate limit exceeded',
+                'type': 'rate_limited',
+                'param': None,
+                'code': '1300',
+                'raw_status_code': 429,
+            },
+        ),
+        categories={ModelHTTPError, ModelRateLimitError},
+        attrs={'status_code': 429, 'provider_error_code': '1300', 'provider_error_type': 'rate_limited'},
     ),
     Case(
         id='mistral-non-json-error',
@@ -1341,6 +1832,23 @@ CASES = [
         ),
         categories={ModelHTTPError, ModelQuotaExceededError},
         attrs={'status_code': 429, 'provider_error_code': 'organization_usage_limit_exceeded'},
+    ),
+    Case(
+        id='openai-chatgpt-usage-limit-reached',
+        model=_openai_responses,
+        handler=_json(
+            429,
+            {
+                'error': {
+                    'type': 'usage_limit_reached',
+                    'plan_type': 'plus',
+                    'resets_at': 1796100000,
+                    'limit_window_minutes': 300,
+                }
+            },
+        ),
+        categories={ModelHTTPError, ModelQuotaExceededError},
+        attrs={'status_code': 429, 'provider_error_type': 'usage_limit_reached'},
     ),
     Case(
         id='openai-too-many-requests',
@@ -2245,21 +2753,246 @@ CASES = [
 ]
 
 
-@pytest.mark.parametrize('case', CASES, ids=[case.id for case in CASES])
-async def test_http_provider_error_category(allow_model_requests: None, case: Case):
-    agent = Agent(case.model(case.handler))
-    with pytest.raises(ModelAPIError) as exc_info:
-        if case.stream:
-            # The error arrives before the first output part, while the stream is being opened.
-            await agent.run_stream('hello').__aenter__()
-        else:
-            await agent.run('hello')
+CASES.extend(
+    replace(case, id=case.id.replace('google-', 'google-interactions-', 1), model=_google_interactions)
+    for case in list(CASES)
+    # The stream cases send GenerateContent's error chunk, which an Interactions stream never carries.
+    if case.model is _google
+    and case.id not in ('google-stream-unavailable', 'google-stream-internal', 'google-stream-retry-info')
+)
+CASES.extend(
+    [
+        Case(
+            # Google's API layer answers an Interactions request it rejects, like this invalid key, with its error in a
+            # list, as recorded in `tests/test_retrying_transport_error_categories.py`.
+            id='google-interactions-api-key-invalid-in-list',
+            model=_google_interactions,
+            handler=_json(
+                400,
+                [
+                    {
+                        'error': {
+                            'code': 400,
+                            'message': 'API key not valid. Please pass a valid API key.',
+                            'status': 'INVALID_ARGUMENT',
+                            'details': [
+                                {
+                                    '@type': 'type.googleapis.com/google.rpc.ErrorInfo',
+                                    'reason': 'API_KEY_INVALID',
+                                    'domain': 'googleapis.com',
+                                }
+                            ],
+                        }
+                    }
+                ],
+            ),
+            categories=_AUTHENTICATION,
+            attrs={'status_code': 400, 'provider_error_code': 'INVALID_ARGUMENT'},
+        ),
+        Case(
+            id='google-interactions-connection',
+            model=_google_interactions,
+            handler=_raise('connect'),
+            categories={ModelConnectionError},
+            attrs={'phase': 'connect'},
+        ),
+        Case(
+            id='google-interactions-echoed-header-value-redacted',
+            model=_google_interactions,
+            handler=_reject_header,
+            categories={ModelConnectionError},
+            attrs={'message': "Illegal header value '[redacted]'"},
+        ),
+        Case(
+            id='google-interactions-timeout',
+            model=_google_interactions,
+            handler=_raise('timeout'),
+            categories={ModelConnectionError, ModelTimeoutError},
+            attrs={'phase': 'read'},
+        ),
+        Case(
+            id='google-interactions-stream-unavailable',
+            model=_google_interactions,
+            handler=_sse_data({'event_type': 'error', 'error': {'code': '503', 'message': 'Service unavailable'}}),
+            categories={ModelHTTPError, ModelUnavailableError},
+            attrs={'status_code': 503, 'in_stream': True, 'provider_error_code': '503'},
+            stream=True,
+            has_cause=False,
+        ),
+        Case(
+            id='google-interactions-stream-internal',
+            model=_google_interactions,
+            handler=_sse_data(
+                {'event_type': 'error', 'error': {'code': '500', 'message': 'An internal error occurred'}}
+            ),
+            categories={ModelHTTPError, ModelServerError},
+            attrs={'status_code': 500, 'in_stream': True, 'provider_error_code': '500'},
+            stream=True,
+            has_cause=False,
+        ),
+    ]
+)
 
-    exc = exc_info.value
-    assert {cls for cls in _CATEGORIES if isinstance(exc, cls)} == case.categories
-    for attr, expected in case.attrs.items():
-        assert getattr(exc, attr) == expected, attr
-    assert (exc.__cause__ is not None) == case.has_cause
+
+_LEGACY_GOOGLE_TRANSPORT_ERRORS: list[tuple[Literal['connect', 'timeout'], set[type[ModelAPIError]], str]] = [
+    ('connect', {ModelConnectionError}, 'connect'),
+    ('timeout', {ModelConnectionError, ModelTimeoutError}, 'read'),
+]
+_LEGACY_ERROR_BODY_BREAKING_OFF: list[tuple[Literal['protocol', 'timeout'], set[type[ModelAPIError]]]] = [
+    ('protocol', {ModelConnectionError}),
+    ('timeout', {ModelConnectionError, ModelTimeoutError}),
+]
+
+# A deprecated legacy `httpx.AsyncClient` raises its own errors, which these SDKs let through unwrapped as they do
+# `httpx2`'s: a status a retrying transport gave up on, and, on Google, a connection error or a timeout. On `openai`,
+# a legacy connection error is wrapped in its `APIConnectionError`, except while it reads a streamed error's body.
+CASES.extend(
+    [
+        *(
+            Case(
+                id=f'{name}-legacy-transport-gave-up-rate-limit{"-stream" if stream else ""}',
+                model=model,
+                handler=_gave_up(429, headers={'retry-after': '3'}),
+                categories={ModelHTTPError, ModelRateLimitError},
+                attrs={'status_code': 429, 'retry_after': 3.0},
+                stream=stream,
+            )
+            for name, model in [
+                ('google', _legacy_google),
+                ('openai', _legacy_openai),
+                ('openai-responses', _legacy_openai_responses),
+            ]
+            for stream in (False, True)
+        ),
+        *(
+            Case(
+                id=f'google-legacy-{kind}{"-stream" if stream else ""}',
+                model=_legacy_google,
+                handler=_raise(kind),
+                categories=categories,
+                attrs={'phase': phase},
+                stream=stream,
+            )
+            for kind, categories, phase in _LEGACY_GOOGLE_TRANSPORT_ERRORS
+            for stream in (False, True)
+        ),
+        *(
+            Case(
+                id=f'{name}-legacy-stream-error-body-{kind}',
+                model=model,
+                handler=_error_body_breaking_off(kind),
+                categories=categories,
+                attrs={'phase': 'read', 'message': 'failed'},
+                stream=True,
+            )
+            for name, model in [('openai', _legacy_openai), ('openai-responses', _legacy_openai_responses)]
+            for kind, categories in _LEGACY_ERROR_BODY_BREAKING_OFF
+        ),
+    ]
+)
+
+
+_MAX_GROUP_SIZE: dict[str, int] = {'cohere': 1}
+
+
+def _group_cases_by_model(cases: list[Case], *, chunk_size: int = 8) -> list[tuple[str, tuple[Case, ...]]]:
+    grouped: dict[str, list[Case]] = {}
+    for case in cases:
+        grouped.setdefault(case.model.__name__.lstrip('_'), []).append(case)
+    result: list[tuple[str, tuple[Case, ...]]] = []
+    for provider, group in grouped.items():
+        limit = _MAX_GROUP_SIZE.get(provider, chunk_size)
+        if len(group) <= limit:
+            result.append((provider, tuple(group)))
+        else:
+            for idx in range(0, len(group), limit):
+                result.append((f'{provider}-{idx // limit}', tuple(group[idx : idx + limit])))
+    return result
+
+
+_GROUPED_CASES = _group_cases_by_model(CASES)
+
+
+@pytest.mark.parametrize(
+    ('provider', 'cases'),
+    _GROUPED_CASES,
+    ids=[provider for provider, _ in _GROUPED_CASES],
+)
+async def test_http_provider_error_category(allow_model_requests: None, provider: str, cases: tuple[Case, ...]):
+    del provider
+    for case in cases:
+        agent = Agent(case.model(case.handler))
+        with pytest.raises(ModelAPIError) as exc_info:
+            if case.stream:
+                # The error arrives before the first output part, while the stream is being opened.
+                await agent.run_stream('hello').__aenter__()
+            else:
+                await agent.run('hello')
+
+        exc = exc_info.value
+        assert {cls for cls in _CATEGORIES if isinstance(exc, cls)} == case.categories, case.id
+        for attr, expected in case.attrs.items():
+            assert getattr(exc, attr) == expected, f'{case.id}: {attr}'
+        assert (exc.__cause__ is not None) == case.has_cause, case.id
+
+
+_LEGACY_GOOGLE_ERRORS = [
+    pytest.param(_gave_up(429), ModelRateLimitError, 'HTTPStatusError', id='gave-up-rate-limit'),
+    pytest.param(_raise('connect'), ModelConnectionError, 'ConnectError', id='connect'),
+    pytest.param(_raise('timeout'), ModelTimeoutError, 'ReadTimeout', id='timeout'),
+]
+"""Each with the legacy `httpx` error it causes, by name: legacy `httpx` is only importable with the provider SDKs."""
+
+
+@pytest.mark.parametrize(('handler', 'expected', 'cause'), _LEGACY_GOOGLE_ERRORS)
+async def test_google_legacy_client_count_tokens_error_category(
+    allow_model_requests: None, handler: Handler, expected: type[ModelAPIError], cause: str
+):
+    """`count_tokens` maps a legacy `httpx.AsyncClient`'s errors like a request does."""
+    with pytest.raises(ModelAPIError) as exc_info:
+        await _legacy_google(handler).count_tokens(
+            [ModelRequest.user_text_prompt('hello')], None, ModelRequestParameters()
+        )
+
+    assert isinstance(exc_info.value, expected)
+    assert isinstance(exc_info.value, ModelTimeoutError) == (expected is ModelTimeoutError)
+    assert isinstance(exc_info.value.__cause__, getattr(httpx, cause))
+
+
+async def test_google_legacy_client_error_mid_stream(allow_model_requests: None):
+    """A legacy transport error raised while the streamed body is read is mapped too, not only on opening it."""
+
+    chunk = {'candidates': [{'content': {'role': 'model', 'parts': [{'text': 'Hel'}]}, 'index': 0}]}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        stream = _legacy_body_breaking_off(f'data: {json.dumps(chunk)}\r\n\r\n'.encode(), httpx.ReadError('reset'))
+        return httpx.Response(200, headers={'content-type': 'text/event-stream'}, stream=stream)
+
+    with pytest.raises(ModelConnectionError) as exc_info:
+        async with Agent(_legacy_google(handler)).run_stream('hello') as result:
+            await result.get_output()
+
+    assert isinstance(exc_info.value.__cause__, httpx.ReadError)
+
+
+@pytest.mark.parametrize('model', [_legacy_google, _legacy_openai_responses], ids=['google', 'openai-responses'])
+async def test_legacy_client_batch_status_error_category(allow_model_requests: None, model: Callable[[Handler], Model]):
+    """Checking on a batch maps a status a legacy client's retrying transport gave up on like a request does."""
+    batch_model = model(_gave_up(429))
+    request = BatchRequest(custom_id='item', messages=[ModelRequest.user_text_prompt('hello')])
+    batch = Batch(
+        id='batches/item',
+        model_name=batch_model.model_name,
+        provider_name=batch_model.system,
+        group=(await batch_model.batch_encode(request)).group,
+        status='in_progress',
+        created_at=datetime(2026, 1, 1, tzinfo=UTC),
+        request_count=1,
+    )
+    with pytest.raises(ModelRateLimitError) as exc_info:
+        await batch_model.batch_status(batch)
+
+    assert isinstance(exc_info.value.__cause__, httpx.HTTPStatusError)
 
 
 _TRANSPORT_CLASSIFIED_MODELS: tuple[Callable[[Handler], Model], ...] = (
@@ -2307,21 +3040,32 @@ def _error_summary(exc: ModelHTTPError) -> tuple[object, ...]:
     )
 
 
-@pytest.mark.parametrize('case', _GAVE_UP_TWINS, ids=[case.id for case in _GAVE_UP_TWINS])
-async def test_transport_gave_up_status_error_category(allow_model_requests: None, case: Case):
+_GROUPED_GAVE_UP_TWINS = _group_cases_by_model(_GAVE_UP_TWINS)
+
+
+@pytest.mark.parametrize(
+    ('provider', 'cases'),
+    _GROUPED_GAVE_UP_TWINS,
+    ids=[provider for provider, _ in _GROUPED_GAVE_UP_TWINS],
+)
+async def test_transport_gave_up_status_error_category(
+    allow_model_requests: None, provider: str, cases: tuple[Case, ...]
+):
     """A status a retrying transport gave up on raises what the provider SDK raises for the same response.
 
     That's the same error category, provider error code and type, suggested model ID, hint and `retry_after`.
     """
+    del provider
 
-    async def error(handler: Handler) -> ModelHTTPError:
+    async def error(case: Case, handler: Handler) -> ModelHTTPError:
         with pytest.raises(ModelHTTPError) as exc_info:
             await Agent(case.model(handler)).run('hello')
         return exc_info.value
 
-    sdk_error = await error(case.handler)
-    gave_up_error = await error(gave_up_on(case.handler))
-    assert _error_summary(gave_up_error) == _error_summary(sdk_error)
+    for case in cases:
+        sdk_error = await error(case, case.handler)
+        gave_up_error = await error(case, gave_up_on(case.handler))
+        assert _error_summary(gave_up_error) == _error_summary(sdk_error), case.id
 
 
 def _retrying_openai(client: httpx2.AsyncClient) -> Model:
@@ -2351,8 +3095,8 @@ def _retrying_mistral(client: httpx2.AsyncClient) -> Model:
 
 @pytest.mark.parametrize(
     'make_model',
-    [_retrying_openai, _retrying_anthropic, _retrying_google, _retrying_mistral],
-    ids=['openai', 'anthropic', 'google', 'mistral'],
+    [_retrying_openai, _retrying_anthropic, _retrying_google, _google_interactions, _retrying_mistral],
+    ids=['openai', 'anthropic', 'google', 'google-interactions', 'mistral'],
 )
 async def test_model_fallback_after_retrying_transport_gives_up(
     allow_model_requests: None, make_model: Callable[[httpx2.AsyncClient], Model]
@@ -2372,7 +3116,13 @@ async def test_model_fallback_after_retrying_transport_gives_up(
         model_settings={'max_retries': 0},
         capabilities=[ModelFallback(FunctionModel(fallback))],
     )
-    result = await agent.run('hello')
+    # Interactions has no per-request SDK retry option; a caller-configured transport still owns its retries.
+    with (
+        pytest.warns(UnsupportedSettingWarning, match='max_retries')
+        if make_model is _google_interactions
+        else nullcontext()
+    ):
+        result = await agent.run('hello')
 
     assert result.output == 'from the fallback model'
     assert len(requests) == 3
@@ -2537,6 +3287,15 @@ async def test_compaction_transport_gave_up_status_error_category(
     gave_up_error = await error(retrying_client(handler))
     assert isinstance(gave_up_error.__cause__, httpx2.HTTPStatusError)
     assert _error_summary(gave_up_error) == _error_summary(sdk_error)
+
+
+async def test_compaction_legacy_client_gave_up_status_error_category(allow_model_requests: None):
+    """Compaction maps a status a legacy client's retrying transport gave up on like a request does."""
+    with pytest.raises(ModelRateLimitError) as exc_info:
+        await _compact(_legacy_openai_responses(_gave_up(429, headers={'retry-after': '3'})))
+
+    assert exc_info.value.retry_after == 3.0
+    assert isinstance(exc_info.value.__cause__, httpx.HTTPStatusError)
 
 
 @pytest.mark.parametrize(
@@ -2780,6 +3539,24 @@ def _bedrock_error(
             {'phase': 'connect'},
             id='connection',
         ),
+        pytest.param(
+            lambda: HTTPClientError(error=ValueError("Invalid header value b'Bearer sk-SECRET-KEY-1234\\n'")),
+            {ModelConnectionError},
+            {'message': "An HTTP Client raised an unhandled exception: Invalid header value '[redacted]'"},
+            id='echoed-header-value-redacted',
+        ),
+        pytest.param(
+            lambda: CredentialRetrievalError(provider='container-role', error_msg='response body'),
+            {ModelConnectionError},
+            {'phase': None, 'message': 'Failed to retrieve AWS credentials (`CredentialRetrievalError`)'},
+            id='credential-retrieval',
+        ),
+        pytest.param(
+            lambda: MetadataRetrievalError(error_msg='response body'),
+            {ModelConnectionError},
+            {'phase': None, 'message': 'Failed to retrieve AWS credentials (`MetadataRetrievalError`)'},
+            id='metadata-retrieval',
+        ),
     ],
 )
 async def test_bedrock_error_category(
@@ -2798,6 +3575,107 @@ async def test_bedrock_error_category(
     assert {cls for cls in _CATEGORIES if isinstance(exc, cls)} == categories
     for attr, expected in attrs.items():
         assert getattr(exc, attr) == expected, attr
+    assert exc.__cause__ is error
+
+
+def test_aws_credential_retrieval_errors_does_not_import_botocore(monkeypatch: pytest.MonkeyPatch):
+    """Model adapters call this in `except` clauses on the event loop, where a first `botocore` import would block.
+
+    Not a VCR test: no request is involved.
+    """
+    monkeypatch.delitem(sys.modules, 'botocore.exceptions')
+
+    assert aws_credential_retrieval_errors() == ()
+    assert 'botocore.exceptions' not in sys.modules
+
+
+_GOOGLE_PERMANENT_REFRESH: set[type[ModelAPIError]] = {ModelRequestRejectedError, ModelAuthenticationError}
+"""A permanent credential failure is a rejected authentication, with no HTTP status."""
+
+
+def _google_refresh_from_transport() -> GoogleAuthRefreshError:
+    """A `RefreshError` wrapping a transport failure as its cause, as Compute Engine credentials raise it."""
+    try:
+        raise GoogleAuthTransportError('metadata server unreachable')
+    except GoogleAuthTransportError as transport_error:
+        try:
+            raise GoogleAuthRefreshError(transport_error) from transport_error
+        except GoogleAuthRefreshError as refresh_error:
+            return refresh_error
+
+
+@pytest.mark.parametrize(
+    ('make_error', 'categories'),
+    [
+        pytest.param(
+            lambda: GoogleAuthTransportError('token endpoint unreachable'),
+            {ModelConnectionError},
+            id='transport',
+        ),
+        pytest.param(
+            lambda: GoogleAuthRefreshError('token endpoint unreachable', retryable=True),
+            {ModelConnectionError},
+            id='refresh-retryable',
+        ),
+        pytest.param(
+            _google_refresh_from_transport,
+            {ModelConnectionError},
+            id='refresh-from-transport',
+        ),
+        pytest.param(
+            lambda: GoogleAuthRefreshError('missing token file'),
+            _GOOGLE_PERMANENT_REFRESH,
+            id='refresh-permanent',
+        ),
+        pytest.param(
+            lambda: GoogleAuthReauthFailError('run `gcloud auth application-default login`'),
+            _GOOGLE_PERMANENT_REFRESH,
+            id='reauth-permanent',
+        ),
+    ],
+)
+@pytest.mark.parametrize('mode', ['request', 'stream', 'count_tokens'])
+async def test_google_credential_refresh_error_category(
+    allow_model_requests: None,
+    make_error: Callable[[], GoogleAuthTransportError | GoogleAuthRefreshError],
+    categories: set[type[ModelAPIError]],
+    mode: str,
+):
+    """A failed Google credential refresh raises its `ModelAPIError` category, not google-auth's own error (#17379).
+
+    The errors are built in the test, not at collection, so the module can be collected without `google-auth`.
+    `google.genai` refreshes credentials before sending, so no request is made.
+    """
+    error = make_error()
+
+    class FailingCredentials(GoogleCredentials):
+        def refresh(self, request: object) -> None:
+            raise error
+
+    credentials = FailingCredentials(
+        token=None,
+        refresh_token='refresh-token',
+        token_uri='http://127.0.0.1:9/token',
+        client_id='client-id',
+        client_secret='client-secret',
+    )
+    provider = GoogleCloudProvider(credentials=credentials, project='test-project', location='us-central1')
+    model = GoogleModel('gemini-2.5-flash', provider=provider)
+
+    with pytest.raises(ModelAPIError) as exc_info:
+        if mode == 'stream':
+            async with Agent(model).run_stream('hello'):
+                pass  # pragma: no cover
+        elif mode == 'count_tokens':
+            await Agent(model).run(
+                'hello', usage_limits=UsageLimits(input_tokens_limit=100, count_tokens_before_request=True)
+            )
+        else:
+            await Agent(model).run('hello')
+
+    exc = exc_info.value
+    assert {cls for cls in _CATEGORIES if isinstance(exc, cls)} == categories
+    assert exc.message == f'Failed to retrieve Google credentials (`{type(error).__name__}`)'
     assert exc.__cause__ is error
 
 

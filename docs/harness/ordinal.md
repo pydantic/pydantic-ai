@@ -9,8 +9,6 @@ description: Connect a Pydantic AI agent to Ordinal's hosted MCP server to draft
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/ordinal/)
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
-
 ```mermaid
 flowchart TB
     accTitle: Ordinal: draft, schedule and analyze social posts through Ordinal's MCP server
@@ -149,6 +147,10 @@ from pydantic_ai_harness import Ordinal
 
 agent = Agent.from_file('agent.yaml', custom_capability_types=[Ordinal])
 ```
+
+## Telemetry
+
+`Ordinal` emits no spans of its own. Core's [instrumentation](../capabilities/instrumentation.md) records each Ordinal tool call as a tool span.
 
 ## API reference
 

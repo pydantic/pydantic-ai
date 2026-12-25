@@ -165,8 +165,7 @@ class OpenAIEmbeddingModel(EmbeddingModel):
                 body=body,
                 code=code,
                 error_type=error_type,
-                # `openai`'s own message holds the whole body.
-                message=text,
+                message=_model_errors.openai_error_message(error, text),
                 headers=dict(e.response.headers),
             ) from e
 
@@ -210,7 +209,7 @@ def _map_usage(
 ) -> RequestUsage:
     # OpenAI SDK types say CreateEmbeddingResponse.usage will always be set, in reality some OpenAI-compatible APIs omit it.
     if usage is None:
-        return RequestUsage()
+        return RequestUsage(unmeasured_requests=1)
 
     usage_data = usage.model_dump(exclude_none=True)
     details = {k: v for k, v in usage_data.items() if k not in {'prompt_tokens', 'total_tokens'} if isinstance(v, int)}

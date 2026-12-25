@@ -13,6 +13,7 @@ from pydantic_ai_pax.builtin_plugins.coder_folders import DirectoryPicker, Folde
 from pydantic_ai_pax.plugins import PluginHost
 from pydantic_ai_pax.plugins.menus import FieldRow
 from tests.pax.dialog_script import Back, Pick, ScriptedDialogs, Type
+from tests.pax.home import fake_home
 
 
 @pytest.fixture
@@ -144,7 +145,7 @@ async def test_backing_out_at_each_level_keeps_saved_values(folders: FolderMenu[
 )
 def test_rejected_input(folders: FolderMenu[object], text: str, named: bool, error: str) -> None:
     folders.source.apply(folders_row(folders), '["agents"]')
-    (Path.home() / 'file.txt').write_text('not a directory')
+    (fake_home() / 'file.txt').write_text('not a directory')
     assert error in (folders.problem(text, named=named, index=None) or '')
 
 
@@ -162,7 +163,7 @@ def test_duplicate_aliases_and_editing_current_entry(folders: FolderMenu[object]
         assert folders.problem(str(uppercase), named=False, index=None) == 'This folder is already in the list.'
     assert folders.problem('agents', named=True, index=None) is None
     assert folders.value(' shared ', named=False) == './shared'
-    assert folders.value('~', named=False) == str(Path.home())
+    assert folders.value('~', named=False) == str(fake_home())
     assert folders.value('~/shared', named=False) == '~/shared'
     # An entry whose location cannot be resolved never blocks others, and an unresolvable candidate is reported.
     folders.source.host.save_settings(CoderSettings(agent_folders=['~nosuchuser-coder/agents']))
@@ -177,7 +178,7 @@ async def test_relative_paths_are_saved_for_projects_that_have_them(folders: Fol
     assert folders.problem('./team-agents/', named=False, index=None) == 'This folder is already in the list.'
     details = ' '.join(folders.details(0).split())
     assert 'does not exist or is not a directory. Skipped in this project.' in details
-    assert 'Resolved against each project CLAI runs in.' in details
+    assert 'Resolved against each project Pax runs in.' in details
     (folders.project / 'team-agents').mkdir()
     assert 'Directory is readable.' in ' '.join(folders.details(0).split())
     folders.source.host.save_settings(CoderSettings(agent_folders=[str(folders.project)]))
@@ -238,8 +239,8 @@ async def test_browser_navigation_hidden_folders_and_empty_directory(folders: Fo
 
 async def test_browser_goto_home_root_and_backing_out(folders: FolderMenu[object]) -> None:
     picker = DirectoryPicker(start=folders.project, project=folders.project)
-    assert picker.path('~') == Path.home()
-    assert picker.path('home') == Path.home()
+    assert picker.path('~') == fake_home()
+    assert picker.path('home') == fake_home()
     assert picker.path_problem(' ') == 'Enter a directory path.'
     assert 'does not exist' in (picker.path_problem('missing') or '')
     assert 'Invalid directory' in (picker.path_problem('\x00') or '')
@@ -247,12 +248,12 @@ async def test_browser_goto_home_root_and_backing_out(folders: FolderMenu[object
         [Pick(value='path'), Back(), Pick(value='path'), Type(text=''), Pick(value='path'), Type(text='~/'), Back()]
     )
     assert await picker.run(script) is None
-    assert picker.current == Path.home()
+    assert picker.current == fake_home()
     go_to = script.asked[1]
     assert (go_to.title, go_to.label, go_to.initial) == ('Go to directory', 'Path', str(folders.project))
     root = DirectoryPicker(start=Path(folders.project.anchor), project=folders.project)
     script = ScriptedDialogs([Pick(value='home'), Pick(value='use')])
-    assert await root.run(script) == Path.home()
+    assert await root.run(script) == fake_home()
     assert '.. (parent directory)' not in labels(script, 0)
 
 

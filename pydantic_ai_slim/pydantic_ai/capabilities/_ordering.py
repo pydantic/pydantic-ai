@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import heapq
+from collections.abc import Iterator, Sequence
 from graphlib import CycleError, TopologicalSorter
 from typing import TYPE_CHECKING, Any, TypeVar
 
@@ -59,15 +60,16 @@ def _topo_sort(
     leaf_types: list[set[type]],
     cap_leaves: list[list[AbstractCapability[Any]]],
 ) -> list[AbstractCapability[Any]]:
-    """Topological sort using graphlib.TopologicalSorter.
+    """Topological sort that keeps the original order wherever the constraints allow.
 
-    Edges go from outer (earlier) to inner (later). TopologicalSorter
-    preserves insertion order as tiebreaker for unconstrained nodes.
+    Edges go from outer (earlier) to inner (later). Of the capabilities whose constraints are met, the one listed
+    first comes next. `TopologicalSorter.static_order()` doesn't do that: it releases every ready node as a batch, so
+    it would move a constrained capability behind unconstrained ones listed after it, even when the original order
+    already satisfied every constraint.
     """
     n = len(caps)
     ts: TopologicalSorter[int] = TopologicalSorter()
 
-    # Add all nodes in original order (establishes tiebreaker)
     for i in range(n):
         ts.add(i)
 
@@ -75,9 +77,18 @@ def _topo_sort(
     _add_relative_edges(ts, n, orderings, leaf_types, cap_leaves)
 
     try:
-        sorted_indices = list(ts.static_order())
+        ts.prepare()
     except CycleError:
         raise UserError('Circular ordering constraints among capabilities')
+
+    ready: list[int] = []
+    sorted_indices: list[int] = []
+    while ts.is_active():
+        for i in ts.get_ready():
+            heapq.heappush(ready, i)
+        i = heapq.heappop(ready)
+        sorted_indices.append(i)
+        ts.done(i)
 
     return [caps[i] for i in sorted_indices]
 
@@ -87,8 +98,8 @@ def _add_position_edges(
     n: int,
     orderings: list[CapabilityOrdering | None],
 ) -> None:
-    outermost = {i for i, o in enumerate(orderings) if o and o.position == 'outermost'}
-    innermost = {i for i, o in enumerate(orderings) if o and o.position == 'innermost'}
+    outermost = _tier_members(orderings, 'outermost')
+    innermost = _tier_members(orderings, 'innermost')
 
     # Outermost tier: each member must come before all non-members.
     for oi in outermost:
@@ -103,6 +114,10 @@ def _add_position_edges(
                 ts.add(ii, j)  # ii depends on j (j comes first)
 
 
+def _tier_members(orderings: list[CapabilityOrdering | None], position: CapabilityPosition) -> set[int]:
+    return {i for i, o in enumerate(orderings) if o and o.position == position}
+
+
 def _add_relative_edges(
     ts: TopologicalSorter[int],
     n: int,
@@ -114,15 +129,22 @@ def _add_relative_edges(
         if not ordering:
             continue
         # wraps=[X] → I come before X
-        for ref in ordering.wraps:
-            for j in range(n):
-                if i != j and _ref_matches(ref, leaf_types[j], cap_leaves[j]):
-                    ts.add(j, i)  # j depends on i (i comes first)
+        for j in _matched_indices(ordering.wraps, i, n, leaf_types, cap_leaves):
+            ts.add(j, i)  # j depends on i (i comes first)
         # wrapped_by=[X] → X comes before me
-        for ref in ordering.wrapped_by:
-            for j in range(n):
-                if i != j and _ref_matches(ref, leaf_types[j], cap_leaves[j]):
-                    ts.add(i, j)  # i depends on j (j comes first)
+        for j in _matched_indices(ordering.wrapped_by, i, n, leaf_types, cap_leaves):
+            ts.add(i, j)  # i depends on j (j comes first)
+
+
+def _matched_indices(
+    refs: Sequence[CapabilityRef],
+    i: int,
+    n: int,
+    leaf_types: list[set[type]],
+    cap_leaves: list[list[AbstractCapability[Any]]],
+) -> Iterator[int]:
+    """The index of every capability other than `i` that each of `refs` matches, ref by ref."""
+    return (j for ref in refs for j in range(n) if i != j and _ref_matches(ref, leaf_types[j], cap_leaves[j]))
 
 
 def _ref_matches(

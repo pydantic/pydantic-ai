@@ -1,7 +1,7 @@
 # `pydantic_ai.realtime`
 
 Support for **realtime, bidirectional speech-to-speech models** (OpenAI Realtime, OpenAI GPT-Live,
-Azure OpenAI, Gemini Live, xAI Grok Voice, Eleven Realtime, ElevenLabs Agents, and any other provider that
+Azure OpenAI, Gemini Live, xAI Grok Voice, Eleven Realtime, ElevenLabs Agents, Fish Audio Agents, and any other provider that
 streams audio in and out over a persistent connection).
 
 Unlike [`Model`][pydantic_ai.models.Model], which is request-response, a realtime model opens a
@@ -102,9 +102,15 @@ turn-control verbs ([`CommitAudio`][pydantic_ai.realtime.codec.CommitAudio],
 [`ClearAudio`][pydantic_ai.realtime.codec.ClearAudio],
 [`CreateResponse`][pydantic_ai.realtime.codec.CreateResponse],
 [`CancelResponse`][pydantic_ai.realtime.codec.CancelResponse], and
-[`TruncateOutput`][pydantic_ai.realtime.codec.TruncateOutput]) that those session methods emit, plus
-[`ToolResult`][pydantic_ai.realtime.codec.ToolResult] — which the session sends itself as each tool
-completes.
+[`TruncateOutput`][pydantic_ai.realtime.codec.TruncateOutput]) that those session methods emit,
+[`AppendVoiceInstructions`][pydantic_ai.realtime.codec.AppendVoiceInstructions], which
+[`append_voice_instructions()`][pydantic_ai.realtime.RealtimeSession.append_voice_instructions] sends only to a
+connection whose model's profile sets
+[`supports_appending_voice_instructions`][pydantic_ai.realtime.RealtimeModelProfile.supports_appending_voice_instructions],
+plus [`ToolResult`][pydantic_ai.realtime.codec.ToolResult] — which the session sends itself as each tool
+completes — and [`UpdateTools`][pydantic_ai.realtime.codec.UpdateTools], which it sends ahead of a result that
+reveals tools, only to a connection whose model's profile sets
+[`supports_tool_updates`][pydantic_ai.realtime.RealtimeModelProfile.supports_tool_updates].
 
 **Connection events** — [`RealtimeCodecEvent`][pydantic_ai.realtime.codec.RealtimeCodecEvent], the low-level codec
 vocabulary yielded by a connection:
@@ -270,6 +276,7 @@ The lower-level codec vocabulary is documented in
 [`pydantic_ai.realtime.openai`](realtime/openai.md), [`pydantic_ai.realtime.openai_live`](realtime/openai_live.md),
 [`pydantic_ai.realtime.google`](realtime/google.md), [`pydantic_ai.realtime.xai`](realtime/xai.md),
 [`pydantic_ai.realtime.azure`](realtime/azure.md), [`pydantic_ai.realtime.elevenlabs`](realtime/elevenlabs.md),
-and [`pydantic_ai.realtime.elevenlabs_agents`](realtime/elevenlabs_agents.md).
+[`pydantic_ai.realtime.elevenlabs_agents`](realtime/elevenlabs_agents.md),
+and [`pydantic_ai.realtime.fishaudio_agents`](realtime/fishaudio_agents.md).
 
 ::: pydantic_ai.realtime

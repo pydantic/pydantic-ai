@@ -3,7 +3,7 @@
 Once a process receives a memory pressure event, macOS's allocator loads its stack logging library. From then on
 the child half of every `fork()` reports `python(PID) MallocStackLogging: can't turn off malloc stack logging
 because it was not enabled.` on standard error, before the child sets up its own streams and starts the program.
-That standard error is still CLAI's, the terminal, so every subprocess (a shell tool call, `git`, a notification)
+That standard error is still Pax's, the terminal, so every subprocess (a shell tool call, `git`, a notification)
 prints a line through the live display. No environment variable is involved, and a child's own `stderr=PIPE`
 cannot catch it.
 
@@ -13,10 +13,11 @@ instead. A thread copies everything written to it to the terminal unchanged, exc
 
 import os
 import re
+import select
 import sys
 import threading
 from collections.abc import Generator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 
 _NOTICE = re.compile(
     rb"[^\s()]+\(\d+\) MallocStackLogging: can't turn off malloc stack logging because it was not enabled\.\r?\n"
@@ -45,19 +46,29 @@ def terminal_stderr() -> int | None:
     """The terminal's standard error while `relay_stderr` holds file descriptor 2, else `None`.
 
     Pass it as a subprocess's `stderr` when the child must draw on the terminal itself, such as a progress bar.
-    `None` keeps the default of inheriting CLAI's standard error.
+    `None` keeps the default of inheriting Pax's standard error.
     """
     return _terminal
+
+
+def _write(terminal: int, data: bytes) -> None:
+    """Write all of `data`, waiting whenever another program has left the terminal non-blocking and full."""
+    view = memoryview(data)
+    while view:
+        try:
+            view = view[os.write(terminal, view) :]
+        except BlockingIOError:
+            select.select([], [terminal], [])
 
 
 def _copy(source: int, terminal: int) -> None:
     at_line_start = True
     try:
         while data := os.read(source, _CHUNK):
-            view = memoryview(drop_fork_notices(data, at_line_start=at_line_start))
+            # A failed write loses only this chunk: the pipe keeps being read, so writers to stderr never break.
+            with suppress(OSError):
+                _write(terminal, drop_fork_notices(data, at_line_start=at_line_start))
             at_line_start = data.endswith((b'\n', b'\r'))
-            while view:
-                view = view[os.write(terminal, view) :]
     finally:
         os.close(source)
         os.close(terminal)
@@ -76,11 +87,21 @@ def relay_stderr() -> Generator[None]:
         return
     sys.stderr.flush()
     terminal = os.dup(2)
-    source, sink = os.pipe()
-    os.dup2(sink, 2)
+    owned = [terminal]
+    try:
+        source, sink = os.pipe()
+        owned += (source, sink)
+        owned.append(copy := os.dup(terminal))
+        copier = threading.Thread(target=_copy, args=(source, copy), name='pax-stderr', daemon=True)
+        copier.start()
+        # The copier closes `source` and `copy` once `sink` closes; fd 2 moves only when nothing else can fail.
+        owned = [terminal, sink]
+        os.dup2(sink, 2)
+    except BaseException:
+        for fd in owned:
+            os.close(fd)
+        raise
     os.close(sink)
-    copier = threading.Thread(target=_copy, args=(source, os.dup(terminal)), name='clai-stderr', daemon=True)
-    copier.start()
     _terminal = terminal
     try:
         yield

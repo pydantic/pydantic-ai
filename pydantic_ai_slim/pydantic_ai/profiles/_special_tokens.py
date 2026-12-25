@@ -15,6 +15,7 @@ from . import ModelProfile
 _SpecialTokenRoute = Literal[
     'azure',
     'cerebras',
+    'cloudflare',
     'crusoe',
     'groq',
     'heroku',

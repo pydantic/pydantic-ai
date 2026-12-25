@@ -12,9 +12,12 @@ from dataclasses import dataclass
 from datetime import timedelta
 
 import pytest
+from opentelemetry.trace import NoOpTracerProvider
 
 from pydantic_ai import Agent
+from pydantic_ai.capabilities.instrumentation import Instrumentation
 from pydantic_ai.exceptions import UsageLimitExceeded
+from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import UsageLimits
 
@@ -40,6 +43,8 @@ if sys.version_info >= (3, 14):  # pragma: lax no cover
 
 with workflow.unsafe.imports_passed_through():
     try:
+        from logfire.testing import CaptureLogfire
+
         from pydantic_evals.evaluators import Evaluator, EvaluatorContext
         from pydantic_evals.online import OnlineEvaluator, SamplingContext, wait_for_evaluations
         from pydantic_evals.online_capability import OnlineEvaluation
@@ -47,7 +52,7 @@ with workflow.unsafe.imports_passed_through():
     except ImportError:  # pragma: lax no cover
         pytest.skip('pydantic_evals not installed', allow_module_level=True)
 
-    from ..online_evaluation_helpers import Answer
+    from ..online_evaluation_helpers import Answer, QuoteInputs
     from ._shared import workflow_activity_raises
 
 pytestmark = [pytest.mark.xdist_group(name='temporal-online-evaluation')]
@@ -220,3 +225,82 @@ async def test_online_evaluation_dispatch_failure_is_retried_per_activity_retry_
                 )
     assert _sampling_attempts == ['failed run'] * 3 + ['completed run'] * 3
     assert _evaluated == []
+
+
+def _content_agent(worker: str, instrument: InstrumentationSettings | None) -> Agent[None, str]:
+    agent = Agent(
+        TestModel(),
+        name=f'online_evaluation_content_{worker}',
+        capabilities=[TemporalDurability(), OnlineEvaluation(id='online_evaluation', evaluators=[QuoteInputs()])],
+    )
+    agent.instrument = instrument
+    return agent
+
+
+_content_agents = {
+    'worker_not_instrumented': _content_agent('worker_not_instrumented', None),
+    'worker_without_content': _content_agent('worker_without_content', InstrumentationSettings(include_content=False)),
+    'worker_with_content': _content_agent('worker_with_content', InstrumentationSettings(include_content=True)),
+    'worker_without_content_and_no_spans': _content_agent(
+        'worker_without_content_and_no_spans',
+        InstrumentationSettings(include_content=False, tracer_provider=NoOpTracerProvider()),
+    ),
+}
+# The workflow side of a deployment whose workflow worker doesn't instrument the agent while its activity worker may:
+# the same agent, under the same name, but uninstrumented. The worker registers only `_content_agents`.
+_uninstrumented_workflow_sides = {worker: _content_agent(worker, None) for worker in _content_agents}
+
+
+@workflow.defn
+class ContentWorkflow:
+    @workflow.run
+    async def run(self, worker: str, run_include_content: bool | None) -> None:
+        if run_include_content is None:
+            await _uninstrumented_workflow_sides[worker].run('prompt-sentinel')
+        else:
+            await _content_agents[worker].run(
+                'prompt-sentinel',
+                capabilities=[Instrumentation(settings=InstrumentationSettings(include_content=run_include_content))],
+            )
+
+
+@pytest.mark.parametrize(
+    ('worker', 'run_include_content', 'explanation'),
+    [
+        ('worker_not_instrumented', True, 'judged prompt-sentinel'),
+        ('worker_not_instrumented', False, None),
+        ('worker_without_content', True, None),
+        ('worker_without_content_and_no_spans', True, None),
+        ('worker_without_content', None, 'judged prompt-sentinel'),
+        ('worker_with_content', True, 'judged prompt-sentinel'),
+        ('worker_with_content', None, 'judged prompt-sentinel'),
+    ],
+)
+async def test_online_evaluation_content_follows_the_run_and_the_worker(
+    client: Client, capfire: CaptureLogfire, worker: str, run_include_content: bool | None, explanation: str | None
+):
+    """An instrumented run's evaluation event explains its score only if the activity's worker allows content too.
+
+    The run's `Instrumentation` is out of the activity's sight, so its `include_content` crosses with the dispatch: an
+    activity on an uninstrumented worker would otherwise read the run as uninstrumented and keep the content. A run
+    that isn't instrumented (`None`) has nothing to follow, so its event keeps the explanation on any worker.
+    """
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[ContentWorkflow],
+        plugins=[AgentPlugin(agent) for agent in _content_agents.values()],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ):
+        await client.execute_workflow(
+            ContentWorkflow.run,
+            args=[worker, run_include_content],
+            id=f'online-evaluation-content-{uuid.uuid4()}',
+            task_queue=TASK_QUEUE,
+        )
+        await wait_for_evaluations()
+
+    assert [
+        (record.log_record.attributes or {}).get('gen_ai.evaluation.explanation')
+        for record in capfire.log_exporter.get_finished_logs()
+    ] == [explanation]

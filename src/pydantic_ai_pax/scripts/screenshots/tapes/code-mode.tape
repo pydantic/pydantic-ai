@@ -2,11 +2,13 @@
 Source tapes/common.tape
 Output shots/code-mode.txt
 Hide
-Type 'clai-demo' Enter
+Type 'pax-demo' Enter
 Wait+Screen /\| ready/
 Ctrl+X
 Ctrl+S
 Sleep 500ms
+# Clears the banner, so the answer stays where `Wait+Screen` looks.
+Ctrl+L
 Show
 Type 'Explain how a forecast is fetched' Enter
 Wait+Screen /tests run offline/

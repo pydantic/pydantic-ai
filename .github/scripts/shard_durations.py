@@ -10,7 +10,7 @@ Every sharded test job stores the durations of the tests it ran (`pytest --store
   file is then empty). It reports the number of failed prefixes as the `errors` step output, so a
   `main` run caches only a baseline that no failure emptied.
 - `select` assigns whole test modules to shards by those durations (by source size without them) and
-  prints the `--ignore` options that leave pytest only this shard's modules.
+  writes an ignore file of the other shards' paths for pytest's `--shard-ignore-file` option.
 - `report` compares a shard's measured durations with the baseline and lists, in the job summary, new
   tests that take a while and tests that got much slower.
 """
@@ -37,8 +37,12 @@ Durations = dict[str, float]
 GhApi = Callable[[str], bytes]
 
 WORKFLOW_FILE = 'ci.yml'
-# How many `main` runs back to look for one that uploaded every shard's durations.
-MAX_CANDIDATE_RUNS = 20
+# How many `main` runs back to look for one that uploaded every shard's durations. Most reuse the merge
+# group's results and upload none; merge-group runs are not read, as they can carry code that never merges.
+MAX_CANDIDATE_RUNS = 100
+# Cap fallback scanning to the 5 newest completed successful contiguous runs: enough to look past a
+# streak of `harness_only` pushes on `main` to find a full-suite baseline during a shard-count change.
+MAX_FALLBACK_CANDIDATES = 5
 NEW_TEST_MIN_SECONDS = 1.0
 SLOWDOWN_FACTOR = 2.0
 SLOWDOWN_MIN_SECONDS = 1.0
@@ -102,12 +106,48 @@ def _read_durations_zip(content: bytes) -> Durations:
     return durations
 
 
+def _merge_artifacts(api: GhApi, repo: str, artifacts: Sequence[Mapping[str, Any]]) -> Durations:
+    durations: Durations = {}
+    for artifact in sorted(artifacts, key=lambda artifact: str(artifact['name'])):
+        durations.update(_read_durations_zip(api(f'repos/{repo}/actions/artifacts/{artifact["id"]}/zip')))
+    return durations
+
+
+def _contiguous_shard_count(artifacts: Sequence[Mapping[str, Any]], prefix: str) -> int:
+    """Return `k` when `artifacts` cover shards `1..k` contiguously for `prefix`, else `0`."""
+    numbers: set[int] = set()
+    for artifact in artifacts:
+        suffix = str(artifact['name']).removeprefix(prefix)
+        if not suffix.isdigit():
+            return 0
+        numbers.add(int(suffix))
+    return len(numbers) if numbers and numbers == set(range(1, len(numbers) + 1)) else 0
+
+
+def _list_run_artifacts(api: GhApi, repo: str, run_id: int) -> list[dict[str, Any]]:
+    """List every artifact of `run_id`, paginating past GitHub's 100-item page limit."""
+    artifacts: list[dict[str, Any]] = []
+    page = 1
+    while True:
+        query = f'?per_page=100&page={page}' if page > 1 else '?per_page=100'
+        data: dict[str, Any] = json.loads(api(f'repos/{repo}/actions/runs/{run_id}/artifacts{query}'))
+        batch: list[dict[str, Any]] = data.get('artifacts', [])
+        artifacts.extend(batch)
+        total_count = data.get('total_count')
+        if len(batch) < 100 or (isinstance(total_count, int) and len(artifacts) >= total_count):
+            return artifacts
+        page += 1
+
+
 def fetch(repo: str, prefix: str, shards: int, before: str, api: GhApi = gh_api) -> tuple[int, Durations] | None:
     """The merged durations of the newest `main` push run created before `before` that uploaded all `shards`.
 
     A run created before this one has either uploaded its artifacts or is still running; requiring all
     `shards` of them skips the latter, so a re-run (which keeps the run's creation time) picks the same
-    baseline.
+    baseline. When a shard count increases before `main` has uploaded the new count, falls back to the
+    newest completed successful `main` run with the largest total duration-artifact bytes across
+    contiguous `1..k` shards, so shard balancing keeps using a full measured baseline through the
+    transition rather than a narrower `harness_only` run without downloading rejected candidates' zips.
     """
     runs: dict[str, list[dict[str, Any]]] = json.loads(
         api(
@@ -116,34 +156,50 @@ def fetch(repo: str, prefix: str, shards: int, before: str, api: GhApi = gh_api)
         )
     )
     wanted = {f'{prefix}{shard}' for shard in range(1, shards + 1)}
+    # Keep recent completed successful contiguous runs in case no run has all `shards` yet, including
+    # multiple runs with the same shard count (e.g. a newer `harness_only` run and an older full run).
+    fallback_candidates: list[tuple[int, list[dict[str, Any]]]] = []
     for run in runs.get('workflow_runs', []):
-        data: dict[str, list[dict[str, Any]]] = json.loads(
-            api(f'repos/{repo}/actions/runs/{run["id"]}/artifacts?per_page=100')
-        )
         artifacts = [
             artifact
-            for artifact in data.get('artifacts', [])
+            for artifact in _list_run_artifacts(api, repo, run['id'])
             if artifact['name'].startswith(prefix) and not artifact.get('expired')
         ]
-        if not wanted <= {artifact['name'] for artifact in artifacts}:
-            continue  # still running, a shard failed before uploading, or tests were skipped
-        durations: Durations = {}
-        for artifact in sorted(artifacts, key=lambda artifact: artifact['name']):
-            durations.update(_read_durations_zip(api(f'repos/{repo}/actions/artifacts/{artifact["id"]}/zip')))
-        return run['id'], durations
+        if wanted <= {artifact['name'] for artifact in artifacts}:
+            return run['id'], _merge_artifacts(api, repo, artifacts)
+        if (
+            len(fallback_candidates) < MAX_FALLBACK_CANDIDATES
+            and run.get('status') == 'completed'
+            and run.get('conclusion') == 'success'
+            and _contiguous_shard_count(artifacts, prefix) > 0
+        ):
+            fallback_candidates.append((run['id'], artifacts))
+    if fallback_candidates:
+        # Pick the candidate with the largest total artifact bytes (a full run's duration zips are
+        # several times larger than a `harness_only` run's, even with the same shard count) so only
+        # the winning run's zips are downloaded and merged. Ties keep the newest run.
+        run_id, artifacts = max(
+            fallback_candidates,
+            key=lambda candidate: sum(int(artifact.get('size_in_bytes', 0)) for artifact in candidate[1]),
+        )
+        return run_id, _merge_artifacts(api, repo, artifacts)
     return None
 
 
-def find_test_modules(root: Path, exclude: Sequence[str]) -> list[str]:
-    """Every tracked `tests/**/test_*.py` module outside `exclude`, as a repo-relative POSIX path."""
+def find_test_modules(root: Path, exclude: Sequence[str], path: str = 'tests') -> list[str]:
+    """Every tracked `test_*.py` module under `path` and outside `exclude`, as a repo-relative POSIX path."""
     tracked = subprocess.run(
-        ['git', 'ls-files', '-z', 'tests'], cwd=root, check=True, capture_output=True, text=True
+        ['git', 'ls-files', '-z', path], cwd=root, check=True, capture_output=True, text=True
     ).stdout.split('\0')
-    excluded = tuple(path.rstrip('/') + '/' for path in exclude)
+    excluded_files = {item.rstrip('/') for item in exclude}
+    excluded_dirs = tuple(item.rstrip('/') + '/' for item in exclude)
     return sorted(
-        path
-        for path in tracked
-        if PurePosixPath(path).name.startswith('test_') and path.endswith('.py') and not path.startswith(excluded)
+        p
+        for p in tracked
+        if PurePosixPath(p).name.startswith('test_')
+        and p.endswith('.py')
+        and p not in excluded_files
+        and not p.startswith(excluded_dirs)
     )
 
 
@@ -178,6 +234,24 @@ def assign(weights: Mapping[str, float], shards: int) -> list[list[str]]:
         assigned[shard].append(path)
         heapq.heappush(totals, (total + weights[path], shard))
     return assigned
+
+
+def compact_ignored(kept: Sequence[str], ignored: Sequence[str], root_path: str = 'tests') -> list[str]:
+    """Collapse ignored modules under subdirectories with no kept modules into directory entries.
+
+    Skipping an entire unowned subdirectory stops pytest from walking its files and importing its
+    `conftest.py` during collection, while never pruning any ancestor of a kept module.
+    """
+    min_depth = len(PurePosixPath(root_path.rstrip('/')).parts) + 1
+    kept_dirs: set[PurePosixPath] = set()
+    for path in kept:
+        kept_dirs.update(PurePosixPath(path).parents)
+    compacted: set[str] = set()
+    for path in ignored:
+        ancestors = [d for d in reversed(PurePosixPath(path).parents) if len(d.parts) >= min_depth]
+        unowned = next((d for d in ancestors if d not in kept_dirs), None)
+        compacted.add(unowned.as_posix() if unowned is not None else path)
+    return sorted(compacted)
 
 
 @dataclass(frozen=True)
@@ -257,12 +331,21 @@ def main(argv: list[str] | None = None) -> int:
     fetch_parser.add_argument('--output', action='append', type=Path, required=True)
 
     select_parser = subparsers.add_parser(
-        'select', help="Print the `--ignore` options that leave pytest only this shard's test modules."
+        'select', help="Write the compacted ignore file read by pytest's `--shard-ignore-file` option."
     )
     select_parser.add_argument('--durations', type=Path, required=True)
     select_parser.add_argument('--shards', type=int, required=True)
     select_parser.add_argument('--shard', type=int, required=True, help='1-based.')
-    select_parser.add_argument('--exclude', action='append', default=[], help='A directory pytest ignores anyway.')
+    select_parser.add_argument(
+        '--exclude', action='append', default=[], help='A directory or module pytest ignores anyway.'
+    )
+    select_parser.add_argument('--path', default='tests', help='The directory whose test modules to split.')
+    select_parser.add_argument(
+        '--ignore-file',
+        type=Path,
+        required=True,
+        help='Write compacted ignored paths (one per line) to this file for pytest `--shard-ignore-file`.',
+    )
 
     report_parser = subparsers.add_parser('report', help='Summarize new slow tests and slowdowns against a baseline.')
     report_parser.add_argument('--baseline', type=Path, required=True)
@@ -301,16 +384,18 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == 'select':
         root = Path.cwd()
         durations = _load(args.durations)
-        weights = module_weights(find_test_modules(root, args.exclude), durations, root)
+        weights = module_weights(find_test_modules(root, args.exclude, args.path), durations, root)
         assigned = assign(weights, args.shards)
         unit = 's' if durations else ' bytes of source (no durations baseline)'
         for shard, paths in enumerate(assigned, start=1):
             marker = '*' if shard == args.shard else ' '
             total = sum(weights[path] for path in paths)
             print(f'{marker} shard {shard}: {len(paths)} modules, estimated {total:.0f}{unit}', file=sys.stderr)
-        for shard, paths in enumerate(assigned, start=1):
-            if shard != args.shard:
-                print('\n'.join(f'--ignore={path}' for path in paths))
+        shard_index: int = args.shard - 1
+        kept_paths = assigned[shard_index]
+        ignored_paths = [path for shard, paths in enumerate(assigned) if shard != shard_index for path in paths]
+        compacted = compact_ignored(kept_paths, ignored_paths, args.path)
+        args.ignore_file.write_text('\n'.join(compacted) + ('\n' if compacted else ''), encoding='utf-8')
         return 0
 
     baseline = _load(args.baseline)

@@ -4,8 +4,6 @@ Tell the model, on every model request, how much of the run's usage limits and t
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/report_remaining_budget/)
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](https://pydantic.dev/docs/ai/harness/#version-policy).
-
 ## Usage
 
 uv:
@@ -35,6 +33,23 @@ Without `spend_limits`, only the run's limits are reported. The run's figures co
 
 ## What the model sees
 
+```mermaid
+flowchart LR
+    accTitle: Report Remaining Budget: tell the model what is left before each request
+    accDescr: Before each model request, ReportRemainingBudget reads the run's UsageLimits and, when spend_limits is passed, the SpendLimits budgets, and adds a status listing what is left to the request the model receives. UsageLimits and SpendLimits still enforce the limits.
+    limits["run's UsageLimits"]
+    spend["SpendLimits budgets"]
+    rrb["ReportRemainingBudget()<br/>builds the status"]:::capability
+    req["model request with<br/>Budget remaining status"]
+    model["model"]:::external
+    limits --> rrb
+    spend -.->|"with spend_limits="| rrb
+    rrb --> req --> model
+    classDef capability stroke:#E520E9,stroke-width:2px
+    classDef external stroke:#0E9C86,stroke-width:2px
+    classDef blocked stroke:#E5533D,stroke-width:2px,stroke-dasharray:4 3
+```
+
 Each model request carries a status like this:
 
 ```text
@@ -59,7 +74,7 @@ The status is enqueued from `before_model_request` as a `RemainingBudgetPart`, a
 
 - Pass the same `SpendLimits` instance the agent carries. Its store is read on every model request, which is one extra read per request for a shared store such as Redis or Postgres.
 - [Warn Near Limits](../compaction/) adds an escalating warning once a threshold is crossed; the two compose.
-- Several `ReportRemainingBudget` on one agent each send their own status.
+- Two `ReportRemainingBudget` on one agent share the default `id` `'report_remaining_budget'` and combine into one status per request; a `spend_limits` only one of them passes is kept. A `ReportRemainingBudget` passed to a run replaces the agent's. To keep two apart, give one its own `id`.
 
 ## Telemetry
 

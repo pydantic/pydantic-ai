@@ -10,25 +10,29 @@ span attributes.
 from __future__ import annotations
 
 import warnings
-from dataclasses import KW_ONLY, dataclass, field, replace
+from copy import copy
+from dataclasses import KW_ONLY, dataclass, field
 from functools import partial
-from typing import Any, Literal
+from typing import Any, ClassVar
 
 from pydantic_ai._cache_health import (
     MIN_MISSED_RATIO,
     MIN_MISSED_TOKENS,
     CacheCollapse,
     CacheHealthDetector,
-    CollapseReason,
     ConversationCacheMarkStore,
 )
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities import AbstractCapability, CapabilityState
 from pydantic_ai.messages import ModelResponse
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.tools import AgentDepsT, RunContext
-from pydantic_ai_harness._warn import HarnessDeprecationWarning, warn_argument_ignored
+from pydantic_ai_harness.warn_on_cache_busts._events import (
+    AlertingCollapseReason,
+    CacheBustDetectedEvent,
+    CacheNotEnabledEvent,
+)
 
-_WARN_ON: frozenset[CollapseReason] = frozenset({'unexpected', 'unknown'})
+_WARN_ON: frozenset[AlertingCollapseReason] = frozenset({'unexpected', 'unknown'})
 """The collapses the provider's retention window doesn't explain (see `CacheBustWarning.reason`)."""
 
 _SILENCE_HINT = (
@@ -43,7 +47,8 @@ _SILENCE_HINT = (
 class _RunState:
     """Per-run observation state: this run's step counter over its conversation's detector."""
 
-    detector: CacheHealthDetector
+    detector: CacheHealthDetector | None = None
+    """Bound to the run's conversation on its first response."""
     step: int = 0
 
 
@@ -83,7 +88,7 @@ class CacheBustWarning(UserWarning):
     `@pytest.mark.filterwarnings('ignore::pydantic_ai_harness.warn_on_cache_busts.CacheBustWarning')`.
     """
 
-    reason: Literal['unexpected', 'unknown']
+    reason: AlertingCollapseReason
     """How the collapse was classified: `'unexpected'` when it happened within the provider's cache
     retention window, `'unknown'` when the provider publishes no retention window.
 
@@ -102,7 +107,7 @@ class CacheBustWarning(UserWarning):
         self,
         message: str,
         *,
-        reason: Literal['unexpected', 'unknown'],
+        reason: AlertingCollapseReason,
         established_tokens: int,
         cache_read_tokens: int,
         missed_tokens: int,
@@ -184,29 +189,10 @@ class WarnOnCacheBusts(AbstractCapability[AgentDepsT]):
     so it never fires spuriously in tests that don't exercise caching. Separately, when a model that needs
     prompt caching configured on the request has none configured, a request long enough to cache emits a
     `CacheNotEnabledWarning`, once per conversation and model.
-    Silencing and dev/CI escalation both go through the stdlib `warnings` filters -- see `CacheBustWarning`.
-    """
-
-    # The deprecated arguments keep their original positions, so positional calls keep their meaning.
-    collapse_ratio: float | None = None
-    """Deprecated: use `min_missed_ratio=1 - collapse_ratio`.
-
-    Warned when a request read back less than this fraction of the established prefix. It is
-    still honored, converted to the equivalent `min_missed_ratio`.
-    """
-
-    min_prefix_tokens: int | None = None
-    """Deprecated: use `min_missed_tokens`, which also implies an established prefix at least that large.
-
-    Only judges collapse once the established prefix reaches this many tokens. It is still honored.
-    """
-
-    cache_ttl_seconds: float | None = None
-    """Deprecated and ignored: the cache retention window now comes from the model.
-
-    It is the retention the request's settings ask for, else the provider's documented
-    `ModelProfile.default_cache_retention`, extended by any `CachePoint` TTLs. A collapse after
-    that window elapsed is classified as a cache expiry and doesn't warn.
+    Every alerting collapse also emits a `CacheBustDetectedEvent`, and every not-enabled case also emits a
+    `CacheNotEnabledEvent`, into the run's event stream; pass `warn=False` to rely on those events without
+    emitting Python warnings. Silencing and dev/CI escalation of Python warnings both go through the stdlib
+    `warnings` filters -- see `CacheBustWarning`.
     """
 
     _: KW_ONLY
@@ -226,50 +212,28 @@ class WarnOnCacheBusts(AbstractCapability[AgentDepsT]):
     this is the rule Claude Code uses for a prompt-cache miss.
     """
 
+    warn: bool = True
+    """Emit Python `CacheBustWarning` and `CacheNotEnabledWarning` warnings via `warnings.warn`.
+
+    Set `False` in host applications (such as terminal UIs) that surface these signals through
+    `CacheBustDetectedEvent` and `CacheNotEnabledEvent` rather than Python warnings; setting `False`
+    only suppresses `warnings.warn` and still emits both events into the run's event stream.
+    """
+
     _store: ConversationCacheMarkStore = field(
         init=False, default_factory=ConversationCacheMarkStore, compare=False, repr=False
     )
-    _min_prefix_tokens: int = field(init=False, default=0, compare=False, repr=False)
-    # Private marks, in case a hook runs on this instance rather than on the copy `for_run` binds.
-    _state: _RunState = field(init=False, compare=False, repr=False)
+
+    # Only `after_model_request` reads and changes it, in the run's own code, which a durable engine replays, so the
+    # default `tool_access='refuse'` keeps it out of every durable unit's payload. The detector it holds isn't
+    # serializable anyway: it shares the instance's conversation marks.
+    _run_state: ClassVar[CapabilityState[_RunState]] = CapabilityState(_RunState)
 
     def __post_init__(self) -> None:
-        if self.collapse_ratio is not None:
-            if self.min_missed_ratio != MIN_MISSED_RATIO:
-                raise TypeError('Pass `min_missed_ratio` only: `collapse_ratio` is its deprecated inverse.')
-            if not 0.0 < self.collapse_ratio <= 1.0:
-                raise ValueError('collapse_ratio must be greater than 0.0 and at most 1.0')
-            warnings.warn(
-                '`WarnOnCacheBusts(collapse_ratio=...)` is deprecated: pass '
-                f'`min_missed_ratio={1 - self.collapse_ratio:g}` (`1 - collapse_ratio`) instead.',
-                category=HarnessDeprecationWarning,
-                stacklevel=3,
-            )
-            self.min_missed_ratio = 1 - self.collapse_ratio
-        if self.min_prefix_tokens is not None:
-            if self.min_prefix_tokens < 0:
-                raise ValueError('min_prefix_tokens must be non-negative')
-            warnings.warn(
-                '`WarnOnCacheBusts(min_prefix_tokens=...)` is deprecated: a warning now also needs the request to '
-                'miss at least `min_missed_tokens` of the established prefix, which implies a prefix at least that '
-                'large. Pass `min_missed_tokens` instead.',
-                category=HarnessDeprecationWarning,
-                stacklevel=3,
-            )
-            self._min_prefix_tokens = self.min_prefix_tokens
         if not 0.0 <= self.min_missed_ratio < 1.0:
             raise ValueError('min_missed_ratio must be at least 0.0 and less than 1.0')
         if self.min_missed_tokens < 0:
             raise ValueError('min_missed_tokens must be non-negative')
-        if self.cache_ttl_seconds is not None:
-            warn_argument_ignored(
-                'WarnOnCacheBusts',
-                'cache_ttl_seconds',
-                "the cache retention window now comes from the model's settings and profile "
-                '(`Model.resolve_cache_retention()`, else `ModelProfile.default_cache_retention`), '
-                'extended by any `CachePoint` TTLs. Remove the argument.',
-            )
-        self._state = _RunState(self._detector(conversation_id=None, run_id=None))
 
     def _detector(self, *, conversation_id: str | None, run_id: str | None) -> CacheHealthDetector:
         return CacheHealthDetector(
@@ -279,11 +243,14 @@ class WarnOnCacheBusts(AbstractCapability[AgentDepsT]):
             alert_on=_WARN_ON,
             min_missed_ratio=self.min_missed_ratio,
             min_missed_tokens=self.min_missed_tokens,
-            min_prefix_tokens=self._min_prefix_tokens,
         )
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> AbstractCapability[AgentDepsT]:
-        """Bind this run to its conversation's marks.
+        """Return a copy, so each registration of one instance counts its requests on its own.
+
+        The step counter and the run's binding to its conversation's marks are per-run capability
+        state, which is kept per instance: without a copy for each registration, two registrations
+        of one instance would share them. A shallow copy, so the copies share the marks.
 
         The marks live on the instance the agent was built with, so every run of a conversation
         that goes through it -- in this process -- shares them. A run without a conversation id
@@ -291,13 +258,7 @@ class WarnOnCacheBusts(AbstractCapability[AgentDepsT]):
         idle for longer than any provider keeps a cache, or when more than 4,096 conversations
         have been active more recently.
         """
-        # The deprecated arguments already warned, and were converted, when this instance was built;
-        # the copy mustn't warn again.
-        run = replace(self, collapse_ratio=None, min_prefix_tokens=None, cache_ttl_seconds=None)
-        run._store = self._store
-        run._min_prefix_tokens = self._min_prefix_tokens
-        run._state = _RunState(run._detector(conversation_id=ctx.conversation_id, run_id=ctx.run_id))
-        return run
+        return copy(self)
 
     async def after_model_request(
         self,
@@ -307,14 +268,48 @@ class WarnOnCacheBusts(AbstractCapability[AgentDepsT]):
         response: ModelResponse,
     ) -> ModelResponse:
         """Judge this response's cache read against the established prefix for its model, then update it."""
-        state = self._state
+        state = self._run_state(ctx)
+        if (detector := state.detector) is None:
+            detector = state.detector = self._detector(conversation_id=ctx.conversation_id, run_id=ctx.run_id)
         state.step += 1
-        health = state.detector.observe(request_context, response)
+        health = detector.observe(request_context, response)
         if health is not None and health.not_enabled:
-            warnings.warn(_not_enabled_warning(response, step=state.step), stacklevel=2)
+            await ctx.emit(_not_enabled_event(response, step=state.step))
+            if self.warn:
+                warnings.warn(_not_enabled_warning(response, step=state.step), stacklevel=2)
         elif health is not None and (collapse := health.collapse) is not None and collapse.alert:
-            warnings.warn(_bust_warning(collapse, step=state.step, run_id=state.detector.run_id), stacklevel=2)
+            await ctx.emit(_bust_event(collapse, response, step=state.step, run_id=detector.run_id))
+            if self.warn:
+                warnings.warn(_bust_warning(collapse, step=state.step, run_id=detector.run_id), stacklevel=2)
         return response
+
+
+def _not_enabled_event(response: ModelResponse, *, step: int) -> CacheNotEnabledEvent:
+    return CacheNotEnabledEvent(
+        step=step,
+        input_tokens=response.usage.input_tokens,
+        provider_name=response.provider_name,
+        model_name=response.model_name,
+    )
+
+
+def _bust_event(
+    collapse: CacheCollapse, response: ModelResponse, *, step: int, run_id: str | None
+) -> CacheBustDetectedEvent:
+    reason = collapse.reason
+    assert reason == 'unexpected' or reason == 'unknown'
+    return CacheBustDetectedEvent(
+        step=step,
+        reason=reason,
+        established_tokens=collapse.previous.established_tokens,
+        cache_read_tokens=collapse.cache_read_tokens,
+        missed_tokens=collapse.missed_tokens,
+        earlier_run=collapse.previous.run_id != run_id,
+        idle_seconds=collapse.idle.total_seconds(),
+        retention_seconds=collapse.retention.total_seconds() if collapse.retention is not None else None,
+        provider_name=response.provider_name,
+        model_name=response.model_name,
+    )
 
 
 def _not_enabled_warning(response: ModelResponse, *, step: int) -> CacheNotEnabledWarning:

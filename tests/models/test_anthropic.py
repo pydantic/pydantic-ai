@@ -1,15 +1,16 @@
 from __future__ import annotations as _annotations
 
+import base64
 import json
 import os
 import re
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from enum import Enum
-from functools import cached_property
 from pathlib import Path
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Any, Literal, TypeVar, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -65,6 +66,7 @@ from pydantic_ai import (
     UserContent,
     UserPromptPart,
     WebCitationSource,
+    capture_run_messages,
 )
 from pydantic_ai._agent_graph import ModelRequestNode
 from pydantic_ai._framing import lookalike_note_announcement
@@ -79,7 +81,7 @@ from pydantic_ai.capabilities import (
     ToolSearch,
 )
 from pydantic_ai.capabilities.instrumentation import Instrumentation
-from pydantic_ai.exceptions import ContentFilterError, UnexpectedModelBehavior, UserError
+from pydantic_ai.exceptions import ContentFilterError, IncompleteToolCall, UnexpectedModelBehavior, UserError
 from pydantic_ai.messages import (
     CompactionPart,
     InstructionPart,
@@ -122,7 +124,6 @@ from ..conftest import (
     iter_message_parts,
     legacy_retry_prompt_part,
     message,
-    raise_if_exception,
     try_import,
 )
 from ..parts_from_messages import part_types_from_messages
@@ -132,8 +133,9 @@ from .conftest import (
     content_blocks,
     json_objects,
     message_shape,
+    mock_downloads,
 )
-from .mock_async_stream import MockAsyncStream
+from .mock_anthropic import MockAnthropic, completion_message, get_mock_chat_completion_kwargs
 
 with try_import() as otel_sdk_imports_successful:
     from opentelemetry.sdk.trace import TracerProvider
@@ -143,20 +145,19 @@ with try_import() as otel_sdk_imports_successful:
 with try_import() as imports_successful:
     from anthropic import (
         DEFAULT_TIMEOUT,
-        NOT_GIVEN,
         APIConnectionError,
         APIStatusError,
         AsyncAnthropic,
         AsyncAnthropicBedrock,
         AsyncAnthropicBedrockMantle,
         AsyncAnthropicFoundry,
+        AsyncAnthropicGoogleCloud,
         AsyncAnthropicVertex,
         AsyncStream,
         omit as OMIT,
     )
     from anthropic._models import construct_type
     from anthropic.lib.tools import BetaAbstractMemoryTool
-    from anthropic.resources.beta import AsyncBeta
     from anthropic.types.beta import (
         BetaAdvisorMessageIterationUsage,
         BetaAdvisorRedactedResultBlock,
@@ -189,7 +190,6 @@ with try_import() as imports_successful:
         BetaMessageDeltaUsage,
         BetaMessageIterationUsage,
         BetaMessageParam,
-        BetaMessageTokensCount,
         BetaOutputTokensDetails,
         BetaPlainTextSource,
         BetaRawContentBlockDeltaEvent,
@@ -230,11 +230,7 @@ with try_import() as imports_successful:
     from pydantic_ai.providers.anthropic import AnthropicProvider
     from pydantic_ai.providers.openai import OpenAIProvider
 
-    MockAnthropicMessage = BetaMessage | Exception
-    MockRawMessageStreamEvent = BetaRawMessageStreamEvent | Exception
-    # One call's worth of a multi-call stream mock: the events it yields, or the error
-    # `create()` raises instead of returning a stream at all.
-    MockRawMessageStream = Sequence[MockRawMessageStreamEvent] | Exception
+    from .mock_anthropic import MockRawMessageStreamEvent
 
 if not imports_successful():  # pragma: lax no cover
     AsyncAnthropicBedrock = AsyncAnthropicBedrockMantle = AsyncAnthropicVertex = AsyncAnthropicFoundry = None
@@ -785,86 +781,6 @@ async def test_anthropic_read_error_is_raised_when_not_cancelled():
         async for _event in response:
             pass
     assert isinstance(exc_info.value.__cause__, httpx2.ReadError)
-
-
-@dataclass
-class MockAnthropic:
-    messages_: MockAnthropicMessage | Sequence[MockAnthropicMessage] | None = None
-    stream: Sequence[MockRawMessageStreamEvent] | Sequence[MockRawMessageStream] | None = None
-    index = 0
-    chat_completion_kwargs: list[dict[str, Any]] = field(default_factory=list[dict[str, Any]])
-    base_url: str = 'https://api.anthropic.com'
-    default_headers: dict[str, str] = field(default_factory=dict[str, str])
-
-    @property
-    def timeout(self) -> Any:
-        return DEFAULT_TIMEOUT
-
-    @cached_property
-    def beta(self) -> AsyncBeta:
-        return cast(AsyncBeta, self)
-
-    @cached_property
-    def messages(self) -> Any:
-        return type('Messages', (), {'create': self.messages_create, 'count_tokens': self.messages_count_tokens})
-
-    @classmethod
-    def create_mock(cls, messages_: MockAnthropicMessage | Sequence[MockAnthropicMessage]) -> AsyncAnthropic:
-        return cast(AsyncAnthropic, cls(messages_=messages_))
-
-    @classmethod
-    def create_stream_mock(
-        cls, stream: Sequence[MockRawMessageStreamEvent] | Sequence[MockRawMessageStream]
-    ) -> AsyncAnthropic:
-        return cast(AsyncAnthropic, cls(stream=stream))
-
-    async def messages_create(
-        self, *_args: Any, stream: bool = False, **kwargs: Any
-    ) -> BetaMessage | MockAsyncStream[MockRawMessageStreamEvent]:
-        self.chat_completion_kwargs.append({k: v for k, v in kwargs.items() if v is not NOT_GIVEN})
-
-        if stream:
-            assert self.stream is not None, 'you can only use `stream=True` if `stream` is provided'
-            if isinstance(self.stream[0], Sequence | Exception):
-                queued = self.stream[self.index]
-                self.index += 1
-                # The real SDK raises a request error out of `create()` itself, before any event is
-                # iterated, so a queued exception has to surface here rather than from the stream.
-                raise_if_exception(queued)
-                return MockAsyncStream(iter(cast(list[MockRawMessageStreamEvent], queued)))
-            response = MockAsyncStream(iter(cast(list[MockRawMessageStreamEvent], self.stream)))
-            self.index += 1
-            return response
-
-        assert self.messages_ is not None, '`messages` must be provided'
-        queued = self.messages_[self.index] if isinstance(self.messages_, Sequence) else self.messages_
-        # Advance before raising, so a queued exception is consumed like any other queued response
-        # and a retried request gets the next entry rather than the same failure again.
-        self.index += 1
-        raise_if_exception(queued)
-        return cast(BetaMessage, queued)
-
-    async def messages_count_tokens(self, *_args: Any, **kwargs: Any) -> BetaMessageTokensCount:
-        # check if we are configured to raise an exception
-        if self.messages_ is not None:
-            raise_if_exception(self.messages_ if not isinstance(self.messages_, Sequence) else self.messages_[0])
-
-        # record the kwargs used
-        self.chat_completion_kwargs.append({k: v for k, v in kwargs.items() if v is not NOT_GIVEN})
-
-        return BetaMessageTokensCount(input_tokens=10)
-
-
-def completion_message(content: list[BetaContentBlock], usage: BetaUsage) -> BetaMessage:
-    return BetaMessage(
-        id='123',
-        content=content,
-        model='claude-3-5-haiku-123',
-        role='assistant',
-        stop_reason='end_turn',
-        type='message',
-        usage=usage,
-    )
 
 
 async def test_sync_request_text_response(allow_model_requests: None):
@@ -2355,6 +2271,214 @@ async def test_anthropic_sampling_settings_reach_the_wire(
     )
 
 
+async def test_anthropic_thinking_drops_the_sampling_settings_it_rejects(
+    allow_model_requests: None, anthropic_model: AnthropicModelFactory, request_capture: RequestCapture
+):
+    """With thinking, Claude rejects `temperature` other than `1`, `top_p` below `0.95` and any `top_k` with a 400.
+
+    They're dropped silently instead, as tuning knobs are, so settings chosen for another model don't fail the request.
+    """
+    agent = Agent(anthropic_model('claude-haiku-4-5', capture=True))
+
+    result = await agent.run(
+        'What is 2+2? Answer with the number only.',
+        model_settings=ModelSettings(thinking=True, temperature=0.5, top_p=0.9, top_k=40),
+    )
+
+    assert result.output.strip() == snapshot('4')
+    body = request_capture.body('/v1/messages')
+    assert {key: value for key, value in body.items() if key in ('temperature', 'top_p', 'top_k', 'thinking')} == (
+        snapshot({'thinking': {'type': 'enabled', 'budget_tokens': 10000, 'display': 'summarized'}})
+    )
+
+
+@pytest.mark.parametrize(
+    'model_settings', [pytest.param({'temperature': 1}, id='temperature'), pytest.param({'top_p': 0.97}, id='top_p')]
+)
+async def test_anthropic_thinking_keeps_the_sampling_settings_it_accepts(
+    allow_model_requests: None,
+    anthropic_model: AnthropicModelFactory,
+    request_capture: RequestCapture,
+    model_settings: ModelSettings,
+):
+    """With thinking, `temperature=1` and `top_p` from `0.95` are accepted, so they're still sent.
+
+    One at a time, since Claude Sonnet 4.6 takes only one of them either way.
+    """
+    agent = Agent(anthropic_model('claude-sonnet-4-6', capture=True))
+
+    await agent.run('What is 2+2? Answer with the number only.', model_settings={**model_settings, 'thinking': True})
+
+    body = request_capture.body('/v1/messages')
+    assert {key: value for key, value in body.items() if key in ('temperature', 'top_p', 'top_k')} == model_settings
+
+
+async def test_anthropic_thinking_keeps_top_p_when_it_drops_temperature(
+    allow_model_requests: None, anthropic_model: AnthropicModelFactory, request_capture: RequestCapture
+):
+    """With thinking, a `temperature` other than `1` is dropped, so an accepted `top_p` no longer conflicts and is kept.
+
+    Claude Haiku 4.5 takes `temperature` or `top_p`, not both, but only `top_p` is left to send here.
+    """
+    agent = Agent(anthropic_model('claude-haiku-4-5', capture=True))
+
+    await agent.run(
+        'What is 2+2? Answer with the number only.',
+        model_settings=ModelSettings(thinking=True, temperature=0.5, top_p=0.97),
+    )
+
+    body = request_capture.body('/v1/messages')
+    assert {key: value for key, value in body.items() if key in ('temperature', 'top_p')} == snapshot({'top_p': 0.97})
+
+
+async def test_anthropic_drops_top_p_set_together_with_temperature(
+    allow_model_requests: None, anthropic_model: AnthropicModelFactory, request_capture: RequestCapture
+):
+    """Claude Haiku 4.5 takes `temperature` or `top_p`, not both, so `top_p` is dropped silently."""
+    agent = Agent(anthropic_model('claude-haiku-4-5', capture=True))
+
+    await agent.run(
+        'What is 2+2? Answer with the number only.', model_settings=ModelSettings(temperature=0.5, top_p=0.9)
+    )
+
+    body = request_capture.body('/v1/messages')
+    assert {key: value for key, value in body.items() if key in ('temperature', 'top_p')} == snapshot(
+        {'temperature': 0.5}
+    )
+
+
+async def test_anthropic_thinking_keeps_sampling_settings_without_the_restriction(allow_model_requests: None):
+    """A model without `anthropic_restricts_sampling_with_thinking`, like a non-Claude model behind an
+    Anthropic-compatible endpoint, gets its sampling settings with thinking too.
+
+    A mock, since this only checks that the drop follows the profile flag, which the request shows.
+    """
+    mock_client = MockAnthropic.create_mock(
+        completion_message([BetaTextBlock(text='4', type='text')], BetaUsage(input_tokens=5, output_tokens=1))
+    )
+    model = AnthropicModel(
+        'claude-opus-4-1',
+        provider=AnthropicProvider(anthropic_client=mock_client),
+        profile=AnthropicModelProfile(anthropic_restricts_sampling_with_thinking=False),
+    )
+
+    await Agent(model).run(
+        'What is 2+2?', model_settings=ModelSettings(thinking=True, temperature=0.5, top_p=0.9, top_k=40)
+    )
+
+    kwargs = get_mock_chat_completion_kwargs(mock_client)[0]
+    assert kwargs['thinking'] == {'type': 'enabled', 'budget_tokens': 10000, 'display': 'summarized'}
+    assert kwargs['extra_body'] == {'temperature': 0.5, 'top_p': 0.9, 'top_k': 40}
+
+
+async def test_anthropic_keeps_top_p_set_together_with_temperature_where_accepted(allow_model_requests: None):
+    """Models without `anthropic_disallows_temperature_with_top_p`, like Claude Opus 4.1, get both.
+
+    A mock, since this only checks that the drop is limited to the flagged models, which the request shows.
+    """
+    mock_client = MockAnthropic.create_mock(
+        completion_message([BetaTextBlock(text='4', type='text')], BetaUsage(input_tokens=5, output_tokens=1))
+    )
+    agent = Agent(AnthropicModel('claude-opus-4-1', provider=AnthropicProvider(anthropic_client=mock_client)))
+
+    await agent.run('What is 2+2?', model_settings=ModelSettings(temperature=0.5, top_p=0.9))
+
+    assert get_mock_chat_completion_kwargs(mock_client)[0]['extra_body'] == {'temperature': 0.5, 'top_p': 0.9}
+
+
+@pytest.mark.parametrize(
+    'thinking',
+    [
+        pytest.param({'type': 'enabled', 'budget_tokens': 2048}, id='enabled'),
+        pytest.param({'type': 'adaptive'}, id='adaptive'),
+    ],
+)
+async def test_anthropic_extra_body_thinking_drops_the_sampling_settings_it_rejects(
+    allow_model_requests: None, thinking: dict[str, object]
+):
+    """Thinking turned on through `extra_body` drops the sampling settings Claude rejects with it, as `thinking=True` does.
+
+    The SDK merges `extra_body` into the request body, so its `thinking` turns thinking on all the same.
+    A mock, since this only checks which settings the drop keeps, which the SDK call shows.
+    """
+    mock_client = MockAnthropic.create_mock(
+        completion_message([BetaTextBlock(text='4', type='text')], BetaUsage(input_tokens=5, output_tokens=1))
+    )
+    agent = Agent(AnthropicModel('claude-sonnet-4-6', provider=AnthropicProvider(anthropic_client=mock_client)))
+
+    await agent.run(
+        'What is 2+2?',
+        model_settings=ModelSettings(temperature=0.5, top_p=0.9, top_k=40, extra_body={'thinking': thinking}),
+    )
+
+    kwargs = get_mock_chat_completion_kwargs(mock_client)[0]
+    assert not {'temperature', 'top_p', 'top_k'} & kwargs.keys()
+    assert kwargs['extra_body'] == {'thinking': thinking}
+
+
+async def test_anthropic_extra_body_thinking_disabled_keeps_the_sampling_settings(allow_model_requests: None):
+    """Thinking disabled through `extra_body` wins over `thinking=True` on the wire, so nothing is dropped for it.
+
+    A mock, since the claim is which of two disagreeing thinking settings the drop follows, and the API accepts
+    the request with or without `temperature` here, so a recording can't tell the two apart.
+    """
+    mock_client = MockAnthropic.create_mock(
+        completion_message([BetaTextBlock(text='4', type='text')], BetaUsage(input_tokens=5, output_tokens=1))
+    )
+    agent = Agent(AnthropicModel('claude-sonnet-4-6', provider=AnthropicProvider(anthropic_client=mock_client)))
+
+    await agent.run(
+        'What is 2+2?',
+        model_settings=ModelSettings(thinking=True, temperature=0.5, extra_body={'thinking': {'type': 'disabled'}}),
+    )
+
+    assert get_mock_chat_completion_kwargs(mock_client)[0]['extra_body'] == {
+        'temperature': 0.5,
+        'thinking': {'type': 'disabled'},
+    }
+
+
+async def test_anthropic_thinking_drops_the_extra_body_sampling_settings_it_rejects(allow_model_requests: None):
+    """With thinking, a `temperature` set in `extra_body` is dropped from it, as a top-level one is.
+
+    A mock, since this only checks which settings the drop keeps, which the SDK call shows.
+    """
+    mock_client = MockAnthropic.create_mock(
+        completion_message([BetaTextBlock(text='4', type='text')], BetaUsage(input_tokens=5, output_tokens=1))
+    )
+    agent = Agent(AnthropicModel('claude-sonnet-4-6', provider=AnthropicProvider(anthropic_client=mock_client)))
+
+    await agent.run('What is 2+2?', model_settings=ModelSettings(thinking=True, extra_body={'temperature': 0.5}))
+
+    assert 'temperature' not in get_mock_chat_completion_kwargs(mock_client)[0]['extra_body']
+
+
+@pytest.mark.parametrize(
+    'extra_body',
+    [
+        pytest.param({'top_p': 0.9}, id='dict'),
+        pytest.param(MappingProxyType({'top_p': 0.9}), id='mapping'),
+    ],
+)
+async def test_anthropic_drops_extra_body_top_p_set_together_with_temperature(
+    allow_model_requests: None, extra_body: Mapping[str, object]
+):
+    """Claude Haiku 4.5 takes `temperature` or `top_p`, not both, so `top_p` is dropped from `extra_body` too.
+
+    A mock, since this only checks which settings the drop keeps, which the SDK call shows.
+    """
+    mock_client = MockAnthropic.create_mock(
+        completion_message([BetaTextBlock(text='4', type='text')], BetaUsage(input_tokens=5, output_tokens=1))
+    )
+    agent = Agent(AnthropicModel('claude-haiku-4-5', provider=AnthropicProvider(anthropic_client=mock_client)))
+
+    await agent.run('What is 2+2?', model_settings=ModelSettings(temperature=0.5, extra_body=extra_body))
+
+    kwargs = get_mock_chat_completion_kwargs(mock_client)[0]
+    assert 'top_p' not in kwargs
+    assert kwargs['extra_body'] == {'temperature': 0.5}
+
+
 async def test_anthropic_betas_setting(allow_model_requests: None):
     """Verify anthropic_betas setting adds betas to the API request."""
     c = completion_message(
@@ -3498,9 +3622,7 @@ async def test_request_structured_response(allow_model_requests: None):
             ModelResponse(
                 parts=[
                     ToolCallPart(
-                        tool_name='final_result',
-                        args={'response': [1, 2, 3]},
-                        tool_call_id='123',
+                        tool_name='final_result', args={'response': [1, 2, 3]}, tool_call_id='123', tool_kind='output'
                     )
                 ],
                 usage=RequestUsage(
@@ -3526,6 +3648,7 @@ async def test_request_structured_response(allow_model_requests: None):
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id='123',
+                        tool_kind='output',
                         timestamp=IsNow(tz=UTC),
                     )
                 ],
@@ -3710,13 +3833,6 @@ async def test_tool_failed_maps_to_anthropic_error_tool_result(allow_model_reque
             'is_error': True,
         }
     )
-
-
-def get_mock_chat_completion_kwargs(async_anthropic: AsyncAnthropic) -> list[dict[str, Any]]:
-    if isinstance(async_anthropic, MockAnthropic):
-        return async_anthropic.chat_completion_kwargs
-    else:  # pragma: no cover
-        raise RuntimeError('Not a MockOpenAI instance')
 
 
 @pytest.mark.parametrize('parallel_tool_calls', [True, False])
@@ -3934,6 +4050,96 @@ async def test_anthropic_speed_omitted_on_non_direct_clients(allow_model_request
     call_kwargs = mock_client.beta.messages.create.call_args.kwargs
     assert call_kwargs['speed'] is OMIT
     assert 'fast-mode-2026-02-01' not in call_kwargs['betas']
+
+
+def _speed_transport(captured: list[tuple[dict[str, Any], dict[str, str]]]) -> httpx2.MockTransport:
+    """A transport that records each request's JSON body and headers and answers with one text reply."""
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        captured.append((json.loads(request.content), dict(request.headers)))
+        return httpx2.Response(
+            200,
+            json={
+                'id': 'msg_1',
+                'type': 'message',
+                'role': 'assistant',
+                'model': 'claude-opus-5-6',
+                'content': [{'type': 'text', 'text': 'hi'}],
+                'stop_reason': 'end_turn',
+                'stop_sequence': None,
+                'usage': {
+                    'input_tokens': 5,
+                    'output_tokens': 10,
+                    'cache_creation_input_tokens': 0,
+                    'cache_read_input_tokens': 0,
+                },
+            },
+        )
+
+    return httpx2.MockTransport(handler)
+
+
+async def test_anthropic_opus_5_6_speed_fast_omitted_on_plain_client(allow_model_requests: None) -> None:
+    """Opus 5.6 rejects `speed: 'fast'` on the Claude API itself, so a plain `AsyncAnthropic` client omits it and warns."""
+    captured: list[tuple[dict[str, Any], dict[str, str]]] = []
+    client = AsyncAnthropic(
+        api_key='test',
+        base_url='http://localhost',
+        max_retries=0,
+        http_client=httpx2.AsyncClient(transport=_speed_transport(captured)),
+    )
+    m = AnthropicModel('claude-opus-5-6', provider=AnthropicProvider(anthropic_client=client))
+    # An explicit `max_tokens` keeps this a plain request rather than one streamed behind the scenes.
+    settings = AnthropicModelSettings(anthropic_speed='fast', max_tokens=1024)
+    agent = Agent(m, model_settings=settings)
+
+    with pytest.warns(UserWarning, match='anthropic_speed=.fast. is not supported'):
+        await agent.run('hello')
+
+    body, headers = captured[0]
+    assert body.get('speed') is None
+    assert 'fast-mode-2026-02-01' not in headers.get('anthropic-beta', '')
+
+
+async def test_anthropic_opus_5_6_speed_fast_sent_on_google_cloud_client(allow_model_requests: None) -> None:
+    """Anthropic documents fast mode for Opus 5.6 on Claude Models on Google Cloud first, so that client still sends it.
+
+    The Google Cloud client builds its own transport, so the request is captured at `messages.create`
+    instead of on the wire.
+    """
+    c = completion_message([BetaTextBlock(text='hi', type='text')], BetaUsage(input_tokens=5, output_tokens=10))
+    client = AsyncAnthropicGoogleCloud(
+        project='test-project', location='us-east5', workspace_id='ws-test', skip_auth=True
+    )
+    client.beta.messages.create = AsyncMock(return_value=c)
+
+    m = AnthropicModel('claude-opus-5-6', provider=AnthropicProvider(anthropic_client=client))
+    settings = AnthropicModelSettings(anthropic_speed='fast', max_tokens=1024)
+    agent = Agent(m, model_settings=settings)
+    await agent.run('hello')
+
+    call_kwargs = client.beta.messages.create.call_args.kwargs
+    assert call_kwargs['speed'] == 'fast'
+    assert 'fast-mode-2026-02-01' in call_kwargs['betas']
+
+
+async def test_anthropic_opus_5_5_speed_fast_sent_on_plain_client(allow_model_requests: None) -> None:
+    """Opus 5.5 still accepts `speed: 'fast'` on the plain `AsyncAnthropic` client."""
+    captured: list[tuple[dict[str, Any], dict[str, str]]] = []
+    client = AsyncAnthropic(
+        api_key='test',
+        base_url='http://localhost',
+        max_retries=0,
+        http_client=httpx2.AsyncClient(transport=_speed_transport(captured)),
+    )
+    m = AnthropicModel('claude-opus-5-5', provider=AnthropicProvider(anthropic_client=client))
+    settings = AnthropicModelSettings(anthropic_speed='fast', max_tokens=1024)
+    agent = Agent(m, model_settings=settings)
+    await agent.run('hello')
+
+    body, headers = captured[0]
+    assert body['speed'] == 'fast'
+    assert 'fast-mode-2026-02-01' in headers.get('anthropic-beta', '')
 
 
 async def test_stream_structured(allow_model_requests: None):
@@ -4183,15 +4389,15 @@ async def test_image_url_input_invalid_mime_type(allow_model_requests: None, ant
 
 
 async def test_image_url_force_download() -> None:
-    """Test that force_download=True calls download_item for ImageUrl."""
+    """Test that force_download=True calls _download_item for ImageUrl."""
     from unittest.mock import AsyncMock, patch
 
     m = AnthropicModel('claude-sonnet-4-5', provider=AnthropicProvider(api_key='test-key'))
 
-    with patch('pydantic_ai.models.anthropic.download_item', new_callable=AsyncMock) as mock_download:
+    with patch('pydantic_ai.models.anthropic._download_item', new_callable=AsyncMock) as mock_download:
         mock_download.return_value = {
             'data': b'\x89PNG\r\n\x1a\n fake image data',
-            'content_type': 'image/png',
+            'data_type': 'image/png',
         }
 
         messages = [
@@ -4217,13 +4423,159 @@ async def test_image_url_force_download() -> None:
         assert mock_download.call_args[0][0].url == 'https://example.com/image.png'
 
 
+PNG_BYTES = b'\x89PNG\r\n\x1a\n'
+JPEG_BYTES = b'\xff\xd8\xff\xe0'
+WEBP_BYTES = b'RIFF\x00\x00\x00\x00WEBP'
+GIF_BYTES = b'GIF89a'
+GIF87A_BYTES = b'GIF87a'
+UNRECOGNIZED_BYTES = b'opaque'
+
+
+@pytest.mark.vcr(ignore_hosts=['93.184.215.14'])
+@pytest.mark.parametrize(
+    ('url', 'content_type', 'content', 'media_type'),
+    [
+        pytest.param(
+            'https://93.184.215.14/photo.jpg', 'image/png', PNG_BYTES, 'image/png', id='png-bytes-behind-jpg-url'
+        ),
+        pytest.param(
+            'https://93.184.215.14/photo.jpg', 'image/webp; charset=binary', WEBP_BYTES, 'image/webp', id='webp-bytes'
+        ),
+        pytest.param('https://93.184.215.14/render?id=42', 'image/png', PNG_BYTES, 'image/png', id='no-extension'),
+        pytest.param(
+            'https://93.184.215.14/logo.png', 'image/webp', PNG_BYTES, 'image/png', id='server-type-contradicts-bytes'
+        ),
+        pytest.param(
+            'https://93.184.215.14/logo.png',
+            'image/png',
+            JPEG_BYTES,
+            'image/jpeg',
+            id='bytes-contradict-url-and-server',
+        ),
+        pytest.param(
+            'https://93.184.215.14/photo.jpg',
+            'application/octet-stream',
+            UNRECOGNIZED_BYTES,
+            'image/jpeg',
+            id='generic-type',
+        ),
+        pytest.param(
+            'https://93.184.215.14/photo.jpg', 'text/html', UNRECOGNIZED_BYTES, 'image/jpeg', id='non-image-type'
+        ),
+        pytest.param(
+            'https://93.184.215.14/anim.gif', 'image/jpeg', GIF_BYTES, 'image/gif', id='gif-bytes-server-jpeg'
+        ),
+        pytest.param(
+            'https://93.184.215.14/photo.jpg', 'image/gif', GIF_BYTES, 'image/gif', id='gif-bytes-behind-jpg-url'
+        ),
+        pytest.param(
+            'https://93.184.215.14/photo.jpg', 'image/jpeg', GIF87A_BYTES, 'image/gif', id='gif87a-bytes-behind-jpg-url'
+        ),
+    ],
+)
+async def test_image_url_force_download_media_type(
+    allow_model_requests: None,
+    url: str,
+    content_type: str,
+    content: bytes,
+    media_type: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A force-downloaded image is sent with the type its bytes sniff to, else the type its URL implies.
+
+    The download is mocked, not recorded: it needs an image CDN that serves a type other than its URL's extension,
+    which no provider endpoint can be made to record. The Anthropic client is mocked too, because the request has to
+    carry those mocked bytes; `test_image_url_input_force_download` records a real Anthropic exchange with a force-downloaded
+    image. The `vcr` marker only lets the mocked host through.
+    """
+    mock_downloads(
+        monkeypatch,
+        lambda request: httpx2.Response(200, content=content, headers={'content-type': content_type}, request=request),
+    )
+    response = completion_message([BetaTextBlock(text='ok', type='text')], BetaUsage(input_tokens=5, output_tokens=6))
+    mock_client = MockAnthropic.create_mock(response)
+    m = AnthropicModel('claude-haiku-5-5', provider=AnthropicProvider(anthropic_client=mock_client))
+
+    await Agent(m).run([ImageUrl(url=url, force_download=True)])
+
+    assert content_blocks(get_mock_chat_completion_kwargs(mock_client)[0], 'image') == [
+        {
+            'type': 'image',
+            'source': {'type': 'base64', 'media_type': media_type, 'data': base64.b64encode(content).decode()},
+        }
+    ]
+
+
+@pytest.mark.vcr(ignore_hosts=['93.184.215.14'])
+async def test_image_url_force_download_unrecognized_bytes_without_url_type(
+    allow_model_requests: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bytes Claude can't read behind a URL with no extension still fail locally, as they did before the bytes were sniffed.
+
+    Not a VCR test: the error is raised before any request, so a recording would add nothing; the download is mocked
+    like the others here.
+    """
+    mock_downloads(
+        monkeypatch,
+        lambda request: httpx2.Response(
+            200, content=UNRECOGNIZED_BYTES, headers={'content-type': 'image/png'}, request=request
+        ),
+    )
+    response = completion_message([BetaTextBlock(text='ok', type='text')], BetaUsage(input_tokens=5, output_tokens=6))
+    mock_client = MockAnthropic.create_mock(response)
+    m = AnthropicModel('claude-haiku-5-5', provider=AnthropicProvider(anthropic_client=mock_client))
+
+    with pytest.raises(ValueError, match='Could not infer media type'):
+        await Agent(m).run([ImageUrl(url='https://93.184.215.14/render?id=42', force_download=True)])
+
+    assert get_mock_chat_completion_kwargs(mock_client) == []
+
+
+@pytest.mark.vcr(ignore_hosts=['93.184.215.14'])
+@pytest.mark.parametrize(
+    ('url', 'explicit_media_type', 'media_type'),
+    [
+        pytest.param('https://93.184.215.14/logo.png', 'image/jpeg', 'image/jpeg', id='explicit-differs-from-url'),
+        pytest.param('https://93.184.215.14/render?id=42', 'image/jpeg', 'image/jpeg', id='explicit-without-extension'),
+        pytest.param('https://93.184.215.14/photo.jpg', 'image/jpeg', 'image/png', id='explicit-equals-url'),
+    ],
+)
+async def test_image_url_force_download_explicit_media_type(
+    allow_model_requests: None, url: str, explicit_media_type: str, media_type: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An explicit `media_type` that the URL doesn't imply is sent as passed, whatever the bytes sniff to.
+
+    One equal to the type the URL implies is not told apart from an inferred one that a serialized history loads
+    back as explicit, as in `download_item`, so the bytes decide.
+
+    Not a VCR test, for the reason `test_image_url_force_download_media_type` gives: the download and the Anthropic
+    client are mocked, and the label it asserts is the SDK payload.
+    """
+    mock_downloads(
+        monkeypatch,
+        lambda request: httpx2.Response(200, content=PNG_BYTES, headers={'content-type': 'image/png'}, request=request),
+    )
+    response = completion_message([BetaTextBlock(text='ok', type='text')], BetaUsage(input_tokens=5, output_tokens=6))
+    mock_client = MockAnthropic.create_mock(response)
+    m = AnthropicModel('claude-haiku-5-5', provider=AnthropicProvider(anthropic_client=mock_client))
+
+    await Agent(m).run([ImageUrl(url=url, media_type=explicit_media_type, force_download=True)])
+
+    assert content_blocks(get_mock_chat_completion_kwargs(mock_client)[0], 'image') == [
+        {
+            'type': 'image',
+            'source': {'type': 'base64', 'media_type': media_type, 'data': base64.b64encode(PNG_BYTES).decode()},
+        }
+    ]
+
+
 async def test_image_url_no_force_download() -> None:
-    """Test that force_download=False does not call download_item for ImageUrl."""
+    """Test that force_download=False does not call _download_item for ImageUrl."""
     from unittest.mock import AsyncMock, patch
 
     m = AnthropicModel('claude-sonnet-4-5', provider=AnthropicProvider(api_key='test-key'))
 
-    with patch('pydantic_ai.models.anthropic.download_item', new_callable=AsyncMock) as mock_download:
+    with patch('pydantic_ai.models.anthropic._download_item', new_callable=AsyncMock) as mock_download:
         messages = [
             ModelRequest(
                 parts=[
@@ -4247,12 +4599,12 @@ async def test_image_url_no_force_download() -> None:
 
 
 async def test_document_url_pdf_force_download() -> None:
-    """Test that force_download=True calls download_item for DocumentUrl (PDF)."""
+    """Test that force_download=True calls _download_item for DocumentUrl (PDF)."""
     from unittest.mock import AsyncMock, patch
 
     m = AnthropicModel('claude-sonnet-4-5', provider=AnthropicProvider(api_key='test-key'))
 
-    with patch('pydantic_ai.models.anthropic.download_item', new_callable=AsyncMock) as mock_download:
+    with patch('pydantic_ai.models.anthropic._download_item', new_callable=AsyncMock) as mock_download:
         mock_download.return_value = {
             'data': b'%PDF-1.4 fake pdf data',
             'content_type': 'application/pdf',
@@ -4282,12 +4634,12 @@ async def test_document_url_pdf_force_download() -> None:
 
 
 async def test_document_url_text_force_download() -> None:
-    """Test that force_download=True calls download_item for DocumentUrl (text/plain)."""
+    """Test that force_download=True calls _download_item for DocumentUrl (text/plain)."""
     from unittest.mock import AsyncMock, patch
 
     m = AnthropicModel('claude-sonnet-4-5', provider=AnthropicProvider(api_key='test-key'))
 
-    with patch('pydantic_ai.models.anthropic.download_item', new_callable=AsyncMock) as mock_download:
+    with patch('pydantic_ai.models.anthropic._download_item', new_callable=AsyncMock) as mock_download:
         mock_download.return_value = {
             'data': 'Sample text content',
             'content_type': 'text/plain',
@@ -4421,8 +4773,8 @@ def test_model_connection_error(allow_model_requests: None) -> None:
 async def test_stream_transport_error_mid_stream(allow_model_requests: None) -> None:
     """A connection that breaks off mid-stream surfaces as `ModelAPIError`, not the raw `httpx2` error.
 
-    The SDK wraps transport failures in `APIConnectionError` only until the response starts, and a cassette can't
-    replay a broken-off connection, so a mock transport raises it.
+    `anthropic` >= 2.17.0 wraps a mid-stream transport failure in `APIConnectionError`, earlier versions let it through.
+    A cassette can't replay a broken-off connection, so a mock transport raises it.
     """
     events: list[dict[str, Any]] = [
         {
@@ -4459,8 +4811,10 @@ async def test_stream_transport_error_mid_stream(allow_model_requests: None) -> 
 
     assert type(exc_info.value) is ModelConnectionError
     assert exc_info.value.phase == 'read'
-    assert exc_info.value.message == 'connection reset'
-    assert isinstance(exc_info.value.__cause__, httpx2.ReadError)
+    assert 'connection reset' in exc_info.value.message
+    cause = exc_info.value.__cause__
+    transport_error = cause.__cause__ if isinstance(cause, APIConnectionError) else cause
+    assert isinstance(transport_error, httpx2.ReadError)
 
 
 async def test_count_tokens_connection_error(allow_model_requests: None) -> None:
@@ -4707,8 +5061,8 @@ async def test_anthropic_citations_tool_return_documents(allow_model_requests: N
         ),
     ]
 
-    with patch('pydantic_ai.models.anthropic.download_item', new_callable=AsyncMock) as mock_download:
-        mock_download.return_value = {'data': b'%PDF-1.4 policy', 'content_type': 'application/pdf'}
+    with patch('pydantic_ai.models.anthropic._download_item', new_callable=AsyncMock) as mock_download:
+        mock_download.return_value = {'data': b'%PDF-1.4 policy', 'data_type': 'application/pdf'}
         await Agent(model, model_settings=ModelSettings(citations=citations)).run(message_history=history)
 
     tool_result = get_mock_chat_completion_kwargs(mock_client)[0]['messages'][-1]['content'][0]
@@ -6616,12 +6970,44 @@ async def test_anthropic_opus_5_5_features(allow_model_requests: None, anthropic
     assert any(isinstance(p, TextPart) for p in response.parts)
 
 
-@pytest.mark.parametrize('model_name', ['claude-opus-5-5', 'claude-fable-5', 'claude-fable-5-1'])
+@pytest.mark.parametrize('model_name', ['claude-opus-5-6', 'claude-sonnet-5-6'])
+async def test_anthropic_5_6_features(
+    allow_model_requests: None, anthropic_api_key: str, vcr: Cassette, model_name: str
+):
+    """Claude Opus 5.6 and Sonnet 5.6 accept adaptive thinking at `xhigh` effort with a thinking summary.
+
+    Recorded evidence for the shared part of both 5.6 profiles, mirroring `test_anthropic_opus_5_5_features`.
+    """
+    settings = AnthropicModelSettings(
+        anthropic_thinking={'type': 'adaptive', 'display': 'summarized'},
+        anthropic_effort='xhigh',
+    )
+    m = AnthropicModel(model_name, provider=AnthropicProvider(api_key=anthropic_api_key))
+    agent = Agent(m, model_settings=settings)
+
+    result = await agent.run('What is 2+2?')
+    response = message(result.all_messages(), ModelResponse, index=-1)
+    assert response.model_name == model_name
+    request_body = single_request_body(vcr)
+    assert {k: request_body[k] for k in ('model', 'thinking', 'output_config')} == snapshot(
+        {
+            'model': model_name,
+            'thinking': {'type': 'adaptive', 'display': 'summarized'},
+            'output_config': {'effort': 'xhigh'},
+        }
+    )
+    assert any(isinstance(p, TextPart) for p in response.parts)
+
+
+@pytest.mark.parametrize(
+    'model_name', ['claude-opus-5-5', 'claude-opus-5-6', 'claude-sonnet-5-6', 'claude-fable-5', 'claude-fable-5-1']
+)
 async def test_anthropic_thinking_false_uses_lowest_effort_where_thinking_cant_be_turned_off(
     allow_model_requests: None, anthropic_api_key: str, vcr: Cassette, model_name: str
 ):
-    """Claude Opus 5.5 and Fable reject `thinking: {'type': 'disabled'}` and `{'type': 'between_tools'}`, so unified
-    `thinking=False` asks for the least thinking they accept: adaptive thinking at `low` effort.
+    """Claude Opus 5.5, Opus 5.6, Sonnet 5.6, and Fable reject `thinking: {'type': 'disabled'}` and
+    `{'type': 'between_tools'}`, so unified `thinking=False` asks for the least thinking they accept: adaptive
+    thinking at `low` effort.
     """
     m = AnthropicModel(model_name, provider=AnthropicProvider(api_key=anthropic_api_key))
     agent = Agent(m, model_settings={'thinking': False})
@@ -6872,11 +7258,13 @@ async def test_anthropic_refusal_content_filter_error_message_streaming(allow_mo
 @pytest.mark.parametrize(
     'thinking_value,expected_thinking,expected_effort',
     [
-        pytest.param(True, {'type': 'adaptive'}, None, id='true-adaptive'),
-        pytest.param('high', {'type': 'adaptive'}, 'high', id='high-adaptive-with-effort'),
-        pytest.param('low', {'type': 'adaptive'}, 'low', id='low-adaptive-with-effort'),
-        pytest.param('medium', {'type': 'adaptive'}, 'medium', id='medium-adaptive-with-effort'),
-        pytest.param('xhigh', {'type': 'adaptive'}, 'max', id='xhigh-maps-to-max'),
+        pytest.param(True, {'type': 'adaptive', 'display': 'summarized'}, None, id='true-adaptive'),
+        pytest.param('high', {'type': 'adaptive', 'display': 'summarized'}, 'high', id='high-adaptive-with-effort'),
+        pytest.param('low', {'type': 'adaptive', 'display': 'summarized'}, 'low', id='low-adaptive-with-effort'),
+        pytest.param(
+            'medium', {'type': 'adaptive', 'display': 'summarized'}, 'medium', id='medium-adaptive-with-effort'
+        ),
+        pytest.param('xhigh', {'type': 'adaptive', 'display': 'summarized'}, 'max', id='xhigh-maps-to-max'),
     ],
 )
 async def test_anthropic_unified_thinking_adaptive_model(
@@ -6926,7 +7314,7 @@ async def test_anthropic_unified_thinking_non_adaptive_model(allow_model_request
     await agent.run('What is 2+2?')
 
     kwargs = get_mock_chat_completion_kwargs(mock_client)[0]
-    assert kwargs['thinking'] == {'type': 'enabled', 'budget_tokens': 16384}
+    assert kwargs['thinking'] == {'type': 'enabled', 'budget_tokens': 16384, 'display': 'summarized'}
     # Non-adaptive models don't support effort
     assert kwargs.get('output_config') is None or kwargs['output_config'] is OMIT
 
@@ -7020,7 +7408,7 @@ async def test_anthropic_unified_thinking_opus_47_xhigh(allow_model_requests: No
     await agent.run('What is 2+2?')
 
     kwargs = get_mock_chat_completion_kwargs(mock_client)[0]
-    assert kwargs['thinking'] == {'type': 'adaptive'}
+    assert kwargs['thinking'] == {'type': 'adaptive', 'display': 'summarized'}
     assert kwargs['output_config'] == {'effort': 'xhigh'}
 
 
@@ -7162,6 +7550,100 @@ async def test_anthropic_opus_47_keeps_non_sampling_extra_body(allow_model_reque
     assert kwargs['extra_body'] == {'metadata': {'keep': True}}
 
 
+@pytest.mark.parametrize('header_name', ['anthropic-version', 'Anthropic-Version'])
+@pytest.mark.parametrize('model_name', ['claude-sonnet-4-6', 'claude-haiku-4-5'])
+async def test_anthropic_api_version_2026_10_21_drops_sampling_settings(
+    allow_model_requests: None, model_name: str, header_name: str
+):
+    """`anthropic>=2` sends `2026-10-21`, which rejects sampling settings on every model, not just Opus 4.7+.
+
+    Kept as a unit test because the header under test can't be set through a recording: the locked SDK sends
+    `2023-06-01`, and the cassette hooks strip `anthropic-*` headers.
+    """
+    responses = [
+        completion_message([BetaTextBlock(text='4', type='text')], usage=BetaUsage(input_tokens=10, output_tokens=1))
+    ]
+    mock_client = cast(AsyncAnthropic, MockAnthropic(messages_=responses, default_headers={header_name: '2026-10-21'}))
+    m = AnthropicModel(model_name, provider=AnthropicProvider(anthropic_client=mock_client))
+    agent = Agent(m, model_settings=AnthropicModelSettings(temperature=0, extra_body={'metadata': {'keep': True}}))
+
+    with pytest.warns(UserWarning) as recorded:
+        await agent.run('What is 2+2?')
+
+    assert [str(w.message) for w in recorded if 'Sampling parameters' in str(w.message)] == snapshot(
+        [
+            "Sampling parameters ['temperature'] are rejected by Anthropic API version '2026-10-21'; send `anthropic-version: 2023-06-01` via the client's `default_headers` or the `extra_headers` model setting to keep them. These settings will be ignored."
+        ]
+    )
+    kwargs = get_mock_chat_completion_kwargs(mock_client)[0]
+    assert kwargs['extra_body'] == {'metadata': {'keep': True}}
+
+
+@pytest.mark.parametrize(
+    'default_headers,extra_headers',
+    [
+        pytest.param({'anthropic-version': '2023-06-01'}, None, id='client'),
+        pytest.param({'anthropic-version': '2026-10-21'}, {'Anthropic-Version': '2023-06-01'}, id='request'),
+    ],
+)
+async def test_anthropic_api_version_2023_06_01_keeps_sampling_settings(
+    allow_model_requests: None, default_headers: dict[str, str], extra_headers: dict[str, str] | None
+):
+    """`2023-06-01` accepts sampling settings, whether the client sets it or the request's `extra_headers` does.
+
+    Kept as a unit test because the header under test can't be set through a recording: the locked SDK sends
+    `2023-06-01`, and the cassette hooks strip `anthropic-*` headers.
+    """
+    responses = [
+        completion_message([BetaTextBlock(text='4', type='text')], usage=BetaUsage(input_tokens=10, output_tokens=1))
+    ]
+    mock_client = cast(AsyncAnthropic, MockAnthropic(messages_=responses, default_headers=default_headers))
+    m = AnthropicModel('claude-sonnet-4-6', provider=AnthropicProvider(anthropic_client=mock_client))
+    settings = AnthropicModelSettings(temperature=0)
+    if extra_headers is not None:
+        settings['extra_headers'] = extra_headers
+    agent = Agent(m, model_settings=settings)
+
+    await agent.run('What is 2+2?')
+
+    kwargs = get_mock_chat_completion_kwargs(mock_client)[0]
+    assert kwargs['extra_body'] == {'temperature': 0}
+
+
+async def test_anthropic_api_version_header_does_not_drop_sampling_settings_on_legacy_bedrock(
+    allow_model_requests: None,
+):
+    """The legacy Bedrock client sends its API version in the body, so its `anthropic-version` header doesn't count.
+
+    Kept as a unit test because it pins the outbound body under a client header that a recording can't set: the
+    cassette hooks strip `anthropic-*` headers.
+    """
+    bodies: list[dict[str, JsonValue]] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        bodies.append(TypeAdapter(dict[str, JsonValue]).validate_json(request.content))
+        return httpx2.Response(400, json={'message': 'captured'})
+
+    from anthropic import AsyncAnthropicBedrock
+
+    # A bearer token skips SigV4 signing, which would need `botocore` from the `bedrock` extra.
+    async with AsyncAnthropicBedrock(
+        api_key='x',
+        aws_region='us-east-1',
+        base_url='http://localhost',
+        max_retries=0,
+        default_headers={'anthropic-version': '2026-10-21'},
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
+    ) as client:
+        agent = Agent(AnthropicModel('claude-sonnet-4-6', provider=AnthropicProvider(anthropic_client=client)))
+        with pytest.raises(ModelHTTPError):
+            await agent.run('What is 2+2?', model_settings=AnthropicModelSettings(temperature=0))
+
+    [body] = bodies
+    assert body['temperature'] == 0
+    assert body['anthropic_version'] == 'bedrock-2023-05-31'
+
+
 async def test_anthropic_explicit_extra_body_overrides_the_sampling_setting(allow_model_requests: None):
     """A user's own `extra_body` entry wins over the `ModelSettings` field of the same name.
 
@@ -7226,7 +7708,14 @@ async def test_anthropic_adaptive_thinking_keeps_tool_output_unforced(
 
     assert result.output == snapshot(CityLocation(city='Paris', country='France'))
     assert [(body['thinking'], body['tool_choice']) for body in request_capture.bodies()] == snapshot(
-        [({'type': 'adaptive'}, {'type': 'auto'})]
+        [
+            (
+                {'type': 'adaptive', 'display': 'summarized'}
+                if not provider_specific_thinking
+                else {'type': 'adaptive'},
+                {'type': 'auto'},
+            )
+        ]
     )
 
 
@@ -7578,6 +8067,89 @@ async def test_unknown_streamed_content_block_and_delta_are_skipped(allow_model_
         [
             "Handling of this content block type is not yet implemented, so it was skipped. Please report on our GitHub: 'future_block'",
             "Handling of this content block delta type is not yet implemented, so it was skipped. Please report on our GitHub: 'future_delta'",
+        ]
+    )
+
+
+def fallback_block() -> BetaContentBlock:
+    # Built the way the SDK builds a response: from the wire dict, without validation.
+    return cast(
+        BetaContentBlock,
+        construct_type(
+            type_=BetaContentBlock,
+            value={
+                'type': 'fallback',
+                'from': {'model': 'claude-fable-5-1'},
+                'to': {'model': 'claude-opus-5-5'},
+                'trigger': {'type': 'refusal', 'category': 'cyber'},
+            },
+        ),
+    )
+
+
+async def test_fallback_content_block_is_skipped(allow_model_requests: None):
+    """Unit test: a server-side fallback block can't be recorded in a cassette; it is skipped with a warning."""
+    c = completion_message(
+        [fallback_block(), BetaTextBlock(text='hello', type='text')], BetaUsage(input_tokens=5, output_tokens=10)
+    )
+    m = AnthropicModel('claude-haiku-4-5', provider=AnthropicProvider(anthropic_client=MockAnthropic.create_mock(c)))
+
+    with pytest.warns(UserWarning, match='fallback'):
+        result = await Agent(m).run('hello')
+    assert result.output == 'hello'
+
+
+async def test_multiple_fallback_content_blocks_are_skipped(allow_model_requests: None):
+    """Unit test: a live multi-hop fallback response can't be recorded in a cassette; each hop's block is skipped with a warning."""
+    c = completion_message(
+        [fallback_block(), fallback_block(), BetaTextBlock(text='hello', type='text')],
+        BetaUsage(input_tokens=5, output_tokens=10),
+    )
+    m = AnthropicModel('claude-haiku-4-5', provider=AnthropicProvider(anthropic_client=MockAnthropic.create_mock(c)))
+
+    with pytest.warns(UserWarning) as warned:
+        result = await Agent(m).run('hello')
+    assert result.output == 'hello'
+    assert [str(w.message) for w in warned] == snapshot(
+        [
+            "Handling of this content block type is not yet implemented, so it was skipped. Please report on our GitHub: 'fallback'",
+            "Handling of this content block type is not yet implemented, so it was skipped. Please report on our GitHub: 'fallback'",
+        ]
+    )
+
+
+async def test_fallback_streamed_content_block_is_skipped(allow_model_requests: None):
+    """Unit test: a streamed server-side fallback block can't be recorded in a cassette; it is skipped with a warning like an unknown block, and its deltas are dropped with it."""
+    stream: list[MockRawMessageStreamEvent] = [
+        BetaRawMessageStartEvent(message=anth_msg(BetaUsage(input_tokens=4, output_tokens=0)), type='message_start'),
+        BetaRawContentBlockStartEvent(content_block=fallback_block(), index=0, type='content_block_start'),
+        BetaRawContentBlockDeltaEvent(
+            delta=BetaTextDelta(text='ignored', type='text_delta'), index=0, type='content_block_delta'
+        ),
+        BetaRawContentBlockStopEvent(index=0, type='content_block_stop'),
+        BetaRawContentBlockStartEvent(
+            content_block=BetaTextBlock(text='', type='text'), index=1, type='content_block_start'
+        ),
+        BetaRawContentBlockDeltaEvent(
+            delta=BetaTextDelta(text='hello', type='text_delta'), index=1, type='content_block_delta'
+        ),
+        BetaRawContentBlockStopEvent(index=1, type='content_block_stop'),
+        BetaRawMessageDeltaEvent(
+            delta=Delta(stop_reason='end_turn'), usage=BetaMessageDeltaUsage(output_tokens=2), type='message_delta'
+        ),
+        BetaRawMessageStopEvent(type='message_stop'),
+    ]
+    m = AnthropicModel(
+        'claude-haiku-4-5', provider=AnthropicProvider(anthropic_client=MockAnthropic.create_stream_mock(stream))
+    )
+
+    with pytest.warns(UserWarning) as warned:
+        async with Agent(m).run_stream('hello') as result:
+            output = await result.get_output()
+    assert output == 'hello'
+    assert [str(w.message) for w in warned] == snapshot(
+        [
+            "Handling of this content block type is not yet implemented, so it was skipped. Please report on our GitHub: 'fallback'",
         ]
     )
 
@@ -11350,6 +11922,7 @@ async def test_anthropic_tool_output(
                         tool_name='final_result',
                         args='{"city": "Mexico City", "country": "Mexico"}',
                         tool_call_id='toolu_01XUpRzXubYr7mWL7NhA1Hvr',
+                        tool_kind='output',
                     )
                 ],
                 usage=RequestUsage(
@@ -11380,6 +11953,7 @@ async def test_anthropic_tool_output(
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id='toolu_01XUpRzXubYr7mWL7NhA1Hvr',
+                        tool_kind='output',
                         timestamp=IsDatetime(),
                     )
                 ],
@@ -14454,12 +15028,14 @@ async def test_anthropic_callable_tool_search_is_stripped_for_capability_only_co
     assert result.output == 'Done.'
     assert calls == []
     requests = get_mock_chat_completion_kwargs(mock_client)
-    for request in requests:
-        assert [tool.get('name') or tool.get('type') for tool in request['tools']] == snapshot(
-            ['load_capability', 'lookup_refund_policy']
-        )
-    # The gated tool is declared from the first turn with its schema withheld, so `tools` is
-    # byte-identical across the reveal and the cached prefix survives it.
+    first_request, request_after_load = requests
+    assert [tool.get('name') or tool.get('type') for tool in first_request['tools']] == snapshot(
+        ['load_capability', 'pydantic_ai_deferred_tools']
+    )
+    assert [tool.get('name') or tool.get('type') for tool in request_after_load['tools']] == snapshot(
+        ['load_capability', 'pydantic_ai_deferred_tools', 'lookup_refund_policy']
+    )
+    # The gated tool is declared, with its schema withheld, once its capability's toolset is entered at the load.
     assert all(
         tool.get('defer_loading') is True
         for request in requests
@@ -15073,7 +15649,11 @@ async def test_anthropic_deferred_capability_tool_callable_without_tool_search(
                 None,
                 'Load a listed capability whenever it is plausibly relevant to the task. Loading makes the capability instructions and any tools it provides available.',
             ),
-            ('lookup_refund_policy', True, ''),
+            (
+                'pydantic_ai_deferred_tools',
+                True,
+                'Placeholder that lets deferred tools be added later; never callable.',
+            ),
         ]
     )
     assert request_capture.body()['system'] == snapshot(
@@ -15100,12 +15680,15 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         assert not any(
             tool.get('name') in {'search_tools', 'tool_search_tool_bm25', 'tool_search_tool_regex'} for tool in tools
         )
-    initial_tools = json_objects(request_bodies[0]['tools'])
-    [initial_lookup] = [tool for tool in initial_tools if tool.get('name') == 'lookup_refund_policy']
-    assert initial_lookup['defer_loading'] is True
-    for request_body in request_bodies[1:]:
+    # The capability's toolset waits for the load, so its tool is declared (deferred) from the request after it.
+    assert not any(tool.get('name') == 'lookup_refund_policy' for tool in json_objects(request_bodies[0]['tools']))
+    [declared] = [
+        tool for tool in json_objects(request_bodies[1]['tools']) if tool.get('name') == 'lookup_refund_policy'
+    ]
+    assert declared['defer_loading'] is True
+    for request_body in request_bodies[2:]:
         tools = json_objects(request_body['tools'])
-        assert [tool for tool in tools if tool.get('name') == 'lookup_refund_policy'] == [initial_lookup]
+        assert [tool for tool in tools if tool.get('name') == 'lookup_refund_policy'] == [declared]
     assert any(
         part.tool_name == 'lookup_refund_policy'
         for part in iter_message_parts(result.all_messages(), ModelRequest, ToolReturnPart)
@@ -15155,7 +15738,11 @@ async def test_anthropic_deferred_capability_without_tool_search_across_models(
                 None,
                 'Load a listed capability whenever it is plausibly relevant to the task. Loading makes the capability instructions and any tools it provides available.',
             ),
-            ('lookup_refund_policy', True, ''),
+            (
+                'pydantic_ai_deferred_tools',
+                True,
+                'Placeholder that lets deferred tools be added later; never callable.',
+            ),
         ]
     )
     expected_system: list[dict[str, Any]] = [
@@ -15175,16 +15762,22 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         expected_system.insert(0, {'type': 'text', 'text': lookalike_note_announcement(system_role=False, sealed=True)})
     assert request_capture.body()['system'] == expected_system
 
-    request_bodies = [json.loads(request.body) for request in vcr.requests]
+    # Read off the wire, not `vcr.requests`: the cassette is frozen and matched without reference to the body.
+    request_bodies = request_capture.bodies()
     assert len(request_bodies) >= 2
-    for request_body in request_bodies:
+    for index, request_body in enumerate(request_bodies):
+        tools = json_objects(request_body['tools'])
         has_search_surface = any(
-            tool.get('name') in {'search_tools', 'tool_search_tool_bm25', 'tool_search_tool_regex'}
-            for tool in request_body['tools']
+            tool.get('name') in {'search_tools', 'tool_search_tool_bm25', 'tool_search_tool_regex'} for tool in tools
         )
         assert not has_search_surface
-        [lookup_tool] = [tool for tool in request_body['tools'] if tool.get('name') == 'lookup_refund_policy']
-        assert lookup_tool['defer_loading'] is True
+        lookup_tools = [tool for tool in tools if tool.get('name') == 'lookup_refund_policy']
+        if index == 0:
+            # The capability's toolset waits for the load, so its tool isn't declared before it.
+            assert lookup_tools == []
+        else:
+            [lookup_tool] = lookup_tools
+            assert lookup_tool['defer_loading'] is True
     called_revealed_tool = any(
         part.tool_name == 'lookup_refund_policy'
         for part in iter_message_parts(result.all_messages(), ModelRequest, ToolReturnPart)
@@ -16798,18 +17391,32 @@ async def test_anthropic_compaction_round_trip(
     # The compaction block and the turns kept around it, as rendered onto the wire — the actual
     # subject of this test, which `result.output` alone doesn't pin.
     assert message_shape(request_capture.body()) == snapshot(
-        [('assistant', ['compaction', 'text']), ('user', ['text', 'text'])]
+        [('assistant', ['compaction', 'text']), ('user', ['text', 'text', 'text'])]
     )
     assert result.output
 
 
 @pytest.mark.parametrize(
-    ('provider_details', 'expected_encrypted_content'),
-    [({'encrypted_content': 'opaque-blob'}, 'opaque-blob'), (None, None)],
+    ('part', 'expected_encrypted_content'),
+    [
+        pytest.param(
+            CompactionPart(content='Summary.', encrypted_content='opaque-blob', provider_name='anthropic'),
+            'opaque-blob',
+            id='field',
+        ),
+        pytest.param(
+            CompactionPart(
+                content='Summary.', provider_name='anthropic', provider_details={'encrypted_content': 'legacy-blob'}
+            ),
+            'legacy-blob',
+            id='legacy-provider-details',
+        ),
+        pytest.param(CompactionPart(content='Summary.', provider_name='anthropic'), None, id='none'),
+    ],
 )
 async def test_anthropic_compaction_maps_encrypted_content(
     allow_model_requests: None,
-    provider_details: dict[str, Any] | None,
+    part: CompactionPart,
     expected_encrypted_content: str | None,
 ):
     """The API does not emit encrypted compaction content yet, so pin the rendered SDK parameter."""
@@ -16817,10 +17424,7 @@ async def test_anthropic_compaction_maps_encrypted_content(
     mock_client = MockAnthropic.create_mock(response)
     model = AnthropicModel('claude-sonnet-4-6', provider=AnthropicProvider(anthropic_client=mock_client))
     messages: list[ModelMessage] = [
-        ModelResponse(
-            parts=[CompactionPart(content='Summary.', provider_name='anthropic', provider_details=provider_details)],
-            provider_name='anthropic',
-        ),
+        ModelResponse(parts=[part], provider_name='anthropic'),
         ModelRequest.user_text_prompt('Continue'),
     ]
 
@@ -17058,6 +17662,9 @@ async def test_anthropic_compaction_in_response(allow_model_requests: None, encr
     assert len(compaction_parts) == 1
     assert compaction_parts[0].content == 'Summary of prior conversation.'
     assert compaction_parts[0].provider_name == 'anthropic'
+    assert compaction_parts[0].encrypted_content == encrypted_content
+    assert compaction_parts[0].kind == 'summary'
+    # The deprecated copy under the old key, for code that still reads it there.
     expected_provider_details = {'encrypted_content': encrypted_content} if encrypted_content is not None else None
     assert compaction_parts[0].provider_details == expected_provider_details
 
@@ -17136,11 +17743,13 @@ async def test_anthropic_compaction_streaming(allow_model_requests: None):
         [
             CompactionPart(
                 content='Updated summary of conversation.',
+                encrypted_content='opaque-blob',
                 provider_name='anthropic',
                 provider_details={'encrypted_content': 'opaque-blob'},
             ),
             CompactionPart(
                 content='Second summary.',
+                encrypted_content='start-only-opaque-blob',
                 provider_name='anthropic',
                 provider_details={'encrypted_content': 'start-only-opaque-blob'},
             ),
@@ -17966,3 +18575,43 @@ async def test_text_plain_response_body_raises_model_api_error(allow_model_reque
 
     assert type(exc_info.value) is ModelAPIError
     assert exc_info.value.message == snapshot("Expected a JSON response, got: 'upstream connect error'")
+
+
+@pytest.mark.parametrize('stream', [False, True])
+async def test_anthropic_tool_output_cut_off_by_max_tokens(
+    allow_model_requests: None, anthropic_api_key: str, stream: bool
+):
+    """An output tool call the token limit cut off raises right away instead of re-prompting the model with the same limit.
+
+    Anthropic doesn't send the partial arguments: the tool call comes back with `{}` as its input, or no input when streamed.
+    """
+    model = AnthropicModel('claude-haiku-5-5', provider=AnthropicProvider(api_key=anthropic_api_key))
+
+    class City(BaseModel):
+        name: str
+        country: str
+
+    class Cities(BaseModel):
+        cities: list[City]
+
+    agent = Agent(
+        model, output_type=ToolOutput(Cities), model_settings=AnthropicModelSettings(max_tokens=40, thinking=False)
+    )
+    prompt = 'List the 20 largest cities in the world.'
+
+    with capture_run_messages() as messages:
+        with pytest.raises(
+            IncompleteToolCall,
+            match=r'Model token limit \(40\) exceeded while generating a tool call, resulting in incomplete arguments\.',
+        ):
+            if stream:
+                async with agent.run_stream(prompt) as result:
+                    await result.get_output()
+            else:
+                await agent.run(prompt)
+
+    [response] = [message for message in messages if isinstance(message, ModelResponse)]
+    assert response.finish_reason == 'length'
+    assert response.provider_details == {'finish_reason': 'max_tokens'}
+    assert response.tool_calls == [IsInstance(ToolCallPart)]
+    assert response.tool_calls[0].args == ('' if stream else {})

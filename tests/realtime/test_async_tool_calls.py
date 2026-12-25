@@ -18,6 +18,7 @@ from __future__ import annotations as _annotations
 import asyncio
 from collections.abc import AsyncIterator, Sequence
 from decimal import Decimal
+from importlib.util import find_spec
 from typing import Any
 
 import anyio
@@ -35,11 +36,13 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models import Model
-from pydantic_ai.realtime import RealtimeSession as _RealtimeSession
+from pydantic_ai.realtime import RealtimeError, RealtimeSession as _RealtimeSession
+from pydantic_ai.realtime._utils import InstructionChangeContext
 from pydantic_ai.realtime.codec import (
     InputTranscript,
     OutputTranscript,
     RealtimeCodecEvent,
+    RealtimeInput,
     ResponseDone,
     SessionUsage,
     ToolCall,
@@ -48,23 +51,18 @@ from pydantic_ai.realtime.codec import (
 )
 from pydantic_ai.usage import RequestUsage, UsageLimits
 
-from ..conftest import try_import
 from .test_session import (
     _LIVENESS_TIMEOUT,  # pyright: ignore[reportPrivateUsage]
     BlockingRealtimeConnection,
     FakeRealtimeConnection,
+    FakeRealtimeModel,
     RealtimeSession,
     _until,  # pyright: ignore[reportPrivateUsage]
     drain_events,
 )
 
-with try_import() as anthropic_imports_successful:
-    from pydantic_ai.models.anthropic import AnthropicModel
-    from pydantic_ai.providers.anthropic import AnthropicProvider
-
-with try_import() as openai_imports_successful:
-    from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
-    from pydantic_ai.providers.openai import OpenAIProvider
+_HAS_ANTHROPIC = find_spec('anthropic') is not None
+_HAS_OPENAI = find_spec('openai') is not None
 
 
 def _call(call_id: str = 'bg_1', tool_name: str = 'slow') -> ToolCall:
@@ -333,7 +331,8 @@ async def test_request_limit_at_the_result_still_records_a_return() -> None:
     )
     ret = session.all_messages()[2]
     assert isinstance(ret, ModelRequest) and isinstance(part := ret.parts[0], ToolReturnPart)
-    assert part.outcome == snapshot('failed')
+    # The tool returned, so its return is recorded as it returned, as a standard run records it.
+    assert part.outcome == snapshot('success')
 
 
 async def test_asap_message_from_the_tool_goes_out_before_its_result() -> None:
@@ -375,6 +374,101 @@ async def test_asap_message_from_the_tool_goes_out_before_its_result() -> None:
             ('ModelResponse', ['Done.']),
         ]
     )
+
+
+class _RecordsUnansweredQueued(_QueuedConnection):
+    """A queued connection that records the calls the session settled without sending a result."""
+
+    transport_errors = (ConnectionResetError,)
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.unanswered: list[str] = []
+
+    def _tool_call_unanswered(self, tool_call_id: str) -> None:
+        self.unanswered.append(tool_call_id)
+
+
+class _DropsTheNote(_RecordsUnansweredQueued):
+    """Drops the link as the note a tool enqueued goes out ahead of its result."""
+
+    async def send_input(self, content: RealtimeInput) -> None:
+        await super().send_input(content)
+        if content == 'a note for the model':
+            raise ConnectionResetError('link dropped')
+
+
+def _returns(session: _RealtimeSession) -> list[tuple[object, str]]:
+    return [
+        (part.content, part.outcome)
+        for message in session.all_messages()
+        for part in message.parts
+        if isinstance(part, ToolReturnPart)
+    ]
+
+
+async def test_a_message_that_fails_ahead_of_a_tool_result_keeps_the_tool_return() -> None:
+    """The message queued ahead of a result is part of delivering it, so history keeps what the tool returned."""
+    conn = _DropsTheNote()
+    session: _RealtimeSession
+
+    async def runner(name: str, args: dict[str, Any], call_id: str) -> str:
+        await _until(lambda: session._core.speaking_part() is not None)  # pyright: ignore[reportPrivateUsage]
+        session.enqueue('a note for the model')
+        return 'result'
+
+    session = RealtimeSession(conn, runner)
+    with pytest.raises(RealtimeError, match='failed while sending'):
+        async with session:
+            consumer = asyncio.create_task(drain_events(session))
+            await session.send('Find me a flight.')
+            conn.say(_call(), OutputTranscript(text='One moment.', is_final=False))
+            await consumer
+
+    assert _returns(session) == [('result', 'success')]
+    assert conn.results() == []
+    assert conn.unanswered == ['bg_1']
+
+
+class _DropsTheInstructionChange(_RecordsUnansweredQueued):
+    """Drops the link as an instruction change goes out ahead of a tool's result."""
+
+    async def send_input(self, content: RealtimeInput) -> None:
+        await super().send_input(content)
+        if isinstance(content, InstructionChangeContext):
+            raise ConnectionResetError('link dropped')
+
+
+async def test_an_instruction_change_that_fails_ahead_of_a_tool_result_keeps_the_tool_return() -> None:
+    """The instruction change the tool made goes out ahead of its result, as part of delivering it."""
+    conn = _DropsTheInstructionChange()
+    agent: Agent[None, str] = Agent()
+    mood = 'calm'
+    sessions: list[_RealtimeSession] = []
+
+    @agent.instructions(name='mood')
+    def current_mood() -> str:
+        return f'Be {mood}.'
+
+    @agent.tool_plain
+    async def slow() -> str:
+        nonlocal mood
+        await _until(lambda: sessions[0]._core.speaking_part() is not None)  # pyright: ignore[reportPrivateUsage]
+        mood = 'cheerful'
+        return 'result'
+
+    with pytest.raises(RealtimeError, match='failed while sending'):
+        async with agent.realtime(FakeRealtimeModel(conn)).session() as session:
+            sessions.append(session)
+            consumer = asyncio.create_task(drain_events(session))
+            await session.send('Find me a flight.')
+            conn.say(_call(), OutputTranscript(text='One moment.', is_final=False))
+            await consumer
+
+    assert any(isinstance(content, InstructionChangeContext) for content in conn.sent)
+    assert _returns(sessions[0]) == [('result', 'success')]
+    assert conn.results() == []
+    assert conn.unanswered == ['bg_1']
 
 
 async def test_user_turn_while_the_call_runs_follows_the_calling_response() -> None:
@@ -645,14 +739,10 @@ async def _speech_while_tool_ran_history() -> list[ModelMessage]:
     [
         pytest.param(
             'anthropic',
-            marks=pytest.mark.skipif(not anthropic_imports_successful(), reason='anthropic not installed'),
+            marks=pytest.mark.skipif(not _HAS_ANTHROPIC, reason='anthropic not installed'),
         ),
-        pytest.param(
-            'openai-responses', marks=pytest.mark.skipif(not openai_imports_successful(), reason='openai not installed')
-        ),
-        pytest.param(
-            'openai-chat', marks=pytest.mark.skipif(not openai_imports_successful(), reason='openai not installed')
-        ),
+        pytest.param('openai-responses', marks=pytest.mark.skipif(not _HAS_OPENAI, reason='openai not installed')),
+        pytest.param('openai-chat', marks=pytest.mark.skipif(not _HAS_OPENAI, reason='openai not installed')),
     ],
 )
 async def test_speech_while_tool_ran_hands_off(
@@ -665,10 +755,19 @@ async def test_speech_while_tool_ran_hands_off(
     after the call (Anthropic) or alongside it (Chat), which both accept.
     """
     if provider == 'anthropic':
+        from pydantic_ai.models.anthropic import AnthropicModel
+        from pydantic_ai.providers.anthropic import AnthropicProvider
+
         model: Model = AnthropicModel('claude-haiku-5-5', provider=AnthropicProvider(api_key=anthropic_api_key))
     elif provider == 'openai-responses':
+        from pydantic_ai.models.openai import OpenAIResponsesModel
+        from pydantic_ai.providers.openai import OpenAIProvider
+
         model = OpenAIResponsesModel('gpt-4.1-mini', provider=OpenAIProvider(api_key=openai_api_key))
     else:
+        from pydantic_ai.models.openai import OpenAIChatModel
+        from pydantic_ai.providers.openai import OpenAIProvider
+
         model = OpenAIChatModel('gpt-4.1-mini', provider=OpenAIProvider(api_key=openai_api_key))
     agent = Agent(model, instructions='Answer in one short sentence.')
 

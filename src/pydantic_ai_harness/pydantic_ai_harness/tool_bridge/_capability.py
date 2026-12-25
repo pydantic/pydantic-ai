@@ -6,7 +6,14 @@ from dataclasses import KW_ONLY, dataclass
 
 from pydantic_ai import AbstractToolset
 from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, ToolSearch, ToolSearchFunc
-from pydantic_ai.tools import AgentDepsT, ToolSelector
+
+# `ToolSelector` and `ToolSearchFunc` refer to `ToolDefinition` by a forward string. Import it eagerly so agent spec
+# schema generation (`get_type_hints` on `ToolBridge.__init__`) resolves it against this module's globals.
+from pydantic_ai.tools import (
+    AgentDepsT,
+    ToolDefinition,  # pyright: ignore[reportUnusedImport]  # noqa: F401
+    ToolSelector,
+)
 from pydantic_ai_harness.tool_bridge._toolset import ToolBridgeToolset
 
 
@@ -66,6 +73,18 @@ class ToolBridge(AbstractCapability[AgentDepsT]):
         capabilities are listed in.
         """
         return CapabilityOrdering(position='outermost', wrapped_by=[ToolSearch])
+
+    @property
+    def _moves_tools_behind_its_own(self) -> bool:
+        # A tool it takes off the list stays callable through `tool_call`, so leaving the list isn't a withdrawal.
+        return True
+
+    @property
+    def _wrapper_toolset_only_relocates_tools(self) -> bool:
+        # Its wrapper restricts nothing: every tool it takes off the list stays callable through `tool_call`. So until a
+        # deferred instance loads, core skips it and the agent's tools are offered as they are without it. A subclass
+        # that overrides `get_wrapper_toolset` may restrict tools, so its wrapper applies before the load.
+        return type(self).get_wrapper_toolset is ToolBridge.get_wrapper_toolset
 
     def get_wrapper_toolset(self, toolset: AbstractToolset[AgentDepsT]) -> AbstractToolset[AgentDepsT]:
         """Wrap the agent's tools in the bridge."""

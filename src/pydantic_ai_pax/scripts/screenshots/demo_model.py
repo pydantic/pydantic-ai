@@ -1,6 +1,6 @@
 """A scripted `demo:tour` model for the README screenshots: canned turns, no network, no spend.
 
-`capture.sh` copies this file into a throwaway CLAI configuration as a drop-in plugin, so every
+`capture.sh` copies this file into a throwaway Pax configuration as a drop-in plugin, so every
 built-in plugin still loads and every tool call in a screenshot really runs. Each turn picks a
 scene by a keyword in the prompt and streams one step per model request.
 """
@@ -115,18 +115,19 @@ SCENES: dict[str, tuple[Step, ...]] = {
     'set up ci': (
         Step(
             thinking='There are several ways to run CI. Rather than guess, I will ask which one they use.',
-            tool='run_code',
+            tool='ask_user_question',
             args={
-                'code': 'answer = await ask_user_question(questions=[{\n'
-                "    'header': 'CI service',\n"
-                "    'question': 'Where should the tests run?',\n"
-                "    'options': [\n"
-                "        {'label': 'GitHub Actions', 'description': 'A workflow in .github/workflows'},\n"
-                "        {'label': 'GitLab CI', 'description': 'A .gitlab-ci.yml pipeline'},\n"
-                "        {'label': 'CircleCI', 'description': 'A .circleci/config.yml'},\n"
-                '    ],\n'
-                '}])\n'
-                'print(answer)\n'
+                'questions': [
+                    {
+                        'header': 'CI service',
+                        'question': 'Where should the tests run?',
+                        'options': [
+                            {'label': 'GitHub Actions', 'description': 'A workflow in .github/workflows'},
+                            {'label': 'GitLab CI', 'description': 'A .gitlab-ci.yml pipeline'},
+                            {'label': 'CircleCI', 'description': 'A .circleci/config.yml'},
+                        ],
+                    }
+                ]
             },
         ),
         Step(
@@ -208,9 +209,14 @@ def _match(text: str, table: dict[str, T]) -> T | None:
 
 def _step(messages: Sequence[ModelMessage], info: AgentInfo) -> Step:
     prompt, responses = _prompt(messages)
+    if info.output_tools and 'title' not in info.output_tools[0].parameters_json_schema['properties']:
+        # `/permissions auto` asks whether a command is destructive.
+        return Step(tool=info.output_tools[0].name, args={'response': 'no'})
     if info.output_tools:
-        # The background session namer asks for a title card.
-        title, subtitle, tags = _match(prompt, NAMES) or ('Untitled session', '', [])
+        # The background session namer asks for a title card. Its prompt lists the other sessions' titles
+        # before the conversation, so only the conversation picks the card.
+        conversation = prompt.rpartition('Current conversation tail:')[2]
+        title, subtitle, tags = _match(conversation, NAMES) or ('Untitled session', '', [])
         return Step(tool=info.output_tools[0].name, args={'title': title, 'subtitle': subtitle, 'tags': tags})
     if prompt.startswith(SUMMARY_PROMPT):
         return Step(text='The user is adding features to a small weather CLI; tests use unittest.\n')
@@ -255,7 +261,7 @@ def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
 
 def resolve(name: str) -> Model:
     """Build the scripted model; `name` is what follows `demo:`."""
-    return FunctionModel(respond, stream_function=stream, model_name=name)
+    return FunctionModel(respond, stream_function=stream, model_name=name, profile={'context_window': 1_000_000})
 
 
 class Demo(Plugin):

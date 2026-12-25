@@ -590,9 +590,10 @@ async def test_function_tools_with_builtin_tools(allow_model_requests: None, goo
                     input_tokens=47,
                     output_tokens=86,
                     input_text_tokens=47,
-                    details={'thoughts_tokens': 55, 'text_prompt_tokens': 47},
+                    details={'thoughts_tokens': 55, 'text_prompt_tokens': 47, 'web_search_requests': 1},
                     output_reasoning_tokens=55,
-                    cost=Decimal('0.0002815'),
+                    web_searches=1,
+                    cost=Decimal('0.0142815'),
                 ),
                 model_name='gemini-3-flash-preview',
                 model_id='google:gemini-3-flash-preview',
@@ -922,6 +923,39 @@ async def test_native_output_with_builtin_tools(allow_model_requests: None, goog
     )
 
 
+async def test_tool_output_with_builtin_tools_stream_web_search_usage(
+    allow_model_requests: None, google_model: GoogleModelFactory
+):
+    """A stream that searches and then calls the output tool has no grounding metadata, and still counts the search."""
+    m = google_model('gemini-3.8-flash')
+    agent = Agent(m, output_type=ToolOutput(CityLocation), capabilities=[NativeTool(WebSearchTool())])
+
+    async with agent.run_stream('Search the web: what is the largest city in Mexico?') as result:
+        assert await result.get_output() == snapshot(CityLocation(city='Mexico City', country='Mexico'))
+
+    response = result.response
+    queries = {
+        query
+        for part in response.parts
+        if isinstance(part, NativeToolCallPart)
+        for query in part.args_as_dict()['queries']
+    }
+    assert queries
+    assert response.usage.details['web_search_requests'] == len(queries)
+    assert getattr(result.usage, 'web_searches', None) == len(queries)
+    assert response.usage == snapshot(
+        RequestUsage(
+            details={'thoughts_tokens': 336, 'text_prompt_tokens': 326, 'web_search_requests': 1},
+            input_tokens=326,
+            input_text_tokens=326,
+            output_tokens=359,
+            output_reasoning_tokens=336,
+            web_searches=1,
+            cost=Decimal('0.01559075'),
+        )
+    )
+
+
 async def test_tool_output_with_builtin_tools(allow_model_requests: None, google_model: GoogleModelFactory):
     m = google_model('gemini-3-flash-preview')
     agent = Agent(m, output_type=ToolOutput(CityLocation), capabilities=[NativeTool(WebSearchTool())])
@@ -960,6 +994,7 @@ async def test_tool_output_with_builtin_tools(allow_model_requests: None, google
                         tool_name='final_result',
                         args={'city': 'Mexico City', 'country': 'Mexico'},
                         tool_call_id='yylqxldm',
+                        tool_kind='output',
                         provider_name='google',
                         provider_details={'thought_signature': IsStr()},
                     ),
@@ -968,9 +1003,10 @@ async def test_tool_output_with_builtin_tools(allow_model_requests: None, google
                     input_tokens=279,
                     output_tokens=31,
                     input_text_tokens=176,
-                    details={'thoughts_tokens': 31, 'text_prompt_tokens': 176},
+                    details={'thoughts_tokens': 31, 'text_prompt_tokens': 176, 'web_search_requests': 1},
                     output_reasoning_tokens=31,
-                    cost=Decimal('0.0002325'),
+                    web_searches=1,
+                    cost=Decimal('0.0142325'),
                 ),
                 model_name='gemini-3-flash-preview',
                 model_id='google:gemini-3-flash-preview',
@@ -990,6 +1026,7 @@ async def test_tool_output_with_builtin_tools(allow_model_requests: None, google
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id='yylqxldm',
+                        tool_kind='output',
                         timestamp=IsDatetime(),
                     )
                 ],
@@ -1083,6 +1120,7 @@ async def test_auto_mode_with_function_and_builtin_tools(allow_model_requests: N
                         tool_name='final_result',
                         args={'city': 'Mexico City', 'country': 'Mexico'},
                         tool_call_id='4jh89wlf',
+                        tool_kind='output',
                         provider_name='google',
                         provider_details={'thought_signature': IsStr()},
                     ),
@@ -1091,10 +1129,16 @@ async def test_auto_mode_with_function_and_builtin_tools(allow_model_requests: N
                     input_tokens=510,
                     output_tokens=18,
                     input_text_tokens=301,
-                    details={'thoughts_tokens': 18, 'tool_use_prompt_tokens': 78, 'text_prompt_tokens': 301},
+                    details={
+                        'thoughts_tokens': 18,
+                        'tool_use_prompt_tokens': 78,
+                        'text_prompt_tokens': 301,
+                        'web_search_requests': 1,
+                    },
                     output_reasoning_tokens=18,
                     input_tool_tokens=78,
-                    cost=Decimal('0.000309'),
+                    web_searches=1,
+                    cost=Decimal('0.014309'),
                 ),
                 model_name='gemini-3-flash-preview',
                 model_id='google:gemini-3-flash-preview',
@@ -1114,6 +1158,7 @@ async def test_auto_mode_with_function_and_builtin_tools(allow_model_requests: N
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id='4jh89wlf',
+                        tool_kind='output',
                         timestamp=IsDatetime(),
                     )
                 ],

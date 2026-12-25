@@ -5,7 +5,6 @@ from __future__ import annotations as _annotations
 from collections.abc import Sequence
 from typing import Any, Literal, assert_never
 
-import pydantic_core
 from anthropic.types.beta import (
     BetaInputTransformation,
     BetaIterationsUsage,
@@ -14,26 +13,45 @@ from anthropic.types.beta import (
     BetaRawMessageDeltaEvent,
     BetaRawMessageStartEvent,
     BetaRefusalStopDetails,
-    BetaStopReason,
     BetaUsage,
 )
-from opentelemetry.trace import get_current_span
 
 from ... import usage
 from ..._context_size import mark_context_input_tokens, marked_context_input_tokens
-from ...messages import FinishReason, ModelMessage, ModelResponse
+from ..._instrumentation import add_input_transformations_event
+from ...messages import FinishReason, ModelMessage, ModelResponse, ModelResponsePart
 from .. import StreamedResponse
 
-FINISH_REASON_MAP: dict[BetaStopReason, FinishReason | None] = {
+# Keyed by string, not `BetaStopReason`: Claude Opus 5.6 and Sonnet 5.6 can end a structured-output response
+# with `schema_enforcement_failed`, which the SDK's stop-reason literal doesn't list yet. The SDK parses
+# responses without validating that literal, so the value arrives here as a plain string. It maps to `'error'`
+# like Bedrock's `malformed_model_output`: the output didn't match the schema, so the finish is not a normal stop.
+FINISH_REASON_MAP: dict[str, FinishReason | None] = {
     'compaction': 'stop',
     'end_turn': 'stop',
     'max_tokens': 'length',
     'model_context_window_exceeded': 'length',
+    'schema_enforcement_failed': 'error',
     'stop_sequence': 'stop',
     'tool_use': 'tool_call',
     'pause_turn': None,
     'refusal': 'content_filter',
 }
+
+
+def is_schema_enforcement_failed(stop_reason: str | None) -> bool:
+    """Whether a stop reason is `schema_enforcement_failed`, which the SDK's stop-reason literal doesn't list yet."""
+    return stop_reason == 'schema_enforcement_failed'
+
+
+def discard_schema_enforcement_failed_parts(
+    parts: Sequence[ModelResponsePart], stop_reason: str | None
+) -> Sequence[ModelResponsePart]:
+    """Discard every part of a `schema_enforcement_failed` response, per Anthropic's recovery guidance.
+
+    The `ModelResponse` stays in history (finish, usage, provider details); only its parts go.
+    """
+    return [] if is_schema_enforcement_failed(stop_reason) else parts
 
 
 def report_input_transformations(
@@ -46,13 +64,7 @@ def report_input_transformations(
     run; the span event surfaces it in the trace, on the model request that lost the reasoning.
     """
     reported = [transformation.model_dump() for transformation in transformations]
-    span = get_current_span()
-    attributes = getattr(span, 'attributes', {})
-    if span.is_recording() and attributes.get('gen_ai.operation.name') == 'chat':
-        span.add_event(
-            'anthropic.input_transformations',
-            attributes={'anthropic.input_transformations': pydantic_core.to_json(reported).decode()},
-        )
+    add_input_transformations_event('anthropic', reported)
     return reported
 
 
@@ -295,18 +307,14 @@ def usage_to_extract(details: dict[str, int], response_usage: BetaUsage | BetaMe
     return usage_for_extraction
 
 
-def compaction_provider_details(encrypted_content: str | None, signature: str | None = None) -> dict[str, Any] | None:
+def compaction_provider_details(signature: str | None) -> dict[str, Any] | None:
     """The `CompactionPart.provider_details` a compaction block is sent back with.
 
-    A block from threshold compaction can carry `encrypted_content`; one from an on-demand compaction request carries
-    a `signature`, which Anthropic checks against the summary when the block is sent back.
+    A block from an on-demand compaction request carries a `signature`, which Anthropic checks against the summary
+    when the block is sent back. A block from threshold compaction can carry `encrypted_content` instead, which is
+    the part's own field.
     """
-    details = {
-        key: value
-        for key, value in (('encrypted_content', encrypted_content), ('signature', signature))
-        if value is not None
-    }
-    return details or None
+    return None if signature is None else {'signature': signature}
 
 
 def report_inference_geo(

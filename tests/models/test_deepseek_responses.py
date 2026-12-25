@@ -718,6 +718,7 @@ CASES = [
                             tool_name='final_result',
                             args='{"city": "Tokyo", "country": "Japan"}',
                             tool_call_id='call_00_fHeIT46fj9tK0YhyHu7Q9878',
+                            tool_kind='output',
                             id='c830d5e3-c87c-4e9c-9150-b157d70e5f9f',
                             provider_name='deepseek',
                         ),
@@ -751,6 +752,7 @@ CASES = [
                             tool_name='final_result',
                             content='Final result processed.',
                             tool_call_id='call_00_fHeIT46fj9tK0YhyHu7Q9878',
+                            tool_kind='output',
                             timestamp=IsDatetime(),
                         )
                     ],
@@ -1053,6 +1055,10 @@ inspect views
                     {'type': 'function_call_output', 'call_id': 'call-a', 'output': 'contents-a'},
                     {'type': 'function_call_output', 'call_id': 'call-b', 'output': 'contents-b'},
                     {'role': 'user', 'content': 'Reply exactly: done'},
+                    {
+                        'role': 'user',
+                        'content': '<system>The following tool(s) are no longer available: `read`, `view`</system>',
+                    },
                 ],
                 'model': 'deepseek-v4-flash',
                 'stream': False,
@@ -1113,6 +1119,10 @@ async def test_deepseek_responses_replay_interleaved_settled_function_calls(
                     },
                     {'type': 'function_call_output', 'call_id': 'call-b', 'output': 'contents'},
                     {'role': 'user', 'content': 'Reply exactly: done'},
+                    {
+                        'role': 'user',
+                        'content': '<system>The following tool(s) are no longer available: `view`</system>',
+                    },
                 ],
                 'model': 'deepseek-v4-flash',
                 'stream': False,
@@ -1211,6 +1221,10 @@ async def test_deepseek_responses_replay_own_reasoning_history(
                     {'type': 'function_call_output', 'call_id': 'call-a', 'output': 'contents'},
                     {'type': 'function_call_output', 'call_id': 'call-b', 'output': 'rendered'},
                     {'role': 'user', 'content': 'Reply exactly: done'},
+                    {
+                        'role': 'user',
+                        'content': '<system>The following tool(s) are no longer available: `read`, `view`</system>',
+                    },
                 ],
                 'model': 'deepseek-v4-flash',
                 'stream': False,
@@ -1236,6 +1250,10 @@ async def test_deepseek_responses_replay_own_reasoning_history(
                     {'type': 'function_call_output', 'call_id': 'call-a', 'output': 'contents'},
                     {'type': 'function_call_output', 'call_id': 'call-b', 'output': 'rendered'},
                     {'role': 'user', 'content': 'Reply exactly: done'},
+                    {
+                        'role': 'user',
+                        'content': '<system>The following tool(s) are no longer available: `read`, `view`</system>',
+                    },
                     {
                         'id': '84cf774d-60a1-4e20-85e3-4cf73ee18cd5',
                         'summary': [],

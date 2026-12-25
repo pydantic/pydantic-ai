@@ -17,7 +17,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.tools import AgentDepsT, ToolDefinition
 
-NESTED_CALL = re.compile(r'(?P<parent>.+)__(?P<speculative>spec_)?\d+')
+NESTED_CALL = re.compile(r'\A(?P<parent>.+)__(?P<speculative>spec_)?\d+')
 """Harness CodeMode ids: `parent__N` for a sandbox dispatch, `parent__spec_N` for a speculative launch."""
 
 EAGER_TIMING_EVENTS = 'eager_timing'

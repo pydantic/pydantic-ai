@@ -4,6 +4,8 @@ description: "Use Cohere models with Pydantic AI: install the cohere optional gr
 
 # Cohere
 
+To choose between Cohere's models, compare their prices and benchmark scores in the [Pydantic AI Model Registry](https://pydantic.dev/models/list/?family=cohere). See [Choosing a model](overview.md#choosing-a-model) for why not to let your coding agent choose.
+
 ## Install
 
 To use `CohereModel`, you need to either install `pydantic-ai`, or install `pydantic-ai-slim` with the `cohere` optional group:

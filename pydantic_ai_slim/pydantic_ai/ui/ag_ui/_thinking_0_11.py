@@ -73,10 +73,11 @@ async def handle_thinking_end(
 
     if not self._reasoning_started:
         yield ReasoningStartEvent(message_id=message_id)
+        # A part with no text still announces its message: a client attaches the encrypted value only to one it has.
+        yield ReasoningMessageStartEvent(message_id=message_id, role=REASONING_MESSAGE_ROLE)  # pyright: ignore[reportArgumentType]
 
-    if self._reasoning_text:
-        yield ReasoningMessageEndEvent(message_id=message_id)
-        self._reasoning_text = False
+    yield ReasoningMessageEndEvent(message_id=message_id)
+    self._reasoning_text = False
 
     if encrypted:
         yield ReasoningEncryptedValueEvent(

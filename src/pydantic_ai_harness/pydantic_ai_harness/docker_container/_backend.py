@@ -19,16 +19,21 @@ as is and once with `PYDANTIC_AI_HARNESS_DOCKER_EXECUTABLE=podman`:
 - Both refuse a second `--network` next to `--network none`.
 - A `--tmpfs` mount is mode 1777, so a non-root `--user` can write it, also with `--read-only`.
 - BusyBox's `kill` rejects `--` before a negative process group, as does dash's after `-0`.
+
+Commands also rely on `exec --env NAME`, without `=`, taking `NAME`'s value from the client's own environment
+and skipping it when it's unset there, as both CLIs document. The live run above hasn't re-checked that yet.
 """
 
 from __future__ import annotations as _annotations
 
+import hashlib
 import os
 import posixpath
 import re
 import secrets
 import shutil
 from collections.abc import Mapping, Sequence
+from importlib.resources import files
 from typing import Literal
 
 import anyio
@@ -46,9 +51,20 @@ from pydantic_ai.workspaces import (
     WorkspaceTimeoutError,
     WorkspaceUnavailableError,
 )
-from pydantic_ai_harness._workspace_provider import check_provider, check_timeout, command_argv, stop_shielded
+from pydantic_ai_harness._workspace_provider import (
+    check_env_names,
+    check_provider,
+    check_timeout,
+    command_argv,
+    env_setting_script,
+    lifecycle_span,
+    stop_shielded,
+)
+from pydantic_ai_harness.computer_use import Display, SupportsDisplay
+from pydantic_ai_harness.computer_use._display import checked_desktop_size
+from pydantic_ai_harness.computer_use._x11 import DISPLAY, start_display_script, x11_display
 
-__all__ = ('DockerContainerBackend', 'remove_container')
+__all__ = ('DESKTOP_DOCKERFILE', 'DockerContainerBackend', 'remove_container')
 
 PROVIDER = 'docker'
 
@@ -87,6 +103,7 @@ if [ -e "$stopped" ]; then
     exit 143
 fi
 printf '%s' '{_READY}' >&2
+trap : HUP INT TERM
 (exec "$@")
 status=$?
 printf '\\n__pydantic_ai_docker_done__%s:%d\\n' "$tag" "$status" >&2
@@ -97,6 +114,10 @@ exit "$status"
 The PID file outlives the command: background children that hold its output open keep its process group, and
 `docker exec`, going, so a timeout still has a group to stop. Each wrapper first removes the files whose process
 and group are both gone. An empty file is one another wrapper is still writing.
+
+The command shares the wrapper's process group, so the wrapper catches SIGHUP, SIGINT and SIGTERM, which a
+command may send its own group (`kill 0`), to still report the command's status. A caught signal is reset to its
+default in the subshell, so the command gets the default handlers.
 
 A subshell `exec` runs the program itself, never a builtin, and exits 127 when it's missing.
 """
@@ -159,7 +180,9 @@ _LABEL = 'ai.pydantic.workspace'
 _KEEPALIVE = 'while :; do sleep 86400; done'
 """The container's main process: it only has to outlive every command, and `--init` reaps their orphans."""
 
-_ENV_NAME = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
+_CARRIED_ENV_PREFIX = '__PYDANTIC_AI_DOCKER_ENV_'
+"""Names a command's variables have in the `docker` client's environment, before the container renames them."""
+
 _CLIENT_ENV = (
     'DOCKER_HOST',
     'DOCKER_CONTEXT',
@@ -179,9 +202,7 @@ def _after_ready(stderr: str) -> str:
 
 
 def _checked_env(env: Mapping[str, str]) -> dict[str, str]:
-    for name in env:
-        if not _ENV_NAME.fullmatch(name):
-            raise ValueError(f'invalid environment variable name: {name!r}')
+    check_env_names(env, reserved_prefix=_CARRIED_ENV_PREFIX)
     return dict(env)
 
 
@@ -234,7 +255,32 @@ async def remove_container(name: str, *, executable: str = 'docker') -> None:
         raise WorkspaceError(f'could not remove container {name}: {result.stderr.strip()}')
 
 
-class DockerContainerBackend(WorkspaceBackend, SupportsCommands):
+DESKTOP_DOCKERFILE = files('pydantic_ai_harness.docker_container').joinpath('desktop.Dockerfile').read_text()
+"""The Dockerfile of the image `DockerContainer(desktop=True)` builds on first use. The image has an X server, a window
+manager, a panel with buttons that open Firefox and a terminal, and fonts for most languages. The window manager's and
+panel's settings are written when the display starts."""
+
+_DESKTOP_IMAGE_TAG = f'pydantic-ai-desktop:{hashlib.sha256(DESKTOP_DOCKERFILE.encode()).hexdigest()[:12]}'
+
+
+_START_DESKTOP = start_display_script(f'{_PID_DIR}/xvfb.log')
+"""Starts the container's display and desktop at the size `$1` names."""
+
+
+async def _ensure_desktop_image(runner: LocalWorkspaceBackend, executable: str) -> None:
+    """Build the desktop image from `DESKTOP_DOCKERFILE` unless this machine has it."""
+    if (await runner.run([executable, 'image', 'inspect', '--', _DESKTOP_IMAGE_TAG])).exit_code == 0:
+        return
+    # The Dockerfile copies nothing in, so it goes on stdin with no build context. Docker documents `build -` for this.
+    # Podman's docs don't, but buildah's `stdinToDirectory` reads stdin there as the Dockerfile. The runner gives a
+    # command no stdin, so `sh` pipes it in.
+    build_script = 'printf %s "$1" | "$2" build --tag "$3" -'
+    result = await runner.run(['/bin/sh', '-c', build_script, 'sh', DESKTOP_DOCKERFILE, executable, _DESKTOP_IMAGE_TAG])
+    if result.exit_code != 0:
+        raise WorkspaceUnavailableError(f'could not build the desktop image: {result.stderr.strip()[-2000:]}')
+
+
+class DockerContainerBackend(WorkspaceBackend, SupportsCommands, SupportsDisplay):
     """Run commands in a local Docker container, created on first use, through the `docker` CLI.
 
     The image needs a POSIX `sh` and the usual file utilities; its own entrypoint and command don't run. A
@@ -245,13 +291,19 @@ class DockerContainerBackend(WorkspaceBackend, SupportsCommands):
     if it is gone. The backend never removes the container: call
     [`DockerContainer.destroy`][pydantic_ai_harness.docker_container.DockerContainer.destroy] with its ref.
 
+    With `desktop`, the container gets a desktop on first use. The image then needs `xdotool`, `xwininfo` (Debian's
+    `x11-utils`), `scrot`, `setsid`, Xvfb unless an X server runs, and `fluxbox`, `tint2` and `xterm` for the desktop,
+    which the first use installs with `apt-get` if it can.
+
     Args:
-        image: The image for a new container. Pass it or `ref`, not both.
+        image: The image for a new container. Pass it or `ref`, not both. With `desktop=True`, leave both out to
+            use an image built from `DESKTOP_DOCKERFILE` on first use.
         ref: A `WorkspaceRef(provider='docker', id=<container name>)` to attach to instead of creating one.
         working_dir: The absolute directory in the container where commands start and relative paths
             resolve; created on first use if the container doesn't have it. `None` uses the image's own
             (`WORKDIR`, or `/`).
-        env: Environment variables for every command, on top of the image's; the per-call `env` goes on top.
+        env: Environment variables for every command, on top of the image's. With a desktop, `DISPLAY` is set too.
+            The per-call `env` goes on top.
         allow_internet_access: Whether a new container gets outbound network access, including this machine's
             local network; `False` runs it with `--network none`.
         docker_args: Extra `docker run` arguments for a new container, such as `['--memory', '2g']` or
@@ -259,6 +311,8 @@ class DockerContainerBackend(WorkspaceBackend, SupportsCommands):
             can't change the container's name, workspace label or entrypoint. A `--pids-limit` here replaces the
             default of 2048.
         executable: The container CLI to run, such as `'podman'`.
+        desktop: Whether the container has a display for [`ComputerUse`][pydantic_ai_harness.computer_use.ComputerUse]:
+            `True` for 1280x800, or its `(width, height)`.
     """
 
     def __init__(
@@ -271,7 +325,10 @@ class DockerContainerBackend(WorkspaceBackend, SupportsCommands):
         allow_internet_access: bool = True,
         docker_args: Sequence[str] = (),
         executable: str = 'docker',
+        desktop: bool | tuple[int, int] = False,
     ):
+        if desktop and image is None and ref is None:
+            image = _DESKTOP_IMAGE_TAG  # built just before its container is first created
         if (image is None) == (ref is None):
             raise ValueError('pass exactly one of `image`, to create a container, or `ref`, to attach to one')
         if ref is not None:
@@ -284,8 +341,14 @@ class DockerContainerBackend(WorkspaceBackend, SupportsCommands):
             raise TypeError('docker_args must be a sequence of arguments, not a string')
         self._image = image
         self._ref = ref
+        self._display = x11_display(
+            self._run_argv,
+            checked_desktop_size(desktop),
+            lambda: f'Docker workspace {self._name}',
+            start_script=_START_DESKTOP,
+        )
         self._working_dir = None if working_dir is None else posixpath.normpath(working_dir)
-        self._env = _checked_env(env or {})
+        self._env = _checked_env({**({'DISPLAY': DISPLAY} if self._display else {}), **(env or {})})
         self._allow_internet_access = allow_internet_access
         self._docker_args = tuple(docker_args)
         self._executable = resolve_executable(executable)
@@ -306,25 +369,26 @@ class DockerContainerBackend(WorkspaceBackend, SupportsCommands):
         """Create or start the container once, however many first operations race, and return the working directory."""
         async with self._lock:
             if self._resolved_working_dir is None:
-                if self._ref is None:
-                    await self._create()
-                else:
-                    await self._start()
-                # Created here rather than by `docker run --workdir`, which Podman refuses for a missing directory.
-                if self._working_dir is None:
-                    result = await self._exec(['sh', '-c', 'pwd -P'], env={}, timeout=None, workdir=None)
-                else:
-                    script = 'mkdir -p "$1" && cd "$1" && pwd -P'
-                    result = await self._exec(
-                        ['sh', '-c', script, 'sh', self._working_dir], env={}, timeout=None, workdir='/'
-                    )
-                printed = result.stdout.removesuffix('\n')
-                if result.exit_code != 0 or not posixpath.isabs(printed):
-                    raise WorkspaceError(
-                        f'could not create or enter the working directory of Docker workspace {self._name}: '
-                        f'exit code {result.exit_code}: {result.stderr.strip() or result.stdout!r}'
-                    )
-                self._resolved_working_dir = printed
+                with lifecycle_span(self, PROVIDER, attach=self._ref is not None):
+                    if self._ref is None:
+                        await self._create()
+                    else:
+                        await self._start()
+                    # Created here rather than by `docker run --workdir`, which Podman refuses for a missing directory.
+                    if self._working_dir is None:
+                        result = await self._exec(['sh', '-c', 'pwd -P'], env={}, timeout=None, workdir=None)
+                    else:
+                        script = 'mkdir -p "$1" && cd "$1" && pwd -P'
+                        result = await self._exec(
+                            ['sh', '-c', script, 'sh', self._working_dir], env={}, timeout=None, workdir='/'
+                        )
+                    printed = result.stdout.removesuffix('\n')
+                    if result.exit_code != 0 or not posixpath.isabs(printed):
+                        raise WorkspaceError(
+                            f'could not create or enter the working directory of Docker workspace {self._name}: '
+                            f'exit code {result.exit_code}: {result.stderr.strip() or result.stdout!r}'
+                        )
+                    self._resolved_working_dir = printed
             return self._resolved_working_dir
 
     @property
@@ -334,6 +398,8 @@ class DockerContainerBackend(WorkspaceBackend, SupportsCommands):
 
     async def _create(self) -> None:
         assert self._image is not None
+        if self._image == _DESKTOP_IMAGE_TAG:
+            await _ensure_desktop_image(self._runner, self._executable)
         if self._ref is None:
             # Set before `docker run`: the daemon may create the container even if the client is cancelled,
             # and whoever holds the ref can then remove it.
@@ -400,7 +466,19 @@ class DockerContainerBackend(WorkspaceBackend, SupportsCommands):
     ) -> CommandResult:
         check_timeout(timeout)
         argv = command_argv(command, shell)
-        merged_env = {**self._env, **_checked_env(env or {})}
+        checked_env = _checked_env(env or {})
+        if self._display is not None:
+            # Started first, so a program the command opens shows on the screen.
+            await self._display.start()
+        return await self._run_argv(argv, env=checked_env, timeout=timeout)
+
+    async def _run_argv(self, argv: list[str], *, env: Mapping[str, str], timeout: float | None) -> CommandResult:
+        """Run `argv` in the container without starting its display, as the display's own commands do.
+
+        The names in `env` are already checked. `run` checks the names a caller passes, and the display's own names
+        are valid.
+        """
+        merged_env = {**self._env, **env}
         # The first command also creates the container, which isn't bounded by the command's timeout:
         # pulling an image can take minutes.
         # Commands start where `working_dir()` says they do, even if a symlink on the way changes.
@@ -411,11 +489,18 @@ class DockerContainerBackend(WorkspaceBackend, SupportsCommands):
         self, argv: Sequence[str], *, env: Mapping[str, str], timeout: float | None, workdir: str | None
     ) -> CommandResult:
         tag = secrets.token_hex(8)
-        env_args = [arg for name, value in env.items() for arg in ('--env', f'{name}={value}')]
+        # The values reach `docker` in its environment, which only this user can read, not on its command line,
+        # which every local user can (`ps`). They travel under names of our own, which `docker` itself doesn't read,
+        # and get their real names inside the container.
+        carried = {f'{_CARRIED_ENV_PREFIX}{index}': value for index, value in enumerate(env.values())}
+        env_args = [arg for name in carried for arg in ('--env', name)]
+        setting = ['sh', '-c', env_setting_script(list(env), list(carried)), 'sh'] if carried else []
         workdir_args = [] if workdir is None else ['--workdir', workdir]
         docker = [self._executable, 'exec', *workdir_args, *env_args, self._name]
         try:
-            result = await self._runner.run([*docker, 'sh', '-c', _WRAPPER, 'sh', tag, *argv], timeout=timeout)
+            result = await self._runner.run(
+                [*docker, *setting, 'sh', '-c', _WRAPPER, 'sh', tag, *argv], env=carried, timeout=timeout
+            )
         except anyio.get_cancelled_exc_class():
             await self._stop(tag)
             raise
@@ -461,3 +546,8 @@ class DockerContainerBackend(WorkspaceBackend, SupportsCommands):
         # exec stops it. Best effort: a daemon that stalls now has nothing to report.
         argv = [self._executable, 'exec', '--workdir', '/', self._name, 'sh', '-c', _STOP, 'sh', tag]
         await stop_shielded(lambda: self._runner.run(argv), grace=_STOP_TIMEOUT)
+
+    @property
+    def display(self) -> Display | None:
+        """The container's display, when created with `desktop=True`."""
+        return self._display

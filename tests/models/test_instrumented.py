@@ -45,13 +45,16 @@ from pydantic_ai import (
 from pydantic_ai._instrumentation import MessageJsonCache, has_stale_message_json
 from pydantic_ai._run_context import RunContext
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities import AbstractCapability, Capability
 from pydantic_ai.capabilities.instrumentation import Instrumentation
+from pydantic_ai.exceptions import ModelAPIError, ModelHTTPError
 from pydantic_ai.messages import (
     CapabilityInstructionSource,
     CapabilityLoadDeltaPart,
     CapabilityPart,
     CompactionPart,
+    DataCapabilityPart,
+    ImportedSource,
     InstructionBaselinePart,
     InstructionCapabilityPart,
     InstructionDeltaPart,
@@ -68,17 +71,22 @@ from pydantic_ai.messages import (
     OperatorText,
     RetryPromptPart,  # pyright: ignore[reportDeprecated]  # TODO(v3): remove RetryPromptPart
     SpeechPart,
+    StatePart,
     ToolAvailabilityDeltaPart,
+    ToolResultSource,
     ToolSearchCallPart,
     ToolSearchReturnPart,
+    UserSource,
 )
 from pydantic_ai.models import Model, ModelProfile, ModelRequestContext, ModelRequestParameters, StreamedResponse
+from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings, InstrumentedModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai.usage import RequestUsage
 from tests.function_model_prefix import REQUEST_SCOPED_PROMPT_DROPPED
 
@@ -142,6 +150,7 @@ class MyModel(Model):
                 input_audio_tokens=10,
                 cache_audio_read_tokens=5,
                 output_audio_tokens=30,
+                output_reasoning_tokens=30,
                 details={'reasoning_tokens': 30},
             ),
             model_name='gpt-4o-2024-11-20',
@@ -266,6 +275,7 @@ async def test_instrumented_model(capfire: CaptureLogfire):
                             'gen_ai.input.messages': {'type': 'array'},
                             'gen_ai.output.messages': {'type': 'array'},
                             'gen_ai.system_instructions': {'type': 'array'},
+                            'pydantic_ai.instructions': {'type': 'array'},
                             'model_request_parameters': {'type': 'object'},
                         },
                     },
@@ -317,6 +327,7 @@ Fix the errors and try again.\
                             ],
                         }
                     ],
+                    'pydantic_ai.instructions': [{'source': None, 'name': None, 'dynamic': False}],
                     'logfire.span_type': 'span',
                     'gen_ai.response.model': 'gpt-4o-2024-11-20',
                     'gen_ai.response.id': 'response_id',
@@ -331,6 +342,7 @@ Fix the errors and try again.\
                     'gen_ai.usage.details.output_audio_tokens': 30,
                     'gen_ai.usage.input_tokens': 100,
                     'gen_ai.usage.output_tokens': 200,
+                    'gen_ai.usage.reasoning.output_tokens': 30,
                     'operation.cost': 0.002225,
                 },
             },
@@ -338,6 +350,67 @@ Fix the errors and try again.\
     )
 
     assert capfire.log_exporter.exported_logs_as_dicts() == snapshot([])
+
+
+@pytest.mark.parametrize('include_content', [True, False])
+async def test_system_instructions_one_part_per_source(capfire: CaptureLogfire, include_content: bool):
+    agent = Agent(
+        TestModel(),
+        instructions='Be brief.',
+        capabilities=[
+            Instrumentation(settings=InstrumentationSettings(include_content=include_content)),
+            Capability(id='planning', instructions='Plan first.'),
+        ],
+    )
+    await agent.run('hi')
+
+    spans = capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)
+    [chat] = [span for span in spans if span['name'].startswith('chat ')]
+    [run] = [span for span in spans if 'pydantic_ai.all_messages' in span['attributes']]
+    identities = [
+        {'source': {'kind': 'agent'}, 'name': None, 'dynamic': False},
+        {'source': {'kind': 'capability', 'id': 'planning'}, 'name': None, 'dynamic': False},
+    ]
+    for span in (chat, run):
+        attributes = span['attributes']
+        assert attributes['pydantic_ai.instructions'] == identities
+        if include_content:
+            assert attributes['gen_ai.system_instructions'] == [
+                {'type': 'text', 'content': 'Be brief.'},
+                {'type': 'text', 'content': 'Plan first.'},
+            ]
+        else:
+            assert 'gen_ai.system_instructions' not in attributes
+    assert chat['attributes']['logfire.json_schema']['properties']['pydantic_ai.instructions'] == {'type': 'array'}
+
+
+async def test_system_instructions_skip_blank_parts(capfire: CaptureLogfire):
+    agent = Agent(TestModel(), instructions='Be brief.', capabilities=[Instrumentation()])
+
+    @agent.instructions
+    def nothing_to_add() -> str:
+        return '  \n'
+
+    @agent.instructions(name='plan')
+    def plan() -> str:
+        return 'Plan first.'
+
+    await agent.run('hi')
+
+    spans = capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)
+    [chat] = [span for span in spans if span['name'].startswith('chat ')]
+    [run] = [span for span in spans if 'pydantic_ai.all_messages' in span['attributes']]
+    for span in (chat, run):
+        attributes = span['attributes']
+        # The blank part is left out of both attributes, so their indexes stay aligned.
+        assert attributes['gen_ai.system_instructions'] == [
+            {'type': 'text', 'content': 'Be brief.'},
+            {'type': 'text', 'content': 'Plan first.'},
+        ]
+        assert attributes['pydantic_ai.instructions'] == [
+            {'source': {'kind': 'agent'}, 'name': None, 'dynamic': False},
+            {'source': {'kind': 'agent'}, 'name': 'plan', 'dynamic': True},
+        ]
 
 
 async def test_instrumented_model_not_recording():
@@ -382,6 +455,31 @@ async def test_instrumented_model_malformed_base_url_port(capfire: CaptureLogfir
 
     [span] = capfire.exporter.exported_spans_as_dict()
     assert {k: v for k, v in span['attributes'].items() if k.startswith('server.')} == snapshot({})
+
+
+def test_agent_run_span_aggregates_reasoning_output_tokens(capfire: CaptureLogfire):
+    """The run span sums `gen_ai.usage.reasoning.output_tokens` under the aggregated namespace, like the other counts."""
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(
+            parts=[TextPart('done')],
+            usage=RequestUsage(input_tokens=10, output_tokens=200, output_reasoning_tokens=30),
+        )
+
+    agent = Agent(FunctionModel(respond), capabilities=[Instrumentation()])
+    agent.run_sync('Hello')
+
+    spans = capfire.exporter.exported_spans_as_dict()
+    [run_span] = [span for span in spans if 'gen_ai.aggregated_usage.output_tokens' in span['attributes']]
+    assert {k: v for k, v in run_span['attributes'].items() if k.startswith('gen_ai.aggregated_usage.')} == snapshot(
+        {
+            'gen_ai.aggregated_usage.input_tokens': 10,
+            'gen_ai.aggregated_usage.output_tokens': 200,
+            'gen_ai.aggregated_usage.reasoning.output_tokens': 30,
+        }
+    )
+    [chat_span] = [span for span in spans if 'gen_ai.usage.output_tokens' in span['attributes']]
+    assert chat_span['attributes']['gen_ai.usage.reasoning.output_tokens'] == 30
 
 
 async def test_instrumented_model_wrapped_model_server_attributes(capfire: CaptureLogfire):
@@ -445,6 +543,25 @@ def test_input_messages_json_refreshes_when_message_parts_are_replaced():
     after = settings._input_messages_json([message], cache)  # pyright: ignore[reportPrivateUsage]
     assert b'new' in after and b'old' not in after
     assert len(cache) == 1
+
+
+def test_input_messages_json_withholds_ids_with_and_without_cache():
+    """`withheld_ids` mask a state statement's `capability_id`, including in a fragment cached before they were given.
+
+    Unit test: an agent run withholds the ids of the statements in its history from its first request on, so a cached
+    fragment the ids reach later isn't observable through the public API.
+    """
+    settings = InstrumentationSettings()
+    cache: MessageJsonCache = {}
+    message = ModelRequest(
+        parts=[StatePart(key='status', content='ok', source=OperatorSource(), capability_id='tenant.example')]
+    )
+
+    assert b'tenant.example' in settings._input_messages_json([message], cache)  # pyright: ignore[reportPrivateUsage]
+    withheld = frozenset({'tenant.example'})
+    for json_cache in (cache, None):
+        serialized = settings._input_messages_json([message], json_cache, withheld)  # pyright: ignore[reportPrivateUsage]
+        assert b'tenant.example' not in serialized and b'[REDACTED]' in serialized
 
 
 def test_input_messages_json_evicts_entries_for_dropped_messages():
@@ -621,6 +738,7 @@ async def test_instrumented_model_stream(capfire: CaptureLogfire):
                     'gen_ai.usage.output_tokens': 400,
                     'operation.cost': 0.00475,
                     'gen_ai.client.operation.time_to_first_chunk': IsFloat(),
+                    'gen_ai.response.time_to_first_chunk': IsFloat(),
                 },
             },
         ]
@@ -718,6 +836,7 @@ async def test_instrumented_model_stream_break(capfire: CaptureLogfire):
                     'gen_ai.usage.output_tokens': 400,
                     'operation.cost': 0.00475,
                     'gen_ai.client.operation.time_to_first_chunk': IsFloat(),
+                    'gen_ai.response.time_to_first_chunk': IsFloat(),
                     'logfire.exception.fingerprint': '0000000000000000000000000000000000000000000000000000000000000000',
                     'logfire.level_num': 17,
                 },
@@ -865,10 +984,12 @@ Fix the errors and try again.\
                             ],
                         }
                     ],
+                    'pydantic_ai.instructions': [{'source': None, 'name': None, 'dynamic': False}],
                     'gen_ai.response.model': 'gpt-4o-2024-11-20',
                     'gen_ai.system_instructions': [{'type': 'text', 'content': 'instructions'}],
                     'gen_ai.usage.input_tokens': 100,
                     'gen_ai.usage.output_tokens': 200,
+                    'gen_ai.usage.reasoning.output_tokens': 30,
                     'gen_ai.usage.cache_creation.input_tokens': 10,
                     'gen_ai.usage.cache_read.input_tokens': 20,
                     'gen_ai.usage.details.reasoning_tokens': 30,
@@ -883,6 +1004,7 @@ Fix the errors and try again.\
                             'gen_ai.input.messages': {'type': 'array'},
                             'gen_ai.output.messages': {'type': 'array'},
                             'gen_ai.system_instructions': {'type': 'array'},
+                            'pydantic_ai.instructions': {'type': 'array'},
                             'model_request_parameters': {'type': 'object'},
                         },
                     },
@@ -1007,9 +1129,59 @@ def test_messages_to_otel_message_parts_tool_availability_delta(include_content:
     [system_message, user_message] = settings.messages_to_otel_messages(messages)
     assert system_message['role'] == 'system'
     assert system_message['parts'] == snapshot(
-        [{'type': 'text', 'content': 'Tool availability changed: +lookup_exchange_rate'}]
+        [
+            {
+                'type': 'text',
+                'content': 'Tool availability changed: +lookup_exchange_rate',
+                'kind': 'tool-availability-delta',
+            }
+        ]
     )
     assert user_message['role'] == 'user'
+
+
+async def test_tool_availability_announcement_on_a_model_without_tool_addition_is_not_marked(capfire: CaptureLogfire):
+    """A model with no native tool addition reads the reveal as a system prompt, which the request span records unmarked.
+
+    The span records the history `prepare_messages` produced, so the `ToolAvailabilityDeltaPart` is already the
+    announcement the model saw and carries no `kind`. Only the stored history's rendering of the delta does.
+    """
+    announcement = 'The following tool(s) are now available: `later`'
+
+    def later() -> str:
+        return 'later ran'  # pragma: no cover
+
+    toolset = FunctionToolset()
+
+    @toolset.tool_plain
+    def unlock() -> str:
+        toolset.add_function(later, name='later')
+        return 'unlocked'
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('unlock', {}, tool_call_id='c1')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(
+        FunctionModel(respond, profile={'supports_inline_system_prompts': True}),
+        toolsets=[toolset],
+        capabilities=[Instrumentation(settings=InstrumentationSettings(version=5))],
+    )
+    result = await agent.run('go')
+
+    stored = InstrumentationSettings(version=5).messages_to_otel_messages(result.all_messages())
+    assert [part for message in stored for part in message['parts'] if 'kind' in part] == snapshot(
+        [{'type': 'text', 'content': 'Tool availability changed: +later', 'kind': 'tool-availability-delta'}]
+    )
+
+    spans = capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)
+    request_inputs = [
+        span['attributes']['gen_ai.input.messages'] for span in spans if 'gen_ai.input.messages' in span['attributes']
+    ]
+    sent = [part for message in request_inputs[-1] for part in message['parts'] if part.get('content') == announcement]
+    assert sent == [{'type': 'text', 'content': announcement}]
+    assert not [part for inputs in request_inputs for message in inputs for part in message['parts'] if 'kind' in part]
 
 
 def test_messages_to_otel_messages_leave_out_instruction_baselines():
@@ -1932,6 +2104,7 @@ async def test_response_cost_error(capfire: CaptureLogfire, monkeypatch: pytest.
                     },
                     'gen_ai.usage.input_tokens': 100,
                     'gen_ai.usage.output_tokens': 200,
+                    'gen_ai.usage.reasoning.output_tokens': 30,
                     'gen_ai.usage.cache_creation.input_tokens': 10,
                     'gen_ai.usage.cache_read.input_tokens': 20,
                     'gen_ai.usage.details.reasoning_tokens': 30,
@@ -2877,6 +3050,104 @@ async def test_instrumented_model_request_error(capfire: CaptureLogfire):
     assert 'gen_ai.usage.input_tokens' not in spans[0]['attributes']
 
 
+@pytest.mark.parametrize(
+    'headers,include_content,expected',
+    [
+        ({'X-Request-Id': 'req-123'}, True, 'req-123'),
+        ({'x-request-id': 'req-123'}, False, 'req-123'),
+        ({'request-id': 'req_anthropic'}, False, 'req_anthropic'),
+        ({'x-request-id': 'req-123', 'request-id': 'req_other'}, True, 'req-123'),
+        ({'retry-after': '1'}, True, None),
+        (None, True, None),
+    ],
+)
+@pytest.mark.parametrize('stream', [False, True])
+async def test_instrumented_model_http_error_records_provider_request_id(
+    capfire: CaptureLogfire, headers: dict[str, str] | None, include_content: bool, expected: str | None, stream: bool
+):
+    """A failed request's span carries the provider's request ID, even with `include_content=False`."""
+
+    class HTTPErrorModel(MyModel):
+        async def request(
+            self,
+            messages: list[ModelMessage],
+            model_settings: ModelSettings | None,
+            model_request_parameters: ModelRequestParameters,
+        ) -> ModelResponse:
+            raise ModelHTTPError(500, 'gpt-4o', body='boom', headers=headers)
+
+        @asynccontextmanager
+        async def request_stream(
+            self,
+            messages: list[ModelMessage],
+            model_settings: ModelSettings | None,
+            model_request_parameters: ModelRequestParameters,
+            run_context: RunContext[Any] | None = None,
+        ) -> AsyncGenerator[StreamedResponse]:
+            raise ModelHTTPError(500, 'gpt-4o', body='boom', headers=headers)
+            yield  # pragma: no cover
+
+    model = InstrumentedModel(HTTPErrorModel(), InstrumentationSettings(include_content=include_content))
+    messages: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart('Hello')], timestamp=IsDatetime())]
+
+    with pytest.raises(ModelHTTPError):
+        if stream:
+            async with model.request_stream(messages, None, ModelRequestParameters()):
+                pass  # pragma: no cover
+        else:
+            await model.request(messages, None, ModelRequestParameters())
+
+    [span] = capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)
+    assert span['attributes'].get('pydantic_ai.provider.request_id') == expected
+    assert 'gen_ai.response.id' not in span['attributes']
+
+
+@pytest.mark.parametrize('stream', [False, True])
+async def test_agent_http_error_records_provider_request_id(capfire: CaptureLogfire, stream: bool):
+    """Through the agent's `Instrumentation` capability, the failed `chat` span carries the provider's request ID too."""
+
+    def fail(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        raise ModelHTTPError(500, 'gpt-4o', body='boom', headers={'x-request-id': 'req-123'})
+
+    async def fail_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        raise ModelHTTPError(500, 'gpt-4o', body='boom', headers={'x-request-id': 'req-123'})
+        yield  # pragma: no cover
+
+    agent = Agent(
+        FunctionModel(fail, stream_function=fail_stream),
+        capabilities=[Instrumentation(settings=InstrumentationSettings(include_content=False))],
+    )
+
+    with pytest.raises(ModelHTTPError):
+        if stream:
+            async with agent.run_stream('Hello'):
+                pass  # pragma: no cover
+        else:
+            await agent.run('Hello')
+
+    spans = capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)
+    [chat] = [span for span in spans if span['name'].startswith('chat ')]
+    assert chat['attributes']['pydantic_ai.provider.request_id'] == 'req-123'
+
+
+async def test_instrumented_model_non_http_error_has_no_provider_request_id(capfire: CaptureLogfire):
+    class ErrorModel(MyModel):
+        async def request(
+            self,
+            messages: list[ModelMessage],
+            model_settings: ModelSettings | None,
+            model_request_parameters: ModelRequestParameters,
+        ) -> ModelResponse:
+            raise ModelAPIError('gpt-4o', 'connection failed')
+
+    model = InstrumentedModel(ErrorModel())
+    with pytest.raises(ModelAPIError):
+        await model.request([ModelRequest(parts=[UserPromptPart('Hello')])], None, ModelRequestParameters())
+
+    [span] = capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)
+    assert 'pydantic_ai.provider.request_id' not in span['attributes']
+
+
 async def test_wrapped_model_receives_unprepared_request():
     """The wrapped model must be handed the originals, not the span's prepared context.
 
@@ -2992,11 +3263,14 @@ async def test_later_request_spans_mark_answered_request_scoped_prompts(capfire:
         [
             [
                 {'role': 'user', 'parts': [{'type': 'text', 'content': 'Weather in Paris, then Oslo?'}]},
-                {'role': 'system', 'parts': [{'type': 'text', 'content': 'Reminder 1.'}]},
+                {'role': 'system', 'parts': [{'type': 'text', 'content': 'Reminder 1.', 'scope': 'request'}]},
             ],
             [
                 {'role': 'user', 'parts': [{'type': 'text', 'content': 'Weather in Paris, then Oslo?'}]},
-                {'role': 'system', 'parts': [{'type': 'text', 'content': 'Reminder 1.', 'visible': False}]},
+                {
+                    'role': 'system',
+                    'parts': [{'type': 'text', 'content': 'Reminder 1.', 'scope': 'request', 'visible': False}],
+                },
                 {
                     'role': 'assistant',
                     'parts': [
@@ -3009,11 +3283,14 @@ async def test_later_request_spans_mark_answered_request_scoped_prompts(capfire:
                         {'type': 'tool_call_response', 'id': 'call_0', 'name': 'get_weather', 'result': 'Paris: 18C'}
                     ],
                 },
-                {'role': 'system', 'parts': [{'type': 'text', 'content': 'Reminder 2.'}]},
+                {'role': 'system', 'parts': [{'type': 'text', 'content': 'Reminder 2.', 'scope': 'request'}]},
             ],
             [
                 {'role': 'user', 'parts': [{'type': 'text', 'content': 'Weather in Paris, then Oslo?'}]},
-                {'role': 'system', 'parts': [{'type': 'text', 'content': 'Reminder 1.', 'visible': False}]},
+                {
+                    'role': 'system',
+                    'parts': [{'type': 'text', 'content': 'Reminder 1.', 'scope': 'request', 'visible': False}],
+                },
                 {
                     'role': 'assistant',
                     'parts': [
@@ -3026,7 +3303,10 @@ async def test_later_request_spans_mark_answered_request_scoped_prompts(capfire:
                         {'type': 'tool_call_response', 'id': 'call_0', 'name': 'get_weather', 'result': 'Paris: 18C'}
                     ],
                 },
-                {'role': 'system', 'parts': [{'type': 'text', 'content': 'Reminder 2.', 'visible': False}]},
+                {
+                    'role': 'system',
+                    'parts': [{'type': 'text', 'content': 'Reminder 2.', 'scope': 'request', 'visible': False}],
+                },
                 {
                     'role': 'assistant',
                     'parts': [
@@ -3039,7 +3319,7 @@ async def test_later_request_spans_mark_answered_request_scoped_prompts(capfire:
                         {'type': 'tool_call_response', 'id': 'call_1', 'name': 'get_weather', 'result': 'Oslo: 18C'}
                     ],
                 },
-                {'role': 'system', 'parts': [{'type': 'text', 'content': 'Reminder 3.'}]},
+                {'role': 'system', 'parts': [{'type': 'text', 'content': 'Reminder 3.', 'scope': 'request'}]},
             ],
         ]
     )
@@ -3054,13 +3334,13 @@ async def test_answered_request_scoped_prompt_marker_without_content(capfire: Ca
     assert _chat_span_input_messages(capfire)[-1] == snapshot(
         [
             {'role': 'user', 'parts': [{'type': 'text'}]},
-            {'role': 'system', 'parts': [{'type': 'text', 'visible': False}]},
+            {'role': 'system', 'parts': [{'type': 'text', 'scope': 'request', 'visible': False}]},
             {'role': 'assistant', 'parts': [{'type': 'tool_call', 'id': 'call_0', 'name': 'get_weather'}]},
             {'role': 'user', 'parts': [{'type': 'tool_call_response', 'id': 'call_0', 'name': 'get_weather'}]},
-            {'role': 'system', 'parts': [{'type': 'text', 'visible': False}]},
+            {'role': 'system', 'parts': [{'type': 'text', 'scope': 'request', 'visible': False}]},
             {'role': 'assistant', 'parts': [{'type': 'tool_call', 'id': 'call_1', 'name': 'get_weather'}]},
             {'role': 'user', 'parts': [{'type': 'tool_call_response', 'id': 'call_1', 'name': 'get_weather'}]},
-            {'role': 'system', 'parts': [{'type': 'text'}]},
+            {'role': 'system', 'parts': [{'type': 'text', 'scope': 'request'}]},
         ]
     )
 
@@ -3094,7 +3374,7 @@ async def test_answered_request_scoped_prompts_are_absent_from_later_spans(capfi
                 'role': 'user',
                 'parts': [{'type': 'tool_call_response', 'id': 'call_1', 'name': 'get_weather', 'result': 'Oslo: 18C'}],
             },
-            {'role': 'system', 'parts': [{'type': 'text', 'content': 'Reminder 3.'}]},
+            {'role': 'system', 'parts': [{'type': 'text', 'content': 'Reminder 3.', 'scope': 'request'}]},
         ]
     )
 
@@ -3125,7 +3405,10 @@ async def test_instrumented_model_marks_answered_request_scoped_prompts(capfire:
         [
             [
                 {'role': 'user', 'parts': [{'type': 'text', 'content': 'Weather in Paris?'}]},
-                {'role': 'system', 'parts': [{'type': 'text', 'content': 'Reminder 1.', 'visible': False}]},
+                {
+                    'role': 'system',
+                    'parts': [{'type': 'text', 'content': 'Reminder 1.', 'scope': 'request', 'visible': False}],
+                },
                 {
                     'role': 'assistant',
                     'parts': [
@@ -3138,7 +3421,7 @@ async def test_instrumented_model_marks_answered_request_scoped_prompts(capfire:
                         {'type': 'tool_call_response', 'id': 'call_1', 'name': 'get_weather', 'result': 'Paris: 18C'}
                     ],
                 },
-                {'role': 'system', 'parts': [{'type': 'text', 'content': 'Reminder 2.'}]},
+                {'role': 'system', 'parts': [{'type': 'text', 'content': 'Reminder 2.', 'scope': 'request'}]},
             ]
         ]
     )
@@ -3169,12 +3452,15 @@ async def test_messages_to_otel_messages_override_applies_to_marked_spans(capfir
         for messages in _chat_span_input_messages(capfire)
     ] == snapshot(
         [
-            [{'type': 'text', 'content': 'REMINDER 1.'}],
-            [{'type': 'text', 'content': 'REMINDER 1.', 'visible': False}, {'type': 'text', 'content': 'REMINDER 2.'}],
+            [{'type': 'text', 'content': 'REMINDER 1.', 'scope': 'request'}],
             [
-                {'type': 'text', 'content': 'REMINDER 1.', 'visible': False},
-                {'type': 'text', 'content': 'REMINDER 2.', 'visible': False},
-                {'type': 'text', 'content': 'REMINDER 3.'},
+                {'type': 'text', 'content': 'REMINDER 1.', 'scope': 'request', 'visible': False},
+                {'type': 'text', 'content': 'REMINDER 2.', 'scope': 'request'},
+            ],
+            [
+                {'type': 'text', 'content': 'REMINDER 1.', 'scope': 'request', 'visible': False},
+                {'type': 'text', 'content': 'REMINDER 2.', 'scope': 'request', 'visible': False},
+                {'type': 'text', 'content': 'REMINDER 3.', 'scope': 'request'},
             ],
         ]
     )
@@ -3210,7 +3496,7 @@ async def test_answered_request_scoped_prompt_left_unmarked_when_an_override_res
     assert _chat_span_input_messages(capfire) == snapshot(
         [
             [
-                {'role': 'system', 'parts': [{'type': 'text', 'content': 'Reminder 1.'}]},
+                {'role': 'system', 'parts': [{'type': 'text', 'content': 'Reminder 1.', 'scope': 'request'}]},
                 {'role': 'assistant', 'parts': [{'type': 'text', 'content': 'Sunny.'}]},
             ]
         ]
@@ -3536,3 +3822,268 @@ def test_response_part_renders_as_classified(part_type: type, version: Literal[5
         TextPart('It is sunny in Paris.'),
         version,
     )
+
+
+async def test_instrumented_model_excludes_message_history(capfire: CaptureLogfire):
+    """`include_message_history=False` records only the current request's messages on a model request span.
+
+    Unit test because a cassette holds the request a provider served, not the span it ends.
+    """
+    model = InstrumentedModel(MyModel(), InstrumentationSettings(include_message_history=False))
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Earlier')], timestamp=IsDatetime()),
+        ModelResponse(parts=[TextPart('Earlier answer')]),
+        ModelRequest(parts=[UserPromptPart('Hello')], timestamp=IsDatetime()),
+    ]
+    await model.request(messages, model_settings=None, model_request_parameters=ModelRequestParameters())
+
+    attrs = capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)[0]['attributes']
+    assert attrs['gen_ai.input.messages'] == snapshot(
+        [{'role': 'user', 'parts': [{'type': 'text', 'content': 'Hello'}]}]
+    )
+
+
+@dataclass(kw_only=True)
+class _ReportPart(DataCapabilityPart[str], namespace='test_instrumented', name='report', tag='report'):
+    """A report a capability records as data, such as a sub-agent's."""
+
+
+@dataclass(kw_only=True)
+class _AttachmentPart(DataCapabilityPart, namespace='test_instrumented', name='attachment', tag='attachment'):
+    """Data with files in it, which render as OTel parts of their own."""
+
+
+@dataclass
+class _Researcher(AbstractCapability[object]):
+    """A capability the run has, so the parts recorded under its id keep it."""
+
+
+@pytest.mark.parametrize('include_content', [True, False])
+def test_otel_parts_record_their_provenance(include_content: bool):
+    """Each part records where it came from, so a reader of `pydantic_ai.all_messages` can rebuild it as it was stored.
+
+    The keys are ids, names and flags, so they're recorded without content too, except a state key, which can be a
+    path, a source's author, which can name an agent the model created, and a compaction part's metadata keys, which a
+    client can set. Unit test because it checks each part's OTel rendering, which no provider request carries.
+    """
+    settings = InstrumentationSettings(include_content=include_content)
+
+    def text(content: str) -> dict[str, str]:
+        return {'type': 'text', 'content': content} if include_content else {'type': 'text'}
+
+    def author(name: str) -> dict[str, str]:
+        return {'source_author': name} if include_content else {}
+
+    assert SystemPromptPart('Be brief.').otel_message_parts(settings) == [text('Be brief.')]
+    assert SystemPromptPart('3 requests left.', scope='request').otel_message_parts(settings) == [
+        {**text('3 requests left.'), 'scope': 'request'}
+    ]
+    assert SystemPromptPart('Catalog v1.', context_id='system_prompt:catalog').otel_message_parts(settings) == [
+        {**text('Catalog v1.'), 'context_id': 'system_prompt:catalog'}
+    ]
+
+    report = _ReportPart(content='Done.', source=ModelSource('research agent'), capability_id='research')
+    assert report.otel_message_parts(settings) == [
+        {
+            **text('Done.'),
+            'capability_kind': 'test_instrumented.report',
+            'capability_id': 'research',
+            'source_kind': 'model',
+            'source_authority': 'none',
+            **author('research agent'),
+        }
+    ]
+    imported = _ReportPart(content='Reminder.', source=ImportedSource('Claude Code'))
+    assert imported.otel_message_parts(settings) == [
+        {
+            **text('Reminder.'),
+            'capability_kind': 'test_instrumented.report',
+            'source_kind': 'imported',
+            'source_authority': 'none',
+            **author('Claude Code'),
+        }
+    ]
+    fetched = _ReportPart(content='Page.', source=ToolResultSource(tool_name='fetch'))
+    assert fetched.otel_message_parts(settings) == [
+        {
+            **text('Page.'),
+            'capability_kind': 'test_instrumented.report',
+            'source_kind': 'tool-result',
+            'source_authority': 'none',
+        }
+    ]
+    # A file isn't a text part, so it carries no provenance of its own: the text parts beside it do.
+    attachment = _AttachmentPart(
+        content=['The chart:', ImageUrl('https://example.com/chart.png')], source=ToolResultSource(tool_name='plot')
+    )
+    text_part, file_part = attachment.otel_message_parts(settings)
+    assert text_part == {
+        **text('The chart:'),
+        'capability_kind': 'test_instrumented.attachment',
+        'source_kind': 'tool-result',
+        'source_authority': 'none',
+    }
+    assert file_part['type'] != 'text' and 'capability_kind' not in file_part
+
+    state = StatePart(key='cart', content='2 items', source=UserSource(), capability_id='shop', on_change='rewrite')
+    withdrawal = StatePart(key='cart', content='', source=UserSource(), withdrawn=True)
+    key = {'state_key': 'cart'} if include_content else {}
+    assert [*state.otel_message_parts(settings), *withdrawal.otel_message_parts(settings)] == [
+        {
+            **text('2 items'),
+            'capability_kind': 'pydantic_ai.state',
+            'state_statement': 'baseline',
+            'state_on_change': 'rewrite',
+            'state_withdrawn': False,
+            'record_id': state.record_id,
+            'capability_id': 'shop',
+            **key,
+        },
+        {
+            **text(''),
+            'capability_kind': 'pydantic_ai.state',
+            'state_statement': 'withdrawal',
+            'state_on_change': 'append',
+            'state_withdrawn': True,
+            'record_id': withdrawal.record_id,
+            **key,
+        },
+    ]
+
+    truncation = CompactionPart(
+        '3 messages were left out.', kind='truncation', metadata={'summarized': True, 'note': 'SECRET-metadata'}
+    )
+    assert truncation.otel_message_parts(settings) == [
+        {
+            **text('3 messages were left out.'),
+            'compaction_kind': 'truncation',
+            **({'compaction_metadata_keys': ['summarized', 'note']} if include_content else {}),
+        }
+    ]
+    assert 'SECRET-metadata' not in repr(truncation.otel_message_parts(settings))
+    summary = CompactionPart('Summary.')
+    assert summary.otel_message_parts(settings) == [{**text('Summary.'), 'compaction_kind': 'summary'}]
+
+
+async def test_run_span_withholds_the_id_of_a_data_part_from_a_capability_the_run_lacks(capfire: CaptureLogfire):
+    """A data part in history from a capability the run doesn't have is recorded with its id masked, as state is.
+
+    Nothing says whether that id was derived from an MCP server's URL. An id of a capability the run has is kept, and
+    the part's source is recorded either way. Unit test because it checks the run span, which no provider request
+    carries.
+    """
+    history: list[ModelMessage] = [
+        ModelRequest(
+            parts=[
+                UserPromptPart('Research both.'),
+                _ReportPart(content='First.', source=ModelSource('research agent'), capability_id='docs.example'),
+                _ReportPart(content='Second.', source=ModelSource('research agent'), capability_id='research'),
+            ]
+        ),
+        ModelResponse(parts=[TextPart('Done.')]),
+    ]
+    settings = InstrumentationSettings(include_content=False)
+    agent = Agent(TestModel(), capabilities=[_Researcher(id='research'), Instrumentation(settings=settings)])
+
+    await agent.run('Summarize.', message_history=history)
+
+    [run] = [
+        span
+        for span in capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)
+        if 'pydantic_ai.all_messages' in span['attributes']
+    ]
+    reports = [
+        part
+        for message in run['attributes']['pydantic_ai.all_messages']
+        for part in message['parts']
+        if part.get('capability_kind') == 'test_instrumented.report'
+    ]
+    assert reports == snapshot(
+        [
+            {
+                'type': 'text',
+                'capability_kind': 'test_instrumented.report',
+                'source_kind': 'model',
+                'source_authority': 'none',
+                'capability_id': '[REDACTED]',
+            },
+            {
+                'type': 'text',
+                'capability_kind': 'test_instrumented.report',
+                'source_kind': 'model',
+                'source_authority': 'none',
+                'capability_id': 'research',
+            },
+        ]
+    )
+    assert 'docs.example' not in str(run['attributes'])
+
+
+async def test_fallback_model_request_span_withholds_the_id_of_a_data_part_from_a_capability_the_run_lacks(
+    capfire: CaptureLogfire,
+):
+    """A `FallbackModel` request span withholds a data part's id as the run span does.
+
+    `FallbackModel` leaves the history for the model that serves the request to render, so its `chat` span records the
+    data parts themselves, with their ids. Unit test because it checks the span's message attributes, which no provider
+    request carries.
+    """
+    history: list[ModelMessage] = [
+        ModelRequest(
+            parts=[
+                UserPromptPart('Research both.'),
+                _ReportPart(content='First.', source=ModelSource('research agent'), capability_id='docs.example'),
+                _ReportPart(content='Second.', source=ModelSource('research agent'), capability_id='research'),
+            ]
+        ),
+        ModelResponse(parts=[TextPart('Done.')]),
+    ]
+    settings = InstrumentationSettings(include_content=False)
+    agent = Agent(
+        FallbackModel(TestModel()), capabilities=[_Researcher(id='research'), Instrumentation(settings=settings)]
+    )
+
+    await agent.run('Summarize.', message_history=history)
+
+    [chat] = [
+        span
+        for span in capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)
+        if 'gen_ai.input.messages' in span['attributes']
+    ]
+    reports = [
+        part
+        for message in chat['attributes']['gen_ai.input.messages']
+        for part in message['parts']
+        if part.get('capability_kind') == 'test_instrumented.report'
+    ]
+    assert [part['capability_id'] for part in reports] == ['[REDACTED]', 'research']
+    assert 'docs.example' not in str(chat['attributes'])
+
+
+async def test_standalone_instrumented_model_withholds_every_part_capability_id(capfire: CaptureLogfire):
+    """A standalone `InstrumentedModel` doesn't know a run's capabilities, so it withholds every part's id.
+
+    That includes an id the application chose, as nothing says it wasn't derived from an MCP server's URL. Unit test
+    because it checks the span's message attributes, which no provider request carries.
+    """
+    model = InstrumentedModel(MyModel(), InstrumentationSettings())
+    messages: list[ModelMessage] = [
+        ModelRequest(
+            parts=[
+                StatePart(key='stock', content='4 left', source=UserSource(), capability_id='warehouse'),
+                _ReportPart(content='Done.', source=ModelSource('research agent'), capability_id='docs.example'),
+            ]
+        )
+    ]
+
+    await model.request(messages, model_settings=None, model_request_parameters=ModelRequestParameters())
+
+    [chat] = capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)
+    ids = [
+        part['capability_id']
+        for message in chat['attributes']['gen_ai.input.messages']
+        for part in message['parts']
+        if 'capability_id' in part
+    ]
+    assert ids == ['[REDACTED]', '[REDACTED]']
+    assert 'warehouse' not in str(chat['attributes']) and 'docs.example' not in str(chat['attributes'])

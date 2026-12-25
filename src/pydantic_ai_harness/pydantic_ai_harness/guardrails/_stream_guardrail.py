@@ -13,16 +13,17 @@ from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, Ins
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     AgentStreamEvent,
+    ModelResponseRejectedEvent,
     PartDeltaEvent,
     PartEndEvent,
     PartStartEvent,
+    RetryFeedbackPart,
     TextPart,
     ThinkingPart,
     ToolCallPart,
     ToolCallPartDelta,
 )
 from pydantic_ai.tools import AgentDepsT, RunContext
-from pydantic_ai_harness._durable import in_durable_context
 from pydantic_ai_harness.guardrails._exceptions import OutputBlocked
 from pydantic_ai_harness.guardrails._shared import GuardOutcome, as_guards, evaluate_all, trace_block, trace_redaction
 
@@ -206,7 +207,11 @@ class StreamGuardrail(AbstractCapability[AgentDepsT]):
     a delta for a part already released is dropped.
 
     The guard screens the run's event stream: `run_stream_events()`, the `event_stream_handler`
-    argument to a run, `node.stream()` under `iter()`, and UI adapters. A `ProcessEventStream`
+    argument to a run, `node.stream()` under `iter()`, and UI adapters. A
+    [`ModelResponseRejectedEvent`][pydantic_ai.messages.ModelResponseRejectedEvent] passes with its
+    response's text, thinking and tool-call parts left out, as the stream already carried what the
+    guard released of them, and with what can quote them, its response's `provider_details` and its
+    retry feedback's `content`, left empty. A `ProcessEventStream`
     capability and an `on_event` hook see each event before the guard, so they are not screened.
     `run_stream()` is not screened: its `stream_text()`, `stream_output()` and `stream_response()`
     read the accumulated response, which never carries a replacement and can hold the start of a
@@ -220,6 +225,8 @@ class StreamGuardrail(AbstractCapability[AgentDepsT]):
     before any capability wraps them, and in a realtime session, whose single event stream would
     stay held from the first tool call until the session closes.
     """
+
+    telemetry_namespace = 'guardrail'
 
     guard: StreamGuardrailFunc[AgentDepsT] | Sequence[StreamGuardrailFunc[AgentDepsT]]
     """One callable, or several run in order, deciding what happens to each streamed part.
@@ -238,7 +245,7 @@ class StreamGuardrail(AbstractCapability[AgentDepsT]):
 
     async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
         """Refuse a run whose events the guard cannot hold back, before any model stream opens."""
-        if in_durable_context(ctx):
+        if ctx.durability.active:
             raise UserError(
                 'StreamGuardrail cannot run under durable execution: the durable model request streams its events '
                 "to the durability's event stream handler before any capability wraps them, so they would not be "
@@ -259,6 +266,18 @@ class StreamGuardrail(AbstractCapability[AgentDepsT]):
         """Hold each screened part's events until the guard has decided on the complete part."""
         hold = _Hold(partial(self._screen, ctx))
         async for event in stream:
+            if isinstance(event, ModelResponseRejectedEvent):
+                # The verdicts apply to the part events, so the rejected response's own parts are as the model
+                # streamed them: a value the guard redacted, or a part cut short before the guard saw it complete.
+                # Retry feedback and provider details can quote them, like a `ModelRetry` message, an output
+                # validation error's `input` or the logprobs of an OpenAI Chat model; the history keeps them, and the
+                # retry sends the model the feedback the history holds, not this copy.
+                parts = [part for part in event.response.parts if not _is_part(part)]
+                reason = event.reason
+                if isinstance(reason, RetryFeedbackPart):
+                    reason = replace(reason, content='')
+                response = replace(event.response, parts=parts, provider_details=None)
+                event = replace(event, response=response, reason=reason)
             for released in await hold.feed(event):
                 yield released
         for released in await hold.finish():
@@ -268,9 +287,10 @@ class StreamGuardrail(AbstractCapability[AgentDepsT]):
         self, ctx: RunContext[AgentDepsT], index: int, part: StreamGuardrailPart, held: list[AgentStreamEvent]
     ) -> list[AgentStreamEvent]:
         """Run the guard chain on the complete `part` at `index`, returning the `held` events to release."""
-        verdict, position = await evaluate_all(
-            as_guards(self.guard, capability='StreamGuardrail'), ctx, part, check_replacement=_replacement_check(part)
-        )
+        guards = as_guards(self.guard, capability='StreamGuardrail')
+        verdict, position = await evaluate_all(guards, ctx, part, check_replacement=_replacement_check(part))
+        # The chain is evaluated live, never replayed, so `position` is always in it.
+        guard = guards[position]
         match verdict.action:
             case 'allow':
                 return _replace_part(held, index, part) if isinstance(part, ToolCallPart) else held
@@ -281,7 +301,9 @@ class StreamGuardrail(AbstractCapability[AgentDepsT]):
             case 'block':
                 message = verdict.message or _DEFAULT_BLOCK_MESSAGE
                 tool_name = part.tool_name if isinstance(part, ToolCallPart) else None
-                trace_block(ctx, direction='stream', message=message, tool_name=tool_name)
+                trace_block(
+                    ctx, direction='stream', guard=guard, position=position, message=message, tool_name=tool_name
+                )
                 raise OutputBlocked(message)
             case 'retry' | 'approve':
                 raise UserError(

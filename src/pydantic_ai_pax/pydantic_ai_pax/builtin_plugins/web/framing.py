@@ -6,16 +6,23 @@ instead. So the server reads a side panel's headers once and the page frames onl
 """
 
 import re
+import time
 from collections.abc import Awaitable, Callable
 from urllib.parse import SplitResult, urlsplit
 
 import httpx
 from anyio import fail_after
 
+from pydantic_ai_pax.builtin_plugins.web.locks import KeyedLocks
+
 FetchHeaders = Callable[[str], Awaitable[httpx.Headers]]
 """Reads the response headers of a page that answers itself; raises `httpx.HTTPError` when it cannot."""
 FETCH_TIMEOUT = 5.0
 """Seconds to read a page's headers before showing it in a window of its own instead."""
+HEADERS_FOR = 600.0
+"""Seconds a page's headers are reused before they are read again, as its policy may change."""
+MAX_PAGES = 256
+"""Most pages whose headers are kept; the one read longest ago goes first."""
 FRAME_SOURCES = "'self' https: http://127.0.0.1:* http://localhost:*"
 """The pages the web UI's own `Content-Security-Policy` lets it frame: on the web over https, or on this machine."""
 
@@ -41,30 +48,43 @@ async def fetch_headers(url: str, *, transport: httpx.AsyncBaseTransport | None 
 
 
 class FrameCheck:
-    """Whether each page can be framed, fetching its headers once, whatever its query string."""
+    """Whether each page can be framed, fetching its headers once per `HEADERS_FOR`, whatever its query string."""
 
     def __init__(self, fetch: FetchHeaders = fetch_headers) -> None:
         self._fetch = fetch
-        self._headers: dict[str, httpx.Headers] = {}
-        """By the page's address without its query."""
+        self._headers: dict[str, tuple[float, httpx.Headers | None]] = {}
+        """When each page was read, and its headers or `None` when it could not be, by its address without its query,
+        oldest read first."""
+        self._reading = KeyedLocks[str]()
+        """One per page, so checks of a page while it is read wait for that read."""
 
     async def __call__(self, url: str, *, ancestor: str) -> bool:
         """Whether a page on the origin `ancestor`, such as `http://127.0.0.1:8000`, can show `url` in a frame.
 
         A page outside `FRAME_SOURCES`, or that cannot be read now, is not framed, which would show an error box;
-        one that could not be read is read again next time.
+        one that could not be read is read again next time, though not by the checks that waited for that read.
         """
         parts = urlsplit(url)
         if not (parts.scheme == 'https' or (parts.scheme == 'http' and parts.hostname in ('127.0.0.1', 'localhost'))):
             return False
         key = parts._replace(query='', fragment='').geturl()
-        if key not in self._headers:
-            try:
-                with fail_after(FETCH_TIMEOUT):
-                    self._headers[key] = await self._fetch(url)
-            except (httpx.HTTPError, httpx.InvalidURL, TimeoutError):
-                return False
-        return frameable(self._headers[key], page=url, ancestor=ancestor)
+        before = self._headers.get(key)
+        async with self._reading.hold(key):
+            read = self._headers.get(key)
+            if read is not before and read is not None and read[1] is None:
+                return False  # The read this check waited for failed: it is not tried again at once.
+            if read is None or read[1] is None or time.monotonic() - read[0] > HEADERS_FOR:
+                try:
+                    with fail_after(FETCH_TIMEOUT):
+                        headers = await self._fetch(url)
+                except (httpx.HTTPError, httpx.InvalidURL, TimeoutError):
+                    headers = None
+                read = (time.monotonic(), headers)
+                self._headers.pop(key, None)
+                self._headers[key] = read
+                while len(self._headers) > MAX_PAGES:
+                    del self._headers[next(iter(self._headers))]
+        return read[1] is not None and frameable(read[1], page=url, ancestor=ancestor)
 
 
 def frameable(headers: httpx.Headers, *, page: str, ancestor: str) -> bool:
@@ -101,7 +121,7 @@ def _frame_ancestors(policy: str) -> list[str] | None:
 
 
 def _matches(source: str, *, target: SplitResult, framer: SplitResult) -> bool:
-    """CSP's source matching for an ancestor, ignoring paths, which no `frame-ancestors` CLAI meets uses."""
+    """CSP's source matching for an ancestor, ignoring paths, which no `frame-ancestors` Pax meets uses."""
     if source == '*':
         return framer.scheme in _DEFAULT_PORTS
     if source == "'self'":

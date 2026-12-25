@@ -83,7 +83,7 @@ def repository(tmp_path: Path) -> tuple[Path, str]:
         ('src/pydantic_ai_pax/pydantic_ai_pax/customization.md', 'report-only'),
         ('src/pydantic_ai_pax/FILE_MAP.md', 'editable'),
         ('.macroscope/correctness/review-discipline.md', 'report-only'),
-        ('.github/workflows/shared/engine-zai.md', 'report-only'),
+        ('.github/workflows/shared/engine-refuseless.md', 'report-only'),
         ('src/pydantic_ai_harness/gh-aw/pydantic.md', 'report-only'),
         ('tests/harness/skills/temporal_workspace/skills/reviewer/SKILL.md', 'report-only'),
         ('docs/tools.md', 'excluded'),
@@ -542,12 +542,11 @@ def test_submitted_proposal_rejects_invalid_output(output: object, message: str)
         submitted_proposal(output)
 
 
-def test_compiled_publication_gate_and_health_dependencies():
+def test_compiled_publication_gate():
     """Require validated agent success before the compiled privileged handler runs."""
     path = Path(__file__).parents[1] / 'workflows/pydantic-ai-weekly-ce-audit.lock.yml'
     jobs = yaml.safe_load(path.read_text())['jobs']
-    assert jobs['activation']['needs'] == 'provider_health'
-    assert 'needs' not in jobs['provider_health']
+    assert 'provider_health' not in jobs
     steps = jobs['safe_outputs']['steps']
     gate = next(
         i
@@ -922,7 +921,7 @@ def test_task_reads_diff_with_stable_policy_and_fresh_history(
     review.mkdir()
     (review / 'candidate.diff').write_text('- Old wording\n+ Concise wording\n')
     monkeypatch.setenv('GITHUB_WORKSPACE', str(root))
-    monkeypatch.setenv('ANTHROPIC_BASE_URL', 'https://api.z.ai/api/anthropic')
+    monkeypatch.setenv('OPENAI_BASE_URL', 'https://api.refuseless.com/v1')
     shared.reset_context_state()
     seen: list[list[ModelMessage]] = []
     tool_names: set[str] = set()

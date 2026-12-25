@@ -223,3 +223,9 @@ else:
             warnings.filterwarnings('ignore', category=LogfireNotConfiguredWarning)
             with _logfire.span(*args, **kwargs) as span:
                 yield span
+
+
+def check_min_assertion_pass_rate(min_assertion_pass_rate: float | None) -> None:
+    """Raise a `ValueError` unless the minimum assertion pass rate is `None` or between 0 and 1."""
+    if min_assertion_pass_rate is not None and not 0 <= min_assertion_pass_rate <= 1:
+        raise ValueError('`min_assertion_pass_rate` must be between 0 and 1.')

@@ -15,8 +15,9 @@ from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterable, S
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import timedelta
+from functools import cache
 from importlib.util import find_spec
-from inspect import FrameInfo, unwrap
+from inspect import FrameInfo, currentframe, unwrap
 from pathlib import Path
 from textwrap import indent
 from typing import Any, ClassVar
@@ -30,16 +31,20 @@ from genai_prices import UpdatePrices
 from genai_prices.data_snapshot import get_snapshot
 from pytest_examples import CodeExample, EvalExample, find_examples
 from pytest_examples.config import ExamplesConfig as BaseExamplesConfig
+from pytest_examples.run_code import Arg, MockPrintFunction, PrintStatement, parent_frame_id
 from pytest_mock import MockerFixture
+from ruff.__main__ import find_ruff_bin
 
 from pydantic_ai import (
     AbstractToolset,
+    Agent,
     BinaryImage,
     Citation,
     ContentCitationAnchor,
     DocumentCitationSource,
     DocumentUrl,
     FilePart,
+    FunctionToolset,
     ImageUrl,
     MarkerCitationAnchor,
     ModelHTTPError,
@@ -55,6 +60,7 @@ from pydantic_ai import (
     ToolCallPart,
     ToolReturnPart,
     ToolsetTool,
+    UserContent,
     UserPromptPart,
     WebCitationSource,
 )
@@ -63,7 +69,7 @@ from pydantic_ai._utils import group_by_temporal
 from pydantic_ai.capabilities import BatchModelRequests
 from pydantic_ai.embeddings import EmbeddingModel, infer_embedding_model
 from pydantic_ai.embeddings.test import TestEmbeddingModel
-from pydantic_ai.exceptions import ModelAPIError, UnexpectedModelBehavior
+from pydantic_ai.exceptions import ModelAPIError, UnexpectedModelBehavior, UserError
 from pydantic_ai.images import ImageGenerationModel, infer_image_generation_model
 from pydantic_ai.images.test import TestImageGenerationModel
 from pydantic_ai.models import KnownModelName, Model, ModelRequestParameters, infer_model
@@ -72,6 +78,7 @@ from pydantic_ai.models.decision import DecisionModel, UnfillableRoute, UnsureRo
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.providers import Provider, infer_provider
 from pydantic_ai.realtime import RealtimeModel
 from pydantic_ai.realtime.codec import (
     AudioDelta,
@@ -84,10 +91,12 @@ from pydantic_ai.realtime.codec import (
     ToolCall,
     ToolResult,
 )
+from pydantic_ai.transcription import TranscriptionModel, infer_transcription_model
+from pydantic_ai.transcription.test import TestTranscriptionModel
 
 from .conftest import TestEnv, legacy_retry_prompt_part, try_import
 from .docs_model_aliases import resolve_model_aliases, restore_model_aliases
-from .function_model_prefix import TOOLS_CHANGE_MID_RUN
+from .function_model_prefix import HOOK_REWRITES_REQUEST, TOOLS_CHANGE_MID_RUN
 from .realtime_connections import InferredConnection
 
 with try_import() as imports_successful:
@@ -114,6 +123,18 @@ def blockbuster_enabled(request: pytest.FixtureRequest) -> bool:
     return True
 
 
+@cache
+def _ruff_base_args() -> tuple[str, ...]:
+    pyproject = Path(__file__).parent.parent / 'pyproject.toml'
+    lint = tomllib.loads(pyproject.read_text(encoding='utf-8'))['tool']['ruff']['lint']
+    held = ', '.join(
+        f'{json.dumps(name)} = {{ msg = {json.dumps(ban["msg"])} }}'
+        for name, ban in lint['flake8-tidy-imports']['banned-api'].items()
+        if name not in ExamplesConfig.asyncio_bans
+    )
+    return ('--config', str(pyproject), '--config', f'lint.flake8-tidy-imports.banned-api = {{ {held} }}')
+
+
 @dataclass
 class ExamplesConfig(BaseExamplesConfig):
     known_first_party: list[str] = field(default_factory=list[str])
@@ -137,15 +158,7 @@ class ExamplesConfig(BaseExamplesConfig):
     def ruff_config(self) -> tuple[str, ...]:
         config = super().ruff_config()
         config = tuple(arg for arg in config if not arg.startswith('--config='))
-        pyproject = Path(__file__).parent.parent / 'pyproject.toml'
-        config = (*config, '--config', str(pyproject))
-        lint = tomllib.loads(pyproject.read_text(encoding='utf-8'))['tool']['ruff']['lint']
-        held = ', '.join(
-            f'{json.dumps(name)} = {{ msg = {json.dumps(ban["msg"])} }}'
-            for name, ban in lint['flake8-tidy-imports']['banned-api'].items()
-            if name not in self.asyncio_bans
-        )
-        config = (*config, '--config', f'lint.flake8-tidy-imports.banned-api = {{ {held} }}')
+        config = (*config, *_ruff_base_args())
         if self.known_first_party:  # pragma: no branch
             config = (*config, '--config', f'lint.isort.known-first-party = {self.known_first_party}')
         if self.known_local_folder:
@@ -155,15 +168,31 @@ class ExamplesConfig(BaseExamplesConfig):
 
 RUNNABLE_HARNESS_PAGES = frozenset(
     {
+        'adaptive-reasoning.md',
         'artifact-scanning.md',
         'aws-lambda.md',
         'azure-durable-task.md',
+        'bubblewrap-sandbox.md',
+        'cdp-browser.md',
+        'compaction.md',
+        'computer-use.md',
+        'dbos.md',
         'deny-unanswered.md',
         'detect-loops.md',
+        'firecrawl-search.md',
+        'keenable-search.md',
         'memory.md',
+        'pax.md',
+        'peers.md',
         'permissions.md',
+        'plan-mode.md',
+        'prefect.md',
         'report-remaining-budget.md',
         'report-tool-errors.md',
+        'skills.md',
+        'smart-search.md',
+        'temporal.md',
+        'timers.md',
         'tool-budgets.md',
         'wrap-up-at-limits.md',
     }
@@ -181,6 +210,7 @@ _MOVES_CACHE_PREFIX = {
     'output_functions.py': (
         'the router hands its conversation, without its last response, to an agent with other instructions and tools'
     ),
+    'request_only_history.py': HOOK_REWRITES_REQUEST,
     'wrap_up_near_request_limit.py': (
         'a request-scoped prompt counts down the requests left, and the last request withdraws the function tools'
     ),
@@ -235,6 +265,8 @@ def find_filter_examples() -> Iterable[ParameterSet]:
                 )
             if title in _MOVES_CACHE_PREFIX:
                 marks.append(pytest.mark.moves_cache_prefix(reason=_MOVES_CACHE_PREFIX[title]))
+            if _HEAVY_IMPORTS.search(ex.source):
+                marks.append(pytest.mark.xdist_group(name='torch'))
             yield pytest.param(ex, id=test_id, marks=marks)
 
 
@@ -393,8 +425,8 @@ _TYPECHECK_TIMEOUT = 600
 def _typecheck_enabled() -> bool:
     """Whether to type-check the examples: pyright is installed and `TYPECHECK_EXAMPLES` isn't `false`.
 
-    Pyright comes with the default `lint` dependency group. CI leaves the check on only in the docs-only
-    job and the Python 3.14 all-extras jobs, rather than repeating it across the matrix.
+    Pyright comes with the default `lint` dependency group. CI leaves the check on only in the `docs-only`
+    job and the Python 3.14 `test-examples` leg, rather than repeating it across the matrix.
     """
     return os.getenv('TYPECHECK_EXAMPLES') != 'false' and find_spec('pyright') is not None
 
@@ -494,6 +526,42 @@ def _check_types(example: CodeExample, examples_type_errors: dict[str, list[str]
         pytest.fail('pyright failed:\n' + indent('\n'.join(type_errors), '  '), pytrace=False)
 
 
+def _run_once_across_workers(
+    tmp_path_factory: pytest.TempPathFactory,
+    name: str,
+    timeout: float,
+    poll_interval: float,
+    compute: Callable[[], dict[str, list[str]]],
+) -> dict[str, list[str]]:
+    if os.environ.get('PYTEST_XDIST_WORKER') is None:
+        return compute()  # pragma: lax no cover
+
+    # All workers of a session share the parent of their base temp directory.
+    shared_dir = tmp_path_factory.getbasetemp().parent
+    result_file = shared_dir / f'{name}.json'
+    try:
+        os.close(os.open(shared_dir / f'{name}.lock', os.O_CREAT | os.O_EXCL))
+    except FileExistsError:
+        deadline = time.monotonic() + timeout
+        while not result_file.exists():
+            if time.monotonic() > deadline:  # pragma: no cover
+                raise TimeoutError(f'Timed out waiting for another xdist worker to finish {name}')
+            time.sleep(poll_interval)
+    else:
+        try:
+            result: dict[str, object] = {'errors': compute()}
+        except Exception as e:  # pragma: no cover
+            result = {'failure': repr(e)}
+        tmp_file = result_file.with_suffix('.tmp')
+        tmp_file.write_text(json.dumps(result), encoding='utf-8')
+        tmp_file.replace(result_file)
+
+    cached_result = json.loads(result_file.read_text(encoding='utf-8'))
+    if failure := cached_result.get('failure'):  # pragma: no cover
+        raise RuntimeError(f'{name} failed: {failure}')
+    return cached_result['errors']
+
+
 @pytest.fixture(scope='session')
 def examples_type_errors(
     request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory
@@ -519,34 +587,14 @@ def examples_type_errors(
             ):
                 examples.append(example)
 
-    if os.environ.get('PYTEST_XDIST_WORKER') is None:
-        return _typecheck_examples(examples, tmp_path_factory.mktemp('pyright'))  # pragma: lax no cover
-
-    # All workers of a session share the parent of their base temp directory.
-    shared_dir = tmp_path_factory.getbasetemp().parent
-    result_file = shared_dir / 'docs-examples-pyright.json'
-    try:
-        os.close(os.open(shared_dir / 'docs-examples-pyright.lock', os.O_CREAT | os.O_EXCL))
-    except FileExistsError:
-        # Allow for the other worker's writing and pyright's startup on top of its own deadline.
-        deadline = time.monotonic() + _TYPECHECK_TIMEOUT + 60
-        while not result_file.exists():
-            if time.monotonic() > deadline:  # pragma: no cover
-                raise TimeoutError('Timed out waiting for another xdist worker to type-check the examples')
-            time.sleep(0.5)
-    else:
-        try:
-            result: dict[str, object] = {'errors': _typecheck_examples(examples, tmp_path_factory.mktemp('pyright'))}
-        except Exception as e:  # pragma: no cover
-            result = {'failure': repr(e)}
-        tmp_file = result_file.with_suffix('.tmp')
-        tmp_file.write_text(json.dumps(result), encoding='utf-8')
-        tmp_file.replace(result_file)
-
-    cached_result = json.loads(result_file.read_text(encoding='utf-8'))
-    if failure := cached_result.get('failure'):  # pragma: no cover
-        raise RuntimeError(f'Type-checking the examples failed: {failure}')
-    return cached_result['errors']
+    # Allow for the other worker's writing and pyright's startup on top of its own deadline.
+    return _run_once_across_workers(
+        tmp_path_factory,
+        'docs-examples-pyright',
+        _TYPECHECK_TIMEOUT + 60,
+        0.5,
+        lambda: _typecheck_examples(examples, tmp_path_factory.mktemp('pyright')),
+    )
 
 
 def test_typecheck_examples_shares_worker_result(
@@ -595,6 +643,153 @@ def test_typecheck_examples_reports_errors_at_their_source(tmp_path: Path, monke
         _check_types(example, errors)
 
 
+def _example_ruff_config(example: CodeExample) -> ExamplesConfig:
+    prefix_settings = example.prefix_settings()
+    python_version = prefix_settings.get('py')
+    ruff_target_version = 'py311'
+    if python_version:
+        python_version_info = tuple(int(v) for v in python_version.split('.'))
+        ruff_target_version = f'py{python_version_info[0]}{python_version_info[1]}'
+
+    requires = prefix_settings.get('requires')
+    known_local_folder = [Path(req).stem for req in requires.split(',')] if requires else []
+
+    known_first_party = ['pydantic_ai', 'pydantic_evals', 'pydantic_graph']
+    if _is_harness_page(example.path) or example.path.name == 'build-coding-agent.md':
+        # Harness pages and the coding-agent guide group harness imports with Pydantic AI's, like their package READMEs.
+        known_first_party.append('pydantic_ai_harness')
+
+    ruff_ignore: list[str] = ['D', 'Q001']
+    # `from bank_database import DatabaseConn` wrongly sorted in imports
+    # waiting for https://github.com/pydantic/pytest-examples/issues/43
+    # and https://github.com/pydantic/pytest-examples/issues/46
+    if 'import DatabaseConn' in example.source:
+        ruff_ignore.append('I001')
+
+    if noqa := prefix_settings.get('noqa', ''):
+        ruff_ignore.extend(noqa.upper().split())
+
+    line_length = int(prefix_settings.get('line_length', '88'))
+    return ExamplesConfig(
+        ruff_ignore=ruff_ignore,
+        target_version=ruff_target_version,  # type: ignore[reportArgumentType]
+        line_length=line_length,
+        isort=True,
+        upgrade=True,
+        quotes='single',
+        known_first_party=known_first_party,
+        known_local_folder=known_local_folder,
+    )
+
+
+def _lint_examples(examples: Sequence[CodeExample], work_dir: Path) -> dict[str, list[str]]:
+    """Lint all `examples` in batched ruff runs grouped by ruff config, returning errors by `_example_key`."""
+    by_config: dict[tuple[str, ...], list[CodeExample]] = {}
+    for example in examples:
+        by_config.setdefault(_example_ruff_config(example).ruff_config(), []).append(example)
+
+    ruff = find_ruff_bin()
+    errors: dict[str, list[str]] = {}
+    for group_idx, (ruff_args, group) in enumerate(by_config.items()):
+        group_dir = work_dir / f'group_{group_idx}'
+        group_dir.mkdir(parents=True, exist_ok=True)
+        by_name: dict[str, CodeExample] = {}
+        files: list[str] = []
+        for idx, example in enumerate(group):
+            file_path = group_dir / f'ex_{idx:04d}.py'
+            file_path.write_text(example.source, encoding='utf-8')
+            by_name[file_path.name] = example
+            files.append(str(file_path))
+
+        completed = subprocess.run(
+            [ruff, 'check', '--output-format=json', *ruff_args, *files],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        if completed.returncode not in (0, 1):  # pragma: no cover
+            raise RuntimeError(
+                f'Error running ruff, return code {completed.returncode}:\n{completed.stderr or completed.stdout}'
+            )
+        if completed.returncode == 1:
+            diagnostics: list[dict[str, Any]] = json.loads(completed.stdout)
+            for diag in diagnostics:
+                example = by_name[Path(diag['filename']).name]
+                line_no = int(diag['location']['row']) + example.start_line
+                col = int(diag['location']['column'])
+                code = diag.get('code') or ''
+                message = diag['message']
+                errors.setdefault(_example_key(example), []).append(f'{example.path}:{line_no}:{col}: {code} {message}')
+    return errors
+
+
+def _check_lint(example: CodeExample, lint_errors: dict[str, list[str]]) -> None:
+    if example_errors := lint_errors.get(_example_key(example)):
+        pytest.fail('ruff failed:\n' + indent('\n'.join(example_errors), '  '), pytrace=False)
+
+
+@pytest.fixture(scope='session')
+def examples_lint_errors(
+    request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory
+) -> dict[str, list[str]]:
+    """The ruff lint errors of all selected examples, run once per session in config-grouped batches."""
+    examples: list[CodeExample] = []
+    for item in request.session.items:
+        if (
+            isinstance(item, pytest.Function)
+            and item.originalname == 'test_docs_examples'
+            and isinstance(example := item.callspec.params['example'], CodeExample)
+        ):
+            prefix_settings = example.prefix_settings()
+            if not prefix_settings.get('lint', '').startswith('skip') and not _python_version_skip_reason(
+                prefix_settings.get('py'), prefix_settings.get('max_py')
+            ):
+                examples.append(example)
+
+    return _run_once_across_workers(
+        tmp_path_factory,
+        'docs-examples-ruff',
+        180,
+        0.1,
+        lambda: _lint_examples(examples, tmp_path_factory.mktemp('ruff')),
+    )
+
+
+def test_lint_examples_reports_errors_at_their_source(tmp_path: Path):
+    """Batched ruff linting reports errors at the example's markdown line offset and passes clean snippets."""
+    bad = CodeExample.create('import os\n\nx = 1\n', path=Path('docs/example.md'), start_line=10)
+    good = CodeExample.create('x = 1\n', path=Path('docs/example.md'), start_line=20)
+
+    errors = _lint_examples([bad, good], tmp_path)
+
+    assert errors == {'docs/example.md:10': [IsStr(regex=r'docs/example\.md:11:8: F401 .*')]}
+    _check_lint(good, errors)
+    with pytest.raises(pytest.fail.Exception, match='ruff failed:'):
+        _check_lint(bad, errors)
+
+
+def test_lint_examples_shares_worker_result(
+    tmp_path: Path, tmp_path_factory: pytest.TempPathFactory, mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch
+):
+    """The lock owner publishes lint errors once, and another worker reuses them without running ruff."""
+    worker_dir = tmp_path / 'worker'
+    worker_dir.mkdir()
+    mocker.patch.object(tmp_path_factory, 'getbasetemp', return_value=worker_dir)
+    example = CodeExample.create('x = 1\n')
+    example_params: dict[str, CodeExample] = {'example': example}
+    item = mocker.Mock(spec=pytest.Function, originalname='test_docs_examples')
+    item.callspec = mocker.Mock(params=example_params)
+    fixture_request = mocker.Mock(spec=pytest.FixtureRequest)
+    fixture_request.session.items = [item]
+    monkeypatch.setenv('PYTEST_XDIST_WORKER', 'gw0')
+    errors: dict[str, list[str]] = {'docs/example.md:10': ['lint error']}
+    lint = mocker.patch(f'{__name__}._lint_examples', return_value=errors)
+
+    assert unwrap(examples_lint_errors)(fixture_request, tmp_path_factory) == errors
+    assert unwrap(examples_lint_errors)(fixture_request, tmp_path_factory) == errors
+    lint.assert_called_once_with([example], mocker.ANY)
+
+
 @pytest.mark.parametrize('example', list(find_filter_examples()))
 def test_docs_examples(
     example: CodeExample,
@@ -604,14 +799,45 @@ def test_docs_examples(
     env: TestEnv,
     tmp_path_cwd: Path,
     vertex_provider_auth: None,
+    examples_lint_errors: dict[str, list[str]],
     examples_type_errors: dict[str, list[str]] | None,
     request: pytest.FixtureRequest,
 ):
+    prefix_settings = example.prefix_settings()
+    opt_test = prefix_settings.get('test', '')
+    opt_lint = prefix_settings.get('lint', '')
+    python_version = prefix_settings.get('py')
+    max_python_version = prefix_settings.get('max_py')
+    dunder_name = prefix_settings.get('dunder_name', '__main__')
+    requires = prefix_settings.get('requires')
+
+    _check_python_version(python_version, max_python_version)
+
+    if opt_test.startswith('skip') and opt_lint.startswith('skip'):
+        pytest.skip('both running code and lint skipped')
+
+    if not opt_lint.startswith('skip'):
+        # ruff and seem to black disagree here, not sure if that's easily fixable
+        if eval_example.update_examples:  # pragma: lax no cover
+            eval_example.config = _example_ruff_config(example)
+            eval_example.format_ruff(example)
+        else:
+            _check_lint(example, examples_lint_errors)
+
+    _check_types(example, examples_type_errors)
+
+    if opt_test.startswith('skip'):
+        pytest.skip(opt_test[4:].lstrip(' -') or 'running code skipped')
+    elif opt_test.startswith('ci_only') and os.getenv('GITHUB_ACTIONS', '').lower() != 'true':
+        pytest.skip(opt_test[7:].lstrip(' -') or 'running code skipped in local tests')  # pragma: lax no cover
+
     mocker.patch('pydantic_ai.agent.models.infer_model', side_effect=mock_infer_model)
     mocker.patch('pydantic_ai.embeddings.infer_embedding_model', side_effect=mock_infer_embedding_model)
     mocker.patch('pydantic_ai.images.infer_image_generation_model', side_effect=mock_infer_image_generation_model)
+    mocker.patch('pydantic_ai.transcription.infer_transcription_model', side_effect=mock_infer_transcription_model)
     mocker.patch('pydantic_ai._utils.group_by_temporal', side_effect=mock_group_by_temporal)
     mocker.patch.object(BatchModelRequests, '__post_init__', fast_batching)
+    mocker.patch.object(MockPrintFunction, '__call__', mock_print)
     mocker.patch('pydantic_evals.reporting.render_numbers._render_duration', side_effect=mock_render_duration)
 
     mocker.patch('httpx.Client.get', side_effect=http_request)
@@ -645,6 +871,7 @@ def test_docs_examples(
     _prepare_heavy_imports(request, mocker, example)
 
     env.set('OPENAI_API_KEY', 'testing')
+    env.set('OPENAI_PROXY_API_KEY', 'testing')
     env.set('GEMINI_API_KEY', 'testing')
     env.set('GOOGLE_API_KEY', 'testing')
     env.set('GROQ_API_KEY', 'testing')
@@ -689,7 +916,10 @@ def test_docs_examples(
     env.set('VOYAGE_API_KEY', 'testing')
     env.set('XAI_API_KEY', 'testing')
     env.set('ELEVENLABS_API_KEY', 'testing')
+    env.set('DEEPGRAM_API_KEY', 'testing')
+    env.set('FISH_API_KEY', 'testing')
     env.set('TAVILY_API_KEY', 'testing')
+    env.set('EXA_API_KEY', 'testing')
     env.set('ZAI_API_KEY', 'testing')
     env.set('SNOWFLAKE_ACCOUNT', 'myorg-myaccount')
     env.set('SNOWFLAKE_TOKEN', 'testing')
@@ -708,92 +938,81 @@ def test_docs_examples(
     )
     env.set('CODEX_HOME', str(codex_home))
 
-    prefix_settings = example.prefix_settings()
-    opt_test = prefix_settings.get('test', '')
-    opt_lint = prefix_settings.get('lint', '')
-    noqa = prefix_settings.get('noqa', '')
-    python_version = prefix_settings.get('py')
-    max_python_version = prefix_settings.get('max_py')
-    dunder_name = prefix_settings.get('dunder_name', '__main__')
-    requires = prefix_settings.get('requires')
-
-    _check_python_version(python_version, max_python_version)
-
-    ruff_target_version: str = 'py311'
-    if python_version:
-        python_version_info = tuple(int(v) for v in python_version.split('.'))
-        ruff_target_version = f'py{python_version_info[0]}{python_version_info[1]}'
-
-    if opt_test.startswith('skip') and opt_lint.startswith('skip'):
-        pytest.skip('both running code and lint skipped')
-
-    known_local_folder: list[str] = []
     if requires:
         for req in requires.split(','):
-            known_local_folder.append(Path(req).stem)
             if ex := code_examples.get(req):
                 (tmp_path_cwd / req).write_text(resolve_model_aliases(ex.source), encoding='utf-8')
             else:  # pragma: no cover
                 raise KeyError(f'Example {req} not found, check the `requires` header of this example.')
 
-    known_first_party = ['pydantic_ai', 'pydantic_evals', 'pydantic_graph']
-    if _is_harness_page(example.path):
-        # Harness pages group harness imports with Pydantic AI's, like their package READMEs.
-        known_first_party.append('pydantic_ai_harness')
-
-    ruff_ignore: list[str] = ['D', 'Q001']
-    # `from bank_database import DatabaseConn` wrongly sorted in imports
-    # waiting for https://github.com/pydantic/pytest-examples/issues/43
-    # and https://github.com/pydantic/pytest-examples/issues/46
-    if 'import DatabaseConn' in example.source:
-        ruff_ignore.append('I001')
-
-    if noqa:
-        ruff_ignore.extend(noqa.upper().split())
-
-    line_length = int(prefix_settings.get('line_length', '88'))
-
-    eval_example.config = ExamplesConfig(
-        ruff_ignore=ruff_ignore,
-        target_version=ruff_target_version,  # type: ignore[reportArgumentType]
-        line_length=line_length,
-        isort=True,
-        upgrade=True,
-        quotes='single',
-        known_first_party=known_first_party,
-        known_local_folder=known_local_folder,
-    )
+    eval_example.config = _example_ruff_config(example)
     eval_example.print_callback = print_callback
     eval_example.include_print = custom_include_print
 
     call_name = prefix_settings.get('call_name', 'main')
+    test_globals: dict[str, str] = {'__name__': dunder_name}
 
-    if not opt_lint.startswith('skip'):
-        # ruff and seem to black disagree here, not sure if that's easily fixable
+    # Lint the example as written, but run it against the models its aliases stand for.
+    source = example.source
+    example.source = resolved = resolve_model_aliases(source)
+    try:
         if eval_example.update_examples:  # pragma: lax no cover
-            eval_example.format_ruff(example)
+            module_dict = eval_example.run_print_update(example, call=call_name, module_globals=test_globals)
         else:
-            eval_example.lint_ruff(example)
+            module_dict = eval_example.run_print_check(example, call=call_name, module_globals=test_globals)
+        _run_agent_setting(prefix_settings, module_dict)
+    finally:
+        example.source = restore_model_aliases(source, resolved, example.source)
 
-    _check_types(example, examples_type_errors)
 
-    if opt_test.startswith('skip'):
-        pytest.skip(opt_test[4:].lstrip(' -') or 'running code skipped')
-    elif opt_test.startswith('ci_only') and os.getenv('GITHUB_ACTIONS', '').lower() != 'true':
-        pytest.skip(opt_test[7:].lstrip(' -') or 'running code skipped in local tests')  # pragma: lax no cover
-    else:
-        test_globals: dict[str, str] = {'__name__': dunder_name}
+def _run_agent_setting(prefix_settings: dict[str, str], module_dict: dict[str, Any]) -> list[ModelMessage] | None:
+    """Run the agent named by the fence's `run_agent` setting through `TestModel`.
 
-        # Lint the example as written, but run it against the models its aliases stand for.
-        source = example.source
-        example.source = resolved = resolve_model_aliases(source)
-        try:
-            if eval_example.update_examples:  # pragma: lax no cover
-                eval_example.run_print_update(example, call=call_name, module_globals=test_globals)
-            else:
-                eval_example.run_print_check(example, call=call_name, module_globals=test_globals)
-        finally:
-            example.source = restore_model_aliases(source, resolved, example.source)
+    This exercises what constructing the agent skips: capability and toolset assembly, tool-name
+    conflicts and model settings. `TestModel` calls no tools, since the arguments it would make up are
+    not ones the example's tools expect. The output is not compared with anything. `run_agent="skip - <reason>"`
+    opts out, and `run_prompt` overrides the default `'Hello'` prompt. Returns the run's messages, or `None`
+    when no agent was run.
+    """
+    name = prefix_settings.get('run_agent', '')
+    if not name or name.startswith('skip'):
+        return None
+    agent: Agent[Any, Any] | None = module_dict.get(name)
+    assert isinstance(agent, Agent), f'`run_agent="{name}"` must name a module-level `Agent`, got {agent!r}'
+    with agent.override(model=TestModel(call_tools=[])):
+        return agent.run_sync(prefix_settings.get('run_prompt', 'Hello')).all_messages()
+
+
+def test_run_agent_setting():
+    """Unit-test the `run_agent` fence helper directly.
+
+    No cassette is needed: the helper always runs the agent with `TestModel`, and its error branches (a missing or
+    non-`Agent` name, a tool-name conflict) are configuration errors that no provider request can reach.
+    """
+
+    def user_prompts(messages: list[ModelMessage] | None) -> list[str | Sequence[UserContent]]:
+        assert messages is not None
+        return [part.content for message in messages for part in message.parts if isinstance(part, UserPromptPart)]
+
+    agent = Agent()
+    assert _run_agent_setting({}, {}) is None
+    assert _run_agent_setting({'run_agent': 'skip - builds an agent to show configuration'}, {}) is None
+    assert user_prompts(_run_agent_setting({'run_agent': 'agent'}, {'agent': agent})) == ['Hello']
+    assert user_prompts(
+        _run_agent_setting({'run_agent': 'agent', 'run_prompt': 'Something else'}, {'agent': agent})
+    ) == ['Something else']
+    with pytest.raises(AssertionError, match='must name a module-level `Agent`'):
+        _run_agent_setting({'run_agent': 'agent'}, {})
+    with pytest.raises(AssertionError, match='must name a module-level `Agent`'):
+        _run_agent_setting({'run_agent': 'agent'}, {'agent': 'not an agent'})
+
+    def lookup(city: str) -> str:
+        return city  # pragma: no cover
+
+    # Constructing this agent succeeds; only running it assembles the toolsets and finds the conflict.
+    conflicting = Agent(tools=[lookup], toolsets=[FunctionToolset([lookup])])
+    with pytest.raises(UserError, match='lookup'):
+        _run_agent_setting({'run_agent': 'agent'}, {'agent': conflicting})
 
 
 def print_callback(s: str) -> str:
@@ -816,6 +1035,22 @@ def mock_render_duration(seconds: float, force_signed: bool) -> str:
 
 def custom_include_print(path: Path, frame: FrameInfo, args: Sequence[Any]) -> bool:
     return path.samefile(frame.filename) or frame.filename.endswith('test_examples.py')
+
+
+# `MockPrintFunction.__call__` finds its caller with `inspect.stack()`, which scans `sys.modules` on every print for
+# each frame whose file belongs to no module: https://github.com/pydantic/pytest-examples/issues/102. This replacement
+# finds the caller by walking `f_back` and keeps upstream's private filter and line lookup, hence the
+# `reportPrivateUsage` ignores.
+def mock_print(self: MockPrintFunction, *args: Any, sep: str = ' ', **kwargs: Any) -> None:
+    caller = currentframe()
+    for _ in range(parent_frame_id):
+        assert caller is not None
+        caller = caller.f_back
+    assert caller is not None
+    frame = FrameInfo(caller, caller.f_code.co_filename, caller.f_lineno, caller.f_code.co_name, None, None)
+    if self._include_file(frame, args):  # pyright: ignore[reportPrivateUsage]
+        line = self._find_line_number(frame)  # pyright: ignore[reportPrivateUsage]
+        self.statements.append(PrintStatement(line, sep, [Arg(arg) for arg in args]))
 
 
 def http_request(url: str, **kwargs: Any) -> httpx.Response:
@@ -878,7 +1113,13 @@ class MockMCPServer(AbstractToolset[Any]):
 
 
 text_responses: dict[str, str | ToolCallPart | Sequence[ToolCallPart]] = {
+    # docs/agent.md
+    'Find and fix the failing tests.': 'Fixed the two failing tests in `test_parser.py`.',
+    'Write to me at [email].': 'I will.',
     # docs/models/openai.md
+    'Where is order 1234?': 'Order 1234 shipped yesterday and arrives on Friday.',
+    'What did we discuss last time?': 'We planned the Q3 launch and agreed to ship the beta first.',
+    'Summarize the next step.': 'Ship the beta to the first ten customers.',
     'Triage the open tickets.': 'The open tickets are triaged.',
     'Draft the replies.': 'The replies are drafted.',
     # docs/capabilities/thinking.md
@@ -892,6 +1133,10 @@ text_responses: dict[str, str | ToolCallPart | Sequence[ToolCallPart]] = {
     ),
     'Check fizzbuzz.py for bugs.': ToolCallPart(
         tool_name='read_file', args={'path': 'fizzbuzz.py'}, tool_call_id='pyd_ai_tool_call_id'
+    ),
+    # docs/agent.md (run user ID)
+    'How many open tickets do I have?': ToolCallPart(
+        tool_name='open_ticket_count', args={}, tool_call_id='pyd_ai_tool_call_id'
     ),
     # docs/capabilities/caching.md
     'Can I expense a home office chair?': 'Yes, up to $300 with manager approval.',
@@ -999,6 +1244,7 @@ text_responses: dict[str, str | ToolCallPart | Sequence[ToolCallPart]] = {
         'The first known use of "hello, world" was in a 1974 textbook about the C programming language.'
     ),
     'What is my balance?': ToolCallPart(tool_name='customer_balance', args={'include_pending': True}),
+    'Draft the invoice for order ord_8Kq2Zp.': ToolCallPart(tool_name='build_invoice', args={'order_id': 'ord_8Kq2Zp'}),
     'Was I refunded for the duplicate charge on my last statement?': ToolCallPart(
         tool_name='load_capability', args={'id': 'refunds'}
     ),
@@ -1033,6 +1279,21 @@ text_responses: dict[str, str | ToolCallPart | Sequence[ToolCallPart]] = {
     'square size 10, circle size 20, triangle size 30': ToolCallPart(
         tool_name='final_result_list_2',
         args={'response': [10, 20, 30]},
+    ),
+    '<contract>\nInvoices are payable within 30 days of receipt. Late payments accrue\ninterest at 1.5% per month.\n</contract>': ToolCallPart(
+        tool_name='final_result',
+        args={
+            'facts': [
+                {
+                    'statement': 'Invoices are due 30 days after receipt.',
+                    'quote': 'Invoices are payable within 30 days of receipt.',
+                },
+                {
+                    'statement': 'Late payments accrue 1.5% interest per month.',
+                    'quote': 'Late payments accrue 1.5% monthly interest.',
+                },
+            ]
+        },
     ),
     'get me users who were last active yesterday.': ToolCallPart(
         tool_name='final_result_Success',
@@ -1120,6 +1381,19 @@ text_responses: dict[str, str | ToolCallPart | Sequence[ToolCallPart]] = {
             'steps': ['Mix the ingredients', 'Bake at 350°F for 30 minutes'],
         },
     ),
+    # docs/multi-agent-applications.md: extract, decide, write
+    'Order A-1001 arrived with a cracked screen.': ToolCallPart(tool_name='get_order', args={'order_id': 'A-1001'}),
+    # docs/multi-agent-applications.md: shared typed state
+    'Acme Coffee charged me twice for the same order.': ToolCallPart(tool_name='find_disputed_charges', args={}),
+    (
+        'Complaint: Acme Coffee charged me twice for the same order.\n\nCharges:\n'
+        '{"charge_id":"ch_1","amount":"4.50","merchant":"Acme Coffee"}\n'
+        '{"charge_id":"ch_2","amount":"4.50","merchant":"Acme Coffee"}\n'
+        '{"charge_id":"ch_3","amount":"12.00","merchant":"Corner Books"}'
+    ): ToolCallPart(tool_name='final_result', args={'charge_ids': ['ch_2']}),
+    '{"charge_id":"ch_2","amount":"4.50","merchant":"Acme Coffee"}': ToolCallPart(
+        tool_name='final_result', args={'eligible': True, 'reason': 'A duplicate of ch_1.'}
+    ),
     'What is 123 / 456?': ToolCallPart(
         tool_name='divide',
         args={'numerator': '123', 'denominator': '456'},
@@ -1167,11 +1441,15 @@ text_responses: dict[str, str | ToolCallPart | Sequence[ToolCallPart]] = {
         tool_name='final_result',
         args={'name': 'John Doe', 'age': 30},
     ),
+    'Did the build pass?': ToolCallPart(tool_name='final_result', args={'verdict': 'pass'}),
     'The kettle leaks everywhere. I just want my money back.': ToolCallPart(
         tool_name='final_result', args={'intent': 'refund', 'summary': 'Leaking kettle, customer wants a refund.'}
     ),
     'The blender arrived smashed. Just send me another one.': ToolCallPart(
         tool_name='final_result', args={'response': 'replace'}
+    ),
+    'Our payment run fails in an hour and finance is waiting on a fix.': ToolCallPart(
+        tool_name='final_result', args={'response': 3}
     ),
     '4111 1111 1111 1111': ToolCallPart(tool_name='final_result', args={'response': 'visa'}),
     'Which one covers cookies?': ToolCallPart(tool_name='final_result', args={'response': 'rfc-6265'}),
@@ -1193,6 +1471,7 @@ text_responses: dict[str, str | ToolCallPart | Sequence[ToolCallPart]] = {
     'Remember that I live in Mexico City': "Got it! I've recorded that you live in Mexico City. I'll remember this for future reference.",
     'Where do I live?': 'You live in Mexico City.',
     'Tell me about the pydantic/pydantic-ai repo.': 'The pydantic/pydantic-ai repo is a Python agent framework for building Generative AI applications.',
+    'Use Google Maps to find the address of the Eiffel Tower.': 'The Eiffel Tower is at Av. Gustave Eiffel, 75007 Paris, France.',
     'What do I have on my calendar today?': "You're going to spend all day playing with Pydantic AI.",
     'Write a long story about a cat': 'Once upon a time, there was a curious cat named Whiskers who loved to explore the world around him...',
     'What is the first sentence on https://ai.pydantic.dev?': 'Pydantic AI is a Python agent framework designed to make it less painful to build production grade applications with Generative AI.',
@@ -1225,7 +1504,62 @@ text_responses: dict[str, str | ToolCallPart | Sequence[ToolCallPart]] = {
     'Refund order 1234, it arrived broken.': ToolCallPart(
         tool_name='issue_refund', args={'order_id': '1234', 'amount': 50}, tool_call_id='issue_refund_1234'
     ),
+    # docs/common-tools.md
+    'Can you list the top five highest-grossing animated films of 2025?': 'I looked into several sources on animated box‐office performance in 2025, and while detailed\nrankings can shift as more money is tallied, multiple independent reports have already\nhighlighted a couple of record‐breaking shows. For example:\n\n• Ne Zha 2 – News outlets (Variety, Wikipedia\'s "List of animated feature films of 2025", and others)\n    have reported that this Chinese title not only became the highest‑grossing animated film of 2025\n    but also broke records as the highest‑grossing non‑English animated film ever. One article noted\n    its run exceeded US$1.7 billion.\n• Inside Out 2 – According to data shared on Statista and in industry news, this Pixar sequel has been\n    on pace to set new records (with some sources even noting it as the highest‑grossing animated film\n    ever, as of January 2025).\n\nBeyond those two, some entertainment trade sites (for example, a Just Jared article titled\n"Top 10 Highest-Earning Animated Films at the Box Office Revealed") have begun listing a broader\ntop‑10. Although full consolidated figures can sometimes differ by source and are updated daily during\na box‑office run, many of the industry trackers have begun to single out five films as the biggest\nearners so far in 2025.\n\nUnfortunately, although multiple articles discuss the "top animated films" of 2025, there isn\'t yet a\nsingle, universally accepted list with final numbers that names the complete top five. (Box‑office\nrankings, especially mid‑year, can be fluid as films continue to add to their totals.)\n\nBased on what several sources note so far, the two undisputed leaders are:\n1. Ne Zha 2\n2. Inside Out 2\n\nThe remaining top spots (3–5) are reported by some outlets in their "Top‑10 Animated Films"\nlists for 2025 but the titles and order can vary depending on the source and the exact cut‑off\ndate of the data. For the most up‑to‑date and detailed ranking (including the 3rd, 4th, and 5th\nhighest‑grossing films), I recommend checking resources like:\n• Wikipedia\'s "List of animated feature films of 2025" page\n• Box‑office tracking sites (such as Box Office Mojo or The Numbers)\n• Trade articles like the one on Just Jared\n\nTo summarize with what is clear from the current reporting:\n1. Ne Zha 2\n2. Inside Out 2\n3–5. Other animated films (yet to be definitively finalized across all reporting outlets)\n\nIf you\'re looking for a final, consensus list of the top five, it may be best to wait until\nthe 2025 year‑end box‑office tallies are in or to consult a regularly updated entertainment industry source.\n\nWould you like help finding a current source or additional details on where to look for the complete updated list?',
+    'What is on https://ai.pydantic.dev?': 'Pydantic AI is a Python agent framework for building AI applications.',
+    'Tell me the top news in the GenAI world, give me links.': "Here are some of the top recent news articles related to GenAI:\n\n1. How CLEAR users can improve risk analysis with GenAI – Thomson Reuters\n   Read more: https://legal.thomsonreuters.com/blog/how-clear-users-can-improve-risk-analysis-with-genai/\n   (This article discusses how CLEAR's new GenAI-powered tool streamlines risk analysis by quickly summarizing key information from various public data sources.)\n\n2. TELUS Digital Survey Reveals Enterprise Employees Are Entering Sensitive Data Into AI Assistants More Than You Think – FT.com\n   Read more: https://markets.ft.com/data/announce/detail?dockey=600-202502260645BIZWIRE_USPRX____20250226_BW490609-1\n   (This news piece highlights findings from a TELUS Digital survey showing that many enterprise employees use public GenAI tools and sometimes even enter sensitive data.)\n\n3. The Essential Guide to Generative AI – Virtualization Review\n   Read more: https://virtualizationreview.com/Whitepapers/2025/02/SNOWFLAKE-The-Essential-Guide-to-Generative-AI.aspx\n   (This guide provides insights into how GenAI is revolutionizing enterprise strategies and productivity, with input from industry leaders.)\n\nFeel free to click on the links to dive deeper into each story!",
+    'What are the latest developments in quantum computing?': 'Recent work focuses on error-corrected logical qubits.',
+    # docs/input.md
+    'What company is this logo from?': (
+        'This is the logo for Pydantic, a data validation and settings management library in Python.'
+    ),
+    'What is the main content of this document?': (
+        "This document is the technical report introducing Gemini 1.5, Google's latest large language model..."
+    ),
+    'Summarize the key points from this text.': 'Pydantic AI is a Python agent framework that accepts multimodal input.',
+    'Why did the total jump?': 'The cart total is now $949.00 because product 42 was added.',
+    # docs/models/anthropic.md
+    'Your question': 'Here is the answer to your question.',
+    'Follow-up question': 'Here is more on that.',
+    'What is your return policy?': 'Alice, you can return any item within 30 days for a full refund.',
+    # docs/models/bedrock.md
+    'Search for Python best practices': 'Follow PEP 8, write tests and use type hints.',
+    'First question': 'The documentation answers it in its first section.',
+    'Question': 'The answer draws on the three most recent contexts.',
+    # docs/models/google.md
+    'Hello!': 'Hello! How can I help you today?',
+    'What is this video about?': 'It is the music video for "Never Gonna Give You Up" by Rick Astley.',
+    'Summarize the important moments with timestamps.': '0:00 intro, 0:43 first chorus, 1:50 second verse.',
+    'Write the complete specification.': 'The complete specification follows, section by section.',
+    # docs/models/huggingface.md
+    'Your prompt here': 'Here is my answer.',
+    # docs/models/deepseek.md
+    'Read https://example.com and summarize the page.': 'The page is the example domain, reserved for documentation.',
+    # docs/models/openrouter.md
+    'Answer using the reference material.': 'The reference material covers this in its overview.',
+    'rm -rf /var/lib/postgresql/data': ToolCallPart(tool_name='final_result', args={'irreversible': True}),
+    # docs/harness/keenable-search.md
+    'What changed in the EU AI Act this year? Cite your sources.': 'General-purpose AI obligations took effect in August (artificialintelligenceact.eu).',
+    # docs/harness/peers.md
+    'Use list_peers to find bob, then send_message with your findings about the migration.': 'Sent bob my findings.',
+    'Review the migration findings sent by alice.': 'The migration findings look sound.',
+    # docs/harness/smart-search.md
+    'Where do we retry failed webhook deliveries?': 'In the webhook delivery worker.',
+    # docs/harness/timers.md
+    'Check the deployment status in 5 minutes and report back.': 'The deployment finished and all health checks pass.',
+    # docs/native-tools.md
+    'Design a caching strategy for our API. Consult your advisor first.': 'Cache reads at the edge and invalidate on write.',
+    'What does the collection say about pydantic?': 'Based on the collection, Pydantic is ...',
 }
+
+
+def _text_response(response: str | ToolCallPart | Sequence[ToolCallPart]) -> ModelResponse:  # pragma: lax no cover
+    if isinstance(response, str):
+        return ModelResponse(parts=[TextPart(response)])
+    elif isinstance(response, Sequence):
+        return ModelResponse(parts=list(response))
+    return ModelResponse(parts=[response])
+
 
 model_routes: dict[str, str] = {
     'What does this repo do?': 'fast',
@@ -1233,6 +1567,8 @@ model_routes: dict[str, str] = {
 }
 
 tool_responses: dict[tuple[str, str], str] = {
+    # docs/capabilities/handle-deferred-tool-calls.md: the approved refund ran, in a streamed run
+    ('issue_refund', 'Refunded $50 for order 1234'): "I've refunded $50 for order 1234.",
     (
         'weather_forecast',
         'The forecast in Paris on 2030-01-01 is 24°C and sunny.',
@@ -1424,7 +1760,10 @@ async def model_logic(  # noqa: C901
                     )
                 ]
             )
-        assert isinstance(m.content, str)
+        if not isinstance(m.content, str):
+            # A multimodal prompt is looked up by its last text part, the question.
+            prompt = next(p for p in reversed(m.content) if isinstance(p, str))
+            return _text_response(text_responses[prompt])
         if m.content == 'Mark task 1 as done, then stop without saying anything.' and any(
             t.name == 'mark_task_done' for t in info.function_tools
         ):
@@ -1481,6 +1820,21 @@ async def model_logic(  # noqa: C901
             return ModelResponse(
                 parts=[ToolCallPart(tool_name='final_result', args={'reason': '-', 'pass': True, 'score': 1.0})]
             )
+        elif m.content.startswith('<Output>') and info.output_tools:
+            # docs/evals/evaluators/llm-judge.md: a `StructuredJudge` prompt carries only the material to
+            # judge, and every question is a field of the output type it is asked to fill.
+            output_tool = info.output_tools[0]
+            answers: dict[str, Any] = {}
+            for name, prop in output_tool.parameters_json_schema['properties'].items():
+                if options := prop.get('enum'):
+                    answers[name] = options[0]
+                elif prop.get('type') == 'boolean':
+                    answers[name] = True
+                elif prop.get('type') == 'number':
+                    answers[name] = 0.5
+                else:  # pragma: no cover
+                    raise ValueError(f'No stock answer for a {prop!r} question')
+            return ModelResponse(parts=[ToolCallPart(tool_name=output_tool.name, args=answers)])
         elif m.content.startswith('Question '):
             # Handle concurrency example prompts like "Question 0", "Question 1", etc.
             return ModelResponse(parts=[TextPart(f'Answer to {m.content}')])
@@ -1619,12 +1973,7 @@ async def model_logic(  # noqa: C901
             # docs/models/decision.md: the language model behind Jev takes the step Jev's route pick was unsure of
             return ModelResponse(parts=[_structured_output(info, 'Ticket', {'urgent': False})])
         elif response := text_responses.get(m.content):
-            if isinstance(response, str):
-                return ModelResponse(parts=[TextPart(response)])
-            elif isinstance(response, Sequence):
-                return ModelResponse(parts=list(response))
-            else:
-                return ModelResponse(parts=[response])
+            return _text_response(response)
         elif m.content == 'You have charged me twice and my account is now overdrawn. I need this reversed today.':
             # docs/models/decision.md: the prompt is the ticket, the questions are on the output type
             return ModelResponse(
@@ -1877,6 +2226,27 @@ async def model_logic(  # noqa: C901
         return ModelResponse(parts=[ToolCallPart(tool_name='do_work', args={}, tool_call_id='pyd_ai_tool_call_id')])
     elif isinstance(m, ToolReturnPart) and m.tool_name == 'get_order_status':
         return ModelResponse(parts=[TextPart('Order 1234 shipped on 2032-01-02.')])
+    elif (
+        isinstance(m, RetryPromptPart)  # pyright: ignore[reportDeprecated]
+        and isinstance(m.content, str)
+        and m.content.startswith('These quotes do not appear in the contract:')
+    ):
+        # docs/output.md grounding validator: the retry quotes the contract verbatim, across its line break
+        args = {
+            'facts': [
+                {
+                    'statement': 'Invoices are due 30 days after receipt.',
+                    'quote': 'Invoices are payable within 30 days of receipt.',
+                },
+                {
+                    'statement': 'Late payments accrue 1.5% interest per month.',
+                    'quote': 'Late payments accrue interest at 1.5% per month.',
+                },
+            ]
+        }
+        return ModelResponse(
+            parts=[ToolCallPart(tool_name='final_result', args=args, tool_call_id='pyd_ai_tool_call_id')]
+        )
     elif isinstance(m, RetryPromptPart) and m.tool_name == 'calc_volume':  # pyright: ignore[reportDeprecated]
         return ModelResponse(
             parts=[ToolCallPart(tool_name='calc_volume', args={'size': 6}, tool_call_id='pyd_ai_tool_call_id')]
@@ -1926,6 +2296,15 @@ async def model_logic(  # noqa: C901
         )
     elif isinstance(m, ToolReturnPart) and m.tool_name == 'joke_factory':
         return ModelResponse(parts=[TextPart('Did you hear about the toothpaste scandal? They called it Colgate.')])
+    elif isinstance(m, ToolReturnPart) and m.tool_name == 'get_order':
+        # docs/multi-agent-applications.md: the extraction agent classifies the email once it has read the order
+        return ModelResponse(
+            parts=[ToolCallPart(tool_name='final_result', args={'order_id': 'A-1001', 'problem': 'damaged'})]
+        )
+    elif isinstance(m, ToolReturnPart) and m.tool_name == 'find_disputed_charges':
+        return ModelResponse(parts=[ToolCallPart(tool_name='check_eligibility', args={})])
+    elif isinstance(m, ToolReturnPart) and m.tool_name == 'check_eligibility':
+        return ModelResponse(parts=[TextPart('We have opened a dispute for the duplicate Acme Coffee charge.')])
     elif isinstance(m, ToolReturnPart) and m.tool_name == 'get_jokes':
         args = {'response': []}
         return ModelResponse(
@@ -2065,6 +2444,9 @@ async def model_logic(  # noqa: C901
     elif isinstance(m, ToolReturnPart) and m.tool_name == 'issue_refund':
         # docs/capabilities/handle-deferred-tool-calls.md: the approved refund ran
         return ModelResponse(parts=[TextPart("I've refunded $50 for order 1234.")])
+    elif isinstance(m, ToolReturnPart) and m.tool_name == 'open_ticket_count':
+        # docs/agent.md: the run user ID
+        return ModelResponse(parts=[TextPart('You have 3 open tickets.')])
     elif isinstance(m, ToolReturnPart) and m.tool_name == 'calculate_answer':
         return ModelResponse(
             parts=[TextPart('The answer to the ultimate question of life, the universe, and everything is 42.')]
@@ -2155,6 +2537,19 @@ def mock_infer_embedding_model(model: EmbeddingModel | str) -> EmbeddingModel:
     return TestEmbeddingModel(model_name, provider_name=provider_name, dimensions=dimensions)
 
 
+def mock_infer_transcription_model(model: TranscriptionModel | str) -> TranscriptionModel:
+    """Mock transcription model inference while validating the provider and model name."""
+    if isinstance(model, TranscriptionModel):
+        return model
+
+    actual_model = infer_transcription_model(model)
+    return TestTranscriptionModel(
+        actual_model.model_name,
+        provider_name=actual_model.system,
+        text="Hi, I'd like to book a table for two tonight at seven.",
+    )
+
+
 def mock_infer_image_generation_model(model: ImageGenerationModel | str) -> ImageGenerationModel:
     """Mock image generation model inference while validating the provider and model name."""
     if isinstance(model, ImageGenerationModel):
@@ -2164,13 +2559,16 @@ def mock_infer_image_generation_model(model: ImageGenerationModel | str) -> Imag
     return TestImageGenerationModel(actual_model.model_name, provider_name=actual_model.system)
 
 
-def mock_infer_model(model: Model | KnownModelName | str) -> Model:
+def mock_infer_model(
+    model: Model | KnownModelName | str, provider_factory: Callable[[str], Provider[Any]] = infer_provider
+) -> Model:
     if model == 'test':
         return TestModel()
 
     if isinstance(model, str):
-        # Use the non-mocked model inference to ensure we get the same model name the user would
-        model = infer_model(model)
+        # Use the non-mocked model inference to ensure we get the same model name the user would. An agent spec's
+        # model with a configured provider passes its provider in `provider_factory`.
+        model = infer_model(model, provider_factory)
 
     if isinstance(model, FallbackModel):
         # When a fallback model is encountered, replace any OpenAIChatModel with a model that will raise a ModelHTTPError.

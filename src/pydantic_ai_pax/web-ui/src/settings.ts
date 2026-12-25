@@ -20,14 +20,16 @@ export interface Field {
   default?: JsonValue
 }
 
-/** The fields of a settings model's JSON Schema, in its order; `$ref`s resolve against its `$defs`. */
-export function fields(schema: Schema, root: Schema = schema): Field[] {
-  return Object.entries(schema.properties ?? {}).map(([key, property]) => field(key, property, root))
+/** The fields of a settings model's JSON Schema, in its order; `$ref`s resolve against its `$defs`.
+ *
+ * A model nested in itself is edited as JSON where it recurs: `expanding` holds the groups being expanded. */
+export function fields(schema: Schema, root: Schema = schema, expanding: ReadonlySet<object> = new Set()): Field[] {
+  return Object.entries(schema.properties ?? {}).map(([key, property]) => field(key, property, root, expanding))
 }
 
-function field(key: string, property: Schema, root: Schema): Field {
+function field(key: string, property: Schema, root: Schema, expanding: ReadonlySet<object>): Field {
   const resolved = resolve(property, root)
-  const { control, nullable } = controlFor(resolved, root)
+  const { control, nullable } = controlFor(resolved, root, expanding)
   return {
     key,
     label: resolved.title ?? key,
@@ -49,14 +51,14 @@ function resolve(schema: Schema, root: Schema): Schema {
   return schema
 }
 
-function controlFor(schema: Schema, root: Schema): { control: Control; nullable: boolean } {
+function controlFor(schema: Schema, root: Schema, expanding: ReadonlySet<object>): { control: Control; nullable: boolean } {
   const variants = schema.anyOf ?? schema.oneOf
   if (variants) {
     const present = variants.filter((variant) => variant.type !== 'null').map((variant) => resolve(variant, root))
     const nullable = present.length < variants.length
     const [only] = present
     if (present.length === 1 && only) {
-      const inner = controlFor(only, root)
+      const inner = controlFor(only, root, expanding)
       // A nullable switch or group has no empty state to save `null` with, so it needs another control.
       if (inner.control.kind === 'switch') return { control: { kind: 'choice', options: [true, false, null] }, nullable }
       if (inner.control.kind === 'group') return { control: { kind: 'json' }, nullable }
@@ -88,7 +90,10 @@ function controlFor(schema: Schema, root: Schema): { control: Control; nullable:
       return { control: strings ? { kind: 'lines' } : { kind: 'json' }, nullable: false }
     }
     case 'object':
-      if (schema.properties) return { control: { kind: 'group', fields: fields(schema, root) }, nullable: false }
+      if (schema.properties && !expanding.has(schema.properties)) {
+        const group = fields(schema, root, new Set([...expanding, schema.properties]))
+        return { control: { kind: 'group', fields: group }, nullable: false }
+      }
   }
   return { control: { kind: 'json' }, nullable: false }
 }

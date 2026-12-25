@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from .. import capability_cases as core
 from ..append_only import discover_capabilities
 from ..capability_cases import Unbuildable, shipped_capability_types
@@ -9,7 +11,18 @@ from ..manifests import assert_classified
 from .capability_cases import CASES, HARNESS_CAPABILITY_PACKAGES
 
 
-def test_every_capability_has_a_case() -> None:
+@pytest.fixture(scope='module')
+def capability_names() -> tuple[set[str], bool]:
+    """Every capability name the Harness packages declare or define, and whether every module imported.
+
+    A module fixture, because finding them imports every Harness capability package: as setup shared beyond one
+    test, that's paid once per worker outside the per-test budget, rather than by the test that asks for it (#20113).
+    """
+    found, skipped = shipped_capability_types(HARNESS_CAPABILITY_PACKAGES)
+    return discover_capabilities(HARNESS_CAPABILITY_PACKAGES).keys() | found.keys(), not skipped
+
+
+def test_every_capability_has_a_case(capability_names: tuple[set[str], bool]) -> None:
     """A new capability must say what two of it mean before it can ship, and how to build it if its defaults can't.
 
     Without a case the answer defaults to whatever `AbstractCapability` does, which is the one outcome nobody chose.
@@ -18,13 +31,8 @@ def test_every_capability_has_a_case() -> None:
     stale only when every module imported: an optional group that is not installed makes its capabilities look
     deleted, and the slim CI lane installs none of them.
     """
-    found, skipped = shipped_capability_types(HARNESS_CAPABILITY_PACKAGES)
-    assert_classified(
-        discover_capabilities(HARNESS_CAPABILITY_PACKAGES).keys() | found.keys(),
-        CASES,
-        complete_walk=not skipped,
-        table_name='CASES',
-    )
+    names, complete_walk = capability_names
+    assert_classified(names, CASES, complete_walk=complete_walk, table_name='CASES')
 
 
 def test_only_the_listed_cases_are_unbuildable() -> None:
@@ -33,6 +41,7 @@ def test_only_the_listed_cases_are_unbuildable() -> None:
     assert unbuildable == [
         'AWSLambdaDurability',
         'AbsurdDurability',
+        'CDPBrowser',
         'DynamicWorkflow',
         'GoogleWorkspace',
         'ModelRouter',
