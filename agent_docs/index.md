@@ -131,6 +131,7 @@ Check these when working in specific areas:
 
 - **[Code Simplification & Idioms](code-simplification.md)**: When refactoring code for clarity or looking to simplify complex patterns
 - **[Documentation](documentation.md)**: When writing or reviewing documentation, comments, docstrings, examples, or other user-facing text
+- **[Design Principles](philosophy/principles.md)**: Before proposing or reviewing a new feature, public API, default change or design choice with more than one reasonable option, and to decide when to ask a maintainer instead
 - **[API Design & Interfaces](api-design.md)**: When designing or modifying public APIs, parameters, or class interfaces
 - **[Async & Concurrency](concurrency.md)**: When spawning tasks, using task groups or cancel scopes, creating locks/events/streams, writing async context managers or generators, crossing a thread or event-loop boundary, or testing any of it
 - **[Capability Conformance](capability-conformance.md)**: When adding a capability, changing what one contributes (tools, tool hooks, instructions, parts it enqueues, a workspace), or reviewing a PR that does
