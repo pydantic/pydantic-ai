@@ -129,9 +129,9 @@ async def finished_in_olap(hatchet: Hatchet, workflow_run_id: str) -> None:
 
     The run's event stream ends on the `workflow-run-finished` event the OLAP controller publishes once it has
     committed the task's final status. Call this before `aio_result()`, while the run still has its child tasks
-    to go: opened after the core tables finalize the run, the stream ends at once on their status. The tests
-    that read a result or an event log after a run call it first; a failure seen without it was not pinned to a
-    cause in three whole-file runs without it, so the wait stays.
+    to go: opened after the core tables finalize the run, the stream ends at once on their status. The tests that
+    replay a run or count its child tasks call this. Nothing they read afterwards is known to depend on the OLAP
+    tables, but a test once failed without this wait, and the cause was not found.
     """
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         async for _ in RunEventListener(hatchet.runs.client_config, workflow_run_id=workflow_run_id):

@@ -2839,7 +2839,7 @@ async def _replay_cut_short(app: App, workflow_run_id: str) -> dict[str, Any]:
     run of this durable task and take its place as the latest state, cutting that run's stream short.
 
     Callers call `finished_in_olap` before `aio_result()`, while the run still has its child tasks to go: opened
-    afterwards its stream ends at once on their status.
+    afterwards its stream ends at once.
     """
     outputs = app.cut_short.outputs
     # Every earlier execution put its output before it returned, so these are all from runs that finished.
