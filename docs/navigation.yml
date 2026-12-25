@@ -1124,6 +1124,11 @@ navigation:
             slug: "examples/getting-started/weather-agent"
             aliases:
               - "examples/weather-agent"
+          - page: "Timotheia Status"
+            path: "examples/timotheia-status.md"
+            slug: "examples/getting-started/timotheia-status"
+            aliases:
+              - "examples/timotheia-status"
       - section: "Conversational Agents"
         slug: ""
         contents:
