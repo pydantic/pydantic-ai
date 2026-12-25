@@ -71,6 +71,7 @@ from pydantic_ai.capabilities import AbstractCapability, NativeTool
 from pydantic_ai.exceptions import (
     ModelAPIError,
     ModelConnectionError,
+    ModelFeatureUnsupportedError,
     ModelHTTPError,
     ModelRetry,
     ModelTimeoutError,
@@ -8224,8 +8225,9 @@ async def test_document_url_unsupported_format(bedrock_provider: BedrockProvider
         ModelRequest(parts=[UserPromptPart(content=['Summarize this document', doc_url])]),
     ]
 
-    with pytest.raises(UserError, match='Unsupported document format: rtf'):
+    with pytest.raises(ModelFeatureUnsupportedError, match='Unsupported document format: rtf') as exc_info:
         await model._map_messages(req, ModelRequestParameters(), None)  # type: ignore[reportPrivateUsage]
+    assert exc_info.value.feature == 'document_input'
 
 
 async def test_response_speech_part_raises_user_error(bedrock_provider: BedrockProvider):

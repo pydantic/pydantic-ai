@@ -1,9 +1,9 @@
 """How adapters send files by media type: the formats an API takes, and aliases sent under their registered spelling.
 
 The request tests are recorded, and assert the request the SDK sent through `request_capture`. The refusal tests
-use a mocked client: they assert a `UserError` raised before any request, so a recording would add nothing. The
-tool-return note test does too, as it needs the model to call a tool on cue, and so does the `+yaml` document test,
-which adds the type to Pydantic AI's media type table so the type is a document on every platform.
+use a mocked client: they assert a `ModelFeatureUnsupportedError` raised before any request, so a recording would add
+nothing. The tool-return note test does too, as it needs the model to call a tool on cue, and so does the `+yaml`
+document test, which adds the type to Pydantic AI's media type table so the type is a document on every platform.
 """
 
 from __future__ import annotations as _annotations
@@ -22,7 +22,7 @@ from pydantic import TypeAdapter
 from typing_extensions import TypedDict
 
 from pydantic_ai import Agent, AudioUrl, BinaryContent, messages as _messages
-from pydantic_ai.exceptions import UserError
+from pydantic_ai.exceptions import ModelFeatureUnsupportedError
 from pydantic_ai.models import Model
 
 from .._inline_snapshot import snapshot
@@ -59,8 +59,11 @@ class TestOpenAIChatAudio:
         """The adapter refuses before any request is built."""
         mock_client = MockOpenAI.create_mock(completion_message(ChatCompletionMessage(content='ok', role='assistant')))
 
-        with pytest.raises(UserError, match="takes WAV and MP3 audio only, not 'audio/flac'"):
+        with pytest.raises(
+            ModelFeatureUnsupportedError, match="takes WAV and MP3 audio only, not 'audio/flac'"
+        ) as exc_info:
             Agent(self._model(mock_client)).run_sync(['Listen.', BinaryContent(b'fLaC', media_type='audio/flac')])
+        assert exc_info.value.feature == 'audio_input'
 
     @pytest.mark.parametrize(
         ('url', 'media_type'),
@@ -73,8 +76,11 @@ class TestOpenAIChatAudio:
         mock_client = MockOpenAI.create_mock(completion_message(ChatCompletionMessage(content='ok', role='assistant')))
 
         with patch('pydantic_ai.models.openai._chat_model._download_item') as mock_download:
-            with pytest.raises(UserError, match=f"takes WAV and MP3 audio only, not '{media_type}'"):
+            with pytest.raises(
+                ModelFeatureUnsupportedError, match=f"takes WAV and MP3 audio only, not '{media_type}'"
+            ) as exc_info:
                 await Agent(self._model(mock_client)).run(['Listen.', AudioUrl(url)])
+        assert exc_info.value.feature == 'audio_input'
         mock_download.assert_not_called()
 
     def test_other_format_from_a_tool_is_noted(self, allow_model_requests: None):
