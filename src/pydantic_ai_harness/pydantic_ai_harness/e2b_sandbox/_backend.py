@@ -45,13 +45,16 @@ from pydantic_ai.workspaces import (
     SupportsCommands,
     SupportsFilesystem,
     Workspace,
+    WorkspaceAccessError,
     WorkspaceBackend,
     WorkspaceError,
+    WorkspaceGoneError,
     WorkspaceOutputLimitError,
     WorkspaceRef,
     WorkspaceTimeoutError,
     WorkspaceUnavailableError,
 )
+from pydantic_ai_harness._sandbox_lifecycle import SandboxState
 from pydantic_ai_harness._workspace_provider import (
     absolute_path,
     check_env_types,
@@ -88,12 +91,17 @@ _MISSING_KEY_MESSAGE = (
 )
 
 
-def _auth_error(error: e2b.AuthenticationException) -> WorkspaceUnavailableError:
-    """Report an `AuthenticationException`, telling a missing key apart from a rejected one."""
+def _is_forbidden(error: BaseException) -> bool:
+    """Whether E2B answered HTTP 403, which the SDK raises as a plain `SandboxException`."""
+    return isinstance(error, e2b.SandboxException) and error.status_code == 403
+
+
+def _auth_error(error: Exception) -> WorkspaceAccessError:
+    """Report rejected or missing credentials without saying anything about the sandbox itself."""
     # The SDK raises `API key is required` itself, before any request, when no key is configured.
-    if str(error).startswith('API key is required'):
-        return WorkspaceUnavailableError(_MISSING_KEY_MESSAGE)
-    return WorkspaceUnavailableError(f'{safe_credential_reason(error)}. {_AUTH_MESSAGE}')
+    if isinstance(error, e2b.AuthenticationException) and str(error).startswith('API key is required'):
+        return WorkspaceAccessError(_MISSING_KEY_MESSAGE)
+    return WorkspaceAccessError(f'{safe_credential_reason(error)}. {_AUTH_MESSAGE}')
 
 
 # envd's own messages and Go's errno text, most specific first: making a directory where a file
@@ -219,10 +227,6 @@ def _is_lifetime_refusal(error: e2b.SandboxException) -> bool:
     return status is not None and 400 <= status < 500 and 'timeout cannot be greater than' in str(error).lower()
 
 
-# Statuses whose create refusal no retry can fix: rejected credentials and an unknown template.
-_REFUSED_CREATE_STATUSES = frozenset({401, 403, 404})
-
-
 def _is_create_refusal(error: e2b.SandboxException) -> bool:
     """Whether E2B refused the create request itself, so retrying it cannot succeed.
 
@@ -230,7 +234,7 @@ def _is_create_refusal(error: e2b.SandboxException) -> bool:
     i/o timeout` for a transient upstream failure, and ending the run on a status we do not
     recognise costs more than retrying it.
     """
-    return error.status_code in _REFUSED_CREATE_STATUSES or _is_lifetime_refusal(error)
+    return error.status_code == 404 or _is_lifetime_refusal(error)
 
 
 def _refused_message(context: str, error: e2b.SandboxException) -> str:
@@ -318,6 +322,7 @@ class E2BSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesystem, 
     ) -> None:
         if ref is not None:
             check_provider(ref, 'e2b')
+            _check_sandbox_id(ref.id)
         if sandbox is not None and ref is not None:
             raise ValueError('pass either `sandbox` or `ref`, not both')
         check_env_types(env)
@@ -506,7 +511,7 @@ class E2BSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesystem, 
         if isinstance(error, e2b.AuthenticationException):
             return _auth_error(error)
         if isinstance(error, e2b.SandboxNotFoundException) and sandbox_id is not None:
-            return WorkspaceUnavailableError(_unavailable_message(sandbox_id, found=False))
+            return WorkspaceGoneError(_unavailable_message(sandbox_id, found=False))
         if isinstance(error, e2b.FileNotFoundException):
             return _not_found(path)
         if (
@@ -515,6 +520,8 @@ class E2BSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesystem, 
             and (path_error := _path_error(error, path)) is not None
         ):
             return path_error
+        if _is_forbidden(error):
+            return _auth_error(error)
         if isinstance(error, e2b.TimeoutException):
             sandbox = self._sandbox
             if sandbox is not None and not await _is_running(sandbox):
@@ -633,6 +640,8 @@ class E2BSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesystem, 
                         lifecycle={'on_timeout': 'pause'},
                     )
                 except e2b.SandboxException as error:
+                    if error.status_code in (401, 403):
+                        raise _auth_error(error) from error
                     if not _is_create_refusal(error):
                         raise
                     raise WorkspaceUnavailableError(_refused_message('Could not start E2B sandbox', error)) from error
@@ -878,17 +887,58 @@ def _sandboxes(client: e2b.E2B | None) -> type[e2b.AsyncSandbox]:
     return client.AsyncSandbox if client is not None else e2b.AsyncSandbox
 
 
+_E2B_STATES: Mapping[str, SandboxState] = {
+    'running': 'running',
+    'paused': 'stopped',
+}
+
+
+def _check_sandbox_id(sandbox_id: str) -> None:
+    if not sandbox_id.strip():
+        raise ValueError('E2B workspace ref id cannot be empty')
+
+
+@asynccontextmanager
+async def _lifecycle_errors(sandbox_id: str) -> AsyncGenerator[None]:
+    """Validate `sandbox_id` and map E2B auth/not-found failures for lifecycle operations."""
+    require_asyncio(_ASYNCIO_ONLY)
+    _check_sandbox_id(sandbox_id)
+    try:
+        yield
+    except e2b.SandboxNotFoundException as error:
+        raise WorkspaceGoneError(_unavailable_message(sandbox_id, found=False)) from error
+    except e2b.AuthenticationException as error:
+        raise _auth_error(error) from error
+    except e2b.SandboxException as error:
+        if _is_forbidden(error):
+            raise _auth_error(error) from error
+        raise
+
+
 async def kill_sandbox(sandbox_id: str, *, client: e2b.E2B | None = None) -> None:
     """Kill a sandbox by ID without connecting: connecting would resume a paused sandbox and bill it.
 
     A sandbox that is already gone returns quietly (E2B's kill answers `False`); rejected
-    credentials raise `WorkspaceUnavailableError`, like any other operation.
+    credentials raise `WorkspaceAccessError`, like any other operation.
     """
-    require_asyncio(_ASYNCIO_ONLY)
-    try:
+    async with _lifecycle_errors(sandbox_id):
         await _sandboxes(client).kill(sandbox_id)
-    except e2b.AuthenticationException as error:
-        raise _auth_error(error) from error
+
+
+async def sandbox_status(sandbox_id: str, *, client: e2b.E2B | None = None) -> SandboxState:
+    """Read the live state of an E2B sandbox without waking or attaching to it."""
+    try:
+        async with _lifecycle_errors(sandbox_id):
+            info = await _sandboxes(client).get_info(sandbox_id)
+    except WorkspaceGoneError:
+        return 'missing'
+    return _E2B_STATES.get(str(info.state), 'unknown')
+
+
+async def sleep_sandbox(sandbox_id: str, *, client: e2b.E2B | None = None) -> None:
+    """Pause an E2B sandbox by ID without connecting to it first."""
+    async with _lifecycle_errors(sandbox_id):
+        await _sandboxes(client).pause(sandbox_id)
 
 
 async def _is_running(sandbox: e2b.AsyncSandbox) -> bool:

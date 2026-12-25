@@ -78,13 +78,13 @@ ref = result.workspace.ref  # or store this, and pass `workspace=ref` to a later
 
 `result.workspace.ref` is a `WorkspaceRef` holding the container's name. Store it to continue later or to remove the container.
 
-If the container has been removed, the run raises `WorkspaceUnavailableError`. Pass `workspace='new'` to start over. [Workspaces](../workspace.md#continuing-in-the-same-workspace) covers how runs find their workspace.
+If the container has been removed, the run raises `WorkspaceGoneError` (a subclass of `WorkspaceUnavailableError`). Pass `workspace='new'` to start over. [Workspaces](../workspace.md#continuing-in-the-same-workspace) covers how runs find their workspace.
 
 Whoever passes a ref runs commands in that container, so only pass refs your application stored itself. `DockerContainer` refuses a container without its `ai.pydantic.workspace=true` label, so a ref can't reach other containers on the daemon. Anyone who can run `docker` can add that label, though.
 
 ## Prepare a container before the run
 
-To seed files or install packages before the agent starts, create the backend yourself, work in it through `Workspace`, and pass it to the run:
+To seed files or install packages before the agent starts, call `backend()` with no ref on your configured `DockerContainer`, work in it through `Workspace`, and pass it to the run:
 
 ```python {names="defined"}
 import asyncio
@@ -92,13 +92,14 @@ import asyncio
 from pydantic_ai import Agent
 from pydantic_ai.workspaces import Workspace
 from pydantic_ai_harness.coder import Coder
-from pydantic_ai_harness.docker_container import DockerContainer, DockerContainerBackend
+from pydantic_ai_harness.docker_container import DockerContainer
 
-agent = Agent('{{ anthropic:large }}', capabilities=[DockerContainer(image='python:3.13-slim'), Coder()])
+container = DockerContainer(image='python:3.13-slim')
+agent = Agent('{{ anthropic:large }}', capabilities=[container, Coder()])
 
 
 async def main() -> None:
-    backend = DockerContainerBackend(image='python:3.13-slim')
+    backend = container.backend()
     try:
         workspace = Workspace(backend)
         await workspace.write_text('calc.py', 'def add(a, b):\n    return a - b\n')
@@ -110,16 +111,37 @@ async def main() -> None:
     finally:
         ref = backend.ref  # set once the container is being created
         if ref is not None:
-            await DockerContainer().destroy(ref)
+            await container.destroy(ref)
 
 
 if __name__ == '__main__':
     asyncio.run(main())
 ```
 
-The `finally` removes the container even when setup or the run fails. To keep it, store `backend.ref` instead.
+The `finally` removes the container even when setup or the run fails. To keep it, store `backend.ref` instead. Calling `backend()` with no ref requires `image` or `desktop=True` (otherwise it raises `UserError`).
 
-`DockerContainer`'s settings don't apply to a backend you pass as `workspace=`. Give the backend its own.
+## Check status, sleep, and wake
+
+`DockerContainer` implements `SupportsSandboxStatus` and `SupportsSandboxSleep`:
+
+```python {names="defined"}
+from pydantic_ai.workspaces import WorkspaceRef
+from pydantic_ai_harness import SupportsSandboxSleep, SupportsSandboxStatus
+from pydantic_ai_harness.docker_container import DockerContainer
+
+
+async def pause_if_running(container: DockerContainer[None], ref: WorkspaceRef) -> None:
+    if (
+        isinstance(container, SupportsSandboxStatus)
+        and isinstance(container, SupportsSandboxSleep)
+        and await container.status(ref) == 'running'
+    ):
+        await container.sleep(ref)
+```
+
+- `status(ref)` inspects the container without starting it, unlike the first operation through `backend(ref)`.
+- `sleep(ref)` stops a running container and refuses containers created with `--rm` (`AutoRemove`), where stopping would delete them; `wake(ref)` starts a stopped container or runs `unpause` on a paused one. Both verify the `ai.pydantic.workspace=true` label and raise `WorkspaceGoneError` if the container is gone or dead.
+- See [Workspaces](../workspace.md#sandbox-lifecycle-controls) for provider-neutral lifecycle helpers.
 
 ## Give the agent a desktop
 

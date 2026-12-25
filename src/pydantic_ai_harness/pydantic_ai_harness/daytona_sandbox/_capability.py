@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from contextlib import aclosing
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -11,6 +12,7 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import Authority
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
+from pydantic_ai_harness._sandbox_lifecycle import SandboxState
 from pydantic_ai_harness._workspace import authority_workspace, innermost_backend
 from pydantic_ai_harness._workspace_provider import (
     check_integer,
@@ -20,7 +22,13 @@ from pydantic_ai_harness._workspace_provider import (
     workspace_authority,
 )
 from pydantic_ai_harness.computer_use._display import checked_desktop_size
-from pydantic_ai_harness.daytona_sandbox._backend import DaytonaSandboxBackend, destroy_sandbox, secrets_error
+from pydantic_ai_harness.daytona_sandbox._backend import (
+    DaytonaSandboxBackend,
+    destroy_sandbox,
+    sandbox_status,
+    secrets_error,
+    sleep_sandbox,
+)
 
 if TYPE_CHECKING:
     from daytona import AsyncDaytona
@@ -155,11 +163,42 @@ class DaytonaSandbox(AbstractCapability[AgentDepsT]):
             desktop=desktop,
         )
 
-    def backend(self, ref: WorkspaceRef) -> DaytonaSandboxBackend:
-        """Construct a lazy backend for an existing sandbox."""
-        return DaytonaSandboxBackend(
-            client=self.client, ref=ref, working_dir=self.working_dir, env=self.env, desktop=self.desktop
-        )
+    def _backend_kwargs(self, ref: WorkspaceRef | None) -> dict[str, Any]:
+        return {
+            'client': self.client,
+            'ref': ref,
+            'snapshot': self.snapshot,
+            'auto_stop_interval': None if self.idle_timeout is None else self.idle_timeout // 60,
+            'allow_internet_access': self.allow_internet_access,
+            'working_dir': self.working_dir,
+            'env': self.env,
+            'secrets': self.secrets,
+            'desktop': self.desktop,
+        }
+
+    def backend(self, ref: WorkspaceRef | None = None) -> DaytonaSandboxBackend:
+        """Build a lazy backend for an existing sandbox (`ref`) or a fresh one (`ref=None`).
+
+        Pass a caller-managed `client=` when sharing this capability across provider-neutral code;
+        when `self.client` is `None`, close the returned backend with `await backend.aclose()`.
+        """
+        return DaytonaSandboxBackend(**self._backend_kwargs(ref))
+
+    async def status(self, ref: WorkspaceRef) -> SandboxState:
+        """Read the sandbox's live state without waking or starting it."""
+        check_provider(ref, 'daytona')
+        return await sandbox_status(self.client, ref.id)
+
+    async def sleep(self, ref: WorkspaceRef) -> None:
+        """Stop a sandbox by ID without starting it first."""
+        check_provider(ref, 'daytona')
+        await sleep_sandbox(self.client, ref.id)
+
+    async def wake(self, ref: WorkspaceRef) -> None:
+        """Start a stopped or archived sandbox by ID without running a command."""
+        check_provider(ref, 'daytona')
+        async with aclosing(self.backend(ref)) as backend:
+            await backend.get_sandbox()
 
     async def destroy(self, ref: WorkspaceRef) -> None:
         """Delete a sandbox by ID without starting it, including one Daytona has stopped.
@@ -177,18 +216,7 @@ class DaytonaSandbox(AbstractCapability[AgentDepsT]):
         """Build the backend for this run. No I/O here: it attaches or creates on first use."""
         if ref is not None and ref.provider != 'daytona':
             return None
-        return _SuppliedBackend(
-            run_id=ctx.run_id,
-            client=self.client,
-            ref=ref,
-            snapshot=self.snapshot,
-            auto_stop_interval=None if self.idle_timeout is None else self.idle_timeout // 60,
-            allow_internet_access=self.allow_internet_access,
-            working_dir=self.working_dir,
-            env=self.env,
-            secrets=self.secrets,
-            desktop=self.desktop,
-        )
+        return _SuppliedBackend(run_id=ctx.run_id, **self._backend_kwargs(ref))
 
     async def wrap_run(self, ctx: RunContext[AgentDepsT], *, handler: WrapRunHandler) -> AgentRunResult[Any]:
         # Only the backend this run built: one passed in as `workspace=`, such as a parent run's

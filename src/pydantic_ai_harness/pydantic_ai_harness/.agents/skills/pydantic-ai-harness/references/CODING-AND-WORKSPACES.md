@@ -470,7 +470,7 @@ from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import Hooks
 from pydantic_ai.messages import ModelMessagesTypeAdapter
 from pydantic_ai.run import AgentRunResult
-from pydantic_ai.workspaces import WorkspaceRef, WorkspaceUnavailableError
+from pydantic_ai.workspaces import WorkspaceGoneError, WorkspaceRef
 
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.modal_sandbox import ModalSandbox
@@ -509,7 +509,7 @@ async def turn(conv: Conversation, prompt: str) -> str:
     history = ModelMessagesTypeAdapter.validate_json(conv.history) if conv.history else None
     try:
         result = await agent.run(prompt, deps=conv, message_history=history, workspace=ref)
-    except WorkspaceUnavailableError:  # expired or destroyed: start a new sandbox
+    except WorkspaceGoneError:  # confirmed deleted or expired: start a new sandbox (never catch WorkspaceAccessError here)
         result = await agent.run(prompt, deps=conv, message_history=history, workspace='new')
     if result.workspace.ref is not None:
         conv.sandbox_ref = REF.dump_json(result.workspace.ref)

@@ -34,6 +34,7 @@ from daytona import (
 from pydantic_ai.workspaces import (
     SupportsFilesystem,
     Workspace,
+    WorkspaceAccessError,
     WorkspaceBackend,
     WorkspaceError,
     WorkspaceOutputLimitError,
@@ -555,8 +556,8 @@ class TestCommands:
 # What creating a sandbox raises for each SDK error. `None` means the SDK error propagates unchanged,
 # as a transient failure durable engines retry; a refused creation ends the run.
 _CREATE_ERRORS: list[tuple[Exception, type[Exception] | None]] = [
-    (DaytonaAuthenticationError('bad key', status_code=401), WorkspaceUnavailableError),
-    (DaytonaForbiddenError('forbidden', status_code=403), WorkspaceUnavailableError),
+    (DaytonaAuthenticationError('bad key', status_code=401), WorkspaceAccessError),
+    (DaytonaForbiddenError('forbidden', status_code=403), WorkspaceAccessError),
     (DaytonaBadRequestError('bad request', status_code=400), WorkspaceUnavailableError),
     (DaytonaConflictError('name taken', status_code=409), WorkspaceUnavailableError),
     (DaytonaNotFoundError('no such snapshot', status_code=404), WorkspaceUnavailableError),

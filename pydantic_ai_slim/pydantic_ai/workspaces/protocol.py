@@ -50,6 +50,8 @@ __all__ = (
     'WorkspaceReadOnlyError',
     'WorkspaceTimeoutError',
     'WorkspaceUnavailableError',
+    'WorkspaceGoneError',
+    'WorkspaceAccessError',
     'SupportsCommands',
     'SupportsCopy',
     'SupportsFilesystem',
@@ -93,6 +95,14 @@ class WorkspaceOutputLimitError(WorkspaceError):
 
 class WorkspaceUnavailableError(WorkspaceError):
     """The environment is gone or unusable (terminated, expired, not found), so retrying can't succeed."""
+
+
+class WorkspaceGoneError(WorkspaceUnavailableError):
+    """The provider confirmed this environment was deleted or can no longer run (deleted, expired, failed, or missing)."""
+
+
+class WorkspaceAccessError(WorkspaceUnavailableError):
+    """Credentials were missing, malformed, or refused; says nothing about whether the environment exists."""
 
 
 class WorkspaceTimeoutError(WorkspaceError, TimeoutError):

@@ -81,7 +81,7 @@ ref = result.workspace.ref  # or store this, and pass `workspace=ref` to a later
 
 The history records the sandbox as a `WorkspaceRef`, or "ref": the provider's name and the sandbox's ID. `result.workspace.ref` is the same ref, for continuing without the history.
 
-If the sandbox has been killed, the run raises `WorkspaceUnavailableError`. Pass `workspace='new'` to start over. [Workspaces](../workspace.md#continuing-in-the-same-workspace) covers how runs find their workspace.
+If the sandbox has been killed, the run raises `WorkspaceGoneError` (a subclass of `WorkspaceUnavailableError`); rejected or missing credentials raise `WorkspaceAccessError`. Pass `workspace='new'` to start over. [Workspaces](../workspace.md#continuing-in-the-same-workspace) covers how runs find their workspace.
 
 The ref holds no credentials, so the process that reattaches needs `E2B_API_KEY` or a `client=` too.
 
@@ -89,7 +89,7 @@ Already have an `e2b.AsyncSandbox`? Pass `workspace=E2BSandboxBackend(sandbox=sa
 
 ## Prepare a sandbox before the run
 
-To seed files or install packages before the agent starts, create the backend yourself, work in it through `Workspace`, and pass it to the run:
+To seed files or install packages before the agent starts, call `backend()` with no ref on your configured `E2BSandbox`, work in it through `Workspace`, and pass it to the run:
 
 ```python {names="defined"}
 import asyncio
@@ -97,13 +97,14 @@ import asyncio
 from pydantic_ai import Agent
 from pydantic_ai.workspaces import Workspace
 from pydantic_ai_harness.coder import Coder
-from pydantic_ai_harness.e2b_sandbox import E2BSandbox, E2BSandboxBackend
+from pydantic_ai_harness.e2b_sandbox import E2BSandbox
 
-agent = Agent('{{ anthropic:large }}', capabilities=[E2BSandbox(), Coder()])
+sandbox = E2BSandbox(working_dir='/home/user/project')
+agent = Agent('{{ anthropic:large }}', capabilities=[sandbox, Coder()])
 
 
 async def main() -> None:
-    backend = E2BSandboxBackend(working_dir='/home/user/project')
+    backend = sandbox.backend()
     try:
         workspace = Workspace(backend)
         await workspace.write_text('calc.py', 'def add(a, b):\n    return a - b\n')
@@ -115,7 +116,7 @@ async def main() -> None:
     finally:
         ref = backend.ref  # set once the sandbox exists
         if ref is not None:
-            await E2BSandbox().destroy(ref)
+            await sandbox.destroy(ref)
 
 
 if __name__ == '__main__':
@@ -123,6 +124,29 @@ if __name__ == '__main__':
 ```
 
 The `finally` kills the sandbox even when setup or the run fails. To keep it, store `backend.ref` instead.
+
+## Check status, sleep, and wake
+
+`E2BSandbox` implements `SupportsSandboxStatus` and `SupportsSandboxSleep`:
+
+```python {names="defined"}
+from pydantic_ai.workspaces import WorkspaceRef
+from pydantic_ai_harness import SupportsSandboxSleep, SupportsSandboxStatus
+from pydantic_ai_harness.e2b_sandbox import E2BSandbox
+
+
+async def pause_if_running(sandbox: E2BSandbox[None], ref: WorkspaceRef) -> None:
+    if (
+        isinstance(sandbox, SupportsSandboxStatus)
+        and isinstance(sandbox, SupportsSandboxSleep)
+        and await sandbox.status(ref) == 'running'
+    ):
+        await sandbox.sleep(ref)
+```
+
+- `status(ref)` reads the live state (`'running'`, `'stopped'`, `'missing'`, or `'unknown'`) without waking or attaching, unlike the first operation through `backend(ref)`.
+- `sleep(ref)` pauses the sandbox without connecting first; `wake(ref)` resumes a paused sandbox with the capability's configured timeout. Both raise `WorkspaceGoneError` if the sandbox is gone and `WorkspaceAccessError` on missing or refused credentials.
+- See [Workspaces](../workspace.md#sandbox-lifecycle-controls) for provider-neutral lifecycle helpers.
 
 ## Give the agent a desktop
 

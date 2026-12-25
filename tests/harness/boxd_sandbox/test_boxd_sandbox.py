@@ -24,7 +24,14 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import RunUsage
-from pydantic_ai.workspaces import WorkspaceRef
+from pydantic_ai.workspaces import (
+    WorkspaceAccessError,
+    WorkspaceError,
+    WorkspaceGoneError,
+    WorkspaceRef,
+    WorkspaceUnavailableError,
+)
+from pydantic_ai_harness import SupportsSandboxSleep, SupportsSandboxStatus
 from pydantic_ai_harness.boxd_sandbox import BoxdSandbox, BoxdSandboxBackend
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.shell import Shell
@@ -275,3 +282,176 @@ def test_from_spec_forwards_the_spec_fields(size: dict[str, Any]) -> None:
         **size,
     }
     assert BoxdSandbox[None].from_spec(**spec_fields) == BoxdSandbox[None](**spec_fields)
+
+
+async def test_backend_without_ref_creates_a_fresh_machine_with_capability_options(
+    host: FakeBoxd, tmp_path: Path
+) -> None:
+    directory = str(tmp_path.resolve() / 'work')
+    capability = BoxdSandbox[None](org='acme', vcpu=2, idle_timeout=300, working_dir=directory, env={'A': 'b'})
+    assert isinstance(capability, SupportsSandboxStatus)
+    assert isinstance(capability, SupportsSandboxSleep)
+    backend = capability.backend()
+    assert backend.ref is None
+    assert not host.create_names
+
+    try:
+        assert await backend.working_dir() == directory
+        assert backend.ref == WorkspaceRef(provider='boxd', id=host.only.id)
+        assert host.only.create_kwargs == {
+            'org': 'acme',
+            'from_snapshot': None,
+            'isolated': True,
+            'vcpu': 2,
+            'auto_suspend_timeout': 300,
+            'spec': None,
+        }
+    finally:
+        await backend.aclose()
+    assert [client.closed for client in host.clients] == [True]
+
+
+@pytest.mark.parametrize(
+    ('boxd_status', 'expected'),
+    [
+        ('pending', 'starting'),
+        ('starting', 'starting'),
+        ('running', 'running'),
+        ('suspended', 'stopped'),
+        ('hibernated', 'stopped'),
+        ('stopped', 'stopped'),
+        ('failed', 'ended'),
+        ('migrating', 'unknown'),
+    ],
+)
+async def test_status_reads_state_without_waking(fake_boxd: FakeBoxd, boxd_status: str, expected: str) -> None:
+    machine = fake_boxd.add(status=boxd_status)
+    ref = WorkspaceRef(provider='boxd', id=machine.id)
+
+    assert await BoxdSandbox[None]().status(ref) == expected
+    assert (machine.starts, machine.resumes, machine.wakes, fake_boxd.exec_commands) == (0, 0, 0, [])
+    assert [client.closed for client in fake_boxd.clients] == [True]
+
+
+async def test_status_missing_refuses_unisolated_and_maps_errors(fake_boxd: FakeBoxd) -> None:
+    provider = BoxdSandbox[None]()
+    assert await provider.status(WorkspaceRef(provider='boxd', id='missing')) == 'missing'
+
+    unisolated = fake_boxd.add(isolated=False)
+    with pytest.raises(ValueError, match='is not isolated, so BoxdSandbox does not inspect it'):
+        await provider.status(WorkspaceRef(provider='boxd', id=unisolated.id))
+
+    fake_boxd.reject_credentials = True
+    with pytest.raises(WorkspaceAccessError):
+        await provider.status(WorkspaceRef(provider='boxd', id='missing'))
+    fake_boxd.reject_credentials = False
+
+    fake_boxd.get_errors.append(boxd.APIConnectionError('offline'))
+    with pytest.raises(boxd.APIConnectionError, match='offline'):
+        await provider.status(WorkspaceRef(provider='boxd', id='missing'))
+
+    with pytest.raises(ValueError, match="expected 'boxd'"):
+        await provider.status(WorkspaceRef(provider='other', id='x'))
+    with pytest.raises(ValueError, match='cannot be empty'):
+        await provider.status(WorkspaceRef(provider='boxd', id=' '))
+
+
+async def test_sleep_and_wake_lifecycle_and_errors(fake_boxd: FakeBoxd) -> None:
+    provider = BoxdSandbox[None](client=boxd.AsyncBoxd())
+    client = fake_boxd.clients[-1]
+    machine = fake_boxd.add(status='running')
+    ref = WorkspaceRef(provider='boxd', id=machine.id)
+
+    # Already running wake is a no-op.
+    await provider.wake(ref)
+    assert (machine.starts, machine.resumes, machine.wakes) == (0, 0, 0)
+
+    # Sleep hibernates to disk and is idempotent when already hibernated, suspended, or stopped.
+    await provider.sleep(ref)
+    assert machine.status == 'hibernated'
+    assert machine.hibernates == 1
+    await provider.sleep(ref)
+    assert machine.hibernates == 1
+
+    # Wake dispatches by current state: hibernated -> wake, suspended -> resume, stopped -> start.
+    await provider.wake(ref)
+    assert machine.status == 'running' and machine.wakes == 1
+
+    machine.status = 'suspended'
+    await provider.sleep(ref)
+    assert machine.hibernates == 1
+    await provider.wake(ref)
+    assert machine.status == 'running' and machine.resumes == 1
+
+    machine.status = 'stopped'
+    await provider.sleep(ref)
+    assert machine.hibernates == 1
+    await provider.wake(ref)
+    assert machine.status == 'running' and machine.starts == 1
+
+    # Transitional states cannot be woken.
+    machine.status = 'migrating'
+    with pytest.raises(WorkspaceError, match="cannot be woken while its state is 'migrating'"):
+        await provider.wake(ref)
+
+    # Unisolated or named-network machines are refused.
+    unisolated = fake_boxd.add(isolated=False)
+    unisolated_ref = WorkspaceRef(provider='boxd', id=unisolated.id)
+    with pytest.raises(ValueError, match='does not hibernate it'):
+        await provider.sleep(unisolated_ref)
+    with pytest.raises(ValueError, match='does not wake it'):
+        await provider.wake(unisolated_ref)
+
+    networked = fake_boxd.add(status='stopped', networks=['prod-net'])
+    with pytest.raises(WorkspaceUnavailableError, match='is on the boxd networks prod-net'):
+        await provider.wake(WorkspaceRef(provider='boxd', id=networked.id))
+    assert networked.starts == 0
+
+    # TOCTOU: deleted between get() and hibernate()/resume()/wake() raises WorkspaceGoneError.
+    not_found = boxd.NotFoundError('gone mid-call', code='not_found', grpc_code=5)
+    machine.status = 'running'
+    fake_boxd.hibernate_errors.append(not_found)
+    with pytest.raises(WorkspaceGoneError):
+        await provider.sleep(ref)
+
+    machine.status = 'suspended'
+    fake_boxd.resume_errors.append(not_found)
+    with pytest.raises(WorkspaceGoneError):
+        await provider.wake(ref)
+
+    machine.status = 'hibernated'
+    fake_boxd.wake_errors.append(not_found)
+    with pytest.raises(WorkspaceGoneError):
+        await provider.wake(ref)
+
+    # Owned temporary client closes when hibernate raises a transient error.
+    machine.status = 'running'
+    fake_boxd.hibernate_errors.append(boxd.APIConnectionError('offline'))
+    with pytest.raises(boxd.APIConnectionError, match='offline'):
+        await BoxdSandbox[None]().sleep(ref)
+    assert fake_boxd.clients[-1].closed
+
+    # Missing, failed, and destroyed machines raise WorkspaceGoneError.
+    with pytest.raises(WorkspaceGoneError):
+        await provider.sleep(WorkspaceRef(provider='boxd', id='missing'))
+    with pytest.raises(WorkspaceGoneError):
+        await provider.wake(WorkspaceRef(provider='boxd', id='missing'))
+
+    machine.status = 'failed'
+    with pytest.raises(WorkspaceGoneError):
+        await provider.sleep(ref)
+    with pytest.raises(WorkspaceGoneError):
+        await provider.wake(ref)
+
+    # Rejected credentials raise WorkspaceAccessError, including during create().
+    fake_boxd.reject_credentials = True
+    with pytest.raises(WorkspaceAccessError):
+        await provider.sleep(ref)
+    with pytest.raises(WorkspaceAccessError):
+        await provider.wake(ref)
+    with pytest.raises(WorkspaceAccessError):
+        await provider.destroy(ref)
+    with pytest.raises(WorkspaceAccessError):
+        await provider.backend().working_dir()
+
+    assert not client.closed

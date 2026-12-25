@@ -19,6 +19,7 @@ from typing_extensions import TypedDict
 
 from pydantic_ai.workspaces import (
     CommandResult,
+    WorkspaceAccessError,
     WorkspaceError,
     WorkspaceOutputLimitError,
     WorkspaceTimeoutError,
@@ -91,7 +92,7 @@ class Agent37API:
     ) -> bytes | None:
         api_key = self._api_key if self._api_key is not None else os.environ.get('AGENT37_API_KEY')
         if not api_key:
-            raise WorkspaceUnavailableError('Set `AGENT37_API_KEY` or pass `api_key=` to use an Agent37 sandbox.')
+            raise WorkspaceAccessError('Set `AGENT37_API_KEY` or pass `api_key=` to use an Agent37 sandbox.')
         headers = {'X-Agent37-Key': api_key} if exec_api else {'Authorization': f'Bearer {api_key}'}
         if key is not None:
             headers['Idempotency-Key'] = key
@@ -116,7 +117,7 @@ class Agent37API:
                 if status == 404:
                     return None
                 if status in (401, 403):
-                    raise WorkspaceUnavailableError('Agent37 rejected the API key or its access to this instance.')
+                    raise WorkspaceAccessError('Agent37 rejected the API key or its access to this instance.')
                 if status == 402:
                     raise WorkspaceUnavailableError('Agent37 requires a funded workspace.')
                 if exec_api and status == 504:
