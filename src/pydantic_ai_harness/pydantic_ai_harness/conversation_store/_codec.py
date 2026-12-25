@@ -41,7 +41,9 @@ def load_record(record: object, title: object, metadata: object) -> Conversation
     return dataclasses.replace(
         _RECORD_ADAPTER.validate_json(str(record)),
         title=None if title is None else str(title),
-        metadata=None if metadata is None else _METADATA_ADAPTER.validate_json(str(metadata)),
+        # Decoding through `json.loads` keeps escapes such as a lone surrogate readable, where
+        # `validate_json` rejects them as invalid UTF-8.
+        metadata=None if metadata is None else _METADATA_ADAPTER.validate_python(json.loads(str(metadata))),
     )
 
 
