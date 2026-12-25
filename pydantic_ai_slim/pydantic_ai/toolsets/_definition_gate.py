@@ -33,6 +33,7 @@ from .._usage_reservations import ToolCallReservation, reserved_tool_calls
 from .._utils import is_str_dict, json_nesting_exceeds
 from ..exceptions import (
     ModelRetry,
+    SkipToolExecution,
     ToolFailed,
     ToolFailedError,
     ToolRetryError,
@@ -408,7 +409,8 @@ class DefinitionGate(WrapperToolset[AgentDepsT]):
         except ToolFailedError as exc:
             raise ToolFailed(exc.tool_failed.model_response_str(wrap_if_error=False)) from exc
         if isinstance(result, ToolDenied):
-            raise ToolFailed(result.message)
+            # The gate call is denied too, rather than returning the denial through its result hooks.
+            raise SkipToolExecution(result)
         return _owned_by_called_tool(result, group, tool_name)
 
 

@@ -27,7 +27,15 @@ from typing_extensions import TypeVar
 
 from ._utils import is_classvar_annotation, is_list, is_str_dict, own_annotations
 from ._warnings import PydanticAIDeprecationWarning
-from .exceptions import ApprovalRequired, CallDeferred, ModelRetry, RunCancelled, ToolFailed, UserError
+from .exceptions import (
+    ApprovalRequired,
+    CallDeferred,
+    ModelRetry,
+    RunCancelled,
+    SkipToolExecution,
+    ToolFailed,
+    UserError,
+)
 
 if TYPE_CHECKING:
     from .capabilities.abstract import AbstractCapability
@@ -575,9 +583,10 @@ class CapabilityStateValues:
     def tool_call_scope(self) -> Generator[None]:
         """Give the tool call that runs inside this scope its own copies of `tool_access='copy'` state.
 
-        What the call changed is written back when it returns or raises one of `TOOL_CALL_OUTCOMES`, such as
-        `ModelRetry`, or `UserError` is raised if another call changed the same state since this one started. A call
-        that raises any other exception drops its changes, as a durable unit that fails does.
+        What the call changed is written back when it returns or raises `SkipToolExecution` or one of
+        `TOOL_CALL_OUTCOMES`, such as `ModelRetry`, or `UserError` is raised if another call changed the same state
+        since this one started. A call that raises any other exception drops its changes, as a durable unit that
+        fails does.
         """
         copies = StateCopies(self.snapshot(), key=self._key, one_capability_per_key=True)
         # Restored with `set` rather than `reset`, as `recording_unit_side_effects` does: a Temporal workflow torn
@@ -587,7 +596,9 @@ class CapabilityStateValues:
         _TOOL_CALL_SCOPE.set(scope)
         try:
             yield
-        except TOOL_CALL_OUTCOMES:
+        except (*TOOL_CALL_OUTCOMES, SkipToolExecution):
+            # Internal: a gate tool, `ToolBridge`'s `tool_call` and `message_task` raise `SkipToolExecution` when the
+            # call they dispatch is denied. They run outside durable units, which can't record it.
             _TOOL_CALL_SCOPE.set(previous)
             scope.closed = True
             self._merge_copies(copies)

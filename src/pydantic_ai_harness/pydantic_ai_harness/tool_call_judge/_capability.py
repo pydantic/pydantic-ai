@@ -11,10 +11,10 @@ from pydantic_ai import Agent
 from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, CapabilityState, durable_operation
 from pydantic_ai.exceptions import ApprovalRequired, SkipToolExecution, UserError
 from pydantic_ai.framing import second_model_prompt
-from pydantic_ai.messages import ToolCallPart, ToolReturn
+from pydantic_ai.messages import ToolCallPart
 from pydantic_ai.models import KnownModelName, Model
 from pydantic_ai.run import AgentRunResult
-from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition, ToolSelector, matches_tool_selector
+from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition, ToolDenied, ToolSelector, matches_tool_selector
 from pydantic_ai_harness._tool_names import SelectorCoverage
 from pydantic_ai_harness._warn import warn_deferred_control
 
@@ -41,7 +41,7 @@ _DEFAULT_DENIAL_MESSAGE = (
 )
 
 _METADATA_KEY = 'tool_call_judge'
-"""Diagnostics key on a blocked call's `ToolReturn.metadata` and an escalated call's approval metadata.
+"""Diagnostics key on a blocked call's `ToolReturnPart.metadata` and an escalated call's approval metadata.
 
 Not visible to the model.
 """
@@ -292,9 +292,7 @@ class ToolCallJudge(AbstractCapability[AgentDepsT]):
         }
         if verdict.verdict == 'ask':
             raise ApprovalRequired(metadata=metadata)
-        raise SkipToolExecution(
-            ToolReturn(return_value=self.denial_message.format(tool_name=call.tool_name), metadata=metadata)
-        )
+        raise SkipToolExecution(ToolDenied(self.denial_message.format(tool_name=call.tool_name), metadata=metadata))
 
     async def _judge_call(
         self, ctx: RunContext[AgentDepsT], call: ToolCallPart, args: dict[str, Any]

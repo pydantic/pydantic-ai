@@ -4670,7 +4670,8 @@ class TestRunningCalls:
         started = asyncio.Event()
         release = asyncio.Event()
         guard = _ExecuteHookGuard[object](
-            stage='after', error_factory=lambda: SkipToolExecution(ToolDenied('denied by guard hook'))
+            stage='after',
+            error_factory=lambda: SkipToolExecution(ToolDenied('denied by guard hook', metadata={'rule': 'r1'})),
         )
 
         def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -4705,6 +4706,7 @@ class TestRunningCalls:
             assert completion.call_id == 'det_skip'
             assert completion.outcome == 'ok'
             assert completion.part.outcome == 'denied'
+            assert completion.part.metadata == {'rule': 'r1'}
             assert 'denied by guard hook' in str(completion.part.content)
             # As core counts a sequential after-hook skip: the body once, plus once in the skip catch.
             assert result.usage.tool_calls == 2

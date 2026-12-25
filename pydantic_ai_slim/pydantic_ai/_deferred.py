@@ -207,6 +207,9 @@ class ToolDenied:
 
     _: KW_ONLY
 
+    metadata: Any = None
+    """Additional data for the application, recorded as [`ToolReturnPart.metadata`][pydantic_ai.messages.ToolReturnPart.metadata] and not sent to the model."""
+
     kind: Literal['tool-denied'] = 'tool-denied'
 
 

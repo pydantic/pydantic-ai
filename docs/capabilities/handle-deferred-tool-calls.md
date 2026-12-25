@@ -447,7 +447,7 @@ from pydantic_ai import DeferredToolResults, ToolDenied
 decision = DeferredToolResults(approvals={'call_1': True, 'call_3': ToolDenied('Refunds over $100 need a manager.')})
 print(TypeAdapter(DeferredToolResults).dump_json(decision).decode())
 """
-{"calls":{},"approvals":{"call_1":true,"call_3":{"message":"Refunds over $100 need a manager.","kind":"tool-denied"}},"metadata":{},"answered_by":{}}
+{"calls":{},"approvals":{"call_1":true,"call_3":{"message":"Refunds over $100 need a manager.","metadata":null,"kind":"tool-denied"}},"metadata":{},"answered_by":{}}
 """
 ```
 

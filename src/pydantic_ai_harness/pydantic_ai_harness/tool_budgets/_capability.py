@@ -10,16 +10,16 @@ from typing import Any, ClassVar, Literal, NoReturn, TypeAlias
 
 from pydantic_ai.capabilities import AbstractCapability, CapabilityState, WrapToolExecuteHandler
 from pydantic_ai.exceptions import ApprovalRequired, CallDeferred, SkipToolExecution, UserError
-from pydantic_ai.messages import ToolCallPart, ToolReturn
-from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
+from pydantic_ai.messages import ToolCallPart
+from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition, ToolDenied
 
 __all__ = ['ToolBudgetReason', 'ToolBudgets']
 
 ToolBudgetReason: TypeAlias = Literal['repeat', 'per_tool', 'total']
-"""Why `ToolBudgets` refused a call, as recorded under `'reason'` in the refusal's `ToolReturn.metadata`."""
+"""Why `ToolBudgets` refused a call, as recorded under `'reason'` in the refusal's `ToolReturnPart.metadata`."""
 
 _REFUSAL_ORIGIN = 'pydantic-ai-harness.tool_budgets.refusal.v1'
-"""The `origin` in the `metadata` of the `ToolReturn` a refusal is answered with."""
+"""The `origin` in the `metadata` of the `ToolDenied` a refusal is answered with."""
 
 
 @dataclass
@@ -154,6 +154,4 @@ class ToolBudgets(AbstractCapability[AgentDepsT]):
                 'gen_ai.tool.call.id': call.tool_call_id,
             },
         )
-        raise SkipToolExecution(
-            ToolReturn(return_value=message, metadata={'origin': _REFUSAL_ORIGIN, 'reason': reason})
-        )
+        raise SkipToolExecution(ToolDenied(message, metadata={'origin': _REFUSAL_ORIGIN, 'reason': reason}))

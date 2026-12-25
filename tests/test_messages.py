@@ -1534,7 +1534,7 @@ def test_deferred_tool_events_serialization_roundtrip():
                 },
                 'approvals': {
                     'approval_1': {'override_args': {'x': 2}, 'kind': 'tool-approved'},
-                    'approval_2': {'message': 'Not allowed', 'kind': 'tool-denied'},
+                    'approval_2': {'message': 'Not allowed', 'metadata': None, 'kind': 'tool-denied'},
                 },
                 'metadata': {'call_1': {'foo': 'bar'}},
                 'answered_by': {},

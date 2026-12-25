@@ -5751,25 +5751,23 @@ class TestMCPBridge:
         ]
         assert (bridge_return.tool_name, bridge_return.outcome, 'No deleting.' in str(bridge_return.content)) == (
             'call_mcp_46b42b42_tool',
-            'failed',
+            'denied',
             True,
         )
 
     @pytest.mark.parametrize(
-        ('authority', 'call', 'outcome'),
+        ('authority', 'call'),
         [
             pytest.param(
                 'none',
                 ('call_mcp_46b42b42_tool', {'tool_name': 'delete_record', 'args_json': '{}'}),
-                # The bridge call returns its server call's denial as its own failure.
-                'failed',
                 id='bridged',
             ),
-            pytest.param('operator', ('delete_record', dict[str, object]()), 'denied', id='operator'),
+            pytest.param('operator', ('delete_record', dict[str, object]()), id='operator'),
         ],
     )
     async def test_a_deny_rule_on_metadata_set_for_an_mcp_servers_tool_applies_at_any_authority(
-        self, authority: str, call: tuple[str, Mapping[str, object]], outcome: str
+        self, authority: str, call: tuple[str, Mapping[str, object]]
     ) -> None:
         """`SetToolMetadata` tags the server's own tool in the one tool pass, so a rule on the tag denies it behind the bridge too."""
         from pydantic_ai.capabilities import MCP, SetToolMetadata
@@ -5796,7 +5794,7 @@ class TestMCPBridge:
         ]
         assert (tool_return.tool_name, tool_return.outcome, 'Sensitive.' in str(tool_return.content)) == (
             call[0],
-            outcome,
+            'denied',
             True,
         )
         assert ran == []

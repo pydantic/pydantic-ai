@@ -204,7 +204,7 @@ class NestedCallOutcome:
     """The plain tool return value, with a `ToolReturn` already unwrapped."""
 
     metadata: Any = None
-    """`ToolReturn.metadata` when the tool returned a `ToolReturn`."""
+    """`ToolReturn.metadata` when the tool returned a `ToolReturn`, or `ToolDenied.metadata` when the call was denied."""
 
     user_content: str | Sequence[UserContent] | None = None
     """`ToolReturn.content` when the tool returned a `ToolReturn`: model-facing content outside the sandbox."""
@@ -276,6 +276,7 @@ async def run_nested_call(tool_manager: ToolManager[AgentDepsT], call_part: Tool
         return NestedCallOutcome(
             error=RuntimeError(f'Tool {call_part.tool_name!r} call denied: {result.message}'),
             denied_message=result.message,
+            metadata=result.metadata,
             tool_kind=tool_kind,
         )
 
@@ -350,6 +351,7 @@ def record_nested_call(
             tool_name=call_part.tool_name,
             content=outcome.denied_message,
             tool_call_id=tool_call_id,
+            metadata=outcome.metadata,
             outcome='denied',
             tool_kind=tool_kind,
         )

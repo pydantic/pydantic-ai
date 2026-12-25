@@ -23,6 +23,7 @@ from pydantic_ai.exceptions import (
     ApprovalRequired,
     CallDeferred,
     ModelRetry,
+    SkipToolExecution,
     ToolFailed,
     UnexpectedModelBehavior,
     UsageLimitExceeded,
@@ -42,12 +43,13 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
-from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults
+from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDenied
 from pydantic_ai.toolsets import AbstractToolset
 from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai_harness import CodeMode, FileSystem, ToolBridge
 from pydantic_ai_harness.file_system import READ_FILE_KIND
 from pydantic_ai_harness.tool_bridge import TOOL_CALL_KIND, ToolBridgeToolset
+from pydantic_ai_harness.work_log import InMemoryWorkLogStore, WorkLog
 
 from ...gated_calls import gate_tool, gated_call
 
@@ -660,6 +662,31 @@ class TestToolBridge:
 
         [failed] = _return_parts(result.all_messages())
         assert (failed.tool_name, failed.outcome, failed.content) == ('tool_call', 'failed', 'service is down')
+
+    async def test_bridged_tool_denial_is_not_a_result(self):
+        """`tool_call` is denied with the call it names, so no result hook records the denial as what a tool returned."""
+
+        class Deny(AbstractCapability[object]):
+            async def before_tool_execute(
+                self, ctx: RunContext[object], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+            ) -> ValidatedToolArgs:
+                if tool_def.name == '_get_weather':
+                    raise SkipToolExecution(ToolDenied('Not allowed.', metadata={'rule': 'r1'}))
+                return args
+
+        store = InMemoryWorkLogStore()
+        agent = Agent(
+            _scripted([_call('tool_call', name='_get_weather', args_json='{"city": "Rome"}')]),
+            tools=[_get_weather],
+            capabilities=[ToolBridge(), Deny(), WorkLog(store)],
+        )
+
+        result = await agent.run('go')
+
+        [denied] = _return_parts(result.all_messages())
+        assert (denied.content, denied.outcome, denied.metadata) == ('Not allowed.', 'denied', {'rule': 'r1'})
+        assert result.conversation_id is not None
+        assert [entry['key'] for entry in await store.read(result.conversation_id) if entry['kind'] == 'tool'] == []
 
     async def test_wrappers_listed_first_see_the_bridged_tools(self):
         risks: list[object] = []

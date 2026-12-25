@@ -38,7 +38,7 @@ from pydantic_ai.messages import (
     _CapabilityInstructionPart,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.models import ModelRequestParameters
-from pydantic_ai.tools import RunContext, ToolDefinition
+from pydantic_ai.tools import RunContext, ToolDefinition, ToolDenied
 
 from ._request_settings import dispatched_request_settings
 
@@ -396,11 +396,18 @@ def _unset_newer_fields(obj: object) -> frozenset[str]:
         unset |= _unset_newer_tool_definition_fields(obj)
     if isinstance(obj, ToolReturnPart) and obj.answered_by is None:
         unset.add('answered_by')
+    if isinstance(obj, ToolDenied):
+        unset |= _unset_denial_fields(obj)
     if isinstance(obj, CapabilityPart | CompactionSurvival):
         unset |= _unset_compaction_survival_fields(obj)
     if isinstance(obj, _CapabilityInstructionPart):
         unset |= _unset_lowered_system_prompt_fields(obj)
     return frozenset(unset)
+
+
+def _unset_denial_fields(denial: ToolDenied) -> set[str]:
+    """The fields of `_unset_newer_fields` that only a denial has."""
+    return {'metadata'} if denial.metadata is None else set()
 
 
 def _unset_compaction_survival_fields(obj: CapabilityPart | CompactionSurvival) -> set[str]:

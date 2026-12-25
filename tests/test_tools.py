@@ -4105,7 +4105,7 @@ def test_deferred_tool_results_serializable():
                 'true': True,
                 'false': False,
                 'tool-approved': {'override_args': {'foo': 'bar'}, 'kind': 'tool-approved'},
-                'tool-denied': {'message': 'The tool call was denied.', 'kind': 'tool-denied'},
+                'tool-denied': {'message': 'The tool call was denied.', 'metadata': None, 'kind': 'tool-denied'},
             },
             'metadata': {},
             'answered_by': {},
@@ -7669,6 +7669,27 @@ async def test_a_resumed_run_records_who_denied_or_failed_a_call() -> None:
     assert answered_by_of(result.all_messages()) == snapshot(
         {'approval': ('denied', 'alice'), 'external': ('failed', 'bob')}
     )
+
+
+async def test_a_denied_call_records_its_metadata() -> None:
+    agent = answered_by_agent()
+    first = await agent.run('go')
+    results = DeferredToolResults(
+        approvals={'approval': ToolDenied('No.', metadata={'rule': 'r1'})}, calls={'external': 'rows'}
+    )
+    results_ta = TypeAdapter(DeferredToolResults)
+    assert results_ta.validate_json(results_ta.dump_json(results)) == results
+
+    result = await agent.run(message_history=first.all_messages(), deferred_tool_results=results)
+
+    messages = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(result.all_messages()))
+    [denied] = [
+        part
+        for message in messages
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_call_id == 'approval'
+    ]
+    assert (denied.content, denied.outcome, denied.metadata) == ('No.', 'denied', {'rule': 'r1'})
 
 
 async def test_a_resumed_run_records_who_asked_for_a_retry() -> None:
