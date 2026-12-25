@@ -2794,7 +2794,8 @@ class TestAgent37:
         self, fake_agent37: FakeAgent37Wire
     ) -> None:
         # A connect error: nothing was sent, so no instance can exist. A response lost after Agent37
-        # received the create is not covered here; closing that case needs a harness change.
+        # received the create is not covered here because `Agent37SandboxBackend` does not recover it yet:
+        # https://github.com/pydantic/pydantic-ai/issues/20325
         save_key(name='AGENT37_API_KEY', value=AGENT37_KEY)
         fake_agent37.create_error = True
         with pytest.raises(WorkspaceError, match='The Agent37 control request failed\\.'):

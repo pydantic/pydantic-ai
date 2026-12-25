@@ -47,8 +47,8 @@ class Agent37Provider(ClientProvider['httpx2.AsyncClient']):
     def missing(self, *, desktop: bool = False) -> str | None:
         if desktop:
             return 'Agent37 has no desktop for /computer-use. Use another provider, such as e2b or daytona.'
-        # The module named is the harness backend's, not the extra's: the base harness package ships it, so the
-        # provider behind `agent37` is never the missing module in practice.
+        # The module named is the harness backend's, not the extra's: the base harness package ships it, so this
+        # check never fails on a Pax install.
         return check_extra_or_key(
             title=self.title,
             extra='agent37',
@@ -103,9 +103,10 @@ class Agent37Provider(ClientProvider['httpx2.AsyncClient']):
             await backend.working_dir()  # Creates the instance, waits until it runs, and makes `working_dir`.
         except BaseException:
             # The instance may exist already: the backend waits for it and makes the working folder after creating it.
-            # A create whose response was lost leaves an instance Pax never learns the id of, and `_rollback` cannot
-            # destroy it: the harness owns the create's idempotency key, so recovering it needs the harness to expose
-            # that key or the created ref earlier. Until then the instance bills until deleted.
+            # TODO: a create whose response was lost leaves `backend.ref` unset, so `_rollback` cannot delete the
+            # instance, which bills until deleted. The harness backend should re-send the create under its kept
+            # idempotency key, as the other sandbox backends recover a lost create:
+            # https://github.com/pydantic/pydantic-ai/issues/20325
             await self._rollback(client, backend)
             raise
         assert backend.ref is not None
