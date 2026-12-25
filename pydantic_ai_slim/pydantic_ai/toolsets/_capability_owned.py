@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import sys
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Collection, Iterable, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Generic, Self
 
@@ -9,8 +10,12 @@ import anyio
 
 from .._run_context import AgentDepsT, RunContext
 from ..messages import InstructionPart
+from ._definition_authority import DefinitionAuthorityToolset
+from ._definition_gate import _gets_gate  # pyright: ignore[reportPrivateUsage]
+from ._instruction_collection import RELAYS, InstructionContribution, flatten_instruction_contributions
 from .abstract import AbstractToolset, ToolsetTool
 from .combined import CombinedToolset
+from .external import TOOL_SCHEMA_VALIDATOR
 from .wrapper import WrapperToolset
 
 if TYPE_CHECKING:
@@ -26,6 +31,7 @@ class _ActivationGate(Generic[AgentDepsT]):
     never loses track of what was entered.
     """
 
+    tool_names: list[str] = field(default_factory=list[str])
     lock: anyio.Lock = field(default_factory=anyio.Lock)
     entered: AbstractToolset[AgentDepsT] | None = None
     """The toolset that was entered, which is what exits."""
@@ -48,6 +54,7 @@ class CapabilityOwnedToolset(WrapperToolset[AgentDepsT]):
     _telemetry_internal = True
 
     capability: AbstractCapability[AgentDepsT]
+    member_index: int = field(default=0, repr=False)
 
     _gate: _ActivationGate[AgentDepsT] | None = field(default=None, repr=False, compare=False)
     """The run's state for a deferred capability's toolset, set by `for_run`."""
@@ -128,9 +135,44 @@ class CapabilityOwnedToolset(WrapperToolset[AgentDepsT]):
     async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
         if self._gate is not None:
             if not self._is_active(ctx):
-                return {}
+                # Reconstruct the last offered definitions without activating an unloaded capability.
+                if not self._was_unloaded(ctx):
+                    return {}
+                if self._gate.toolset is None and not self._lists_without_entering_any():
+                    return self._stored_tools(ctx)
+                return await self.list_tools(ctx)
             await self._activate(ctx)
         return await self.list_tools(ctx)
+
+    def _stored_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
+        """The definitions the unload stored for a toolset that has to be entered to list them, which it isn't.
+
+        Calls to them are refused before they reach the toolset, so they only need a definition.
+        """
+        from .._deferred_capabilities import code_unloaded_prepared_tools, stored_tool_definitions
+
+        record = code_unloaded_prepared_tools(ctx.messages).get(resolve_capability_id(ctx, self.capability))
+        if record is None:
+            return {}
+        tool_defs = stored_tool_definitions(record)
+        if record.member_tools:
+            names = record.member_tools[self.member_index : self.member_index + 1]
+            tool_defs = [tool for tool in tool_defs or () if names and tool.name in names[0]]
+        return {
+            tool_def.name: ToolsetTool(
+                toolset=self,
+                tool_def=tool_def,
+                # The run's tool-retry default, which a refusal of the tool counts against like a refusal of an unknown one.
+                max_retries=ctx.max_retries,
+                args_validator=TOOL_SCHEMA_VALIDATOR,
+            )
+            for tool_def in tool_defs or ()
+        }
+
+    def _was_unloaded(self, ctx: RunContext[AgentDepsT]) -> bool:
+        from .._deferred_capabilities import context_code_unloaded_capability_ids
+
+        return resolve_capability_id(ctx, self.capability) in context_code_unloaded_capability_ids(ctx)
 
     async def _unloaded_tool_kinds(self, ctx: RunContext[AgentDepsT]) -> list[str]:
         """The kinds of the tools this deferred capability will offer once loaded, if they're known without entering.
@@ -139,13 +181,38 @@ class CapabilityOwnedToolset(WrapperToolset[AgentDepsT]):
         isn't offered meanwhile. They aren't tools: nothing is listed, revealed or callable before the load.
         An MCP server or dynamic toolset can't list without being entered, so it contributes none.
         """
-        if self._gate is None or self._is_active(ctx) or not self._lists_without_entering():
+        # After a code unload, get_tools already supplies the kinds alongside the frozen definitions.
+        if (
+            self._gate is None
+            or self._is_active(ctx)
+            or self._was_unloaded(ctx)
+            or not self._leaves_list_without_entering()
+        ):
             return []
         tools = await self.list_tools(ctx)
         return [tool.tool_def.tool_kind for tool in tools.values() if tool.tool_def.tool_kind is not None]
 
-    def _lists_without_entering(self) -> bool:
-        """Whether every toolset beneath this one lists its tools without being entered, like a `FunctionToolset`."""
+    async def _unloaded_tools_get_gate(self, ctx: RunContext[AgentDepsT]) -> bool:
+        """Whether this deferred capability, not yet loaded, will offer tools through a gate tool once loaded.
+
+        Known without entering, as `_unloaded_tool_kinds` knows kinds: from the definitions of a toolset that lists
+        without entering, so a lowered capability with no tools gets no gate, else from a `DefinitionAuthorityToolset`
+        below `'operator'` beneath it, as a lowered `MCP` has. Definitions only a `prepare_tools` hook or a wrapper
+        toolset outside the capability lowers, or that a toolset which needs entering lowers itself, aren't known until
+        the load.
+        """
+        if self._gate is None or self._is_active(ctx):
+            return False
+        if not self._leaves_list_without_entering():
+            return _lowered_beneath(self.wrapped)
+        tools = await self.list_tools(ctx)
+        return any(_gets_gate(tool.tool_def) for tool in tools.values())
+
+    def _leaves_list_without_entering(self) -> bool:
+        """Whether every leaf toolset beneath this one lists its tools without being entered, like a `FunctionToolset`.
+
+        Wrappers and combinations are looked through, whatever their own `__aenter__` does.
+        """
         needs_entering = False
 
         def visit(toolset: AbstractToolset[AgentDepsT]) -> None:
@@ -157,6 +224,22 @@ class CapabilityOwnedToolset(WrapperToolset[AgentDepsT]):
 
         self.wrapped.apply(visit)
         return not needs_entering
+
+    def _lists_without_entering_any(self) -> bool:
+        """Whether no toolset beneath this one, a wrapper or combination included, has to be entered to list its tools.
+
+        Stricter than `_leaves_list_without_entering`, for the tools of a capability unloaded from code, which are
+        offered again without the capability being active: a toolset with its own `__aenter__` is never entered then.
+        """
+
+        def can_list(toolset: AbstractToolset[AgentDepsT]) -> bool:
+            if isinstance(toolset, WrapperToolset):
+                return type(toolset).__aenter__ is WrapperToolset.__aenter__ and can_list(toolset.wrapped)
+            if isinstance(toolset, CombinedToolset):
+                return type(toolset).__aenter__ is CombinedToolset.__aenter__ and all(map(can_list, toolset.toolsets))
+            return type(toolset).__aenter__ is AbstractToolset.__aenter__
+
+        return can_list(self.wrapped)
 
     async def activate_and_list_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
         """Enter the toolset if the capability hasn't been active yet, and list its tools: what a load does first.
@@ -170,6 +253,8 @@ class CapabilityOwnedToolset(WrapperToolset[AgentDepsT]):
         tools = await self.live.get_tools(ctx._attributed_to(self.capability))  # pyright: ignore[reportPrivateUsage]
         capability_id = resolve_capability_id(ctx, self.capability)
         defer_loading = self.capability.defer_loading is True
+        if self._gate is not None:
+            self._gate.tool_names = list(tools)
         result: dict[str, ToolsetTool[AgentDepsT]] = {}
         for name, tool in tools.items():
             tool_def = tool.tool_def
@@ -205,6 +290,133 @@ class CapabilityOwnedToolset(WrapperToolset[AgentDepsT]):
         self.live.apply(visitor)
 
 
+def capability_wrapper_toolset(
+    capability: AbstractCapability[AgentDepsT], toolset: AbstractToolset[AgentDepsT]
+) -> AbstractToolset[AgentDepsT] | None:
+    """`capability.get_wrapper_toolset(toolset)`, with the wrapper it returns run as the capability's own code.
+
+    The wrapper's `for_run`, `for_run_step`, `get_tools` and instructions get a context attributed to `capability`, as
+    its hooks do, so `ctx.attributed_capability_id` names it there. The toolset it wraps gets an unattributed context,
+    as the run gives every toolset, so the tools beneath aren't taken for the capability's. A tool call isn't attributed
+    here: it's attributed through its tool's `capability_id`.
+
+    Below `'operator'`, the wrapper's instructions are the capability's, stated in its block (see
+    `resolve_capability_block_instructions`) rather than in the prefix; those of the toolset it wraps aren't its own.
+    """
+    key = object()
+    result = capability.get_wrapper_toolset(_AttributingToolset(wrapped=toolset, capability=None, key=key))
+    return None if result is None else _AttributingToolset(wrapped=result, capability=capability, key=key)
+
+
+_COLLECTING_WRAPPER: ContextVar[object | None] = ContextVar('_COLLECTING_WRAPPER', default=None)
+"""The `key` of the capability wrapper whose own instructions `capability_instructions` is collecting."""
+
+
+@dataclass
+class _AttributingToolset(WrapperToolset[AgentDepsT]):
+    """Runs the toolset it wraps, but not its tool calls, under a context attributed to `capability`, or to none."""
+
+    capability: AbstractCapability[AgentDepsT] | None
+    key: object = field(kw_only=True, repr=False, compare=False)
+    """Shared by the one around a capability's wrapper and the one around the toolset that wrapper wraps."""
+
+    def _context(self, ctx: RunContext[AgentDepsT]) -> RunContext[AgentDepsT]:
+        return ctx._attributed_to(self.capability)  # pyright: ignore[reportPrivateUsage]
+
+    async def for_run(self, ctx: RunContext[AgentDepsT]) -> AbstractToolset[AgentDepsT]:
+        return await super().for_run(self._context(ctx))
+
+    async def for_run_step(self, ctx: RunContext[AgentDepsT]) -> AbstractToolset[AgentDepsT]:
+        return await super().for_run_step(self._context(ctx))
+
+    async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
+        return await super().get_tools(self._context(ctx))
+
+    async def _collect_child_instruction_contributions(
+        self, ctx: RunContext[AgentDepsT]
+    ) -> list[InstructionContribution[AgentDepsT]]:
+        # Both the normal collection walk and a wrapper calling get_instructions directly delegate here.
+        if self.capability is None and _COLLECTING_WRAPPER.get() is self.key and not _relayed_to_an_author(self):
+            # What the toolset the wrapper wraps says isn't the capability's, and no wrapper above it is writing
+            # instructions of its own from it, so it isn't asked again for the capability's block.
+            return []
+        contributions = await super()._collect_child_instruction_contributions(self._context(ctx))
+        if self.capability is None or self.capability._effective_authority == 'operator':  # pyright: ignore[reportPrivateUsage]
+            return contributions
+        # Below operator authority, what the wrapper says is stated in its capability's block, as its `get_toolset()`
+        # toolsets' instructions are (`capability_instructions`): only what the toolset it wraps says goes on.
+        wrapped = self._wrapped_tree()
+        return [contribution for contribution in contributions if id(contribution.source) in wrapped]
+
+    async def capability_instructions(self, ctx: RunContext[AgentDepsT]) -> list[InstructionPart]:
+        """What the capability's wrapper says itself, leaving out what the toolset it wraps says.
+
+        A part the wrapper passes along from that toolset unchanged stays that toolset's, in the prefix; one it wrote,
+        or rewrote from that toolset's, is the wrapper's. That toolset is only asked again when a wrapper above it
+        writes its own `get_instructions`, which can rewrite what it says: a wrapper that only passes its children
+        along can't, so it's asked with that toolset saying nothing.
+        """
+        token = _COLLECTING_WRAPPER.set(self.key)
+        try:
+            contributions = await super()._collect_child_instruction_contributions(self._context(ctx))
+        finally:
+            _COLLECTING_WRAPPER.reset(token)
+        wrapped = self._wrapped_tree()
+        return flatten_instruction_contributions(
+            [contribution for contribution in contributions if id(contribution.source) not in wrapped]
+        )
+
+    def _wrapped_tree(self) -> set[int]:
+        """The ids of the toolset the capability's wrapper wraps and those beneath it, through `_instruction_children`.
+
+        Instruction collection walks the same children, so every part from that toolset names one of them as its
+        source.
+        """
+        tree: set[int] = set()
+        pending: list[tuple[AbstractToolset[AgentDepsT], bool]] = [(self.wrapped, False)]
+        while pending:
+            node, beneath = pending.pop()
+            if beneath or (isinstance(node, _AttributingToolset) and node.capability is None and node.key is self.key):
+                beneath = True
+                tree.add(id(node))
+            pending.extend((child, beneath) for child in node._instruction_children())
+        return tree
+
+
+def _relayed_to_an_author(toolset: AbstractToolset[Any]) -> bool:
+    """Whether `toolset` is being collected for a toolset above it whose own `get_instructions` is running."""
+    relays = RELAYS.get()
+    return relays is not None and relays.covers(toolset)
+
+
+def capability_wrappers(
+    toolset: AbstractToolset[AgentDepsT], capability: AbstractCapability[AgentDepsT]
+) -> list[_AttributingToolset[AgentDepsT]]:
+    """The wrappers `capability.get_wrapper_toolset()` returned in `toolset`, as instruction collection reaches them."""
+    found: list[_AttributingToolset[AgentDepsT]] = []
+    pending: list[AbstractToolset[AgentDepsT]] = [toolset]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, _AttributingToolset) and node.capability is capability:
+            found.append(node)
+        pending.extend(node._instruction_children())  # pyright: ignore[reportPrivateUsage]
+    return found
+
+
+def _lowered_beneath(toolset: AbstractToolset[AgentDepsT]) -> bool:
+    """Whether a `DefinitionAuthorityToolset` below `'operator'` is in `toolset`'s tree.
+
+    Walked by hand: `apply` only visits the leaves, and this one is a wrapper.
+    """
+    if isinstance(toolset, DefinitionAuthorityToolset) and toolset.authority != 'operator':
+        return True
+    if isinstance(toolset, WrapperToolset):
+        return _lowered_beneath(toolset.wrapped)
+    if isinstance(toolset, CombinedToolset):
+        return any(_lowered_beneath(member) for member in toolset.toolsets)
+    return False
+
+
 def resolve_capability_id(ctx: RunContext[AgentDepsT], capability: AbstractCapability[AgentDepsT]) -> str:
     """Recover the id a capability was registered under in `ctx.capabilities` for the current run.
 
@@ -220,6 +432,31 @@ def resolve_capability_id(ctx: RunContext[AgentDepsT], capability: AbstractCapab
     raise RuntimeError(  # pragma: no cover
         f'Capability {capability!r} is not registered in this run; this is an internal error in Pydantic AI.'
     )
+
+
+def stored_tool_members(
+    toolset: AbstractToolset[AgentDepsT], ctx: RunContext[AgentDepsT], capability_ids: Collection[str]
+) -> list[list[str]]:
+    """Names by toolset, or an empty list if none needs to be entered to list its tools.
+
+    The unload of one stores the definitions the model was last given, which a later run offers without entering it.
+    """
+    found = False
+    members: list[list[str]] = []
+
+    def visit(owned: AbstractToolset[AgentDepsT]) -> None:
+        nonlocal found
+        if (
+            isinstance(owned, CapabilityOwnedToolset)
+            and owned._gate is not None  # pyright: ignore[reportPrivateUsage]
+            and resolve_capability_id(ctx, owned.capability) in capability_ids
+        ):
+            members.append(owned._gate.tool_names)  # pyright: ignore[reportPrivateUsage]
+            if not owned._lists_without_entering_any():  # pyright: ignore[reportPrivateUsage]
+                found = True
+
+    toolset.apply(visit)
+    return members if found else []
 
 
 def is_gated_by_deferred_capability(ctx: RunContext[Any], tool_def: ToolDefinition) -> bool:

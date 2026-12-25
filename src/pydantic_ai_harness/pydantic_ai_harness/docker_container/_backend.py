@@ -19,6 +19,9 @@ as is and once with `PYDANTIC_AI_HARNESS_DOCKER_EXECUTABLE=podman`:
 - Both refuse a second `--network` next to `--network none`.
 - A `--tmpfs` mount is mode 1777, so a non-root `--user` can write it, also with `--read-only`.
 - BusyBox's `kill` rejects `--` before a negative process group, as does dash's after `-0`.
+
+Commands also rely on `exec --env NAME`, without `=`, taking `NAME`'s value from the client's own environment
+and skipping it when it's unset there, as both CLIs document. The live run above hasn't re-checked that yet.
 """
 
 from __future__ import annotations as _annotations
@@ -49,9 +52,11 @@ from pydantic_ai.workspaces import (
     WorkspaceUnavailableError,
 )
 from pydantic_ai_harness._workspace_provider import (
+    check_env_names,
     check_provider,
     check_timeout,
     command_argv,
+    env_setting_script,
     lifecycle_span,
     stop_shielded,
 )
@@ -175,7 +180,9 @@ _LABEL = 'ai.pydantic.workspace'
 _KEEPALIVE = 'while :; do sleep 86400; done'
 """The container's main process: it only has to outlive every command, and `--init` reaps their orphans."""
 
-_ENV_NAME = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
+_CARRIED_ENV_PREFIX = '__PYDANTIC_AI_DOCKER_ENV_'
+"""Names a command's variables have in the `docker` client's environment, before the container renames them."""
+
 _CLIENT_ENV = (
     'DOCKER_HOST',
     'DOCKER_CONTEXT',
@@ -195,9 +202,7 @@ def _after_ready(stderr: str) -> str:
 
 
 def _checked_env(env: Mapping[str, str]) -> dict[str, str]:
-    for name in env:
-        if not _ENV_NAME.fullmatch(name):
-            raise ValueError(f'invalid environment variable name: {name!r}')
+    check_env_names(env, reserved_prefix=_CARRIED_ENV_PREFIX)
     return dict(env)
 
 
@@ -484,11 +489,18 @@ class DockerContainerBackend(WorkspaceBackend, SupportsCommands, SupportsDisplay
         self, argv: Sequence[str], *, env: Mapping[str, str], timeout: float | None, workdir: str | None
     ) -> CommandResult:
         tag = secrets.token_hex(8)
-        env_args = [arg for name, value in env.items() for arg in ('--env', f'{name}={value}')]
+        # The values reach `docker` in its environment, which only this user can read, not on its command line,
+        # which every local user can (`ps`). They travel under names of our own, which `docker` itself doesn't read,
+        # and get their real names inside the container.
+        carried = {f'{_CARRIED_ENV_PREFIX}{index}': value for index, value in enumerate(env.values())}
+        env_args = [arg for name in carried for arg in ('--env', name)]
+        setting = ['sh', '-c', env_setting_script(list(env), list(carried)), 'sh'] if carried else []
         workdir_args = [] if workdir is None else ['--workdir', workdir]
         docker = [self._executable, 'exec', *workdir_args, *env_args, self._name]
         try:
-            result = await self._runner.run([*docker, 'sh', '-c', _WRAPPER, 'sh', tag, *argv], timeout=timeout)
+            result = await self._runner.run(
+                [*docker, *setting, 'sh', '-c', _WRAPPER, 'sh', tag, *argv], env=carried, timeout=timeout
+            )
         except anyio.get_cancelled_exc_class():
             await self._stop(tag)
             raise

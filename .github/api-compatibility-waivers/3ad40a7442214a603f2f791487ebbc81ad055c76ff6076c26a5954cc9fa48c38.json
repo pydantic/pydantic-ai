@@ -1,0 +1,5 @@
+{
+  "against": "v2.83.0",
+  "reason": "The override only refused the removed `PeerConnection`/`PeerInbox` adapter under durable execution; `Peers` now inherits `AbstractCapability.durable_unsupported_reason`, which allows every `PeerNetwork` as before.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/19653"
+}

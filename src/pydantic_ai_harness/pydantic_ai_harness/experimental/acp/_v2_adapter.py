@@ -14,6 +14,7 @@ import contextlib
 import json
 import logging
 from collections.abc import AsyncIterable, Callable, Hashable, Sequence
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from inspect import isawaitable
@@ -106,6 +107,12 @@ from pydantic_ai_harness.shell import CommandFinishedEvent, CommandOutputEvent, 
 from pydantic_ai_harness.shell._limits import parse_exit_code
 
 _logger = logging.getLogger(__name__)
+
+_MAX_QUEUED_TURNS = 32
+"""How many unfinished turns a session holds, the running one included."""
+
+_MAX_QUEUED_PROMPT_BYTES = 64 * 1024 * 1024
+"""The total prompt size of those turns. An idle session takes a prompt of any size."""
 
 
 def _terminal_exit_code(
@@ -502,7 +509,9 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
             # store if a prior save failed or was cancelled); rebuild config safely first and clear
             # workspace-relative remembered approvals.
             config = await self._build_config(session_id, cwd, mcp_servers)
-            if self._sessions.get(session_id) is not resident:
+            # Meanwhile, another resume may have replaced the state, or a close discarded it.
+            resident = self._sessions.get(session_id)
+            if resident is None:
                 raise session_not_found(session_id)
             if any(not task.done() for task in resident.queued_turns):
                 return self._reattach_live_state(resident, config, cwd)
@@ -558,6 +567,13 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
         if idempotency_key is not None and (existing_id := state.idempotency_keys.get(idempotency_key)) is not None:
             return v2_schema.PromptResponse(message_id=existing_id)
 
+        prompt_bytes = sum(len(block.model_dump_json().encode()) for block in prompt)
+        unfinished = [size for task, size in state.queued_turns.items() if not task.done()]
+        if unfinished and (
+            len(unfinished) >= _MAX_QUEUED_TURNS or sum(unfinished) + prompt_bytes > _MAX_QUEUED_PROMPT_BYTES
+        ):
+            raise acp.RequestError.invalid_request({'session_id': session_id, 'reason': 'too many prompts are queued'})
+
         user_content = v2_prompt_blocks_to_user_content(prompt)
         message_id = uuid4().hex
         if idempotency_key is not None:
@@ -567,16 +583,23 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
             self._execute_prompt(state, message_id, prompt, user_content),
             name=f'acp-v2-turn-{state.session_id}-{message_id}',
         )
-        state.queued_turns.append(task)
-        task.add_done_callback(lambda done: _discard_task(state.queued_turns, done))
+        state.queued_turns[task] = prompt_bytes
+        task.add_done_callback(state.queued_turns.pop)
         self.on_turn_started(session_id, task)
         return v2_schema.PromptResponse(message_id=message_id)
 
     def on_turn_started(self, session_id: str, task: asyncio.Task[None]) -> None:
         """Called with the task of each turn `prompt` starts, before it runs; a replayed prompt starts none.
 
-        Override it to tie per-session resources to the turns that use them. Does nothing by default.
+        Override it to track a session's queued turns. Does nothing by default.
         """
+
+    def turn_context(self, session_id: str) -> AbstractContextManager[None]:
+        """Entered in a turn's task around its run, once the turns queued before it have ended.
+
+        Override it to tie per-session resources to the turn that uses them. Does nothing by default.
+        """
+        return contextlib.nullcontext()
 
     async def cancel_session(self, session_id: str, **kwargs: object) -> None:
         """Cancel the in-flight and queued turns for a session, if any."""
@@ -642,7 +665,7 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
 
     async def _cancel_all_turns(self, state: V2SessionState[AgentDepsT]) -> None:
         """Cancel and await every queued or active turn task on `state`."""
-        tasks = [task for task in list(state.queued_turns) if not task.done()]
+        tasks = [task for task in state.queued_turns if not task.done()]
         if not tasks:
             return
         for task in tasks:
@@ -693,7 +716,8 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
             if self._sessions.get(state.session_id) is not state:
                 await self._send_cancelled_idle(state.session_id)
                 return
-            await self._run_turn(state, message_id, prompt, user_content)
+            with self.turn_context(state.session_id):
+                await self._run_turn(state, message_id, prompt, user_content)
 
     async def _run_turn(
         self,
@@ -1049,7 +1073,7 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
         for call in requests.approvals:
             person_only = person_only_request(requests.metadata.get(call.tool_call_id))
             decision, asked_client = await self._resolve_one_approval(
-                turn, state, call, asked_client, person_only=person_only
+                turn, state, call, asked_client, person_only=person_only, requests=requests
             )
             results.approvals[call.tool_call_id] = decision
             if not isinstance(decision, ToolDenied):
@@ -1059,7 +1083,7 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
             running = v2_schema.RunningSessionStateUpdate()
             state.current_state = running
             await turn.conn.session_update(session_id=turn.session_id, update=running)
-        return results
+        return requests.build_results(approvals=results.approvals, metadata=results.metadata)
 
     async def _resolve_one_approval(
         self,
@@ -1069,10 +1093,11 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
         asked_client: bool,
         *,
         person_only: bool,
+        requests: DeferredToolRequests,
     ) -> tuple[bool | ToolDenied, bool]:
         if needs_pending_downgrade(turn.announced_status, turn.known_non_approval_names, call):
             await self._update_status(turn, call.tool_call_id, 'pending')
-        scope = approval_scope(self._permission_policy, call)
+        scope = approval_scope(self._permission_policy, call, requests)
         decision = (
             None
             if person_only
@@ -1203,11 +1228,6 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
     ):
         option = self._model_option(current_model_id)
         return None if option is None else [option]
-
-
-def _discard_task(tasks: list[asyncio.Task[None]], done: asyncio.Task[None]) -> None:
-    with contextlib.suppress(ValueError):
-        tasks.remove(done)
 
 
 def _exception_to_v2_error(exc: Exception) -> v2_schema.Error:

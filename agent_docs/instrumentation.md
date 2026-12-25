@@ -2,7 +2,7 @@
 
 Read this before changing what a run exports to OpenTelemetry: `_instrumentation.py`, `_telemetry.py`, `capabilities/instrumentation.py`, `models/instrumented.py`, `_otel_messages.py`, `_durable_replay.py`, `_usage_attribution.py`, `_cache_health.py`, the tracing fields of `_run_context.py`, `RequestUsage.opentelemetry_attributes()` in `usage.py`, `telemetry_namespace` in `capabilities/abstract.py`, and the siblings that follow the same rules: `embeddings/instrumented.py`, `images/instrumented.py`, `realtime/_instrumentation.py`, the content-policy parts of `durable_exec/_base.py` and `durable_exec/_run_context.py`, and the workspace spans in `workspaces/workspace.py`. The `PR Review Checks` telemetry check triggers on the core of these files, and on `durable_exec/` and `workspaces/workspace.py` only when the diff touches telemetry tokens (its `paths` and `token_paths` in `.github/scripts/pr_review_checks.py`). User docs: [docs/logfire.md](../docs/logfire.md), [docs/capabilities/instrumentation.md](../docs/capabilities/instrumentation.md), [docs/capabilities/custom.md#tracing](../docs/capabilities/custom.md#tracing), [docs/realtime/observability.md](../docs/realtime/observability.md). For the loop the spans describe see [Agent Loop, Run and Output](agent-loop.md); for harness capability spans see `src/pydantic_ai_harness/AGENTS.md` ("Telemetry").
 
-last checked: 2026-12-11 @ 11efbf606e9767bda88e12c261997327b75e80f5
+last checked: 2026-12-18 @ ef56eb867adec3911e8531b0e97a177f462e1520
 
 ## What the area is for
 
@@ -35,6 +35,7 @@ Each rule names its source. A PR that changes one changes documented behavior an
 - The content policy fails closed: a policy for another span, a missing one or a stale one means no content (`span_include_content`, `open_request_policy`, #8428). Restores use a plain `set`, not `reset(token)`, because a span can end in another `Context` (#6572).
 - `include_binary_content=False` holds at every serialization sink through `redact_binary_content`, keeping media type and metadata; it doesn't reach inside user-defined types (#7131, #15306, #14043; `InstrumentationSettings` docstring).
 - Withheld tools never appear in `gen_ai.tool.definitions` (`build_tool_definitions`); URL-derived MCP server ids are masked, explicit ids are kept (`mcp_telemetry_url_ids`).
+- Each OTel text part records its part's provenance as flat keys (`_ProvenanceTextPart` in `messages.py`, kept out of `_otel_messages.py`): state, data capability part, system prompt and compaction keys, recorded whatever `include_content` says, except `state_key`, which can be a path, `source_author`, which can be a model-chosen sub-agent name, and `compaction_metadata_keys`, which a client can set (#19928). The `capability_id` of a statement or data part from a capability the run lacks is withheld on the run span and on a `chat` span that records the stored history, such as `FallbackModel`'s (`unowned_part_capability_ids`).
 - Incoming baggage can't set `pydantic_ai.root_conversation_id` (#14664). A span attribute labels telemetry; it doesn't prove who produced it ([THREAT_MODEL.md](../THREAT_MODEL.md), "Telemetry and secrets").
 
 ### Names, values and versions
@@ -61,6 +62,12 @@ Each rule names its source. A PR that changes one changes documented behavior an
 - `RunContext.instrumentation` is for capabilities: a context that isn't a capability's own raises `UserError`, so application code uses `logfire.span` or its own tracer (#13150). `annotate_tool_call` writes only to the bound `execute_tool` span of the same run and tool call (#13150, #17187).
 - Don't record from `for_run`: tracing settings aren't final there (`RunInstrumentation` docstring, #8706).
 
+### Reading a run trace
+
+- Check what the run actually used. `pydantic_ai.capabilities` and `pydantic_ai.toolsets` on the agent span include dynamically resolved classes. Test a dynamic factory whose result differs from its registration (#11495).
+- With content enabled, compare `gen_ai.system_instructions` to the model's instruction order. Each text part has a corresponding entry in `pydantic_ai.instructions` at the same index. Joining the text before testing can hide incorrect attribution (#16182).
+- Parse `pydantic_ai.all_messages` as an array of OpenTelemetry messages with `role` and `parts`, not as `all_messages_json()` output. Test `tool_call.arguments` as both an object and a JSON string: the provider determines which one the span contains (#14659).
+
 ## Known failure classes
 
 Past bugs cluster in these classes. A PR in the area should say which ones it could touch.
@@ -83,7 +90,7 @@ Past bugs cluster in these classes. A PR in the area should say which ones it co
 - Control flow and validation: `tests/test_logfire.py::test_deferral_call_deferred_v5`, `::test_deferral_model_retry_still_errors_v5`, `::test_tool_argument_validation_failure_emits_span`, `::test_recovered_tool_validation_emits_no_error_span`; `tests/test_telemetry.py::test_a_deferral_skip_or_retry_is_not_an_error`, `::test_a_cancellation_is_not_an_error`.
 - Usage: `tests/test_logfire.py::test_run_span_reports_the_runs_own_usage_not_the_conversations`, `::test_run_span_excludes_an_uninstrumented_delegates_usage`, `::test_root_conversation_id_ignores_incoming_baggage`; `tests/test_usage_attribution.py`.
 - Capability spans: `tests/test_telemetry.py` (`::test_application_code_gets_a_user_error`, `::test_a_key_outside_the_namespace_raises`, `::test_content_is_left_out_without_include_content`).
-- Durable: `tests/durable_exec/temporal/test_durability.py::test_a_tool_activity_records_content_only_if_the_worker_allows_it`, `tests/durable_exec/test_replay_telemetry.py`.
+- Durable: `tests/durable_exec/temporal/test_durability_tools.py::test_a_tool_activity_records_content_only_if_the_worker_allows_it`, `tests/durable_exec/test_replay_telemetry.py`.
 - Cost and lifecycle: `tests/test_logfire.py::test_model_request_attributes_are_not_serialized_when_span_is_not_recording`, `::test_history_mutation_in_errored_run_does_not_displace_the_run_error`.
 - Span schema: the `tests/span_schema.py` plugin, and `tests/test_span_schema.py::test_a_declared_property_the_span_leaves_out_fails_its_test`.
 - A refactor of the area leaves spans unchanged, checked with `tests/refactor_capture.py` ([tests/AGENTS.md](../tests/AGENTS.md)).

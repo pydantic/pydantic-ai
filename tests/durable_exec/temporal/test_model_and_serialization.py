@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import re
 import sys
@@ -36,6 +37,8 @@ from pydantic_ai import (
     ModelResponse,
     ModelSettings,
     MultiModalContent,
+    NativeToolCallPart,
+    NativeToolReturnPart,
     RequestUsage,
     RunContext,
     RunUsage,
@@ -50,7 +53,9 @@ from pydantic_ai import (
     WebSearchUserLocation,
 )
 from pydantic_ai._capability_state import CapabilityStateValues
+from pydantic_ai._deferred_capabilities import context_code_unloaded_capability_ids
 from pydantic_ai._enqueue import recording_unit_side_effects
+from pydantic_ai._event_registry import event_registry_version
 from pydantic_ai._framing import lookalike_note_announcement
 from pydantic_ai._instrumentation import model_request_parameters_attributes
 from pydantic_ai._model_request_attempts import AttemptTiming, attempt_timing, mark_attempt_timing
@@ -98,6 +103,7 @@ from pydantic_ai.messages import (
     AgentInstructionSource,
     CapabilityEvent,
     CapabilityInstructionSource,
+    CapabilityLoadDeltaPart,
     CompactionEndEvent,
     CompactionPart,
     CompactionRecord,
@@ -228,7 +234,8 @@ except ImportError:  # pragma: lax no cover
     pytest.skip('mcp not installed', allow_module_level=True)
 
 try:
-    from pydantic_ai.models.openai import OpenAIChatModel  # noqa: F401  # pyright: ignore[reportUnusedImport]
+    from pydantic_ai.models.openai import OpenAIChatModel
+    from pydantic_ai.providers.openai import OpenAIProvider
 except ImportError:  # pragma: lax no cover
     pytest.skip('openai not installed', allow_module_level=True)
 
@@ -335,6 +342,8 @@ class ConstructModelInWorkflow:
         # Positive coverage of the `google.auth` (+`certifi`) passthrough: `google-genai` lazily
         # imports `google.auth` during construction, which the sandbox flags without it.
         pytest.param('gateway/google-cloud:gemini-2.5-pro', 'GoogleModel', id='gateway-google'),
+        # `gateway/doubleword:` imports its own provider class lazily while inferring the model's profile.
+        pytest.param('gateway/doubleword:deepseek-ai/DeepSeek-V4.1-Flash', 'OpenAIChatModel', id='gateway-doubleword'),
     ],
 )
 async def test_model_construction_in_workflow_passes_sandbox(
@@ -1263,6 +1272,9 @@ def test_temporal_run_context_serialization_is_exhaustive():
         'root_capability',  # live capability chain, not serializable; reattached from the bound agent by deserialize_run_context
         'pending_messages',  # live run queue, meaningless outside the running agent; replaced by an EnqueueGuard
         '_compaction_requests',  # live run state; `request_compaction` raises inside an activity
+        # Run-local cache of history-derived state; a durable unit's context starts its own, seeded with the
+        # `_code_unloaded_capability_ids` snapshot when there is one
+        '_code_unloaded_cache',
         'messages',  # full history would be duplicated into every activity payload, against Temporal's 2MB limit
         'prompt',  # multi-modal BinaryContent would ride in every payload, against Temporal's 2MB limit; text-only subclasses can opt in
         'validation_context',  # arbitrary user object with no serialization contract
@@ -1290,6 +1302,7 @@ def test_temporal_run_context_serialization_is_exhaustive():
         '_answered_by',  # read only by the workflow-side `Instrumentation` span, never inside an activity
         '_enclosing_runs',  # live contexts of the runs this one was started in; a run in an activity starts afresh
         '_tool_call',  # read only where the workflow dispatches the call, as `args_as_sent`
+        '_run_error',  # set only on the workflow-side context `on_deactivate` gets when the run ends
     }
     carried_only_when_set = {
         '_tool_name_path',  # set while a name-changing wrapper lists a toolset; defaults to `()` otherwise
@@ -1366,6 +1379,36 @@ async def test_temporal_run_context_carries_tool_name_path():
 
     assert seen == [1, 0]
     assert '_tool_name_path' not in TemporalRunContext.serialize_run_context(ctx)
+
+
+def test_temporal_run_context_carries_code_unloads():
+    """A unit reads the capabilities unloaded from code without the history they're recorded in.
+
+    A deferred capability's toolset listed in an activity asks which capabilities were unloaded from code, to offer
+    their tools as the model was last given them. The answer crosses as a snapshot, only when there is one, so a
+    payload without it, from a run without an unload or a custom `serialize_run_context` that omits it, reads none,
+    unless it carries `messages` to read them from.
+
+    A unit test, not a workflow test: a workflow run shows the tools offered, not the payload that crossed the
+    activity boundary or how a payload without the snapshot loads.
+    """
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[CapabilityLoadDeltaPart(unloaded=['refunds'], reloadable=False)])
+    ]
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), messages=messages)
+
+    wire = to_jsonable_python(TemporalRunContext.serialize_run_context(ctx))
+    assert wire['_code_unloaded_capability_ids'] == {'refunds': False}
+    older_wire: dict[str, object] = {
+        key: value for key, value in wire.items() if key != '_code_unloaded_capability_ids'
+    }
+
+    assert [
+        context_code_unloaded_capability_ids(TemporalRunContext.deserialize_run_context(payload, deps=None))
+        for payload in (wire, older_wire, {**older_wire, 'messages': messages})
+    ] == [{'refunds': False}, {}, {'refunds': False}]
+    empty = RunContext(deps=None, model=TestModel(), usage=RunUsage())
+    assert '_code_unloaded_capability_ids' not in TemporalRunContext.serialize_run_context(empty)
 
 
 def test_temporal_run_context_carries_span_references():
@@ -1451,7 +1494,7 @@ async def test_payload_converter_rebuilds_adapter_when_an_event_class_registers_
     `AgentStreamEvent` would keep decoding a later-registered class's events as `UnknownCustomEvent`
     for the life of the worker, making decoding depend on import order.
     """
-    temporal_payload_converter._type_adapter.cache_clear()  # pyright: ignore[reportPrivateUsage]
+    temporal_payload_converter._type_adapters.clear()  # pyright: ignore[reportPrivateUsage]
     temporal_payload_converter.type_adapter(AgentStreamEvent)  # primed before the class below exists
 
     @dataclass(kw_only=True)
@@ -1465,6 +1508,9 @@ async def test_payload_converter_rebuilds_adapter_when_an_event_class_registers_
             decoded = temporal_payload_converter.type_adapter(AgentStreamEvent).validate_python(payload)
         assert isinstance(decoded, LateEvent)
         assert decoded.done == 1
+        # The rebuilt adapter replaces the stale one rather than living alongside it.
+        cached = temporal_payload_converter._type_adapters  # pyright: ignore[reportPrivateUsage]
+        assert list(cached) == [AgentStreamEvent]
     finally:
         CUSTOM_EVENT_TYPES.pop('temporal_late_registration', None)
 
@@ -2487,6 +2533,145 @@ async def test_temporal_direct_activity_recovers_url_derived_native_mcp_id() -> 
     )
 
 
+@pytest.mark.parametrize('unforced', [False, True])
+async def test_temporal_request_activity_keeps_an_unforced_output_tool_choice(
+    allow_model_requests: None, unforced: bool
+) -> None:
+    """A run that found the model rejects a forced `tool_choice` sends the activity's request with `'auto'`.
+
+    The flag crosses the activity boundary only when set, so an unforced run's payload is as it was. A mock transport
+    stands in for a cassette, as no provider rejects forcing on demand.
+    """
+    sent: list[object] = []
+
+    def handle(request: httpx2.Request) -> httpx2.Response:
+        sent.append(json.loads(request.content).get('tool_choice'))
+        message = {'role': 'assistant', 'content': 'ok'}
+        choice = {'index': 0, 'message': message, 'finish_reason': 'stop'}
+        return httpx2.Response(
+            200, json={'id': 'c', 'object': 'chat.completion', 'created': 0, 'model': 'm', 'choices': [choice]}
+        )
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle)) as client:
+        model = OpenAIChatModel(
+            'llama-4', provider=OpenAIProvider(base_url='http://localhost/v1', api_key='test', http_client=client)
+        )
+        temporal_model = TemporalModel(
+            model,
+            activity_name_prefix=f'test__unforced_tool_choice_{unforced}',
+            activity_config={'start_to_close_timeout': timedelta(seconds=60)},
+            deps_type=object,
+        )
+        deps = object()
+        ctx = RunContext[object](deps=deps, model=model, usage=RunUsage())
+        payload = _RequestParams(
+            messages=[ModelRequest.user_text_prompt('Fruit?')],
+            model_settings=None,
+            model_request_parameters=ModelRequestParameters(
+                output_mode='tool',
+                output_tools=[ToolDefinition(name='final_result', kind='output')],
+                allow_text_output=False,
+                _unforced_tool_choice=unforced,
+            ),
+            serialized_run_context=TemporalRunContext.serialize_run_context(ctx),
+        )
+        wire = TypeAdapter(_RequestParams).dump_python(payload, mode='json')
+        assert ('_unforced_tool_choice' in wire['model_request_parameters']) == unforced
+        await ActivityEnvironment().run(
+            temporal_model.request_activity, TypeAdapter(_RequestParams).validate_python(wire), deps
+        )
+
+    assert sent == ['auto' if unforced else 'required']
+
+
+async def test_temporal_request_activity_declares_stubs_for_another_providers_native_tool_calls(
+    allow_model_requests: None,
+) -> None:
+    """Another provider's native tool calls, prepared in the workflow, still get their stubs in the activity's request.
+
+    The workflow sends them to Nova as function tool calls, which the activity payload carries as plain `ToolCallPart`s,
+    and Converse rejects a `toolUse` block on a request without a `toolConfig`. The response is injected at
+    `before-send`, as the claim is about the request the activity builds.
+    """
+    pytest.importorskip('botocore')
+    from botocore.awsrequest import AWSPreparedRequest, AWSResponse, HTTPHeaders
+    from urllib3 import HTTPResponse
+
+    from pydantic_ai.models.bedrock import BedrockConverseModel
+    from pydantic_ai.providers.bedrock import BedrockProvider
+
+    sent: list[dict[str, Any]] = []
+
+    def respond(request: AWSPreparedRequest, **_: object) -> AWSResponse:
+        sent.append(json.loads(cast(bytes, request.body)))
+        body = {
+            'output': {'message': {'role': 'assistant', 'content': [{'text': 'ok'}]}},
+            'stopReason': 'end_turn',
+            'usage': {'inputTokens': 1, 'outputTokens': 1, 'totalTokens': 2},
+            'metrics': {'latencyMs': 1},
+        }
+        raw = HTTPResponse(body=io.BytesIO(json.dumps(body).encode()), preload_content=False)
+        return AWSResponse(request.url, 200, HTTPHeaders(), raw)
+
+    history: list[ModelMessage] = [
+        ModelRequest.user_text_prompt('Search.'),
+        ModelResponse(
+            parts=[
+                NativeToolCallPart('web_search', {'query': 'q'}, tool_call_id='ws_1', provider_name='openai'),
+                NativeToolReturnPart('web_search', {'sources': []}, tool_call_id='ws_1', provider_name='openai'),
+                TextPart('Found it.'),
+            ],
+            provider_name='openai',
+        ),
+        ModelRequest.user_text_prompt('And?'),
+    ]
+    model = BedrockConverseModel(
+        'us.amazon.nova-pro-v1:0',
+        provider=BedrockProvider(
+            region_name='us-east-1',
+            aws_access_key_id='AKIA6666666666666666',
+            aws_secret_access_key='6666666666666666666666666666666666666666',
+        ),
+    )
+    # botocore sends the response a `before-send` handler returns instead of the request.
+    model.client.meta.events.register_last('before-send.bedrock-runtime', respond)  # pyright: ignore[reportArgumentType]
+    temporal_model = TemporalModel(
+        model,
+        activity_name_prefix='test__history_tool_stubs',
+        activity_config={'start_to_close_timeout': timedelta(seconds=60)},
+        deps_type=object,
+    )
+    deps = object()
+    ctx = RunContext[object](deps=deps, model=model, usage=RunUsage())
+    params = ModelRequestParameters()
+    payload = _RequestParams(
+        messages=model.prepare_messages(history, params),
+        model_settings=None,
+        model_request_parameters=params,
+        serialized_run_context=TemporalRunContext.serialize_run_context(ctx),
+    )
+    wire = TypeAdapter(_RequestParams).dump_python(payload, mode='json')
+    received = TypeAdapter(_RequestParams).validate_python(wire)
+    calls = [part for message in received.messages for part in message.parts if isinstance(part, ToolCallPart)]
+    assert [type(part) for part in calls] == [ToolCallPart]
+    await ActivityEnvironment().run(temporal_model.request_activity, received, deps)
+
+    [body] = sent
+    assert body['toolConfig'] == snapshot(
+        {
+            'tools': [
+                {
+                    'toolSpec': {
+                        'name': 'web_search',
+                        'inputSchema': {'json': {'type': 'object', 'properties': {}}},
+                        'description': "Not available in this request. Earlier turns used it; don't call it.",
+                    }
+                }
+            ]
+        }
+    )
+
+
 @pytest.mark.parametrize('legacy_payload', [True, False])
 @pytest.mark.parametrize('compact', [True, False])
 def test_temporal_transport_restores_request_telemetry_ids(compact: bool, legacy_payload: bool) -> None:
@@ -3168,7 +3353,7 @@ class MockPayloadCodec(PayloadCodec):
 
 async def test_pydantic_ai_payload_converter_builds_type_adapter_once() -> None:
     """Repeated decoding reuses one adapter instead of rebuilding it for every payload."""
-    temporal_payload_converter._type_adapter.cache_clear()  # pyright: ignore[reportPrivateUsage]
+    temporal_payload_converter._type_adapters.clear()  # pyright: ignore[reportPrivateUsage]
     converter = DataConverter(payload_converter_class=PydanticAIPayloadConverter)
     payloads = await converter.encode(['result'])
 
@@ -3181,25 +3366,53 @@ async def test_pydantic_ai_payload_converter_builds_type_adapter_once() -> None:
     assert type_adapter.call_count == 1
 
 
-async def test_pydantic_ai_payload_converter_reuses_more_than_128_type_adapters() -> None:
+async def test_pydantic_ai_payload_converter_reuses_adapters_for_many_hints() -> None:
     """Cyclic access over 129 distinct hints does not rebuild adapters after warmup."""
-    temporal_payload_converter._type_adapter.cache_clear()  # pyright: ignore[reportPrivateUsage]
+    temporal_payload_converter._type_adapters.clear()  # pyright: ignore[reportPrivateUsage]
     hints = [type(f'Result{i}', (BaseModel,), {'__annotations__': {'v': int}}) for i in range(129)]
 
     for hint in hints:
         temporal_payload_converter.type_adapter(hint)
 
-    misses_after_warmup = temporal_payload_converter._type_adapter.cache_info().misses  # pyright: ignore[reportPrivateUsage]
-    for _ in range(3):
-        for hint in hints:
-            temporal_payload_converter.type_adapter(hint)
+    with patch.object(
+        temporal_payload_converter, 'TypeAdapter', wraps=temporal_payload_converter.TypeAdapter
+    ) as type_adapter:
+        for _ in range(3):
+            for hint in hints:
+                temporal_payload_converter.type_adapter(hint)
 
-    assert temporal_payload_converter._type_adapter.cache_info().misses == misses_after_warmup  # pyright: ignore[reportPrivateUsage]
+    assert type_adapter.call_count == 0
+
+
+async def test_pydantic_ai_payload_converter_keeps_only_the_newest_registry_version() -> None:
+    """A registration replaces a hint's adapter instead of adding one, so memory doesn't grow with registrations.
+
+    Not a VCR test: it inspects the in-memory adapter cache, with no provider request.
+    """
+    temporal_payload_converter._type_adapters.clear()  # pyright: ignore[reportPrivateUsage]
+    tags = [f'temporal_registration_{i}' for i in range(3)]
+    try:
+        for tag in tags:
+            temporal_payload_converter.type_adapter(AgentStreamEvent)
+
+            @dataclass
+            class RegisteredEvent(CustomEvent, name=tag):
+                pass
+
+            assert CUSTOM_EVENT_TYPES[tag] is RegisteredEvent
+
+        adapter = temporal_payload_converter.type_adapter(AgentStreamEvent)
+        assert temporal_payload_converter._type_adapters == {  # pyright: ignore[reportPrivateUsage]
+            AgentStreamEvent: (event_registry_version(), adapter)
+        }
+    finally:
+        for tag in tags:
+            CUSTOM_EVENT_TYPES.pop(tag, None)
 
 
 async def test_pydantic_ai_payload_converter_separates_type_hints() -> None:
     """Different hints use distinct adapters and preserve their respective output types."""
-    temporal_payload_converter._type_adapter.cache_clear()  # pyright: ignore[reportPrivateUsage]
+    temporal_payload_converter._type_adapters.clear()  # pyright: ignore[reportPrivateUsage]
     converter = DataConverter(payload_converter_class=PydanticAIPayloadConverter)
     str_payloads = await converter.encode(['1'])
     int_payloads = await converter.encode([1])
@@ -4479,7 +4692,7 @@ def test_a_model_feature_unsupported_error_crosses_as_itself_and_is_never_retrie
 
     Every retry policy lists `UserError` as non-retryable, so an activity raising it isn't retried even when
     `non_retryable_model_errors` lists none. The workflow-level fallback past such a model is tested in
-    `test_durability.py`; this pins the failure the activity raises.
+    `test_durability_models.py`; this pins the failure the activity raises.
     """
     error = ModelFeatureUnsupportedError('gpt-test', 'native_output', 'Native structured output is not supported.')
     with pytest.raises(ApplicationError) as raised:

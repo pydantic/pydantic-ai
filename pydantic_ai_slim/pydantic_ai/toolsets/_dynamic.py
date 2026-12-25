@@ -5,7 +5,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from typing import Any, Self, TypeAlias
 
 from .._run_context import AgentDepsT, RunContext, without_tool_name_path
-from ..messages import InstructionPart
+from ..messages import Authority, InstructionPart, _lower_authority  # pyright: ignore[reportPrivateUsage]
 from ..tools import ToolDefinition
 from .abstract import AbstractToolset, ToolsetTool
 
@@ -40,6 +40,7 @@ class DynamicToolset(AbstractToolset[AgentDepsT]):
         self._toolset: AbstractToolset[AgentDepsT] | None = None
         self._factory_toolset: AbstractToolset[AgentDepsT] | None = None
         self._entered_toolset: AbstractToolset[AgentDepsT] | None = None
+        self._lowest_owner_authority: Authority | None = None
 
     @property
     def id(self) -> str | None:
@@ -54,11 +55,27 @@ class DynamicToolset(AbstractToolset[AgentDepsT]):
         )
 
     async def _evaluate_factory(self, ctx: RunContext[AgentDepsT]) -> AbstractToolset[AgentDepsT] | None:
-        """Evaluate the toolset factory function."""
+        """Evaluate the toolset factory function.
+
+        Each leaf of the toolset it returns is told the authority of a capability below `'operator'` that contributes
+        this toolset, as `lower_definitions` tells the leaves of a toolset built ahead of the run (see
+        `_note_lowered_owner`).
+        """
         toolset = self.toolset_func(without_tool_name_path(ctx))
         if inspect.isawaitable(toolset):
             toolset = await toolset
+        if toolset is not None and (authority := self._lowest_owner_authority) is not None:
+            toolset.apply(lambda leaf: leaf._note_lowered_owner(authority))
         return toolset
+
+    def _note_lowered_owner(self, authority: Authority) -> None:
+        """Remember the authority, to tell the leaves of each toolset the factory builds (see `_evaluate_factory`).
+
+        Called by `lower_definitions` while the agent is built, before the factory has built anything. The lowest
+        authority noted wins, and the per-run copies `for_run` and `visit_and_replace` make keep it.
+        """
+        lowest = self._lowest_owner_authority
+        self._lowest_owner_authority = authority if lowest is None else _lower_authority(lowest, authority)
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> AbstractToolset[AgentDepsT]:
         """Create a per-run copy with the factory evaluated.
@@ -71,6 +88,7 @@ class DynamicToolset(AbstractToolset[AgentDepsT]):
             per_run_step=self.per_run_step,
             id=self._id,
         )
+        new._lowest_owner_authority = self._lowest_owner_authority
         if not self.per_run_step:
             new._factory_toolset = await new._evaluate_factory(ctx)
             if new._factory_toolset is not None:
@@ -176,6 +194,7 @@ class DynamicToolset(AbstractToolset[AgentDepsT]):
                 per_run_step=self.per_run_step,
                 id=self._id,
             )
+            new._lowest_owner_authority = self._lowest_owner_authority
             new._toolset = self._toolset.visit_and_replace(visitor)
             new._factory_toolset = self._factory_toolset
             new._entered_toolset = self._entered_toolset

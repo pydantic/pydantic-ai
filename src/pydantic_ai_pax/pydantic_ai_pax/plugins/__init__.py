@@ -2,14 +2,26 @@
 
 import importlib
 import re
-import warnings
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime
 from itertools import islice
 from pathlib import Path
-from typing import TYPE_CHECKING, ClassVar, Generic, Literal, Never, Protocol, Self, TypeVar, cast, get_args, get_origin
+from typing import (
+    TYPE_CHECKING,
+    ClassVar,
+    Generic,
+    Literal,
+    Never,
+    Protocol,
+    Self,
+    TypeVar,
+    cast,
+    final,
+    get_args,
+    get_origin,
+)
 from uuid import uuid4
 
 from anyio import to_thread
@@ -17,12 +29,11 @@ from pydantic import AliasChoices, BaseModel, ConfigDict, JsonValue, TypeAdapter
 from pydantic.fields import FieldInfo
 from rich.console import Console, RenderableType
 from termflow.tui.completion import CompleteEvent, Completion, Document
-from typing_extensions import TypeVar as DefaultTypeVar, deprecated, get_original_bases
+from typing_extensions import TypeVar as DefaultTypeVar, get_original_bases
 
 from pydantic_ai import Agent, AgentRunResult, AgentStreamEvent, CompactionRunResult
 from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.capabilities import AgentCapability
-from pydantic_ai.exceptions import PydanticAIDeprecationWarning
 from pydantic_ai.messages import BinaryContent, CompactionReason, ModelMessage, ModelResponse, TextPart
 from pydantic_ai.models import Model
 from pydantic_ai.providers import infer_provider_class
@@ -58,7 +69,7 @@ from pydantic_ai_pax.ui.rendering.spinners import Spinner, build_spinner
 from pydantic_ai_pax.ui.rendering.status import Status, StatusLink, StatusSegment
 
 if TYPE_CHECKING:
-    from pydantic_ai_pax.config.api_keys import KeyReference, SavedKey, prompt_api_key, resolve_key, save_key
+    from pydantic_ai_pax.config.api_keys import KeyReference, SavedKey, resolve_key, save_key
     from pydantic_ai_pax.mcp.tokens import OAuthSignIn
     from pydantic_ai_pax.pkce import PKCESignIn, PublicClient
     from pydantic_ai_pax.plugins.keys import KeySlot, browser_sign_in, choose_key
@@ -85,6 +96,7 @@ __all__ = (
     'AccountUsage',
     'Action',
     'AuxiliaryUsage',
+    'BackgroundWork',
     'ChoicePreview',
     'CloseMenu',
     'Command',
@@ -170,7 +182,6 @@ __all__ = (
     'is_signed_in',
     'load_plugin',
     'prepare_plugin',
-    'prompt_api_key',
     'read_line',
     'resolve_key',
     'run_subcommand',
@@ -339,7 +350,11 @@ class SessionCatalog(Protocol):
         ...
 
     async def saved(self, conversation_id: str) -> SavedConversation:
-        """A saved conversation and its history, without switching to it; raises `LookupError` for an unknown ID."""
+        """A saved conversation and its history, without switching to it; raises `LookupError` for an unknown ID.
+
+        It may be called from a worker thread, on an event loop of that thread's own, as repository recall loads saved
+        sessions, so it must not depend on the caller's event loop: no lock, client or task bound to it.
+        """
         ...
 
     async def rename(self, conversation_id: str, title: str) -> None:
@@ -401,6 +416,21 @@ class SidePanel:
     icon: PanelIcon = 'panel'
 
 
+@dataclass(frozen=True, kw_only=True)
+class BackgroundWork:
+    """Work that outlives its turn, which Ctrl+X offers to stop after Esc; return it from `Plugin.background_work`."""
+
+    id: str
+    """Unique among work of its `kind`, from every plugin: pick a `kind` specific to yours, or a random ID."""
+    kind: str
+    """What it is, in the singular, such as `timer`."""
+    name: str
+    """What tells it apart to the user, such as a command or a timer's prompt."""
+    stop: Callable[[], Awaitable[None]]
+    plural: str | None = None
+    """The plural of `kind`, where adding an `s` is wrong."""
+
+
 PluginOrigin = Literal['built-in', 'project', 'drop-in', 'installed']
 """Where a plugin's declaration came from, as `/plugins` labels it."""
 PluginStatus = Literal['on', 'off', 'idle', 'failed', 'included']
@@ -428,8 +458,6 @@ class PluginInfo:
     """Saved settings this build ignored at the last load."""
     provides: str = ''
     """What it contributes while loaded, such as `2 commands, 1 capability`."""
-    has_menu: bool = False
-    """Whether it has a settings menu: a declared one (`settings_menu`), or its own `configure`, which runs in the terminal."""
     settings_menu: bool = False
     """Whether it declares its settings menu, which `PluginCatalog.edit_settings` can edit from anywhere."""
     settings_model: type[BaseModel] | None = None
@@ -513,7 +541,9 @@ class QueuedInput:
 
 
 MessageDelivery = Literal['started', 'queued', 'steered']
-"""How `LiveSession.send_message` delivered a message: it started a turn, waits for the run to end, or steers it."""
+"""How `LiveSession.send_message` delivered a message: it started a turn (also while a running turn is being
+cancelled, or once its run reads no more input), steers the run, or waits for the run to end or, after an interrupt,
+for the user to resume."""
 
 
 SendInput = Callable[[str, Sequence[BinaryContent]], None]
@@ -579,7 +609,7 @@ class LiveSession(Protocol):
 
     @property
     def idle(self) -> bool:
-        """Whether nothing runs or waits in the session, background `/fork` runs and delegated tasks included."""
+        """Whether nothing runs or waits in the session: background `/fork` runs, delegated tasks, held peer messages."""
         ...
 
     @property
@@ -649,15 +679,22 @@ class LiveSession(Protocol):
     def send_message(self, text: str, /, *, sender: str, steer: bool = False) -> MessageDelivery:
         """Deliver `text` from the peer `sender` as that peer's words with no authority, never as typed input.
 
-        An idle session starts a turn on it; a running one reads it when the run would end, or at its next model
-        request with `steer`. It never answers an open question or approval. Raises `RuntimeError` where the session
+        An idle session starts a turn on it (`'started'`), and so does one whose running turn is being cancelled, or
+        whose run reads no more input as it finishes, however that run ended. After a user interrupt it instead waits
+        for the next prompt (`'queued'`). A running one reads it when the run would end, or at its next model request with `steer`.
+        It never answers an open question or approval. Raises `RuntimeError` where the session
         takes no messages: a line-mode or headless prompt, or `sessions.accept_messages` off; and `ValueError` for
         blank or oversized text, or a full queue.
         """
         ...
 
-    def interrupt(self) -> bool:
-        """Cancel the session's running turn or command; `False` when nothing was running."""
+    def interrupt(self, *, hold: bool = True) -> bool:
+        """Cancel the session's running turn or command; `False` when nothing was running.
+
+        As after Esc, automated wake-ups and peer messages then wait for the next prompt: redirect the session with
+        `send_input`, not `send_message`. With `hold=False`, as for an agent that drives the session with
+        `send_message`, they don't: its next message starts a turn, as on an idle session that was never interrupted.
+        """
         ...
 
     async def complete(self, text: str, /) -> list[Completion]:
@@ -1216,7 +1253,7 @@ class PluginLogin:
 
     For sign-ins that store credentials, such as the subscription behind a `ModelProvider`. Keep
     secrets in the keyring, never in plugin settings, and raise `UserError` when signing in fails.
-    Name it after the model prefix it unlocks, as Pax's own `openai-codex` and `github-copilot` are.
+    Name it after the model prefix it unlocks, as Pax's own (`openai-codex`, `github-copilot`, `claude-agent`) are.
     NAME cannot be a sign-in Pax ships (including the earlier `codex` and `copilot`); when two
     plugins add one name, the later one wins. Unloading the plugin removes it. Once the sign-in
     succeeds, `models` (as `PREFIX:NAME`, such as a `ModelProvider`'s `names`) are added to the saved
@@ -1352,6 +1389,7 @@ class PluginHost(Generic[DepsT]):
         idle: Callable[[], bool] | None = None,
         process_idle: Callable[[], bool] | None = None,
         interrupt: Callable[[], bool] = lambda: False,
+        interrupt_without_hold: Callable[[], bool] | None = None,
         commands: Commands | Callable[[], Commands | None] | None = None,
         sessions: SessionCatalog | None = None,
         setting: Callable[[str], JsonValue] | None = None,
@@ -1362,6 +1400,7 @@ class PluginHost(Generic[DepsT]):
         default_model: Callable[[], Awaitable[Model | str | None]] | None = None,
         default_model_name: Callable[[], Awaitable[str | None]] | None = None,
         resolve_model: Callable[[str], Awaitable[Model | str]] | None = None,
+        expand_model: Callable[[str], Awaitable[Sequence[str]]] | None = None,
         model_settings: Callable[[str], ModelSettings | None] | None = None,
         composer: ComposerAnswerer | None = None,
         append_to_draft: Callable[[str], bool] | None = None,
@@ -1373,7 +1412,9 @@ class PluginHost(Generic[DepsT]):
         `settings_database` is the settings store's exact path, if the host has one.
         `save_settings` writes changed settings back to the plugin's declaration; without it they
         last until the plugin unloads. `submit_prompt` runs a prompt as the next turn, `send_input`
-        and `interrupt` drive the prompt as the keyboard does, and `wake` / `can_wake` trigger and
+        and `interrupt` drive the prompt as the keyboard does (`interrupt_without_hold` cancels without
+        holding wake-ups after, for `interrupt(hold=False)`; without it, that cancels with `interrupt`, which
+        holds them), and `wake` / `can_wake` trigger and
         check automated idle wake-up turns with no user prompt, and `idle` and `process_idle` read the
         session's and the process's full idle checks; see the methods and properties of the same names.
         `commands` is the shell's registry, or a function returning it, read on each `complete` and `command_menu`; `sessions` its saved
@@ -1413,6 +1454,7 @@ class PluginHost(Generic[DepsT]):
         self._idle = idle
         self._process_idle = process_idle
         self._interrupt = interrupt
+        self._interrupt_without_hold = interrupt_without_hold
         self._commands = commands if callable(commands) else lambda: commands
         self.sessions = sessions
         """The saved conversations `/resume` lists; `None` on a host without session persistence."""
@@ -1424,6 +1466,7 @@ class PluginHost(Generic[DepsT]):
         self._default_model = default_model
         self._default_model_name = default_model_name
         self._resolve_model = resolve_model
+        self._expand_model = expand_model
         self._model_settings = model_settings
         self._composer = composer
         self._append_to_draft = append_to_draft
@@ -1433,7 +1476,7 @@ class PluginHost(Generic[DepsT]):
 
         Such a plugin is built once for the whole process. Its host's `session_id`, `directory`, `tasks`,
         `plugins`, `setting`, `send_input`, `submit_prompt`, `append_to_draft`, `transcript_blocks`, `wake`, `can_wake`, `idle`,
-        `interrupt`, `full_screen`, `ask_in_composer`, `resolve_model`, and `model_settings` follow `live.current()`,
+        `interrupt`, `full_screen`, `ask_in_composer`, `resolve_model`, `expand_model`, and `model_settings` follow `live.current()`,
         the session whose moment, command, or run is being handled, else the session that loaded it. `console`,
         `conversation`, `status`, `sessions`, `complete`, `command_menu`, `default_model`, `default_model_name`, and
         `process_idle` name the session that loaded it. Once that one has closed, both follow the oldest live
@@ -1457,6 +1500,13 @@ class PluginHost(Generic[DepsT]):
         """
         return await self._resolve_model(name) if self._resolve_model is not None else name
 
+    async def expand_model(self, name: str) -> Sequence[str]:
+        """The models `name` runs on in order, each on one account: a chain's, or every pooled account's.
+
+        A host outside Pax returns `name` alone.
+        """
+        return await self._expand_model(name) if self._expand_model is not None else (name,)
+
     def model_settings(self, name: str) -> ModelSettings | None:
         """The session's defaults and saved settings for this model or chain, without the parent's run overrides."""
         return self._model_settings(name) if self._model_settings is not None else None
@@ -1470,15 +1520,6 @@ class PluginHost(Generic[DepsT]):
         built outside the shell, such as in a test, has the current directory.
         """
         return self._directory()
-
-    # TODO(1.0): remove.
-    @property
-    @deprecated(
-        '`PluginHost.workspace` is deprecated, use `PluginHost.directory`.', category=PydanticAIDeprecationWarning
-    )
-    def workspace(self) -> Path:
-        """Deprecated alias of `directory`."""
-        return self.directory
 
     @property
     def tasks(self) -> TaskCatalog | None:
@@ -1548,7 +1589,7 @@ class PluginHost(Generic[DepsT]):
 
     @property
     def idle(self) -> bool:
-        """Whether nothing runs or waits: no turn, command, queued input, background `/fork`, or delegated task.
+        """Whether nothing runs or waits: no turn, command, queued input, background `/fork`, delegated task, or peer message held after an interrupt.
 
         When it is `True`, restarting the session loses nothing. A host built outside the shell is always idle.
         """
@@ -1616,12 +1657,16 @@ class PluginHost(Generic[DepsT]):
             return None
         return await self._composer(request, approval=approval, preamble=preamble)
 
-    def interrupt(self) -> bool:
+    def interrupt(self, *, hold: bool = True) -> bool:
         """Cancel the running turn or command, as Esc does; `False` when nothing was running.
 
         A menu open over the cancelled turn or command closes with it, as it does for Ctrl+C; a
-        headless `-p` run is not cancelled.
+        headless `-p` run is not cancelled. As after Esc, automated wake-ups and peer messages then wait for
+        the next prompt; with `hold=False` they don't, so the next `LiveSession.send_message` starts a turn.
+        A host built without `interrupt_without_hold=` still cancels for `hold=False`, but then holds.
         """
+        if not hold and self._interrupt_without_hold is not None:
+            return self._interrupt_without_hold()
         return self._interrupt()
 
     async def complete(self, text: str, /) -> list[Completion]:
@@ -1818,11 +1863,26 @@ class Plugin(Generic[SettingsT, DepsT]):
     session, with `host.live.current()` naming that session.
     """
 
+    shapes_context: ClassVar[bool] = True
+    """Whether the plugin changes what the model is sent: instructions, tools, history, requests, or prompts.
+
+    `freehand` holds off every plugin that does. Set `False` only for a plugin that shows, reports, or records,
+    or that guards the run without the model seeing it.
+    """
+
     credentials: ClassVar[Sequence['KeySlot | SignInMethod']] = ()
     """The key choices and sign-ins the plugin keeps: `/plugins remove` forgets them, `/plugins disable` keeps them.
 
     A credential that another enabled or loaded plugin also lists is kept. A drop-in file, a Git checkout, or a
     project declaration that is not loaded is never imported, so removing it forgets nothing.
+    """
+
+    _mcp_server: ClassVar[str | None] = None
+    """Internal to the built-ins: the service whose hosted MCP server the plugin's capabilities connect to, as in
+    `'GitHub'`.
+
+    Set, the loader binds each capability in `runtime.server_failures.ToleratedServer`, so a run whose connection to
+    the server fails goes on without its tools, with one warning naming the service, rather than failing.
     """
 
     def __init_subclass__(cls, **kwargs: object) -> None:
@@ -1842,13 +1902,10 @@ class Plugin(Generic[SettingsT, DepsT]):
             _validate_requires(cls.settings_type, cls.requires)
         if 'credentials' in vars(cls):
             _validate_credentials(cls)
-        # TODO(1.0): stop calling a subclass's `configure` override and drop this.
         if 'configure' in vars(cls):
-            warnings.warn(
-                f'`{cls.__name__}` overrides `Plugin.configure()`, which is deprecated and ignored from 1.0; '
-                'declare the menu with `settings_menu()` instead.',
-                PydanticAIDeprecationWarning,
-                stacklevel=2,
+            raise TypeError(
+                f'{cls.__name__} overrides `Plugin.configure()`, which Pax 1.0 no longer calls: '
+                'declare its settings and return its menu from `settings_menu()` instead.'
             )
 
     def __init__(self, host: PluginHost[DepsT], settings: SettingsT) -> None:
@@ -1920,6 +1977,10 @@ class Plugin(Generic[SettingsT, DepsT]):
         """Pages the web UI offers beside the conversation, such as a live view of this session's traces."""
         return ()
 
+    def background_work(self) -> Sequence[BackgroundWork]:
+        """What this plugin has running or scheduled for the conversation now, read whenever Pax lists or stops it."""
+        return ()
+
     def render(self, event: AgentStreamEvent) -> RenderableType | None:
         """Draw an event yourself; return `None` to fall back to the default display."""
         return None
@@ -1937,10 +1998,12 @@ class Plugin(Generic[SettingsT, DepsT]):
         """
         return None
 
+    @final
     async def configure(self) -> str:
         """Show the settings menu in the terminal: `/plugins configure NAME`, `c` in `/plugins`, and on enable or add.
 
-        It shows `settings_menu` and returns what changed. Overriding it is deprecated: declare the menu instead.
+        It shows `settings_menu` and returns what changed. A subclass can't override it: declare the menu with
+        `settings_menu` instead.
         """
         return await self._configure()
 
@@ -2037,7 +2100,6 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     'browser_sign_in': ('pydantic_ai_pax.plugins.keys', 'browser_sign_in'),
     'choose_key': ('pydantic_ai_pax.plugins.keys', 'choose_key'),
     'is_signed_in': ('pydantic_ai_pax.plugins.sign_in', 'is_signed_in'),
-    'prompt_api_key': ('pydantic_ai_pax.config.api_keys', 'prompt_api_key'),
     'read_line': ('pydantic_ai_pax.ui.prompt.line_input', 'read_line'),
     'resolve_key': ('pydantic_ai_pax.config.api_keys', 'resolve_key'),
     'run_subcommand': ('pydantic_ai_pax.plugins.sign_in', 'run_subcommand'),
@@ -2077,39 +2139,6 @@ class LoadedPlugin(Generic[DepsT]):
     async def dispatch(self, event: HostEvent) -> None:
         """Hand a host event to the plugin's matching `on_*` method."""
         await getattr(self.plugin, _HANDLERS[type(event)])(event)
-
-    # TODO(1.0): remove.
-    @deprecated(
-        '`LoadedPlugin.handles()` is a `/plugins` menu internal and will be removed in 1.0.',
-        category=PydanticAIDeprecationWarning,
-    )
-    def handles(self, event: type[HostEvent]) -> bool:
-        """Deprecated `/plugins` menu internal."""
-        from pydantic_ai_pax.plugins.loader import plugin_handles
-
-        return plugin_handles(self, event)
-
-    # TODO(1.0): remove.
-    @deprecated(
-        '`LoadedPlugin.summary()` is a `/plugins` menu internal and will be removed in 1.0.',
-        category=PydanticAIDeprecationWarning,
-    )
-    def summary(self) -> str:
-        """Deprecated `/plugins` menu internal."""
-        from pydantic_ai_pax.plugins.loader import plugin_summary
-
-        return plugin_summary(self)
-
-    # TODO(1.0): remove.
-    @deprecated(
-        '`LoadedPlugin.tool_names()` is a `/plugins` menu internal and will be removed in 1.0.',
-        category=PydanticAIDeprecationWarning,
-    )
-    def tool_names(self) -> list[str] | None:
-        """Deprecated `/plugins` menu internal."""
-        from pydantic_ai_pax.plugins.loader import plugin_tool_names
-
-        return plugin_tool_names(self)
 
 
 def collect(plugin: Plugin[BaseModel, DepsT]) -> LoadedPlugin[DepsT]:

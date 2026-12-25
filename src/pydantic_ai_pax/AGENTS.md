@@ -29,7 +29,7 @@ in the same way core's `AbstractCapability` is: every contribution is a method
 with a default that contributes nothing, and a plugin overrides only what it
 needs. `get_capabilities` for tools, instructions, and agent-run hooks (a `Hooks`
 capability, or `@on_event` on your own capability); `get_commands` for
-`/commands`; `render` and `render_task` for custom output; `get_status_segments`, `get_spinners`,
+`/commands`; `render` and `render_task` for custom output; `background_work` for what Ctrl+X stops after Esc; `get_status_segments`, `get_spinners`,
 `get_model_providers`, `get_logins`, and `get_side_panels` (pages the web UI shows beside the
 chat); `settings_menu` for a settings menu; `on_session_start`,
 `on_session_end`, `on_turn_start`, `on_turn_end`, `on_conversation_changed`, `on_conversation_deleted`, `on_history_replaced`, `on_command_end`, `on_plugin_load_failed`, `on_task_progress`, `on_fork_end`, `on_install_progress`, and `on_transcript_selection` for Pax's own moments;
@@ -67,13 +67,16 @@ they agree in the same PR.
 - **A built-in that moves some conversations elsewhere, as `workspace` does,
   subclasses `ConversationWorkspace`** and answers `supplies` from the run's own
   history, the same history `get_workspace` resolves from. It answers
-  `shell_line_workspace` from that history too, so `!` lines run where the runs do.
+  `shell_line_workspace` from that history too, so `!` lines run where the runs do
+  (and overrides `shell_line_workspace_name` with the same name so the composer
+  names the workspace without opening it).
   `get_workspace` does no I/O: what it needs that reads keys, files or the network
   goes in the async `attach` (blocking reads in a worker thread), which Pax awaits
   before each run and each `!` line, so `shell_line_workspace` does none either.
   To change how commands run in the session's own folder while keeping each
   conversation there, as `/workspace bubblewrap` does, return a wrapper from
-  `local_wrapper` instead of supplying the workspace, and wrap `!` lines alike in
+  `local_wrapper` instead of supplying the workspace (and name it in
+  `local_wrapper_name`), and wrap `!` lines alike in
   `local_shell_line_workspace`. It wraps the agent's own
   `LocalWorkspace` in the folder Pax picked too, with that workspace's `id`,
   `env` and root (the agent's folder under `--agent`); the footer's
@@ -134,7 +137,7 @@ Plugins load and unload while Pax runs. The rules that make that safe:
   serves, from the next step, the tools of a capability `is_plain` accepts that has
   operator authority, no `id`, isn't deferred and has no `requires`; everything else
   waits for the next prompt, where plain instruction-only capabilities join the
-  deferred `plugin_<name>` group. Other eligible plain capabilities keep
+  deferred `pax_plugin_<name>` group. Other eligible plain capabilities keep
   `AppendedInstructions`; one that hooks the run binds as itself, and its instructions
   rewrite the prompt. `load_plugin` won't reload a plugin this turn didn't load itself
   that hooks the run or handles `turn_start`; that's left to `/plugins reload`. Served
@@ -288,11 +291,17 @@ Plugins load and unload while Pax runs. The rules that make that safe:
   change `widens` (`refuse_widening`), and `pax plugins` only lists. Outside `full`,
   `runtime/permissions.py`'s `protected_paths` and `PROTECTED_COMMANDS` make every change to
   Pax's own settings and the web orchestrator's state ask; extend them when Pax keeps either somewhere new. Unapproved `instructions` go to the model as
-  `ProjectInstructions` user-channel data, never as `Session.instructions`.
-  Default-on CLI `.env` loading is a deliberate exception to this repository-content
-  trust rule: it assumes trusted launch and parent directories, without plugin
-  approval. [Environment variables](docs/reference.md#environment-variables) documents the
-  scope and opt-out.
+  `ProjectInstructions` keyed state (a `ProjectInstructionsState` per project file path, at the file's
+  `'none'` authority, so user-channel data), never as `Session.instructions`. Approval moves the text to
+  the instructions through the store, never by raising a state key; the key is then withdrawn because the
+  run no longer has the capability.
+  The launch folder's `.env` is Pax's own configuration, not repository content: `dotenv_loading.py`
+  loads that folder's own `.env` once (no parent walk, never a folder `--worktree` or `--resume` moves
+  to), and only when the folder is trusted, whatever the workspace is: saved as trusted, at startup;
+  undecided, after Yes at a trust question about its trust scope; otherwise not at all, with a notice.
+  `cli/cli.py` reads the trust decision before loading, and a `.env` never sets the variables that locate
+  Pax's own folders, pick its browser, set its telemetry export or hand `/update` a web UI port and token (`dotenv_loading.IGNORED_VARIABLES` and `TELEMETRY_PREFIXES`). [Environment variables](docs/reference.md#environment-variables)
+  documents the scope and opt-out.
 - **A load failure leaves the session as it was.** Import, construction, or
   `get_*` errors are reported and the plugin stays unloaded; nothing it declared
   is kept. When construction succeeded, `on_session_end` runs with
@@ -511,9 +520,9 @@ packages; new package initializers should not eagerly import the app or heavy UI
 Do not add broad backwards-compatibility shim modules for internal file moves.
 Keep documented plugin-author paths (`pydantic_ai_pax.plugins` and
 `pydantic_ai_pax.commands`) intact; update example imports when moving UI helpers.
-The package was `pydantic-clai2` until it became `pydantic-ai-pax`. The `pydantic-clai2` shim in
-`src/pydantic_clai2/` depends on it and alone owns `pydantic_clai2/`, which aliases
-`pydantic_clai2.X` to `pydantic_ai_pax.X` and holds the deprecated `clai2` command. `PluginSettings` renames a `pydantic_clai2`
+The package was `pydantic-clai2` until it became `pydantic-ai-pax`. The `pydantic-clai2` shim, which
+aliased `pydantic_clai2.X` to `pydantic_ai_pax.X` and held the deprecated `clai2` command, stopped
+being released at 1.0; its last 0.x stays on PyPI. `PluginSettings` renames a `pydantic_clai2`
 factory as it validates, and `SettingsStore.save_plugin` stores factories under `pydantic_clai2`,
 which older builds sharing the database still import. The `clai2-bleeding` release keeps the old
 name so existing installs keep updating. The keyring service is `pydantic-ai-pax`: `credential_store` copies an

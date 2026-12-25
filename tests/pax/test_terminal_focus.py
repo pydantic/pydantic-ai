@@ -367,6 +367,31 @@ async def test_a_hidden_session_lists_the_input_it_drops_in_the_terminal(tmp_pat
     await desk.home.close('exit')
 
 
+async def test_a_hidden_session_lists_its_held_steering_in_the_terminal(tmp_path: Path) -> None:
+    """Steering a hidden session's run never read, held for a next prompt that never comes, is listed on the
+    terminal shown when the session closes, naming the session.
+
+    Not a VCR test: it checks in-process session and terminal state with a blocked fake agent, and makes no provider
+    request.
+    """
+    started, release, calls = {'b': anyio.Event()}, {'b': anyio.Event()}, {'b': 0}
+    desk = Desk(tmp_path)
+    desk.agents = {'b': blocked('b', started, release, calls)}
+    await desk.process.conversations.listing()
+    async with desk.live.serving():
+        b = await desk.live.new(directory=desk.folder('b'))
+        b.send_input('go')
+        await started['b'].wait()
+        assert desk.runtimes[b.id].steer('also the parser')
+        conversation = b.conversation.conversation_id
+    shown = desk.shown()
+    listing = f'Input that never ran in session {conversation} is dropped:\n  also the parser (steering)\n'
+    assert shown.count(listing) == 1
+    # The hidden session's own output only echoes the steering as sent.
+    assert 'never ran' not in desk.outputs['b'].getvalue()
+    await desk.home.close('exit')
+
+
 async def test_a_console_that_cannot_print_the_dropped_input_still_closes_the_session(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -463,6 +488,7 @@ async def test_the_resume_browser_shows_a_live_session_and_wakes_it_for_its_repo
     home, terminal = desk.home, desk.terminal
     owner = home.tasks.owner
     reported: list[str] = []
+    checked_again = anyio.Event()
 
     async def body() -> None:
         b = await desk.live.new(directory=desk.folder('b'))
@@ -473,6 +499,8 @@ async def test_the_resume_browser_shows_a_live_session_and_wakes_it_for_its_repo
             if conversation_id != b.conversation.conversation_id:
                 return False
             reported.append(conversation_id)
+            if len(reported) > 1:
+                checked_again.set()
             return len(reported) == 1
 
         def pick(browser: SessionBrowser) -> str:
@@ -482,7 +510,9 @@ async def test_the_resume_browser_shows_a_live_session_and_wakes_it_for_its_repo
         monkeypatch.setattr(owner, 'reports', reports)
         home.send_input('/resume')
         await until(desk.live, lambda: terminal.shown is other and home.idle)
-        await until(desk.live, lambda: len(reported) > 1 and other.idle)
+        # A check that finds no report changes nothing, so `live` announces nothing and `until` would miss it.
+        await checked_again.wait()
+        await until(desk.live, lambda: other.idle)
         b.send_input('/exit')
 
     assert await desk.run(body) == 'exit'
@@ -1566,14 +1596,14 @@ async def test_showing_another_session_leaves_none_of_the_hidden_sessions_editor
         editor.submit(KeyboardInterrupt())
         editor.wake()
         editor.feed('ctrl-x')
-        editor.queue_panel.open, editor.delivery.active, editor.notice = True, True, 'notice'
+        editor.queue_panel.open, editor.notice = True, 'notice'
         editor._recall_queue, editor._recall_target = [entry], entry  # pyright: ignore[reportPrivateUsage]
         editor._completions, editor._last_escape = [Completion('x')], 0.0  # pyright: ignore[reportPrivateUsage]
         editor.calibration.start()
         history = editor.buffer.history
         terminal.attach(other)
         assert editor.drafts == ('',) and editor.buffer.search is None and editor.buffer.history is history
-        assert not (editor.queue_panel.open or editor.delivery.active or editor.calibration.test or editor.notice)
+        assert not (editor.queue_panel.open or editor.calibration.test or editor.notice)
         assert not (
             editor._chord_prefix  # pyright: ignore[reportPrivateUsage]
             or editor._submissions  # pyright: ignore[reportPrivateUsage]

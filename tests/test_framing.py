@@ -8,6 +8,7 @@ framework renders, and the call sites' own tests (`test_thinking_placement.py`, 
 from __future__ import annotations
 
 import ast
+import bisect
 import json
 import re
 import sys
@@ -15,14 +16,14 @@ import unicodedata
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import get_args
+from typing import Literal, get_args
 
 import pytest
-from _pytest.mark import ParameterSet
 from inline_snapshot import snapshot
 
 from pydantic_ai import _framing, framing
 from pydantic_ai._framing import (
+    _COMBINING_MARK_RANGES,  # pyright: ignore[reportPrivateUsage]
     _VOICE_TAG_OPENERS,  # pyright: ignore[reportPrivateUsage]
     ASSISTANT_THINKING_TAG,
     CONTEXT_DIFF_TAG,
@@ -79,41 +80,46 @@ def test_body_without_a_framing_tag_goes_in_unchanged(body: str) -> None:
     assert wrap('tool_result', body) == f'<tool_result>{body}</tool_result>'
 
 
-_SPELLINGS = [
-    pytest.param('<{tag}>', id='open'),
-    pytest.param('< {TAG} attr="x">', id='open-spaced-upper-attr'),
-    pytest.param('<{tag}/>', id='self-closing'),
-    pytest.param('</{tag}>', id='close'),
-    pytest.param('< / {tag} >', id='close-spaced'),
-    pytest.param('<{tag}\n>', id='open-newline'),
-    pytest.param('</ {tag}>', id='close-space-after-slash'),
-    pytest.param('</{tag}/>', id='close-self-closing'),
-]
+_SPELLINGS: tuple[str, ...] = (
+    '<{tag}>',
+    '< {TAG} attr="x">',
+    '<{tag}/>',
+    '</{tag}>',
+    '< / {tag} >',
+    '<{tag}\n>',
+    '</ {tag}>',
+    '</{tag}/>',
+)
 
 
-@pytest.mark.parametrize('spelling', _SPELLINGS)
-@pytest.mark.parametrize('inner', get_args(FramingTag))
-@pytest.mark.parametrize('outer', get_args(FramingTag))
-def test_every_spelling_of_every_framing_tag_is_neutralized_in_every_body(
-    outer: FramingTag, inner: FramingTag, spelling: str
-) -> None:
+def test_every_spelling_of_every_framing_tag_is_neutralized_in_every_body() -> None:
     """No data tag's body can open or close any framing tag: its own, another frame's, or the `<system>` voice tag.
 
     Escaping only a frame's own closer leaves its opener, and every other tag, free to forge structure. The
     `<system>` body is framework or operator text that can carry data tags the framework built, so only
     `<system>` is neutralized there.
     """
-    forged = spelling.format(tag=inner, TAG=inner.upper())
-    expected = forged if outer == SYSTEM_TAG and inner != SYSTEM_TAG else f'&lt;{forged[1:]}'
-    assert wrap(outer, f'before {forged} after') == f'<{outer}>before {expected} after</{outer}>'
+    for outer in get_args(FramingTag):
+        for inner in get_args(FramingTag):
+            for spelling in _SPELLINGS:
+                forged = spelling.format(tag=inner, TAG=inner.upper())
+                expected = forged if outer == SYSTEM_TAG and inner != SYSTEM_TAG else f'&lt;{forged[1:]}'
+                assert wrap(outer, f'before {forged} after') == f'<{outer}>before {expected} after</{outer}>', (
+                    outer,
+                    inner,
+                    spelling,
+                )
 
 
-@pytest.mark.parametrize('cut', ['<{tag}', '</{tag}', '< / {tag}'])
-@pytest.mark.parametrize('inner', get_args(FramingTag))
-def test_a_framing_tag_cut_off_at_the_end_of_the_body_is_neutralized(inner: FramingTag, cut: str) -> None:
+def test_a_framing_tag_cut_off_at_the_end_of_the_body_is_neutralized() -> None:
     """A body ending mid-tag would otherwise be completed by the wrapper's own closing tag."""
-    forged = cut.format(tag=inner)
-    assert wrap('tool_result', f'data {forged}') == f'<tool_result>data &lt;{forged[1:]}</tool_result>'
+    for inner in get_args(FramingTag):
+        for cut in ('<{tag}', '</{tag}', '< / {tag}'):
+            forged = cut.format(tag=inner)
+            assert wrap('tool_result', f'data {forged}') == f'<tool_result>data &lt;{forged[1:]}</tool_result>', (
+                inner,
+                cut,
+            )
 
 
 def test_the_tag_pattern_does_not_repartition_whitespace() -> None:
@@ -185,22 +191,22 @@ _LOOKALIKE_CASES = Path(__file__).parent / 'fixtures' / 'lookalike'
 """The detector's cases as data, so any port of `resembles_frame` can be held to the same ones (see its README)."""
 
 
-def _lookalike_cases(name: str) -> list[ParameterSet]:
+def _lookalike_cases(name: str) -> list[tuple[str, str]]:
     cases = json.loads((_LOOKALIKE_CASES / name).read_text(encoding='utf-8'))
     ids = [case['id'] for case in cases]
-    # pytest would silently suffix a duplicate id, so check the README's promise here.
+    # Check the README's unique-id promise explicitly.
     assert len(set(ids)) == len(ids), f'duplicate ids in {name}'
-    return [pytest.param(case['text'], id=case['id']) for case in cases]
+    return [(case['id'], case['text']) for case in cases]
 
 
-@pytest.mark.parametrize('text', _lookalike_cases('resembles_frame.json'))
-def test_text_that_resembles_a_frame(text: str) -> None:
-    assert resembles_frame(text)
+def test_text_that_resembles_a_frame() -> None:
+    for case_id, text in _lookalike_cases('resembles_frame.json'):
+        assert resembles_frame(text), case_id
 
 
-@pytest.mark.parametrize('text', _lookalike_cases('does_not_resemble_frame.json'))
-def test_text_that_does_not_resemble_a_frame(text: str) -> None:
-    assert not resembles_frame(text)
+def test_text_that_does_not_resemble_a_frame() -> None:
+    for case_id, text in _lookalike_cases('does_not_resemble_frame.json'):
+        assert not resembles_frame(text), case_id
 
 
 def test_an_added_system_voice_tag_is_detected(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -334,16 +340,15 @@ _HAND_BUILT_TAG_ALLOWLIST = {
 
 def _hand_built_framing_tags_in(relative: str, source: str) -> list[tuple[str, int, str]]:
     tree = ast.parse(source)
+    nodes = list(ast.walk(tree))
     # Docstrings and bare string statements document code; they never reach a model.
-    prose = {
-        id(node.value) for node in ast.walk(tree) if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant)
-    }
+    prose = {id(node.value) for node in nodes if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant)}
     # An f-string is checked as a whole, with each interpolation as a placeholder, rather than fragment by
     # fragment: `f'<system{attrs}>'` splits the tag across fragments that don't contain it on their own.
-    fragments = {id(value) for node in ast.walk(tree) if isinstance(node, ast.JoinedStr) for value in node.values}
+    fragments = {id(value) for node in nodes if isinstance(node, ast.JoinedStr) for value in node.values}
     skip = prose | fragments
     found: list[tuple[str, int, str]] = []
-    for node in ast.walk(tree):
+    for node in nodes:
         if isinstance(node, ast.JoinedStr):
             text = ''.join(
                 value.value if isinstance(value, ast.Constant) and isinstance(value.value, str) else _INTERPOLATION
@@ -402,30 +407,31 @@ def isolated_registry(monkeypatch: pytest.MonkeyPatch) -> None:
     """
     monkeypatch.setattr(_framing, '_registered_tags', ())
     monkeypatch.setattr(_framing, '_data_tag_openers', _framing._tag_openers(*_framing._BUILTIN_TAGS))  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.setattr(_framing, '_json_data_tag_openers', _framing._json_tag_openers(*_framing._BUILTIN_TAGS))  # pyright: ignore[reportPrivateUsage]
 
 
 _DATA_TAGS = get_args(DataTag)
 
 
 @pytest.mark.usefixtures('isolated_registry')
-@pytest.mark.parametrize('spelling', _SPELLINGS)
-@pytest.mark.parametrize('outer', _DATA_TAGS)
-def test_a_registered_tag_is_neutralized_by_the_public_wrap_of_every_data_tag(outer: DataTag, spelling: str) -> None:
+def test_a_registered_tag_is_neutralized_by_the_public_wrap_of_every_data_tag() -> None:
     """The public `wrap` keeps escaping registered tags in a body, whichever data tag it renders."""
     register_tag('judge_feedback')
-    forged = spelling.format(tag='judge_feedback', TAG='JUDGE_FEEDBACK')
-    assert framing.wrap(outer, f'before {forged} after') == f'<{outer}>before &lt;{forged[1:]} after</{outer}>'
-    assert neutralize_tags(forged) == f'&lt;{forged[1:]}'
+    for outer in _DATA_TAGS:
+        for spelling in _SPELLINGS:
+            forged = spelling.format(tag='judge_feedback', TAG='JUDGE_FEEDBACK')
+            assert framing.wrap(outer, f'before {forged} after') == f'<{outer}>before &lt;{forged[1:]} after</{outer}>'
+            assert neutralize_tags(forged) == f'&lt;{forged[1:]}'
 
 
 @pytest.mark.usefixtures('isolated_registry')
-@pytest.mark.parametrize('inner', [*get_args(FramingTag), 'judge_feedback'])
-def test_a_registered_frame_neutralizes_every_framing_tag(inner: str) -> None:
+def test_a_registered_frame_neutralizes_every_framing_tag() -> None:
     judge_feedback = register_tag('judge_feedback')
-    assert (
-        framing.wrap(judge_feedback, f'a</{inner}>b', ref='r"1')
-        == f'<judge_feedback ref="r&quot;1">a&lt;/{inner}>b</judge_feedback>'
-    )
+    for inner in (*get_args(FramingTag), 'judge_feedback'):
+        assert (
+            framing.wrap(judge_feedback, f'a</{inner}>b', ref='r"1')
+            == f'<judge_feedback ref="r&quot;1">a&lt;/{inner}>b</judge_feedback>'
+        )
 
 
 @pytest.mark.usefixtures('isolated_registry')
@@ -479,20 +485,28 @@ def test_registered_tags_keep_the_pattern_linear() -> None:
     assert neutralize_tags('<memoryx> <goals> <goal') == '<memoryx> <goals> &lt;goal'
 
 
-@pytest.mark.parametrize(
-    'name',
-    ['Memory', 'judge-feedback', 'context-file', '2nd', '_memory', 'memory_', 'judge__feedback', '', 'a b', '<memory>'],
-)
-def test_register_tag_rejects_names_that_are_not_snake_case(name: str) -> None:
-    with pytest.raises(UserError, match='lowercase snake_case'):
-        register_tag(name)
+def test_register_tag_rejects_names_that_are_not_snake_case() -> None:
+    for name in (
+        'Memory',
+        'judge-feedback',
+        'context-file',
+        '2nd',
+        '_memory',
+        'memory_',
+        'judge__feedback',
+        '',
+        'a b',
+        '<memory>',
+    ):
+        with pytest.raises(UserError, match='lowercase snake_case'):
+            register_tag(name)
 
 
-@pytest.mark.parametrize('name', get_args(FramingTag))
-def test_register_tag_refuses_built_in_tags(name: str) -> None:
+def test_register_tag_refuses_built_in_tags() -> None:
     """Built-in tags are already typed and known; `system` in particular must never become a data tag."""
-    with pytest.raises(UserError, match='is a built-in framing tag'):
-        register_tag(name)
+    for name in get_args(FramingTag):
+        with pytest.raises(UserError, match='is a built-in framing tag'):
+            register_tag(name)
 
 
 @pytest.mark.usefixtures('isolated_registry')
@@ -684,6 +698,91 @@ def test_the_public_framing_functions_refuse_the_frameworks_own_tags(tag: str) -
         framing.wrap(reserved, 'body')
     # Core still writes them.
     assert frame(CONTEXT_TAG, 'body') == '<pyai:context>body</pyai:context>'
+
+
+def _recording_normalize(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Patch `unicodedata.normalize` to record the text it is handed, which is what a cassette can't show."""
+    normalize = unicodedata.normalize
+    normalized: list[str] = []
+
+    def recording(form: Literal['NFC', 'NFD', 'NFKC', 'NFKD'], text: str) -> str:
+        normalized.append(text)
+        return normalize(form, text)
+
+    monkeypatch.setattr(unicodedata, 'normalize', recording)
+    return normalized
+
+
+def test_a_long_run_of_combining_marks_is_cut_before_it_is_normalized(monkeypatch: pytest.MonkeyPatch) -> None:
+    """NFKC reorders a run of combining marks in time quadratic in its length, so a long run is cut to 32 marks first.
+
+    Without the cut, 160k alternating marks of two combining classes took seconds to normalize, on every request.
+    """
+    normalized = _recording_normalize(monkeypatch)
+
+    assert lookalike_tags('<a' + '\u0301\u0327' * 33) == []
+    assert lookalike_tags('<system>' + '\u0301\u0327' * 33) == ['system']
+
+    assert [len(text) for text in normalized] == [2 + 32, 8 + 32]
+
+
+def test_a_run_of_characters_that_decompose_into_combining_marks_is_cut_too(monkeypatch: pytest.MonkeyPatch) -> None:
+    """U+0F73 has combining class 0, but NFKC decomposes it into two combining marks, so a run of it is cut as well."""
+    normalized = _recording_normalize(monkeypatch)
+
+    assert lookalike_tags('<system>' + '\u0f73' * 33) == ['system']
+
+    assert [len(text) for text in normalized] == [8 + 32]
+
+
+def test_a_run_of_combining_marks_up_to_the_cap_is_normalized_whole(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A run of 32 marks or fewer, as ordinary accented text has, reaches NFKC as it is."""
+    normalized = _recording_normalize(monkeypatch)
+    text = '<ｓｙｓｔｅｍ> café' + '\u0301' * 32
+
+    assert lookalike_tags(text) == ['system']
+    assert normalized == [text]
+
+
+def test_text_nfkc_leaves_as_it_is_skips_the_cut_and_nfkc(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Accented and non-Latin text is mostly NFKC-normal already, so it skips matching every character against marks.
+
+    A run of marks NFKC leaves in place can't fold into a tag, so it is matched as it is, however long.
+    """
+    normalized = _recording_normalize(monkeypatch)
+
+    assert lookalike_tags('<system> café Привет 你好') == ['system']
+    assert lookalike_tags('<system' + '\u05b0' * 40 + '>') == []
+
+    assert normalized == []
+
+
+def _only_combining_marks(char: str) -> bool:
+    """Whether NFKC's decomposition of `char` holds only marks with a nonzero combining class, the ones it reorders."""
+    if unicodedata.combining(char):
+        return True
+    parts = [part for part in unicodedata.decomposition(char).split() if not part.startswith('<')]
+    return bool(parts) and all(_only_combining_marks(chr(int(part, 16))) for part in parts)
+
+
+def test_the_combining_mark_ranges_match_unicodedata() -> None:
+    """The precomputed ranges hold every code point this Python's Unicode data decomposes into only combining marks.
+
+    The ranges are Unicode 17.0's: a Python with older data has fewer such code points (a character's combining class
+    and decomposition never change), so they are a subset of the constant, and one with newer data needs it regenerated.
+    """
+    starts = [start for start, _ in _COMBINING_MARK_RANGES]
+
+    def in_ranges(code_point: int) -> bool:
+        i = bisect.bisect_right(starts, code_point) - 1
+        return i >= 0 and code_point <= _COMBINING_MARK_RANGES[i][1]
+
+    found = {cp for cp in range(sys.maxunicode + 1) if _only_combining_marks(chr(cp))}
+
+    assert all(in_ranges(cp) for cp in found)
+    # The exact count only holds for the data the ranges were built from, which only some Pythons ship.
+    if unicodedata.unidata_version == '17.0.0':  # pragma: lax no cover
+        assert sum(end - start + 1 for start, end in _COMBINING_MARK_RANGES) == len(found)
 
 
 @pytest.mark.parametrize(

@@ -17,9 +17,10 @@ from typing import Literal
 import pytest
 
 import pydantic_ai_pax.ui.rendering.splash
+from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, UserPromptPart
 from pydantic_ai.models import infer_model_profile
 from pydantic_ai.profiles import ModelProfile
-from pydantic_ai_harness.step_persistence import RunRecord, SqliteStepStore, StepEvent
+from pydantic_ai_harness.step_persistence import ContinuableSnapshot, RunRecord, SqliteStepStore, StepEvent
 from pydantic_ai_pax.__main__ import main
 from pydantic_ai_pax.cli import cli, self_update
 from pydantic_ai_pax.cli.self_update import Installed
@@ -153,13 +154,14 @@ def test_cli_recovers_unsupported_theme_without_losing_unknown_settings(
         ['--request-limit', '3', 'sessions'],
         ['--database', 'unused.db', 'sessions'],
         ['sessions', '--', 'foo'],
+        ['sessions', '--json', 'foo'],
     ],
 )
 def test_sessions_rejects_ignored_arguments(run_cli: CliRunner, args: list[str]) -> None:
     result = run_cli(*args)
     assert result.returncode == 2
     assert (
-        '`sessions` takes only `send`, or `prune` or `compact` with `--database`, and no chat or settings options'
+        '`sessions` takes only `--json`, `send`, or `prune` or `compact` with `--database`, and no chat or settings options'
         in result.stderr
     )
 
@@ -203,7 +205,7 @@ def test_sessions_compact_stores_old_checkpoints_once(
     option = ['--database', str(tmp_path / 'custom' / 'config.db')] if database_at else []
     command = ['sessions', 'compact', *option] if database_at == 'after' else [*option, 'sessions', 'compact']
     database = (tmp_path / 'custom' if database_at else config_dir()) / 'sessions.db'
-    assert run_cli(*command).stdout == 'No step checkpoints to compact.\n'
+    assert run_cli(*command).stdout == 'Nothing to compact.\n'
     asyncio.run(SqliteStepStore(database=database).latest_snapshot(run_id='r1'))
     with closing(sqlite3.connect(database)) as conn, conn:
         # A checkpoint as Pax saved it before 0.58, with its history inline.
@@ -215,11 +217,53 @@ def test_sessions_compact_stores_old_checkpoints_once(
     result = run_cli(*command)
     assert result.returncode == 0
     assert result.stdout == (
-        'Step checkpoints compacted: 1. To return the freed space to the disk, close every Pax '
+        'Stored checkpoints and messages compacted: 1. To return the freed space to the disk, close every Pax '
         f"and run `sqlite3 sessions.db 'VACUUM'` in {database.parent}.\n"
     )
     with closing(sqlite3.connect(database)) as conn:
         assert conn.execute('SELECT messages FROM snapshots').fetchall() == [('{"stored_messages": 0}',)]
+
+
+@pytest.mark.parametrize('inline', [False, True], ids=['deltas-only', 'both'])
+def test_sessions_compact_rewrites_full_reference_snapshots_as_deltas(run_cli: CliRunner, inline: bool) -> None:
+    """Not a VCR test: local CLI and SQLite state, with no provider request to record."""
+    database = config_dir() / 'sessions.db'
+    store = SqliteStepStore(database=database, media_store=None)
+
+    async def save_whole_history() -> None:
+        history: list[ModelMessage] = []
+        for turn in range(3):
+            history = [
+                *history,
+                ModelRequest(parts=[UserPromptPart(content=f'question {turn}')]),
+                ModelResponse(parts=[TextPart(content=f'answer {turn}')]),
+            ]
+            # A direct save references the whole history, as every save did before deltas.
+            await store.save_snapshot(ContinuableSnapshot(run_id='r1', step_index=turn, messages=history))
+
+    asyncio.run(save_whole_history())
+    with closing(sqlite3.connect(database)) as conn, conn:
+        before = conn.execute('SELECT COUNT(*) FROM snapshot_message_refs').fetchone()[0]
+        if inline:
+            # And a checkpoint of another run as Pax saved it before 0.58, so both passes have something to report.
+            conn.execute(
+                'INSERT INTO snapshots (run_id, step_index, timestamp, messages) VALUES (?, ?, ?, ?)',
+                ('r0', 0, '2026-01-01T00:00:00+00:00', '[]'),
+            )
+
+    result = run_cli('sessions', 'compact')
+    assert result.returncode == 0
+    stored = 'Stored checkpoints and messages compacted: 1. ' if inline else ''
+    assert result.stdout == (
+        f'{stored}Snapshots rewritten as deltas of later ones: 2. To return the freed space to the disk, close every '
+        f"Pax and run `sqlite3 sessions.db 'VACUUM'` in {database.parent}.\n"
+    )
+    with closing(sqlite3.connect(database)) as conn:
+        assert conn.execute('SELECT COUNT(*) FROM snapshot_message_refs').fetchone()[0] < before
+    # The compacted run still reads back whole, and a second pass finds nothing to do.
+    snap = asyncio.run(store.latest_snapshot(run_id='r1'))
+    assert snap is not None and len(snap.messages) == 6
+    assert run_cli('sessions', 'compact').stdout == 'Nothing to compact.\n'
 
 
 @pytest.mark.parametrize(
@@ -277,7 +321,7 @@ def test_startup_saved_splash(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, s
             requested.append(enabled)
             super().__init__(enabled=enabled)
 
-    def run(*, splash: Splash | None = None, launcher_env: dict[str, str | None] | None = None) -> None:
+    def run(*, splash: Splash | None = None) -> None:
         assert isinstance(splash, RecordingSplash)
 
     monkeypatch.setattr(pydantic_ai_pax.ui.rendering.splash, 'Splash', RecordingSplash)
@@ -321,7 +365,7 @@ def test_no_splash_env_prefers_pax_and_accepts_clai(
             requested.append(enabled)
             super().__init__(enabled=enabled)
 
-    def run(*, splash: Splash | None = None, launcher_env: dict[str, str | None] | None = None) -> None:
+    def run(*, splash: Splash | None = None) -> None:
         assert isinstance(splash, RecordingSplash)
 
     monkeypatch.setattr(pydantic_ai_pax.ui.rendering.splash, 'Splash', RecordingSplash)

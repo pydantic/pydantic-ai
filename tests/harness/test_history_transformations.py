@@ -46,6 +46,7 @@ import pytest
 from _pytest.mark import ParameterSet
 
 from pydantic_ai._capability_parts import effective_authority
+from pydantic_ai.exceptions import PydanticAIDeprecationWarning
 from pydantic_ai.messages import (
     STANDING_PROMPT_PLANTED_KEY,
     Authority,
@@ -97,11 +98,6 @@ from .capability_runs import (
 
 with try_import():
     from pydantic_ai.ui.ag_ui import AGUIAdapter
-    from pydantic_ai.ui.ag_ui._utils import (
-        DEFAULT_AG_UI_VERSION,
-        ENCRYPTED_VALUE_VERSION,
-        parse_ag_ui_version,
-    )
     from pydantic_ai.ui.vercel_ai import VercelAIAdapter
 
 Transformation = Literal[
@@ -289,6 +285,8 @@ def _sanitized(messages: list[ModelMessage]) -> list[ModelMessage]:
         warnings.filterwarnings('ignore', 'Parts carrying the system voice were stripped', UserWarning)
         warnings.filterwarnings('ignore', 'Capability parts were dropped', UserWarning)
         warnings.filterwarnings('ignore', 'Framework-reserved `__pydantic_ai__` metadata was dropped', UserWarning)
+        # Drops system prompts rather than lowering them, as the checks for this transform expect.
+        warnings.filterwarnings('ignore', '`strip_system_prompts` is deprecated', PydanticAIDeprecationWarning)
         return sanitize_messages(messages, strip_system_prompts=True)
 
 
@@ -298,22 +296,6 @@ async def _sanitize(native: NativeRun, directory: Path) -> list[ModelMessage]:
 
 async def _vercel_ai(native: NativeRun, directory: Path) -> list[ModelMessage]:
     return VercelAIAdapter.load_messages(VercelAIAdapter.dump_messages(native.messages))
-
-
-def _ag_ui_exempt() -> dict[str, Exempt]:
-    """Below ag-ui-protocol 0.1.11 a typed tool return reloads as its base `ToolReturnPart`, as the adapter warns.
-
-    There's no `encrypted_value` field to carry the part's kind, so only the cases whose tools return typed parts
-    are affected, and only on the kept-unchanged and nothing-new checks.
-    """
-    if not ui_imports_successful() or parse_ag_ui_version(DEFAULT_AG_UI_VERSION) >= ENCRYPTED_VALUE_VERSION:
-        return {}
-    known = Known(
-        'ag-ui-protocol < 0.1.11 has no `encrypted_value`, so a typed tool return reloads as `ToolReturnPart`: '
-        'https://github.com/pydantic/pydantic-ai/issues/16674',
-        checks=frozenset({'kept_unchanged', 'nothing_new'}),
-    )
-    return dict.fromkeys(('Coder', 'ComputerUse', 'DeduplicateFileReads', 'FileSystem', 'RepoContext'), known)
 
 
 async def _ag_ui(native: NativeRun, directory: Path) -> list[ModelMessage]:
@@ -393,7 +375,6 @@ _TRANSFORMS: dict[Transformation, Transform] = {
         # holds one.
         drops=_instruction_record,
         removes=_instruction_record,
-        exempt=_ag_ui_exempt(),
         functions=('pydantic_ai.ui.ag_ui._adapter.AGUIAdapter.load_messages',),
     ),
     'sub_agent_handoff': Transform(
@@ -444,20 +425,15 @@ def _finding(transform: Transform, name: str, check: Check) -> Exempt | None:
     return transform.known.get(check)
 
 
-def _matrix(check: Check) -> Iterator[ParameterSet]:
+def _subject_params() -> Iterator[ParameterSet]:
     for name in _subjects():
-        for transformation, transform in transforms().items():
-            marks: list[pytest.MarkDecorator] = []
-            if (finding := _finding(transform, name, check)) is not None:
-                marks.append(pytest.mark.xfail(strict=True, raises=AssertionError, reason=finding.reason))
-            if transformation in ('vercel_ai', 'ag_ui') and not ui_imports_successful():
-                marks.append(pytest.mark.skip(reason='the UI adapters are not installed'))
-            # Running the calls rewrites earlier history, or launches a kernel, as the case says.
-            if (moves_cache_prefix := moves_cache_prefix_reason(name)) is not None:
-                marks.append(pytest.mark.moves_cache_prefix(reason=moves_cache_prefix))
-            if (launches_python := launches_python_reason(name)) is not None:
-                marks.append(pytest.mark.subprocess(reason=launches_python, conditional=True))
-            yield pytest.param(name, transformation, marks=marks, id=f'{name}-{transformation}')
+        marks: list[pytest.MarkDecorator] = []
+        # Running the calls rewrites earlier history, or launches a kernel, as the case says.
+        if (moves_cache_prefix := moves_cache_prefix_reason(name)) is not None:
+            marks.append(pytest.mark.moves_cache_prefix(reason=moves_cache_prefix))
+        if (launches_python := launches_python_reason(name)) is not None:
+            marks.append(pytest.mark.subprocess(reason=launches_python, conditional=True))
+        yield pytest.param(name, marks=marks, id=name)
 
 
 _MIN_CARRIED_TEXT = 20
@@ -586,62 +562,65 @@ class Compared:
 
 
 def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
-    """Parametrize the checks at collection, once `c4_transforms_runlevel.py` and this module are both imported."""
-    if (check := _CHECK_OF_TEST.get(metafunc.function.__name__)) is not None:
-        metafunc.parametrize(('name', 'transformation'), list(_matrix(check)))
+    """Parametrize the transformation suite at collection, once `c4_transforms_runlevel.py` and this module are loaded."""
+    if metafunc.function.__name__ == 'test_history_transformations':
+        metafunc.parametrize('name', list(_subject_params()))
 
 
-_CHECK_OF_TEST: dict[str, Check] = {
-    'test_kept_parts_are_unchanged': 'kept_unchanged',
-    'test_no_part_gains_authority': 'no_authority_gain',
-    'test_nothing_new_appears': 'nothing_new',
-}
+def _assert_check(compared: Compared, transformation: Transformation, name: str, check: Check) -> None:
+    def run_check() -> None:
+        if check == 'kept_unchanged':
+            lost = compared.lost()
+            assert not lost, f'{transformation} lost or changed {sorted(lost.elements(), key=repr)}'
+            assert not compared.boundaries_removed(), f'{transformation} removed a provider compaction boundary'
+        elif check == 'no_authority_gain':
+            gained = compared.gained()
+            assert not gained, f'{transformation} created {gained} above the authority of what they replace'
+        else:
+            new = compared.new()
+            assert not new, f'{transformation} added {sorted(new.elements(), key=repr)}'
+            assert not (survivors := compared.survivors()), f'{transformation} left {survivors} it must remove'
+            assert not compared.boundaries_added(), f'{transformation} added a provider compaction boundary'
+            assert not compared.planted_added(), f'{transformation} marked the standing prompt as planted in a boundary'
+
+    if _finding(compared.transform, name, check) is not None:  # pragma: no cover
+        with pytest.raises(AssertionError):
+            run_check()
+        return
+    run_check()
 
 
-async def _compare(name: str, transformation: Transformation, directory: Path) -> Compared:
+async def test_history_transformations(name: str, tmp_path: Path) -> None:
+    """Every registered transformation keeps parts unchanged, adds no authority, and introduces nothing unexpected."""
     calls = case_calls(name)
-    run = await run_native(calls, directory / 'native')
+    run = await run_native(calls, tmp_path / 'native')
     assert run.ran, 'the calls ran no tool'
     native = NativeRun(messages=run.messages, ran=run.ran, params=run.params, name=name, calls=calls)
-    transform = transforms()[transformation]
-    # A snapshot, so a transformation that changes the history in place can't change the side it's compared with.
-    before = copy.deepcopy(native.messages)
-    output = await transform.apply(native, directory / transformation)
-    return Compared(
-        request_parts(before),
-        request_parts(output),
-        transform,
-        native_boundaries=_compaction_boundaries(before),
-        output_boundaries=_compaction_boundaries(output),
-        native_planted=_planted_boundaries(before),
-        output_planted=_planted_boundaries(output),
-        model_texts=_model_texts(before),
-    )
-
-
-async def test_kept_parts_are_unchanged(name: str, transformation: Transformation, tmp_path: Path) -> None:
-    """Every part the transformation doesn't drop is still there, with the same signature."""
-    compared = await _compare(name, transformation, tmp_path)
-    lost = compared.lost()
-    assert not lost, f'{transformation} lost or changed {sorted(lost.elements(), key=repr)}'
-    assert not compared.boundaries_removed(), f'{transformation} removed a provider compaction boundary'
-
-
-async def test_no_part_gains_authority(name: str, transformation: Transformation, tmp_path: Path) -> None:
-    """A created part has no more authority than what it replaces or carries the text of."""
-    compared = await _compare(name, transformation, tmp_path)
-    gained = compared.gained()
-    assert not gained, f'{transformation} created {gained} above the authority of what they replace'
-
-
-async def test_nothing_new_appears(name: str, transformation: Transformation, tmp_path: Path) -> None:
-    """Every part outside the kinds the transformation may create has a native counterpart."""
-    compared = await _compare(name, transformation, tmp_path)
-    new = compared.new()
-    assert not new, f'{transformation} added {sorted(new.elements(), key=repr)}'
-    assert not (survivors := compared.survivors()), f'{transformation} left {survivors} it must remove'
-    assert not compared.boundaries_added(), f'{transformation} added a provider compaction boundary'
-    assert not compared.planted_added(), f'{transformation} marked the standing prompt as planted in a boundary'
+    ui_ok = ui_imports_successful()
+    skipped: list[str] = []
+    for transformation, transform in transforms().items():
+        if transformation in ('vercel_ai', 'ag_ui') and not ui_ok:  # pragma: lax no cover
+            skipped.append(f'{transformation}: the UI adapters are not installed')
+            continue
+        # Give each transformation its own copy of `messages` so an in-place mutation can't change
+        # the baseline (`native.messages`) or leak into any transformation that runs after it.
+        isolated = replace(native, messages=copy.deepcopy(native.messages))
+        before = native.messages
+        output = await transform.apply(isolated, tmp_path / transformation)
+        compared = Compared(
+            request_parts(before),
+            request_parts(output),
+            transform,
+            native_boundaries=_compaction_boundaries(before),
+            output_boundaries=_compaction_boundaries(output),
+            native_planted=_planted_boundaries(before),
+            output_planted=_planted_boundaries(output),
+            model_texts=_model_texts(before),
+        )
+        for check in CHECKS:
+            _assert_check(compared, transformation, name, check)
+    if skipped:  # pragma: lax no cover
+        pytest.skip('; '.join(skipped))
 
 
 # --- The registry guard --------------------------------------------------------------------------------------------
@@ -701,6 +680,14 @@ _COMPACTION_REQUEST = (
 _PENDING = "PENDING: rewrites history the model later sees, and isn't a `Transform` yet (#17374)"
 
 TRANSFORM_EXEMPT: dict[str, str] = {
+    'pydantic_ai.mcp._held_system_prompts': (
+        "holds the system prompt of an MCP server's sampling request to its capability's authority: the request goes "
+        'to the sampling model and never into history'
+    ),
+    'pydantic_ai._capability_loads.keep_surviving_parts': (
+        'PENDING: restores the latest dropped part per key after local or provider compaction. A run-level case '
+        'must compare the original and compacted histories and account for pending tool enqueues (#17374).'
+    ),
     # The messages type adapter's validator: points equal `instructions` at one string, changing no content.
     'pydantic_ai.messages._share_instructions': 'interns equal instructions strings when history is loaded; the content is unchanged',
     **dict.fromkeys(
@@ -711,6 +698,7 @@ TRANSFORM_EXEMPT: dict[str, str] = {
             'pydantic_ai.agent.abstract.AgentRunEvents.all_messages',
             'pydantic_ai.agent.abstract.AgentRunEvents.new_messages',
             'pydantic_ai.agent.abstract._recorded_at_pause',
+            'pydantic_ai.agent._RealtimeRunEdge.kept_history',
             'pydantic_ai.exceptions.RunCancelled.all_messages',
             'pydantic_ai.exceptions.RunCancelled.new_messages',
             'pydantic_ai.realtime._core.SessionCore.all_messages',
@@ -736,6 +724,7 @@ TRANSFORM_EXEMPT: dict[str, str] = {
             'pydantic_ai_harness.experimental.acp._adapter.PydanticAIACPAgent.session_history',
             'pydantic_ai_harness.experimental.acp._v2_adapter.PydanticAIACPv2Agent.session_history',
             'pydantic_ai_harness.conversation_search._source.SnapshotHistorySource.run_history',
+            'pydantic_ai_harness.conversation_search._source._merged_snapshots',
         ],
         _RECORD,
     ),
@@ -743,11 +732,18 @@ TRANSFORM_EXEMPT: dict[str, str] = {
         [
             'pydantic_ai._capability_parts.render_capability_parts',
             'pydantic_ai._capability_parts.render_capability_parts_for_live_channel',
+            # Another provider's native tool parts as function tool calls and returns, rendered for one request; the
+            # stored history keeps the parts.
+            'pydantic_ai._native_tool_history.native_tool_parts_as_tool_calls',
+            'pydantic_ai._native_tool_history._ResponseSplit.pieces',
+            'pydantic_ai.models.Model._native_tool_parts_as_tool_calls',
+            'pydantic_ai.models._standing_prompt_ahead_of',
+            'pydantic_ai.models._with_native_tool_history_note',
             'pydantic_ai._special_tokens.break_special_tokens_in_messages',
             'pydantic_ai._tool_search.synthesize_local_tool_search_messages',
             'pydantic_ai._tool_search._synthesize_local_response',
             'pydantic_ai._tool_search.repair_dangling_translated_calls',
-            'pydantic_ai.direct._prepare_messages_carrying_a_retry',
+            'pydantic_ai.direct._prepare_messages_if_needed',
             'pydantic_ai.direct._break_special_tokens',
             'pydantic_ai.durable_exec.temporal._model.TemporalModel.prepare_messages',
             'pydantic_ai.durable_exec.temporal._model.TemporalModel._reprepare_messages',
@@ -764,9 +760,13 @@ TRANSFORM_EXEMPT: dict[str, str] = {
             'pydantic_ai.models._convert_speech_parts',
             'pydantic_ai.models._drop_superseded_request_scoped_prompts',
             'pydantic_ai.models._without_answered_parts',
+            'pydantic_ai.models.Model._without_carried_thinking',
             'pydantic_ai.models._drop_request_scoped_prompts_no_user_message_clears',
             'pydantic_ai.models._move_request_scoped_prompts_to_tail',
             'pydantic_ai.models._wrap_non_leading_system_prompts',
+            'pydantic_ai.models.Model._wrapped_and_announced',
+            'pydantic_ai.models._with_plain_state_statements',
+            'pydantic_ai.models._without_parts',
             'pydantic_ai.models._replies_noted_later',
             'pydantic_ai.models._replies_since_request',
             'pydantic_ai.models._tool_returns_as_json_strings',
@@ -783,7 +783,11 @@ TRANSFORM_EXEMPT: dict[str, str] = {
             'pydantic_ai.models._replace_tool_search_exchanges_with_deltas',
             'pydantic_ai.models._announce_tool_availability_delta_messages',
             'pydantic_ai.models._synthesize_tool_availability_delta_messages',
+            'pydantic_ai.models._announce_tool_removal_messages',
+            'pydantic_ai.models._project_tool_availability_deltas',
             'pydantic_ai.models.anthropic._compaction.without_unanswered_tool_calls',
+            'pydantic_ai.models.claude_agent.ClaudeAgentModel.prepare_messages',
+            'pydantic_ai.models.claude_agent._mark_trailing_system_text',
             'pydantic_ai.models.decision.DecisionModel.prepare_messages',
             'pydantic_ai.models.decision._without_catalog_changes',
             'pydantic_ai.models.fallback.FallbackModel.prepare_messages',
@@ -792,8 +796,27 @@ TRANSFORM_EXEMPT: dict[str, str] = {
             'pydantic_ai.realtime._session.RealtimeSession._replayable_messages',
             'pydantic_ai.realtime._utils.wrap_seeded_system_prompts',
             'pydantic_ai.realtime._utils.replay_recorded_system_prompts_in_place',
+            'pydantic_ai._state_parts.project_state',
+            'pydantic_ai._state_parts._revive_unknown_state',
         ],
         _PREPARE,
+    ),
+    'pydantic_ai._history_data.drop_replaced_context_prompts': (
+        'leaves the `context_id` system prompts no longer in effect out of the part of a history a compaction '
+        'renders for its summarizer or judge; its output goes to that model and never back into history'
+    ),
+    'pydantic_ai._state_parts.drop_rewritten_state': (
+        "leaves replaced `on_change='rewrite'` statements out of the history a realtime session is seeded with, and "
+        'out of a history rendered as data for another model; its output goes to the session or the rendering and '
+        'never back into history'
+    ),
+    'pydantic_ai._state_parts.drop_state_a_hook_ended': (
+        "leaves a rewrite key's replaced statements out of copies of the request a `before_model_request` hook built; "
+        'the history stays as it is'
+    ),
+    'pydantic_ai.capabilities.combined._HeldHandler._messages': (
+        'lists the messages a lowered `wrap_model_request` received and handed on, to check what it added to them; '
+        'the history stays as it is'
     ),
     **dict.fromkeys(
         [
@@ -807,6 +830,10 @@ TRANSFORM_EXEMPT: dict[str, str] = {
         ],
         _REPAIR,
     ),
+    'pydantic_ai._agent_graph._history_to_start': (
+        "runs `_clean_message_history` on the history a run starts on, and gives a resumed run's merged trailing "
+        'request the `run_id` its requests share; it adds and drops no content'
+    ),
     **dict.fromkeys(
         [
             'pydantic_ai.ui._utils.client_view',
@@ -815,6 +842,7 @@ TRANSFORM_EXEMPT: dict[str, str] = {
             'pydantic_ai.ui._adapter.UIAdapter._run_message_history',
             'pydantic_ai.ui._adapter.UIAdapter.messages',
             'pydantic_ai.ui._adapter.UIAdapter._server_held_client_messages',
+            'pydantic_ai.ui._adapter._drop_revoked_capability_loads',
             'pydantic_ai.ui.ag_ui._adapter.AGUIAdapter.messages',
             'pydantic_ai.ui.ag_ui._adapter.AGUIAdapter._server_held_client_messages',
             'pydantic_ai.ui.vercel_ai._adapter.VercelAIAdapter.messages',
@@ -826,15 +854,26 @@ TRANSFORM_EXEMPT: dict[str, str] = {
             'pydantic_ai._enqueue._build_enqueue_messages',
             'pydantic_ai._enqueue.stamp_capability_parts',
             'pydantic_ai._enqueue.stamped_messages',
+            'pydantic_ai._run_context.RunContext._without_borrowed_authority',
         ],
         _BUILDS,
     ),
     **dict.fromkeys(
-        ['pydantic_ai._mcp.map_from_mcp_params', 'pydantic_ai_harness.browser_use._model._map_messages'], _FOREIGN
+        [
+            'pydantic_ai._mcp.map_from_mcp_params',
+            'pydantic_ai_harness.browser_use._model._map_messages',
+            # Rebuilt from the gen_ai OpenTelemetry messages a run's span recorded in Logfire.
+            'pydantic_ai_harness.conversation_search._logfire.LogfireHistorySource.run_history',
+            'pydantic_ai_harness.conversation_search._logfire.otel_to_messages',
+        ],
+        _FOREIGN,
     ),
     **dict.fromkeys(
         [
             'pydantic_ai.conversation_store.ConversationStore._sent_as_cleaned.<locals>.cleaned_from',
+            'pydantic_ai_harness.conversation_search._fts._StoredRecords._decode',
+            'pydantic_ai_harness.conversation_search._fts._without_replaced',
+            'pydantic_ai_harness.conversation_search._toolset._ConversationStatements.history',
             'pydantic_ai_harness.conversation_search._source._without_held_parts',
             'pydantic_ai_harness.conversation_search._source.without_compaction_artifacts',
         ],
@@ -853,6 +892,8 @@ TRANSFORM_EXEMPT: dict[str, str] = {
         _DURABLE_UNIT,
     ),
     'pydantic_ai_harness.compaction._in_context_compaction._with_instruction': _COMPACTION_REQUEST,
+    'pydantic_ai_harness.compaction._in_context_compaction._without_record_lookalikes': _COMPACTION_REQUEST,
+    'pydantic_ai.capabilities._native_compaction._rendered_before': _COMPACTION_REQUEST,
     **dict.fromkeys(
         [
             'pydantic_ai_harness.step_persistence._helpers.continue_run',
@@ -864,16 +905,24 @@ TRANSFORM_EXEMPT: dict[str, str] = {
         [
             'pydantic_ai._agent_graph._repair_interrupted_tail',
             'pydantic_ai._capability_loads.keep_capability_loads',
+            'pydantic_ai._capability_loads.keep_capability_revocations',
+            'pydantic_ai._capability_loads.keep_revocations_after_processing',
+            'pydantic_ai._capability_loads._record_revocations',
+            'pydantic_ai._capability_loads._without_records_of',
+            'pydantic_ai._deferred_capabilities.filter_revoked_loads',
+            'pydantic_ai._deferred_capabilities.without_client_loads_of_revoked',
             'pydantic_ai._capability_loads.keep_tool_discoveries',
             'pydantic_ai._capability_loads.keep_loaded_state',
             'pydantic_ai._capability_loads.keep_lowered_instructions',
             'pydantic_ai._instructions.restate_loaded_instructions',
             'pydantic_ai._compaction_view.CompactionView.committed',
             'pydantic_ai._compaction_view.CompactionView.sent',
+            'pydantic_ai.capabilities.reinject_system_prompt._lowered',
             'pydantic_ai.capabilities.reinject_system_prompt._without_parts',
             'pydantic_ai.capabilities.reinject_system_prompt._reinject_system_prompt',
             'pydantic_ai.run.AgentRunResult._set_output_tool_return',
             'pydantic_ai_harness.compaction._clamp_oversized_messages.ClampOversizedMessages.compact',
+            'pydantic_ai_harness.compaction._clamp_oversized_messages.ClampOversizedMessages.process_history',
             'pydantic_ai_harness.compaction._manual.compact_now',
             'pydantic_ai_harness.compaction._pinning.reinject_pinned',
             'pydantic_ai_harness.compaction._prune_tool_results.PruneToolResults.after_tool_execute.<locals>.prune',
@@ -896,6 +945,16 @@ TRANSFORM_EXEMPT: dict[str, str] = {
     'pydantic_ai_harness.compaction._summarizing_compaction.without_legacy_summaries': (
         'PENDING: `summarizing` never reaches it: it runs only when an earlier summary is in the history'
     ),
+    **dict.fromkeys(
+        [
+            'pydantic_ai_harness.compaction._summary.migrate_legacy_summaries',
+            'pydantic_ai_harness.compaction._summary.MigratesLegacySummaries.process_history',
+        ],
+        (
+            'PENDING: no case holds a summary an earlier release stored as a system prompt, so these return the '
+            'history unchanged; they only lower it, from operator text to data from the summarization model'
+        ),
+    ),
     'pydantic_ai_harness.compaction._summarizing_compaction.SummarizingCompaction._kept_user_messages': (
         'PENDING: `summarizing` never reaches it: it runs only with `keep_user_messages=True`'
     ),
@@ -910,6 +969,17 @@ TRANSFORM_EXEMPT: dict[str, str] = {
             'pydantic_ai.capabilities.wrapper.WrapperCapability.process_history',
         ],
         'PENDING: `history_processor` never reaches it: the run calls its `ProcessHistory` directly',
+    ),
+    **dict.fromkeys(
+        [
+            'pydantic_ai_harness.freehand._transcript._EditableTranscript._adopt_edit',
+            'pydantic_ai_harness.freehand._transcript._EditableTranscript._reject_edit',
+            'pydantic_ai_harness.freehand._transcript._EditableTranscript._try_adopt_pending_edit_on_resume',
+            'pydantic_ai_harness.freehand._transcript._EditableTranscript.process_history',
+            'pydantic_ai_harness.freehand._transcript._strip_request_scoped_parts',
+            'pydantic_ai_harness.freehand._transcript._with_revert_note',
+        ],
+        _PENDING,
     ),
 }
 """Each function that returns a history without being a registered transformation, with why.

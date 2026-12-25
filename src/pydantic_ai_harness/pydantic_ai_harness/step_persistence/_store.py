@@ -14,9 +14,10 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Literal, Protocol, runtime_checkable
+from typing import Literal, Protocol, TypeVar, runtime_checkable
 from uuid import uuid4
 
+import anyio.lowlevel
 import anyio.to_thread
 from pydantic import TypeAdapter, ValidationError
 from typing_extensions import TypedDict
@@ -31,6 +32,7 @@ from pydantic_ai_harness.media import (
 )
 from pydantic_ai_harness.step_persistence._context import incremental_save_hint
 from pydantic_ai_harness.step_persistence._messages import (
+    INSTRUCTIONS_THRESHOLD_BYTES,
     extract_instructions,
     instruction_ref,
     instruction_refs,
@@ -392,14 +394,14 @@ def _store_messages(conn: sqlite3.Connection, snapshot_seq: int, messages: list[
         )
     conn.executemany('INSERT OR IGNORE INTO snapshot_messages (sha256, message) VALUES (?, ?)', keyed)
     if instructions:
-        msg_instructions = [
-            (msg_sha256, inst_sha256)
-            for (msg_sha256, _), message in zip(keyed, extracted)
-            if (inst_sha256 := instruction_ref(message)) is not None
+        message_instructions = [
+            (message_sha256, instructions_sha256)
+            for (message_sha256, _), message in zip(keyed, extracted)
+            if (instructions_sha256 := instruction_ref(message)) is not None
         ]
         conn.executemany(
             'INSERT OR IGNORE INTO snapshot_message_instructions (message_sha256, instructions_sha256) VALUES (?, ?)',
-            msg_instructions,
+            message_instructions,
         )
     conn.executemany(
         'INSERT INTO snapshot_message_refs (snapshot_seq, position, sha256) VALUES (?, ?, ?)',
@@ -425,6 +427,41 @@ def _copy_message_refs(conn: sqlite3.Connection, seq: int, run_id: str, parent_s
         'JOIN snapshots s ON s.seq = r.snapshot_seq WHERE r.snapshot_seq = ? AND s.run_id = ? AND r.position < ?',
         (seq, parent_seq, run_id, count),
     )
+
+
+_INLINE_INSTRUCTIONS = (
+    "json_extract(message, '$.kind') = 'request' AND json_type(message, '$.instructions') = 'text' "
+    f"AND length(CAST(json_extract(message, '$.instructions') AS BLOB)) >= {INSTRUCTIONS_THRESHOLD_BYTES}"
+)
+"""Matches the stored messages written before long instructions were stored once, which hold them inline.
+
+SQL measures text in the database's encoding, so in a UTF-16 database it also matches instructions
+too short to store apart; `_compact_message` leaves those as they are.
+"""
+
+
+def _compact_message(conn: sqlite3.Connection, sha256: str, message: str) -> bool:
+    """Store stored message `sha256`'s long inline `instructions` once, and point its references at the result.
+
+    The message's key is the hash of its JSON, so the message without its instructions is stored
+    under a new key, every snapshot reference moves to it, and the old row is deleted. Returns whether
+    the instructions were long enough to store apart.
+    """
+    (extracted,), instructions = extract_instructions([json.loads(message)])
+    if not instructions:
+        return False
+    ((new_sha256, text),) = keyed_messages([extracted])
+    conn.executemany(
+        'INSERT OR IGNORE INTO snapshot_instructions (sha256, instructions) VALUES (?, ?)', instructions.items()
+    )
+    conn.execute('INSERT OR IGNORE INTO snapshot_messages (sha256, message) VALUES (?, ?)', (new_sha256, text))
+    conn.execute(
+        'INSERT OR IGNORE INTO snapshot_message_instructions (message_sha256, instructions_sha256) VALUES (?, ?)',
+        (new_sha256, instruction_ref(extracted)),
+    )
+    conn.execute('UPDATE snapshot_message_refs SET sha256 = ? WHERE sha256 = ?', (new_sha256, sha256))
+    conn.execute('DELETE FROM snapshot_messages WHERE sha256 = ?', (sha256,))
+    return True
 
 
 def _share_prefix(conn: sqlite3.Connection, seq: int, run_id: str, parent_seq: int, shared: int) -> None:
@@ -520,20 +557,25 @@ def _referenced_messages(
     return histories
 
 
-def _snapshot_histories(
-    conn: sqlite3.Connection, seqs_sql: str, params: tuple[object, ...]
-) -> tuple[dict[int, list[str | None]], dict[str, str]]:
-    """Each snapshot's full referenced history, and the stored `instructions` it references.
+_Ref = TypeVar('_Ref')
+
+
+def _resolve_deltas(
+    conn: sqlite3.Connection,
+    seqs_sql: str,
+    params: tuple[object, ...],
+    read: Callable[[str, tuple[object, ...]], dict[int, list[_Ref]]],
+) -> dict[int, list[_Ref]]:
+    """Each snapshot's full history of what `read` returns per reference, in order.
 
     A snapshot stored as a delta (see `_share_prefix`) lacks the references before its `prefix_len`
     and takes those messages from its `base_seq` snapshot, so the bases it needs are read too, even
     ones `seqs_sql` leaves out. A snapshot whose `prefix_len` is set but which still references its
     first message is whole.
     """
-    histories: dict[int, list[str | None]] = {}
-    instructions: dict[str, str] = {}
+    histories: dict[int, list[_Ref]] = {}
     deltas: dict[int, tuple[int, int]] = {}
-    read: set[int] = set()
+    seen: set[int] = set()
     while True:
         for seq, base_seq, prefix_len, whole in conn.execute(
             'SELECT seq, base_seq, prefix_len, EXISTS ('
@@ -541,21 +583,96 @@ def _snapshot_histories(
             f') FROM snapshots s WHERE seq IN ({seqs_sql})',
             params,
         ):
-            read.add(seq)
+            seen.add(seq)
             if base_seq is not None and prefix_len and not whole:
                 deltas[seq] = (base_seq, prefix_len)
-        histories.update(_referenced_messages(conn, seqs_sql, params))
-        instructions.update(_referenced_instructions(conn, seqs_sql, params))
-        missing = sorted({base_seq for base_seq, _ in deltas.values()} - read)
+        histories.update(read(seqs_sql, params))
+        missing = sorted({base_seq for base_seq, _ in deltas.values()} - seen)
         if not missing:
             break
-        read.update(missing)
+        seen.update(missing)
         seqs_sql, params = ','.join('?' * len(missing)), tuple(missing)
     # A base is always newer than its delta, so resolving newest first finds every base already whole.
     for seq in sorted(deltas, reverse=True):
         base_seq, prefix_len = deltas[seq]
         histories[seq] = histories.get(base_seq, [])[:prefix_len] + histories.get(seq, [])
-    return histories, instructions
+    return histories
+
+
+def _snapshot_histories(
+    conn: sqlite3.Connection, seqs_sql: str, params: tuple[object, ...]
+) -> tuple[dict[int, list[str | None]], dict[str, str]]:
+    """Each snapshot's full referenced history, and the stored `instructions` it references."""
+    instructions: dict[str, str] = {}
+
+    def read(sql: str, values: tuple[object, ...]) -> dict[int, list[str | None]]:
+        instructions.update(_referenced_instructions(conn, sql, values))
+        return _referenced_messages(conn, sql, values)
+
+    return _resolve_deltas(conn, seqs_sql, params, read), instructions
+
+
+def snapshot_references(conn: sqlite3.Connection, seqs: list[int]) -> dict[int, list[str]]:
+    """Each snapshot's stored message keys (SHA-256) in history order, put together as the store's own reads do.
+
+    For `SqliteIndexedHistorySource`, which keeps its index in the store's database.
+    """
+
+    def read(sql: str, values: tuple[object, ...]) -> dict[int, list[str]]:
+        references: dict[int, list[str]] = {}
+        for seq, sha256 in conn.execute(
+            f'SELECT snapshot_seq, sha256 FROM snapshot_message_refs WHERE snapshot_seq IN ({sql}) '
+            'ORDER BY snapshot_seq, position',
+            values,
+        ):
+            references.setdefault(seq, []).append(sha256)
+        return references
+
+    return _resolve_deltas(conn, 'SELECT value FROM json_each(?)', (json.dumps(seqs),), read)
+
+
+def _shared_prefix(parent: list[str], child: list[str]) -> int:
+    """How many leading messages `parent` and `child` reference in common, by SHA-256."""
+    shared = 0
+    for left, right in zip(parent, child):
+        if left != right:
+            break
+        shared += 1
+    return shared
+
+
+def _rewrite_run_deltas(conn: sqlite3.Connection, run_id: str) -> int:
+    """Rewrite `run_id`'s full-reference snapshots as deltas of the next one sharing a prefix; how many it did.
+
+    Reproduces the layout `_share_prefix` leaves when a run is saved incrementally, for rows a build that
+    predates deltas wrote whole: each snapshot but the newest becomes a delta of its immediate successor,
+    keeping references only for the messages the successor doesn't share. The newest `complete` one keeps
+    them all, marked as a delta so the next `complete` save trims it, as `_share_prefix` would. A
+    snapshot already stored as a delta, or one sharing no prefix with its successor (after a mid-run
+    compaction, say), is left as it is. The full histories are read once, before any row changes, so the
+    shared prefixes don't depend on the rewrite order.
+    """
+    snapshots = conn.execute('SELECT seq, state, base_seq FROM snapshots WHERE run_id = ? ORDER BY seq', (run_id,))
+    rows = snapshots.fetchall()
+    seqs = [seq for seq, _, _ in rows]
+    # Empty when the run was pruned since it was found.
+    keep = {*seqs[-1:], *[seq for seq, state, _ in rows if state == 'complete'][-1:]}
+    histories = snapshot_references(conn, seqs)
+    rewritten = 0
+    for index, (seq, _state, base_seq) in enumerate(rows[:-1]):
+        if base_seq is not None:
+            continue
+        successor = seqs[index + 1]
+        shared = _shared_prefix(histories.get(seq, []), histories.get(successor, []))
+        if not shared:
+            continue
+        conn.execute('UPDATE snapshots SET base_seq = ?, prefix_len = ? WHERE seq = ?', (successor, shared, seq))
+        if seq in keep:
+            # Marked as a delta but whole, as `_share_prefix` leaves it, so the next `complete` save trims it.
+            continue
+        conn.execute('DELETE FROM snapshot_message_refs WHERE snapshot_seq = ? AND position < ?', (seq, shared))
+        rewritten += 1
+    return rewritten
 
 
 def _referenced_instructions(conn: sqlite3.Connection, seqs_sql: str, params: tuple[object, ...]) -> dict[str, str]:
@@ -577,10 +694,10 @@ def _read_file_instructions(run_dir: Path, refs: set[str], *, skip_unreadable: b
     """Read the `<run_dir>/instructions/<sha256>.json` files named in `refs` that exist."""
     if not refs:
         return {}
-    inst_dir = run_dir / 'instructions'
+    instructions_dir = run_dir / 'instructions'
     stored: dict[str, str] = {}
     for sha256 in refs:
-        path = inst_dir / f'{sha256}.json'
+        path = instructions_dir / f'{sha256}.json'
         try:
             stored[sha256] = path.read_text(encoding='utf-8')
         except FileNotFoundError:
@@ -971,12 +1088,12 @@ class FileStepStore:
             return
         messages, instructions = extract_instructions(_OBJECT_LIST_ADAPTER.validate_python(messages_json))
         if instructions:
-            inst_dir = run_dir / 'instructions'
-            inst_dir.mkdir(exist_ok=True)
+            instructions_dir = run_dir / 'instructions'
+            instructions_dir.mkdir(exist_ok=True)
             for sha256, dumped in instructions.items():
-                inst_path = inst_dir / f'{sha256}.json'
-                if not inst_path.exists():
-                    _atomic_write_text(inst_path, dumped)
+                instructions_path = instructions_dir / f'{sha256}.json'
+                if not instructions_path.exists():
+                    _atomic_write_text(instructions_path, dumped)
         payload: dict[str, object] = {
             'run_id': snapshot.run_id,
             'step_index': snapshot.step_index,
@@ -1174,6 +1291,8 @@ class FileStepStore:
         parsed, stored_instructions = await anyio.to_thread.run_sync(self._sync_read_snapshot_texts, run_id)
         snapshots: list[ContinuableSnapshot] = []
         for data in parsed:
+            # Decoding a large run takes a while: let a deadline, such as a search's, end it between snapshots.
+            await anyio.lowlevel.checkpoint()
             try:
                 state = _snapshot_state(data.get('state'))
                 if state == 'interrupted' and not include_interrupted:
@@ -1885,10 +2004,12 @@ class SqliteStepStore:
         )
 
     async def compact_inline_snapshots(self) -> int:
-        """Store the history of snapshots written before pydantic-ai-harness 0.58 once, as newer snapshots do; return how many.
+        """Store what older releases kept inline once, as newer snapshots do; return how many rows it rewrote.
 
-        Each row is rewritten in its own short transaction, so other writers keep going, and a row
-        whose history doesn't parse is left as it is. SQLite keeps the freed space until `VACUUM`.
+        That is the history of snapshots written before pydantic-ai-harness 0.58, and the long
+        `instructions` of messages stored before 0.81. Each row is rewritten in its own short
+        transaction, so other writers keep going, and a row whose history doesn't parse is left as
+        it is. SQLite keeps the freed space until `VACUUM`.
         """
         return await anyio.to_thread.run_sync(self._sync_compact_inline_snapshots)
 
@@ -1907,6 +2028,62 @@ class SqliteStepStore:
                         ).fetchone()
                     ) is not None:
                         compacted += _compact_snapshot(conn, seq, inline[0])
+            compacted += self._sync_compact_messages(conn)
+        return compacted
+
+    def _sync_compact_messages(self, conn: sqlite3.Connection) -> int:
+        compacted = 0
+        sha256 = ''
+        next_sql = (
+            f'SELECT sha256 FROM snapshot_messages WHERE sha256 > ? AND {_INLINE_INSTRUCTIONS} ORDER BY sha256 LIMIT 1'
+        )
+        # Found outside the write transaction, like the snapshots above; a rewritten message no longer matches.
+        while (row := conn.execute(next_sql, (sha256,)).fetchone()) is not None:
+            (sha256,) = row
+            with _atomically(conn, store_owned=self._connection is None, begin='BEGIN IMMEDIATE'):
+                # Unless it was released or compacted since.
+                if (
+                    inline := conn.execute(
+                        f'SELECT message FROM snapshot_messages WHERE sha256 = ? AND {_INLINE_INSTRUCTIONS}', (sha256,)
+                    ).fetchone()
+                ) is not None and _compact_message(conn, sha256, inline[0]):
+                    compacted += 1
+        return compacted
+
+    async def compact_snapshot_deltas(self) -> int:
+        """Rewrite a run's earlier full-reference snapshots as deltas of later ones; return how many it rewrote.
+
+        Each message's content is stored once, but earlier releases wrote a reference row for the whole
+        history of every snapshot, so a run with N snapshots kept about N times its history in references.
+        `SqliteStepStore` now stores each earlier snapshot of a run as a delta of the next one that shares a
+        prefix, keeping references only for the messages they don't share (see `_share_prefix`), so a run's
+        references grow with its history rather than with snapshots times history. Snapshots written before
+        deltas keep their full references until the run is pruned; this rewrites them into the same deltas.
+
+        Each run is rewritten in its own short transaction, so other writers keep going, and a run already
+        stored as deltas is left as it is. The newest snapshot and the newest `complete` one keep every
+        reference, so a build that predates deltas still resumes from them through `latest_snapshot`, and
+        deleting a snapshot others are deltas of hands them its references by trigger. SQLite keeps the freed
+        space until `VACUUM`.
+        """
+        return await anyio.to_thread.run_sync(self._sync_compact_snapshot_deltas)
+
+    def _sync_compact_snapshot_deltas(self) -> int:
+        compacted = 0
+        # `None` until the first run is found, so a run whose ID is empty isn't skipped.
+        run_id: str | None = None
+        next_sql = (
+            'SELECT run_id FROM snapshots s WHERE (?1 IS NULL OR run_id > ?1) AND base_seq IS NULL '
+            'AND seq <> (SELECT MAX(seq) FROM snapshots WHERE run_id = s.run_id) '
+            'ORDER BY run_id LIMIT 1'
+        )
+        with self._connect() as conn:
+            # Found outside the write transaction, so scanning for runs doesn't hold up other writers.
+            while (row := conn.execute(next_sql, (run_id,)).fetchone()) is not None:
+                found: str = row[0]
+                run_id = found
+                with _atomically(conn, store_owned=self._connection is None, begin='BEGIN IMMEDIATE'):
+                    compacted += _rewrite_run_deltas(conn, found)
         return compacted
 
     async def latest_snapshot(self, *, run_id: str, include_interrupted: bool = False) -> ContinuableSnapshot | None:
@@ -1990,6 +2167,8 @@ class SqliteStepStore:
         rows, instructions = await anyio.to_thread.run_sync(self._sync_load_snapshot_rows, run_id, include_interrupted)
         snapshots: list[ContinuableSnapshot] = []
         for row in rows:
+            # Decoding a large run takes a while: let a deadline, such as a search's, end it between snapshots.
+            await anyio.lowlevel.checkpoint()
             try:
                 step_index, conv_id, parent_id, agent_name, timestamp_iso, state_raw, messages_json_text, key = row
                 if not (

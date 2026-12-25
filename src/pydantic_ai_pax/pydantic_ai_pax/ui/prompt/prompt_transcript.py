@@ -7,6 +7,7 @@ from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import wraps
+from itertools import islice
 from threading import RLock
 from typing import IO, Concatenate, ParamSpec, Protocol, TypeVar, cast
 
@@ -89,10 +90,19 @@ def render_ansi(*, text: str, style: Style) -> str:
     return fresh.render(text, color_system=ColorSystem.TRUECOLOR)
 
 
+JOINERS_AND_MARKS = '\u200c\u200d\u200e\u200f\u061c'
+"""Zero-width non-joiner and joiner, and the direction marks LRM, RLM and ALM, which emoji and many scripts need.
+
+The marks act only as one invisible strong character (Unicode's bidi algorithm, UAX #9 section 2.6), unlike the
+embeddings, overrides and isolates (U+202A-202E, U+2066-2069), which reorder whole spans and stay unprintable.
+"""
+
+
 def _clean(line: Text) -> Text:
-    """A copy safe to replay: control characters shown as `?`, tabs expanded, and ZWJ kept to join emoji."""
+    """A copy safe to replay: control characters shown as `?`, tabs expanded, and `JOINERS_AND_MARKS` kept."""
     text = line.copy()
-    text.plain = ''.join(char if char.isprintable() or char in '\t\u200d' else '?' for char in text.plain)
+    keep = '\t' + JOINERS_AND_MARKS
+    text.plain = ''.join(char if char.isprintable() or char in keep else '?' for char in text.plain)
     text.expand_tabs(8)
     return text
 
@@ -491,8 +501,10 @@ class MarkdownBlock(io.StringIO):
         if self.streaming:
             self._resized_while_streaming |= key != self._key
             return self._stream.all()
-        # A block that can expand renders from its source each time, as its source arrives after its row.
-        unchanged = key == self._key and not self._resized_while_streaming and self.expanded is None
+        # A block that can expand or was invalidated renders from its source each time, as its state arrives after its row.
+        unchanged = (
+            key == self._key and not self._resized_while_streaming and self.expanded is None and self._revision == 0
+        )
         if self.source is None or unchanged:
             return self._stream.all()
         rendered = _Lines(max_chars=self._stream.max_chars, max_lines=self._stream.max_lines)
@@ -839,6 +851,11 @@ class TranscriptBuffer:
     def unprinted(self) -> range:
         """Ids not yet in the terminal's own scrollback, ending with the unfinished line."""
         return range(max(self._first, self._printed), self.end + 1)
+
+    def is_unprinted(self, block: MarkdownBlock) -> bool:
+        """Whether `block` is retained and not yet in the terminal's own scrollback, so a change to it shows."""
+        with self.lock:
+            return any(item is block for item in islice(self._items, max(0, self._printed - self._first), None))
 
     def rows(self, item: int, *, width: int) -> tuple[str, ...]:
         """One item's rows; the unfinished line always has one, the writer's position."""

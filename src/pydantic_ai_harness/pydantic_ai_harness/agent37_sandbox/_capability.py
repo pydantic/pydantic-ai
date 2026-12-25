@@ -12,12 +12,12 @@ from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import Authority
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
-from pydantic_ai_harness._workspace import with_authority
+from pydantic_ai_harness._workspace import authority_workspace
 from pydantic_ai_harness._workspace_provider import (
-    check_path_authority,
     check_provider,
     check_working_dir,
     reject_defer_loading,
+    workspace_authority,
 )
 
 from ._api import Agent37API
@@ -59,16 +59,24 @@ class Agent37Sandbox(AbstractCapability[AgentDepsT]):
     """Delay in seconds for [Agent37 auto-delete](https://www.agent37.com/docs/agents-api/instance-auto-delete).
     Applied on creation."""
 
-    authority: Authority = 'operator'
-    """Default [authority][pydantic_ai.messages.Authority] of files read from this workspace."""
+    authority: Authority | Mapping[str, Authority] = 'operator'
+    """The [authority][pydantic_ai.messages.Authority] of the workspace's files: `'none'` for files nobody on the
+    application's side wrote, such as a cloned third-party repository, and `'user'` for the user's own files.
+    Anything below `'operator'` wraps the workspace in an [`AuthorityWorkspace`][pydantic_ai.workspaces.AuthorityWorkspace].
+
+    It can also map paths to levels, such as `{'vendor': 'none'}`: `'.'` is the working directory (`'operator'`
+    when left out), and the most specific path wins, so a file beats its directory. Paths are instance paths: relative
+    ones resolve against the working directory, and `~` isn't expanded. See
+    [`Workspace.authority_of`][pydantic_ai.workspaces.Workspace.authority_of]."""
 
     path_authority: Mapping[str, Authority] | None = None
-    """Per-path authority overrides. Relative paths resolve against the workspace directory."""
+    """Deprecated: put these paths in the `authority` mapping instead."""
 
     def __post_init__(self) -> None:
         reject_defer_loading('Agent37Sandbox', self.defer_loading)
         check_working_dir(self.working_dir)
-        check_path_authority(self.path_authority)
+        self.authority = workspace_authority('Agent37Sandbox', self.authority, self.path_authority)  # pyright: ignore[reportIncompatibleVariableOverride]
+        self.path_authority = None
         CreateOptions(
             auto_sleep=self.auto_sleep,
             idle_timeout_seconds=self.idle_timeout_seconds,
@@ -87,7 +95,7 @@ class Agent37Sandbox(AbstractCapability[AgentDepsT]):
         auto_sleep: bool = False,
         idle_timeout_seconds: int | None = None,
         auto_delete_seconds: int | None = None,
-        authority: Authority = 'operator',
+        authority: Authority | Mapping[str, Authority] = 'operator',
         path_authority: Mapping[str, Authority] | None = None,
     ) -> Agent37Sandbox[object]:
         """Build from an agent spec, taking credentials from the environment at runtime."""
@@ -129,4 +137,4 @@ class Agent37Sandbox(AbstractCapability[AgentDepsT]):
         """Supply a lazy workspace for a new instance or a reference belonging to Agent37."""
         if ref is not None and ref.provider != PROVIDER:
             return None
-        return with_authority(self.backend(ref), self.authority, self.path_authority)
+        return authority_workspace(self.backend(ref), self.authority)

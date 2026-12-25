@@ -5,6 +5,7 @@ import gc
 import inspect
 import pickle
 import re
+import sys
 import uuid
 import warnings
 from collections.abc import (
@@ -55,6 +56,7 @@ from pydantic_ai.durable_exec._capability_operation import (
     CapabilityOperationResult,
     ModelRequestContextProjection,
     base_hook_durable_operation,
+    bind_arguments,
     call_declaration,
     collect_capability_operations,
     recover_capability,
@@ -71,6 +73,8 @@ from pydantic_ai.messages import (
     CapabilityPart,
     CapabilitySource,
     DocumentUrl,
+    LoadCapabilityCallPart,
+    LoadCapabilityReturnPart,
     ModelMessagesTypeAdapter,
     ModelRequest,
     ModelResponse,
@@ -126,6 +130,7 @@ if TYPE_CHECKING:
     from pydantic_ai.durable_exec.prefect._types import default_task_config
     from pydantic_ai.durable_exec.temporal import TemporalDurability
     from pydantic_ai.durable_exec.temporal._transports import _CapabilityOperationParams, _CapabilityOperationTransport
+    from tests.dbos_utils import launch_dbos
 
     dbos_available = prefect_available = temporal_available = False
 else:
@@ -133,10 +138,11 @@ else:
         from dbos import DBOS, DBOSConfig, SetWorkflowID
 
         from pydantic_ai.durable_exec.dbos import DBOSDurability
+        from tests.dbos_utils import launch_dbos
 
         dbos_available = True
     except ImportError:  # pragma: lax no cover
-        DBOS = DBOSConfig = SetWorkflowID = DBOSDurability = cast(Any, None)
+        DBOS = DBOSConfig = SetWorkflowID = DBOSDurability = launch_dbos = cast(Any, None)
         dbos_available = False
 
     try:
@@ -3540,6 +3546,46 @@ def test_before_model_request_context_parameter_can_have_any_name() -> None:
     assert not collect_capability_operations(Operations())['calculate'].model_request_hook
 
 
+@pytest.mark.skipif(sys.version_info < (3, 12), reason='PEP 695 type alias syntax requires Python 3.12+')
+async def test_durable_operation_with_type_alias_context(create_module: Callable[[str], Any]) -> None:
+    """An aliased `RunContext` on a durable operation is injected as context, not serialized operation input.
+
+    Not a VCR test: `_declaration` classifies the context parameter from the signature at build time,
+    before any model request, and `call_declaration` runs the body in-process.
+    """
+    mod = create_module("""
+from typing import Any
+
+from pydantic_ai import RunContext
+from pydantic_ai.capabilities import AbstractCapability, durable_operation
+
+type Ctx = RunContext[str]
+
+
+class AliasedContextOperation(AbstractCapability[Any]):
+    id = 'aliased_context_operation'
+
+    @durable_operation('greet')
+    async def greet(self, ctx: Ctx, value: int) -> str:
+        return f'{ctx.deps}:{value}'
+""")
+    capability = mod.AliasedContextOperation()
+    declaration = collect_capability_operations(capability)['greet']
+
+    assert declaration.ctx_parameter == 'ctx'
+
+    ctx = RunContext(deps='PREFIX', model=TestModel(), usage=RunUsage())
+    # The context parameter is not part of the operation's serialized input.
+    assert bind_arguments(declaration, ctx=ctx, args=(ctx, 2), kwargs={}) == {'value': 2}
+
+    result = await call_declaration(
+        declaration,
+        capability,
+        params=CapabilityOperationParams(ctx, arguments={'value': 2}),
+    )
+    assert result == 'PREFIX:2'
+
+
 def _define_prepare_capabilities() -> tuple[type[AbstractCapability[Any]], type[AbstractCapability[Any]]]:
     """Define the classes afresh, as Temporal's sandbox does each time it re-imports a workflow module."""
 
@@ -3938,8 +3984,7 @@ def dbos(tmp_path: Any) -> Generator[DBOS, None, None]:
         'name': 'capability_durable_operations',
         'system_database_url': f'sqlite:///{tmp_path / "dbos.sqlite"}',
     }
-    instance = DBOS(config=config)
-    DBOS.launch()
+    instance = launch_dbos(config)
     try:
         yield instance
     finally:
@@ -4271,6 +4316,17 @@ def _call_every_tool(messages: list[ModelMessage], info: AgentInfo) -> ModelResp
     return ModelResponse(parts=[ToolCallPart(tool.name, {}) for tool in info.function_tools])
 
 
+def _load_group_then_call_every_tool(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    """Load the deferred `group` if there is one, then call every tool once the load's exchange is set aside."""
+    if len(messages) == 1 and any(tool.name == 'load_capability' for tool in info.function_tools):
+        return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'group'})])
+    return _call_every_tool([message for message in messages if not _is_load_exchange(message)], info)
+
+
+def _is_load_exchange(message: ModelMessage) -> bool:
+    return any(isinstance(part, LoadCapabilityCallPart | LoadCapabilityReturnPart) for part in message.parts)
+
+
 class AddsWrapperTool(AbstractCapability[None]):
     """Adds a tool next to the agent's in `get_wrapper_toolset`, in a toolset it builds anew each call."""
 
@@ -4312,9 +4368,12 @@ class FunctionsInContainerDurability(WrapperLeafRecordingDurability):
     )
 
 
-def _wrapper_tool_agent(*capabilities: AbstractCapability[None]) -> Agent[None, str]:
+def _wrapper_tool_agent(
+    *capabilities: AbstractCapability[None],
+    respond: Callable[[list[ModelMessage], AgentInfo], ModelResponse] = _call_every_tool,
+) -> Agent[None, str]:
     return Agent(
-        FunctionModel(_call_every_tool),
+        FunctionModel(respond),
         name='wrapper_leaves',
         deps_type=type(None),
         toolsets=[FunctionToolset([Tool(_where_tool_ran, name='agent_tool')], id='agent-tools')],
@@ -4364,15 +4423,102 @@ async def test_wrapper_toolset_leaf_of_a_nested_capability_runs_in_a_durable_uni
 ) -> None:
     """The hook is called once per branch of the agent's capabilities, and the swap happens outside its wrappers."""
     capabilities = adds()
-    agent = _wrapper_tool_agent(*capabilities, WrapperLeafRecordingDurability())
+    # A deferred group's wrapper tool is offered only once the group is loaded (#16731), so the model loads it first.
+    agent = _wrapper_tool_agent(
+        *capabilities, WrapperLeafRecordingDurability(), respond=_load_group_then_call_every_tool
+    )
     added = [
         capability for capability in leaf_capabilities(agent.root_capability) if isinstance(capability, AddsWrapperTool)
     ]
     assert [capability.wrapper_calls for capability in added] == [1]
-
     await agent.run('go')
 
     assert 'wrapper_leaves__function_toolset__wrapper-tool.call_tool:wrapper_tool' in _units(agent)
+
+
+class PatchRecordingDurability(WrapperLeafRecordingDurability):
+    """Records each replay patch the run asks about, answering `False` for a run recorded before `patched`."""
+
+    def __init__(self, *, patched: bool = True) -> None:
+        super().__init__()
+        self.patched = patched
+
+    async def _patched(self, patch_id: str) -> bool:
+        self.calls.append((f'patch:{patch_id}', ()))
+        return self.patched
+
+
+class RelocatesAgentTools(AbstractCapability[None]):
+    """Moves the agent's tools behind a tool of its own, as code mode and a tool bridge do."""
+
+    @property
+    def _wrapper_toolset_only_relocates_tools(self) -> bool:
+        return True
+
+    def get_wrapper_toolset(self, toolset: AbstractToolset[None]) -> AbstractToolset[None]:
+        relocated = FunctionToolset([Tool(_where_tool_ran, name='relocated')], id='relocated-tools')
+        return CombinedToolset([toolset.filtered(lambda ctx, tool_def: False), relocated])
+
+
+def _call_every_tool_without_loading(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+        return _call_every_tool(messages, info)
+    return ModelResponse(
+        parts=[ToolCallPart(tool.name, {}) for tool in info.function_tools if tool.name != 'load_capability']
+    )
+
+
+@pytest.mark.parametrize(
+    ('capability', 'patched', 'output'),
+    [
+        pytest.param(AddsWrapperTool(), True, snapshot('agent_tool=unit'), id='adds-a-tool'),
+        pytest.param(
+            AddsWrapperTool(), False, snapshot('agent_tool=unit wrapper_tool=unit'), id='adds-a-tool-recorded-before'
+        ),
+        pytest.param(RelocatesAgentTools(), True, snapshot('agent_tool=unit'), id='relocates'),
+        pytest.param(RelocatesAgentTools(), False, snapshot('relocated=unit'), id='relocates-recorded-before'),
+    ],
+)
+async def test_deferred_wrapper_gate_is_a_replay_patch(
+    capability: AbstractCapability[None], patched: bool, output: str
+) -> None:
+    """A durable run recorded before a deferred capability's wrapper was gated on its load replays with it applied.
+
+    The run asks the patch once its capabilities are resolved. Recorded before it, the wrapper's own tools are offered
+    and run before the load, and a wrapper that relocates the agent's tools does so before the load, as they did.
+
+    Not a VCR test: it observes the patch an engine is asked and the tools offered in-process, with no provider exchange
+    to record.
+    """
+    group = CombinedCapability([capability], id='group', description='Group.', defer_loading=True)
+    agent = _wrapper_tool_agent(
+        group, PatchRecordingDurability(patched=patched), respond=_call_every_tool_without_loading
+    )
+
+    result = await agent.run('go')
+
+    assert result.output == output
+    units = _units(agent, PatchRecordingDurability)
+    assert units[:2] == ['patch:pydantic_ai:deferred_wrapper_gate', 'wrapper_leaves__model.request']
+    assert units.count('patch:pydantic_ai:deferred_wrapper_gate') == 1
+
+
+async def test_deferred_wrapper_gate_is_asked_only_with_a_deferred_wrapper() -> None:
+    """A run without a deferred capability that can wrap the toolset records no patch marker.
+
+    Not a VCR test: it observes the patches an engine is asked in-process, with no provider exchange to record.
+    """
+    agent = _wrapper_tool_agent(
+        AddsWrapperTool(),
+        CombinedCapability([AbstractCapability[None]()], id='group', description='Group.', defer_loading=True),
+        PatchRecordingDurability(patched=False),
+        respond=_call_every_tool_without_loading,
+    )
+
+    result = await agent.run('go')
+
+    assert result.output == snapshot('agent_tool=unit wrapper_tool=unit')
+    assert not any(unit.startswith('patch:') for unit in _units(agent, PatchRecordingDurability))
 
 
 @pytest.mark.parametrize(

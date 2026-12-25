@@ -105,8 +105,8 @@ tool) rather than guessing -- a name is a public commitment once shipped.
 
 When a class or module is renamed, keep the old name working for at least one
 release: a renamed module keeps a shim package at its old path, and a renamed
-class keeps a module-level `__getattr__` alias, both emitting
-`HarnessDeprecationWarning` via the helpers in `src/pydantic_ai_harness/pydantic_ai_harness/_warn.py`.
+class keeps a module-level `__getattr__` alias, both emitting the
+`HarnessDeprecationWarning` defined in `src/pydantic_ai_harness/pydantic_ai_harness/_warn.py`.
 
 A root export shipped in a published release is a backward-compatibility commitment: do not move, rename, or break it.
 
@@ -208,6 +208,28 @@ knob; the README documents the behavior and sketches a wrapping store instead.
 This is the same boundary as `core-boundary.md`, one level down: there, harness
 does not reimplement core semantics; here, a capability does not reimplement its
 dependency's operational policy.
+
+## Lazy Setup
+
+A capability may be deferred (`defer_loading=True`), so it can be loaded mid-run or never. Start its resources at activation:
+
+- Put resources in a toolset the capability owns, whose `__aenter__`/`__aexit__` the framework times by activation, or start them on first use and release them in `on_deactivate` or the owned toolset's `__aexit__`. Don't start them in `__init__`, `for_run`, `before_run` or `wrap_run`. A failure to enter an owned toolset when the model loads the capability becomes a readable load failure.
+- `before_run` is a check, not setup. It never runs for a capability loaded mid-run, so whatever the tools need must also work without it. Setup and teardown that must work then go in `on_activate`/`on_deactivate`.
+- Instructions that need I/O go in the capability's own instructions; a deferred capability's are resolved at the load.
+- Don't wait inside a hook for the capability to be loaded: a deferred capability's per-step hooks are skipped until it's active. In a toolset's `prepare` callback or another capability's hooks, check the deferred capability's ID, for example `'ledger' in ctx.active_capability_ids`.
+- Per-run state lives on the run, not the shared capability instance.
+
+| Hook | Runs | Use it for |
+|---|---|---|
+| `for_run` | Once per run, before any run hook | A fresh instance for per-run state; no resources |
+| `before_run` | Once, as the run starts, for capabilities active then | Run-wide checks, not setup |
+| `wrap_run` | Once, around the whole run, for capabilities active when it starts | Wrapping the run (tracing, timing), not setup a mid-run load needs |
+| `on_activate` | Each activation, including a mid-run load | Setup that isn't a toolset |
+| `on_deactivate` | Run end, also on failure or cancellation, or earlier when it's unloaded or a per-step `DynamicCapability` drops it | Releasing what `on_activate` set up |
+| `after_run` | After the run produces a result | Changing the result, not cleanup |
+| Owned toolset `__aenter__`/`__aexit__` | Before `on_activate` / after `on_deactivate` | Connections and processes the tools use. Overlapping runs can enter the same toolset. For shared resources, lock the entry count and resource changes, open on first entry and close on last exit. |
+
+The core docs have the details: [Setting up lazily](../../../docs/capabilities/custom.md#lazy-setup).
 
 ## Composition Checks
 
@@ -406,7 +428,10 @@ Where the tracer comes from:
 - Record from `before_run` or the tool and model request hooks. `for_run` runs before the run's tracing
   settings are final and before its `invoke_agent` span opens, so it can use a tracer or content setting
   the run then drops. In a realtime session, `before_run` also runs before the session span opens.
-  `Skills` still records its scan from `for_run`; moving it is a follow-up.
+  `Skills` is a known exception, not a pattern to copy: it records the skills its scan skips from
+  `for_run`, where it reads them, so these records sit outside the run's `invoke_agent` span. Recording
+  them later would mean `Skills` adding a capability to the run, and that capability would still have to
+  pass the checks a per-step `DynamicCapability` makes on what it returns, since one can return `Skills`.
 - Replayed work is not exported twice only on Temporal, and only from `wrap_run` on. DBOS and Prefect
   don't report replay to these helpers.
 

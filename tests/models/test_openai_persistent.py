@@ -1,9 +1,8 @@
 """Persistent reasoning on OpenAI Responses: `openai_reasoning_deadline`, the hosted clock and timing item replay.
 
-`test_persistent_reasoning_live`, `test_persistent_reasoning_background_live` and
-`test_persistent_reasoning_count_tokens` record GPT-6.3 Astra. The others are
-mocked: they pin the item shapes from https://developers.openai.com/api/docs/guides/persistent-reasoning and the paths
-a recording can't reach, such as expiry and the refused settings.
+The tests marked `vcr` record GPT-6.3 Astra. The others are mocked: they pin the item shapes from
+https://developers.openai.com/api/docs/guides/persistent-reasoning and the paths a recording can't reach, such as expiry
+and the refused settings.
 """
 
 from __future__ import annotations as _annotations
@@ -14,9 +13,11 @@ from typing import cast
 import pytest
 from cassetter import Cassette, RecordMode
 from inline_snapshot import snapshot
+from pydantic import BaseModel, Field
 
 from pydantic_ai import (
     Agent,
+    ModelHTTPError,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -32,7 +33,8 @@ from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.models._continuation import merge_responses
 
 from ..cassette_utils import request_json
-from ..conftest import try_import
+from ..conftest import RequestCapture, try_import
+from .conftest import json_objects
 from .mock_openai import MockOpenAIResponses, get_mock_responses_kwargs, response_message, response_stream
 
 with try_import() as imports_successful:
@@ -56,6 +58,10 @@ TIMING_TYPES = {item['type'] for item in TIMING}
 DEADLINE: OpenAIResponsesModelSettings = {'openai_reasoning_deadline': '24h'}
 START = ModelRequest(parts=[UserPromptPart('start')])
 FOLLOW = ModelRequest(parts=[UserPromptPart('continue')])
+
+
+class ClockReading(BaseModel):
+    utc_time: str = Field(description='The current UTC time as HH:MM:SS.')
 
 
 def _output() -> list[responses.ResponseOutputItem]:
@@ -300,6 +306,57 @@ async def test_persistent_reasoning_background_live(allow_model_requests: None, 
     assert body['background'] is True
     assert body['reasoning']['experimental'] == {'persistent': {'deadline': '24h'}}
     assert {'type': 'clock'} in body['tools']
+
+
+def _clock_agent(api_key: str, capture: RequestCapture) -> Agent[None, ClockReading]:
+    provider = OpenAIProvider(api_key=api_key, http_client=capture.client)
+    model = OpenAIResponsesModel('gpt-6.3-astra', provider=provider)
+    agent = Agent(model, output_type=ClockReading, model_settings=DEADLINE | {'openai_store': False})
+
+    # Without a function tool, `tool_choice='none'` is sent as `'required'`, which leaves the clock callable.
+    @agent.tool_plain
+    def get_weather(city: str) -> str:  # pragma: no cover
+        return f'Sunny and 21C in {city}.'
+
+    return agent
+
+
+@pytest.mark.vcr
+async def test_persistent_reasoning_restricted_tool_choice(
+    allow_model_requests: None, openai_api_key: str, request_capture: RequestCapture
+):
+    """With the clock left out of `tool_choice`, the turn answers from the time in a `current_time_reminder`.
+
+    `'none'` with a function tool and only tool output forces `final_result`, so the clock can't be called.
+    """
+    result = await _clock_agent(openai_api_key, request_capture).run(
+        'Check the clock, then report the current UTC time.', model_settings={'tool_choice': 'none'}
+    )
+
+    body = request_capture.body('/v1/responses')
+    assert body['tool_choice'] == {'type': 'function', 'name': 'final_result'}
+    assert {'type': 'clock'} in json_objects(body['tools'])
+    timing = _timing_items(result.all_messages())
+    assert [item['type'] for item in timing] == ['reasoning_deadline', 'current_time_reminder']
+    assert result.output.utc_time in str(timing[1]['current_time'])
+
+
+@pytest.mark.vcr
+async def test_openai_rejects_clock_in_allowed_tools(
+    allow_model_requests: None, openai_api_key: str, request_capture: RequestCapture
+):
+    tool_choice = {
+        'type': 'allowed_tools',
+        'mode': 'required',
+        'tools': [{'type': 'function', 'name': 'final_result'}, {'type': 'clock'}],
+    }
+    with pytest.raises(ModelHTTPError, match="Invalid value: 'clock'") as exc_info:
+        await _clock_agent(openai_api_key, request_capture).run(
+            'start',
+            model_settings=OpenAIResponsesModelSettings(extra_body={'tool_choice': tool_choice}),
+        )
+    assert exc_info.value.status_code == 400
+    assert request_capture.body('/v1/responses')['tool_choice'] == tool_choice
 
 
 def _timing_items(messages: list[ModelMessage]) -> list[dict[str, object]]:

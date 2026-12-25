@@ -19,7 +19,7 @@ CI already fails `tests/cost_guards.py` violations, orphan or partly played cass
 
 ### `high`: a supply-chain item
 
-- A package index other than `https://pypi.org/simple`, or an artifact URL outside `files.pythonhosted.org`.
+- A package index other than `https://pypi.org/simple`, or an artifact URL outside `files.pythonhosted.org`. One exception: in the root `pyproject.toml` and `uv.lock`, `torch` for Linux may come from the `explicit` index `https://download.pytorch.org/whl/cpu`, through a `torch` entry in `[tool.uv.sources]` with the marker `sys_platform == 'linux'`, with artifact URLs on `download-r2.pytorch.org` that each carry a `sha256` hash. Any other package from that index or host is still a finding.
 - A new `git`, `url` or `path` source, unless it pins a full commit SHA of a Pydantic repository.
 - The global `exclude-newer` removed or raised, an `exclude-newer-package` entry set to `false` for a package Pydantic does not publish, or a new cutoff with no reason comment.
 - In an npm lockfile, a `resolved` URL outside `registry.npmjs.org`, a missing `integrity`, or a `git+`, `file:` or tarball specifier.
@@ -27,7 +27,7 @@ CI already fails `tests/cost_guards.py` violations, orphan or partly played cass
 
 ### `medium`: everything else this check covers
 
-- **Coverage.** The changed tests do not exercise the behavior the pull request changes, including both sides of a changed branch and each side of a profile flag. Compare the production change under `pr-head/` with the root. A test whose assertions do not match its name or docstring. When a changed assertion checks less than its base version, name in the finding a wrong result the head test now accepts.
+- **Coverage.** The changed tests do not exercise the behavior the pull request changes, including both sides of a changed branch and each side of a profile flag. Compare the production change under `pr-head/` with the root. A test whose assertions do not match its name or docstring. When a changed assertion checks less than its base version, name in the finding a wrong result the head test now accepts. Flag a fix for a non-locked SDK version whose tests pass if the production call site is removed.
 - **Snapshots.** A whole-object `snapshot()` replaced with `len()`, `IsInstance` or field assertions. A snapshot change that contradicts the test's name or the intended change. A recorded fact, such as a resolved model identifier, pinned only in the cassette and not in the test body.
 - **Test shape.** A unit test that does not say why it is not a VCR test. A test of a private method where a public API reaches the behavior. Many small single-branch tests of one private entry point that one integration test would cover. A feature test appended to a provider's test file instead of `tests/test_<feature>.py`.
 - **Cassettes.** Signs of a copied or hand-edited cassette: a response id or `date` header that another cassette also has, body text changed while ids and dates stayed the same, or a request whose model, prompt, tools or settings do not match the test. A cassette whose response names a different model than its request. A newer dated identifier of the same model is allowed. A request model that differs from the model the test configures. An error response in a test that asserts success. A re-recorded request body that changed with no matching code or test change. A `[param-id]` cassette whose id matches no current parameter.

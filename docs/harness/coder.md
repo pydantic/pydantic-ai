@@ -12,8 +12,6 @@ goal: >-
 `Coder` gives a Pydantic AI agent tools and guidance for investigating, editing, and testing a codebase.
 It works in the run's workspace, on this machine or in a sandbox. It is a regular combined capability made from [`FileSystem`](filesystem.md), [`Shell`](shell.md), [`RepoContext`](repo-context.md), [`Skills`](skills.md), [`SubAgents`](subagents.md), and the [context management](compaction.md) capabilities, so you can use it whole or take it apart. [Build your own coding agent in Python](../build-coding-agent.md) takes it apart step by step and runs the result in a terminal, an editor, a web UI, and CI.
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
-
 !!! warning "`LocalWorkspace(root)` does not confine `Coder`'s shell"
     With `capabilities=[LocalWorkspace(root), Coder()]`, only `Coder`'s file tools (`read_file`, `write_file`, `edit_file`, `list_files`, `grep`) stay inside `root` (unless you pass `unrestricted_filesystem=True`). The `shell` tool is not confined to `root`: commands run unrestricted on your machine as you and can reach paths outside it. When you need confinement, use a [sandbox workspace](../workspace.md#supported-workspaces) for isolation, add [`Permissions`](permissions.md) to require approval or rules for `shell` calls, or compose [`FileSystem`](filesystem.md) without [`Shell`](shell.md) to limit the agent to file tools scoped to `root`.
 
@@ -169,6 +167,12 @@ The reviewer works in the workspace you pass. [`ReadOnlyWorkspace`](https://pyda
    Pass your own `RepoContext` as `repo_context=` to use it in this one's place, or `repo_context=False` to leave
    it out when the agent already binds its own `RepoContext`, so the
    instruction files are not loaded twice.
+   `Coder`'s guidance keeps its sentences about instruction files at every workspace authority. When the workspace's
+   authority keeps instruction files out of the instructions (below `'operator'`, or with an `authority` mapping entry
+   at another level), a note follows the guidance saying so, as the block `capability:coder_instructions:instruction_files`.
+   A change of authority between runs of one conversation appends the new note, or its withdrawal, to the history as an
+   `InstructionDeltaPart` instead of rewriting the instructions. [`RepoContext`](repo-context.md) describes which files
+   each authority loads.
 5. [`Skills`](skills.md)`('.agents/skills', '.claude/skills')`, offering the Agent Skills the project ships. Only the
    workspace's project folders in its working directory are read, so personal folders such as `~/.agents/skills` are
    not; a missing folder is skipped, and when both define a name, `.agents` wins. Bundled-discovery limits
@@ -181,7 +185,9 @@ The reviewer works in the workspace you pass. [`ReadOnlyWorkspace`](https://pyda
    so an oversized one is read once, counted, then skipped. An explicit `Skills` with the same capability ID replaces the
    bundled one. For a separate ID, pass `skills=False` to avoid overlapping discovery. Each skill's authority comes from
    its `SKILL.md` in the workspace, so a skill below `'operator'` is offered as data through `list_skills` and
-   `load_skill` instead of the catalog the model reads as your instructions. Pass your own `Skills` as `skills=` to use it
+   `load_skill` instead of the catalog the model reads as your instructions. A skill at `'user'` is also listed in the
+   conversation, and its instructions arrive as framed data
+   ([Skills from the user's files](skills.md#skills-from-the-users-files)). Pass your own `Skills` as `skills=` to use it
    in this one's place, such as to add personal folders by absolute path (`~` is not expanded; for a local workspace,
    `str(Path.home() / '.agents/skills')`), or `skills=False` to leave it out.
 6. [`SubAgents`](subagents.md)`(include_self=True)`, so the agent can hand a self-contained
@@ -193,7 +199,23 @@ Then capabilities that shape the run without adding tools:
 
 7. A private [`CompactionThreshold`](../capabilities/compaction.md#compacting-past-a-size-threshold) at 70% of the
    model's context window, or of 200,000 tokens when the model's window is unknown, and
-   [`ClearToolResults`](compaction.md#cleartoolresults-the-cheap-first-tier)`()`, the only capability it compacts with: a summarizer bound next to `Coder` keeps its own threshold.
+   [`ClearToolResults`](compaction.md#cleartoolresults-the-cheap-first-tier)`(min_clear_fraction=0.25)`, the only capability that serves that threshold.
+
+   It waits until clearing old results frees at least a quarter of the history's estimated tokens, so it doesn't
+   rewrite the prompt cache for a few results. Past 90% of the window it clears whatever it can, using
+   200,000 tokens when the model's window is unknown, as the threshold does. With `Coder` alone, it also serves
+   every other compaction request: another threshold's, a manual compaction such as a `/compact` command, and one
+   the model asks for.
+
+   When you bind another compaction strategy next to `Coder`, such as a summarizer with a threshold of its own,
+   that strategy takes over those other requests and keeps its own threshold. A deferred strategy takes over once
+   it's loaded. `ClearToolResults` still clears at its own threshold and when a request overflowed the model's
+   context window.
+
+   Order decides what happens when that strategy declines. Listed after `Coder`, it gets the request and
+   `ClearToolResults` doesn't clear in its place. Listed before `Coder`, it's asked first and `ClearToolResults`
+   clears where it declines. On the `fallback` of a threshold scoped to another strategy that declined,
+   `ClearToolResults` clears unless a strategy outside that threshold's scope is listed after `Coder`.
 8. A private [`ToolOutputLimits`](tool-output-limits.md) specialization that spills any tool result over 64,000 characters
    to a file in the run's workspace, under `.pydantic-ai-harness/tool-output/`. The model gets a marker naming the
    file and a preview of its start and end, and reads the rest with `read_file` and searches it with `grep`; the marker
@@ -290,8 +312,8 @@ were already unrestricted.
 them immediately. Both end with a PID, an absolute output log path, and an absolute JSON status path (inside the workspace) whose
 `exit_code` is `null` while the command runs; foreground puts the last 16,000 bytes of output before them. Commands outlive the agent run, so servers keep running; there
 is no completion notification or automatic wake-up after a final response. The Shell page covers the
-supervisor, cleanup, and the `CommandStartedEvent`, `CommandOutputEvent`, and `CommandFinishedEvent` progress
-events a UI can subscribe to.
+supervisor, cleanup, and the `CommandStartedEvent`, `CommandOutputEvent`, `CommandProgressEvent`, and
+`CommandFinishedEvent` progress events a UI can subscribe to.
 
 The default instructions tell the agent to finish long-running work before replying, polling until it is done or
 blocked. Servers the task needs may keep running; it stops the rest. Commands get only the environment
@@ -451,14 +473,14 @@ the model should plan around its budget.
 
 | | `Coder()` | Pax | Why `Coder` differs |
 |---|---|---|---|
-| Compaction | `ClearToolResults()`, at 70% of the window | adds `FallbackCompaction` over `SummarizingCompaction` then `SlidingWindowCompaction`, at 85% of the window | Summaries are model requests a library shouldn't spend unasked. |
+| Compaction | `ClearToolResults(min_clear_fraction=0.25)`, at 70% of the window | adds `FallbackCompaction` over `SummarizingCompaction` then `SlidingWindowCompaction`, at 85% of the window | Summaries are model requests a library shouldn't spend unasked. |
 | `unrestricted_filesystem` | `False` | `True` | Pax runs on your machine for you; `Coder` also runs in sandboxes and servers. |
 | `agent_folders` | `None` | `agents`, in the project's and your home's `.agents`, `.claude` and `.codex` | Delegates a repository defines load only when you opt in. |
 | `task_control` | `None` | `TaskControl()` | Background tasks add tools and need a host to steer them. |
 | `DetectLoops` | `DetectLoops(repeated_call_threshold=None)` | `Coder(detect_loops=False)`, plus `DetectLoops(action='nudge', stream_channels=('thinking',))` from its `detect_loops` plugin | Rerunning tests after an edit repeats a call without looping, so `Coder` flags only calls whose results don't change. |
 | Strict mode | off for `Coder`'s tools | off for every tool and output tool that leaves it unset | `Coder` leaves tools bound next to it alone. |
 
-To compact like Pax, bind the chain before `Coder`. The first compaction handler to answer a request wins, and `Coder`'s own `ClearToolResults` answers whenever it has old tool results to clear, so a chain listed after it runs only where it declines:
+To compact like Pax, bind the chain next to `Coder`, before or after it. Only `Coder`'s `ClearToolResults` serves its private 70% threshold, and the chain gets the 85% threshold first either way, so it compacts there even while `Coder` has old tool results to clear. Listed before `Coder`, as here, the chain also gets old tool results cleared where it declines:
 
 ```python
 from pydantic_ai import Agent
@@ -520,11 +542,11 @@ A spec sets the same options as the constructor, but turns each bundled part (`r
 
 ## Upgrading
 
-Recent releases changed these `Coder` defaults and harness-wide conventions. Removed arguments still emit a `HarnessDeprecationWarning` naming the fix, and are ignored. Migration notes for other capabilities are in the release notes.
+Recent releases changed these `Coder` defaults and harness-wide conventions. Migration notes for other capabilities are in the release notes.
 
-- **Keyword-only constructors.** Harness capability constructors take only their subject positionally; pass every other argument by keyword. Until 1.0, a call that passes the others positionally still works and emits a `HarnessDeprecationWarning`. A `@dataclass` subclass that adds non-`KW_ONLY` fields places those fields positionally ahead of the parent's keyword-only fields immediately; add `_: KW_ONLY` before subclass fields to keep them keyword-only too.
+- **Keyword-only constructors.** Harness capability constructors take only their subject positionally; pass every other argument by keyword. A `@dataclass` subclass that adds non-`KW_ONLY` fields places those fields positionally ahead of the parent's keyword-only fields immediately; add `_: KW_ONLY` before subclass fields to keep them keyword-only too.
 - **Extras.** `json-repair` and Pillow moved into the `coder` extra. Without `json-repair`, importing `Coder` raises an `ImportError`; without Pillow, constructing `Coder` raises one. Install `pydantic-ai-harness[coder]`, or pass `Coder(max_image_side=None)` to skip Pillow and keep full-size images.
-- **Workspace.** `Coder` fails at run start without a workspace: add `LocalWorkspace('.')`, or `WindowsWorkspace('.')` on Windows, as in [Usage](#usage). `Coder('dir')` is ignored; use `LocalWorkspace('./dir')`.
+- **Workspace.** `Coder` fails at run start without a workspace: add `LocalWorkspace('.')`, or `WindowsWorkspace('.')` on Windows, as in [Usage](#usage). `Coder('dir')` is removed; use `LocalWorkspace('./dir')`.
 - **Command environment.** Commands get only your `PATH`, `HOME`, `LANG`, `LC_ALL` and `LC_CTYPE`, plus the workspace's `env`. Pass what they need with `LocalWorkspace('.', env={...})` (see [The command environment](#the-command-environment)). `denied_env_patterns` doesn't filter `LocalWorkspace(env=)`, so don't pass all of `os.environ` to the workspace.
 - **Repository instructions.** The bundled `RepoContext` is `RepoContext(walk_up='repo_root')`: it loads instruction files from the repository root down to the working directory, and a subdirectory's file the first time the agent works under it. To get close to the old behavior, pass `Coder(repo_context=RepoContext(filenames=('CLAUDE.md', 'AGENTS.md'), nested_traversal=False))`.
 - **Working directory.** The instructions name the working directory through [`AnnounceWorkingDirectory`](announce-working-directory.md), which creates the sandbox before the model's first request.

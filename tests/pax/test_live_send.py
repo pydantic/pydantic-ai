@@ -7,6 +7,7 @@ import io
 import logging
 import sys
 from collections.abc import AsyncIterable, AsyncIterator, Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import patch
 
@@ -15,13 +16,27 @@ import pytest
 from rich.console import Console
 from rich.text import Text
 
-from pydantic_ai import Agent, AgentStreamEvent, RunContext
-from pydantic_ai.capabilities import AbstractCapability, CombinedCapability
-from pydantic_ai.messages import ModelMessage, ModelRequest, UserPromptPart
-from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from pydantic_ai import Agent, AgentRunResult, AgentStreamEvent, RunContext
+from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, Hooks
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelRequest,
+    ModelSource,
+    TextContent,
+    ToolReturnPart,
+    UserPromptPart,
+)
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel, StreamFunctionDef
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.workspaces import LocalWorkspaceBackend, WorkspaceBackend, WorkspaceRef
-from pydantic_ai_harness.peers import MAX_MESSAGE_BYTES, MAX_PENDING, PeerMessagePart
+from pydantic_ai_harness.peers import (
+    MAX_MESSAGE_BYTES,
+    MAX_PENDING,
+    PeerMessage,
+    PeerMessagePart,
+    Peers,
+    PeerSender,
+)
 from pydantic_ai_pax.cli import cli
 from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
@@ -36,7 +51,7 @@ from pydantic_ai_pax.runtime.live_registry import (
     listing,
     request,
 )
-from pydantic_ai_pax.runtime.peer_input import NO_MESSAGES, PeerInput, peer_message
+from pydantic_ai_pax.runtime.peer_input import NO_MESSAGES, PeerInbox
 from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.ui.rendering import theme
@@ -44,6 +59,22 @@ from pydantic_ai_pax.ui.rendering.rendering import StreamRenderer, peer_message_
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.test_host_input import remote_shell
 from tests.pax.test_live_runtimes import RECORDER, Fleet, Gate, until
+
+
+def peer_part(text: str, *, sender: str) -> PeerMessagePart:
+    message = PeerMessage(
+        id='m', sender=PeerSender(id=sender, handle=sender), recipient='x', text=text, sent_at=datetime.now(UTC)
+    )
+    return PeerMessagePart(content=text, source=ModelSource(sender), sender=sender, id='m', message=message)
+
+
+def peer_agent(peers: PeerInbox, stream: StreamFunctionDef) -> Agent[None, str]:
+    return Agent(
+        FunctionModel(stream_function=stream),
+        deps_type=type(None),
+        instructions='Be brief.',
+        capabilities=[Peers(peers, address='session', tools=())],
+    )
 
 
 def peer_parts(messages: Sequence[ModelMessage]) -> list[tuple[str, object]]:
@@ -126,8 +157,12 @@ async def test_a_running_session_queues_or_steers_without_touching_its_prompt(
             monkeypatch.setattr(sys, 'argv', ['pax', 'sessions', 'send', '--steer', '--as', 'bob', home.id, 'now'])
             await anyio.to_thread.run_sync(cli.run)
             assert capsys.readouterr().out == 'steered\n'
+            # Steering is the default for a busy target; `--steer` only says so explicitly.
+            monkeypatch.setattr(sys, 'argv', ['pax', 'sessions', 'send', '--as', 'bob', home.id, 'by default'])
+            await anyio.to_thread.run_sync(cli.run)
+            assert capsys.readouterr().out == 'steered\n'
             finished = home.wait_for_user('a question')
-            monkeypatch.setattr(sys, 'argv', ['pax', 'sessions', 'send', '--as', 'bob', home.id, 'also'])
+            monkeypatch.setattr(sys, 'argv', ['pax', 'sessions', 'send', '--when-idle', '--as', 'bob', home.id, 'also'])
             await anyio.to_thread.run_sync(cli.run)
             assert capsys.readouterr().out == 'queued, waiting for a question\n'
             waiting = await request(path, SendRequest(session=home.id, text='more', sender='bob'))
@@ -138,7 +173,13 @@ async def test_a_running_session_queues_or_steers_without_touching_its_prompt(
             await until(fleet.live, lambda: len(seen) == 2 and fleet.runtimes[home.id].idle)
             history = fleet.runtimes[home.id].session.messages
     assert prompts(history) == ['go']
-    assert peer_parts(history) == [('bob', 'now'), ('bob', 'later'), ('bob', 'also'), ('bob', 'more')], 'steering first'
+    assert peer_parts(history) == [
+        ('bob', 'now'),
+        ('bob', 'by default'),
+        ('bob', 'later'),
+        ('bob', 'also'),
+        ('bob', 'more'),
+    ], 'steering first'
 
 
 @pytest.mark.parametrize(
@@ -225,7 +266,7 @@ async def test_a_line_mode_session_refuses_messages(tmp_path: Path) -> None:
 
 
 async def test_a_sole_group_session_reads_no_peer_messages(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
-    """A run whose only capability is a group core would flatten under an append (#16708) gets no `PeerInput`,
+    """A run whose only capability is a group core would flatten under an append (#16708) gets no `Peers`,
     so its session refuses messages.
 
     Not a VCR test: `TestModel` answers, and what is pinned is the run's capability list and the refusal.
@@ -257,16 +298,20 @@ async def test_a_sole_group_session_reads_no_peer_messages(tmp_path: Path, caplo
     session = Session(agent, deps=None, workspace=tmp_path, plugins=[SandboxGroup([AbstractCapability[None]()])])
     assert not session.reads_peer_input
     # One taken while an earlier run with other plugins could read it is dropped, never held for a run that won't.
-    session.peer_input.put(peer_message('late', sender='bob', recipient='x'), steer=False)
+    session.peer_input.put('late', sender='bob', recipient='x', steer=False)
     with patch.object(agent, 'run', wraps=agent.run) as run, caplog.at_level(logging.WARNING):
         await session.prompt('hi')
     assert not session.peer_input.pending and 'Dropped 1 peer message(s)' in caplog.text
     assert not session.reads_peer_input
-    assert session.peer_input not in run.call_args.kwargs['capabilities']
+    assert not any(isinstance(capability, Peers) for capability in run.call_args.kwargs['capabilities'])
     plain = Session(agent, deps=None, workspace=tmp_path)
     with patch.object(agent, 'run', wraps=agent.run) as run:
         await plain.prompt('hi')
-    assert plain.reads_peer_input and plain.peer_input in run.call_args.kwargs['capabilities']
+    assert plain.reads_peer_input
+    assert any(
+        isinstance(capability, Peers) and capability.network is plain.peer_input
+        for capability in run.call_args.kwargs['capabilities']
+    )
 
 
 @pytest.mark.parametrize('sender', ['', 'x' * 65])
@@ -297,28 +342,96 @@ def test_sessions_without_a_prompt_take_no_messages() -> None:
 
 def test_a_full_queue_refuses_more() -> None:
     """Not a VCR test: pure queue bounds, with no model request."""
-    assert PeerInput.get_serialization_name() is None, 'it holds a live queue'
-    peers = PeerInput[None]()
+    peers = PeerInbox()
     for _ in range(MAX_PENDING):
-        peers.put(peer_message('hi', sender='bob', recipient='x'), steer=False)
+        peers.put('hi', sender='bob', recipient='x', steer=False)
     with pytest.raises(ValueError, match='unread messages'):
-        peers.put(peer_message('hi', sender='bob', recipient='x'), steer=False)
+        peers.put('hi', sender='bob', recipient='x', steer=False)
+
+
+async def test_the_inbox_is_receive_only() -> None:
+    """Not a VCR test: the endpoint lists and reaches no other session, with no model request."""
+    endpoint = PeerInbox().endpoint('session')
+    assert await endpoint.list_peers() == []
+    with pytest.raises(LookupError, match="No peer 'bob'"):
+        await endpoint.send('bob', 'hi', idempotency_key='k')
+
+
+async def test_checkpoint_and_peer_reply_arrive_before_deferred_work(tmp_path: Path) -> None:
+    started, release = anyio.Event(), anyio.Event()
+    seen: list[list[ModelMessage]] = []
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        seen.append(list(messages))
+        if len(seen) <= 2:
+            yield {0: DeltaToolCall(name='work', json_args='{}')}
+        else:
+            yield 'ok'
+
+    agent = Agent(FunctionModel(stream_function=stream), instructions='Be brief.')
+
+    @agent.tool_plain
+    async def work() -> str:
+        started.set()
+        await release.wait()
+        return 'done'
+
+    fleet = Fleet(tmp_path)
+    fleet.agents['home'] = agent
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        async with fleet.live.serving():
+            home = await fleet.live.new(directory=fleet.folder('home'))
+            runtime = fleet.runtimes[home.id]
+            for _ in range(3):
+                assert (await listing())[0].sessions[0].status == 'idle'
+            assert not seen
+            home.send_input('go')
+            await started.wait()
+            home.send_input('first')
+            home.send_input('second')
+            assert runtime.send_message('later', sender='bob') == 'queued'
+            assert runtime.send_message('reply', sender='bob', steer=True) == 'steered'
+            assert runtime.steer('correction')
+            assert len(seen) == 1 and runtime.session.steering_status() == 'Steering at next checkpoint: 1'
+            release.set()
+            await until(fleet.live, lambda: runtime.idle and not home.queued)
+    initial, checkpoint, continued, deferred, first, second = seen
+    assert prompts(initial) == ['go'] and not peer_parts(initial)
+    assert any(isinstance(p, ToolReturnPart) and p.content == 'done' for m in checkpoint for p in m.parts)
+
+    # The model sees rendered peer frames. Only the session history retains typed peer parts.
+    def replies(messages: Sequence[ModelMessage]) -> list[str]:
+        return [
+            item.content
+            for m in messages
+            for part in m.parts
+            if isinstance(part, UserPromptPart) and not isinstance(part.content, str)
+            for item in part.content
+            if isinstance(item, TextContent) and item.content in ('reply', 'later')
+        ]
+
+    assert replies(checkpoint) == replies(continued) == ['reply']
+    assert replies(deferred) == ['reply', 'later']
+    assert prompts(checkpoint).count('correction') == prompts(deferred).count('correction') == 1
+    assert prompts(first)[-1:] == ['first'] and prompts(second)[-2:] == ['first', 'second']
+    assert peer_parts(runtime.session.messages) == [('bob', 'reply'), ('bob', 'later')]
+    assert prompts(runtime.session.messages) == ['go', 'correction', 'first', 'second']
 
 
 async def test_a_failed_run_keeps_undelivered_messages() -> None:
     """A message taken after a request but never delivered waits for the next run, which delivers it first."""
-    peers = PeerInput[None]()
+    peers = PeerInbox()
     seen: list[list[ModelMessage]] = []
 
     async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
         seen.append(messages)
         if len(seen) == 1:
-            peers.put(peer_message('late', sender='bob', recipient='x'), steer=False)
+            peers.put('late', sender='bob', recipient='x', steer=False)
             yield {0: DeltaToolCall(name='fail', json_args='{}')}
         else:
             yield 'ok'
 
-    agent = Agent(FunctionModel(stream_function=stream), deps_type=type(None), capabilities=[peers])
+    agent = peer_agent(peers, stream)
 
     @agent.tool_plain
     def fail() -> str:
@@ -387,18 +500,120 @@ async def test_a_message_sent_during_a_failed_run_waits_for_the_next_prompt(tmp_
     assert not runtime.session.peer_input.pending
 
 
+@pytest.mark.parametrize(
+    ('interrupt', 'delivered'),
+    [pytest.param({}, 'queued', id='holds'), pytest.param({'hold': False}, 'started', id='hold-false')],
+)
+async def test_an_interrupt_holds_peer_messages_unless_told_not_to(
+    tmp_path: Path, interrupt: dict[str, bool], delivered: str
+) -> None:
+    """After `interrupt()`, as after Esc, a message waits for the next prompt; after `interrupt(hold=False)` it runs."""
+    started = anyio.Event()
+    seen: list[list[ModelMessage]] = []
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        seen.append(messages)
+        if len(seen) == 1:
+            started.set()
+            await anyio.sleep_forever()
+        yield 'ok'
+
+    fleet = Fleet(tmp_path)
+    fleet.agents['home'] = Agent(FunctionModel(stream_function=stream), instructions='Be brief.')
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        async with fleet.live.serving():
+            home = await fleet.live.new(directory=fleet.folder('home'))
+            runtime = fleet.runtimes[home.id]
+            home.send_input('go')
+            await started.wait()
+            assert home.interrupt(**interrupt)
+            await until(fleet.live, lambda: runtime.idle)
+            assert home.send_message('after', sender='bob') == delivered
+            if delivered == 'queued':
+                await anyio.wait_all_tasks_blocked()
+                assert len(seen) == 1 and not runtime.idle, 'held for the user, and kept open for them'
+                home.send_input('next')
+            await until(fleet.live, lambda: peer_parts(runtime.session.messages) != [] and runtime.idle)
+    assert peer_parts(runtime.session.messages) == [('bob', 'after')]
+    # The model gets the message as prepared for it, not as the stored `PeerMessagePart`.
+    assert len(seen) == 2 and 'after' in str(seen[-1][-1]), 'one turn after the interrupt read it'
+
+
+async def test_a_message_after_the_run_s_last_read_starts_the_next_turn(tmp_path: Path) -> None:
+    """A message that comes as the run completes, after `Peers` last read, isn't left waiting for the user."""
+    calls = 0
+    deliveries: list[str] = []
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        nonlocal calls
+        calls += 1
+        yield 'ok'
+
+    hooks = Hooks[None]()
+
+    @hooks.on.after_run
+    async def send(ctx: RunContext[None], *, result: AgentRunResult[str]) -> AgentRunResult[str]:
+        if not deliveries:
+            deliveries.append(home.send_message('look', sender='bob'))
+        return result
+
+    fleet = Fleet(tmp_path)
+    fleet.agents['home'] = Agent(
+        FunctionModel(stream_function=stream), deps_type=type(None), instructions='Be brief.', capabilities=[hooks]
+    )
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        async with fleet.live.serving():
+            home = await fleet.live.new(directory=fleet.folder('home'))
+            runtime = fleet.runtimes[home.id]
+            home.send_input('typed')
+            await until(fleet.live, lambda: calls == 2 and runtime.idle)
+    assert deliveries == ['queued']
+    assert peer_parts(runtime.session.messages) == [('bob', 'look')]
+
+
+async def test_a_message_read_by_an_interrupted_run_is_not_read_again(tmp_path: Path) -> None:
+    """The history keeps the message an interrupted request sent, so it neither waits for the user nor runs twice."""
+    started = anyio.Event()
+    calls = 0
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            started.set()
+            await anyio.sleep_forever()
+        yield 'ok'
+
+    fleet = Fleet(tmp_path)
+    fleet.agents['home'] = Agent(FunctionModel(stream_function=stream), instructions='Be brief.')
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        async with fleet.live.serving():
+            home = await fleet.live.new(directory=fleet.folder('home'))
+            runtime = fleet.runtimes[home.id]
+            home.send_input('typed')
+            await until(fleet.live, lambda: runtime.turning)
+            assert home.send_message('look', sender='bob') == 'queued'
+            await started.wait()
+            assert home.interrupt()
+            await until(fleet.live, lambda: runtime.idle)
+            assert not runtime.session.peer_input.pending
+            home.send_input('next')
+            await until(fleet.live, lambda: calls == 2 and runtime.idle)
+    assert peer_parts(runtime.session.messages) == [('bob', 'look')]
+
+
 async def test_the_transcript_shows_each_delivered_message_with_its_sender() -> None:
     """Messages starting a run, steered into it, or read as it ends each print one muted row, cut to fit."""
-    peers = PeerInput[None]()
-    peers.put(peer_message('first\nlook ' + 'x' * 100, sender='reviewer', recipient='x'), steer=False)
+    peers = PeerInbox()
+    peers.put('first\nlook ' + 'x' * 100, sender='reviewer', recipient='x', steer=False)
     calls = 0
 
     async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
         nonlocal calls
         calls += 1
         if calls == 1:
-            peers.put(peer_message('then this', sender='bob', recipient='x'), steer=True)
-            peers.put(peer_message('at the end', sender='carol', recipient='x'), steer=False)
+            peers.put('then this', sender='bob', recipient='x', steer=True)
+            peers.put('at the end', sender='carol', recipient='x', steer=False)
             yield {0: DeltaToolCall(name='noop', json_args='{}')}
         else:
             yield 'ok'
@@ -410,9 +625,7 @@ async def test_the_transcript_shows_each_delivered_message_with_its_sender() -> 
         async for event in events:
             await renderer.on_stream_event(event)
 
-    agent = Agent(
-        FunctionModel(stream_function=stream), deps_type=type(None), instructions='Be brief.', capabilities=[peers]
-    )
+    agent = peer_agent(peers, stream)
 
     @agent.tool_plain
     def noop() -> str:
@@ -426,5 +639,5 @@ async def test_the_transcript_shows_each_delivered_message_with_its_sender() -> 
         'message from bob: then this',
         'message from carol: at the end',
     ]
-    (row,) = peer_message_row(peer_message('hi', sender='bob', recipient='x')).renderables
+    (row,) = peer_message_row(peer_part('hi', sender='bob')).renderables
     assert isinstance(row, Text) and row.style == theme.color(theme.MUTED)

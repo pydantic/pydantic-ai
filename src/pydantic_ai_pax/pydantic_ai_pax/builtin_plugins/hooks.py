@@ -62,6 +62,12 @@ _INTERPRETER = re.compile(
     re.IGNORECASE,
 )
 """A program that runs the script given right after it, which a pinned project hook runs from a copy."""
+PIN_ENTRIES = 1000
+"""How many files and folders a pinned script's folder may hold, as each run copies them."""
+PIN_BYTES = 10 * 1024 * 1024
+"""How many bytes the files in a pinned script's folder may hold together."""
+PIN_DEPTH = 10
+"""How many levels of folders a pinned script's folder may hold."""
 
 HookOutcome = Literal['ok', 'blocked', 'failed', 'timeout']
 
@@ -178,28 +184,54 @@ def _copy(file: Path, contents: bytes, root: Path, copies: Path) -> Path:
     """`file` with `contents` in `copies`, with the rest of its folder so a sibling it imports or sources is there.
 
     A file in the project's top folder `root` is copied alone, as its folder is the whole project.
-    The copied folder is made writable, so it takes the file and can be removed, and its relative symlinks point where
-    the originals do.
     """
     folder = Path(os.path.normpath(file.parent))
     copies.mkdir(mode=0o700, parents=True)
     if folder == Path(os.path.normpath(root)):
         copy = copies / file.name
     else:
-        copied = copies / folder.name
-        shutil.copytree(folder, copied, symlinks=True)
-        for directory, folders, files in os.walk(copied):
-            os.chmod(directory, 0o700)
-            for name in (*folders, *files):
-                link = Path(directory, name)
-                if link.is_symlink() and not os.path.isabs(target := os.readlink(link)):
-                    link.unlink()
-                    link.symlink_to((folder / link.relative_to(copied)).parent / target)
-        copy = copied / file.name
-        copy.unlink()  # It may be a symlink, which writing would follow.
+        copy = copies / folder.name / file.name
+        _copy_folder(folder, copy.parent, script=file.name, size=len(contents))
+        # The walk copied it if it became a symlink since the check, which writing would follow, or if the command
+        # spells its name in another case on a case-insensitive filesystem.
+        copy.unlink(missing_ok=True)
     copy.write_bytes(contents)
     copy.chmod(0o700)
     return copy
+
+
+def _copy_folder(folder: Path, copied: Path, *, script: str, size: int) -> None:
+    """Copy `folder` without its `script` to `copied`; raise `_Refused` once past a `PIN_` limit.
+
+    The limits count the script, as `size` bytes, and what is copied, so a folder that grows meanwhile is refused too.
+    The copied folders are writable, so they can be removed, and relative symlinks point where the originals do.
+    """
+    too_large = _Refused(
+        f'The hook is pinned, but {folder} is too large to copy: keep the script in a folder of at most'
+        f' {PIN_ENTRIES:,} files and folders, {PIN_BYTES >> 20} MiB, and {PIN_DEPTH} levels of subfolders.'
+    )
+    entries = 0
+    folders = [(folder, copied, 0)]
+    while folders:
+        source, target, depth = folders.pop()
+        if depth > PIN_DEPTH or size > PIN_BYTES:
+            raise too_large
+        target.mkdir(mode=0o700)
+        with os.scandir(source) as found:
+            for entry in found:
+                entries += 1
+                path, copy = Path(entry), target / entry.name
+                if entry.is_symlink():
+                    copy.symlink_to(source / os.readlink(path))
+                elif entry.is_dir(follow_symlinks=False):
+                    folders.append((path, copy, depth + 1))
+                elif path != folder / script:
+                    contents = read_regular_file(path, follow_symlinks=False, size=PIN_BYTES - size + 1)
+                    size += len(contents)
+                    copy.write_bytes(contents)
+                    shutil.copystat(path, copy, follow_symlinks=False)
+                if entries > PIN_ENTRIES or size > PIN_BYTES:
+                    raise too_large
 
 
 def _approved(workspace: Path, settings: HooksSettings) -> bool:
@@ -212,6 +244,8 @@ def _approved(workspace: Path, settings: HooksSettings) -> bool:
 
 class HooksPlugin(Plugin[HooksSettings, DepsT]):
     """Run commands you configure, or a project's `hooks` table, before and after tools and turns."""
+
+    shapes_context = False
 
     def __init__(self, host: PluginHost[DepsT], settings: HooksSettings) -> None:
         super().__init__(host, settings)
@@ -312,7 +346,7 @@ class HooksPlugin(Plugin[HooksSettings, DepsT]):
         On Windows, a `.bat` or `.cmd` program, or `cmd` itself, takes only filled values that `_BATCH_VALUE`
         matches whole. A project file the command runs, by `command_files`, runs only with the bytes
         `/plugins enable` approved. The approval is read each time, so `/plugins enable` takes effect at once.
-        An argv's project program or script runs from a private copy of the bytes checked, made in `copies`.
+        An argv's project program or script runs from a copy of the bytes checked, made in `copies`.
         Like an argument the OS cannot take, a refusal stops a `before_tool` call, so editing a guard does not skip it.
         """
         refused: HookOutcome = 'blocked' if event == 'before_tool' else 'failed'
@@ -344,13 +378,13 @@ class HooksPlugin(Plugin[HooksSettings, DepsT]):
                 contents = read_regular_file(path)
             except OSError:
                 raise _changed(path) from None
-            if (
-                self.store is None
-                or self.store.approved_sha256(path, HOOKS_FACTORY) != hashlib.sha256(contents).hexdigest()
-            ):
+            if self._approval(path) != hashlib.sha256(contents).hexdigest():
                 raise _changed(path)
             approved[path] = contents
         return argv if isinstance(argv, str) or copies is None else self._pinned(command, argv, approved, root, copies)
+
+    def _approval(self, path: Path) -> str | None:
+        return None if self.store is None else self.store.approved_sha256(path, HOOKS_FACTORY)
 
     def _pinned(
         self, command: HookCommand, argv: list[str], approved: Mapping[Path, bytes], root: Path, copies: Path
@@ -358,8 +392,8 @@ class HooksPlugin(Plugin[HooksSettings, DepsT]):
         """`argv` running its program or script from a copy of the `approved` bytes, so a later write does not run.
 
         The script is the word as written right after an `_INTERPRETER` program, and `_copy` puts the copy in the new
-        folder `copies`. With nothing to pin, a symlink, or a script whose approved file was missing at the check,
-        `_Refused` is raised.
+        folder `copies`. With nothing to pin, a symlink, a script whose approved file was missing at the check, or
+        another project file named, which would be read from the project after its check, `_Refused` is raised.
         """
         script = self.host.directory / argv[1] if len(argv) > 1 and command.command[1] == argv[1] else None
         if Path(argv[0]) in approved:
@@ -368,8 +402,7 @@ class HooksPlugin(Plugin[HooksSettings, DepsT]):
             script
             and not argv[1].startswith(('-', '+'))  # An option, even one a project file is named like.
             and _INTERPRETER.fullmatch(ntpath.basename(argv[0]))
-            and self.store is not None
-            and self.store.approved_sha256(script, HOOKS_FACTORY) is not None
+            and self._approval(script) is not None
         ):
             index, path = 1, script
         else:
@@ -379,6 +412,13 @@ class HooksPlugin(Plugin[HooksSettings, DepsT]):
             )
         if path not in approved:
             raise _changed(path)
+        for word, run in zip(command.command[index + 1 :], argv[index + 1 :]):
+            named = self.host.directory / word
+            if word == run and (named in approved or self._approval(named) is not None):
+                raise _Refused(
+                    f'The hook is pinned, but it also names {named}, which could change after its check: a pinned'
+                    ' command may name only the one project file it copies.'
+                )
         if path.is_symlink():
             # A copy of a link's folder is not its target's, where an interpreter would look for imports.
             raise _Refused(f'The hook is pinned, but {path} is a symlink: pin the file it points to.')

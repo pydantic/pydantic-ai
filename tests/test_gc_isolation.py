@@ -25,6 +25,7 @@ pytestmark = pytest.mark.subprocess(reason='garbage collector state is per-proce
 RunSession: TypeAlias = Callable[..., pytest.RunResult]
 
 WITH_PLUGIN = ('-p', 'gc_isolation')
+ON_WORKER = ('-p', 'xdist', '-n', '1')
 
 LEAK = """
 class Leak:
@@ -239,8 +240,9 @@ def test_collects():
         pytest.param('[socket.socket()]', 'unclosed <socket', id='resource-warning'),
     ],
 )
+@pytest.mark.parametrize('process', [pytest.param((), id='without-xdist'), pytest.param(ON_WORKER, id='on-a-worker')])
 def test_what_outlives_its_test_is_reported_after_the_last_test_and_fails_nothing(
-    run_session: RunSession, held: str, reported: str
+    run_session: RunSession, held: str, reported: str, process: tuple[str, ...]
 ) -> None:
     result = run_session(
         LEAK
@@ -258,6 +260,7 @@ def test_clears_it():
     held.clear()
 """,
         *WITH_PLUGIN,
+        *process,
     )
     assert outcomes(result) == ['PASSED test_clears_it', 'PASSED test_fills_a_cache']
     assert result.ret == pytest.ExitCode.OK
@@ -314,3 +317,61 @@ def test_nothing_stays_frozen_once_the_tests_are_done(run_session: RunSession, p
     )
     result = run_session('def test_passes():\n    pass\n', *WITH_PLUGIN)
     assert 'frozen since the start: 0' in result.stdout.str()
+
+
+@pytest.fixture
+def run_on_worker(run_session: RunSession) -> RunSession:
+    """Like `run_session`, with the tests on a `pytest-xdist` worker."""
+
+    def run(source: str) -> pytest.RunResult:
+        return run_session(source, *WITH_PLUGIN, *ON_WORKER)
+
+    return run
+
+
+def test_only_a_worker_exits_with_its_heap_frozen(run_on_worker: RunSession, pytester: pytest.Pytester) -> None:
+    pytester.makeconftest(
+        """
+        import gc, sys
+
+        frozen_at_start = gc.get_freeze_count()
+
+        def pytest_unconfigure(config):
+            process = 'worker' if hasattr(config, 'workerinput') else 'controller'
+            sys.stderr.write(f'{process} froze its heap: {gc.get_freeze_count() - frozen_at_start > 1000}\\n')
+        """
+    )
+    result = run_on_worker('def test_passes():\n    pass\n')
+    result.assert_outcomes(passed=1)
+    result.stderr.fnmatch_lines_random(['worker froze its heap: True', 'controller froze its heap: False'])
+
+
+def test_a_leak_still_fails_the_last_test_of_a_worker(run_on_worker: RunSession) -> None:
+    result = run_on_worker(LEAK + '\ndef test_leaks():\n    Leak()\n')
+    result.assert_outcomes(passed=1, errors=1)
+    assert result.ret == pytest.ExitCode.TESTS_FAILED
+    assert 'leak finalized' in result.stdout.str()
+
+
+def test_a_worker_still_finalizes_garbage_made_after_its_heap_is_frozen(
+    run_on_worker: RunSession, pytester: pytest.Pytester
+) -> None:
+    pytester.makeconftest(
+        """
+        import sys
+
+        class Leak:
+            def __init__(self):
+                self.cycle = self
+
+            def __del__(self):
+                sys.stderr.write('finalized\\n')
+
+        def pytest_sessionfinish(session):
+            if hasattr(session.config, 'workerinput'):
+                Leak()
+        """
+    )
+    result = run_on_worker('def test_passes():\n    pass\n')
+    result.assert_outcomes(passed=1)
+    result.stderr.fnmatch_lines(['finalized'])

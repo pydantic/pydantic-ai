@@ -5,7 +5,6 @@ from __future__ import annotations
 import base64
 import codecs
 import logging
-import posixpath
 import re
 import sys
 import warnings
@@ -13,11 +12,11 @@ from collections import deque
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 from contextlib import aclosing
 from dataclasses import KW_ONLY, dataclass, field
-from typing import Any, Literal
+from typing import Any, ClassVar, Literal
 
 from pydantic_ai import FunctionToolset, Tool, ToolKind
 from pydantic_ai._utils import replace_no_init
-from pydantic_ai.capabilities import AbstractCapability, durable_operation
+from pydantic_ai.capabilities import AbstractCapability, CapabilityState, durable_operation
 from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.framing import second_model_prompt
 from pydantic_ai.messages import (
@@ -35,13 +34,14 @@ from pydantic_ai.toolsets import AgentToolset
 from pydantic_ai.workspaces import WorkspaceError, WorkspaceReadOnlyError
 from pydantic_ai_harness._line_slice import MAX_READ_CHARS, MAX_READ_LINES, ReadUnit
 from pydantic_ai_harness._models import is_request_response_model
+from pydantic_ai_harness._summarizer_instrumentation import summarizer_instrumentation
 from pydantic_ai_harness._typeguards import is_mapping, is_object_list, is_object_list_or_tuple
-from pydantic_ai_harness._usage import limits_before_parent_request
-from pydantic_ai_harness._warn import positional_args_deprecated, renamed_selector
+from pydantic_ai_harness._usage import limits_before_parent_request, run_with_count_tokens_fallback
 from pydantic_ai_harness._work_log_kinds import WORK_LOG_READ_KIND, WORK_LOG_SEARCH_KIND
-from pydantic_ai_harness._workspace import METADATA_DIR, raise_tool_failure
+from pydantic_ai_harness._workspace import METADATA_DIR, is_inside_dir, raise_tool_failure
 from pydantic_ai_harness.file_system import READ_FILE_KIND
 from pydantic_ai_harness.file_system._tool_kinds import step_aside_for_read_file
+from pydantic_ai_harness.tool_bridge import TOOL_CALL_KIND
 from pydantic_ai_harness.tool_output_limits._bands import (
     Action,
     Band,
@@ -61,7 +61,12 @@ from pydantic_ai_harness.tool_output_limits._payload import (
     to_text,
     truncate_text,
 )
-from pydantic_ai_harness.tool_output_limits._store import SPILL_DIR, OverflowStore, WorkspaceOverflowStore, iter_payload
+from pydantic_ai_harness.tool_output_limits._store import (
+    SPILL_DIR,
+    OverflowStore,
+    WorkspaceOverflowStore,
+    iter_payload,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -94,6 +99,9 @@ stored result, so reducing one would store the page a second time. The others ar
 `search_tools`: core re-reads their structured content from history to decide which capabilities are
 loaded and which tools are revealed, so a reduced return would leave those locked.
 """
+
+_GATE_ARGS = frozenset({'tool_name', 'args_json'})
+"""The arguments of the gate tool that core offers tools below `'operator'` authority through."""
 
 _DEFAULT_THRESHOLD = 10_000
 """Default band threshold (characters) -- below this, returns pass through untouched."""
@@ -165,17 +173,6 @@ class _Unreduced:
     """The band's action."""
 
 
-@positional_args_deprecated(
-    'bands',
-    'per_tool',
-    'tool_filter',
-    'over_tokens',
-    'tokenizer',
-    'store',
-    'strip_ansi',
-    'summary_prompt',
-    'serializer',
-)
 @dataclass
 class ToolOutputLimits(AbstractCapability[AgentDepsT]):
     """Reduce oversized tool returns when they are produced, persisting the reduction.
@@ -241,9 +238,6 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
     tools: ToolSelector[AgentDepsT] = 'all'
     """Which tools this capability touches. Non-matching tools always pass through."""
 
-    tool_filter: ToolSelector[AgentDepsT] | None = None
-    """Deprecated: renamed to `tools`."""
-
     over_tokens: bool = False
     """Measure band thresholds in estimated tokens instead of characters."""
 
@@ -279,21 +273,23 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
     _bands: list[Band] = field(init=False, repr=False)
     _per_tool: dict[str, list[Band]] = field(init=False, repr=False)
     _toolset: AgentToolset[AgentDepsT] | None = field(default=None, init=False, repr=False, compare=False)
-    _spilled_calls: dict[str, int] = field(default_factory=dict[str, int], init=False, repr=False, compare=False)
-    """Spill name -> the run step that first wrote it, on the per-run instance `for_run` returns.
+
+    # Only `after_tool_execute` reads and changes it, in the run's own code, which a durable engine replays, so the
+    # default `tool_access='refuse'` keeps it out of every durable unit's payload.
+    _spilled_calls: ClassVar[CapabilityState[dict[str, int]]] = CapabilityState(dict[str, int])
+    """Spill name -> the run step that first wrote it, held by the run.
 
     A `tool_call_id` is only unique within one response, so a later response can reuse one. The step
     of a name's first spill is what tells the two apart: the call that wrote it first keeps the
     documented `run_id/tool_call_id.retry` handle, and a later call that would land on the same name
-    is parked one level down. Kept on the instance rather than read off the history, which a
+    is parked one level down. Kept on the run rather than read off the history, which a
     capability such as a compaction may rewrite mid-run.
     """
 
+    _handled_calls: ClassVar[CapabilityState[dict[str, tuple[int, str]]]] = CapabilityState(dict[str, tuple[int, str]])
+    """`tool_call_id` -> the run step and tool of the last call decided on under it, so its dispatcher's isn't."""
+
     def __post_init__(self) -> None:
-        self.tools, self.tool_filter = (
-            renamed_selector('ToolOutputLimits', 'tool_filter', self.tool_filter, self.tools),
-            None,
-        )
         self._store = self.store if self.store is not None else WorkspaceOverflowStore()
         self._bands = self._prepare_bands(self.bands)
         self._per_tool = {name: self._prepare_bands(bands) for name, bands in self.per_tool.items()}
@@ -342,12 +338,13 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
             )
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> ToolOutputLimits[AgentDepsT]:
-        """Return a copy with no spill names recorded, so runs don't share them.
+        """Return a copy, so each registration of one instance records its spill names on its own.
 
-        A shallow copy rather than `replace`, which would rebuild the toolset that `get_toolset`
-        builds once for durable execution.
+        The spill names are per-run capability state, which is kept per instance: without a copy for each
+        registration, two registrations of one instance would share their spill names. A shallow copy rather than
+        `replace`, which would rebuild the toolset that `get_toolset` builds once for durable execution.
         """
-        return replace_no_init(self, _spilled_calls={})
+        return replace_no_init(self)
 
     @property
     def _spills_to_run_workspace(self) -> bool:
@@ -444,9 +441,8 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
     ) -> Any:
         """Reduce the tool result -- both `return_value` and model-visible `content`."""
         original: object = result
-        if tool_def.tool_kind in _EXEMPT_KINDS or await _reads_a_spill(ctx, tool_def, args):
-            return original
-        if not await matches_tool_selector(self.tools, ctx, tool_def):
+        bands = await self._bands_for(ctx, call, tool_def, args)
+        if not bands:
             return original
 
         metadata: object
@@ -466,7 +462,6 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
 
         if isinstance(return_value, BaseException):
             return original
-        bands = self._per_tool.get(call.tool_name, self._bands)
         new_value: object | None
         items: list[object] = return_value if is_object_list(return_value) else [return_value]
         if any(is_multi_modal_content(item) for item in items):
@@ -492,6 +487,25 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
             content_text=content_text,
             content_handle=content_handle,
         )
+
+    async def _bands_for(
+        self, ctx: RunContext[AgentDepsT], call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
+    ) -> Sequence[Band]:
+        """The bands that decide on a call's return, none when it's kept as is.
+
+        A dispatcher returns what the tool it ran returned, so once that tool's bands decided, it has none.
+        """
+        handled = self._handled_calls(ctx)
+        exempt = (
+            handled.get(call.tool_call_id) == (ctx.run_step, _dispatched_tool(tool_def, args))
+            or tool_def.tool_kind in _EXEMPT_KINDS
+            or await _reads_a_spill(ctx, tool_def, args)
+        )
+        if not exempt and not await matches_tool_selector(self.tools, ctx, tool_def):
+            return []
+        if exempt or call.tool_name in self._per_tool or self._bands:
+            handled[call.tool_call_id] = (ctx.run_step, call.tool_name)
+        return [] if exempt else self._per_tool.get(call.tool_name, self._bands)
 
     async def _reduce_data_beside_files(
         self,
@@ -710,7 +724,7 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
         """
         run_id = ctx.run_id or 'run'
         name = f'{call.tool_call_id or "call"}.{ctx.retry}{suffix}'
-        first_step = self._spilled_calls.setdefault(name, ctx.run_step)
+        first_step = self._spilled_calls(ctx).setdefault(name, ctx.run_step)
         if first_step == ctx.run_step:
             return f'{run_id}/{name}'
         return f'{run_id}/{ctx.run_step}/{name}'
@@ -806,15 +820,23 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
         action = self._resolve_summarize(action_path)
         model = self._summary_model(ctx, action)
         prompt = self.summary_prompt.format(tool_name=tool_name, output=text)
+        # Traced under the run's own instrumentation and content setting: the prompt is the whole tool output.
         agent: Agent[None, str] = Agent(
-            model, name='tool_output_limits', instructions='You summarize oversized tool output.'
+            model,
+            name='tool_output_limits',
+            instructions='You summarize oversized tool output.',
+            capabilities=summarizer_instrumentation(ctx),
         )
         with second_model_prompt():
-            run = await agent.run(
-                prompt,
-                conversation_id=ctx.conversation_id,
-                usage=ctx.usage,
-                usage_limits=limits_before_parent_request(ctx.usage_limits),
+            run = await run_with_count_tokens_fallback(
+                lambda limits: agent.run(
+                    prompt,
+                    conversation_id=ctx.conversation_id,
+                    usage=ctx.usage,
+                    usage_limits=limits,
+                ),
+                limits_before_parent_request(ctx.usage_limits),
+                ctx.usage,
             )
         return run.output.strip()
 
@@ -862,6 +884,16 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
         return action
 
 
+def _dispatched_tool(tool_def: ToolDefinition, args: dict[str, Any]) -> str | None:
+    """The tool a dispatcher's call ran under its own `tool_call_id`, returning what that tool returned.
+
+    Dispatchers are `ToolBridge`'s `tool_call` and core's gate tool, which has no kind: its arguments tell it apart.
+    """
+    if tool_def.tool_kind == TOOL_CALL_KIND.id:
+        return args['name']
+    return args['tool_name'] if args.keys() == _GATE_ARGS else None
+
+
 async def _reads_a_spill(ctx: RunContext[Any], tool_def: ToolDefinition, args: dict[str, Any]) -> bool:
     """Whether this is a `READ_FILE_KIND` read of a file under the run workspace's spill directory.
 
@@ -874,10 +906,13 @@ async def _reads_a_spill(ctx: RunContext[Any], tool_def: ToolDefinition, args: d
         return False
     # Ordinary reads are told apart without asking the workspace for its working directory.
     workspace = ctx.workspace
-    if f'{METADATA_DIR}/{SPILL_DIR}/' not in posixpath.normpath(path) or not workspace.attached:
+    paths = workspace.paths
+    sep = paths.sep
+    spill_marker = f'{METADATA_DIR}{sep}{SPILL_DIR}{sep}'
+    if spill_marker not in paths.normcase(paths.normpath(path)) or not workspace.attached:
         return False
-    spill_dir = posixpath.join(await workspace.working_dir(), METADATA_DIR, SPILL_DIR)
-    return (await workspace.resolve(path)).startswith(spill_dir + '/')
+    spill_dir = paths.join(await workspace.working_dir(), METADATA_DIR, SPILL_DIR)
+    return is_inside_dir(paths, await workspace.resolve(path), spill_dir)
 
 
 def _text_and_handle(reduction: _Reduction | None) -> tuple[str | None, str | None]:

@@ -14,6 +14,7 @@ from pydantic import ValidationError
 
 from . import _run_user, _utils, exceptions, messages as _messages, models
 from ._context_size import context_input_tokens
+from ._deferred_capabilities import context_code_unloaded_capability_ids
 from ._genai_prices import best_effort_price
 from ._output import (
     BaseObjectOutputProcessor,
@@ -144,18 +145,24 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
             return
 
         last_response: _messages.ModelResponse | None = None
-        async for response in self.stream_response(debounce_by=debounce_by):
-            if self._raw_stream_response.final_result_event is None or (
-                last_response and response.parts == last_response.parts
-            ):
-                continue
-            last_response = response
-            self._raise_if_interrupted()
+        responses = self.stream_response(debounce_by=debounce_by)
+        # Closed on the way out, also when the consumer stops early, raises or is cancelled, rather than whenever it's
+        # garbage collected.
+        try:
+            async for response in responses:
+                if self._raw_stream_response.final_result_event is None or (
+                    last_response and response.parts == last_response.parts
+                ):
+                    continue
+                last_response = response
+                self._raise_if_interrupted()
 
-            try:
-                yield await self.validate_response_output(response, allow_partial=True)
-            except (ValidationError, exceptions.ModelRetry):
-                pass
+                try:
+                    yield await self.validate_response_output(response, allow_partial=True)
+                except (ValidationError, exceptions.ModelRetry):
+                    pass
+        finally:
+            await _utils.aclose_if_supported(responses)
 
         if self._raw_stream_response.final_result_event is not None:  # pragma: no branch
             self._raise_if_interrupted()
@@ -217,15 +224,15 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
             yield self._cached_output
             return
 
-        if delta:
-            async for text in self._stream_response_text(delta=True, debounce_by=debounce_by):
-                yield text
-        else:
-            async for text in self._stream_response_text(delta=False, debounce_by=debounce_by):
-                # Validation is a step of the run the consumer drives, as in `validate_response_output`.
-                with output_pipeline_scope(), run_step_scope(self._run_ctx, self._step_context_values):
-                    for validator in self._output_validators:
-                        text = await validator.validate(text, replace(self._run_ctx, partial_output=True))
+        # Closed on the way out, also when the consumer stops early, raises or is cancelled, rather than whenever it's
+        # garbage collected.
+        async with aclosing(self._stream_response_text(delta=delta, debounce_by=debounce_by)) as texts:
+            async for text in texts:
+                if not delta:
+                    # Validation is a step of the run the consumer drives, as in `validate_response_output`.
+                    with output_pipeline_scope(), run_step_scope(self._run_ctx, self._step_context_values):
+                        for validator in self._output_validators:
+                            text = await validator.validate(text, replace(self._run_ctx, partial_output=True))
                 yield text
 
     async def cancel(self) -> None:
@@ -368,6 +375,16 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
         if final_result_event is None:
             raise exceptions.UnexpectedModelBehavior('Invalid response, unable to find output')  # pragma: no cover
 
+        if not allow_partial and message.finish_reason == 'error' and not message.parts:
+            # The adapter discarded the streamed output (e.g. Anthropic's `schema_enforcement_failed`); the
+            # events already yielded it, and run_stream() can't retry, so say so instead of failing opaquely.
+            raw_finish_reason = (message.provider_details or {}).get('finish_reason', 'error')
+            raise exceptions.UnexpectedModelBehavior(
+                f'The model ended the response with provider finish reason `{raw_finish_reason}`, so its '
+                'streamed output was discarded and there is no output to validate. '
+                '`run_stream()` cannot retry a discarded response; use `run()` instead.'
+            )
+
         output_tool_name = final_result_event.tool_name
 
         try:
@@ -482,7 +499,7 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
 
     async def _stream_response_text(
         self, *, delta: bool = False, debounce_by: float | None = 0.1
-    ) -> AsyncIterator[str]:
+    ) -> AsyncGenerator[str, None]:
         """Stream the response as an async iterable of text."""
 
         async def _stream_text_deltas() -> AsyncGenerator[str, None]:
@@ -523,32 +540,38 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
                 yield part.content, i
 
         last_text_index: int | None = None
-        async for event in self:
-            if (
-                isinstance(event, _messages.PartStartEvent)
-                and isinstance(event.part, _messages.TextPart)
-                and event.part.content
-            ):
-                last_text_index = event.index
-                yield event.part.content, event.index
-            elif (
-                isinstance(event, _messages.PartDeltaEvent)
-                and isinstance(event.delta, _messages.TextPartDelta)
-                and event.delta.content_delta
-            ):
-                last_text_index = event.index
-                yield event.delta.content_delta, event.index
-            elif (
-                isinstance(event, _messages.PartStartEvent)
-                and isinstance(event.part, _messages.NativeToolCallPart)
-                and last_text_index is not None
-            ):
-                # Text parts that are interrupted by a built-in tool call should not be joined together directly
-                yield '\n\n', event.index
-                last_text_index = None
-            elif isinstance(event, _messages.ModelResponseRejectedEvent):
-                # The next attempt's response is another one: its tool call doesn't interrupt the rejected response's text.
-                last_text_index = None
+        # Through `__aiter__`, which a subclass can override, and closed on the way out.
+        events = aiter(self)
+        try:
+            async for event in events:
+                if (
+                    isinstance(event, _messages.PartStartEvent)
+                    and isinstance(event.part, _messages.TextPart)
+                    and event.part.content
+                ):
+                    last_text_index = event.index
+                    yield event.part.content, event.index
+                elif (
+                    isinstance(event, _messages.PartDeltaEvent)
+                    and isinstance(event.delta, _messages.TextPartDelta)
+                    and event.delta.content_delta
+                ):
+                    last_text_index = event.index
+                    yield event.delta.content_delta, event.index
+                elif (
+                    isinstance(event, _messages.PartStartEvent)
+                    and isinstance(event.part, _messages.NativeToolCallPart)
+                    and last_text_index is not None
+                ):
+                    # Text parts that are interrupted by a built-in tool call should not be joined together directly
+                    yield '\n\n', event.index
+                    last_text_index = None
+                elif isinstance(event, _messages.ModelResponseRejectedEvent):
+                    # The next attempt's response is another one: its tool call doesn't interrupt the rejected
+                    # response's text.
+                    last_text_index = None
+        finally:
+            await _utils.aclose_if_supported(events)
 
     def __aiter__(self) -> AsyncIterator[AgentStreamEvent]:
         """Stream [`AgentStreamEvent`][pydantic_ai.messages.AgentStreamEvent]s, interleaving events emitted into the run's event buffer."""
@@ -719,15 +742,20 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
 
     async def _model_response_events(self) -> AsyncIterator[ModelResponseStreamEvent]:
         """Iterate only the model response stream events, dropping events emitted into the run's event buffer."""
-        async for event in self:
-            if isinstance(
-                event,
-                _messages.PartStartEvent
-                | _messages.PartDeltaEvent
-                | _messages.PartEndEvent
-                | _messages.FinalResultEvent,
-            ):
-                yield event
+        # Through `__aiter__`, which a subclass can override, and closed on the way out.
+        events = aiter(self)
+        try:
+            async for event in events:
+                if isinstance(
+                    event,
+                    _messages.PartStartEvent
+                    | _messages.PartDeltaEvent
+                    | _messages.PartEndEvent
+                    | _messages.FinalResultEvent,
+                ):
+                    yield event
+        finally:
+            await _utils.aclose_if_supported(events)
 
     async def _events_iter(self, base_iter: AsyncIterator[_ModelOrRejectionEvent]) -> AsyncIterator[AgentStreamEvent]:
         try:
@@ -984,8 +1012,13 @@ class StreamedRunResult(Generic[AgentDepsT, OutputDataT]):
             await self._marked_completed()
         elif self._stream_response is not None:
             output: OutputDataT | None = None
-            async for output in self._stream_response.stream_output(debounce_by=debounce_by):
-                yield output
+            outputs = self._stream_response.stream_output(debounce_by=debounce_by)
+            # Closed on the way out, as `stream_text` closes what it reads.
+            try:
+                async for output in outputs:
+                    yield output
+            finally:
+                await _utils.aclose_if_supported(outputs)
             await self._marked_completed(self.response)
             if isinstance(output, DeferredToolRequests):
                 # Calls a tool deferred while running join a `DeferredToolRequests` output only once the run has
@@ -1020,8 +1053,14 @@ class StreamedRunResult(Generic[AgentDepsT, OutputDataT]):
             yield self._run_result.output
             await self._marked_completed()
         elif self._stream_response is not None:
-            async for text in self._stream_response.stream_text(delta=delta, debounce_by=debounce_by):
-                yield text
+            texts = self._stream_response.stream_text(delta=delta, debounce_by=debounce_by)
+            # Closed on the way out, also when the consumer stops early, raises or is cancelled, rather than whenever
+            # it's garbage collected.
+            try:
+                async for text in texts:
+                    yield text
+            finally:
+                await _utils.aclose_if_supported(texts)
             await self._marked_completed(self.response)
         else:
             raise ValueError('No stream response or run result provided')  # pragma: no cover
@@ -1048,9 +1087,14 @@ class StreamedRunResult(Generic[AgentDepsT, OutputDataT]):
             await self._marked_completed()
         elif self._stream_response is not None:
             last_msg: _messages.ModelResponse | None = None
-            async for msg in self._stream_response.stream_response(debounce_by=debounce_by):
-                yield msg
-                last_msg = msg
+            responses = self._stream_response.stream_response(debounce_by=debounce_by)
+            # Closed on the way out, as `stream_text` closes what it reads.
+            try:
+                async for msg in responses:
+                    yield msg
+                    last_msg = msg
+            finally:
+                await _utils.aclose_if_supported(responses)
             # `AgentStream.stream_response` always yields the final response, so `last_msg` is set.
             # Pass it to `_marked_completed` so `run_id` and `conversation_id` are stamped onto the
             # same instance the caller still holds a reference to in their iteration.
@@ -1521,10 +1565,16 @@ def _get_deferred_tool_requests(
     """Get the deferred tool requests from the model response tool calls."""
     approvals: list[_messages.ToolCallPart] = []
     calls: list[_messages.ToolCallPart] = []
+    # A call to a tool of a capability the application unloaded, and nothing has loaded again, is refused when tool
+    # calls are processed, as `ToolManager` does, so it isn't a request for the application to carry out.
+    ctx = tool_manager.ctx
+    unloaded = (
+        context_code_unloaded_capability_ids(ctx).keys() - ctx.active_capability_ids if ctx is not None else set[str]()
+    )
 
     for tool_call in tool_calls:
         tool_def = tool_manager.get_tool_def(tool_call.tool_name)
-        if tool_def is not None:  # pragma: no branch
+        if tool_def is not None and tool_def.capability_id not in unloaded:
             if tool_def.kind == 'unapproved':
                 approvals.append(tool_call)
             elif tool_def.kind == 'external':
