@@ -13,6 +13,7 @@ from pydantic import TypeAdapter
 from pydantic_ai import Agent
 from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, UserPromptPart
 from pydantic_ai.models.test import TestModel
+from pydantic_ai_harness.compaction import DEFAULT_CONTEXT_WINDOW, estimate_context_tokens, resolve_context_window
 from pydantic_ai_harness.experimental.acp import InMemorySessionStore, PydanticAIACPAgent, StoredSession
 from tests.harness.experimental.acp._acp_clients import RecordingClient
 
@@ -96,8 +97,10 @@ async def test_load_session_restores_history_and_replays_transcript() -> None:
     await adapter.initialize(protocol_version=1)
     session = await adapter.new_session(cwd='/ws')
     await adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='hi')], session_id=session.session_id)
-    # `usage_update` is live-only, so the live client saw it but `session/load` does not replay it.
+    # `usage_update` is live-only and never persisted, so it is not part of the replayed transcript.
     shown = [update for update in first.updates if not isinstance(update, schema.UsageUpdate)]
+    live_usage = [update for update in first.updates if isinstance(update, schema.UsageUpdate)]
+    assert len(live_usage) == 1
 
     # Reopen the session on a fresh connection, as an editor would after a restart.
     reopened = RecordingClient()
@@ -106,16 +109,129 @@ async def test_load_session_restores_history_and_replays_transcript() -> None:
 
     # The whole conversation is replayed to the new client: the user's turn (which the live
     # client rendered itself, so it was never sent as an update) followed by what was shown.
+    # One freshly computed `usage_update` follows the replay, restoring the context gauge with
+    # the same reading the live turn ended with.
     assert reopened.updates == [
         schema.UserMessageChunk(
             session_update='user_message_chunk', content=schema.TextContentBlock(type='text', text='hi')
         ),
         *shown,
+        live_usage[0],
     ]
     # ...and the model history is restored so the next turn continues the conversation.
     stored = await store.load(session.session_id)
     assert stored is not None
     assert adapter._sessions[session.session_id].history == stored.messages  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_load_empty_session_sends_zero_usage_update() -> None:
+    store = InMemorySessionStore()
+    adapter = _adapter(store)
+    adapter.on_connect(RecordingClient())
+    await adapter.initialize(protocol_version=1)
+    session = await adapter.new_session(cwd='/ws')
+
+    reopened = RecordingClient()
+    adapter.on_connect(reopened)
+    await adapter.load_session(cwd='/ws', session_id=session.session_id)
+
+    assert reopened.updates == [schema.UsageUpdate(session_update='usage_update', used=0, size=DEFAULT_CONTEXT_WINDOW)]
+    # The restored reading is derived at load time, not written back into the stored transcript.
+    assert await store.load(session.session_id) == StoredSession(messages=[], updates=[])
+
+
+async def test_load_session_usage_uses_the_stored_model_through_the_resolver() -> None:
+    messages = [
+        ModelRequest(parts=[UserPromptPart(content='hi')]),
+        ModelResponse(parts=[TextPart(content='hello')]),
+    ]
+    store = InMemorySessionStore()
+    await store.save(
+        'session-1',
+        StoredSession(
+            messages=messages,
+            updates=[
+                schema.UserMessageChunk(
+                    session_update='user_message_chunk', content=schema.TextContentBlock(type='text', text='hi')
+                ),
+                schema.AgentMessageChunk(
+                    session_update='agent_message_chunk', content=schema.TextContentBlock(type='text', text='hello')
+                ),
+            ],
+            model='custom-model',
+        ),
+    )
+    adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(
+        Agent(TestModel()),
+        session_store=store,
+        models=['custom-model'],
+        model_resolver=lambda _model_id: 'openai:gpt-4o',
+    )
+    client = RecordingClient()
+    adapter.on_connect(client)
+    await adapter.initialize(protocol_version=1)
+
+    await adapter.load_session(cwd='/ws', session_id='session-1')
+
+    window = resolve_context_window('openai:gpt-4o')
+    assert window is not None
+    assert client.updates[-1] == schema.UsageUpdate(
+        session_update='usage_update',
+        used=estimate_context_tokens(messages),
+        size=window,
+    )
+
+
+async def test_load_session_without_a_model_sends_no_usage_update() -> None:
+    store = InMemorySessionStore()
+    await store.save(
+        'session-1',
+        StoredSession(
+            messages=[ModelRequest(parts=[UserPromptPart(content='hi')])],
+            updates=[
+                schema.UserMessageChunk(
+                    session_update='user_message_chunk', content=schema.TextContentBlock(type='text', text='hi')
+                )
+            ],
+        ),
+    )
+    adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(Agent(), session_store=store)
+    client = RecordingClient()
+    adapter.on_connect(client)
+    await adapter.initialize(protocol_version=1)
+
+    await adapter.load_session(cwd='/ws', session_id='session-1')
+
+    assert client.updates == [
+        schema.UserMessageChunk(
+            session_update='user_message_chunk', content=schema.TextContentBlock(type='text', text='hi')
+        )
+    ]
+
+
+class _UsageUpdateFailingClient(RecordingClient):
+    async def session_update(self, session_id: str, update: object, **kwargs: object) -> None:
+        if isinstance(update, schema.UsageUpdate):
+            raise RuntimeError('client rejected the usage update')
+        await super().session_update(session_id=session_id, update=update, **kwargs)
+
+
+async def test_load_session_usage_update_failure_does_not_fail_the_load() -> None:
+    store = InMemorySessionStore()
+    adapter = _adapter(store)
+    adapter.on_connect(RecordingClient())
+    await adapter.initialize(protocol_version=1)
+    session = await adapter.new_session(cwd='/ws')
+    await adapter.prompt(prompt=[schema.TextContentBlock(type='text', text='hi')], session_id=session.session_id)
+
+    reopened = _UsageUpdateFailingClient()
+    adapter.on_connect(reopened)
+    await adapter.load_session(cwd='/ws', session_id=session.session_id)
+
+    # The transcript still replayed; only the best-effort gauge update was dropped.
+    assert reopened.updates
+    assert not any(isinstance(update, schema.UsageUpdate) for update in reopened.updates)
+    assert session.session_id in adapter._sessions  # pyright: ignore[reportPrivateUsage]
 
 
 async def test_load_over_an_active_session_cancels_the_in_flight_turn() -> None:
