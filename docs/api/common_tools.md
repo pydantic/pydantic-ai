@@ -6,6 +6,8 @@
 
 ::: pydantic_ai.common_tools.image_generation
 
+::: pydantic_ai.common_tools.serpapi
+
 ::: pydantic_ai.common_tools.tavily
 
 ::: pydantic_ai.common_tools.web_fetch

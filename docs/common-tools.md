@@ -283,6 +283,32 @@ Here are some recent papers about transformer architectures from arxiv.org:
 """
 ```
 
+## SerpApi Search Tool
+
+The SerpApi search tool returns organic web results via the [SerpApi Search API](https://serpapi.com/search-api).
+
+### Usage
+
+No extra installation is required. [Get a SerpApi API key](https://serpapi.com/users/sign_up) and set the `SERPAPI_API_KEY`
+environment variable or pass `api_key` to [`serpapi_search_tool`][pydantic_ai.common_tools.serpapi.serpapi_search_tool].
+
+```py {title="serpapi_search.py" test="skip - requires a SerpApi API key"}
+from pydantic_ai import Agent
+from pydantic_ai.common_tools.serpapi import serpapi_search_tool
+
+agent = Agent(
+    '{{ openai:medium }}',
+    tools=[serpapi_search_tool()],
+    instructions='Search the web and cite links from the results.',
+)
+
+result = agent.run_sync('Where can I find the Pydantic AI documentation?')
+print(result.output)
+```
+
+The tool defaults to Google and returns up to five results. Use `engine` to select another SerpApi web search engine
+that returns organic results, or `max_results` to change the limit. The model supplies only the search query.
+
 ## Exa Search Tool
 
 !!! warning "Deprecated"
