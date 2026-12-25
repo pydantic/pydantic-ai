@@ -564,6 +564,27 @@ Helmcode's model IDs, such as `glm5.3-flash` and `deepseek-v4-flash`, have no `<
 
 Helmcode [does not stream `/v1/responses`](https://helmcode.com/docs/pydantic-ai) yet, so use `OpenAIChatModel`.
 
+### Imagera {#imagera}
+
+[Imagera](https://imagera.ai/llm-api) serves models from many vendors through an [OpenAI-compatible Chat Completions API](https://api.imagera.ai/docs/llm-api.md) at `https://api.imagera.ai/llm/v1`. Pass your [Imagera API key](https://platform.imagera.ai/keys) (`IMAGERA_API_KEY` in their documentation) as `api_key`:
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
+
+provider = OpenAICompatibleProvider(
+    'imagera',
+    base_url='https://api.imagera.ai/llm/v1',
+    api_key='your-imagera-api-key',
+)
+model = OpenAIChatModel('qwen/qwen3.8-flash', provider=provider)
+agent = Agent(model)
+...
+```
+
+Imagera names models `<vendor>/<model>`, so each model gets the profile of its family, as [Other endpoints](#other-endpoints) explains. A reply stops at 4,096 tokens unless you set [`max_tokens`][pydantic_ai.settings.ModelSettings.max_tokens], which can go up to 32,000. `GET https://api.imagera.ai/llm/v1/models` lists the current model IDs without an API key.
+
 ### Inference.net {#inference-net}
 
 [Inference.net](https://inference.net/) serves open-source and closed-source models through an [OpenAI-compatible Chat Completions API](https://inference.net/docs/api/quickstart/) at `https://api.inference.net/v1`, or at `https://us.api.inference.net/v1` to keep requests on US infrastructure for the models its catalog marks US. Pass your [Inference.net API key](https://inference.net/docs/api-keys/) (`INFERENCE_API_KEY` in their documentation) as `api_key`:
