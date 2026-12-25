@@ -7,15 +7,15 @@ import asyncio
 import io
 import sys
 import threading
-from collections.abc import AsyncGenerator, AsyncIterator, Callable, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
+from typing import ParamSpec
 
 import anyio
 import pytest
-from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
 from prompt_toolkit.application import create_app_session
 from prompt_toolkit.history import InMemoryHistory
 from prompt_toolkit.input.defaults import create_pipe_input
@@ -25,35 +25,31 @@ from rich.text import Text
 from termflow.tui import MenuResult
 
 from pydantic_ai import Agent
-from pydantic_ai.messages import BinaryContent, ModelMessage
+from pydantic_ai.messages import ModelMessage
 from pydantic_ai.models import Model
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
-from pydantic_ai.settings import ModelSettings
 from pydantic_ai.workspaces import LocalWorkspaceBackend
 from pydantic_ai_pax.cli.bang_lines import BangLine, BangLines
 from pydantic_ai_pax.cli.shell_passthrough import run_shell_command
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.plugins import Renderer
 from pydantic_ai_pax.runtime import session_runtime as session_runtime_module
 from pydantic_ai_pax.runtime.rewind import fork_points
-from pydantic_ai_pax.runtime.session import ConversationWorkspace, Session, ShellLineWorkspace
+from pydantic_ai_pax.runtime.session import ConversationWorkspace, ShellLineWorkspace
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, TurnEnd, create_shell
-from pydantic_ai_pax.runtime.tasks import Tasks
 from pydantic_ai_pax.ui.menus.field_menu import TERMINAL
 from pydantic_ai_pax.ui.menus.fork import fork_conversation
 from pydantic_ai_pax.ui.menus.session_browser import SessionBrowser
 from pydantic_ai_pax.ui.prompt.interrupts import Interrupts
 from pydantic_ai_pax.ui.prompt.live_prompt import LivePrompt
-from pydantic_ai_pax.ui.prompt.screen import Screen
-from pydantic_ai_pax.ui.rendering.spinners import Spinner
-from pydantic_ai_pax.ui.rendering.status import Status
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.menu_script import pick
 
 pytestmark = pytest.mark.skipif(sys.platform == 'win32', reason='uses POSIX shell syntax')
+
+_RunPromptParams = ParamSpec('_RunPromptParams')
 
 
 @asynccontextmanager
@@ -409,6 +405,19 @@ async def stored(runtime: SessionRuntime[None, str], conversation_id: str) -> st
     return str((await runtime.sessions.store.get(conversation_id=conversation_id)).messages)
 
 
+def _ended_after(
+    method: Callable[_RunPromptParams, Awaitable[TurnEnd]], ended: anyio.Event
+) -> Callable[_RunPromptParams, Awaitable[TurnEnd]]:
+    """`method` with `ended` set once it returns."""
+
+    async def wrapped(*args: _RunPromptParams.args, **kwargs: _RunPromptParams.kwargs) -> TurnEnd:
+        result = await method(*args, **kwargs)
+        ended.set()
+        return result
+
+    return wrapped
+
+
 async def test_a_line_held_when_the_turn_ends_under_the_resume_browser_is_saved_before_switching(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -423,61 +432,13 @@ async def test_a_line_held_when_the_turn_ends_under_the_resume_browser_is_saved_
             await answer.wait()
         yield 'done'
 
-    real_run_prompt = session_runtime_module._run_prompt  # pyright: ignore[reportPrivateUsage]
-
-    async def run_prompt_ended(
-        session: Session[None, str],
-        text: str | None,
-        *,
-        model: str | None = None,
-        model_settings: ModelSettings | None = None,
-        console: Console,
-        settings: Settings,
-        status: Status,
-        renderers: Sequence[Renderer],
-        screen: Screen,
-        spinner: Callable[[], Spinner],
-        steering: tuple[MemoryObjectSendStream[str], MemoryObjectReceiveStream[str]],
-        run_ended: Callable[[], None],
-        run_started: Callable[[], None],
-        images: Sequence[BinaryContent] = (),
-        extra_prompts: Sequence[tuple[str, Sequence[BinaryContent]]] = (),
-        tasks: Tasks | None = None,
-        background_tools: Tasks,
-        turn_text: str | None = None,
-    ) -> TurnEnd:
-        result = await real_run_prompt(
-            session,
-            text,
-            model=model,
-            model_settings=model_settings,
-            console=console,
-            settings=settings,
-            status=status,
-            renderers=renderers,
-            screen=screen,
-            spinner=spinner,
-            steering=steering,
-            run_ended=run_ended,
-            run_started=run_started,
-            images=images,
-            extra_prompts=extra_prompts,
-            tasks=tasks,
-            background_tools=background_tools,
-            turn_text=turn_text,
-        )
-        turn_ended.set()
-        return result
-
-    monkeypatch.setattr(session_runtime_module, '_run_prompt', run_prompt_ended)
-
     async with live_shell(tmp_path, model=FunctionModel(stream_function=reply)) as (runtime, live):
         await runtime._dispatch_input('other conversation')  # pyright: ignore[reportPrivateUsage]
         other = runtime.session.conversation_id
         await runtime._dispatch_input('/new')  # pyright: ignore[reportPrivateUsage]
         left = runtime.session.conversation_id
-        # The dispatches above ran through `_run_prompt` too; only the wait turn's return counts.
-        turn_ended = anyio.Event()
+        real_run_prompt = session_runtime_module._run_prompt  # pyright: ignore[reportPrivateUsage]
+        monkeypatch.setattr(session_runtime_module, '_run_prompt', _ended_after(real_run_prompt, turn_ended))
         menu = HeldMenu()
 
         def browse(browser: SessionBrowser) -> str:
