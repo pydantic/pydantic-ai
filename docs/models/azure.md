@@ -85,7 +85,7 @@ Pydantic AI detects a model's capabilities from the deployment name, the way it 
 
 If your deployment serves a different model, pass that model's profile to the model with `profile=`. [`AzureProvider.model_profile`][pydantic_ai.providers.azure.AzureProvider.model_profile] gives you the profile Pydantic AI would use if the deployment were named after the model it serves, so requests keep your deployment name while capabilities are detected from the model:
 
-```python {gateway_toggle="skip"}
+```python {gateway_toggle="skip" run_agent="agent"}
 from pydantic_ai import Agent
 from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.providers.azure import AzureProvider
