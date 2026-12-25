@@ -199,12 +199,18 @@ async def test_a_line_typed_during_a_turn_runs_at_once_and_is_saved_after_it(
         await answer.wait()
         yield 'done'
 
+    turn_ended = anyio.Event()
+
+    async def turn() -> None:
+        await runtime._dispatch_input('hello')  # pyright: ignore[reportPrivateUsage]
+        turn_ended.set()
+
     async with (
         live_shell(tmp_path, model=FunctionModel(stream_function=reply)) as (runtime, live),
         anyio.create_task_group() as group,
     ):
         assert not runtime.run_now('!echo before-turn')
-        group.start_soon(runtime._dispatch_input, 'hello')  # pyright: ignore[reportPrivateUsage]
+        group.start_soon(turn)
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             while not runtime.session.running:
                 await anyio.wait_all_tasks_blocked()
@@ -229,8 +235,8 @@ async def test_a_line_typed_during_a_turn_runs_at_once_and_is_saved_after_it(
         assert 'mid-turn-output' in shown_text
         answer.set()
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-            while runtime.session.running:
-                await anyio.wait_all_tasks_blocked()
+            # Not `session.running`, which clears before the turn saves the held line.
+            await turn_ended.wait()
         # The turn saved the held line as it ended.
         assert 'mid-turn-output' in str(runtime.session.messages)
 
