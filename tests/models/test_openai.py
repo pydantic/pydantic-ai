@@ -6793,6 +6793,34 @@ def test_openai_send_back_thinking_field_requires_thinking_field():
         )
 
 
+def test_openai_field_send_back_without_a_field_falls_back_to_thinking_tags():
+    """`'field'` send-back without a field name carries the thinking as tagged text instead of dropping it.
+
+    Unit test: `'field'` without a field name is rejected at construction, so the fallback is only
+    reachable through a profile that resolves differently afterwards, which a recorded request can't show.
+    """
+    m = OpenAIChatModel(
+        'foobar',
+        provider=OpenAIProvider(api_key='dummy'),
+        profile=OpenAIModelProfile(openai_chat_send_back_thinking_parts='tags'),
+    )
+    # Seed the cached property with the profile the mapping must survive: the constructor only
+    # validated the profile it resolved at that point.
+    m.__dict__['profile'] = OpenAIModelProfile(openai_chat_send_back_thinking_parts='field')
+    assert m._map_model_response(  # type: ignore[reportPrivateUsage]
+        ModelResponse(parts=[ThinkingPart(content='reasoning'), TextPart(content='response')])
+    ) == snapshot(
+        {
+            'role': 'assistant',
+            'content': """<think>
+reasoning
+</think>
+
+response""",
+        }
+    )
+
+
 async def test_openai_custom_reasoning_field_sending_back_in_custom_field(allow_model_requests: None):
     c = completion_message(
         ChatCompletionMessage.model_construct(content='response', reasoning_content='reasoning', role='assistant')

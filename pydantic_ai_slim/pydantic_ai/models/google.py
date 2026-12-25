@@ -23,6 +23,7 @@ from .._http import (
     LegacyTransportError as _LegacyTransportError,
 )
 from .._run_context import RunContext
+from .._thinking_part import render_replayed_thinking
 from ..computer_use import COMPUTER_KIND, ComputerCallPart
 from ..exceptions import (
     ModelAPIError,
@@ -1627,6 +1628,7 @@ class GoogleModel(Model[Client]):
                     maybe_content = _content_model_response(
                         m,
                         self.accepts_stateless_artifacts,
+                        profile=self.profile,
                         supports_tool_combination=supports_tool_combination,
                         gemini_calls_by_id=replayed,
                     )
@@ -2344,6 +2346,7 @@ def _content_model_response(
     m: ModelResponse,
     accepts: _StatelessArtifactPredicate,
     *,
+    profile: ModelProfile | None = None,
     supports_tool_combination: bool = False,
     gemini_calls_by_id: Mapping[str, _google_computer.GeminiFunctionCall] | None = None,
 ) -> ContentDict | None:
@@ -2379,10 +2382,21 @@ def _content_model_response(
             case TextPart():
                 part = _attach_signature({'text': item.content}, item_signature)
             case ThinkingPart():
-                if item.signature and accepts(m, item):
+                replay_signature = bool(item.signature) and accepts(m, item)
+                if replay_signature:
                     # The signature attaches to the _next_ part, not the thinking part itself.
                     pending_thinking_signature = item.signature
-                part = _thinking_part_dict(item, item_signature)
+                if replay_signature or item_signature is not None or response_accepted or accepts(m, item):
+                    part = _thinking_part_dict(item, item_signature)
+                elif item.content:
+                    # Thinking from another provider has no signature Gemini verifies, so it doesn't ride the
+                    # thought channel: it goes out as tagged text, as `GoogleInteractionsModel` sends unsigned
+                    # thinking. It stays in the model turn even when `mimics_assistant_message_formatting`
+                    # asks for a user turn, which this mapping doesn't build.
+                    text, _ = render_replayed_thinking(item.content, profile or ModelProfile())
+                    part = {'text': text}
+                else:
+                    part = None
             case NativeToolCallPart() | NativeToolReturnPart():
                 part = _native_part_dict(
                     item, m, accepts, item_signature, supports_tool_combination=supports_tool_combination

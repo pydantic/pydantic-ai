@@ -322,7 +322,8 @@ class OpenAIModelProfile(ModelProfile, total=False):
     reject those turns without it.
     * `'tags'`: The thinking content is included in the main `content` field, enclosed within thinking tags as
     specified in `thinking_tags` profile option.
-    * `'field'`: The thinking content is included in a separate field specified by `openai_chat_thinking_field`.
+    * `'field'`: The thinking content is included in a separate field specified by `openai_chat_thinking_field`,
+    falling back to the `'tags'` behavior if no field is set.
     * `False`: No thinking content is sent in the request.
 
     Thinking sent as text in `'auto'` or `'tags'` mode goes in a user message ahead of the assistant message

@@ -1275,8 +1275,13 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
                 self._map_response_thinking_as_text(item)
             elif include_method == 'field':
                 field = profile.get('openai_chat_thinking_field', None)
-                if field:  # pragma: no branch
+                if field:
                     self.thinkings.setdefault(field, []).append(item.content)
+                else:
+                    # `'field'` without a field name is rejected at construction; a `profile` override that
+                    # resolves differently later can still land here, so the thinking goes out as tagged text
+                    # rather than dropped, like `'auto'` does when it learns no field.
+                    self._map_response_thinking_as_text(item)
 
         def accepts_stateless_artifacts(self, item: ModelResponsePart) -> bool:
             """Whether the model sends back the stateless signed or encrypted data `item` carries.

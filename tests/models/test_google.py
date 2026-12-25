@@ -160,6 +160,7 @@ with try_import() as imports_successful:
         _metadata_as_usage,  # pyright: ignore[reportPrivateUsage]
     )
     from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings
+    from pydantic_ai.profiles import DEFAULT_THINKING_TAGS
     from pydantic_ai.profiles.google import GoogleModelProfile
     from pydantic_ai.providers.gateway import gateway_provider
     from pydantic_ai.providers.google import GoogleProvider
@@ -6430,6 +6431,36 @@ def test_google_thought_signature_on_thinking_part():
     )
     assert response_with_different_provider == snapshot(
         {'role': 'model', 'parts': [{'thought_signature': b'signature', 'text': 'text'}]}
+    )
+
+
+def test_google_thinking_from_another_provider_sent_as_carried_text():
+    """Thinking from another provider can't ride the thought channel, so it goes out as tagged text.
+
+    Unit test: pins the request body directly, which the recorded crossover interactions don't assert.
+    """
+    model = _gemini_api_model()
+    start_tag, end_tag = model.profile.get('thinking_tags', DEFAULT_THINKING_TAGS)
+    carried = _content_model_response(
+        ModelResponse(
+            parts=[ThinkingPart(content='another model reasoned here'), TextPart(content='answer')],
+            provider_name='openai',
+        ),
+        model.accepts_stateless_artifacts,
+        profile=model.profile,
+    )
+    assert carried == {
+        'role': 'model',
+        'parts': [{'text': f'{start_tag}\nanother model reasoned here\n{end_tag}'}, {'text': 'answer'}],
+    }
+    # Empty thinking from another provider sends nothing, as a thought part wouldn't either.
+    assert (
+        _content_model_response(
+            ModelResponse(parts=[ThinkingPart(content='', provider_name='openai')], provider_name='openai'),
+            model.accepts_stateless_artifacts,
+            profile=model.profile,
+        )
+        is None
     )
 
 
