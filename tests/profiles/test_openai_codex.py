@@ -35,6 +35,7 @@ def test_codex_wire_dialect_flags():
     assert profile.get('supported_cache_retentions') == ()
     assert profile.get('openai_responses_supports_prompt_cache_diagnostics') is False
     assert profile.get('openai_responses_supports_max_reasoning_effort') is False
+    assert profile.get('openai_hosted_tool_search_replay_key') == 'queries'
     assert profile.get('openai_unsupported_model_settings') == (
         'max_tokens',
         'temperature',
@@ -58,6 +59,7 @@ def test_codex_profile_extends_the_standard_openai_profile():
         'supported_cache_retentions',
         'openai_responses_supports_prompt_cache_diagnostics',
         'openai_responses_supports_max_reasoning_effort',
+        'openai_hosted_tool_search_replay_key',
     }
     assert {k: v for k, v in codex.items() if k not in overridden} == {
         k: v for k, v in base.items() if k not in overridden
@@ -81,6 +83,7 @@ def test_codex_provider_layers_wire_dialect_over_first_party_profile():
         'supported_cache_retentions',
         'openai_responses_supports_prompt_cache_diagnostics',
         'openai_responses_supports_max_reasoning_effort',
+        'openai_hosted_tool_search_replay_key',
         'supported_native_tools',
     }
 

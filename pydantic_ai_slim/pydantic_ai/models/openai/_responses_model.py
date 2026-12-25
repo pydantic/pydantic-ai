@@ -793,9 +793,9 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
 
         Azure clients and the gateway lose the Batch API and Responses WebSockets, and the gateway loses on-demand
         compaction. Azure clients lose the text form of a cut-off reasoning item and the background-item expiry
-        replay. Azure clients and every provider class except `OpenAIProvider` and `BedrockMantleProvider` lose
-        the native `ComputerTool`. The check is on the
-        provider class, so the gateway's OpenAI route and `OpenAIProvider(base_url=...)` keep the tool.
+        replay. Azure clients also replay a hosted tool search under `queries`. Azure clients and every provider
+        class except `OpenAIProvider` and `BedrockMantleProvider` lose the native `ComputerTool`. The check is on
+        the provider class, so the gateway's OpenAI route and `OpenAIProvider(base_url=...)` keep the tool.
 
         `deprecation` is dropped for an Azure OpenAI client, as Azure retires models on its own schedule.
 
@@ -824,8 +824,15 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             # while HTTP succeeds (live, 2026-10-22).
             profile = merge_profile(profile, OpenAIModelProfile(openai_responses_supports_websocket=False))
         if is_azure_client:
-            # Whether Azure rejects an unfinished reasoning item is unverified.
-            profile = merge_profile(profile, OpenAIModelProfile(openai_responses_rejects_cut_off_reasoning=False))
+            # Whether Azure rejects an unfinished reasoning item, or takes a hosted tool search back under `paths`,
+            # is unverified.
+            profile = merge_profile(
+                profile,
+                OpenAIModelProfile(
+                    openai_responses_rejects_cut_off_reasoning=False,
+                    openai_hosted_tool_search_replay_key='queries',
+                ),
+            )
             # Background retention is unverified on Azure.
             profile = merge_profile(profile, OpenAIModelProfile(openai_responses_background_items_expire=False))
         if is_azure_client or not isinstance(self._provider, OpenAIProvider | BedrockMantleProvider):
@@ -3689,19 +3696,11 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         # Hosted tool-search items and web search results carry their state inline, so they replay to any
         # provider that accepts this one's stateless data; their IDs stay with the same provider.
         replays_inline_state = from_same_provider or self.accepts_stateless_artifacts(response_context.message, item)
-        if replays_inline_state and item.tool_name == ToolSearchTool.kind and item.tool_call_id:
-            call_id, status, _ = tool_search_replay_details(item)
-            tool_search_call = responses.response_input_item_param.ToolSearchCall(
-                call_id=call_id,
-                arguments=item.args_as_dict() or {},
-                type='tool_search_call',
-                execution='server',
-                status=status,
-            )
-            if should_send_item_id and item.id:
-                tool_search_call['id'] = item.id
-            context.openai_messages.append(tool_search_call)
-        elif results := self._web_search_results_sent_back(
+        if self._map_hosted_tool_search_replay(
+            item, context, replays_inline_state=replays_inline_state, should_send_item_id=should_send_item_id
+        ):
+            return
+        if results := self._web_search_results_sent_back(
             item, response_context.message, from_same_provider=from_same_provider
         ):
             # Recorded results win over every other replay form, expired or not: they go back
@@ -3729,6 +3728,34 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             self._map_code_execution_as_function_call(item, code, response_context, context)
         elif should_send_item_id:
             self._map_stateful_native_tool_call(item, response_context, context)
+
+    def _map_hosted_tool_search_replay(
+        self,
+        item: NativeToolCallPart,
+        context: _ResponsesMapMessagesContext,
+        *,
+        replays_inline_state: bool,
+        should_send_item_id: bool,
+    ) -> bool:
+        """Replay a server-executed hosted tool search inline, when this provider accepts its stateless data."""
+        if not (replays_inline_state and item.tool_name == ToolSearchTool.kind and item.tool_call_id):
+            return False
+        call_id, status, _ = tool_search_replay_details(item)
+        # Stored history keeps the searched names as `queries`; the profile names the key this API
+        # takes them back under.
+        replay_key = self.profile.get('openai_hosted_tool_search_replay_key', 'queries')
+        search_args = {replay_key if k == 'queries' else k: v for k, v in (item.args_as_dict() or {}).items()}
+        tool_search_call = responses.response_input_item_param.ToolSearchCall(
+            call_id=call_id,
+            arguments=search_args,
+            type='tool_search_call',
+            execution='server',
+            status=status,
+        )
+        if should_send_item_id and item.id:
+            tool_search_call['id'] = item.id
+        context.openai_messages.append(tool_search_call)
+        return True
 
     def _map_web_search_with_results(
         self,

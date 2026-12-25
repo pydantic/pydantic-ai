@@ -1,96 +1,164 @@
+version: 1
 interactions:
 - request:
+    method: POST
+    uri: https://api.openai.com/v1/responses
     headers:
       accept:
       - application/json
       accept-encoding:
-      - gzip, deflate, br
+      - gzip, deflate, br, zstd
       connection:
       - keep-alive
       content-length:
-      - '546'
+      - "546"
       content-type:
       - application/json
       host:
       - api.openai.com
-    method: POST
-    parsed_body:
-      include:
-      - reasoning.encrypted_content
-      input:
-      - content: Use hosted tool search to load get_exchange_rate. Do not call it yet. Reply only with "loaded".
-        role: user
-      model: gpt-5.4
-      stream: false
-      tool_choice: auto
-      tools:
-      - type: tool_search
-      - defer_loading: true
-        description: Look up an exchange rate.
-        name: get_exchange_rate
-        parameters:
-          additionalProperties: false
-          properties:
-            pair:
-              type: string
-          required:
-          - pair
-          type: object
-        strict: true
-        type: function
-    uri: https://api.openai.com/v1/responses
+    body:
+      type: json
+      content:
+        model: gpt-5.4
+        stream: false
+        include:
+        - reasoning.encrypted_content
+        input:
+        - role: user
+          content: >-
+            Use hosted tool search to load get_exchange_rate. Do not call it yet. Reply
+            only with "loaded".
+        reasoning:
+          context: all_turns
+        tool_choice: auto
+        tools:
+        - type: tool_search
+        - name: get_exchange_rate
+          parameters:
+            additionalProperties: false
+            properties:
+              pair:
+                type: string
+            required:
+            - pair
+            type: object
+          type: function
+          description: Look up an exchange rate.
+          strict: true
+          defer_loading: true
   response:
+    status: 200
     headers:
       access-control-expose-headers:
-      - X-Request-ID
+      - X-Request-ID, Server-Timing-Total, X-OpenAI-Inference-Capacity-Reason
       - CF-Ray
       - CF-Ray
       alt-svc:
       - h3=":443"; ma=86400
-      connection:
-      - keep-alive
-      content-length:
-      - '2647'
       content-type:
       - application/json
       openai-processing-ms:
-      - '1381'
+      - "1426"
       openai-version:
-      - '2020-10-01'
+      - 2020-10-01
       strict-transport-security:
       - max-age=31536000; includeSubDomains; preload
       transfer-encoding:
       - chunked
-    parsed_body:
-      background: false
-      billing:
-        payer: developer
-      completed_at: 1784608874
-      created_at: 1784608872
-      error: null
-      frequency_penalty: 0.0
-      id: resp_0638f0bdb2b29dee006a5ef868cbd4819aac88ca9f87f53636
-      incomplete_details: null
-      instructions: null
-      max_output_tokens: null
-      max_tool_calls: null
-      metadata: {}
-      model: gpt-5.4-2026-03-05
-      moderation: null
-      object: response
-      output:
-      - arguments:
-          paths:
-          - get_exchange_rate
-        call_id: null
-        execution: server
-        id: tsc_0638f0bdb2b29dee006a5ef8695c90819ab439a5999c0a4214
+    body:
+      type: json
+      content:
+        access_programs: null
+        background: false
+        billing:
+          payer: developer
+        completed_at: 1797884367
+        created_at: 1797884366
+        error: null
+        frequency_penalty: 0.0
+        id: resp_05fbf27d7517878b006b2989cea47887d2b153cd3858293fa4
+        image:
+          context_compression: disabled
+        incomplete_details: null
+        input_transformations: []
+        instructions: null
+        max_output_tokens: null
+        max_tool_calls: null
+        model: gpt-5.4-2026-03-05
+        moderation: null
+        object: response
+        output:
+        - arguments:
+            paths:
+            - get_exchange_rate
+          call_id: null
+          execution: server
+          id: tsc_05fbf27d7517878b006b2989cf268c87d2924d9f9eaebffb36
+          status: completed
+          type: tool_search_call
+        - call_id: null
+          execution: server
+          id: tso_05fbf27d7517878b006b2989cf6b2c87d2b91e8a8a8721c5c3
+          status: completed
+          tools:
+          - defer_loading: true
+            description: Look up an exchange rate.
+            name: get_exchange_rate
+            output_schema: null
+            parameters:
+              additionalProperties: false
+              properties:
+                pair:
+                  type: string
+              required:
+              - pair
+              type: object
+            strict: true
+            type: function
+          type: tool_search_output
+        - content:
+          - annotations: []
+            logprobs: []
+            text: loaded
+            type: output_text
+          id: msg_05fbf27d7517878b006b2989cfd0f487d2a4058e3c3f09cf00
+          phase: final_answer
+          role: assistant
+          status: completed
+          type: message
+        parallel_tool_calls: true
+        presence_penalty: 0.0
+        previous_response_id: null
+        prompt_cache_key: null
+        prompt_cache_retention: 24h
+        reasoning:
+          context: all_turns
+          effort: none
+          mode: standard
+          summary: null
+        safety_identifier: null
+        service_tier: default
         status: completed
-        type: tool_search_call
-      - call_id: null
-        execution: server
-        id: tso_0638f0bdb2b29dee006a5ef8697e98819a84d00c05e9b6c650
-        status: completed
+        store: true
+        temperature: 1.0
+        text:
+          format:
+            type: text
+          verbosity: medium
+        tool_choice: auto
+        tool_usage:
+          image_gen:
+            input_tokens: 0
+            input_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            output_tokens: 0
+            output_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            total_tokens: 0
+          web_search:
+            num_requests: 0
         tools:
         - defer_loading: true
           description: Look up an exchange rate.
@@ -106,119 +174,91 @@ interactions:
             type: object
           strict: true
           type: function
-        type: tool_search_output
-      - content:
-        - annotations: []
-          logprobs: []
-          text: loaded
-          type: output_text
-        id: msg_0638f0bdb2b29dee006a5ef869cb90819a82b693dbd1723446
-        phase: final_answer
-        role: assistant
-        status: completed
-        type: message
-      parallel_tool_calls: true
-      presence_penalty: 0.0
-      previous_response_id: null
-      prompt_cache_key: null
-      prompt_cache_retention: 24h
-      reasoning:
-        context: current_turn
-        effort: none
-        mode: standard
-        summary: null
-      safety_identifier: null
-      service_tier: default
-      status: completed
-      store: true
-      temperature: 1.0
-      text:
-        format:
-          type: text
-        verbosity: medium
-      tool_choice: auto
-      tool_usage:
-        image_gen:
-          input_tokens: 0
+        - description: null
+          parameters: null
+          type: tool_search
+        top_logprobs: 0
+        top_p: 0.98
+        truncation: disabled
+        usage:
+          input_tokens: 570
           input_tokens_details:
-            image_tokens: 0
-            text_tokens: 0
-          output_tokens: 0
+            cache_write_tokens: 0
+            cache_write_tokens_details:
+              ttl_12h_tokens: 0
+              ttl_30m_tokens: 0
+            cached_tokens: 0
+          output_tokens: 26
           output_tokens_details:
-            image_tokens: 0
-            text_tokens: 0
-          total_tokens: 0
-        web_search:
-          num_requests: 0
-      tools:
-      - defer_loading: true
-        description: Look up an exchange rate.
-        name: get_exchange_rate
-        output_schema: null
-        parameters:
-          additionalProperties: false
-          properties:
-            pair:
-              type: string
-          required:
-          - pair
-          type: object
-        strict: true
-        type: function
-      - description: null
-        parameters: null
-        type: tool_search
-      top_logprobs: 0
-      top_p: 0.98
-      truncation: disabled
-      usage:
-        input_tokens: 570
-        input_tokens_details:
-          cache_write_tokens: 0
-          cached_tokens: 0
-        output_tokens: 26
-        output_tokens_details:
-          reasoning_tokens: 21
-        total_tokens: 596
-      user: null
-    status:
-      code: 200
-      message: OK
+            reasoning_tokens: 21
+          total_tokens: 596
+        user: null
+        metadata: {}
+  recorded_at: 2026-12-21T20:19:28.113413+00:00
 - request:
+    method: POST
+    uri: https://api.openai.com/v1/responses
     headers:
       accept:
       - application/json
       accept-encoding:
-      - gzip, deflate, br
+      - gzip, deflate, br, zstd
       connection:
       - keep-alive
       content-length:
-      - '1227'
+      - "1174"
       content-type:
       - application/json
       host:
       - api.openai.com
-    method: POST
-    parsed_body:
-      include:
-      - reasoning.encrypted_content
-      input:
-      - content: Use hosted tool search to load get_exchange_rate. Do not call it yet. Reply only with "loaded".
-        role: user
-      - arguments:
-          queries:
-          - get_exchange_rate
-        call_id: null
-        execution: server
-        status: completed
-        type: tool_search_call
-      - call_id: null
-        execution: server
-        status: completed
+    body:
+      type: json
+      content:
+        model: gpt-5.4
+        stream: false
+        include:
+        - reasoning.encrypted_content
+        input:
+        - role: user
+          content: >-
+            Use hosted tool search to load get_exchange_rate. Do not call it yet. Reply
+            only with "loaded".
+        - call_id: null
+          arguments:
+            paths:
+            - get_exchange_rate
+          type: tool_search_call
+          execution: server
+          status: completed
+        - type: tool_search_output
+          execution: server
+          tools:
+          - name: get_exchange_rate
+            parameters:
+              additionalProperties: false
+              properties:
+                pair:
+                  type: string
+              required:
+              - pair
+              type: object
+            type: function
+            description: Look up an exchange rate.
+            strict: true
+            defer_loading: true
+          call_id: null
+          status: completed
+        - role: assistant
+          content: loaded
+          phase: final_answer
+        - role: user
+          content: Call get_exchange_rate with pair="USD/EUR". Do not search again.
+        reasoning:
+          context: all_turns
+        tool_choice: auto
         tools:
-        - defer_loading: true
-          description: Look up an exchange rate.
-          name: get_exchange_rate
+        - type: tool_search
+        - name: get_exchange_rate
           parameters:
             additionalProperties: false
             properties:
@@ -227,185 +267,203 @@ interactions:
             required:
             - pair
             type: object
-          strict: true
           type: function
-        type: tool_search_output
-      - content: loaded
-        phase: final_answer
-        role: assistant
-      - content: Call get_exchange_rate with pair="USD/EUR". Do not search again.
-        role: user
-      model: gpt-5.4
-      stream: false
-      tool_choice: auto
-      tools:
-      - type: tool_search
-      - defer_loading: true
-        description: Look up an exchange rate.
-        name: get_exchange_rate
-        parameters:
-          additionalProperties: false
-          properties:
-            pair:
-              type: string
-          required:
-          - pair
-          type: object
-        strict: true
-        type: function
-    uri: https://api.openai.com/v1/responses
+          description: Look up an exchange rate.
+          strict: true
+          defer_loading: true
   response:
+    status: 200
     headers:
       access-control-expose-headers:
-      - X-Request-ID
+      - X-Request-ID, Server-Timing-Total, X-OpenAI-Inference-Capacity-Reason
       - CF-Ray
       - CF-Ray
       alt-svc:
       - h3=":443"; ma=86400
-      connection:
-      - keep-alive
-      content-length:
-      - '2082'
       content-type:
       - application/json
       openai-processing-ms:
-      - '1476'
+      - "792"
       openai-version:
-      - '2020-10-01'
+      - 2020-10-01
       strict-transport-security:
       - max-age=31536000; includeSubDomains; preload
       transfer-encoding:
       - chunked
-    parsed_body:
-      background: false
-      billing:
-        payer: developer
-      completed_at: 1784608875
-      created_at: 1784608874
-      error: null
-      frequency_penalty: 0.0
-      id: resp_0ec1d76061a7f8a5006a5ef86aadf0819bb4e38d8a6aa79e75
-      incomplete_details: null
-      instructions: null
-      max_output_tokens: null
-      max_tool_calls: null
-      metadata: {}
-      model: gpt-5.4-2026-03-05
-      moderation: null
-      object: response
-      output:
-      - arguments: '{"pair":"USD/EUR"}'
-        call_id: call_L0QXbnYLas6bnb1Ccv58TIsW
-        id: fc_0ec1d76061a7f8a5006a5ef86bd214819b833dd89b6e7bae9f
-        name: get_exchange_rate
-        namespace: get_exchange_rate
+    body:
+      type: json
+      content:
+        access_programs: null
+        background: false
+        billing:
+          payer: developer
+        completed_at: 1797884368
+        created_at: 1797884368
+        error: null
+        frequency_penalty: 0.0
+        id: resp_0738799e2f4d1230006b2989d0371c87d2bb8349b3aa61ff50
+        image:
+          context_compression: disabled
+        incomplete_details: null
+        input_transformations: []
+        instructions: null
+        max_output_tokens: null
+        max_tool_calls: null
+        model: gpt-5.4-2026-03-05
+        moderation: null
+        object: response
+        output:
+        - arguments: "{\"pair\":\"USD/EUR\"}"
+          call_id: call_479da3bc383f4ddebc3a7bd18ec51b90
+          id: fc_0738799e2f4d1230006b2989d0b57487d292decb375d2f8a8a
+          name: get_exchange_rate
+          namespace: get_exchange_rate
+          status: completed
+          type: function_call
+        parallel_tool_calls: true
+        presence_penalty: 0.0
+        previous_response_id: null
+        prompt_cache_key: null
+        prompt_cache_retention: 24h
+        reasoning:
+          context: all_turns
+          effort: none
+          mode: standard
+          summary: null
+        safety_identifier: null
+        service_tier: default
         status: completed
-        type: function_call
-      parallel_tool_calls: true
-      presence_penalty: 0.0
-      previous_response_id: null
-      prompt_cache_key: null
-      prompt_cache_retention: 24h
-      reasoning:
-        context: current_turn
-        effort: none
-        mode: standard
-        summary: null
-      safety_identifier: null
-      service_tier: default
-      status: completed
-      store: true
-      temperature: 1.0
-      text:
-        format:
-          type: text
-        verbosity: medium
-      tool_choice: auto
-      tool_usage:
-        image_gen:
-          input_tokens: 0
-          input_tokens_details:
-            image_tokens: 0
-            text_tokens: 0
-          output_tokens: 0
-          output_tokens_details:
-            image_tokens: 0
-            text_tokens: 0
-          total_tokens: 0
-        web_search:
-          num_requests: 0
-      tools:
-      - description: null
-        parameters: null
-        type: tool_search
-      - description: Look up an exchange rate.
-        name: get_exchange_rate
+        store: true
+        temperature: 1.0
+        text:
+          format:
+            type: text
+          verbosity: medium
+        tool_choice: auto
+        tool_usage:
+          image_gen:
+            input_tokens: 0
+            input_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            output_tokens: 0
+            output_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            total_tokens: 0
+          web_search:
+            num_requests: 0
         tools:
+        - description: null
+          parameters: null
+          type: tool_search
         - description: Look up an exchange rate.
           name: get_exchange_rate
-          output_schema: null
-          parameters:
-            additionalProperties: false
-            properties:
-              pair:
-                type: string
-            required:
-            - pair
-            type: object
-          strict: true
-          type: function
-        type: namespace
-      top_logprobs: 0
-      top_p: 0.98
-      truncation: disabled
-      usage:
-        input_tokens: 220
-        input_tokens_details:
-          cache_write_tokens: 0
-          cached_tokens: 0
-        output_tokens: 22
-        output_tokens_details:
-          reasoning_tokens: 0
-        total_tokens: 242
-      user: null
-    status:
-      code: 200
-      message: OK
+          tools:
+          - description: Look up an exchange rate.
+            name: get_exchange_rate
+            output_schema: null
+            parameters:
+              additionalProperties: false
+              properties:
+                pair:
+                  type: string
+              required:
+              - pair
+              type: object
+            strict: true
+            type: function
+          type: namespace
+        top_logprobs: 0
+        top_p: 0.98
+        truncation: disabled
+        usage:
+          input_tokens: 597
+          input_tokens_details:
+            cache_write_tokens: 0
+            cache_write_tokens_details:
+              ttl_12h_tokens: 0
+              ttl_30m_tokens: 0
+            cached_tokens: 0
+          output_tokens: 22
+          output_tokens_details:
+            reasoning_tokens: 0
+          total_tokens: 619
+        user: null
+        metadata: {}
+  recorded_at: 2026-12-21T20:19:29.057518+00:00
 - request:
+    method: POST
+    uri: https://api.openai.com/v1/responses
     headers:
       accept:
       - application/json
       accept-encoding:
-      - gzip, deflate, br
+      - gzip, deflate, br, zstd
       connection:
       - keep-alive
       content-length:
-      - '1505'
+      - "1452"
       content-type:
       - application/json
       host:
       - api.openai.com
-    method: POST
-    parsed_body:
-      include:
-      - reasoning.encrypted_content
-      input:
-      - content: Use hosted tool search to load get_exchange_rate. Do not call it yet. Reply only with "loaded".
-        role: user
-      - arguments:
-          queries:
-          - get_exchange_rate
-        call_id: null
-        execution: server
-        status: completed
-        type: tool_search_call
-      - call_id: null
-        execution: server
-        status: completed
+    body:
+      type: json
+      content:
+        model: gpt-5.4
+        stream: false
+        include:
+        - reasoning.encrypted_content
+        input:
+        - role: user
+          content: >-
+            Use hosted tool search to load get_exchange_rate. Do not call it yet. Reply
+            only with "loaded".
+        - call_id: null
+          arguments:
+            paths:
+            - get_exchange_rate
+          type: tool_search_call
+          execution: server
+          status: completed
+        - type: tool_search_output
+          execution: server
+          tools:
+          - name: get_exchange_rate
+            parameters:
+              additionalProperties: false
+              properties:
+                pair:
+                  type: string
+              required:
+              - pair
+              type: object
+            type: function
+            description: Look up an exchange rate.
+            strict: true
+            defer_loading: true
+          call_id: null
+          status: completed
+        - role: assistant
+          content: loaded
+          phase: final_answer
+        - role: user
+          content: Call get_exchange_rate with pair="USD/EUR". Do not search again.
+        - name: get_exchange_rate
+          arguments: "{\"pair\":\"USD/EUR\"}"
+          call_id: call_479da3bc383f4ddebc3a7bd18ec51b90
+          type: function_call
+          namespace: get_exchange_rate
+        - type: function_call_output
+          call_id: call_479da3bc383f4ddebc3a7bd18ec51b90
+          output: "USD/EUR: 0.92"
+        reasoning:
+          context: all_turns
+        tool_choice: auto
         tools:
-        - defer_loading: true
-          description: Look up an exchange rate.
-          name: get_exchange_rate
+        - type: tool_search
+        - name: get_exchange_rate
           parameters:
             additionalProperties: false
             properties:
@@ -414,159 +472,131 @@ interactions:
             required:
             - pair
             type: object
-          strict: true
           type: function
-        type: tool_search_output
-      - content: loaded
-        phase: final_answer
-        role: assistant
-      - content: Call get_exchange_rate with pair="USD/EUR". Do not search again.
-        role: user
-      - arguments: '{"pair":"USD/EUR"}'
-        call_id: call_L0QXbnYLas6bnb1Ccv58TIsW
-        name: get_exchange_rate
-        namespace: get_exchange_rate
-        type: function_call
-      - call_id: call_L0QXbnYLas6bnb1Ccv58TIsW
-        output: 'USD/EUR: 0.92'
-        type: function_call_output
-      model: gpt-5.4
-      stream: false
-      tool_choice: auto
-      tools:
-      - type: tool_search
-      - defer_loading: true
-        description: Look up an exchange rate.
-        name: get_exchange_rate
-        parameters:
-          additionalProperties: false
-          properties:
-            pair:
-              type: string
-          required:
-          - pair
-          type: object
-        strict: true
-        type: function
-    uri: https://api.openai.com/v1/responses
+          description: Look up an exchange rate.
+          strict: true
+          defer_loading: true
   response:
+    status: 200
     headers:
       access-control-expose-headers:
-      - X-Request-ID
+      - X-Request-ID, Server-Timing-Total, X-OpenAI-Inference-Capacity-Reason
       - CF-Ray
       - CF-Ray
       alt-svc:
       - h3=":443"; ma=86400
-      connection:
-      - keep-alive
-      content-length:
-      - '2075'
       content-type:
       - application/json
       openai-processing-ms:
-      - '915'
+      - "853"
       openai-version:
-      - '2020-10-01'
+      - 2020-10-01
       strict-transport-security:
       - max-age=31536000; includeSubDomains; preload
       transfer-encoding:
       - chunked
-    parsed_body:
-      background: false
-      billing:
-        payer: developer
-      completed_at: 1784608877
-      created_at: 1784608876
-      error: null
-      frequency_penalty: 0.0
-      id: resp_08a7e275f7184d92006a5ef86c78288198ab24b99bd7311090
-      incomplete_details: null
-      instructions: null
-      max_output_tokens: null
-      max_tool_calls: null
-      metadata: {}
-      model: gpt-5.4-2026-03-05
-      moderation: null
-      object: response
-      output:
-      - content:
-        - annotations: []
-          logprobs: []
-          text: 'USD/EUR: 0.92'
-          type: output_text
-        id: msg_08a7e275f7184d92006a5ef86cfc0c8198a6c4d42588a468bb
-        phase: final_answer
-        role: assistant
+    body:
+      type: json
+      content:
+        access_programs: null
+        background: false
+        billing:
+          payer: developer
+        completed_at: 1797884369
+        created_at: 1797884369
+        error: null
+        frequency_penalty: 0.0
+        id: resp_0f0990ca8bab540a006b2989d12bf887d2bb4bf8ed5981e03f
+        image:
+          context_compression: disabled
+        incomplete_details: null
+        input_transformations: []
+        instructions: null
+        max_output_tokens: null
+        max_tool_calls: null
+        model: gpt-5.4-2026-03-05
+        moderation: null
+        object: response
+        output:
+        - content:
+          - annotations: []
+            logprobs: []
+            text: "USD/EUR: 0.92"
+            type: output_text
+          id: msg_0f0990ca8bab540a006b2989d1b22487d2907029748b0ba092
+          phase: final_answer
+          role: assistant
+          status: completed
+          type: message
+        parallel_tool_calls: true
+        presence_penalty: 0.0
+        previous_response_id: null
+        prompt_cache_key: null
+        prompt_cache_retention: 24h
+        reasoning:
+          context: all_turns
+          effort: none
+          mode: standard
+          summary: null
+        safety_identifier: null
+        service_tier: default
         status: completed
-        type: message
-      parallel_tool_calls: true
-      presence_penalty: 0.0
-      previous_response_id: null
-      prompt_cache_key: null
-      prompt_cache_retention: 24h
-      reasoning:
-        context: current_turn
-        effort: none
-        mode: standard
-        summary: null
-      safety_identifier: null
-      service_tier: default
-      status: completed
-      store: true
-      temperature: 1.0
-      text:
-        format:
-          type: text
-        verbosity: medium
-      tool_choice: auto
-      tool_usage:
-        image_gen:
-          input_tokens: 0
-          input_tokens_details:
-            image_tokens: 0
-            text_tokens: 0
-          output_tokens: 0
-          output_tokens_details:
-            image_tokens: 0
-            text_tokens: 0
-          total_tokens: 0
-        web_search:
-          num_requests: 0
-      tools:
-      - description: null
-        parameters: null
-        type: tool_search
-      - description: Look up an exchange rate.
-        name: get_exchange_rate
+        store: true
+        temperature: 1.0
+        text:
+          format:
+            type: text
+          verbosity: medium
+        tool_choice: auto
+        tool_usage:
+          image_gen:
+            input_tokens: 0
+            input_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            output_tokens: 0
+            output_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            total_tokens: 0
+          web_search:
+            num_requests: 0
         tools:
+        - description: null
+          parameters: null
+          type: tool_search
         - description: Look up an exchange rate.
           name: get_exchange_rate
-          output_schema: null
-          parameters:
-            additionalProperties: false
-            properties:
-              pair:
-                type: string
-            required:
-            - pair
-            type: object
-          strict: true
-          type: function
-        type: namespace
-      top_logprobs: 0
-      top_p: 0.98
-      truncation: disabled
-      usage:
-        input_tokens: 264
-        input_tokens_details:
-          cache_write_tokens: 0
-          cached_tokens: 0
-        output_tokens: 12
-        output_tokens_details:
-          reasoning_tokens: 0
-        total_tokens: 276
-      user: null
-    status:
-      code: 200
-      message: OK
-version: 1
+          tools:
+          - description: Look up an exchange rate.
+            name: get_exchange_rate
+            output_schema: null
+            parameters:
+              additionalProperties: false
+              properties:
+                pair:
+                  type: string
+              required:
+              - pair
+              type: object
+            strict: true
+            type: function
+          type: namespace
+        top_logprobs: 0
+        top_p: 0.98
+        truncation: disabled
+        usage:
+          input_tokens: 641
+          input_tokens_details:
+            cache_write_tokens: 0
+            cache_write_tokens_details:
+              ttl_12h_tokens: 0
+              ttl_30m_tokens: 0
+            cached_tokens: 0
+          output_tokens: 12
+          output_tokens_details:
+            reasoning_tokens: 0
+          total_tokens: 653
+        user: null
+        metadata: {}
+  recorded_at: 2026-12-21T20:19:30.077353+00:00

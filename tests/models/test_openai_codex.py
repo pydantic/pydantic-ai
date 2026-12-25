@@ -204,6 +204,14 @@ async def test_codex_deferred_tool_search(
             },
         ]
     )
+    # The Codex backend replays hosted tool search under `queries`, as recorded; `paths` is unverified there.
+    replayed_arguments = [
+        item.get('arguments')
+        for body in request_capture.bodies('/responses')
+        for item in cast(list[dict[str, Any]], body['input'])
+        if item.get('type') == 'tool_search_call' and item.get('execution') == 'server'
+    ]
+    assert replayed_arguments and all(arguments == {'queries': ['moo']} for arguments in replayed_arguments)
 
 
 async def test_codex_ignores_cache_settings(

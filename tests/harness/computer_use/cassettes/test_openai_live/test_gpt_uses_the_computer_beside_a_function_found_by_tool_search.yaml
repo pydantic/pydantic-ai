@@ -60,12 +60,10 @@ interactions:
       - CF-Ray
       alt-svc:
       - h3=":443"; ma=86400
-      connection:
-      - keep-alive
       content-type:
       - application/json
       openai-processing-ms:
-      - "2178"
+      - "2651"
       openai-version:
       - 2020-10-01
       strict-transport-security:
@@ -75,15 +73,15 @@ interactions:
     body:
       type: json
       content:
-        id: resp_0e3bc67fd4262e2f006afd8c8e50d887d2a4356ac230fbd18c
+        id: resp_001f7283e8170c26006b298e14c8a887d2851b76c9b76bd2b6
         object: response
-        created_at: 1795001486
+        created_at: 1797885460
         status: completed
         access_programs: null
         background: false
         billing:
           payer: developer
-        completed_at: 1795001487
+        completed_at: 1797885463
         error: null
         frequency_penalty: 0.0
         image:
@@ -99,7 +97,7 @@ interactions:
         model: gpt-5.4-2026-03-05
         moderation: null
         output:
-        - id: tsc_0e3bc67fd4262e2f006afd8c8eef9487d2a699dfbcaf32fca7
+        - id: tsc_001f7283e8170c26006b298e15e50c87d2aafe5a1a5d327d97
           type: tool_search_call
           status: completed
           arguments:
@@ -107,7 +105,7 @@ interactions:
             - get_weather
           call_id: null
           execution: server
-        - id: tso_0e3bc67fd4262e2f006afd8c8f0d3087d287e018d8178efa63
+        - id: tso_001f7283e8170c26006b298e1603a087d2a45354c268df2552
           type: tool_search_output
           status: completed
           call_id: null
@@ -127,12 +125,12 @@ interactions:
               - city
               type: object
             strict: true
-        - id: cu_0e3bc67fd4262e2f006afd8c8fa0ec87d2b8d011847101bf39
+        - id: cu_001f7283e8170c26006b298e16dc7887d295f975673ff17445
           type: computer_call
           status: completed
           actions:
           - type: screenshot
-          call_id: call_drvhiO50TIeZOuVlk1U8yked
+          call_id: call_o6lZaUuDis9cW8EI19vrwgwh
         parallel_tool_calls: true
         presence_penalty: 0.0
         previous_response_id: null
@@ -195,13 +193,13 @@ interactions:
               ttl_12h_tokens: 0
               ttl_30m_tokens: 0
             cached_tokens: 0
-          output_tokens: 35
+          output_tokens: 38
           output_tokens_details:
             reasoning_tokens: 20
-          total_tokens: 1398
+          total_tokens: 1401
         user: null
         metadata: {}
-  recorded_at: 2026-11-18T11:31:28.412294+00:00
+  recorded_at: 2026-12-21T20:37:43.465127+00:00
 - request:
     method: POST
     uri: https://api.openai.com/v1/responses
@@ -213,7 +211,7 @@ interactions:
       connection:
       - keep-alive
       content-length:
-      - "5850"
+      - "5848"
       content-type:
       - application/json
       host:
@@ -232,12 +230,12 @@ interactions:
             reply "done".
         - call_id: null
           arguments:
-            queries:
+            paths:
             - get_weather
           type: tool_search_call
           execution: server
           status: completed
-          id: tsc_0e3bc67fd4262e2f006afd8c8eef9487d2a699dfbcaf32fca7
+          id: tsc_001f7283e8170c26006b298e15e50c87d2aafe5a1a5d327d97
         - type: tool_search_output
           execution: server
           tools:
@@ -256,15 +254,15 @@ interactions:
             defer_loading: true
           call_id: null
           status: completed
-          id: tso_0e3bc67fd4262e2f006afd8c8f0d3087d287e018d8178efa63
-        - id: cu_0e3bc67fd4262e2f006afd8c8fa0ec87d2b8d011847101bf39
-          call_id: call_drvhiO50TIeZOuVlk1U8yked
+          id: tso_001f7283e8170c26006b298e1603a087d2a45354c268df2552
+        - id: cu_001f7283e8170c26006b298e16dc7887d295f975673ff17445
+          call_id: call_o6lZaUuDis9cW8EI19vrwgwh
           status: completed
           type: computer_call
           actions:
           - type: screenshot
         - type: computer_call_output
-          call_id: call_drvhiO50TIeZOuVlk1U8yked
+          call_id: call_o6lZaUuDis9cW8EI19vrwgwh
           output:
             type: computer_screenshot
             image_url: >-
@@ -302,12 +300,10 @@ interactions:
       - CF-Ray
       alt-svc:
       - h3=":443"; ma=86400
-      connection:
-      - keep-alive
       content-type:
       - application/json
       openai-processing-ms:
-      - "1808"
+      - "2511"
       openai-version:
       - 2020-10-01
       strict-transport-security:
@@ -317,15 +313,15 @@ interactions:
     body:
       type: json
       content:
-        id: resp_0e3bc67fd4262e2f006afd8c909c3487d2ba6db5cdeac54d28
+        id: resp_001f7283e8170c26006b298e17c24887d2ab15d8c3adfa0265
         object: response
-        created_at: 1795001488
+        created_at: 1797885463
         status: completed
         access_programs: null
         background: false
         billing:
           payer: developer
-        completed_at: 1795001489
+        completed_at: 1797885466
         error: null
         frequency_penalty: 0.0
         image:
@@ -341,18 +337,18 @@ interactions:
         model: gpt-5.4-2026-03-05
         moderation: null
         output:
-        - id: fc_0e3bc67fd4262e2f006afd8c91e2dc87d286c2a29b03da5285
+        - id: fc_001f7283e8170c26006b298e19960087d2bf1d2afe75a703ef
           type: function_call
           status: completed
           arguments: "{\"city\":\"Paris\"}"
-          call_id: call_CN3nbXJLBQZUXR2AqR7CvRCO
+          call_id: call_LPnPswPLOQJ6nKZom3DMxIvo
           name: get_weather
           namespace: get_weather
-        - id: fc_0e3bc67fd4262e2f006afd8c91e2f087d2ac9cab154d854d35
+        - id: fc_001f7283e8170c26006b298e19961487d2b202f992f57656d4
           type: function_call
           status: completed
           arguments: "{\"city\":\"Paris\"}"
-          call_id: call_huX5b0t58aHlqnUTXzVsEoUf
+          call_id: call_vw27AV9YQ45XSeMOFjOpR5Lb
           name: get_weather
           namespace: get_weather
         parallel_tool_calls: true
@@ -413,20 +409,20 @@ interactions:
         top_p: 0.98
         truncation: disabled
         usage:
-          input_tokens: 2588
+          input_tokens: 2591
           input_tokens_details:
             cache_write_tokens: 0
             cache_write_tokens_details:
               ttl_12h_tokens: 0
               ttl_30m_tokens: 0
-            cached_tokens: 0
+            cached_tokens: 1280
           output_tokens: 50
           output_tokens_details:
             reasoning_tokens: 0
-          total_tokens: 2638
+          total_tokens: 2641
         user: null
         metadata: {}
-  recorded_at: 2026-11-18T11:31:30.303134+00:00
+  recorded_at: 2026-12-21T20:37:46.302583+00:00
 - request:
     method: POST
     uri: https://api.openai.com/v1/responses
@@ -438,7 +434,7 @@ interactions:
       connection:
       - keep-alive
       content-length:
-      - "6452"
+      - "6450"
       content-type:
       - application/json
       host:
@@ -457,12 +453,12 @@ interactions:
             reply "done".
         - call_id: null
           arguments:
-            queries:
+            paths:
             - get_weather
           type: tool_search_call
           execution: server
           status: completed
-          id: tsc_0e3bc67fd4262e2f006afd8c8eef9487d2a699dfbcaf32fca7
+          id: tsc_001f7283e8170c26006b298e15e50c87d2aafe5a1a5d327d97
         - type: tool_search_output
           execution: server
           tools:
@@ -481,15 +477,15 @@ interactions:
             defer_loading: true
           call_id: null
           status: completed
-          id: tso_0e3bc67fd4262e2f006afd8c8f0d3087d287e018d8178efa63
-        - id: cu_0e3bc67fd4262e2f006afd8c8fa0ec87d2b8d011847101bf39
-          call_id: call_drvhiO50TIeZOuVlk1U8yked
+          id: tso_001f7283e8170c26006b298e1603a087d2a45354c268df2552
+        - id: cu_001f7283e8170c26006b298e16dc7887d295f975673ff17445
+          call_id: call_o6lZaUuDis9cW8EI19vrwgwh
           status: completed
           type: computer_call
           actions:
           - type: screenshot
         - type: computer_call_output
-          call_id: call_drvhiO50TIeZOuVlk1U8yked
+          call_id: call_o6lZaUuDis9cW8EI19vrwgwh
           output:
             type: computer_screenshot
             image_url: >-
@@ -497,21 +493,21 @@ interactions:
             detail: original
         - name: get_weather
           arguments: "{\"city\":\"Paris\"}"
-          call_id: call_CN3nbXJLBQZUXR2AqR7CvRCO
+          call_id: call_LPnPswPLOQJ6nKZom3DMxIvo
           type: function_call
-          id: fc_0e3bc67fd4262e2f006afd8c91e2dc87d286c2a29b03da5285
+          id: fc_001f7283e8170c26006b298e19960087d2bf1d2afe75a703ef
           namespace: get_weather
         - name: get_weather
           arguments: "{\"city\":\"Paris\"}"
-          call_id: call_huX5b0t58aHlqnUTXzVsEoUf
+          call_id: call_vw27AV9YQ45XSeMOFjOpR5Lb
           type: function_call
-          id: fc_0e3bc67fd4262e2f006afd8c91e2f087d2ac9cab154d854d35
+          id: fc_001f7283e8170c26006b298e19961487d2b202f992f57656d4
           namespace: get_weather
         - type: function_call_output
-          call_id: call_CN3nbXJLBQZUXR2AqR7CvRCO
+          call_id: call_LPnPswPLOQJ6nKZom3DMxIvo
           output: sunny
         - type: function_call_output
-          call_id: call_huX5b0t58aHlqnUTXzVsEoUf
+          call_id: call_vw27AV9YQ45XSeMOFjOpR5Lb
           output: sunny
         instructions: |-
           The `computer` tool shows and controls this computer's screen.
@@ -545,12 +541,10 @@ interactions:
       - CF-Ray
       alt-svc:
       - h3=":443"; ma=86400
-      connection:
-      - keep-alive
       content-type:
       - application/json
       openai-processing-ms:
-      - "1812"
+      - "1749"
       openai-version:
       - 2020-10-01
       strict-transport-security:
@@ -560,15 +554,15 @@ interactions:
     body:
       type: json
       content:
-        id: resp_0e3bc67fd4262e2f006afd8c92816087d2b7c76e6c6ffc9c05
+        id: resp_001f7283e8170c26006b298e1a77a087d2a61103315f552192
         object: response
-        created_at: 1795001490
+        created_at: 1797885466
         status: completed
         access_programs: null
         background: false
         billing:
           payer: developer
-        completed_at: 1795001491
+        completed_at: 1797885468
         error: null
         frequency_penalty: 0.0
         image:
@@ -584,7 +578,7 @@ interactions:
         model: gpt-5.4-2026-03-05
         moderation: null
         output:
-        - id: cu_0e3bc67fd4262e2f006afd8c938d6087d281ed9aea33c90293
+        - id: cu_001f7283e8170c26006b298e1ba5e487d2923d35a9a1a5f81d
           type: computer_call
           status: completed
           actions:
@@ -593,7 +587,7 @@ interactions:
             keys: null
             x: 100
             "y": 200
-          call_id: call_VbDxBBzVYsQacfhbPXeDgKjW
+          call_id: call_MVMpxboQBcqWYK0rY9GqNZ73
         parallel_tool_calls: true
         presence_penalty: 0.0
         previous_response_id: null
@@ -652,20 +646,20 @@ interactions:
         top_p: 0.98
         truncation: disabled
         usage:
-          input_tokens: 2664
+          input_tokens: 2667
           input_tokens_details:
             cache_write_tokens: 0
             cache_write_tokens_details:
               ttl_12h_tokens: 0
               ttl_30m_tokens: 0
-            cached_tokens: 1536
+            cached_tokens: 2304
           output_tokens: 31
           output_tokens_details:
             reasoning_tokens: 0
-          total_tokens: 2695
+          total_tokens: 2698
         user: null
         metadata: {}
-  recorded_at: 2026-11-18T11:31:32.222830+00:00
+  recorded_at: 2026-12-21T20:37:48.251126+00:00
 - request:
     method: POST
     uri: https://api.openai.com/v1/responses
@@ -677,7 +671,7 @@ interactions:
       connection:
       - keep-alive
       content-length:
-      - "10909"
+      - "10907"
       content-type:
       - application/json
       host:
@@ -696,12 +690,12 @@ interactions:
             reply "done".
         - call_id: null
           arguments:
-            queries:
+            paths:
             - get_weather
           type: tool_search_call
           execution: server
           status: completed
-          id: tsc_0e3bc67fd4262e2f006afd8c8eef9487d2a699dfbcaf32fca7
+          id: tsc_001f7283e8170c26006b298e15e50c87d2aafe5a1a5d327d97
         - type: tool_search_output
           execution: server
           tools:
@@ -720,15 +714,15 @@ interactions:
             defer_loading: true
           call_id: null
           status: completed
-          id: tso_0e3bc67fd4262e2f006afd8c8f0d3087d287e018d8178efa63
-        - id: cu_0e3bc67fd4262e2f006afd8c8fa0ec87d2b8d011847101bf39
-          call_id: call_drvhiO50TIeZOuVlk1U8yked
+          id: tso_001f7283e8170c26006b298e1603a087d2a45354c268df2552
+        - id: cu_001f7283e8170c26006b298e16dc7887d295f975673ff17445
+          call_id: call_o6lZaUuDis9cW8EI19vrwgwh
           status: completed
           type: computer_call
           actions:
           - type: screenshot
         - type: computer_call_output
-          call_id: call_drvhiO50TIeZOuVlk1U8yked
+          call_id: call_o6lZaUuDis9cW8EI19vrwgwh
           output:
             type: computer_screenshot
             image_url: >-
@@ -736,24 +730,24 @@ interactions:
             detail: original
         - name: get_weather
           arguments: "{\"city\":\"Paris\"}"
-          call_id: call_CN3nbXJLBQZUXR2AqR7CvRCO
+          call_id: call_LPnPswPLOQJ6nKZom3DMxIvo
           type: function_call
-          id: fc_0e3bc67fd4262e2f006afd8c91e2dc87d286c2a29b03da5285
+          id: fc_001f7283e8170c26006b298e19960087d2bf1d2afe75a703ef
           namespace: get_weather
         - name: get_weather
           arguments: "{\"city\":\"Paris\"}"
-          call_id: call_huX5b0t58aHlqnUTXzVsEoUf
+          call_id: call_vw27AV9YQ45XSeMOFjOpR5Lb
           type: function_call
-          id: fc_0e3bc67fd4262e2f006afd8c91e2f087d2ac9cab154d854d35
+          id: fc_001f7283e8170c26006b298e19961487d2b202f992f57656d4
           namespace: get_weather
         - type: function_call_output
-          call_id: call_CN3nbXJLBQZUXR2AqR7CvRCO
+          call_id: call_LPnPswPLOQJ6nKZom3DMxIvo
           output: sunny
         - type: function_call_output
-          call_id: call_huX5b0t58aHlqnUTXzVsEoUf
+          call_id: call_vw27AV9YQ45XSeMOFjOpR5Lb
           output: sunny
-        - id: cu_0e3bc67fd4262e2f006afd8c938d6087d281ed9aea33c90293
-          call_id: call_VbDxBBzVYsQacfhbPXeDgKjW
+        - id: cu_001f7283e8170c26006b298e1ba5e487d2923d35a9a1a5f81d
+          call_id: call_MVMpxboQBcqWYK0rY9GqNZ73
           status: completed
           type: computer_call
           actions:
@@ -762,7 +756,7 @@ interactions:
             x: 100
             "y": 200
         - type: computer_call_output
-          call_id: call_VbDxBBzVYsQacfhbPXeDgKjW
+          call_id: call_MVMpxboQBcqWYK0rY9GqNZ73
           output:
             type: computer_screenshot
             image_url: >-
@@ -800,12 +794,10 @@ interactions:
       - CF-Ray
       alt-svc:
       - h3=":443"; ma=86400
-      connection:
-      - keep-alive
       content-type:
       - application/json
       openai-processing-ms:
-      - "1486"
+      - "1366"
       openai-version:
       - 2020-10-01
       strict-transport-security:
@@ -815,15 +807,15 @@ interactions:
     body:
       type: json
       content:
-        id: resp_0e3bc67fd4262e2f006afd8c9475e887d29f21aa1c54460541
+        id: resp_001f7283e8170c26006b298e1c739c87d2b18f8e3ab1058be1
         object: response
-        created_at: 1795001492
+        created_at: 1797885468
         status: completed
         access_programs: null
         background: false
         billing:
           payer: developer
-        completed_at: 1795001493
+        completed_at: 1797885469
         error: null
         frequency_penalty: 0.0
         image:
@@ -839,7 +831,7 @@ interactions:
         model: gpt-5.4-2026-03-05
         moderation: null
         output:
-        - id: msg_0e3bc67fd4262e2f006afd8c956ee487d2a731f1ddaafbfad0
+        - id: msg_001f7283e8170c26006b298e1d799487d2846c0bfdb5ebdd7f
           type: message
           status: completed
           content:
@@ -907,17 +899,17 @@ interactions:
         top_p: 0.98
         truncation: disabled
         usage:
-          input_tokens: 3905
+          input_tokens: 3908
           input_tokens_details:
             cache_write_tokens: 0
             cache_write_tokens_details:
               ttl_12h_tokens: 0
               ttl_30m_tokens: 0
-            cached_tokens: 1536
+            cached_tokens: 2304
           output_tokens: 5
           output_tokens_details:
             reasoning_tokens: 0
-          total_tokens: 3910
+          total_tokens: 3913
         user: null
         metadata: {}
-  recorded_at: 2026-11-18T11:31:33.853192+00:00
+  recorded_at: 2026-12-21T20:37:49.858253+00:00

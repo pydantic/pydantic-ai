@@ -752,6 +752,19 @@ class OpenAIModelProfile(ModelProfile, total=False):
     OpenAI should; for another server that accepts the item, pass
     `profile=OpenAIModelProfile(openai_responses_rejects_cut_off_reasoning=False)`."""
 
+    openai_hosted_tool_search_replay_key: Literal['paths', 'queries']
+    """The argument key a server-executed `tool_search_call` is replayed under. Default: `'queries'`.
+
+    Stored history keeps the searched names canonically as `queries`. `OpenAIProvider.model_profile`
+    sets `'paths'`, the key OpenAI's hosted tool search contract takes
+    (https://developers.openai.com/api/docs/guides/tools-tool-search#hosted-tool-search). A provider
+    built on `OpenAIProvider` for another host sets `'queries'` back unless a recording shows that
+    host taking `paths`. `OpenAIResponsesModel` sets `'queries'` for an Azure OpenAI client, and
+    `AzureProvider.model_profile` sets `'queries'` for the documented
+    `OpenAIProvider(base_url=<Azure endpoint>)` route that passes that profile;
+    `OpenAIProvider(base_url=...)` keeps `'paths'` otherwise, as a proxy to OpenAI should.
+    """
+
     openai_responses_background_items_expire: bool
     """Whether the API deletes a background response's stored items soon after it completes.
     Default: `False`.
