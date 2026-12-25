@@ -8,6 +8,7 @@ from __future__ import annotations
 import gc
 import importlib.util
 import json
+import logging
 import os
 import random
 import re
@@ -3421,7 +3422,7 @@ def durable_engines_imported() -> None:
 @pytest.mark.xdist_group(name='dbos')
 @pytest.mark.usefixtures('durable_engines_imported')
 def test_capture_records_durable_names_workflows_and_cache_keys(
-    run: RunCapture, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    run: RunCapture, tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ):
     """Each name `pydantic_ai.durable_exec` registers, each Temporal workflow run's commands and DBOS workflow's
     operations, and each `compute_key` call on a Prefect cache policy.
@@ -3441,6 +3442,12 @@ def test_capture_records_durable_names_workflows_and_cache_keys(
     Compared with a capture of the Temporal and cache key tests carrying other text, the summary counts each durable
     kind and its targets, and lists the tests whose durable records changed.
     """
+    # `DBOS()` adds a console handler to the process-wide `dbos` logger when it has none. Added in an inner session, it
+    # holds that session's captured stderr, which is closed when the session ends, and the next `DBOS()` in this process
+    # would raise flushing it. So the inner sessions add to a copy of the handlers, which the teardown drops.
+    dbos_logger = logging.getLogger('dbos')
+    monkeypatch.setattr(dbos_logger, 'handlers', dbos_logger.handlers.copy())
+
     run(tmp_path, durable=True).assert_outcomes(passed=4)
 
     records = [json.loads(line) for line in (tmp_path / 'main.jsonl').read_text().splitlines()]
