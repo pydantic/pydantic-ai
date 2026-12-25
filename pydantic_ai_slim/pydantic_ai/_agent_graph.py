@@ -7594,6 +7594,7 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
                 'Resume it by running the agent with this message history and no new prompt.'
             )
 
+        _raise_if_reasoning_deadline_exceeded(self.model_response)
         if has_no_actionable_output(self.model_response):
             try:
                 end = await self._end_without_output(ctx)
@@ -8121,6 +8122,22 @@ def _output_retry_request(error: ToolRetryError) -> _messages.ModelRequest:
     if held is not None:
         part = held_part(part, *held)
     return _messages.ModelRequest(parts=[part])
+
+
+def _raise_if_reasoning_deadline_exceeded(response: _messages.ModelResponse) -> None:
+    """Raise instead of retrying when a turn's reasoning deadline passed before any output.
+
+    A retry starts a new turn, so it would silently get a whole new deadline. Keyed on the raw reason, as a `'length'`
+    response with only native tool parts can succeed on a retry when it was cut off by `max_tokens`.
+    """
+    if (response.provider_details or {}).get('finish_reason') != 'reasoning_deadline_exceeded':
+        return
+    output = _gather_output(response)
+    if not (output.text or output.tool_calls or output.files):
+        raise exceptions.ReasoningDeadlineExceeded(
+            'The reasoning deadline passed before the model generated any output. Simplify the task or split it up, or '
+            'continue from this message history in a new run, which starts a new deadline.'
+        )
 
 
 def _raise_if_cut_off_output(
