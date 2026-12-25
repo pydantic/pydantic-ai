@@ -1588,7 +1588,7 @@ def test_run_durability_answers_from_the_engine_spec_and_is_neutral_outside_it()
             control_flow_error_types=(Suspended,),
             wrapped_toolset_kinds=frozenset({'mcp', 'dynamic'}),
             nondeterminism_error_types=(Diverged,),
-            _suspends_by_ending_run=True,
+            keeps_tasks_across_waits=False,
         )
 
         def external_event_waiter(self) -> Waiter:
@@ -1597,7 +1597,7 @@ def test_run_durability_answers_from_the_engine_spec_and_is_neutral_outside_it()
     class InactiveJournalDurability(JournalDurability):
         """No waiter and parks by ending the run, but this code runs outside its container."""
 
-        engine_spec = replace(JournalDurability.engine_spec, _suspends_by_ending_run=True)
+        engine_spec = replace(JournalDurability.engine_spec, keeps_tasks_across_waits=False)
 
         @property
         def in_durable_context(self) -> bool:
