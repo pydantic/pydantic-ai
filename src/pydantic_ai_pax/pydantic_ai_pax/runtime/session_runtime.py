@@ -2767,7 +2767,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     async def _save_shell_parts(self) -> None:
         """Save finished `!` lines' parts for the next prompt, between runs.
 
-        The read loop does, and `/resume` and `/fork` do once their menu closes, as a line can end while it is open.
+        The read loop does, and so do the `/resume` browser and `/fork` before they switch, as a line can end while they are open.
         """
         if not self._shell_parts or self.session.running:
             return

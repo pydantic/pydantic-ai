@@ -11,7 +11,6 @@ from functools import partial
 from pathlib import Path
 from typing import Generic, TypeVar
 
-from anyio.lowlevel import checkpoint
 from anyio.to_thread import run_sync
 from rich.console import Console
 
@@ -98,7 +97,7 @@ class Sessions(Generic[DepsT, OutputT]):
         """The conversation and title `named` heard last, which wins over one still waiting for the terminal."""
         self.on_resume: Callable[[Sequence[ModelMessage]], Awaitable[None]] | None = None
         """Told the restored history after each resume, so the shell can show it."""
-        self.before_switch: Callable[[], Awaitable[None]] = checkpoint
+        self.before_switch: Callable[[], Awaitable[None]] = _nothing_held
         """Awaited before the session picked in the browser replaces this one, so the shell can save what it held meanwhile."""
         self.relocate: Callable[[str], Awaitable[None]] | None = None
         """Moves the session into a directory, so `/resume ID` continues one where it was saved; `pax --web` only."""
@@ -663,6 +662,10 @@ class Sessions(Generic[DepsT, OutputT]):
             + effects
             + conversation_text(list(reversed(saved.messages)))
         )
+
+
+async def _nothing_held() -> None:
+    """`Sessions.before_switch` where nothing is held for the conversation."""
 
 
 async def _not_shown(conversation_id: str) -> str | None:
