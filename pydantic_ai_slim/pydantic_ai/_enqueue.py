@@ -405,6 +405,7 @@ class PendingMessage:
         *content: EnqueueContent,
         priority: PendingMessagePriority = 'asap',
         placement: PendingMessagePlacement = 'append',
+        enqueue_id: str | None = None,
         _tool_call: tuple[str, int] | None = None,
         _stated: Callable[[], bool] = lambda: False,
     ) -> PendingMessage | None:
@@ -419,9 +420,11 @@ class PendingMessage:
         Raises:
             UserError: If the assembled messages don't end in a
                 [`ModelRequest`][pydantic_ai.messages.ModelRequest] — e.g. a lone `ModelResponse` —
-                since the agent needs a request to respond to, or if content placed `'before_prompt'`
-                is anything but data capability parts.
+                since the agent needs a request to respond to, if `enqueue_id` is an empty string, or if
+                content placed `'before_prompt'` is anything but data capability parts.
         """
+        if enqueue_id is not None and not enqueue_id:
+            raise UserError('`enqueue_id` must be a non-empty string.')
         messages = _build_enqueue_messages(content, stated=_stated)
         if not messages:
             return None
@@ -436,6 +439,14 @@ class PendingMessage:
             _check_before_prompt(messages, complete_messages=complete_messages)
         if priority != 'asap' or complete_messages:
             _tool_call = None
+        if enqueue_id is not None:
+            return cls(
+                messages=messages,
+                priority=priority,
+                enqueue_id=enqueue_id,
+                placement=placement,
+                _tool_call=_tool_call,
+            )
         return cls(messages=messages, priority=priority, placement=placement, _tool_call=_tool_call)
 
 
@@ -502,6 +513,7 @@ class PendingMessageQueue(list[PendingMessage]):
         messages: Iterable[PendingMessage] = (),
         capability_loads: Iterable[CapabilityLoadRecord] = (),
         held_at_start: Iterable[ModelRequestPart] | None = None,
+        seen_enqueue_ids: Iterable[str] = (),
     ) -> None:
         super().__init__(messages)
         # Kept apart from the list items: a capability load rides along with the next model request
@@ -513,8 +525,17 @@ class PendingMessageQueue(list[PendingMessage]):
         # resolves them again.
         self._unload_tool_defs: list[tuple[CapabilityLoadDeltaPart, list[ToolDefinition]]] = []
         self._closed = False
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._on_append: list[Callable[[], None]] = []
+        self._seen_enqueue_ids: set[str] = {pending.enqueue_id for pending in self} | set(seen_enqueue_ids)
+        # Active `IncomingMessages` collectors for this run: `(collect, on_close_if_empty, on_pause)` triples.
+        self._incoming_collectors: list[
+            tuple[
+                Callable[[RunContext[Any], bool], Any],
+                Callable[[RunContext[Any]], int],
+                Callable[[RunContext[Any]], None],
+            ]
+        ] = []
         # The request content was last put into, as `(request it replaced first, current copy)`, and the last part
         # put next to each call's return and before the prompt in it, so a later delivery in the same step puts its
         # content after those.
@@ -533,18 +554,73 @@ class PendingMessageQueue(list[PendingMessage]):
         self, protocol: SupportsIndex
     ) -> tuple[
         type[PendingMessageQueue],
-        tuple[list[PendingMessage], list[CapabilityLoadRecord], list[ModelRequestPart] | None],
+        tuple[list[PendingMessage], list[CapabilityLoadRecord], list[ModelRequestPart] | None, set[str]],
     ]:
-        return PendingMessageQueue, (list(self), list(self._capability_loads), self._held_at_start)
+        return (
+            PendingMessageQueue,
+            (list(self), list(self._capability_loads), self._held_at_start, set(self._seen_enqueue_ids)),
+        )
 
     def append(self, pending: PendingMessage) -> None:
         with self._lock:
             if self._closed:
                 raise UserError('`enqueue` is not available because the agent run has ended.')
+            if pending.enqueue_id in self._seen_enqueue_ids:
+                return
+            self._seen_enqueue_ids.add(pending.enqueue_id)
             super().append(pending)
             listeners = list(self._on_append)
         for listener in listeners:
             listener()
+
+    @property
+    def is_closed(self) -> bool:
+        with self._lock:
+            return self._closed
+
+    def register_incoming_collector(
+        self,
+        collect: Callable[[RunContext[Any], bool], Any],
+        *,
+        on_close_if_empty: Callable[[RunContext[Any]], int] = lambda _ctx: 0,
+        on_pause: Callable[[RunContext[Any]], None] = lambda _ctx: None,
+    ) -> Callable[[], None]:
+        """Register an incoming-message collector and return a callback that unregisters it."""
+        entry = (collect, on_close_if_empty, on_pause)
+        with self._lock:
+            self._incoming_collectors.append(entry)
+
+        def unregister() -> None:
+            with self._lock:
+                if entry in self._incoming_collectors:
+                    self._incoming_collectors.remove(entry)
+
+        return unregister
+
+    async def collect_incoming(self, ctx: RunContext[Any], *, at_end: bool) -> int:
+        """Run registered incoming-message collectors in registration order, returning raw messages read."""
+        with self._lock:
+            collectors = [collect for collect, _, _ in self._incoming_collectors]
+        total = 0
+        for collect in collectors:
+            total += int(await collect(ctx, at_end))
+        return total
+
+    def drain_incoming_on_pause(self, ctx: RunContext[Any]) -> None:
+        """Drain buffered native incoming messages before pausing or ending a stream so accepted items aren't lost."""
+        with self._lock:
+            handlers = [on_pause for _, _, on_pause in self._incoming_collectors]
+        for on_pause in handlers:
+            on_pause(ctx)
+
+    def close_incoming_if_empty(self, ctx: RunContext[Any]) -> int:
+        """Synchronously close empty native receivers, or drain and return count if late messages arrived."""
+        with self._lock:
+            closers = [on_close for _, on_close, _ in self._incoming_collectors]
+        drained = 0
+        for on_close in closers:
+            drained += on_close(ctx)
+        return drained
 
     @contextmanager
     def watch_append(self, callback: Callable[[], None]) -> Generator[None]:
@@ -571,6 +647,20 @@ class PendingMessageQueue(list[PendingMessage]):
         with self._lock:
             if self._closed:
                 raise UserError('`enqueue` is not available because the agent run has ended.')
+            if pending.enqueue_id in self._seen_enqueue_ids:
+                existing_order = self._call_order.get(pending.enqueue_id)
+                if (
+                    existing_order is not None
+                    and existing_order[0] == call_order[0]
+                    and existing_order[1] > call_order[1]
+                    and remove_pending(self, pending.enqueue_id)
+                ):
+                    # Parallel tool calls in the same step may finish in a different order on replay:
+                    # let the earlier call in deterministic tool-call order win the duplicate `enqueue_id`.
+                    pass
+                else:
+                    return
+            self._seen_enqueue_ids.add(pending.enqueue_id)
             index = next(
                 (
                     index
@@ -603,6 +693,8 @@ class PendingMessageQueue(list[PendingMessage]):
         """Remove the queued message `enqueue_id`, or return `False` if it isn't queued (any more).
 
         A closed queue can hold messages a run left early didn't deliver; they're out of reach too.
+        Dequeuing leaves `enqueue_id` marked as seen for the remainder of the run so a retried
+        delivery with the same ID does not re-insert a message that was deliberately removed.
         """
         with self._lock:
             return not self._closed and remove_pending(self, enqueue_id)
@@ -729,17 +821,30 @@ class PendingMessageQueue(list[PendingMessage]):
             self._capability_loads = loads
             return unloads
 
-    def drain_at_end(self) -> tuple[list[PendingMessage], list[PendingMessage]]:
+    def drain_at_end(
+        self,
+        *,
+        close_if_empty: bool = True,
+        on_empty: Callable[[], int] | None = None,
+    ) -> tuple[list[PendingMessage], list[PendingMessage]]:
         """Drain both priorities, or atomically close a queue with nothing that continues the run.
 
         Queued capability loads stay queued for the request the drained messages continue the run with,
         or, as a load alone never continues it, for the caller to record the unloads among them as the run ends.
+        Pass `close_if_empty=False` when the caller will re-check an external incoming source before closing.
+        When `on_empty` is supplied and the queue is empty, it runs under the queue lock before closing; if it
+        returns a positive count (e.g. a native incoming transport drained late messages), the queue stays open
+        and any newly enqueued items are drained immediately.
         """
         with self._lock:
             asap = self._pop_priority('asap')
             when_idle = self._pop_priority('when_idle')
-            if not asap and not when_idle:
-                self._closed = True
+            if not asap and not when_idle and close_if_empty:
+                if on_empty is not None and on_empty() > 0:
+                    asap = self._pop_priority('asap')
+                    when_idle = self._pop_priority('when_idle')
+                else:
+                    self._closed = True
             return asap, when_idle
 
     def drain_at_pause(self) -> list[PendingMessage] | None:
@@ -975,6 +1080,8 @@ class EnqueueGuard(list[PendingMessage]):
     def append(self, pending: PendingMessage) -> None:
         if (effects := recorded_unit_side_effects()) is None:
             raise self._error('`ctx.enqueue()`', 'the enqueued messages would be dropped', 'Enqueue messages')
+        if any(queued.enqueue_id == pending.enqueue_id for queued in effects.enqueued):
+            return
         effects.enqueued.append(pending)
 
     def change_error(self, method: QueueChangeMethod) -> UserError:

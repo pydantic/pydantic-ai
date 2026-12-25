@@ -570,6 +570,49 @@ Additional toolsets can be passed per run via `agent.run(toolsets=...)`. Non-exe
 
 Toolsets swapped in with [`agent.override(toolsets=...)`][pydantic_ai.agent.AbstractAgent.override] inside a workflow are held to the same rule, as they also arrive after the agent's steps were registered. A toolset added at runtime also cannot reuse the `id` of one the agent was constructed with, as the `id` is what identifies which registered toolset's step a tool call is dispatched to.
 
+### Sending messages to a running workflow
+
+Attach [`IncomingMessages`][pydantic_ai.capabilities.IncomingMessages] (without a `source`) alongside
+[`DBOSDurability`][pydantic_ai_harness.dbos.DBOSDurability] to let external callers send mid-run
+messages via [`send_to_run`][pydantic_ai_harness.dbos.send_to_run]:
+
+```python {test="skip - requires DBOS launch" gateway_toggle="skip"}
+from dbos import DBOS
+
+from pydantic_ai import Agent
+from pydantic_ai.capabilities import IncomingMessages
+from pydantic_ai_harness.dbos import DBOSDurability, send_to_run
+
+agent = Agent(
+    '{{ openai:medium }}',
+    name='assistant',
+    capabilities=[DBOSDurability(), IncomingMessages()],
+)
+
+
+@DBOS.workflow()
+async def assistant_workflow(prompt: str) -> str:
+    result = await agent.run(prompt)
+    return result.output
+
+
+async def steer(workflow_id: str) -> None:
+    await send_to_run(
+        workflow_id,
+        'Focus only on the EU region.',
+        message_id='steer-1',
+    )
+```
+
+Each checkpoint drains up to `max_per_read` portable-JSON notifications via zero-timeout
+`DBOS.recv_async`, deduplicated by `(topic, message_id)`. Note that `dbos.send_to_run` returns
+`None` and is best-effort with respect to run completion: a message submitted after the run's final
+read may remain unread in DBOS's notifications table. Applications that need atomic handoff into a
+follow-up run, UI inspection, cancellation, or tenant checks should pass an application-owned
+[`IncomingMessageSource`][pydantic_ai.capabilities.IncomingMessageSource] instead (see
+[Folding external messages into durable runs](../message-history.md#folding-external-messages-into-durable-runs)).
+When nesting multiple agents in one DBOS workflow, give each a distinct `IncomingMessages(address=...)`.
+
 
 ## Step Configuration
 

@@ -1309,7 +1309,12 @@ class TestReminder:
         ctx = _ctx()
         enqueued: list[object] = []
 
-        def record(*content: object, priority: object = 'asap', placement: object = 'append') -> None:
+        def record(
+            *content: object,
+            priority: object = 'asap',
+            placement: object = 'append',
+            enqueue_id: str | None = None,
+        ) -> None:
             enqueued.extend(content)
 
         ctx.enqueue = record
