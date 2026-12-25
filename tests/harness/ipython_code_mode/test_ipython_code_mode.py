@@ -1813,6 +1813,43 @@ class TestIPythonCodeModeKernelLifecycle:
         await kernel.shutdown()
         _assert_process_gone(pid)
 
+    async def test_shutdown_waits_for_a_killed_process_jupyter_client_gave_up_on(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """jupyter-client waits 5 seconds for the process it killed, then returns whether or not it has exited."""
+        monkeypatch.setattr('pydantic_ai_harness.ipython_code_mode._kernel._KILLED_EXIT_POLL_SECONDS', 0)
+        managers: list[AsyncKernelManager] = []
+
+        async def give_up(manager: AsyncKernelManager, now: bool = False) -> None:
+            # Kept, as collecting the manager would reap the process.
+            managers.append(manager)
+            assert manager.provisioner is not None
+            await manager.provisioner.kill()
+
+        kernel = IPythonKernel()
+        [pid] = await _run(IPythonCodeMode(kernel=kernel), 'import os\nos.getpid()')
+        monkeypatch.setattr(AsyncKernelManager, 'shutdown_kernel', give_up)
+        await kernel.shutdown()
+        _assert_process_gone(pid)
+        assert len(managers) == 1
+
+    async def test_shutdown_returns_when_the_killed_process_never_exits(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A process blocked in the operating system can outlive `SIGKILL`; `shutdown()` is shielded, so it must give up."""
+        monkeypatch.setattr('pydantic_ai_harness.ipython_code_mode._kernel._KILLED_EXIT_WAIT_SECONDS', 0)
+        polls = 0
+
+        async def never_exits(manager: AsyncKernelManager) -> bool:
+            nonlocal polls
+            polls += 1
+            assert polls == 1, '`shutdown()` kept waiting past its bound'
+            return True
+
+        kernel = IPythonKernel()
+        await kernel.start()
+        monkeypatch.setattr(AsyncKernelManager, 'is_alive', never_exits)
+        await kernel.shutdown()
+        assert polls == 1
+
     async def test_shutdown_returns_while_another_run_waits_on_a_tool(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr('pydantic_ai_harness.ipython_code_mode._kernel._SHUTDOWN_WAIT_SECONDS', 0.2)
         pids: list[int] = []
