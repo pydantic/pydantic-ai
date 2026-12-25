@@ -30,11 +30,14 @@ class CliRunner:
     monkeypatch: pytest.MonkeyPatch
     capsys: pytest.CaptureFixture[str]
 
-    def __call__(self, *args: str, cwd: Path | None = None, input: str = '/exit\n') -> CliResult:
+    def __call__(self, *args: str, cwd: Path | None = None, input: str = '/exit\n', prog: str = 'pax') -> CliResult:
         if cwd is not None:
             # Restored at teardown, including after `--worktree` changes into the checkout.
             self.monkeypatch.chdir(cwd)
-        self.monkeypatch.setattr(sys, 'argv', ['pax', *args])
+        self.monkeypatch.setattr(sys, 'argv', [prog, *args])
+        # From Python 3.14, argparse names the program from `__main__.__spec__` when there is one, and an earlier test in
+        # the same worker can leave one behind. Without one it uses `sys.argv[0]`, as for the installed `pax` command.
+        self.monkeypatch.setattr(sys.modules['__main__'], '__spec__', None)
         # Piped, so `isatty()` is false as in a subprocess fed from a pipe.
         self.monkeypatch.setattr(sys, 'stdin', io.StringIO(input))
         self.capsys.readouterr()

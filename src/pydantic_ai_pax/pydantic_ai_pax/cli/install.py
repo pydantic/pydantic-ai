@@ -60,9 +60,14 @@ def resume_argv(conversation_id: str | None, *, database: Path, saved: bool = Tr
     argv = [command_name(), '--resume' if saved else '--session-id']
     if conversation_id is not None:
         argv.append(conversation_id)
-    if database.resolve() != (config_dir() / 'config.db').resolve():
-        argv += ['--database', str(database.resolve())]
-    return argv
+    return argv + database_argv(database)
+
+
+def database_argv(database: Path) -> list[str]:
+    """`--database` and the settings `database` for a command to paste, or nothing when it is the default."""
+    return (
+        [] if database.resolve() == (config_dir() / 'config.db').resolve() else ['--database', str(database.resolve())]
+    )
 
 
 def agent_name() -> str:
