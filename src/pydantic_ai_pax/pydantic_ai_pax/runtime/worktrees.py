@@ -12,7 +12,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.runtime.git_command import git_environment, git_options
+from pydantic_ai_pax.runtime.git_command import git_environment, git_options, without_api_keys
 from pydantic_ai_pax.runtime.processes import git_executable
 from pydantic_ai_pax.ui.menus.worktree_cleanup import ask_removal
 from pydantic_ai_pax.ui.stderr_relay import terminal_stderr
@@ -154,11 +154,13 @@ def repository_root(path: Path) -> Path:
 def clone_or_fetch(*, url: str, path: Path) -> None:
     """Clone `url` into `path`, or fetch `origin` there when an earlier clone is in place; `ValueError` when Git fails."""
     try:
+        # A network clone or fetch may ask for credentials on the terminal, so it keeps prompts enabled.
+        env = without_api_keys(os.environ)
         if (path / '.git').exists():
-            _git('-C', str(path), 'fetch', '--quiet', '--prune', 'origin')
+            _git('-C', str(path), 'fetch', '--quiet', '--prune', 'origin', env=env)
         else:
             path.parent.mkdir(parents=True, exist_ok=True)
-            _git('clone', '--quiet', '--', url, str(path))
+            _git('clone', '--quiet', '--', url, str(path), env=env)
     except subprocess.CalledProcessError as exc:
         raise ValueError(f'Cannot fetch {url}: {exc.stderr.strip()}') from exc
     except OSError as exc:
@@ -453,12 +455,12 @@ def _prepare_removal_command(*, path: Path, common: Path, command: Sequence[str]
     return repo, [values.get(arg, arg) for arg in command]
 
 
-def _git(*args: str) -> str:
+def _git(*args: str, env: Mapping[str, str] | None = None) -> str:
     return subprocess.run(
         [git_executable(), *args],
         check=True,
         capture_output=True,
-        env=git_environment(),
+        env=git_environment() if env is None else env,
         text=True,
         # Git for Windows emits UTF-8; POSIX Git preserves path/ref bytes for Python's locale decoder.
         encoding='utf-8' if sys.platform == 'win32' else None,

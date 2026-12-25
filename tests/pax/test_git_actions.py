@@ -427,7 +427,7 @@ def sensor_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, 
             'case "$*" in\n'
             ' *"auth token"*) echo gho_fake ;;\n'
             ' *"auth login"*) echo "First copy your one-time code: ABCD-1234";'
-            ' echo "Open https://github.com/login/device to sign in"; sleep 5 ;;\n'
+            ' echo "Open https://github.com/login/device to sign in"; exec sleep 5 ;;\n'
             ' *) echo sensor-user ;;\n'
             'esac',
         ),
@@ -487,6 +487,9 @@ async def test_worktree_and_clone_hooks_never_see_api_keys(
     returncode, _ = await clone_repository(str(repo), destination)
     assert returncode == 0
     _assert_no_sensor_keys(log, 'hook post-checkout')
+    log.write_text('')
+    await anyio.to_thread.run_sync(partial(worktrees.clone_or_fetch, url=str(repo), path=repo.parent / 'clone-fetch'))
+    _assert_no_sensor_keys(log, 'git')
 
 
 async def test_diff_and_sandbox_seed_filters_never_see_api_keys(sensor_repo: tuple[Path, Path, Path]) -> None:
@@ -664,14 +667,14 @@ async def test_a_file_name_that_is_not_utf8_is_shown_and_committed(repo: Path) -
 async def test_a_workspace_gone_while_git_runs_is_reported_gone(tmp_path: Path) -> None:
     run = git_actions._run  # pyright: ignore[reportPrivateUsage]
     with pytest.raises(LookupError, match='no longer exists'):
-        await run(tmp_path / 'missing', 'git', 'status')
+        await run(tmp_path / 'missing', 'git', 'status', env={})
     (tmp_path / 'file').write_text('')
     with pytest.raises(LookupError, match='no longer exists'):
-        await run(tmp_path / 'file', 'git', 'status')
+        await run(tmp_path / 'file', 'git', 'status', env={})
     program = tmp_path / 'not-executable'
     program.write_text('')
     with pytest.raises(PermissionError):
-        await run(tmp_path, str(program))
+        await run(tmp_path, str(program), env={})
 
 
 async def test_a_branch_tracking_another_one_is_pushed_under_its_own_name(repo: Path, gh_state: Path) -> None:
@@ -685,9 +688,9 @@ async def test_a_branch_tracking_another_one_is_pushed_under_its_own_name(repo: 
 
 async def test_run_failures(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.raises(GitError, match=r'sleep 5 did not finish within 0.01 seconds'):
-        await git_actions._run(tmp_path, 'sleep', '5', timeout=0.01)  # pyright: ignore[reportPrivateUsage]
+        await git_actions._run(tmp_path, 'sleep', '5', timeout=0.01, env={})  # pyright: ignore[reportPrivateUsage]
     with pytest.raises(GitError, match='no-such-command-here is not installed'):
-        await git_actions._run(tmp_path, 'no-such-command-here', 'x')  # pyright: ignore[reportPrivateUsage]
+        await git_actions._run(tmp_path, 'no-such-command-here', 'x', env={})  # pyright: ignore[reportPrivateUsage]
 
     async def fail_timeout(*args: object, **kwargs: object) -> object:
         raise TimeoutError
