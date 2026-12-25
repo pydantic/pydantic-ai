@@ -430,3 +430,83 @@ async def test_embedding_response_after_abandonment_is_closed(allow_model_reques
         assert scope.cancelled_caught
     assert await anyio.to_thread.run_sync(endpoint.success.closed.wait, READINESS_WAIT_TIMEOUT)
     assert endpoint.attempts == 1
+
+
+class _MeetingBedrockClient:
+    """A Bedrock client whose calls, and first stream reads, only return once two of them are blocked at once."""
+
+    def __init__(self, max_pool_connections: int) -> None:
+        self.meta = SimpleNamespace(
+            endpoint_url='https://bedrock.stub',
+            events=HierarchicalEmitter(),
+            config=Config(max_pool_connections=max_pool_connections),
+        )
+        self.call = threading.Barrier(2, timeout=READINESS_WAIT_TIMEOUT)
+        self.read = threading.Barrier(2, timeout=READINESS_WAIT_TIMEOUT)
+
+    def converse(self, **_: Any) -> dict[str, Any]:
+        self.call.wait()
+        return {
+            'output': {'message': {'role': 'assistant', 'content': [{'text': 'hi'}]}},
+            'stopReason': 'end_turn',
+            'usage': {'inputTokens': 1, 'outputTokens': 1, 'totalTokens': 2},
+            'ResponseMetadata': {},
+        }
+
+    def converse_stream(self, **_: Any) -> dict[str, Any]:
+        self.call.wait()
+        return {'stream': _MeetingEventStream(self.read), 'ResponseMetadata': {}}
+
+
+@dataclass
+class _MeetingEventStream:
+    barrier: threading.Barrier
+
+    def __iter__(self) -> Iterator[dict[str, Any]]:
+        self.barrier.wait()
+        yield {'messageStart': {'role': 'assistant'}}
+        yield {'contentBlockDelta': {'contentBlockIndex': 0, 'delta': {'text': 'hi'}}}
+        yield {'messageStop': {'stopReason': 'end_turn'}}
+
+    def close(self) -> None:
+        pass
+
+
+@pytest.mark.parametrize('stream', [False, True])
+@pytest.mark.parametrize(
+    ('default_threads', 'max_pool_connections'),
+    [
+        pytest.param(1, 2, id='pool-above-default-limiter'),
+        pytest.param(2, 1, id='default-limiter-raised-past-pool'),
+    ],
+)
+async def test_concurrent_requests_get_the_larger_of_pool_and_default_limiter(
+    allow_model_requests: None, stream: bool, default_threads: int, max_pool_connections: int
+):
+    """Two requests are in flight at once if either the client's pool or AnyIO's default limiter allows two."""
+    model = BedrockConverseModel(
+        'us.amazon.nova-micro-v1:0',
+        provider=BedrockProvider(bedrock_client=cast(Any, _MeetingBedrockClient(max_pool_connections))),
+    )
+    messages: list[ModelMessage] = [ModelRequest.user_text_prompt('hi')]
+    texts: list[str | None] = []
+
+    async def request() -> None:
+        if stream:
+            async with model_request_stream(model, messages) as response:
+                async for _ in response:
+                    pass
+            texts.append(response.get().text)
+        else:
+            texts.append((await model_request(model, messages)).text)
+
+    limiter = anyio.to_thread.current_default_thread_limiter()
+    total_tokens = limiter.total_tokens
+    limiter.total_tokens = default_threads
+    try:
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(request)
+            tg.start_soon(request)
+    finally:
+        limiter.total_tokens = total_tokens
+    assert texts == ['hi', 'hi']

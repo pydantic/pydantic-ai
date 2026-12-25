@@ -14,8 +14,10 @@ from itertools import chain, count
 from threading import Lock
 from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar, assert_never, cast, overload
 from urllib.parse import parse_qs, urlparse
+from weakref import WeakKeyDictionary
 
 import anyio.to_thread
+from anyio.lowlevel import RunVar
 from pydantic_core import to_json
 from typing_extensions import ParamSpec, TypedDict
 
@@ -380,6 +382,29 @@ def _register_call_handlers(client: BedrockRuntimeClient) -> None:
             )
 
 
+_thread_limiters: RunVar[WeakKeyDictionary[Any, anyio.CapacityLimiter]] = RunVar('_bedrock_thread_limiters')
+
+
+def _thread_limiter(client: BedrockRuntimeClient) -> anyio.CapacityLimiter | None:
+    """What limits how many worker threads `client` blocks at once on this event loop, or `None` for AnyIO's default.
+
+    A client with more pooled connections than AnyIO's default limiter has threads gets a limiter of that size, as each
+    request in flight takes one of both. A smaller pool stays on the default limiter, and so does any client once the
+    application raises that one past the pool, so no client gets fewer threads than it would have by default.
+    """
+    pool_size: object = getattr(getattr(client.meta, 'config', None), 'max_pool_connections', None)
+    if not isinstance(pool_size, int) or pool_size <= anyio.to_thread.current_default_thread_limiter().total_tokens:
+        return None
+    try:
+        limiters = _thread_limiters.get()
+    except LookupError:
+        limiters = WeakKeyDictionary[Any, anyio.CapacityLimiter]()
+        _thread_limiters.set(limiters)
+    if (limiter := limiters.get(client)) is None:
+        limiter = limiters[client] = anyio.CapacityLimiter(pool_size)
+    return limiter
+
+
 async def _call_bedrock(
     client: BedrockRuntimeClient,
     method: Callable[..., _BedrockCallResult],
@@ -416,7 +441,7 @@ async def _call_bedrock(
         return result
 
     try:
-        return await anyio.to_thread.run_sync(call, abandon_on_cancel=True)
+        return await anyio.to_thread.run_sync(call, abandon_on_cancel=True, limiter=_thread_limiter(client))
     except anyio.get_cancelled_exc_class():
         abandoned.set()
         # Only when the thread finished just as the request was cancelled, which a test can't arrange reliably.
@@ -1552,6 +1577,7 @@ class BedrockConverseModel(Model[BaseClient]):
             _model_name=self.model_name,
             _model_profile=cast(BedrockModelProfile, self.profile),
             _event_stream=response['stream'],
+            _thread_limiter=_thread_limiter(self.client),
             _provider_name=self._provider.name,
             _model_id_namespace=self._provider.model_id_namespace,
             _provider_url=self.base_url,
@@ -2703,6 +2729,7 @@ class BedrockStreamedResponse(StreamedResponse):
     _provider_url: str
     _timestamp: datetime = field(default_factory=_utils.now_utc)
     _provider_response_id: str | None = None
+    _thread_limiter: anyio.CapacityLimiter | None = None
     _usage_received: bool | None = field(default=False, init=False)
     _tool_ids: dict[int, str] = field(default_factory=dict[int, str], init=False)
     # Bedrock streams native tool returns as deltas, which the parts manager doesn't support, so each is built up here
@@ -2736,7 +2763,7 @@ class BedrockStreamedResponse(StreamedResponse):
                 self.provider_response_id = self._provider_response_id
 
             chunk: ConverseStreamOutputTypeDef
-            async for chunk in _AsyncIteratorWrapper(self._event_stream):
+            async for chunk in _AsyncIteratorWrapper(self._event_stream, self._thread_limiter):
                 for event in self._map_chunk(chunk):
                     yield event
 
@@ -2931,8 +2958,9 @@ def _map_usage(usage_data: TokenUsageTypeDef, provider: str, provider_url: str, 
 class _AsyncIteratorWrapper(Generic[T]):
     """Wrap a synchronous iterator in an async iterator."""
 
-    def __init__(self, sync_iterator: Iterable[T]):
+    def __init__(self, sync_iterator: Iterable[T], limiter: anyio.CapacityLimiter | None = None):
         self.sync_iterator = iter(sync_iterator)
+        self.limiter = limiter
 
     def __aiter__(self):
         return self
@@ -2941,7 +2969,9 @@ class _AsyncIteratorWrapper(Generic[T]):
         try:
             # Given up on when the read is cancelled, rather than waited for until botocore's `read_timeout` passes;
             # closing the stream, as `BedrockStreamedResponse.close_stream` does on the way out, ends the read.
-            return await anyio.to_thread.run_sync(next, self.sync_iterator, abandon_on_cancel=True)
+            return await anyio.to_thread.run_sync(
+                next, self.sync_iterator, abandon_on_cancel=True, limiter=self.limiter
+            )
         except RuntimeError as e:
             if type(e.__cause__) is StopIteration:
                 raise StopAsyncIteration
