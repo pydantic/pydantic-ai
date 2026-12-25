@@ -717,6 +717,23 @@ Earlier tool results were cleared to save context. Call the tool again if you ne
         assert record.part.metadata is not None
         assert record.part.metadata[f'{key}cleared-results.v1'] == 4
 
+    async def test_a_counted_note_an_earlier_version_put_after_the_fixed_one_is_replaced(self) -> None:
+        """An earlier version doesn't know the fixed note, so it adds its counted one after it: one note replaces both."""
+        fixed = 'Earlier tool results were cleared to save context. Call the tool again if you need its result.'
+        counted = '3 earlier tool results were cleared to save context. Call the tool again if you need its result.'
+        key = 'pydantic-ai-harness.compaction.'
+        saved = CompactionPart(
+            content=f'Summary 1.\n\n{fixed}\n\n{counted}',
+            metadata={f'{key}cleared-results.v1': 3, f'{key}note.v1': f'{fixed}\n\n{counted}'},
+        )
+        clear = Agent(TestModel(), capabilities=[ClearToolResults(keep_pairs=1)])
+        cleared = await clear.compact_history(
+            [ModelRequest(parts=[saved]), _user('next'), *_reads(0, 3), _reply('done')]
+        )
+        [record] = cleared.compactions
+        assert record.part.content == f'Summary 1.\n\n{fixed}'
+        assert record.part.metadata == {f'{key}cleared-results.v1': 5, f'{key}note.v1': fixed}
+
     async def test_the_summary_prompt_asks_to_carry_the_original_request(self) -> None:
         prompts: list[str] = []
         await Agent(TestModel(), capabilities=[SummarizingCompaction(_summarizer(prompts))]).compact_history(

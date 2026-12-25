@@ -329,7 +329,9 @@ def with_cleared_note(messages: list[ModelMessage], cleared: int) -> tuple[list[
         earlier = metadata.get(CLEARED_NOTE_METADATA)
         text, notes = split_note(previous)
         if isinstance(earlier, int):
-            notes = notes.removesuffix(CLEARED_NOTE).removesuffix(_counted_cleared_note(earlier)).removesuffix('\n\n')
+            # An earlier version puts its counted note after a `CLEARED_NOTE` it doesn't know, so both can be there.
+            for note in (_counted_cleared_note(earlier), CLEARED_NOTE):
+                notes = notes.removesuffix(note).removesuffix('\n\n')
             cleared += earlier
         notes = f'{notes}\n\n{CLEARED_NOTE}' if notes else CLEARED_NOTE
         metadata[CLEARED_NOTE_METADATA] = cleared
