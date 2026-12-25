@@ -63,7 +63,7 @@ If you set [`log_level`][pydantic_ai.mcp.MCPToolset.log_level] and the server do
 
 ### Streamable HTTP
 
-The [Streamable HTTP](https://modelcontextprotocol.io/introduction#streamable-http) transport is the recommended way to connect to a remote MCP server.
+The [Streamable HTTP](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports#streamable-http) transport is the recommended way to connect to a remote MCP server.
 
 !!! note
     A Streamable HTTP `MCPToolset` requires an MCP server to be running and accepting HTTP connections before running the agent. Running the server is not managed by Pydantic AI.
