@@ -430,11 +430,42 @@ class StepCounter:
             return possessive
         return lambda position, then: iterate(position, then, 0)
 
+    def ambiguous_repeat(self, nodes: list[Node], flags: int) -> str | None:
+        """A generated string a non-possessive unbounded repeat's body matches in more than one way, or `None`."""
+        literals: set[str] = set()
+        _literal_characters(nodes, flags, literals)
+        for body, body_flags in _repeat_bodies(nodes, flags):
+            matcher = self._sequence(body, body_flags)
+            for sample in _sample_strings(body, body_flags, literals):
+                if not sample:
+                    continue
+                self._text, self._steps, self._budget, self._groups = sample, 0, _AMBIGUOUS_STEPS, {}
+                readings: list[int] = []
+
+                def counted(end: int, sample: str = sample) -> bool:
+                    if end == len(sample):
+                        readings.append(end)
+                        return len(readings) >= 2
+                    return False
+
+                with _recursion_limit(50 * len(sample) + 1_000):
+                    try:
+                        matcher(0, counted)
+                    except (StepBudgetExceeded, RecursionError):
+                        return sample
+                if len(readings) >= 2:
+                    return sample
+        return None
+
 
 _SAMPLE = 'aA0 _-./:=@"\'<>\\\n\t!#\x1b\x00\u200b'
 """Characters to try in a set or wildcard, besides the ones a pattern names."""
 GROWTH_LIMIT = 3
 """Doubling the input doubles a linear scan's added steps and quadruples a quadratic one's; this sits between."""
+_AMBIGUOUS_SAMPLES = 48
+"""How many strings per repeat body the ambiguity check in `linearity_failure` generates."""
+_AMBIGUOUS_STEPS = 200_000
+"""Steps allowed while counting one string's readings before that string is refused as too branching."""
 
 
 @dataclass
@@ -539,8 +570,118 @@ def shape(pattern: str, flags: int) -> Shape:
     return Shape(sorted(walk.units), reach, unbounded, walk.nodes)
 
 
+def _literal_characters(nodes: list[Node], flags: int, characters: set[str]) -> None:
+    """Every literal character in `nodes`, for choosing representatives a body sample can contain."""
+    for node in nodes:
+        if node.name == 'LITERAL':
+            characters.add(chr(_int(node.argument)))
+        elif node.name in _REPEATS:
+            _literal_characters(_repeat(node.argument)[2], flags, characters)
+        elif node.name == 'BRANCH':
+            _, alternatives = _pair(node.argument)
+            assert _is_object_list(alternatives)
+            for alternative in alternatives:
+                _literal_characters(_nodes(alternative), flags, characters)
+        elif node.name == 'SUBPATTERN':
+            body, body_flags = _group(node.argument, flags)
+            _literal_characters(body, body_flags, characters)
+        elif node.name == 'ATOMIC_GROUP':
+            _literal_characters(_nodes(node.argument), flags, characters)
+        elif node.name in ('ASSERT', 'ASSERT_NOT'):
+            _literal_characters(_nodes(_pair(node.argument)[1]), flags, characters)
+
+
+def _body_representatives(node: Node, flags: int, literals: set[str]) -> list[str]:
+    """Characters for `node` in a body sample: its first named representative, then the sampled and literal ones it matches."""
+    test = character_test(node, flags)
+    assert test is not None
+    representatives = [
+        *_representatives(node, test)[:1],
+        *(character for character in _SAMPLE if test(character)),
+        *(character for character in sorted(literals) if test(character)),
+    ]
+    return list(dict.fromkeys(representatives))[:8]
+
+
+def _sample_options(node: Node, flags: int, literals: set[str]) -> list[str]:
+    """Strings one node matches, for the ambiguity check's body samples."""
+    if character_test(node, flags) is not None:
+        return _body_representatives(node, flags, literals)
+    if node.name in _REPEATS:
+        low, high, body = _repeat(node.argument)
+        counts = list(range(low, min(high, low + 2, 3) + 1)) or [low]
+        if len(body) == 1 and character_test(body[0], flags) is not None:
+            return list(
+                dict.fromkeys(
+                    representative * count
+                    for count in counts
+                    for representative in _body_representatives(body[0], flags, literals)
+                )
+            )[:_AMBIGUOUS_SAMPLES]
+        return list(
+            dict.fromkeys(sample * count for count in counts for sample in _sample_strings(body, flags, literals))
+        )[:_AMBIGUOUS_SAMPLES]
+    if node.name == 'BRANCH':
+        _, alternatives = _pair(node.argument)
+        assert _is_object_list(alternatives)
+        return list(
+            dict.fromkeys(
+                sample
+                for alternative in alternatives
+                for sample in _sample_strings(_nodes(alternative), flags, literals)
+            )
+        )[:_AMBIGUOUS_SAMPLES]
+    if node.name == 'SUBPATTERN':
+        body, body_flags = _group(node.argument, flags)
+        return _sample_strings(body, body_flags, literals)
+    if node.name == 'ATOMIC_GROUP':
+        return _sample_strings(_nodes(node.argument), flags, literals)
+    return ['']
+
+
+def _sample_strings(nodes: list[Node], flags: int, literals: set[str]) -> list[str]:
+    """Strings `nodes` matches, up to `_AMBIGUOUS_SAMPLES` of them, for the ambiguity check."""
+    samples = ['']
+    for node in nodes:
+        options = _sample_options(node, flags, literals)
+        samples = list(dict.fromkeys(sample + option for sample in samples for option in options))[:_AMBIGUOUS_SAMPLES]
+    return samples
+
+
+def _repeat_bodies(nodes: list[Node], flags: int) -> list[tuple[list[Node], int]]:
+    """Bodies, with their flags, of the pattern's unbounded non-possessive repeats, in the order they appear."""
+    bodies: list[tuple[list[Node], int]] = []
+    for node in nodes:
+        if node.name in _REPEATS:
+            _, high, body = _repeat(node.argument)
+            if high == _UNBOUNDED and node.name != 'POSSESSIVE_REPEAT':
+                bodies.append((body, flags))
+            if not (len(body) == 1 and character_test(body[0], flags) is not None):
+                bodies += _repeat_bodies(body, flags)
+        elif node.name == 'BRANCH':
+            _, alternatives = _pair(node.argument)
+            assert _is_object_list(alternatives)
+            for alternative in alternatives:
+                bodies += _repeat_bodies(_nodes(alternative), flags)
+        elif node.name == 'SUBPATTERN':
+            body, body_flags = _group(node.argument, flags)
+            bodies += _repeat_bodies(body, body_flags)
+        elif node.name == 'ATOMIC_GROUP':
+            bodies += _repeat_bodies(_nodes(node.argument), flags)
+        elif node.name in ('ASSERT', 'ASSERT_NOT'):
+            bodies += _repeat_bodies(_nodes(_pair(node.argument)[1]), flags)
+    return bodies
+
+
 def linearity_failure(pattern: str, flags: int, method: Method = 'scan') -> str | None:
-    """How running `pattern` with `method` on repeated adversarial input fails to stay linear, or `None` if it stays linear.
+    """How running `pattern` with `method` on repeated adversarial input fails to stay linear, or is refused, or `None` if it stays linear.
+
+    One refusal comes first: an unbounded repeat that is not possessive -- a possessive repeat commits to its first
+    reading, so its body's other readings are never tried -- whose body matches one generated string in more than
+    one way is refused outright, naming that string. Pumping cannot bound such a body, because each wrong split
+    branches again at the next repeat. The search is capped, at `_AMBIGUOUS_SAMPLES` strings per body and
+    `_AMBIGUOUS_STEPS` steps per generated string, so a body ambiguous only across iterations, or only on a string the
+    generator does not produce, is not refused; the pumping below is the only check on those.
 
     Each pump unit is repeated into an input long enough to read past every bounded part of a match attempt, then
     followed by `!`, which few patterns accept, so the last attempts fail. Each run must find what `re` finds with the
@@ -552,6 +693,9 @@ def linearity_failure(pattern: str, flags: int, method: Method = 'scan') -> str 
     text before its repeat.
     """
     counter = StepCounter(pattern, flags)
+    nodes, pattern_flags = parse(pattern, flags)
+    if (ambiguous := counter.ambiguous_repeat(nodes, pattern_flags)) is not None:
+        return f'repeat body matches {ambiguous!r} in more than one way; make the repeat possessive or its alternatives disjoint'
     compiled = re.compile(pattern, flags)
     calls: dict[Method, tuple[Callable[[str, int], Scan], Callable[[str], list[tuple[int, int]]]]] = {
         'scan': (counter.scan, lambda text: [m.span() for m in compiled.finditer(text)]),
