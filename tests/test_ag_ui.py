@@ -3529,7 +3529,7 @@ def test_dump_load_roundtrip_thinking() -> None:
                     id='think-001',
                     signature='sig_xyz',
                     provider_name='anthropic',
-                    provider_details={'model': 'claude-sonnet-4-5'},
+                    provider_details={'raw_content': 'raw reasoning', 'model': 'claude-sonnet-4-5'},
                 ),
                 TextPart(content='Conclusion'),
             ]
@@ -3540,8 +3540,8 @@ def test_dump_load_roundtrip_thinking() -> None:
     reloaded = AGUIAdapter.load_messages(ag_ui_msgs)
     _sync_load_bookkeeping(original, reloaded)
 
-    # The unread `provider_details` key doesn't come back.
-    cast(ModelResponse, original[1]).parts[0].provider_details = None
+    # The unread `provider_details` key doesn't come back; the replay key does.
+    cast(ModelResponse, original[1]).parts[0].provider_details = {'raw_content': 'raw reasoning'}
     assert reloaded == original
 
 
@@ -5396,7 +5396,7 @@ def test_dump_load_roundtrip_binary_content() -> None:
                             content=BinaryImage(data=b'generated file content', media_type='image/png'),
                             id='file-001',
                             provider_name='openai',
-                            provider_details={'model': 'gpt-image'},
+                            provider_details={'thought_signature': 'sig-file', 'model': 'gpt-image'},
                         ),
                         TextPart(content='Here is your generated image.'),
                     ]
@@ -5451,10 +5451,10 @@ def test_dump_load_roundtrip_file_part(original: list[ModelMessage]) -> None:
     reloaded = AGUIAdapter.load_messages(ag_ui_msgs, preserve_file_data=True)
     _sync_load_bookkeeping(original, reloaded)
 
-    # The unread `provider_details` key doesn't come back.
+    # The unread `provider_details` key doesn't come back; the kept key does.
     for part in cast(ModelResponse, original[-1]).parts:
-        if isinstance(part, FilePart):
-            part.provider_details = None
+        if isinstance(part, FilePart) and part.provider_details:
+            part.provider_details = {'thought_signature': part.provider_details['thought_signature']}
     assert reloaded == original
 
 
