@@ -97,6 +97,8 @@ class Sessions(Generic[DepsT, OutputT]):
         """The conversation and title `named` heard last, which wins over one still waiting for the terminal."""
         self.on_resume: Callable[[Sequence[ModelMessage]], Awaitable[None]] | None = None
         """Told the restored history after each resume, so the shell can show it."""
+        self.before_switch: Callable[[], Awaitable[None]] = _nothing_held
+        """Awaited before the session picked in the browser replaces this one, so the shell can save what it held meanwhile."""
         self.relocate: Callable[[str], Awaitable[None]] | None = None
         """Moves the session into a directory, so `/resume ID` continues one where it was saved; `pax --web` only."""
         self.follow_imports: Callable[[str], Awaitable[None]] | None = None
@@ -555,6 +557,7 @@ class Sessions(Generic[DepsT, OutputT]):
         if self.session.running:
             # The browser opens mid-turn, but a running conversation cannot be swapped out.
             return f'A turn is running. Enter /resume {selected} to restore that session once it ends.'
+        await self.before_switch()
         return await self.resume(selected, allow_other_directory=True, unarchive=unarchive)
 
     async def _with_own_copies(
@@ -659,6 +662,10 @@ class Sessions(Generic[DepsT, OutputT]):
             + effects
             + conversation_text(list(reversed(saved.messages)))
         )
+
+
+async def _nothing_held() -> None:
+    """`Sessions.before_switch` where nothing is held for the conversation."""
 
 
 async def _not_shown(conversation_id: str) -> str | None:
