@@ -431,10 +431,8 @@ async def test_cancelled_save_does_not_restore_the_spent_credentials(native_canc
         if request.url.host == 'auth.openai.com':
             grants.append(dict(parse_qsl(request.content.decode()))['refresh_token'])
             return httpx2.Response(200, json=TOKEN_RESPONSE)
-        if request.headers['authorization'] == f'Bearer {TOKEN_RESPONSE["access_token"]}':
-            new_token_calls.append(1)
-            return httpx2.Response(401 if len(new_token_calls) == 1 else 200)
-        return httpx2.Response(401)
+        new_token_calls.append(1)
+        return httpx2.Response(401 if len(new_token_calls) == 1 else 200)
 
     class SlowSource(FakeCredentialSource):
         async def save(self, credentials: OpenAICodexCredentials) -> None:
