@@ -33,7 +33,7 @@ from pydantic_ai.output import OutputSpec
 from pydantic_ai.settings import ToolChoice, ToolOrOutput
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
-from pydantic_ai_harness import SubAgent, SubAgents, WrapUpAtLimits
+from pydantic_ai_harness import CodeMode, SubAgent, SubAgents, WrapUpAtLimits
 from pydantic_ai_harness.compaction import CompactOnRequest, SummarizingCompaction
 from pydantic_ai_harness.wrap_up_at_limits import DEFAULT_WRAP_UP_PROMPT, wrapped_up_by
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
@@ -236,6 +236,34 @@ class TestWrapUpAtLimits:
 
         assert result.output == 'what I found so far'
         assert sorted(looked_up) == ['a1', 'b1']
+        assert wrapped_up_by(result.new_messages()) == 'tool_calls_limit'
+
+    async def test_tool_calls_a_tool_makes_itself_are_reserved_for(self) -> None:
+        script = '\n'.join(f'await look_up(topic="t{i}")' for i in range(4))
+        tool_choices: list[ToolChoice] = []
+
+        def write_script(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            tool_choice = info.model_settings.get('tool_choice') if info.model_settings else None
+            tool_choices.append(tool_choice)
+            if tool_choice == 'none':
+                return ModelResponse(parts=[TextPart('what I found so far')])
+            return ModelResponse(parts=[ToolCallPart('run_code', {'code': script})])
+
+        agent = Agent(FunctionModel(write_script), capabilities=[CodeMode(), WrapUpAtLimits()])
+        looked_up: list[str] = []
+
+        @agent.tool_plain
+        def look_up(topic: str) -> str:
+            looked_up.append(topic)
+            return f'notes on {topic}'
+
+        # Each response holds a single `run_code` call, but its script's four calls count too: the first script
+        # leaves three of the eight calls, fewer than a second one makes.
+        result = await agent.run('Research', usage_limits=UsageLimits(tool_calls_limit=8))
+
+        assert result.output == 'what I found so far'
+        assert looked_up == ['t0', 't1', 't2', 't3']
+        assert tool_choices == [None, 'none']
         assert wrapped_up_by(result.new_messages()) == 'tool_calls_limit'
 
     @pytest.mark.parametrize(
