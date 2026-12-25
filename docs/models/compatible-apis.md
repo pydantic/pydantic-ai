@@ -520,6 +520,27 @@ If the service returns responses that don't match the OpenAI API, such as tool c
 
 [`OpenAIProvider`][pydantic_ai.providers.openai.OpenAIProvider] also takes a `base_url`, but it's for OpenAI itself, or a transparent proxy to it: it assumes OpenAI's models and features, such as [`system` messages mid-conversation](#mid-conversation-system-messages), and sends OpenAI's encrypted reasoning and compaction items to the endpoint.
 
+### GenMagic {#genmagic}
+
+[GenMagic](https://genmagic.co) serves models from many vendors through an [OpenAI-compatible Chat Completions API](https://genmagic.co/pay-as-you-go-ai-api) at `https://genmagic.co/api/v1`. Pass your [GenMagic API key](https://genmagic.co/app/api-keys) (`GENMAGIC_API_KEY` in their documentation) as `api_key`:
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
+
+provider = OpenAICompatibleProvider(
+    'genmagic',
+    base_url='https://genmagic.co/api/v1',
+    api_key='your-genmagic-api-key',
+)
+model = OpenAIChatModel('anthropic/claude-sonnet-5.5', provider=provider)
+agent = Agent(model)
+...
+```
+
+GenMagic names models `<vendor>/<model>`, so each model gets the profile of its family, as [Other endpoints](#other-endpoints) explains. `GET https://genmagic.co/api/v1/models?category=text` lists the current text and vision model IDs without an API key, and GenMagic also publishes a [full catalog](https://genmagic.co/models).
+
 ### GMI Cloud {#gmi-cloud}
 
 [GMI Cloud](https://www.gmicloud.ai/) serves models from many vendors through an [OpenAI-compatible Chat Completions API](https://docs.gmicloud.ai/inference-engine/api-reference/llm-api-reference) at `https://api.gmi-serving.com/v1`. Pass your [GMI Cloud API key](https://docs.gmicloud.ai/cluster-engine/user-management/api-keys) (`GMI_API_KEY` in their documentation) as `api_key`:
