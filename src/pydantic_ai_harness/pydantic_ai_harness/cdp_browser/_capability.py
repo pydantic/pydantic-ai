@@ -9,19 +9,49 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import KW_ONLY, dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, Self
+from typing import TYPE_CHECKING, Literal, Self, TypeGuard
 
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import KnownModelName, Model
-from pydantic_ai.tools import AgentDepsT
+from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai_harness._browser_egress import EgressPolicy
 from pydantic_ai_harness._combine import one_per_id
 from pydantic_ai_harness.cdp_browser._driver_config import CDPDriver
-from pydantic_ai_harness.cdp_browser._toolset import DEFAULT_ALLOWED_CDP_METHODS, CDPBrowserToolset, check_extra_args
+from pydantic_ai_harness.cdp_browser._toolset import (
+    DEFAULT_ALLOWED_CDP_METHODS,
+    AllowedDomainsFunc,
+    CDPBrowserToolset,
+    EgressPolicyFunc,
+    UserDataDirFunc,
+    call_resolver,
+    check_extra_args,
+    reject_per_run_callables_in_agent_scope,
+)
 
 if TYPE_CHECKING:
     from pydantic_ai.durable_exec import DurabilityEngineSpec
+
+
+def _is_object_sequence(value: object) -> TypeGuard[Sequence[object]]:
+    return isinstance(value, Sequence) and not isinstance(value, str | bytes | bytearray)
+
+
+def _validate_allowed_domains(raw: object) -> list[str]:
+    if not _is_object_sequence(raw):
+        got = 'None' if raw is None else type(raw).__name__
+        raise UserError(
+            f'`allowed_domains` callable must return a list of domain strings, got {got} (use [] to deny all).'
+        )
+    domains: list[str] = []
+    for item in raw:
+        if not isinstance(item, str):
+            raise UserError(
+                '`allowed_domains` callable must return a list of domain strings, '
+                f'got element of type {type(item).__name__}.'
+            )
+        domains.append(item)
+    return domains
 
 
 @dataclass
@@ -80,7 +110,7 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
     with no AppArmor profile of its own. A renderer exploit then runs with the agent's own access.
     """
 
-    user_data_dir: str | Path | None = None
+    user_data_dir: str | Path | UserDataDirFunc[AgentDepsT] | None = None
     """A Chrome profile directory to use and keep, so cookies, logins and storage carry over between runs.
 
     It must be new or empty on first use, never a person's own Chrome profile: each launch resets its site settings.
@@ -90,6 +120,9 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
     The run that launched it (in `'agent'` scope, its capability's close) waits for the runs in its process attached to
     it, for up to 30 seconds, before closing it, and a run starting meanwhile launches a new Chrome after it has closed;
     a run in another process loses its tab when the launching run ends.
+
+    Also accepts a sync/async `(ctx: RunContext) -> str | Path` per run (requires `session_scope='run'`; `None`,
+    blank, or empty `Path` raises `UserError`; make I/O callables `async`).
     """
 
     extra_args: Sequence[str] = ()
@@ -102,12 +135,15 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
     allowed_methods: Sequence[str] = DEFAULT_ALLOWED_CDP_METHODS
     """The CDP commands the model may send. Defaults to `DEFAULT_ALLOWED_CDP_METHODS`."""
 
-    allowed_domains: list[str] | None = None
+    allowed_domains: list[str] | AllowedDomainsFunc[AgentDepsT] | None = None
     """Egress allowlist. `None` (default) allows every public host.
 
     Each entry matches its exact host and any subdomain. It bounds top-level navigation and the requests a page's
     scripts use to move data (`fetch`, XHR, EventSource, `sendBeacon`); passive subresources and sub-frame documents
     are left alone. Pass an `EgressPolicy` as `policy` for anything this does not express.
+
+    Also accepts a sync/async `(ctx: RunContext) -> list[str]` per run (`[]` denies all; requires `session_scope='run'`;
+    invalid returns raise `UserError`; make I/O callables `async`).
     """
 
     block_private_addresses: bool = True
@@ -119,11 +155,14 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
     app or an internal dashboard.
     """
 
-    policy: EgressPolicy | None = None
+    policy: EgressPolicy | EgressPolicyFunc[AgentDepsT] | None = None
     """Full egress policy, the same `EgressPolicy` `PlaywrightBrowser` takes, for rules the shorthands cannot express.
 
     Mutually exclusive with `allowed_domains` and `block_private_addresses`. Absent from `from_spec`, since a
     policy subclass can carry arbitrary code.
+
+    Also accepts a sync/async `(ctx: RunContext) -> EgressPolicy` per run (requires `session_scope='run'`; invalid
+    returns raise `UserError`; make I/O callables `async`).
     """
 
     overlay: bool = False
@@ -160,9 +199,32 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
     To keep two, give each its own `id` and wrap them in `PrefixTools`.
     """
 
-    _policy: EgressPolicy = field(init=False, repr=False, compare=False)
+    _policy: EgressPolicy | EgressPolicyFunc[AgentDepsT] = field(init=False, repr=False, compare=False)
     _driver: CDPDriver | None = field(init=False, repr=False, compare=False)
     _shared: CDPBrowserToolset[AgentDepsT] | None = field(default=None, init=False, repr=False, compare=False)
+
+    def _has_per_run_callable(self) -> bool:
+        return (
+            callable(self.user_data_dir)
+            or callable(self.allowed_domains)
+            or (self.policy is not None and not isinstance(self.policy, EgressPolicy) and callable(self.policy))
+        )
+
+    def _build_policy_source(self) -> EgressPolicy | EgressPolicyFunc[AgentDepsT]:
+        if self.policy is not None:
+            return self.policy
+        if callable(self.allowed_domains):
+            domains_resolver = self.allowed_domains
+            block_private = self.block_private_addresses
+
+            async def _resolve_domains(ctx: RunContext[AgentDepsT]) -> EgressPolicy:
+                raw = await call_resolver(domains_resolver, ctx)
+                return EgressPolicy(
+                    allowed_domains=_validate_allowed_domains(raw), block_private_addresses=block_private
+                )
+
+            return _resolve_domains
+        return EgressPolicy(allowed_domains=self.allowed_domains, block_private_addresses=self.block_private_addresses)
 
     def __post_init__(self) -> None:
         if self.policy is not None and (self.allowed_domains is not None or not self.block_private_addresses):
@@ -174,14 +236,14 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
             raise UserError(
                 'overlay shows a person watching the browser where it acts, which needs a window: set headless=False.'
             )
+        if self.session_scope == 'agent' and self._has_per_run_callable():
+            reject_per_run_callables_in_agent_scope('user_data_dir, allowed_domains, or policy')
         # Normalized, so the same settings given in either form compare equal in `combine`.
         self.allowed_methods = tuple(self.allowed_methods)
         self.extra_args = check_extra_args(self.extra_args)
-        if self.user_data_dir is not None:
+        if isinstance(self.user_data_dir, str | Path):
             self.user_data_dir = Path(self.user_data_dir)
-        self._policy = self.policy or EgressPolicy(
-            allowed_domains=self.allowed_domains, block_private_addresses=self.block_private_addresses
-        )
+        self._policy = self._build_policy_source()
         self._driver = (
             None
             if self.driver is None
