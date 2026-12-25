@@ -1033,6 +1033,77 @@ If you keep a score, for instance to order work in a review queue, measure what 
 
 The Pydantic AI Harness [`ApprovalReviewer`](harness/approval-reviewer.md#risk-tiers) follows the same rule: it asks the reviewing model one question about a tool call, answered `yes`, `no`, or `unsure`, instead of grading risk on a scale against a threshold.
 
+#### Checking complete coverage of a large input {#coverage-validators}
+
+When an agent is asked to process every item of a large input (rows of a statement, files in a diff, records in an export), it can skip items and still return a confident answer. On small inputs (around 20 chunks), frontier models often cover every item without a check; on hundreds of items, omissions are common.
+
+Have your code list the expected IDs, ask the agent for one typed disposition per item, and use an [output validator](#output-validator-functions) to verify that every ID appears exactly once and that numeric totals reconcile. If anything is missing, duplicated, or off, raise [`ModelRetry`][pydantic_ai.exceptions.ModelRetry] naming the exact gap:
+
+```python {title="coverage_validator.py"}
+from collections import Counter
+from dataclasses import dataclass
+from decimal import Decimal
+from typing import Literal
+
+from pydantic import BaseModel
+
+from pydantic_ai import Agent, ModelRetry, RunContext
+
+
+@dataclass
+class ExpectedInput:
+    ids: list[str]
+    total_amount: Decimal
+
+
+class ItemDisposition(BaseModel):
+    id: str
+    outcome: Literal['approved', 'flagged', 'skipped']
+    amount: Decimal
+
+
+class BatchReview(BaseModel):
+    items: list[ItemDisposition]
+
+
+agent = Agent(
+    'openai:gpt-5.2',
+    deps_type=ExpectedInput,
+    output_type=BatchReview,
+    instructions='Return one disposition for every item id provided.',
+)
+
+
+@agent.output_validator
+def check_coverage(ctx: RunContext[ExpectedInput], output: BatchReview) -> BatchReview:
+    expected = set(ctx.deps.ids)
+    counts = Counter(item.id for item in output.items)
+
+    missing = sorted(expected - counts.keys())
+    extra = sorted(counts.keys() - expected)
+    duplicates = sorted(item_id for item_id, count in counts.items() if count > 1)
+    if missing or extra or duplicates:
+        problems = []
+        if missing:
+            problems.append(f'missing ids: {missing}')
+        if extra:
+            problems.append(f'unexpected ids: {extra}')
+        if duplicates:
+            problems.append(f'duplicate ids: {duplicates}')
+        raise ModelRetry('Coverage check failed: ' + '; '.join(problems))
+
+    total = sum((item.amount for item in output.items), Decimal('0'))
+    if total != ctx.deps.total_amount:
+        raise ModelRetry(
+            f'Total mismatch: got {total}, expected {ctx.deps.total_amount}. '
+            'Check the amount for each item.'
+        )
+
+    return output
+```
+
+This checks completeness and arithmetic in code instead of trusting the model to report what it covered.
+
 ## Image output
 
 Some models can generate images as part of their response, for example those that support the [Image Generation native tool](native-tools.md#image-generation-tool) and OpenAI models using the [Code Execution native tool](native-tools.md#code-execution-tool) when told to generate a chart.
