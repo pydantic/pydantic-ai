@@ -368,6 +368,47 @@ async def test_post_token_request_parses_nested_error_object():
     assert 'already been used' in unrejected
     assert 'the grant was rejected' not in unrejected
 
+    # A nested object with no code carries its message but earns no rejected-grant hint, and an
+    # empty nested object falls through to `error_description`: neither shows the raw body.
+    fallbacks = iter(
+        [
+            json.dumps({'error': {'message': 'boom'}}),
+            json.dumps({'error': {}, 'error_description': 'nested description'}),
+        ]
+    )
+
+    def fallback_handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(400, text=next(fallbacks), headers={'content-type': 'application/json'})
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(fallback_handler)) as client:
+        with pytest.raises(CredentialsRefreshError) as caught_message_only:
+            await _post_token_request(
+                'https://auth.openai.com/oauth/token',
+                {},
+                _token_response_ta,
+                provider_name='openai-codex',
+                http_client=client,
+                rejected_grant_errors=frozenset({'refresh_token_reused'}),
+            )
+        with pytest.raises(CredentialsRefreshError) as caught_empty:
+            await _post_token_request(
+                'https://auth.openai.com/oauth/token',
+                {},
+                _token_response_ta,
+                provider_name='openai-codex',
+                http_client=client,
+                rejected_grant_errors=frozenset({'refresh_token_reused'}),
+            )
+
+    message_only = caught_message_only.value.message
+    assert 'boom' in message_only
+    assert 'the grant was rejected' not in message_only
+    assert '"error"' not in message_only
+    empty = caught_empty.value.message
+    assert 'nested description' in empty
+    assert '"error_description"' not in empty
+    assert 'the grant was rejected' not in empty
+
 
 @pytest.mark.parametrize(
     'error',
