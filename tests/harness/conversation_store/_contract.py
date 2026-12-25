@@ -225,6 +225,17 @@ class ConversationStoreContract:
         )
         assert renamed.title == 'Oslo'
 
+    async def test_a_lone_surrogate_in_metadata_reads_back_from_record_and_listing(self, backend: Backend) -> None:
+        """Metadata is decoded with `json.loads`, which keeps a lone surrogate that `validate_json` rejects."""
+        metadata = {'text': 'a\ud800b', 'nested': {'items': ['\udfffc', {'key': '\ud800'}]}}
+        record = ConversationRecord(conversation_id='surrogate', head_id=None, metadata=metadata)
+        await backend.store.write_record(record, expected_revision=None)
+
+        read = await backend.store.read_record('surrogate')
+        assert read is not None
+        assert read.metadata == metadata
+        assert [listed.metadata for listed in await backend.store.read_records()] == [metadata]
+
     async def test_conversations_list_newest_first_by_scope_and_limit(self, backend: Backend) -> None:
         store = backend.store
         saved_at = datetime(2026, 1, 1, tzinfo=UTC)
