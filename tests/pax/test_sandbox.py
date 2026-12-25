@@ -2785,6 +2785,7 @@ class TestAgent37:
         await provider.close(backend)  # Closing again has nothing left to close.
         await provider.delete(ref)
         assert fake_agent37.instance is None
+        await provider.delete(ref)  # Deleting an instance that is already gone is fine.
         ref, backend = await provider.create(github=None)
         await provider.close(backend)
         await provider.delete(ref)

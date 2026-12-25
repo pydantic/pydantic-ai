@@ -93,7 +93,7 @@ def test_pax_mirrors_every_slim_extra_it_does_not_exclude() -> None:
     )
 
 
-def test_all_installs_every_extra_but_local() -> None:
+def test_all_installs_every_extra_but_local_or_agent37() -> None:
     # `agent37` is excluded here on purpose, not by the bracket filter alone: its dependency carries no
     # bracketed extra, because the base harness package already ships its backend, so `all` names no
     # `agent37` for it to install and every Pax install already has it.
@@ -104,7 +104,9 @@ def test_all_installs_every_extra_but_local() -> None:
     assert PAX['all'] == [
         f'pydantic-ai-slim[{",".join(sorted(MIRRORED))}]{SLIM_PIN}',
         f'pydantic-ai-harness[{",".join(sandboxes)}]{HARNESS_PIN}',
-    ], "Pax's `all` extra in src/pydantic_ai_pax/pyproject.toml must list every other extra but `local`."
+    ], (
+        "Pax's `all` extra in src/pydantic_ai_pax/pyproject.toml must list every other extra but `local` and `agent37` (whose backend the base harness package ships)."
+    )
 
 
 def test_pax_versions_and_pins_the_harness_like_the_harness_versions_itself() -> None:
