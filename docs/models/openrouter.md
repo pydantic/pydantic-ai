@@ -383,7 +383,7 @@ OpenRouter's own cost fields stay available under [`ModelResponse.provider_detai
 
 ## Decision models
 
-OpenRouter also serves [decision models](decision.md), such as Liquid's d1, Microsoft Decision and Perplexity's Decider, which answer typed questions with probabilities instead of writing text.
+OpenRouter also serves [decision models](decision.md), such as Liquid's d1, Microsoft Decision, Nace's Drex and Perplexity's Decider, which answer typed questions with probabilities instead of writing text.
 [`OpenRouterDecisionsModel`][pydantic_ai.models.openrouter_decisions.OpenRouterDecisionsModel] sends an agent's questions to OpenRouter's `/api/v1/systemone` endpoint.
 Select it with the `openrouter-decisions:` prefix and an OpenRouter model ID:
 
