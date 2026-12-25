@@ -1,6 +1,7 @@
 """Subscription login dispatch and Codex OAuth credential management."""
 
 import asyncio
+import secrets
 from collections.abc import Awaitable, Callable, Mapping
 from functools import partial
 from urllib.parse import parse_qs, urlparse
@@ -260,7 +261,9 @@ def code_from_paste(*, text: str, state: str) -> str:
     params = {name: values[0] for name, values in parse_qs(urlparse(text).query).items()}
     if 'code' not in params and 'error' not in params:
         return text
-    if params.get('state') != state:
+    # Compared in constant time on encoded bytes, so a non-ASCII `state` cannot raise.
+    supplied_state = params.get('state')
+    if supplied_state is None or not secrets.compare_digest(supplied_state.encode(), state.encode()):
         raise UserError('That URL belongs to a different login attempt. Run /login openai-codex again.')
     if error := params.get('error'):
         raise UserError(f'Authorization failed: {error}')

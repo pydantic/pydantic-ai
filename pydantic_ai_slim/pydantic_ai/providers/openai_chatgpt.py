@@ -26,6 +26,7 @@ from pydantic_ai.profiles.openai_chatgpt import openai_chatgpt_model_profile
 
 from ._oauth import OAuthFlow
 from ._oauth_provider import (
+    _UNUSABLE_REFRESH_TOKEN_ERRORS,  # pyright: ignore[reportPrivateUsage]
     CredentialsPersistenceError,
     CredentialsRefreshError,
     OAuthCredentialSource,
@@ -57,17 +58,6 @@ __all__ = (
 _PROVIDER_NAME = 'openai-chatgpt'
 _BASE_URL = 'https://api.openai.com/v1'
 _RESOURCE = 'https://api.openai.com/v1'
-_UNUSABLE_REFRESH_TOKEN_ERRORS = frozenset(
-    {
-        'invalid_grant',
-        'invalid_refresh_token',
-        'token_expired',
-        'refresh_token_expired',
-        'refresh_token_invalidated',
-        'refresh_token_reused',
-    }
-)
-"""Refresh error codes that mean the user has to sign in again."""
 _ISSUER = 'https://auth.openai.com'
 _AUTHORIZE_URL = 'https://auth.openai.com/api/accounts/authorize'
 _TOKEN_URL = 'https://auth.openai.com/api/accounts/oauth/token'

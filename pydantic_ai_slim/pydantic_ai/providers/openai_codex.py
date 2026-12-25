@@ -35,6 +35,7 @@ from pydantic_ai.profiles.openai_codex import openai_codex_model_profile
 
 from ._oauth import OAuthFlow
 from ._oauth_provider import (
+    _UNUSABLE_REFRESH_TOKEN_ERRORS,  # pyright: ignore[reportPrivateUsage]
     CredentialsPersistenceError,
     CredentialsRefreshError,
     OAuthCredentialSource,
@@ -201,7 +202,7 @@ async def _refresh_credentials(
     """Exchange the refresh token for a new credential set against the public Codex client.
 
     Raises [`CredentialsRefreshError`][pydantic_ai.providers.openai_codex.CredentialsRefreshError]
-    when the token endpoint rejects the grant (`invalid_grant` means a fresh authorization is
+    when the token endpoint rejects the grant (a rejected grant means a fresh authorization is
     required) or returns a malformed response.
     """
     data = await _post_token_request(
@@ -214,6 +215,7 @@ async def _refresh_credentials(
         _token_response_ta,
         provider_name=_PROVIDER_NAME,
         http_client=http_client,
+        rejected_grant_errors=_UNUSABLE_REFRESH_TOKEN_ERRORS,
     )
     return _credentials_from_token_response(data, fallback_account_id=credentials.account_id)
 

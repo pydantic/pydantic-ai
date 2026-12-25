@@ -102,7 +102,14 @@ class OAuthFlow(ABC, Generic[CredentialsT]):
                     self.send_error(400, 'Malformed request')
                     return
                 params = {name: values[0] for name, values in parse_qs(url.query).items()}
-                if url.path == callback_path and params.get('state') == expected_state:
+                # Compared in constant time on encoded bytes: the supplied `state` comes from
+                # whoever sends the request, and `compare_digest` on `str` raises on non-ASCII.
+                supplied_state = params.get('state')
+                if (
+                    url.path == callback_path
+                    and supplied_state is not None
+                    and secrets.compare_digest(supplied_state.encode(), expected_state.encode())
+                ):
                     if params.get('code'):
                         callback.update(params)
                     else:
