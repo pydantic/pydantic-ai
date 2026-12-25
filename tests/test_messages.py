@@ -1462,7 +1462,17 @@ def test_deferred_tool_events_serialization_roundtrip():
             calls=[ToolCallPart(tool_name='my_tool', args={'x': 0}, tool_call_id='call_1')],
             approvals=[ToolCallPart(tool_name='my_other_tool', args={'x': 1}, tool_call_id='approval_1')],
             metadata={'call_1': {'foo': 'bar'}},
-        )
+        ),
+        completed_results=ModelRequest(
+            parts=[
+                ToolReturnPart(
+                    tool_name='done_tool',
+                    content='done',
+                    tool_call_id='done_1',
+                    timestamp=datetime(2026, 1, 1, tzinfo=UTC),
+                )
+            ]
+        ),
     )
     serialized = adapter.dump_python(requests_event, mode='json')
     assert serialized == snapshot(
@@ -1500,7 +1510,8 @@ def test_deferred_tool_events_serialization_roundtrip():
             'event_kind': 'deferred_tool_requests',
         }
     )
-    assert adapter.validate_python(serialized) == requests_event
+    # `completed_results` repeats what earlier events carried, so it doesn't add to a durable engine's payload.
+    assert adapter.validate_python(serialized) == replace(requests_event, completed_results=None)
 
     results_event = DeferredToolResultsEvent(
         results=DeferredToolResults(

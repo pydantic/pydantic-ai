@@ -4545,6 +4545,8 @@ class ModelRequest:
     the run was abnormally terminated by an exception or cancellation before the request was sent to the model.
     In that case `parts` holds only the tool returns that were collected, and is empty if none were.
     Appears in [`capture_run_messages`][pydantic_ai.capture_run_messages] output so consumers can detect partial state.
+    A run given a history that ends on an interrupted request closes out the calls still unanswered instead of running
+    them.
     """
 
     def __post_init__(self) -> None:
@@ -8451,6 +8453,8 @@ def _append_request(clean_messages: list[ModelMessage], message: ModelRequest) -
             instructions=last_message.instructions or message.instructions,
             timestamp=message.timestamp or last_message.timestamp,
             metadata=_merged_reserved_metadata(last_message, message),
+            # An interrupted end stays one, so the calls it leaves unanswered are closed out.
+            state=message.state,
         )
         clean_messages[-1] = merged_message
     else:
@@ -10889,6 +10893,15 @@ class DeferredToolRequestsEvent:
     """The batch of tool calls that require external execution or approval."""
 
     _: KW_ONLY
+
+    completed_results: Annotated[ModelRequest | None, pydantic.Field(exclude=True)] = None
+    """The results of the step's other tool calls, which already ran, or `None` if there are none.
+
+    They aren't in [`RunContext.messages`][pydantic_ai.tools.RunContext.messages] yet while a handler waits. To save a
+    history that can be resumed if the process stops during the wait, append this request to those messages: a run
+    given that history and no new prompt then only runs the calls that were waiting. Always `None` in a realtime session.
+    Left out when the event is serialized, so an event handler a durable engine sends the event to gets `None`.
+    """
 
     event_kind: Literal['deferred_tool_requests'] = 'deferred_tool_requests'
     """Event type identifier, used as a discriminator."""

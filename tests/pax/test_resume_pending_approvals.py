@@ -5,7 +5,7 @@ import json
 import logging
 import os
 import sqlite3
-from collections.abc import Mapping, Sequence
+from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import closing
 from pathlib import Path
 
@@ -29,7 +29,7 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
-from pydantic_ai.models.function import AgentInfo
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.tools import DeferredToolResults, ToolApproved, ToolDefinition
 from pydantic_ai_harness.ask_user import (
     AskUser,
@@ -439,8 +439,8 @@ async def test_next_turn_deletes_unrestored_pending_row(tmp_path: Path, case: st
     assert ran == []
 
 
-async def test_resume_mixed_batch_falls_back_without_replaying_sibling(tmp_path: Path) -> None:
-    """Mixed batch: no checkpoint is saved, so resume loads the interrupted turn without re-executing the sibling."""
+async def test_resume_mixed_batch_reasks_without_replaying_sibling(tmp_path: Path) -> None:
+    """Mixed batch: the checkpoint keeps the completed sibling's result, so resume re-asks and runs only the held call."""
     workspace = tmp_path / 'work'
     workspace.mkdir()
     reads: list[str] = []
@@ -453,11 +453,11 @@ async def test_resume_mixed_batch_falls_back_without_replaying_sibling(tmp_path:
     assert reads == ['notes.txt']
     assert ran == []
 
-    unexpected: list[object] = []
+    asked: list[str] = []
 
-    async def approve(held: PermissionRequest) -> PermissionDecision:  # pragma: no cover
-        unexpected.append(held)
-        return PermissionDecision(approved=False)
+    async def approve(held: PermissionRequest) -> PermissionDecision:
+        asked.append(held.subject)
+        return PermissionDecision(approved=True)
 
     resumed, _output = _shell(
         workspace,
@@ -465,16 +465,41 @@ async def test_resume_mixed_batch_falls_back_without_replaying_sibling(tmp_path:
         _mixed_batch_agent(reads, ran, seen_returns),
         plugins=(approval_handler(approve),),
     )
-    await resumed.sessions.resume(conversation_id)
-    # No checkpoint for a mixed batch: the already-run sibling must not be replayed on resume.
-    store = resumed.session.pending_deferred_store
-    assert store is not None
-    assert await store.get(conversation_id) is None
-    assert resumed.session.pending_deferred is None
-    assert resumed.session.messages[-1].state == 'interrupted'
+    resumed.send_input(f'/resume {conversation_id}')
+    resumed.send_input('/exit')
+    assert await resumed.run() == 'exit'
+    await resumed.close('exit')
+    assert asked == [COMMAND]
+    assert reads == ['notes.txt']
+    assert ran == [COMMAND]
+    assert seen_returns == [{'read_file': 'contents of notes.txt', 'run_command': f'ran {COMMAND}'}]
+
+
+async def test_prompt_over_mixed_batch_pause_denies_only_the_held_call(tmp_path: Path) -> None:
+    """A prompt sent over a restored mixed-batch pause, or over a fork of it, runs neither call."""
+    workspace = tmp_path / 'work'
+    workspace.mkdir()
+    reads: list[str] = []
+    ran: list[str] = []
+    seen_returns: list[Mapping[str, object]] = []
+    conversation_id = await _crash_while_waiting_approval(
+        workspace, tmp_path / 'before', tmp_path / 'after', _mixed_batch_agent(reads, ran, seen_returns)
+    )
+    for fork in (True, False):
+        resumed, _output = _shell(workspace, tmp_path / 'after', _mixed_batch_agent(reads, ran, seen_returns))
+        await resumed.sessions.resume(conversation_id)
+        assert resumed.session.pending_deferred is not None
+        if fork:
+            await resumed.session.fork()
+        await resumed.session.prompt('never mind')
+        await resumed.close('exit')
     assert reads == ['notes.txt']
     assert ran == []
-    assert unexpected == []
+    assert [returns['read_file'] for returns in seen_returns] == ['contents of notes.txt'] * 2
+    assert [returns['run_command'] for returns in seen_returns] == [
+        'The tool call was interrupted before a result was produced.',
+        UNANSWERED,
+    ]
 
 
 async def test_startup_resume_reasks_pending_approval(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1238,8 +1263,8 @@ async def test_pending_deferred_store_and_notice_edges(
             await store.settle('x')
 
 
-async def test_resume_rich_sibling_falls_back_without_replaying_or_delivering(tmp_path: Path) -> None:
-    """A completed rich-return sibling in the paused batch: resume falls back interrupted, nothing re-runs or delivers."""
+async def test_resume_rich_sibling_keeps_its_content_without_replaying(tmp_path: Path) -> None:
+    """A completed sibling's `ToolReturn.content` is restored with the pause, and the sibling isn't run again."""
     workspace = tmp_path / 'work'
     workspace.mkdir()
 
@@ -1272,20 +1297,13 @@ async def test_resume_rich_sibling_falls_back_without_replaying_or_delivering(tm
         ],
     )
     rich_cid = await _crash_while_waiting_approval(workspace, tmp_path / 'rb', tmp_path / 'ra', rich_agent)
-    # The rich read completed before the pause in the same batch, so no checkpoint is saved and resume
-    # falls back to the interrupted turn: the approval is never re-asked and nothing re-executes.
-    # (The `content` delivery itself is covered by core's deferred-results tests.)
     assert reads == ['rich-1']
     probe, _ = _shell(workspace, tmp_path / 'ra', rich_agent)
     await probe.sessions.resume(rich_cid)
-    assert probe.session.pending_deferred is None
-    store = probe.session.pending_deferred_store
-    assert store is not None
-    assert await store.get(rich_cid) is None
-    assert probe.session.messages[-1].state == 'interrupted'
+    assert probe.session.pending_deferred is not None
     await probe.close('exit')
     assert reads == ['rich-1']
-    assert 'extra attachment note' not in str(probe.session.messages)
+    assert str(probe.session.messages).count('extra attachment note') == 1
     assert unexpected == []
 
 
@@ -2053,20 +2071,39 @@ async def test_clear_retries_settle_on_still_pending_row_after_lock(
     assert ran == []
 
 
+def _repeated_id_agent(ran: list[str]) -> Agent[None, str]:
+    """An agent whose response gives a completed call and one held for approval the same ID."""
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+        if any(isinstance(part, ToolReturnPart) for part in messages[-1].parts):
+            yield 'done'
+            return
+        yield {0: DeltaToolCall(name='read_file', json_args='{}', tool_call_id='same')}
+        yield {1: DeltaToolCall(name='publish', json_args='{}', tool_call_id='same')}
+
+    def read_file() -> str:
+        ran.append('read_file')
+        return 'contents'
+
+    def publish() -> str:
+        ran.append('publish')
+        return 'published'
+
+    tools = [Tool(read_file), Tool(publish, requires_approval=True)]
+    return Agent(FunctionModel(stream_function=stream), deps_type=type(None), tools=tools)
+
+
+def _approve_all() -> HandleDeferredToolCalls[None]:
+    return HandleDeferredToolCalls(handler=lambda ctx, requests: requests.build_results(approve_all=True))
+
+
 async def test_inline_settle_without_saved_checkpoint_leaves_row_alone(tmp_path: Path) -> None:
-    """An inline approval in a run that saved no checkpoint leaves another run's row alone."""
+    """An inline approval in a run whose pause core couldn't resume, so it saved none, leaves another run's row alone."""
     workspace = tmp_path / 'work'
     workspace.mkdir()
-    reads: list[str] = []
     ran: list[str] = []
-    seen: list[Mapping[str, object]] = []
 
-    async def approve(held: PermissionRequest) -> PermissionDecision:
-        return PermissionDecision(approved=True)
-
-    shell, _ = _shell(
-        workspace, tmp_path / 'guard_db', _mixed_batch_agent(reads, ran, seen), plugins=(approval_handler(approve),)
-    )
+    shell, _ = _shell(workspace, tmp_path / 'guard_db', _repeated_id_agent(ran), plugins=(_approve_all(),))
     store = shell.session.pending_deferred_store
     assert store is not None
     conversation_id = shell.session.summary.id
@@ -2082,7 +2119,7 @@ async def test_inline_settle_without_saved_checkpoint_leaves_row_alone(tmp_path:
     shell.send_input('/exit')
     assert await shell.run() == 'exit'
     await shell.close('exit')
-    assert ran == [COMMAND] and len(seen) == 1
+    assert ran == ['read_file', 'publish']
     row = await store.get(conversation_id)
     assert row is not None and row.run_id == 'foreign-run'
 
@@ -2116,14 +2153,9 @@ async def test_inline_settle_skips_flagged_row_it_did_not_save(
     )
     assert await store.settle(conversation_id)
 
-    reads: list[str] = []
     ran: list[str] = []
-    seen: list[Mapping[str, object]] = []
 
-    async def approve(held: PermissionRequest) -> PermissionDecision:
-        return PermissionDecision(approved=True)
-
-    resumed, _ = _shell(workspace, db_dir, _mixed_batch_agent(reads, ran, seen), plugins=(approval_handler(approve),))
+    resumed, _ = _shell(workspace, db_dir, _repeated_id_agent(ran), plugins=(_approve_all(),))
     resumed_store = resumed.session.pending_deferred_store
     assert resumed_store is not None
 
@@ -2139,7 +2171,7 @@ async def test_inline_settle_skips_flagged_row_it_did_not_save(
     with caplog.at_level(logging.INFO, logger='pydantic_ai_pax.runtime.pending_deferred'):
         assert await resumed.run() == 'exit'
     await resumed.close('exit')
-    assert ran == [COMMAND] and len(seen) == 1
+    assert ran == ['read_file', 'publish']
     assert 'Could not delete the answered pending pause yet' in caplog.text
     row = await resumed_store.get(conversation_id)
     assert row is not None and row.cancelled
