@@ -6,7 +6,7 @@ import inspect
 import json
 import uuid
 import warnings
-from collections.abc import AsyncIterator, Callable, MutableMapping, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any, Literal, cast
@@ -178,6 +178,7 @@ with try_import() as starlette_import_successful:
         DynamicToolOutputErrorPart,
         DynamicToolUIPart,
         FileUIPart,
+        ProviderMetadata,
         ReasoningUIPart,
         RegenerateMessage,
         SourceUrlUIPart,
@@ -10222,7 +10223,7 @@ async def test_adapter_text_part_with_provider_metadata():
     reloaded_messages = VercelAIAdapter.load_messages(ui_messages)
     _sync_load_bookkeeping(messages, reloaded_messages)
     # The unread `provider_details` keys don't come back.
-    cast(ModelResponse, messages[0]).parts[0].provider_details = None
+    message(messages, ModelResponse, index=0).parts[0].provider_details = None
     assert reloaded_messages == messages
 
 
@@ -10583,7 +10584,7 @@ async def test_adapter_file_part_with_provider_metadata():
     reloaded_messages = VercelAIAdapter.load_messages(ui_messages)
     _sync_load_bookkeeping(messages, reloaded_messages)
     # The unread `provider_details` key doesn't come back.
-    cast(ModelResponse, messages[0]).parts[0].provider_details = None
+    message(messages, ModelResponse, index=0).parts[0].provider_details = None
     assert reloaded_messages == messages
 
 
@@ -10720,8 +10721,8 @@ def test_load_ignores_non_dict_provider_details():
 
     https://github.com/pydantic/pydantic-ai/issues/12885
     """
-    forged: dict[str, Any] = {'pydantic_ai': {'provider_name': 'openai', 'provider_details': 'not-a-dict'}}
-    native_forged: dict[str, Any] = {
+    forged: ProviderMetadata = {'pydantic_ai': {'provider_name': 'openai', 'provider_details': 'not-a-dict'}}
+    native_forged: ProviderMetadata = {
         'pydantic_ai': {
             'provider_name': 'openai',
             'provider_details': 'not-a-dict',
@@ -10855,8 +10856,8 @@ async def test_adapter_builtin_tool_part_with_provider_metadata():
     reloaded_messages = VercelAIAdapter.load_messages(ui_messages)
     _sync_load_bookkeeping(messages, reloaded_messages)
     # The unread `provider_details` keys don't come back.
-    cast(ModelResponse, messages[1]).parts[0].provider_details = None
-    cast(ModelResponse, messages[1]).parts[1].provider_details = None
+    message(messages, ModelResponse, index=1).parts[0].provider_details = None
+    message(messages, ModelResponse, index=1).parts[1].provider_details = None
     assert reloaded_messages == messages
 
 
@@ -10932,8 +10933,8 @@ async def test_adapter_builtin_tool_error_part_with_provider_metadata():
     reloaded_messages = VercelAIAdapter.load_messages(ui_messages)
     _sync_load_bookkeeping(messages, reloaded_messages)
     # Neither part's unread `provider_details` keys come back: `error_code` is kept only on a tool search return.
-    cast(ModelResponse, messages[1]).parts[0].provider_details = None
-    cast(ModelResponse, messages[1]).parts[1].provider_details = None
+    message(messages, ModelResponse, index=1).parts[0].provider_details = None
+    message(messages, ModelResponse, index=1).parts[1].provider_details = None
     assert reloaded_messages == messages
 
 
@@ -18494,7 +18495,9 @@ async def test_appending_system_prompt_keeps_its_identity_through_client_held_hi
         ),
     ],
 )
-def test_load_malformed_system_prompt_identity(claim: dict[str, Any], expected: tuple[str | None, str | None]) -> None:
+def test_load_malformed_system_prompt_identity(
+    claim: ProviderMetadata, expected: tuple[str | None, str | None]
+) -> None:
     """A system prompt identity the client mangled loads without the fields it got wrong, and the prompt still loads.
 
     It is a unit test on hand-built messages: the claim is client-echoed, so no run produces a mangled one.
@@ -18515,34 +18518,42 @@ _UNREAD_KEY = 'unread_probe_key'
 _UNREAD_VALUE = 'retrieved chunk text'
 
 
-def _native_pair(call_details: dict[str, Any], return_details: dict[str, Any] | None = None) -> list[ModelResponsePart]:
+def _native_pair(
+    call_details: Mapping[str, object], return_details: Mapping[str, object] | None = None
+) -> list[ModelResponsePart]:
     return [
         NativeToolCallPart(
-            'web_search', {'q': 'x'}, tool_call_id='srv_1', provider_name='anthropic', provider_details=call_details
+            'web_search',
+            {'q': 'x'},
+            tool_call_id='srv_1',
+            provider_name='anthropic',
+            provider_details=dict(call_details),
         ),
         NativeToolReturnPart(
             'web_search',
             {'ok': True},
             tool_call_id='srv_1',
             provider_name='anthropic',
-            provider_details=return_details if return_details is not None else {_UNREAD_KEY: _UNREAD_VALUE},
+            provider_details=dict(return_details) if return_details is not None else {_UNREAD_KEY: _UNREAD_VALUE},
         ),
     ]
 
 
-def _search_pair(call_details: dict[str, Any], return_details: dict[str, Any] | None = None) -> list[ModelResponsePart]:
+def _search_pair(
+    call_details: Mapping[str, object], return_details: Mapping[str, object] | None = None
+) -> list[ModelResponsePart]:
     return [
         NativeToolSearchCallPart(
             args={'queries': ['w']},
             tool_call_id='srv_1',
             provider_name='anthropic',
-            provider_details=call_details,
+            provider_details=dict(call_details),
         ),
         NativeToolSearchReturnPart(
             content={'discovered_tools': [{'name': 'f'}]},
             tool_call_id='srv_1',
             provider_name='anthropic',
-            provider_details=return_details if return_details is not None else {_UNREAD_KEY: _UNREAD_VALUE},
+            provider_details=dict(return_details) if return_details is not None else {_UNREAD_KEY: _UNREAD_VALUE},
         ),
     ]
 
@@ -19125,7 +19136,7 @@ def _search_pair(call_details: dict[str, Any], return_details: dict[str, Any] | 
     ],
 )
 def test_dump_load_keeps_each_replayed_provider_details_key(
-    part_id: str, parts: list[ModelResponsePart], find_type: type[ModelResponsePart], key: str, value: Any
+    part_id: str, parts: list[ModelResponsePart], find_type: type[ModelResponsePart], key: str, value: object
 ) -> None:
     """One case per replay read in `messages.py`'s per-kind table: the read key survives a Vercel dump and load,
     and the unread key beside it does not.

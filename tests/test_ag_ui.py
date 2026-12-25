@@ -3541,7 +3541,7 @@ def test_dump_load_roundtrip_thinking() -> None:
     _sync_load_bookkeeping(original, reloaded)
 
     # The unread `provider_details` key doesn't come back; the replay key does.
-    cast(ModelResponse, original[1]).parts[0].provider_details = {'raw_content': 'raw reasoning'}
+    message(original, ModelResponse, index=1).parts[0].provider_details = {'raw_content': 'raw reasoning'}
     assert reloaded == original
 
 
@@ -5452,7 +5452,7 @@ def test_dump_load_roundtrip_file_part(original: list[ModelMessage]) -> None:
     _sync_load_bookkeeping(original, reloaded)
 
     # The unread `provider_details` key doesn't come back; the kept key does.
-    for part in cast(ModelResponse, original[-1]).parts:
+    for part in message(original, ModelResponse, index=-1).parts:
         if isinstance(part, FilePart) and part.provider_details:
             part.provider_details = {'thought_signature': part.provider_details['thought_signature']}
     assert reloaded == original
@@ -16008,7 +16008,9 @@ async def test_appending_system_prompt_keeps_its_identity_through_client_held_hi
         ),
     ],
 )
-def test_load_malformed_system_prompt_identity(claim: dict[str, Any], expected: tuple[str | None, str | None]) -> None:
+def test_load_malformed_system_prompt_identity(
+    claim: dict[str, object], expected: tuple[str | None, str | None]
+) -> None:
     """A system prompt identity the client mangled loads without the fields it got wrong, and the prompt still loads.
 
     It is a unit test on hand-built messages: the claim is client-echoed, so no run produces a mangled one.

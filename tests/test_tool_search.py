@@ -2203,9 +2203,7 @@ async def test_anthropic_regex_strategy_replay_preserves_variant(allow_model_req
     # Inspect the replayed Anthropic request. Content blocks are dicts on the request
     # path (params); flatten via comprehension so each replayed call's `name` shows up
     # in `names`.
-    blocks = [
-        cast('dict[str, Any]', block) for msg in kwargs['messages'] for block in cast('list[Any]', msg['content'])
-    ]
+    blocks = [block for msg in kwargs['messages'] for block in msg['content']]
     server_blocks = [block for block in blocks if block.get('type') == 'server_tool_use']
     names = [block['name'] for block in server_blocks]
     assert 'tool_search_tool_regex' in names
@@ -2265,9 +2263,7 @@ async def test_anthropic_regex_strategy_survives_vercel_round_trip(allow_model_r
 
     await agent.run('and again', message_history=reloaded)
     kwargs = get_mock_chat_completion_kwargs(mock_client)[0]
-    blocks = [
-        cast('dict[str, Any]', block) for msg in kwargs['messages'] for block in cast('list[Any]', msg['content'])
-    ]
+    blocks = [block for msg in kwargs['messages'] for block in msg['content']]
     server_blocks = [block for block in blocks if block.get('type') == 'server_tool_use']
     names = [block['name'] for block in server_blocks]
     assert 'tool_search_tool_regex' in names
@@ -2344,9 +2340,7 @@ async def test_anthropic_replayed_native_keys_survive_vercel_round_trip(allow_mo
     kwargs = get_mock_chat_completion_kwargs(mock_client)[0]
     payload = json.dumps(kwargs['messages'], default=str)
     assert 'retrieved chunk text' not in payload
-    blocks = [
-        cast('dict[str, Any]', block) for msg in kwargs['messages'] for block in cast('list[Any]', msg['content'])
-    ]
+    blocks = [block for msg in kwargs['messages'] for block in msg['content']]
     server_blocks = [block for block in blocks if block.get('type') == 'server_tool_use']
     code_blocks = [block for block in server_blocks if block.get('name') == 'bash_code_execution']
     assert code_blocks == snapshot(
