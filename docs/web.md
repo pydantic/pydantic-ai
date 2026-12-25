@@ -141,6 +141,19 @@ agent = Agent('{{ openai:medium }}')
 app = agent.to_web(instructions='Always respond in a friendly tone.')
 ```
 
+## Usage Limits
+
+Each chat run is subject to the default [`UsageLimits`][pydantic_ai.usage.UsageLimits], which allow 50 model requests per run. Pass `usage_limits` to raise or lower the request limit, or to [limit token usage](agent.md#usage-limits), for every run started from the UI:
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai.usage import UsageLimits
+
+agent = Agent('{{ openai:medium }}')
+
+app = agent.to_web(usage_limits=UsageLimits(request_limit=200, total_tokens_limit=500_000))
+```
+
 ## Tool Approval
 
 Tools that [require approval](deferred-tools.md#human-in-the-loop-tool-approval) are surfaced in the UI as approve/reject prompts: when the agent calls such a tool, the UI renders the pending call and lets you approve or deny it before the run continues. This works out of the box — no extra configuration is needed.
