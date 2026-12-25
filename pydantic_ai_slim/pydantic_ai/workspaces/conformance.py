@@ -7,6 +7,7 @@ Requires pytest and the anyio pytest plugin.
 
 from __future__ import annotations
 
+import sys
 import uuid
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager, suppress
@@ -396,6 +397,21 @@ class WorkspaceBackendSuite:
             assert await workspace.read_bytes(path) == b'\x00workspace\xff'
             await workspace.write_bytes(path, b'replaced')
             assert await workspace.read_bytes(path) == b'replaced'
+
+    async def test_read_range_returns_only_the_requested_bytes(self, backend: WorkspaceBackend) -> None:
+        workspace = Workspace(backend)
+        async with _scratch_dir(workspace) as root:
+            path = workspace.paths.join(root, 'data.bin')
+            data = bytes(range(256)) * 300
+            await workspace.write_bytes(path, data)
+            assert await workspace.read_range(path, length=5) == data[:5]
+            assert await workspace.read_range(path, offset=250, length=10) == data[250:260]
+            assert await workspace.read_range(path, offset=1, length=sys.maxsize) == data[1:]
+            assert await workspace.read_range(path, offset=len(data), length=1) == b''
+            with pytest.raises(FileNotFoundError):
+                await workspace.read_range(workspace.paths.join(root, 'missing'), length=1)
+            with pytest.raises(IsADirectoryError):
+                await workspace.read_range(root, length=1)
 
     async def test_exists(self, backend: WorkspaceBackend) -> None:
         workspace = Workspace(backend)

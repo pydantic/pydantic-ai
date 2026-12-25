@@ -463,6 +463,9 @@ class BubblewrapWorkspace(WrapperWorkspace):
     async def read_bytes(self, path: str) -> bytes:
         return await self._files.read_bytes(path)
 
+    async def read_range(self, path: str, *, offset: int = 0, length: int) -> bytes:
+        return await self._files.read_range(path, offset=offset, length=length)
+
     async def write_bytes(self, path: str, data: bytes) -> None:
         await self._files.write_bytes(path, data)
 

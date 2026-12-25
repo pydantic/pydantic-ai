@@ -43,6 +43,7 @@ from .protocol import (
     SupportsFilesystem,
     SupportsMove,
     SupportsPlatform,
+    SupportsReadRange,
     SupportsRealpath,
     SupportsRunInDirectory,
     WorkspaceBackend,
@@ -83,7 +84,8 @@ def _note_path(operation: str, path: str) -> None:
     Other operations it makes on the way, such as `move` removing its source, don't count.
     """
     call = _CALL_PATHS.get()
-    if call is not None and call.operation == operation:
+    # A wrapper's `read_range` can be built from its `read_bytes`.
+    if call is not None and operation in (call.operation, 'read_bytes' if call.operation == 'read_range' else None):
         call.paths.add(path)
 
 
@@ -100,6 +102,7 @@ def _sending(workspace: Workspace, operation: str, path: str) -> str:
 _TRACED_OPERATIONS = (
     'run',
     'read_bytes',
+    'read_range',
     'write_bytes',
     'stat',
     'list_dir',
@@ -162,7 +165,7 @@ def _record_result(
         span.set_attribute('file.size', len(data))
     elif isinstance(result, CommandResult):
         span.set_attribute('process.exit.code', result.exit_code)
-    elif isinstance(result, bytes):
+    elif operation == 'read_bytes' and isinstance(result, bytes):
         span.set_attribute('file.size', len(result))
 
 
@@ -344,7 +347,7 @@ def _decode_sized(output: str, path: str) -> bytes:
     return _decode(encoded, _size(size, path), path)
 
 
-_SHELL_TOOLS = ('base64', 'cp', 'dd', 'find', 'mkdir', 'mv', 'readlink', 'rm', 'wc')
+_SHELL_TOOLS = ('base64', 'cp', 'dd', 'find', 'head', 'mkdir', 'mv', 'readlink', 'rm', 'tail', 'wc')
 """The utilities `_ShellFilesystem` runs, beyond `sh` builtins."""
 
 
@@ -356,8 +359,9 @@ class _ShellFilesystem(SupportsFilesystem):
     utility assumptions and the base64 transfer overhead used here to preserve arbitrary bytes.
 
     It needs a POSIX `sh` with `test` and `printf`, plus `base64`, `cp`, `dd`, `mv`, `rm`, `mkdir`,
-    `find` and `wc`, and `readlink` for `realpath`. A path under a directory the command cannot search reads as missing:
-    `test -e` cannot tell a permission error from a missing path.
+    `find` and `wc`, `tail` and a `head` with `-c` (which POSIX lacks) for `read_range`, and `readlink` for
+    `realpath`. A path under a directory the command cannot search reads as missing: `test -e` cannot tell a
+    permission error from a missing path.
     """
 
     def __init__(self, backend: SupportsCommands):
@@ -382,6 +386,41 @@ class _ShellFilesystem(SupportsFilesystem):
                 pass
         raise await self._damaged_or_missing_tools(path)
 
+    async def read_range(self, path: str, *, offset: int = 0, length: int) -> bytes:
+        data = bytearray()
+        # One command per chunk, as in `_read_chunks`; a short chunk is the end of the file.
+        while (size := min(_SHELL_READ_CHUNK_BYTES, length - len(data))) > 0:
+            chunk = await self._read_range_chunk(path, offset + len(data), size)
+            data.extend(chunk)
+            if len(chunk) < size:
+                break
+        return bytes(data)
+
+    async def _read_range_chunk(self, path: str, offset: int, length: int) -> bytes:
+        quoted_path = shlex.quote(path)
+        # The size read isn't known in advance, and a pipeline reports only its last command's status. So a marker
+        # follows the file, and room for it follows the range: output that is neither full nor ends with it is damaged.
+        end = uuid.uuid4().hex.encode()
+        result = await self._run_read(
+            f'if test -d {quoted_path}; then exit {_SHELL_EXIT_IS_DIRECTORY}; '
+            f'elif test -f {quoted_path}; then test -r {quoted_path} || exit {_SHELL_EXIT_PERMISSION}; '
+            f'elif test -e {quoted_path}; then exit {_SHELL_EXIT_NOT_REGULAR}; '
+            f'else exit {_SHELL_EXIT_NOT_FOUND}; fi; '
+            f'{{ tail -c +{offset + 1} && printf %s {end.decode()}; }} < {quoted_path} 2>/dev/null '
+            f'| head -c {length + len(end)} | base64',
+            path,
+            'read',
+        )
+        try:
+            data = base64.b64decode(result.stdout)
+        except ValueError:
+            data = b''
+        if data.endswith(end):
+            return data.removesuffix(end)
+        if len(data) != length + len(end):
+            raise await self._damaged_or_missing_tools(path)
+        return data[:length]
+
     async def _damaged_or_missing_tools(self, path: str) -> WorkspaceError:
         # A missing `dd` or `base64` looks like damaged output: a pipe reports only its last command's status.
         tools = ' '.join(_SHELL_TOOLS)
@@ -393,24 +432,27 @@ class _ShellFilesystem(SupportsFilesystem):
             return _damaged(path)
         names = ', '.join(f'`{tool}`' for tool in missing)
         return WorkspaceError(
-            f'The workspace has no {names}, which its file operations need: it has no native filesystem, so they '
-            f'run as shell commands. Install them in the image (coreutils and findutils provide them).'
+            f'The workspace has no {names}, which its file operations need: those its backend has no native method '
+            f'for run as shell commands. Install them in the image (coreutils and findutils provide them).'
         )
 
     async def _read_chunks(self, source: str, size: int, path: str, what: str) -> bytes:
         data = bytearray()
         # One command per chunk keeps each command's output under the backend's output limit.
         for index in range((size + _SHELL_READ_CHUNK_BYTES - 1) // _SHELL_READ_CHUNK_BYTES):
-            try:
-                result = await self._backend.run(
-                    f'dd if={source} bs={_SHELL_READ_CHUNK_BYTES} skip={index} count=1 2>/dev/null | base64',
-                    shell=True,
-                )
-            except WorkspaceOutputLimitError as error:
-                raise WorkspaceError(f'shell filesystem {what} exceeded command output limit for {path!r}') from error
-            await self._raise_for_error(result, path)
+            result = await self._run_read(
+                f'dd if={source} bs={_SHELL_READ_CHUNK_BYTES} skip={index} count=1 2>/dev/null | base64', path, what
+            )
             data.extend(_decode(result.stdout, min(_SHELL_READ_CHUNK_BYTES, size - len(data)), path))
         return bytes(data)
+
+    async def _run_read(self, command: str, path: str, what: str) -> CommandResult:
+        try:
+            result = await self._backend.run(command, shell=True)
+        except WorkspaceOutputLimitError as error:
+            raise WorkspaceError(f'shell filesystem {what} exceeded command output limit for {path!r}') from error
+        await self._raise_for_error(result, path)
+        return result
 
     async def write_bytes(self, path: str, data: bytes) -> None:
         # Stage beside the resolved target so a failed transfer leaves it intact.
@@ -920,6 +962,35 @@ class Workspace(WorkspaceBackend):
         """Read a file's contents as bytes."""
         return await self._filesystem.read_bytes(_sending(self, 'read_bytes', await self.resolve(path)))
 
+    @_traced('read_range')
+    async def read_range(self, path: str, *, offset: int = 0, length: int) -> bytes:
+        """Read at most `length` bytes of a file, from `offset`.
+
+        Returns fewer at the end of the file, and `b''` from an `offset` past it. A negative `offset`, or a `length`
+        below 1, raises `ValueError`. Read one byte more than you accept to tell a file that is too large, in one
+        call and even while the file grows.
+
+        Uses the backend's [`SupportsReadRange`][pydantic_ai.workspaces.SupportsReadRange], else `tail` and `head -c`
+        in its POSIX shell (not its `read_bytes`), with one command per 64 KiB. Without either, or
+        through a wrapper that overrides `read_bytes` but not `read_range`, the whole file is read and only the part
+        returned, so memory isn't bounded.
+        """
+        if offset < 0:
+            raise ValueError('offset must not be negative')
+        if length < 1:
+            raise ValueError('length must be positive')
+        end = offset + length
+        if type(self).read_bytes is not Workspace.read_bytes:
+            # A wrapper's policy on reads, or its change to the bytes, applies here too.
+            return (await self.read_bytes(path))[offset:end]
+        path = _sending(self, 'read_range', await self.resolve(path))
+        backend = self._backend
+        if isinstance(backend, SupportsReadRange):
+            return await backend.read_range(path, offset=offset, length=length)
+        if isinstance(backend, SupportsCommands) and self.platform == 'posix':
+            return await _ShellFilesystem(backend).read_range(path, offset=offset, length=length)
+        return (await self._filesystem.read_bytes(path))[offset:end]
+
     @_traced('write_bytes')
     async def write_bytes(self, path: str, data: bytes) -> None:
         """Write bytes to a file, creating missing parents and replacing existing contents."""
@@ -1314,6 +1385,9 @@ class WrapperWorkspace(Workspace):
     built from its own file methods, so its policy applies to them too, rather than from the wrapped workspace's
     own, which would bypass it. Override `move` and `copy` as well to keep the backend's own, atomic ones. So does
     one that overrides `resolve`, which every file method calls with each path a tree copy reaches.
+
+    One that overrides `read_bytes` but not `read_range` gets `read_range` built from its `read_bytes`, which reads the
+    whole file.
 
     A wrapper whose policy is only its own `move` or `copy` can't be honored by an outer wrapper that builds them
     from file methods: that outer `move` or `copy` raises `UserError` before changing anything. Apply such a policy

@@ -68,6 +68,7 @@ WorkspaceMethod: TypeAlias = Literal[
     'ensure',
     'run',
     'read_bytes',
+    'read_range',
     'write_bytes',
     'stat',
     'list_dir',
@@ -127,6 +128,9 @@ class WorkspaceCall:
     env: dict[str, str] | None = None
     timeout: float | None = None
     cwd: str | None = None
+    offset: int = 0
+    length: int | None = None
+    """Set, with `offset`, only by `read_range`."""
 
     async def execute(self, workspace: Workspace) -> WorkspaceCallResult:
         match self.method:
@@ -149,6 +153,11 @@ class WorkspaceCall:
                 )
             case 'read_bytes':
                 return WorkspaceCallResult(data=await workspace.read_bytes(self.path))
+            case 'read_range':
+                assert self.length is not None
+                return WorkspaceCallResult(
+                    data=await workspace.read_range(self.path, offset=self.offset, length=self.length)
+                )
             case 'write_bytes':
                 await workspace.write_bytes(self.path, self.data)
                 return WorkspaceCallResult()
@@ -372,6 +381,11 @@ class DurableWorkspace(WrapperWorkspace):
         if not self._in_container():
             return await self.wrapped.read_bytes(path)
         return (await self._call(WorkspaceCall(method='read_bytes', path=path))).data
+
+    async def read_range(self, path: str, *, offset: int = 0, length: int) -> bytes:
+        if not self._in_container():
+            return await self.wrapped.read_range(path, offset=offset, length=length)
+        return (await self._call(WorkspaceCall(method='read_range', path=path, offset=offset, length=length))).data
 
     async def write_bytes(self, path: str, data: bytes) -> None:
         if not self._in_container():

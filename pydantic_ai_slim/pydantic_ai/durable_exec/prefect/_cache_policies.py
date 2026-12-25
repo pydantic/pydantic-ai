@@ -387,9 +387,8 @@ def _unset_newer_fields(obj: object) -> frozenset[str]:
         unset.add('_unforced_tool_choice')
     if isinstance(obj, CapabilityLoadDeltaPart | ToolAvailabilityDeltaPart):
         unset |= _unset_delta_fields(obj)
-    if isinstance(obj, WorkspaceCall) and not obj.destination:
-        # Only `move` and `copy` set it.
-        unset.add('destination')
+    if isinstance(obj, WorkspaceCall):
+        unset |= _unset_newer_workspace_call_fields(obj)
     if isinstance(obj, ModelResponse) and obj.pricing_provider is None:
         unset.add('pricing_provider')
     if isinstance(obj, ToolDefinition):
@@ -425,6 +424,17 @@ def _unset_lowered_system_prompt_fields(part: _CapabilityInstructionPart) -> set
         unset.add('dynamic_ref')
     if not part.forwarded:
         unset.add('forwarded')
+    return unset
+
+
+def _unset_newer_workspace_call_fields(call: WorkspaceCall) -> set[str]:
+    unset: set[str] = set()
+    if not call.destination:
+        # Only `move` and `copy` set it.
+        unset.add('destination')
+    if call.length is None:
+        # Only `read_range` sets them.
+        unset |= {'offset', 'length'}
     return unset
 
 
