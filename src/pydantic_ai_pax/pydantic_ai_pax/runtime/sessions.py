@@ -97,6 +97,8 @@ class Sessions(Generic[DepsT, OutputT]):
         """The conversation and title `named` heard last, which wins over one still waiting for the terminal."""
         self.on_resume: Callable[[Sequence[ModelMessage]], Awaitable[None]] | None = None
         """Told the restored history after each resume, so the shell can show it."""
+        self.before_switch: Callable[[], Awaitable[None]] | None = None
+        """Awaited before `resume` leaves the current conversation, so the shell can save what it still holds for it."""
         self.relocate: Callable[[str], Awaitable[None]] | None = None
         """Moves the session into a directory, so `/resume ID` continues one where it was saved; `pax --web` only."""
         self.follow_imports: Callable[[str], Awaitable[None]] | None = None
@@ -141,6 +143,8 @@ class Sessions(Generic[DepsT, OutputT]):
         target = continuation.conversation_id
         if target != conversation_id and (shown := await self.show_live(target)) is not None:
             return shown
+        if self.before_switch is not None:
+            await self.before_switch()
         # Held from before moving directory, so no other session resumes it meanwhile.
         with self.session.claim(target):
             moved = await self._move_to(target, allow_other_directory=allow_other_directory)

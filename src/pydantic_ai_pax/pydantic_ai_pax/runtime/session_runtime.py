@@ -1635,10 +1635,11 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             spawn=self.fork_session,
             fire=self.loader.fire,
             models=self.context.store.models,
-            branch=lambda: fork_conversation(self.session),
+            branch=lambda: fork_conversation(self.session, before_fork=self._save_shell_parts),
             model_word=self._fork_model,
         )
         self.sessions.quiet = self.forks.quiet
+        self.sessions.before_switch = self._save_shell_parts
         self.session.on_unread_steering = self._report_unread_steering
         self.session.on_setup_error = self.capability_failed
         self.session.on_usage_changed = self.refresh_cost
@@ -2764,7 +2765,10 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             await line.done.wait()
 
     async def _save_shell_parts(self) -> None:
-        """Save finished `!` lines' parts for the next prompt; only the read loop does, between runs."""
+        """Save finished `!` lines' parts for the next prompt, between runs.
+
+        The read loop does, and `/resume` and `/fork` do once their menu closes, as a line can end while it is open.
+        """
         if not self._shell_parts or self.session.running:
             return
         finished, self._shell_parts = self._shell_parts, []
