@@ -23,7 +23,7 @@ from pydantic_ai_pax.builtin_plugins.sandbox.providers.base import (
     SANDBOX_ENV,
     ClientProvider,
     GitHubCredential,
-    not_installed,
+    check_extra_or_key,
     saved_key,
 )
 from pydantic_ai_pax.builtin_plugins.sandbox.seed import SandboxBackend
@@ -47,18 +47,18 @@ class Agent37Provider(ClientProvider['httpx2.AsyncClient']):
     def missing(self, *, desktop: bool = False) -> str | None:
         if desktop:
             return 'Agent37 has no desktop for /computer-use. Use another provider, such as e2b or daytona.'
-        if (
-            missing := not_installed(
-                title=self.title, extra='agent37', modules=('pydantic_ai_harness.agent37_sandbox',)
-            )
-        ) is not None:
-            return missing
-        if saved_key(KEY_NAME) is None:
-            return (
+        # The module named is the harness backend's, not the extra's: the base harness package ships it, so the
+        # provider behind `agent37` is never the missing module in practice.
+        return check_extra_or_key(
+            title=self.title,
+            extra='agent37',
+            add_keys=(
                 f'Add your Agent37 API key in /keys as {KEY_NAME}. '
                 'Make one at https://www.agent37.com/docs/agents-api/concepts#two-planes-one-key.'
-            )
-        return None
+            ),
+            keys=[KEY_NAME],
+            modules=('pydantic_ai_harness.agent37_sandbox',),
+        )
 
     def _client(self) -> 'httpx2.AsyncClient':
         import httpx2
@@ -103,6 +103,9 @@ class Agent37Provider(ClientProvider['httpx2.AsyncClient']):
             await backend.working_dir()  # Creates the instance, waits until it runs, and makes `working_dir`.
         except BaseException:
             # The instance may exist already: the backend waits for it and makes the working folder after creating it.
+            # A create whose response was lost leaves an instance Pax never learns the id of, and `_rollback` cannot
+            # destroy it: the harness owns the create's idempotency key, so recovering it needs the harness to expose
+            # that key or the created ref earlier. Until then the instance bills until deleted.
             await self._rollback(client, backend)
             raise
         assert backend.ref is not None

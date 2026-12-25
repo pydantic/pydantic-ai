@@ -160,9 +160,11 @@ def not_installed(*, title: str, extra: str, modules: Sequence[str] = ()) -> str
     return None
 
 
-def check_extra_or_key(*, title: str, extra: str, add_keys: str, keys: Sequence[str]) -> str | None:
+def check_extra_or_key(
+    *, title: str, extra: str, add_keys: str, keys: Sequence[str], modules: Sequence[str] = ()
+) -> str | None:
     """What `missing` says when `extra` is not installed, or `add_keys` when any of `keys` is not saved; else `None`."""
-    if (missing := not_installed(title=title, extra=extra)) is not None:
+    if (missing := not_installed(title=title, extra=extra, modules=modules)) is not None:
         return missing
     return add_keys if any(saved_key(key) is None for key in keys) else None
 
