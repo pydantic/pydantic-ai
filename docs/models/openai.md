@@ -320,7 +320,28 @@ With [`OpenAIChatModel`](#chat-completions-api), use [`OpenAIChatModelSettings`]
 
 ### Safety identifier
 
-OpenAI uses a [safety identifier](https://developers.openai.com/api/docs/guides/safety-best-practices#implement-safety-identifiers) to detect end users who may be violating its usage policies. Set it with [`openai_safety_identifier`][pydantic_ai.models.openai.OpenAIChatModelSettings.openai_safety_identifier] on both the Responses and Chat Completions APIs; nothing is sent when it is unset. Pass a hash of the end user's ID, such as their username or email address, so that no identifying information reaches OpenAI.
+OpenAI uses a [safety identifier](https://developers.openai.com/api/docs/guides/safety-best-practices#implement-safety-identifiers) to detect end users who may be violating its usage policies. Set it with [`openai_safety_identifier`][pydantic_ai.models.openai.OpenAIChatModelSettings.openai_safety_identifier] on both the Responses and Chat Completions APIs; nothing is sent when it is unset. Pass a keyed hash of the end user's ID, such as an HMAC, so that no identifying information reaches OpenAI: a plain hash of a username or email address can be reversed by hashing likely values. To send it for a run's [`user_id`](../agent.md#run-user-id), which Pydantic AI doesn't add to requests itself, build it in [dynamic model settings](../agent.md#dynamic-model-settings):
+
+```python {title="run_user_id_provider.py" run_agent="agent"}
+import hmac
+import os
+
+from pydantic_ai import Agent, RunContext
+from pydantic_ai.models.openai import OpenAIChatModelSettings
+
+# A long random key from your secret configuration, never one written in code: raises if it's missing.
+USER_ID_HASH_KEY = os.environ['USER_ID_HASH_KEY'].encode()
+
+
+def end_user_settings(ctx: RunContext) -> OpenAIChatModelSettings:
+    if ctx.user_id is None:
+        return {}
+    digest = hmac.new(USER_ID_HASH_KEY, ctx.user_id.encode(), 'sha256').hexdigest()
+    return {'openai_safety_identifier': digest}
+
+
+agent = Agent('{{ openai:medium }}', model_settings=end_user_settings)
+```
 
 OpenAI is replacing the `user` field, which [`openai_user`][pydantic_ai.models.openai.OpenAIChatModelSettings.openai_user] sends, with `safety_identifier` and `prompt_cache_key`.
 
