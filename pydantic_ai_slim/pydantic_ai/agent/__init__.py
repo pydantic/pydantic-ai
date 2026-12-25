@@ -209,7 +209,11 @@ from ..toolsets.combined import CombinedToolset
 from ..toolsets.function import FunctionToolset
 from ..toolsets.prepared import PreparedToolset
 from ..workspaces import UnavailableWorkspace, Workspace, WorkspaceBackend, WorkspaceRef
-from ..workspaces.unavailable import HOST_WORKSPACE, NO_WORKSPACE
+from ..workspaces.unavailable import (
+    HOST_WORKSPACE,
+    is_unattached_workspace,
+    unattached_workspace,
+)
 from ..workspaces.workspace import workspace_layers
 from .abstract import (
     AbstractAgent,
@@ -936,6 +940,11 @@ def _select_post_for_run_workspace(
             history_ref=history_ref,
             has_resolvers=pre_run_root._has_get_workspace or run_capability._has_get_workspace,  # pyright: ignore[reportPrivateUsage]
         )
+        if history_ref is not None:
+            # No workspace capability claimed the history's workspace, so the run keeps the automatic
+            # placeholder, but every later use of it should still name the workspace the conversation
+            # continues in. `unattached` keeps it distinguishable from a caller's `UnavailableWorkspace`.
+            initial_ctx.workspace = Workspace(unattached_workspace(history_ref))
 
 
 @dataclasses.dataclass
@@ -2908,10 +2917,10 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             )
         requested_ref = workspace if isinstance(workspace, WorkspaceRef) else None
         # `'new'` asks for a fresh environment, so the ref in history is not offered.
-        # A run's automatic `NO_WORKSPACE` is not an explicit refusal: a child can choose its own
+        # A run's automatic unattached placeholder is not an explicit refusal: a child can choose its own
         # capability. A caller-built `UnavailableWorkspace` remains explicit.
         # Do not inspect `.backend` on `DurableWorkspace`: workflow-side backend access is forbidden.
-        is_unattached = type(workspace) is Workspace and workspace.backend is NO_WORKSPACE
+        is_unattached = type(workspace) is Workspace and is_unattached_workspace(workspace.backend)
         offered_ref = historical_workspace_ref if workspace is None or is_unattached else requested_ref
         explicit = (
             None

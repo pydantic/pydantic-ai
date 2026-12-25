@@ -1802,12 +1802,18 @@ async def test_historical_workspace_ref_without_capability_stays_unavailable() -
 
     @agent.tool
     async def probe(ctx: RunContext[None]) -> str:
-        with pytest.raises(WorkspaceUnavailableError, match='No workspace is attached'):
+        with pytest.raises(WorkspaceUnavailableError, match='No workspace is attached') as exc_info:
             await ctx.workspace.run(['true'])
+        message = str(exc_info.value)
+        assert 'The message history continues in workspace `missing:remote`' in message
+        assert 'attach the capability that provides `missing` workspaces' in message
         return 'unavailable'
 
     result = await agent.run(None, message_history=[historical])
     assert result.output == '{"probe":"unavailable"}'
+    # The run's workspace keeps the history hint after the run, for any later caller or deferred copy.
+    with pytest.raises(WorkspaceUnavailableError, match='missing:remote'):
+        await result.workspace.run(['true'])
 
 
 async def test_a_result_still_round_trips_through_json_when_a_workspace_was_used() -> None:

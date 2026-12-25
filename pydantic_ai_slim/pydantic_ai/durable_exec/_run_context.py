@@ -27,7 +27,7 @@ from pydantic_ai.messages import CapabilityEvent, CustomEvent, ToolKindLike
 from pydantic_ai.tools import RunContext, SpanReference, ToolDefinition
 from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai.workspaces import Workspace, WorkspaceRef
-from pydantic_ai.workspaces.unavailable import NO_WORKSPACE, UnavailableWorkspace
+from pydantic_ai.workspaces.unavailable import NO_WORKSPACE, UnavailableWorkspace, is_unattached_workspace
 
 from ._toolset import (
     CompactionRequestGuard,
@@ -532,7 +532,7 @@ def _restore_workspace(ctx: RunContext[Any], agent: AbstractAgent[Any, Any], eng
     """
     workspace = ctx.__dict__.get('workspace')
     ref = ctx.__dict__.get('workspace_ref')
-    if not isinstance(workspace, Workspace) or workspace.backend is not NO_WORKSPACE:
+    if not isinstance(workspace, Workspace) or not is_unattached_workspace(workspace.backend):
         return
     if not isinstance(ref, WorkspaceRef):
         return

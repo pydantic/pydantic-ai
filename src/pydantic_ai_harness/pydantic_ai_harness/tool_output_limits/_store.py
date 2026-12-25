@@ -27,7 +27,6 @@ import anyio.to_thread
 
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.workspaces import Workspace, WorkspaceBackend
-from pydantic_ai.workspaces.unavailable import NO_WORKSPACE
 from pydantic_ai_harness._private_dir import check_private_dir
 from pydantic_ai_harness._workspace import (
     METADATA_DIR,
@@ -36,6 +35,7 @@ from pydantic_ai_harness._workspace import (
     metadata_dir,
     restrict_metadata_dir,
     secondary_workspace,
+    unattached_reason,
 )
 
 SPILL_DIR = 'tool-output'
@@ -126,7 +126,7 @@ class WorkspaceOverflowStore:
         # With no workspace attached nothing can be stored: `UserError` lets callers warn or guide
         # the model, where core's placeholder would raise `WorkspaceUnavailableError` and end the run.
         if is_unattached(workspace):
-            raise UserError(NO_WORKSPACE.reason)
+            raise UserError(unattached_reason(workspace))
         return workspace
 
     async def write(self, workspace: Workspace, key: str, data: bytes) -> str:

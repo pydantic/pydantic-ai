@@ -39,7 +39,7 @@ from pydantic_ai.workspaces import (
     WrapperWorkspace,
 )
 from pydantic_ai.workspaces._authority_paths import authority_layer, is_within
-from pydantic_ai.workspaces.unavailable import NO_WORKSPACE
+from pydantic_ai.workspaces.unavailable import NO_WORKSPACE, is_unattached_workspace
 from pydantic_ai.workspaces.workspace import workspace_layers
 from pydantic_ai_harness._private_dir import restrict_private_dir
 from pydantic_ai_harness.bubblewrap_sandbox._workspace import BubblewrapWorkspace
@@ -119,7 +119,13 @@ def is_unattached(workspace: Workspace) -> bool:
 
     Unlike an `UnavailableWorkspace` passed on purpose, it is not a choice, so it gets a setup hint.
     """
-    return innermost_backend(workspace) is NO_WORKSPACE
+    return is_unattached_workspace(innermost_backend(workspace))
+
+
+def unattached_reason(workspace: Workspace) -> str:
+    """The setup hint for an unattached `workspace`, including any workspace its message history names."""
+    backend = innermost_backend(workspace)
+    return backend.reason if isinstance(backend, UnavailableWorkspace) else NO_WORKSPACE.reason
 
 
 _LOCAL_CAPABILITIES = {'local': 'LocalWorkspace', 'windows': 'WindowsWorkspace'}
