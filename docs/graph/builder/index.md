@@ -257,6 +257,11 @@ Each event is the batch of [`GraphTask`][pydantic_graph.graph_builder.GraphTask]
 
 If the run ends while other tasks are still running, such as when the first of several mapped items reaches the end node, the run cancels those tasks. The code inside your `async with graph.iter()` block keeps running after the loop; only a cancellation from an enclosing scope interrupts it.
 
+If a task raises, catch the exception inside `async with graph.iter(...)` and inspect `run.next_task`.
+Its [`ErrorMarker`][pydantic_graph.graph_builder.ErrorMarker] has a `failed_task` field that identifies the task even when several branches run the same step with equal inputs.
+If the step is safe to repeat and its inputs are reusable, build a fresh [`GraphTaskRequest`][pydantic_graph.graph_builder.GraphTaskRequest] from the task's `node_id`, `inputs` and `fork_stack`. Call `run.override_next([request])` and continue iterating.
+Retrying preserves any changes the failed attempt made to shared state. If a stream raises during iteration, `failed_task` identifies the map consuming it. Retrying that map cannot restart the stream.
+
 ### Visualizing Graphs
 
 Generate Mermaid diagrams of your graph structure using [`graph.render()`][pydantic_graph.graph_builder.Graph.render]:
