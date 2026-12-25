@@ -53,6 +53,7 @@ everything it does, in detail. For an overview with screenshots, start with the
 | `/cost` | Total retained-history and auxiliary cost and tokens |
 | `/copy [N]` | Copy the last response's Markdown to the clipboard, or the `N`th-latest |
 | `/resume [ID\|claude\|codex]` | Browse or restore a saved session, or import one from Claude Code or Codex |
+| `/rename [TITLE]` | Rename this session, also while a turn runs; no title shows the current one (alias `/name`) |
 | `/clear` | Start a new session on a clear screen (alias `/new`) |
 | `/fork [[@MODEL] PROMPT]` | No arguments opens a picker to fork this session from a chosen turn into a new saved session; with a prompt, runs a copy in the background; `/fork cancel N` stops one |
 | `/forks` | Show this session's background forks |
@@ -992,7 +993,7 @@ repository symlinks can select any readable file beneath it. See
 [Repo Context](../../../docs/harness/repo-context.md#shared-instruction-symlinks)
 for symlink loading, scope, and backend requirements.
 
-Interactive commands: `/login`, `/set` (alias `/settings`), `/system-prompt`, `/theme`, `/model`, `/model add`, `/model decision`, `/model settings`, `/model chains`, `/help`, `/clear` (alias `/new`), `/resume`, `/diffs`, `/tasks`, `/exit`, `/config`,
+Interactive commands: `/login`, `/set` (alias `/settings`), `/system-prompt`, `/theme`, `/model`, `/model add`, `/model decision`, `/model settings`, `/model chains`, `/help`, `/clear` (alias `/new`), `/rename` (alias `/name`), `/resume`, `/diffs`, `/tasks`, `/exit`, `/config`,
 `/plugins`, `/reload`, `/update`, `/usage`, `/cost`, `/copy`, `/fork`, `/forks`, `/compact` and `/auto-compact` from the built-in `compaction` plugin, and `/refine` and `/reflect` from the built-in `refinement` plugin.
 Tab completion suggests commands, settings, boolean values, plugin identifiers,
 and paths after `@`. Suggestions match any substring, case-sensitively. While
@@ -4238,8 +4239,8 @@ only from the session's folder, so Pax names that folder when it is not the one 
 When the folder was removed, for example with its worktree, Pax says so and prints `pax --resume`,
 whose browser can continue the session where you are. The line above the command quotes the folder
 and session ID it names as it would an argument, since pasting both lines runs that line too, and
-nothing prints when one of them cannot be quoted. Nothing prints for a session no prompt was saved
-in, or when `/update` restarts Pax. `-p`, `--web`, and `acp` print no command, and a process that is
+nothing prints when one of them cannot be quoted. Nothing prints for a session no prompt or `/rename`
+was saved in, or when `/update` restarts Pax. `-p`, `--web`, and `acp` print no command, and a process that is
 killed, such as by closing the terminal, cannot print one.
 
 From Python, `chat(on_resumable_exit=...)` receives that session's ID and folder.
@@ -4283,7 +4284,8 @@ The browser follows Code Puppy's project/session design:
   with newer messages first. Left returns to projects.
 - `/` searches across projects, including saved user/assistant text. `s` cycles
   recent, message-count, and token-count sorting. `m` loads another 200 summaries.
-- `r` sets a manual title, which the namer will not overwrite. `d` asks for
+- `r` sets a manual title, which the namer will not overwrite, as `/rename TITLE` does
+  for the current session, saving it if no prompt has yet. `d` asks for
   confirmation before deletion. The active session cannot be deleted.
 - Esc goes back, and from a transcript keeps the search; Ctrl+C closes. The footer drops the
   hints that do not fit but keeps the one that closes. Narrow screens show one focused pane at a time.
@@ -5409,7 +5411,9 @@ session's state to the terminal through three OSC channels:
   when the last running turn finishes (or `idle` when cancelled), and `clear` on exit.
 - **OSC 0 tab title** (`title`, `auto` by default): sets the tab title to the
   active plan step while a turn runs, else the conversation title, saving the
-  shell's title first and restoring it on `/new` or exit. In `auto` mode it is
+  shell's title first and restoring it on `/new` or exit. A title you typed, with
+  `/rename` or `r` in `/resume`, stays on the tab instead of plan steps, and
+  `/rename` says so when Pax isn't setting the tab title. In `auto` mode it is
   sent only to terminals known to honour the `CSI 22;0t`/`23;0t` title stack
   (Ghostty, WezTerm, iTerm2, Kitty, VS Code/xterm.js, Windows Terminal,
   VTE 0.56+, xterm). Sent unwrapped inside tmux (`title='on'`), where tmux

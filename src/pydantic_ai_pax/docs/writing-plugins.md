@@ -150,9 +150,9 @@ startup or preventing other handlers from running.
 
 `on_conversation_changed` receives a `ConversationChanged` event after `/new`, `/clear`,
 and `/resume`, when the first prompt of a new conversation gives it a title, and when
-background naming, a rename in the `/resume` browser, or `host.sessions.rename` retitles the current
-conversation.
-`title` is `None` until the first prompt is saved. A startup `--resume SESSION-ID`, a `--continue`
+background naming, `/rename`, a rename in the `/resume` browser, or `host.sessions.rename` retitles the
+current conversation.
+`title` is `None` until the first prompt or a `/rename` is saved. A startup `--resume SESSION-ID`, a `--continue`
 that finds a session, `--session-id`, or `--fork-session` is applied before plugins load, so `on_session_start` already sees that
 conversation in `host.conversation`, and `SessionStart.conversation_chosen` says so; a session
 picked from the `--resume` browser arrives as this event. The event fires once per change,
@@ -1267,7 +1267,7 @@ status row still name the selected one, and `/compact` and session naming (witho
 `sessions.naming_model`) run on it. It isn't entered: `async with` it around requests you send,
 so its client closes after them, unless `model` is `None`: the agent's own model may be in use by a
 run or task, so never enter that one. `conversation_id` is the ID `--resume` restores it by, and
-`title` its saved title (`None` until the first prompt is saved); `on_conversation_changed` says
+`title` its saved title (`None` until the first prompt or a `/rename` is saved); `on_conversation_changed` says
 when either changes. `await resume(conversation_id)` switches to a saved conversation and
 shows its history, as `/resume ID` does, returning the notice to show: it only restores
 history, never runs the model or replays a tool. Call it between turns, for example from

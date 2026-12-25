@@ -230,6 +230,7 @@ from pydantic_ai_pax.ui.rendering.tool_output import (
 )
 from pydantic_ai_pax.ui.rendering.usage_report import session_usage
 from pydantic_ai_pax.ui.rendering.welcome import print_welcome
+from pydantic_ai_pax.ui.terminal_osc import osc_title, terminal_writable
 
 DepsT = TypeVar('DepsT')
 OutputT = TypeVar('OutputT')
@@ -1023,6 +1024,16 @@ def _register_session_commands(commands: Commands, shell: 'SessionRuntime[DepsT,
             args_during_turn=True,
         )
     )
+    rename = Command(
+        name='rename',
+        description='Rename this session: /rename TITLE; no title shows the current one',
+        handler=shell.rename_command,
+        raw=True,
+        during_turn=True,
+        args_during_turn=True,
+    )
+    commands.register(rename)
+    commands.register(replace(rename, name='name', description='Alias of /rename'))
     commands.register(
         Command(name='reload', description='Reload Pax code without restarting', handler=shell.request_reload)
     )
@@ -1995,6 +2006,25 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             return False
         copy_text(text, output=output)
         return True
+
+    async def rename_command(self, args: list[str]) -> str:
+        """`/rename TITLE` retitles this session, saying so if its terminal tab won't show it; bare, it shows the title."""
+        if not args:
+            title = self.session.title
+            shown = 'This session has no title yet.' if title is None else f'Session title: {title}'
+            return f'{shown}\nUsage: /rename TITLE'
+        await self.sessions.rename(self.session.conversation_id, args[0])
+        return f'Renamed this session to: {self.session.title}{self._tab_title_note()}'
+
+    def _tab_title_note(self) -> str:
+        """How to have Pax title the terminal's tab, when one shows this session under another title."""
+        if self.terminal is None or not terminal_writable(self.console):
+            return ''
+        if self.terminal.title_state.last == osc_title(self.session.title or ''):
+            return ''
+        if self.loader.loaded('terminal_status') is None:
+            return "\nPax isn't setting the tab title: turn that on with /plugins enable terminal_status."
+        return "\nPax isn't setting the tab title here: set Tab title to on in /plugins configure terminal_status."
 
     def request_reload(self, args: list[str]) -> str:
         if args:
