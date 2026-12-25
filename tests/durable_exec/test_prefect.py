@@ -147,6 +147,7 @@ from pydantic_ai.exceptions import (
 )
 from pydantic_ai.messages import (
     AgentInstructionSource,
+    AudioUrl,
     Authority,
     CapabilityPart,
     CapabilitySource,
@@ -154,6 +155,7 @@ from pydantic_ai.messages import (
     DataCapabilityPart,
     InstructionCapabilityPart,
     LoadCapabilityReturnPart,
+    ModelMessagesTypeAdapter,
     OperatorSource,
     OperatorText,
     RunInstructionSource,
@@ -8710,3 +8712,119 @@ def test_an_operator_description_authority_is_left_out_of_a_cache_key_and_a_lowe
 
     assert key_for(tool_def) == snapshot('b075d6fdfe3850c5171e8f4914a70f22')
     assert key_for(replace(tool_def, description_authority='none')) != key_for(tool_def)
+
+
+def test_cache_policy_hashes_roundtripped_message_values_equally():
+    """A message and its `ModelMessagesTypeAdapter` JSON round-trip key the same.
+
+    An integral float field such as `audio_seconds=0` reloads as `0.0`, and loading a media item fills private
+    fields from its public `media_type` and `identifier`. Neither may fork the key and re-run a task.
+
+    A unit test, not a VCR one: a cache key never appears in a recorded exchange, so only the projection can pin it.
+    """
+    cache_policy = PrefectAgentInputs()
+    mock_task_ctx = MagicMock()
+
+    def key_for(value: Any) -> str | None:
+        return cache_policy.compute_key(task_ctx=mock_task_ctx, inputs={'value': value}, flow_parameters={})
+
+    def roundtrip(item: Any) -> Any:
+        dumped = ModelMessagesTypeAdapter.dump_json([ModelRequest(parts=[UserPromptPart(content=[item])])])
+        loaded = ModelMessagesTypeAdapter.validate_json(dumped)[0]
+        assert isinstance(loaded, ModelRequest)
+        part = loaded.parts[0]
+        assert isinstance(part, UserPromptPart)
+        return part.content[0]
+
+    response = ModelResponse(parts=[TextPart(content='hi')], model_name='test')
+    loaded_response = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json([response]))[0]
+    image = ImageUrl(url='https://example.com/cat.png')
+    uploaded = UploadedFile(file_id='file-abc123', provider_name='openai')
+
+    assert key_for(response) == key_for(loaded_response)
+    assert key_for(image) == key_for(roundtrip(image))
+    assert key_for(uploaded) == key_for(roundtrip(uploaded))
+
+    assert key_for(image) != key_for(ImageUrl(url='https://example.com/dog.png'))
+    assert key_for(image) != key_for(ImageUrl(url='https://example.com/cat.png', media_type='image/jpeg'))
+    assert key_for(uploaded) != key_for(UploadedFile(file_id='file-def456', provider_name='openai'))
+    assert key_for(uploaded) != key_for(UploadedFile(file_id='file-abc123', provider_name='openai', identifier='other'))
+
+    # An explicit `media_type` or `identifier` equal to the auto-filled public value keys the same as the
+    # auto-filled item; a different explicit value still keys apart.
+    assert key_for(image) == key_for(ImageUrl(url='https://example.com/cat.png', media_type=image.media_type))
+    assert key_for(image) == key_for(ImageUrl(url='https://example.com/cat.png', identifier=image.identifier))
+    assert key_for(uploaded) == key_for(
+        UploadedFile(file_id='file-abc123', provider_name='openai', media_type=uploaded.media_type)
+    )
+    assert key_for(uploaded) == key_for(
+        UploadedFile(file_id='file-abc123', provider_name='openai', identifier=uploaded.identifier)
+    )
+    assert key_for(uploaded) != key_for(
+        UploadedFile(file_id='file-abc123', provider_name='openai', media_type='image/png')
+    )
+
+    audio = AudioUrl(url='https://example.com/tone.mp3')
+    assert key_for(audio) == key_for(roundtrip(audio))
+
+    assert key_for(RequestUsage(audio_seconds=0)) == key_for(RequestUsage(audio_seconds=0.0))
+    assert key_for(RequestUsage(audio_seconds=2)) == key_for(RequestUsage(audio_seconds=2.0))
+    assert key_for(RequestUsage(audio_seconds=0.0)) != key_for(RequestUsage(audio_seconds=1.0))
+    assert key_for(RequestUsage(audio_seconds=1.5)) != key_for(RequestUsage(audio_seconds=1))
+
+    # A user dataclass's own `audio_seconds` field is not normalized: `2` and `2.0` keep different keys.
+    @dataclass
+    class Deps:
+        audio_seconds: float
+
+    assert key_for(Deps(audio_seconds=2)) != key_for(Deps(audio_seconds=2.0))
+
+    # A URL whose media type cannot be inferred projects `_media_type` as `None` on both sides of the round-trip.
+    extensionless = ImageUrl(url='https://example.com/cat')
+    assert key_for(extensionless) == key_for(roundtrip(extensionless))
+    assert key_for(extensionless) != key_for(ImageUrl(url='https://example.com/cat', media_type='image/png'))
+
+
+async def test_flow_cache_reuses_result_for_roundtripped_model_response():
+    executed: list[str] = []
+
+    @task(cache_policy=DEFAULT_PYDANTIC_AI_CACHE_POLICY, persist_result=True)
+    async def call_model(messages: list[ModelMessage]) -> str:
+        executed.append('call')
+        return 'answer'
+
+    @flow
+    async def compare() -> list[str]:
+        response = ModelResponse(parts=[TextPart(content='hi')], model_name='test')
+        loaded = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json([response]))[0]
+        return [await call_model([response]), await call_model([loaded]), await call_model([response])]
+
+    assert await compare() == ['answer', 'answer', 'answer']
+    assert executed == ['call']
+
+
+async def test_flow_cache_reuses_result_for_roundtripped_media_message():
+    executed: list[str] = []
+
+    @task(cache_policy=DEFAULT_PYDANTIC_AI_CACHE_POLICY, persist_result=True)
+    async def describe(message: ModelMessage) -> str:
+        executed.append('describe')
+        return 'described'
+
+    @flow
+    async def compare() -> list[str]:
+        request = ModelRequest(
+            parts=[
+                UserPromptPart(
+                    content=[
+                        ImageUrl(url='https://example.com/cat.png'),
+                        UploadedFile(file_id='file-1', provider_name='openai'),
+                    ]
+                )
+            ]
+        )
+        loaded = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json([request]))[0]
+        return [await describe(request), await describe(loaded)]
+
+    assert await compare() == ['described', 'described']
+    assert executed == ['describe']
