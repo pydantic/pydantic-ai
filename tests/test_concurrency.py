@@ -87,23 +87,61 @@ class TestConcurrencyLimiter:
         limiter.release()
         assert limiter.running_count == 0
 
-    @pytest.mark.parametrize('anyio_backend', ['asyncio'])
-    async def test_cancel_right_after_taking_a_freed_slot(self, anyio_backend: str):
-        """A task cancelled right after taking a slot that was freed while it queued gives the slot back.
+    @pytest.mark.parametrize('max_queued', [0, 1])
+    async def test_cancelled_acquire_does_not_enter_queue(self, max_queued: int):
+        """Deliver pending cancellation before local queue admission, without a provider request."""
+        limiter = ConcurrencyLimiter(max_running=1, max_queued=max_queued)
+        started = anyio.Event()
 
-        Uses native `Task.cancel()`, which reaches the acquire's post-grant checkpoint that an anyio
-        cancel scope's shielding would not.
+        async def cancelled():
+            with anyio.CancelScope() as scope:
+                started.set()
+                scope.cancel()
+                await limiter.acquire('cancelled caller')
+            assert scope.cancelled_caught
+
+        async with get_concurrency_context(limiter, 'holder'):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(cancelled)
+                await started.wait()
+                assert limiter.waiting_count == 0
+
+        assert limiter.available_count == 1
+        assert limiter.waiting_count == 0
+
+    @pytest.mark.parametrize('anyio_backend', ['asyncio'])
+    async def test_pending_native_cancellation_precedes_backpressure(self, anyio_backend: str):
+        """Test native asyncio cancellation at the queue limit without a provider request."""
+        assert anyio_backend == 'asyncio'
+        limiter = ConcurrencyLimiter(max_running=1, max_queued=0)
+
+        async def cancelled():
+            task = asyncio.current_task()
+            assert task is not None
+            task.cancel()
+            await limiter.acquire('cancelled caller')
+
+        async with get_concurrency_context(limiter, 'holder'):
+            contender = asyncio.create_task(cancelled())
+            with pytest.raises(asyncio.CancelledError):
+                await contender
+            assert limiter.waiting_count == 0
+
+    @pytest.mark.parametrize('anyio_backend', ['asyncio'])
+    async def test_cancel_after_slot_handoff(self, anyio_backend: str):
+        """Cancelling a queued task after a slot is handed to it gives the slot back.
+
+        This test exercises native asyncio cancellation before the waiter resumes, without a provider request.
         """
         assert anyio_backend == 'asyncio'
         limiter = ConcurrencyLimiter(max_running=1)
         await limiter.acquire('holder')
 
         waiter = asyncio.create_task(limiter.acquire('waiter'))
-        # The waiter finds no slot and parks on the queue lock's checkpoint, before its second attempt.
-        await asyncio.sleep(0)
+        await anyio.wait_all_tasks_blocked()
+        assert limiter.waiting_count == 1
+        # Releasing the slot grants it to the waiter, which has yet to resume.
         limiter.release()
-        # The waiter takes the freed slot and parks on the checkpoint that follows the grant.
-        await asyncio.sleep(0)
         assert limiter.running_count == 1
         assert not waiter.done()
 
@@ -111,6 +149,7 @@ class TestConcurrencyLimiter:
         with pytest.raises(asyncio.CancelledError):
             await waiter
         assert limiter.running_count == 0
+        assert limiter.waiting_count == 0
 
     @pytest.mark.parametrize('max_running', [0, -1, -5])
     async def test_invalid_max_running(self, max_running: int):
@@ -124,36 +163,24 @@ class TestConcurrencyLimiter:
         with pytest.raises(UserError, match=f'max_running must be >= 1, got {max_running}'):
             ConcurrencyLimit(max_running=max_running)
 
-    async def test_waiting_count_tracking(self):
-        """Test that waiting_count is accurately tracked."""
+    async def test_waiting_count_and_fifo(self):
+        """Track local waiter registration and FIFO handoff without a provider request."""
         limiter = ConcurrencyLimiter(max_running=1)
-        started = anyio.Event()
-        release = anyio.Event()
+        acquired: list[int] = []
 
-        async def holder():
+        async def waiter(index: int):
             async with get_concurrency_context(limiter, 'test'):
-                started.set()
-                await release.wait()
-
-        async def waiter():
-            async with get_concurrency_context(limiter, 'test'):
-                pass
+                acquired.append(index)
 
         async with anyio.create_task_group() as tg:
-            tg.start_soon(holder)
-            await started.wait()
+            async with get_concurrency_context(limiter, 'holder'):
+                assert limiter.waiting_count == 0
+                for index in range(3):
+                    tg.start_soon(waiter, index)
+                    await anyio.wait_all_tasks_blocked()
+                    assert limiter.waiting_count == index + 1
 
-            # Now limiter is held, check waiting count as we add waiters
-            assert limiter.waiting_count == 0
-
-            for _ in range(3):
-                tg.start_soon(waiter)
-            # Each waiter registers, then parks on the limiter: once every task is blocked, all three have. (No clock, so
-            # a runner too loaded to schedule this process for a while can't time the test out.)
-            await anyio.wait_all_tasks_blocked()
-            assert limiter.waiting_count == 3
-
-            release.set()
+        assert acquired == [0, 1, 2]
         assert limiter.waiting_count == 0
 
     async def test_backpressure_raises(self):
@@ -181,6 +208,36 @@ class TestConcurrencyLimiter:
                     pass
 
             hold.set()
+
+    @pytest.mark.parametrize('anyio_backend', ['asyncio'])
+    async def test_backpressure_checks_capacity_before_yielding(self, anyio_backend: str):
+        """Reject the second contender while both running slots and the queue are full.
+
+        This test exercises asyncio scheduling directly and has no provider traffic to record.
+        """
+        assert anyio_backend == 'asyncio'
+        limiter = ConcurrencyLimiter(max_running=2, max_queued=1)
+        await limiter.acquire('first holder')
+        await limiter.acquire('second holder')
+
+        async def rejected():
+            with pytest.raises(ConcurrencyLimitExceeded):
+                async with get_concurrency_context(limiter, 'second contender'):
+                    pass
+            assert limiter.available_count == 0
+            assert limiter.waiting_count == 1
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(limiter.acquire, 'first contender')
+            tg.start_soon(rejected)
+            # Release both slots after the contenders have each had a turn on the loop.
+            loop = asyncio.get_running_loop()
+            loop.call_soon(limiter.release)
+            loop.call_soon(limiter.release)
+
+        limiter.release()  # First contender
+        assert limiter.available_count == 2
+        assert limiter.waiting_count == 0
 
     async def test_backpressure_race_condition(self):
         """Test that max_queued is enforced atomically under concurrent load.
