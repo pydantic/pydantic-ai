@@ -59,7 +59,7 @@ def default_render_number(value: float | int) -> str:
 def default_render_percentage(value: float) -> str:
     """The default logic for formatting percentages in an Evaluation report.
 
-    * Include at least one decimal place and at least 3 significant figures.
+    * Include one decimal place.
     """
     return f'{value:,.{VALUE_SIG_FIGS - 2}%}'
 

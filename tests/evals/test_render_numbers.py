@@ -11,6 +11,7 @@ with try_import() as imports_successful:
         default_render_duration_diff,
         default_render_number,
         default_render_number_diff,
+        default_render_percentage,
     )
 
 pytestmark = [pytest.mark.skipif(not imports_successful(), reason='pydantic-evals not installed')]
@@ -137,3 +138,16 @@ def test_default_render_duration_diff():
 def test_default_duration_formatters_retain_microsecond_units():
     assert default_render_duration(0.0001) == '100µs'
     assert default_render_duration_diff(0.0001, 0.0002) == '+100µs / +100.0%'
+
+
+def test_default_render_percentage():
+    cases = [
+        (0.0, snapshot('0.0%')),
+        (0.001, snapshot('0.1%')),
+        (0.1234, snapshot('12.3%')),
+        (0.5, snapshot('50.0%')),
+        (0.999, snapshot('99.9%')),
+        (1.0, snapshot('100.0%')),
+    ]
+    for value, expected in cases:
+        assert default_render_percentage(value) == expected, value
