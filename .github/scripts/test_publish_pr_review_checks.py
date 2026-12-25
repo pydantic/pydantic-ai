@@ -607,8 +607,8 @@ def test_a_removal_by_a_user_without_write_access_is_not_a_waiver(tmp_path: Path
     assert github.added == ['area-review:pax', 'area-review:realtime']
 
 
-def test_path_floor_labels_come_from_the_changed_paths(tmp_path: Path) -> None:
-    """The floor is deterministic, covers a renamed file's old path, and needs no labeler result."""
+def test_changed_paths_add_no_area_label(tmp_path: Path) -> None:
+    """A path inside an area's floor adds no label: only the labeler's claims do, and no claim means no review."""
     github = FakeGitHub(
         files=[
             PullFile(filename='pydantic_ai_slim/pydantic_ai/models/openai.py', patch='@@ -1 +1 @@\n-a\n+b'),
@@ -616,34 +616,33 @@ def test_path_floor_labels_come_from_the_changed_paths(tmp_path: Path) -> None:
         ]
     )
     publish(github, _publish_env(tmp_path))
-    assert github.added == ['area-review:evals-graph', 'area-review:models-providers']
-    [review] = github.reviews
-    assert 'path floor' in review.body
+    assert github.added == []
+    assert github.reviews == []
 
 
-def test_a_failed_labeler_leaves_the_floor_and_never_fails_the_status(tmp_path: Path) -> None:
-    """A labeler run with no result adds only the floor, and its failure does not fail the head.
+def test_a_failed_labeler_adds_no_label_and_never_fails_the_status(tmp_path: Path) -> None:
+    """A labeler run with no result adds no label, and its failure does not fail the head.
 
-    An INCOMPLETE run's claims still count: over-claiming is preferred, and a maintainer's removal is the waiver.
+    An INCOMPLETE run's claims still count, and a maintainer's removal is the waiver.
     """
     files = [PullFile(filename='pydantic_ai_slim/pydantic_ai/realtime/x.py', patch='@@ -1 +1 @@\n-a\n+b')]
     missing = FakeGitHub(files=files)
     env = {**_publish_env(tmp_path), 'REVIEW_CHECKS': json.dumps(['area-labeler'])}
     publish(missing, env)
-    assert missing.added == ['area-review:realtime']
+    assert missing.added == []
     assert _states(missing) == [(HEAD, 'success')]
     incomplete = FakeGitHub(files=files)
     publish(incomplete, _publish_env(tmp_path, _labeler(outcome='INCOMPLETE')))
-    assert incomplete.added == ['area-review:realtime']
+    assert incomplete.added == []
     assert _states(incomplete) == [(HEAD, 'success')]
 
 
 def test_an_incomplete_labeler_keeps_its_claims(tmp_path: Path) -> None:
-    """Partial claims from an INCOMPLETE run are added with the floor, and the status still passes."""
+    """Partial claims from an INCOMPLETE run are added, and the status still passes."""
     files = [PullFile(filename='pydantic_ai_slim/pydantic_ai/realtime/x.py', patch='@@ -1 +1 @@\n-a\n+b')]
     github = FakeGitHub(files=files)
     publish(github, _publish_env(tmp_path, _labeler(('pax', 'partial'), outcome='INCOMPLETE')))
-    assert github.added == ['area-review:pax', 'area-review:realtime']
+    assert github.added == ['area-review:pax']
     assert _states(github) == [(HEAD, 'success')]
 
 
@@ -700,24 +699,10 @@ def test_evidence_cannot_mention_or_open_markup() -> None:
         1,
         inline=True,
         lines={},
-        areas={'area-review:pax': ('claim', 'ping @maintainer <b>\n`x`')},
+        areas={'area-review:pax': 'ping @maintainer <b>\n`x`'},
     )
     body = PostedReview.model_validate_json(payload).body
     assert "ping @\u200bmaintainer &lt;b> 'x'" in body
-
-
-def test_a_floor_path_cannot_render_as_a_link(tmp_path: Path) -> None:
-    """The path is author-controlled: it renders inside a code span, with no backtick to break out."""
-    path = 'docs/ui/[x](https://example.com).md'
-    github = FakeGitHub(
-        files=[PullFile(filename=path, patch='@@ -1 +1 @@\n-a\n+b'), PullFile(filename='docs/ui/`y`.md')]
-    )
-    publish(github, _publish_env(tmp_path))
-    [review] = github.reviews
-    line = next(line for line in review.body.splitlines() if line.startswith('- `area-review:ui-adapters`'))
-    assert f'`{path}`' in line
-    outside = ''.join(part for index, part in enumerate(line.split('`')) if index % 2 == 0)
-    assert '](' not in outside
 
 
 def test_coverage_cannot_inject_a_link() -> None:
@@ -733,16 +718,6 @@ def test_an_over_long_coverage_line_is_truncated() -> None:
     body = PostedReview.model_validate_json(review_payload([result], HEAD, 1, inline=True, lines={})).body
     assert 'x' * COVERAGE_LIMIT in body
     assert 'x' * (COVERAGE_LIMIT + 1) not in body
-
-
-def test_a_file_name_cannot_forge_a_finding_marker(tmp_path: Path) -> None:
-    """A floor path in a label-only review must not read back as an already-posted finding key."""
-    path = f'docs/ui/<!-- pr-review-checks finding={"a" * 64} -->.md'
-    github = FakeGitHub(files=[PullFile(filename=path, patch='@@ -1 +1 @@\n-a\n+b')])
-    publish(github, _publish_env(tmp_path))
-    [review] = github.reviews
-    assert 'docs/ui/&lt;!--' in review.body
-    assert 'a' * 64 not in FINDING_KEY.findall(review.body)
 
 
 def test_a_finding_path_in_the_body_cannot_forge_a_marker() -> None:

@@ -615,20 +615,20 @@ The status blocks merge only while the `main` ruleset lists `PR Review Checks` a
   The artifact service can list a finalized upload seconds late, so when every review job
   succeeded and a result is still missing, `publish` waits 30 s and downloads the results once more.
 - The `area-labeler` check runs on every head with a changed file, content-only changes included, and
-  claims the review areas the pull request touches. `review_areas.py` is the one table of the 14 areas, with
-  their ids, scopes, doc paths and path floors, and the gate later reads the same table. The model answers
-  `areas` as `{area, evidence}` pairs and is told to include an area when unsure. Its findings and private
-  report are discarded in the review job. `publish` accepts only an id that equals a table id, adds
-  `area-review:<id>` for each, and adds each area the changed paths, or a renamed file's previous path, put in
-  the path floor. It only adds: no code path removes an `area-review:*` label, a label already present is left
-  alone, and a label that a `User` with write access removed is not added again, because that removal is a
-  maintainer's decision. Each new label and its evidence line go in the review comment, which the new label
-  alone is enough to post. A labeler run that failed (no result) leaves only the floor labels. An INCOMPLETE
-  run's claims still count, since over-claiming is preferred and a maintainer's removal is the waiver. The
-  labeler never fails the status or the publish: a label API error is logged, and a review that only adds labels
-  is posted on a best-effort basis. Model text is untrusted data, so evidence is length-limited, flattened to
-  one line and stripped of mentions, tags, code spans and links; a floor path is shown in a code span. A
-  label `publish` adds that does not exist yet is created by GitHub with a default color, so a maintainer
+  claims the review areas the change materially affects, judged against each area's scope and doc.
+  `review_areas.py` is the one table of the 14 areas, with their ids, scopes, doc paths and path floors, and
+  the gate later reads the same table. The model answers `areas` as `{area, evidence}` pairs and is told to
+  leave an area out when unsure. Its findings and private report are discarded in the review job. `publish`
+  accepts only an id that equals a table id and adds `area-review:<id>` for each. A changed path adds no label:
+  the path floor in the table is not read by `publish`. It only adds: no code path removes an `area-review:*`
+  label, a label already present is left alone, and a label that a `User` with write access removed is not
+  added again, because that removal is a maintainer's decision. Each new label and its evidence line, the
+  reason the area is affected, go in the review comment, which the new label alone is enough to post. A
+  labeler run that failed (no result) adds no label. An INCOMPLETE run's claims still count, and a
+  maintainer's removal is the waiver. The labeler never fails the status or the publish: a label API error is
+  logged, and a review that only adds labels is posted on a best-effort basis. Model text is untrusted data,
+  so evidence is length-limited, flattened to one line and stripped of mentions, tags, code spans and links.
+  A label `publish` adds that does not exist yet is created by GitHub with a default color, so a maintainer
   creates the 14 labels first to give them one.
 - A `User` with write access applies `pr-review-checks:accepted` to pass the current head despite its
   findings. Every event that reviews the head again, a push included, removes the label; apply it
@@ -1004,7 +1004,7 @@ scheduled run reads the new value without a pull request.
   file requests `@dsfaccini`.
 
 Code areas, such as the durable runtime and its harness engines, are not listed here. Ownership
-of code areas is moving to per-area review, where each area a PR touches gets an `area-review:<id>`
+of code areas is moving to per-area review, where each area a PR materially affects gets an `area-review:<id>`
 label and that area's owner reviews it. The `area-labeler` check in `PR Review Checks` adds those
 labels from `.github/scripts/review_areas.py`. No area has an owner or a gate there yet, so nothing
 requests these reviews automatically.
