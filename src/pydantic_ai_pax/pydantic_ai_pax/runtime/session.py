@@ -129,7 +129,7 @@ from pydantic_ai_pax.runtime.auxiliary_usage import (
     usage_from_messages,
 )
 from pydantic_ai_pax.runtime.capability_guard import CapabilitySetupError, raised_here, setup_errors
-from pydantic_ai_pax.runtime.git_command import without_api_keys
+from pydantic_ai_pax.runtime.git_command import git_environment, without_api_keys
 from pydantic_ai_pax.runtime.imported_history import with_imported_parts
 from pydantic_ai_pax.runtime.interrupt_note import with_interrupt_note
 from pydantic_ai_pax.runtime.memory import release_freed_memory_soon
@@ -1393,7 +1393,9 @@ def _submodule_paths(working_dir: Path) -> list[str]:
             '--get-regexp',
             r'^submodule\..*\.path$',
         ]
-        with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
+        with subprocess.Popen(
+            command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=git_environment()
+        ) as process:
             timer = threading.Timer(10, process.kill)
             timer.start()
             try:

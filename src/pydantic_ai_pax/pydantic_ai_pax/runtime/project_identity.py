@@ -7,6 +7,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path, PurePath
 
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary, GitCheckout
+from pydantic_ai_pax.runtime.git_command import git_environment
 from pydantic_ai_pax.runtime.processes import git_executable
 
 MISSING = '\0missing'
@@ -45,6 +46,7 @@ def project_identity(workspace: str) -> ProjectIdentity:
             text=True,
             # Git for Windows emits UTF-8; POSIX Git preserves ref bytes for Python's locale decoder.
             encoding='utf-8' if sys.platform == 'win32' else None,
+            env=git_environment(),
             timeout=2,
             check=False,
         ).stdout.strip()
@@ -104,6 +106,7 @@ def _worktree_listing(root: str, *options: str) -> str:
         text=True,
         # Git for Windows emits UTF-8; POSIX Git preserves path bytes for Python's locale decoder.
         encoding='utf-8' if sys.platform == 'win32' else None,
+        env=git_environment(),
         timeout=2,
     ).stdout
 
@@ -197,5 +200,6 @@ def _git_path(*, workspace: str, option: str) -> str:
         text=True,
         # Git for Windows emits UTF-8; POSIX Git preserves path bytes for Python's locale decoder.
         encoding='utf-8' if sys.platform == 'win32' else None,
+        env=git_environment(),
         timeout=2,
     ).stdout.removesuffix('\n')

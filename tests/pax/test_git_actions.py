@@ -23,10 +23,15 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.settings import ThinkingLevel
 from pydantic_ai_pax import gh_cli
+from pydantic_ai_pax.builtin_plugins import logfire_session
+from pydantic_ai_pax.builtin_plugins.sandbox.seed import snapshot as seed_snapshot
+from pydantic_ai_pax.builtin_plugins.web.changes import session_changes
+from pydantic_ai_pax.builtin_plugins.web.files import list_paths
 from pydantic_ai_pax.commands import Command, Commands
 from pydantic_ai_pax.gh_cli import gh_command
 from pydantic_ai_pax.plugins import Transcript
-from pydantic_ai_pax.runtime import git_actions
+from pydantic_ai_pax.plugins.git import clone_repository
+from pydantic_ai_pax.runtime import git_actions, worktrees
 from pydantic_ai_pax.runtime.git_actions import (
     ChangedFile,
     GitError,
@@ -41,6 +46,8 @@ from pydantic_ai_pax.runtime.git_actions import (
     push,
     summary,
 )
+from pydantic_ai_pax.runtime.project_identity import project_identity
+from pydantic_ai_pax.runtime.session import untrusted_paths_authority
 from tests.pax.test_web_sessions import MakeFleet, make_fleet
 
 __all__ = ['make_fleet']
@@ -381,6 +388,136 @@ async def test_gh_never_sees_api_keys(repo: Path, gh_state: Path, monkeypatch: p
     seen = (gh_state / 'gh-env').read_text()
     assert 'FAKE_GH_STATE=' in seen
     assert 'sk-secret' not in seen
+
+
+SENSOR_KEYS = ('OPENAI_API_KEY', 'PYDANTIC_AI_GATEWAY_API_KEY')
+"""The fake provider keys the sensors watch for, by name only; never their values."""
+
+
+def _sensor(log: Path, label: str, tail: str) -> str:
+    seen = 's=""; for n in ' + ' '.join(SENSOR_KEYS) + '; do eval v=\\${$n+set}; [ "$v" = set ] && s="$s$n,"; done; '
+    return f'#!/bin/sh\n{seen}echo "{label} :: $s" >> "{log}"\n{tail}\n'
+
+
+@pytest.fixture
+def sensor_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path, Path]:
+    """A repo whose hooks and clean filter log the key names they saw, behind sensor `git` and `gh` on `PATH`.
+
+    Returns the repo, the sensor log, and the folder holding the sensor hooks. Only key names are logged,
+    never values, and the fake keys are exported only after the repo is built.
+    """
+    real_git = shutil.which('git')
+    assert real_git is not None
+    config = tmp_path / 'gitconfig'
+    config.write_text('')
+    monkeypatch.setenv('GIT_CONFIG_GLOBAL', str(config))
+    monkeypatch.setenv('GIT_CONFIG_NOSYSTEM', '1')
+    for role in ('AUTHOR', 'COMMITTER'):
+        monkeypatch.setenv(f'GIT_{role}_NAME', 'Sensor')
+        monkeypatch.setenv(f'GIT_{role}_EMAIL', 'sensor@example.invalid')
+    log = tmp_path / 'sensor.log'
+    bin_dir = tmp_path / 'bin'
+    bin_dir.mkdir()
+    hooks_dir = tmp_path / 'hooks'
+    hooks_dir.mkdir()
+    for name, tail in (
+        ('git', f'exec "{real_git}" "$@"'),
+        (
+            'gh',
+            'case "$*" in\n'
+            ' *"auth token"*) echo gho_fake ;;\n'
+            ' *"auth login"*) echo "First copy your one-time code: ABCD-1234";'
+            ' echo "Open https://github.com/login/device to sign in"; sleep 5 ;;\n'
+            ' *) echo sensor-user ;;\n'
+            'esac',
+        ),
+        ('filter-sensor', 'cat'),
+    ):
+        path = bin_dir / name
+        path.write_text(_sensor(log, name, tail))
+        path.chmod(0o755)
+    for hook in ('post-checkout', 'reference-transaction'):
+        path = hooks_dir / hook
+        path.write_text(_sensor(log, f'hook {hook}', 'exit 0'))
+        path.chmod(0o755)
+    repo = tmp_path / 'repo'
+    subprocess.run(['git', 'init', '-q', '-b', 'main', str(repo)], check=True, capture_output=True)
+    (repo / '.gitattributes').write_text('*.txt filter=sensor\n')
+    (repo / 'a.txt').write_text('one\n')
+    git(repo, 'add', '.')
+    git(repo, 'commit', '-q', '-m', 'init')
+    git(repo, 'config', 'filter.sensor.clean', str(bin_dir / 'filter-sensor'))
+    git(repo, 'config', 'user.email', 'sensor@example.invalid')
+    for hook in hooks_dir.iterdir():
+        shutil.copy2(hook, repo / '.git' / 'hooks' / hook.name)
+    (repo / '.gitmodules').write_text('[submodule "sub"]\n\tpath = sub\n\turl = https://example.invalid/sub.git\n')
+    for key in SENSOR_KEYS:
+        monkeypatch.setenv(key, 'sk-sensor-fake')
+    monkeypatch.setenv('PATH', f'{bin_dir}{os.pathsep}{os.environ["PATH"]}')
+    return repo, log, hooks_dir
+
+
+def _sensor_lines(log: Path) -> list[str]:
+    return log.read_text(encoding='utf-8').splitlines() if log.exists() else []
+
+
+def _assert_no_sensor_keys(log: Path, label: str) -> None:
+    lines = _sensor_lines(log)
+    assert any(line.startswith(label) for line in lines), lines
+    for key in SENSOR_KEYS:
+        assert not any(key in line for line in lines), lines
+
+
+async def test_worktree_and_clone_hooks_never_see_api_keys(
+    sensor_repo: tuple[Path, Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, log, hooks_dir = sensor_repo
+    await anyio.to_thread.run_sync(partial(worktrees.new_worktree, repo=repo, branch='feat-sensor', base=''))
+    _assert_no_sensor_keys(log, 'hook post-checkout')
+    log.write_text('')
+    monkeypatch.chdir(repo)
+    await anyio.to_thread.run_sync(partial(worktrees.open_worktree, name='wt-sensor'))
+    _assert_no_sensor_keys(log, 'hook post-checkout')
+    log.write_text('')
+    monkeypatch.setenv('GIT_CONFIG_COUNT', '1')
+    monkeypatch.setenv('GIT_CONFIG_KEY_0', 'core.hooksPath')
+    monkeypatch.setenv('GIT_CONFIG_VALUE_0', str(hooks_dir))
+    destination = repo.parent / 'plugin-clone'
+    destination.mkdir()
+    returncode, _ = await clone_repository(str(repo), destination)
+    assert returncode == 0
+    _assert_no_sensor_keys(log, 'hook post-checkout')
+
+
+async def test_diff_and_sandbox_seed_filters_never_see_api_keys(sensor_repo: tuple[Path, Path, Path]) -> None:
+    repo, log, _ = sensor_repo
+    (repo / 'a.txt').write_text('two\n')
+    await session_changes([], repo, scope='uncommitted')
+    _assert_no_sensor_keys(log, 'filter-sensor')
+    log.write_text('')
+    await anyio.to_thread.run_sync(seed_snapshot, repo)
+    _assert_no_sensor_keys(log, 'filter-sensor')
+
+
+async def test_bare_git_and_gh_reads_never_see_api_keys(
+    sensor_repo: tuple[Path, Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, log, _ = sensor_repo
+    assert (await anyio.to_thread.run_sync(project_identity, str(repo))).root == str(repo)
+    assert await logfire_session.git_email(cwd=repo) == 'sensor@example.invalid'
+    await anyio.to_thread.run_sync(partial(untrusted_paths_authority, [], working_dir=repo))
+    assert await list_paths(repo)
+    monkeypatch.setattr(gh_cli, 'gh_command', lambda: [str(repo.parent / 'bin' / 'gh')])
+    assert await anyio.to_thread.run_sync(gh_cli.gh_token, 'github.com') == 'gho_fake'
+    assert await anyio.to_thread.run_sync(gh_cli.gh_user, 'github.com') == 'sensor-user'
+    login = await anyio.to_thread.run_sync(partial(gh_cli.start_login, 'github.com', stopping=lambda: False))
+    assert login is not None and not isinstance(login, str)
+    login.cancel()
+    lines = _sensor_lines(log)
+    assert any(line.startswith('git') for line in lines), lines
+    assert any(line.startswith('gh') for line in lines), lines
+    for key in SENSOR_KEYS:
+        assert not any(key in line for line in lines), lines
 
 
 async def test_push_confirms_the_default_branch_and_sets_the_upstream(repo: Path) -> None:

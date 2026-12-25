@@ -18,6 +18,7 @@ from anyio import CancelScope, fail_after, move_on_after, to_thread
 
 from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.config.settings_store import canonical_plugin_id
+from pydantic_ai_pax.runtime.git_command import git_environment
 from pydantic_ai_pax.runtime.processes import git_executable, kill_process_tree
 
 ADD_USAGE = 'Usage: /plugins add GIT_URL or /plugins add ID MODULE[:ATTR] [JSON]'
@@ -141,7 +142,7 @@ async def clone_repository(url: str, destination: Path) -> tuple[int, bytes]:
             '--',
             url,
             str(destination),
-            env={**os.environ, 'GIT_TERMINAL_PROMPT': '0'},
+            env=git_environment(),
             start_new_session=True,
             # Git must not mistake a workspace path resembling the URL for the trusted repository.
             cwd=destination,
