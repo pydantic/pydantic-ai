@@ -8,10 +8,10 @@ If you just want the assembled version, use the packaged harnesses instead
 
 ## Setup
 
-From the repo root:
+From the repo root, install the workspace members as well as the root package.
 
 ```bash
-make install                      # or: uv sync --all-extras
+make install
 uv run src/pydantic_ai_harness/examples/coding_agent.py
 ```
 
