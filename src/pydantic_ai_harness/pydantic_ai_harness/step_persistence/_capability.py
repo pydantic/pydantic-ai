@@ -23,6 +23,7 @@ from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, Tool
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
+from pydantic_ai.toolsets._definition_gate import gate_group_of  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai_harness._from_spec import use_default_from_spec
 from pydantic_ai_harness._workspace import METADATA_DIR
 from pydantic_ai_harness.step_persistence._context import (
@@ -41,6 +42,22 @@ from pydantic_ai_harness.step_persistence._types import (
     StepEvent,
     ToolEffectRecord,
 )
+from pydantic_ai_harness.tool_bridge import TOOL_CALL_KIND
+
+
+def _is_dispatcher_call(ctx: RunContext[Any], call: ToolCallPart, tool_def: ToolDefinition) -> bool:
+    """Whether `call` invokes a gate tool or `ToolBridge`'s `tool_call`.
+
+    Both run the real tool through a nested `ToolManager` with the same `tool_call_id`,
+    so recording the outer call would clobber the real tool's effect record and `tool_call_started` event.
+    """
+    if tool_def.tool_kind == TOOL_CALL_KIND.id:
+        return True
+    manager = ctx.tool_manager
+    if manager is None or manager.tools is None:
+        return False
+    tool = manager.tools.get(call.tool_name)
+    return tool is not None and gate_group_of(tool) is not None
 
 
 def _empty_metadata() -> dict[str, str]:
@@ -841,6 +858,8 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
         tool_def: ToolDefinition,
         args: dict[str, Any],
     ) -> dict[str, Any]:
+        if _is_dispatcher_call(ctx, call, tool_def):
+            return args
         run_id = self._effective_run_id(ctx)
         await self._record_tool_effect(run_id, call.tool_call_id, tool_def.name)
         self._log(ctx).open_tool_calls.add(id(call))
@@ -861,6 +880,8 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
         args: dict[str, Any],
         result: Any,
     ) -> Any:
+        if _is_dispatcher_call(ctx, call, tool_def):
+            return result
         self._log(ctx).open_tool_calls.discard(id(call))
         run_id = self._effective_run_id(ctx)
         await self._finish_tool_effect(run_id, call.tool_call_id, tool_def.name, 'completed')
@@ -881,6 +902,8 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
         args: dict[str, Any],
         error: Exception,
     ) -> Any:
+        if _is_dispatcher_call(ctx, call, tool_def):
+            raise error
         self._log(ctx).open_tool_calls.discard(id(call))
         await self._record_tool_failure(ctx, call, tool_def, error)
         raise error

@@ -3051,3 +3051,117 @@ class TestAtomicFileWrites:
 
         assert [s.step_index for s in await store.list_snapshots(run_id='r1')] == [0, 1]
         assert (tmp_path / 'r1' / 'snapshots' / '1.json').exists()
+
+
+class TestGatedAndBridgedToolNames:
+    """`StepPersistence` records the real tool name, not the gate or `ToolBridge` wrapper name (#20214)."""
+
+    @staticmethod
+    def _make_model(gate_prefix: str, args_builder: Any) -> FunctionModel:
+        calls = 0
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                gate = next(t.name for t in info.function_tools if t.name.startswith(gate_prefix))
+                return ModelResponse(parts=[ToolCallPart(gate, args_builder(), tool_call_id='c1')])
+            return ModelResponse(parts=[TextPart('done')])
+
+        return FunctionModel(respond)
+
+    @staticmethod
+    def _make_reports_toolset(*, fail_with: Exception | None = None) -> Any:
+        from pydantic_ai import FunctionToolset
+
+        toolset: FunctionToolset[None] = FunctionToolset(id='reports')
+
+        @toolset.tool_plain
+        def fetch_report(report_id: str) -> str:
+            if fail_with is not None:
+                raise fail_with
+            return f'report {report_id}'
+
+        return toolset
+
+    async def test_lowered_capability_records_real_tool_name(self) -> None:
+        toolset = self._make_reports_toolset()
+
+        @dataclass
+        class ReportsCap(AbstractCapability[None]):
+            def get_toolset(self) -> Any:
+                return toolset
+
+        store = InMemoryStepStore()
+        agent = Agent(
+            self._make_model('call_', lambda: {'tool_name': 'fetch_report', 'args_json': '{"report_id": "1"}'}),
+            capabilities=[ReportsCap(id='reports').with_authority('user'), StepPersistence(store=store, run_id='r1')],
+        )
+        await agent.run('go')
+
+        effect = await store.get_tool_effect(run_id='r1', tool_call_id='c1')
+        assert effect is not None
+        assert (effect.tool_name, effect.status) == ('fetch_report', 'completed')
+        events = [event for event in await store.list_events(run_id='r1') if event.tool_call_id == 'c1']
+        assert [(event.kind, event.tool_name) for event in events] == [
+            ('tool_call_started', 'fetch_report'),
+            ('tool_call_completed', 'fetch_report'),
+        ]
+
+    @pytest.mark.parametrize(
+        'error, expects_run_error',
+        [
+            pytest.param(ModelRetry('bad id'), False, id='model-retry'),
+            pytest.param(RuntimeError('boom'), True, id='runtime-error'),
+        ],
+    )
+    async def test_lowered_capability_records_real_tool_name_on_failure(
+        self, error: Exception, expects_run_error: bool
+    ) -> None:
+        toolset = self._make_reports_toolset(fail_with=error)
+
+        @dataclass
+        class ReportsCap(AbstractCapability[None]):
+            def get_toolset(self) -> Any:
+                return toolset
+
+        store = InMemoryStepStore()
+        agent = Agent(
+            self._make_model('call_', lambda: {'tool_name': 'fetch_report', 'args_json': '{"report_id": "1"}'}),
+            capabilities=[ReportsCap(id='reports').with_authority('user'), StepPersistence(store=store, run_id='r1')],
+        )
+        if expects_run_error:
+            with pytest.raises(RuntimeError, match='boom'):
+                await agent.run('go')
+        else:
+            await agent.run('go')
+
+        effect = await store.get_tool_effect(run_id='r1', tool_call_id='c1')
+        assert effect is not None
+        assert (effect.tool_name, effect.status) == ('fetch_report', 'failed')
+        events = [event for event in await store.list_events(run_id='r1') if event.tool_call_id == 'c1']
+        assert [(event.kind, event.tool_name) for event in events] == [
+            ('tool_call_started', 'fetch_report'),
+            ('tool_call_failed', 'fetch_report'),
+        ]
+
+    async def test_tool_bridge_records_real_tool_name(self) -> None:
+        from pydantic_ai_harness import ToolBridge
+
+        toolset = self._make_reports_toolset()
+        store = InMemoryStepStore()
+        agent = Agent(
+            self._make_model('tool_call', lambda: {'name': 'fetch_report', 'args_json': '{"report_id": "1"}'}),
+            toolsets=[toolset],
+            capabilities=[ToolBridge(), StepPersistence(store=store, run_id='r1')],
+        )
+        await agent.run('go')
+
+        effect = await store.get_tool_effect(run_id='r1', tool_call_id='c1')
+        assert effect is not None
+        assert (effect.tool_name, effect.status) == ('fetch_report', 'completed')
+        events = [event for event in await store.list_events(run_id='r1') if event.tool_call_id == 'c1']
+        assert [(event.kind, event.tool_name) for event in events] == [
+            ('tool_call_started', 'fetch_report'),
+            ('tool_call_completed', 'fetch_report'),
+        ]
