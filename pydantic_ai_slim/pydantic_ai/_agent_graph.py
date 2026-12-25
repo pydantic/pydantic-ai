@@ -4757,6 +4757,8 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                             raise
                         model_response = validate_model_response(model_response)
                     except exceptions.ModelRetry as e:
+                        agent_stream = agent_stream_holder[0]
+                        agent_stream._terminally_rejected = not agent_stream._reattempts  # pyright: ignore[reportPrivateUsage]
                         await _settle_pending(_pending, None)
                         self._enforce_usage_limits(ctx, accounted_responses)
                         # `_handler_response` is unset when the handler failed before the current attempt's
@@ -4765,7 +4767,6 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                         # `ModelRetry` before it streamed. Then there's no response to preserve in history.
                         if _handler_response is not None:
                             self._append_response(ctx, _handler_response, record_usage=not _handler_usage_recorded)
-                            agent_stream = agent_stream_holder[0]
                             self._report_late_rejection(
                                 ctx,
                                 agent_stream.response,
