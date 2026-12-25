@@ -676,6 +676,27 @@ agent = Agent(model)
 
 WaveSpeed names models `<vendor>/<model>`, so each model gets the profile of its family, as [Other endpoints](#other-endpoints) explains. `GET https://llm.wavespeed.ai/v1/models` [lists the current model IDs](https://wavespeed.ai/docs/supported-llm-models) without an API key.
 
+### Wireseal {#wireseal}
+
+[Wireseal](https://wireseal.dev) ([GitHub](https://github.com/arshiaxbt/wireseal)) is an open-source [OpenAI-compatible Chat Completions API](https://wireseal.dev/developers) gateway at `https://api.wireseal.dev/v1` that routes across zero-card free providers and BYOK pools with automatic `429` failover (`:never-stop`), in-RAM secret redaction (`:redact`), fail-closed Zero-Data-Retention (`:zdr`), and Ed25519 response receipts. Create a free scoped key at [wireseal.dev/keys](https://wireseal.dev/keys) and pass it as `api_key`:
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
+
+provider = OpenAICompatibleProvider(
+    'wireseal',
+    base_url='https://api.wireseal.dev/v1',
+    api_key='your-wireseal-api-key',
+)
+model = OpenAIChatModel('wireseal/never-stop:redact', provider=provider)
+agent = Agent(model)
+...
+```
+
+Wireseal names curated models `<vendor>/<model>` (and virtual routers `wireseal/<alias>`). `GET https://api.wireseal.dev/v1/models` returns the live public model catalog without authentication, and the full catalog is browsable at [wireseal.dev/models](https://wireseal.dev/models).
+
 ## Non-standard finish reasons
 
 When an OpenAI-compatible API returns a `finish_reason` outside the five that OpenAI defines, `OpenAIChatModel` keeps the response, gives it a [`finish_reason`][pydantic_ai.messages.ModelResponse.finish_reason] of `None`, and keeps the raw value in [`provider_details['finish_reason']`][pydantic_ai.messages.ModelResponse.provider_details].
