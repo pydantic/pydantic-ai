@@ -369,8 +369,8 @@ class OAuthCredentialsProvider(_OpenAISDKProvider, ABC, Generic[CredentialsT]):
         self._revision = 0
         self._refresh_failures = 0
         self._last_refresh_error: tuple[int, Exception] | None = None
-        # What the credential source still held when saving a refresh failed: the set that refresh
-        # spent, which must not be adopted back over the unsaved replacement in memory.
+        # What the credential source still held when saving a refresh failed or was interrupted:
+        # the set that refresh spent, which must not be adopted back over the unsaved replacement in memory.
         self._unsaved_predecessor: CredentialsT | None = None
         self._auth = OAuthCredentialsAuth(self)
         if http_client is None:
@@ -520,7 +520,7 @@ class OAuthCredentialsProvider(_OpenAISDKProvider, ABC, Generic[CredentialsT]):
         if source is not None:
             # Record the spent set before saving, so whatever interrupts the save (anyio or
             # native cancellation alike) the next refresh never re-adopts it over the in-memory
-            # rotation. Clearing it only on success keeps a failed save sticky, as before.
+            # rotation. It is cleared only on success, so a failed save keeps it too.
             self._unsaved_predecessor = stored
             try:
                 await source.save(self.credentials)

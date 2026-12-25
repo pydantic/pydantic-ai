@@ -414,13 +414,13 @@ async def test_codex_nested_refresh_token_reused_says_to_sign_in_again():
 
 
 @pytest.mark.parametrize('native_cancel', [False, True])
-async def test_credential_source_save_survives_cancellation(native_cancel: bool):
+async def test_cancelled_save_does_not_restore_the_spent_credentials(native_cancel: bool):
     """A cancellation during `save()` must not make the next refresh re-spend the spent grant.
 
     Without the fix, the cancellation interrupts `save()` before `_unsaved_predecessor` is set,
     so the next 401 refresh adopts the store's spent set over the in-memory rotation instead of
     spending the rotated `refresh-2`. Covered for both an anyio scope cancel and a native
-    `task.cancel()`, which pierces anyio shields.
+    `task.cancel()`.
     """
     grants: list[str] = []
     new_token_calls: list[int] = []
