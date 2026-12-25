@@ -2203,9 +2203,7 @@ async def test_anthropic_regex_strategy_replay_preserves_variant(allow_model_req
     # Inspect the replayed Anthropic request. Content blocks are dicts on the request
     # path (params); flatten via comprehension so each replayed call's `name` shows up
     # in `names`.
-    blocks = [
-        cast('dict[str, Any]', block) for msg in kwargs['messages'] for block in cast('list[Any]', msg['content'])
-    ]
+    blocks = [block for msg in kwargs['messages'] for block in msg['content']]
     server_blocks = [block for block in blocks if block.get('type') == 'server_tool_use']
     names = [block['name'] for block in server_blocks]
     assert 'tool_search_tool_regex' in names
@@ -2213,6 +2211,229 @@ async def test_anthropic_regex_strategy_replay_preserves_variant(allow_model_req
     # Regex variant must replay with `pattern` (not `query`) — Anthropic 400s otherwise.
     regex_inputs = [block['input'] for block in server_blocks if block['name'] == 'tool_search_tool_regex']
     assert regex_inputs == snapshot([{'pattern': 'weather.*'}])
+
+
+async def test_anthropic_regex_strategy_survives_vercel_round_trip(allow_model_requests: None):
+    """The tool-search `strategy` a client-held history carries is the one `sanitize_messages` keeps, so a regex
+    search dump-loaded through the Vercel AI adapter still replays as `tool_search_tool_regex`, with every other
+    `provider_details` key dropped on the way out.
+
+    Not VCR-backed: the Anthropic replay runs against a mock client and makes no model request.
+    """
+    pytest.importorskip('anthropic')
+
+    history: list[ModelMessage] = [
+        ModelRequest.user_text_prompt('look it up'),
+        ModelResponse(
+            parts=[
+                NativeToolSearchCallPart(
+                    args={'queries': ['weather.*']},
+                    tool_call_id='srv_r',
+                    provider_name='anthropic',
+                    provider_details={'strategy': 'regex', 'retrieved_context': 'server-side only'},
+                ),
+                NativeToolSearchReturnPart(
+                    provider_name='anthropic',
+                    tool_call_id='srv_r',
+                    content={'discovered_tools': [{'name': 'get_weather'}]},
+                    provider_details={'strategy': 'regex', 'retrieved_context': 'server-side only'},
+                ),
+            ],
+            provider_name='anthropic',
+        ),
+    ]
+    reloaded = VercelAIAdapter.load_messages(VercelAIAdapter.dump_messages(history))
+    call_part = next(part for part in reloaded[1].parts if isinstance(part, NativeToolSearchCallPart))
+    return_part = next(part for part in reloaded[1].parts if isinstance(part, NativeToolSearchReturnPart))
+    assert call_part.provider_details == {'strategy': 'regex'}
+    # `strategy` is read only on the call, so the return's details drop whole.
+    assert return_part.provider_details is None
+
+    response = completion_message(
+        [BetaTextBlock(text='done', type='text')],
+        BetaUsage(input_tokens=5, output_tokens=5),
+    )
+    mock_client = MockAnthropic.create_mock(response)
+    model = AnthropicModel('claude-sonnet-4-5', provider=AnthropicProvider(anthropic_client=mock_client))
+    agent = Agent(model=model, capabilities=[ToolSearch(strategy='regex')])
+
+    @agent.tool_plain(defer_loading=True)
+    def get_weather(city: str) -> str:  # pragma: no cover
+        return f'Weather in {city}.'
+
+    await agent.run('and again', message_history=reloaded)
+    kwargs = get_mock_chat_completion_kwargs(mock_client)[0]
+    blocks = [block for msg in kwargs['messages'] for block in msg['content']]
+    server_blocks = [block for block in blocks if block.get('type') == 'server_tool_use']
+    names = [block['name'] for block in server_blocks]
+    assert 'tool_search_tool_regex' in names
+    assert 'tool_search_tool_bm25' not in names
+
+
+async def test_anthropic_replayed_native_keys_survive_vercel_round_trip(allow_model_requests: None):
+    """The native keys Anthropic replay reads — the code execution tool name and server-tool `caller` on a code
+    execution pair, `extra_input` on a tool search call and `error_code` on its return — survive a Vercel AI dump
+    and load, while an unread key beside them does not.
+
+    Not VCR-backed: the replay runs against a mock client and makes no model request.
+    """
+    pytest.importorskip('anthropic')
+
+    caller = {'type': 'code_execution_20250825', 'tool_id': 'srvtoolu_ce'}
+    history: list[ModelMessage] = [
+        ModelRequest.user_text_prompt('look it up'),
+        ModelResponse(
+            parts=[
+                NativeToolCallPart(
+                    'code_execution',
+                    {'code': '1+1'},
+                    tool_call_id='srv_ce',
+                    provider_name='anthropic',
+                    provider_details={
+                        'anthropic_tool_name': 'bash_code_execution',
+                        'anthropic_caller': caller,
+                        'unread_probe_key': 'retrieved chunk text',
+                    },
+                ),
+                NativeToolReturnPart(
+                    'code_execution',
+                    {'stdout': '2'},
+                    tool_call_id='srv_ce',
+                    provider_name='anthropic',
+                    provider_details={'anthropic_caller': caller, 'unread_probe_key': 'retrieved chunk text'},
+                ),
+                NativeToolSearchCallPart(
+                    args={'queries': ['weather.*']},
+                    tool_call_id='srv_ts',
+                    provider_name='anthropic',
+                    provider_details={
+                        'strategy': 'regex',
+                        'extra_input': {'max_uses': 3},
+                        'unread_probe_key': 'retrieved chunk text',
+                    },
+                ),
+                NativeToolSearchReturnPart(
+                    provider_name='anthropic',
+                    tool_call_id='srv_ts',
+                    content={'discovered_tools': [{'name': 'get_weather'}]},
+                    provider_details={'error_code': 'max_uses_exceeded', 'unread_probe_key': 'retrieved chunk text'},
+                ),
+            ],
+            provider_name='anthropic',
+        ),
+    ]
+    reloaded = VercelAIAdapter.load_messages(VercelAIAdapter.dump_messages(history))
+
+    response = completion_message(
+        [BetaTextBlock(text='done', type='text')],
+        BetaUsage(input_tokens=5, output_tokens=5),
+    )
+    mock_client = MockAnthropic.create_mock(response)
+    model = AnthropicModel('claude-sonnet-4-5', provider=AnthropicProvider(anthropic_client=mock_client))
+    agent = Agent(model=model, capabilities=[ToolSearch(strategy='regex')])
+
+    @agent.tool_plain(defer_loading=True)
+    def get_weather(city: str) -> str:  # pragma: no cover
+        return f'Weather in {city}.'
+
+    await agent.run('and again', message_history=reloaded)
+    kwargs = get_mock_chat_completion_kwargs(mock_client)[0]
+    payload = json.dumps(kwargs['messages'], default=str)
+    assert 'retrieved chunk text' not in payload
+    blocks = [block for msg in kwargs['messages'] for block in msg['content']]
+    server_blocks = [block for block in blocks if block.get('type') == 'server_tool_use']
+    code_blocks = [block for block in server_blocks if block.get('name') == 'bash_code_execution']
+    assert code_blocks == snapshot(
+        [
+            {
+                'id': 'srv_ce',
+                'name': 'bash_code_execution',
+                'type': 'server_tool_use',
+                'input': {'code': '1+1'},
+                'caller': caller,
+            }
+        ]
+    )
+    search_blocks = [block for block in server_blocks if block.get('name') == 'tool_search_tool_regex']
+    assert search_blocks[0]['input'] == snapshot({'pattern': 'weather.*', 'max_uses': 3})
+    assert 'max_uses_exceeded' in payload
+
+
+async def test_openai_tool_search_identity_survives_vercel_round_trip() -> None:
+    """OpenAI tool search output identity (`id`, `call_id`, `status`) survives a Vercel AI dump and load, so the
+    replayed output item is sent at all.
+
+    Not VCR-backed: this pins the request payload built from hand-built history.
+    """
+    pytest.importorskip('openai')
+
+    model = OpenAIResponsesModel('gpt-5.4', provider=OpenAIProvider(openai_client=MockOpenAIResponses.create_mock(())))
+    history: list[ModelMessage] = [
+        ModelResponse(
+            parts=[
+                NativeToolSearchCallPart(
+                    args={'queries': ['get_exchange_rate']},
+                    tool_call_id='ts_1',
+                    id='ts_1',
+                    provider_name='openai',
+                    provider_details={
+                        'call_id': 'call_x',
+                        'execution': 'server',
+                        'status': 'completed',
+                        'unread_probe_key': 'retrieved chunk text',
+                    },
+                ),
+                NativeToolSearchReturnPart(
+                    content={'discovered_tools': [{'name': 'get_exchange_rate'}]},
+                    tool_call_id='ts_1',
+                    provider_name='openai',
+                    provider_details={
+                        'id': 'tso_1',
+                        'call_id': 'call_x',
+                        'execution': 'server',
+                        'status': 'completed',
+                        'unread_probe_key': 'retrieved chunk text',
+                    },
+                ),
+            ],
+            provider_name='openai',
+        )
+    ]
+    reloaded = VercelAIAdapter.load_messages(VercelAIAdapter.dump_messages(history))
+    _, openai_messages = await model._map_messages(  # pyright: ignore[reportPrivateUsage]
+        reloaded,
+        OpenAIResponsesModelSettings(openai_send_reasoning_ids=True),
+        _openai_hosted_tool_search_parameters(),
+    )
+    assert openai_messages == snapshot(
+        [
+            {
+                'call_id': 'call_x',
+                'arguments': {'queries': ['get_exchange_rate']},
+                'type': 'tool_search_call',
+                'execution': 'server',
+                'status': 'completed',
+                'id': 'ts_1',
+            },
+            {
+                'call_id': 'call_x',
+                'execution': 'server',
+                'status': 'completed',
+                'tools': [
+                    {
+                        'name': 'get_exchange_rate',
+                        'parameters': {'type': 'object', 'properties': {}},
+                        'type': 'function',
+                        'description': 'Look up an exchange rate.',
+                        'strict': False,
+                        'defer_loading': True,
+                    }
+                ],
+                'type': 'tool_search_output',
+                'id': 'tso_1',
+            },
+        ]
+    )
 
 
 async def test_anthropic_cache_tool_definitions_skips_deferred_tools(allow_model_requests: None) -> None:

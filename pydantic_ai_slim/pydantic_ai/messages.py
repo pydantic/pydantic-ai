@@ -9876,7 +9876,85 @@ _KEPT_PART_DETAILS_KEYS = frozenset({'phase', 'tool_plan', 'type', 'format', 'in
 
 OpenAI Responses' `phase`, Cohere's `tool_plan`, `reasoning_details`' `type`, `format` and `index`, and Gemini's
 `thought_signature`. Gemini's signature in a Chat Completions `extra_content` is kept too, by
-`_part_without_provider_state`.
+`_kept_provider_details`. A client may send these, and is sent them.
+"""
+
+_REPLAYED_PART_DETAILS_KEYS: dict[str, frozenset[str]] = {
+    # Google Interactions' per-part replay indexes and text hash.
+    'text': frozenset(
+        {'google_interactions_step_index', 'google_interactions_content_index', 'google_interactions_text_sha256'}
+    ),
+    # OpenAI Responses' raw reasoning text and persistent-reasoning timing item, and Google Interactions' step index.
+    'thinking': frozenset({'raw_content', 'timing_item', 'google_interactions_step_index'}),
+    # Google Interactions' step and content indexes.
+    'file': frozenset({'google_interactions_step_index', 'google_interactions_content_index'}),
+    'tool-call': frozenset(
+        {
+            # OpenAI Responses' tool namespace and `computer_call` item, and a Chat Completions `extra_content`.
+            'namespace',
+            'computer_call',
+            'extra_content',
+            # Anthropic's `computer` block and the tool version it came from.
+            'computer_block',
+            'computer_tool_version',
+            # Gemini's computer use call, with the display size and held modifiers its actions were mapped with.
+            'gemini_call',
+            'display_size',
+            'held_modifiers',
+            # A computer call's `confirmation`, the reason a person must approve it, read by the computer use runner.
+            'confirmation',
+            # Google Interactions' step index.
+            'google_interactions_step_index',
+        }
+    ),
+    'builtin-tool-call': frozenset(
+        {
+            # Anthropic's server tool caller and code execution tool name, and OpenAI Responses' timing item.
+            'anthropic_caller',
+            'anthropic_tool_name',
+            'timing_item',
+            # xAI's function name and DeepSeek's web tool details.
+            'function_name',
+            'deepseek_web_tool',
+        }
+    ),
+    'builtin-tool-return': frozenset(
+        {
+            # Anthropic's server tool caller and code execution tool name, and OpenAI Responses' timing item.
+            'anthropic_caller',
+            'anthropic_tool_name',
+            'timing_item',
+            # `status` is Bedrock's code interpreter result status and xAI's failed call marker.
+            'status',
+            # xAI's failed call message and encrypted result, and DeepSeek's web tool details.
+            'error',
+            'encrypted_content',
+            'deepseek_web_tool',
+        }
+    ),
+}
+"""Part `provider_details` keys, by `part_kind`, that continuing the conversation reads besides `_KEPT_PART_DETAILS_KEYS`.
+
+They name provider state or repeat what the provider said, so `sanitize_messages` doesn't take them from a client.
+The UI adapters do send them, so a server that reloads a history it dumped sends the model the request it would have
+sent before the dump, and a computer call reloads with the `confirmation` its runner reads. Every key a model reads
+from a response part's `provider_details` to build a request is here, in `_KEPT_PART_DETAILS_KEYS`, in
+`_TOOL_SEARCH_REPLAYED_PART_DETAILS_KEYS` for a tool search part, or sent whole with a Google Interactions native
+step or a `CompactionPart`, with one deliberate exception: a text part's raw `citations`, which the Vercel adapter
+drops even though Anthropic and OpenAI Responses read them to build a request; the Vercel adapter still sends the
+typed citations, and AG-UI never sent them. Add a key in the change that makes a model read it.
+"""
+
+_TOOL_SEARCH_REPLAYED_PART_DETAILS_KEYS: dict[str, frozenset[str]] = {
+    # Anthropic's tool search variant and extra input, and OpenAI Responses' tool search call identity and status.
+    'builtin-tool-call': frozenset({'strategy', 'extra_input', 'call_id', 'status'}),
+    # Anthropic's tool search error, and OpenAI Responses' tool search output identity.
+    'builtin-tool-return': frozenset({'error_code', 'call_id', 'id'}),
+}
+"""Tool search parts' `provider_details` keys, by `part_kind`, that a request builder reads for a tool search call.
+
+Kept only for a tool search part, recognized by its `tool_kind` `'tool-search'` or, for a stored part without one,
+its `tool_name` `'tool_search'`, so another native tool call does not carry them.
 """
 
 _PartWithProviderStateT = TypeVar(
@@ -9888,11 +9966,48 @@ def _part_without_provider_state(part: _PartWithProviderStateT) -> _PartWithProv
     """An untrusted response part without its provider `id` and the `provider_details` keys we drop."""
     # A client can send any JSON as the id, so check it's a string before the set lookup, which hashes it.
     keeps_id = isinstance(part, ThinkingPart) and isinstance(part.id, str) and part.id in _KIND_THINKING_PART_IDS
-    details = part.provider_details or {}
-    provider_details = {key: value for key, value in details.items() if key in _KEPT_PART_DETAILS_KEYS}
-    if _is_thought_signature_extra_content(details.get('extra_content')):
-        provider_details['extra_content'] = details['extra_content']
-    return replace(part, id=part.id if keeps_id else None, provider_details=provider_details or None)
+    return replace(
+        part, id=part.id if keeps_id else None, provider_details=_kept_provider_details(part.provider_details)
+    )
+
+
+def _kept_provider_details(
+    details: dict[str, Any] | None, replayed: frozenset[str] = frozenset()
+) -> dict[str, Any] | None:
+    """`details` reduced to `_KEPT_PART_DETAILS_KEYS`, the `replayed` keys and a thought signature `extra_content`."""
+    if not details:
+        return None
+    kept = {key: value for key, value in details.items() if key in _KEPT_PART_DETAILS_KEYS or key in replayed}
+    if 'extra_content' not in kept and _is_thought_signature_extra_content(details.get('extra_content')):
+        kept['extra_content'] = details['extra_content']
+    return kept or None
+
+
+def _replayed_provider_details(  # pyright: ignore[reportUnusedFunction]
+    part_kind: str | None,
+    details: dict[str, Any] | None,
+    *,
+    tool_kind: ToolPartKind | None = None,
+    tool_name: str | None = None,
+) -> dict[str, Any] | None:
+    """A response part's `details` as a UI adapter sends them to the client: only the keys continuing the conversation reads.
+
+    Those are `_KEPT_PART_DETAILS_KEYS` and the part kind's `_REPLAYED_PART_DETAILS_KEYS`, plus the tool search keys
+    for a tool search part; a Google Interactions native step passes whole. The rest, such as a provider's raw
+    citations, stay on the server.
+    """
+    if (
+        details
+        and part_kind in ('builtin-tool-call', 'builtin-tool-return')
+        and 'google_interactions_step_index' in details
+    ):
+        return details
+    replayed = _REPLAYED_PART_DETAILS_KEYS.get(part_kind or '', frozenset())
+    # A stored native `tool_search` call may carry no `tool_kind`; the model mappers still replay it as a tool
+    # search by `tool_name`, so its keys stay here too.
+    if tool_kind == 'tool-search' or tool_name == 'tool_search':
+        replayed = replayed | _TOOL_SEARCH_REPLAYED_PART_DETAILS_KEYS.get(part_kind or '', frozenset())
+    return _kept_provider_details(details, replayed)
 
 
 def _tool_search_part_without_provider_state(

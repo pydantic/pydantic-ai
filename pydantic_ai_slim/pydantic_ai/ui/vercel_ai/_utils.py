@@ -16,8 +16,10 @@ from pydantic_ai.messages import (
     ModelMessage,
     ProviderDetailsDelta,
     TextPart,
+    ToolPartKind,
     ToolReturnPart,
     WebCitationSource,
+    _replayed_provider_details,  # pyright: ignore[reportPrivateUsage]
     tool_return_ta,
 )
 from pydantic_ai.ui._utils import (
@@ -122,27 +124,49 @@ def load_provider_metadata(provider_metadata: ProviderMetadata | None) -> dict[s
 
 def dump_provider_metadata(
     wrapper_key: str | None = PROVIDER_METADATA_KEY,
+    *,
+    part_kind: str | None = None,
+    part_tool_kind: ToolPartKind | None = None,
+    part_tool_name: str | None = None,
     **kwargs: ProviderDetailsDelta | ForceDownloadMode | str | list[Any] | None,
 ) -> dict[str, Any] | None:
     """Dump provider metadata from keyword arguments.
 
     Args:
         wrapper_key: The key to wrap the metadata in. Defaults to 'pydantic_ai'.
-        **kwargs: The keyword arguments to dump.
+        part_kind: The `part_kind` of the response part the `provider_details` are from, which sets the keys replay
+            needs.
+        part_tool_kind: The `tool_kind` of that part, when it has one, which sets the tool search keys replay needs.
+            Named apart from the dumped `tool_kind` keyword below, which rides in the metadata itself.
+        part_tool_name: The `tool_name` of that part, when it has one, which also identifies a tool search part
+            stored without a `tool_kind`.
+        **kwargs: The keyword arguments to dump. `provider_details` keeps only the keys replay needs.
 
     Returns:
         The dumped provider metadata.
 
     Examples:
-        >>> dump_provider_metadata(id='test_id', provider_name='test_provider', provider_details={'test_detail': 1})
-        {'pydantic_ai': {'id': 'test_id', 'provider_name': 'test_provider', 'provider_details': {'test_detail': 1}}}
+        >>> dump_provider_metadata(id='test_id', provider_name='test_provider', provider_details={'phase': 'final'})
+        {'pydantic_ai': {'id': 'test_id', 'provider_name': 'test_provider', 'provider_details': {'phase': 'final'}}}
 
-        >>> dump_provider_metadata(wrapper_key='test', id='test_id', provider_name='test_provider', provider_details={'test_detail': 1})
-        {'test': {'id': 'test_id', 'provider_name': 'test_provider', 'provider_details': {'test_detail': 1}}}
+        >>> dump_provider_metadata(wrapper_key='test', id='test_id', provider_name='test_provider', provider_details={'phase': 'final'})
+        {'test': {'id': 'test_id', 'provider_name': 'test_provider', 'provider_details': {'phase': 'final'}}}
 
-        >>> dump_provider_metadata(wrapper_key=None, id='test_id', provider_name='test_provider', provider_details={'test_detail': 1})
-        {'id': 'test_id', 'provider_name': 'test_provider', 'provider_details': {'test_detail': 1}}
+        >>> dump_provider_metadata(wrapper_key=None, id='test_id', provider_name='test_provider', provider_details={'phase': 'final'})
+        {'id': 'test_id', 'provider_name': 'test_provider', 'provider_details': {'phase': 'final'}}
     """
+    if 'provider_details' in kwargs:
+        # Only the keys replay needs go to the client. The rest, such as a provider's retrieved citation text, stay
+        # server-side, as `ui_visibility` hides a tool's result but not the text it fed.
+        details = kwargs['provider_details']
+        # A callable `ProviderDetailsDelta` (a streamed delta's transient merge callback, which resolves to a
+        # concrete dict only once applied to its part) is not a dict, so it drops here as it does in JSON
+        # serialization, where `_serialize_provider_details_delta` emits it as `null`.
+        kwargs['provider_details'] = (
+            _replayed_provider_details(part_kind, details, tool_kind=part_tool_kind, tool_name=part_tool_name)
+            if is_str_dict(details)
+            else None
+        )
     filtered = {k: v for k, v in kwargs.items() if v is not None}
     if wrapper_key:
         return {wrapper_key: filtered} if filtered else None
@@ -200,55 +224,23 @@ def merged_text_citations(parts: Sequence[TextPart]) -> list[Citation]:
     return citations
 
 
-def _offset_raw_citation(citation: object, offset: int) -> object:
-    """Shift a provider citation's positions in the answer text, which only OpenAI Responses annotations hold.
-
-    Other providers' raw citations either hold positions in the cited document, which merging doesn't move, or
-    aren't sent back to the provider, so they're left as they are.
-    """
-    if not offset or not is_str_dict(citation):
-        return citation
-    if (
-        citation.get('type') == 'url_citation'
-        and isinstance(start := citation.get('start_index'), int)
-        and isinstance(end := citation.get('end_index'), int)
-    ):
-        return {**citation, 'start_index': start + offset, 'end_index': end + offset}
-    if citation.get('type') == 'file_citation' and isinstance(index := citation.get('index'), int):
-        return {**citation, 'index': index + offset}
-    return citation
-
-
 def dump_text_metadata(
     parts: Sequence[TextPart], *, canonical_system_for: Callable[[str | None], str | None] | None = None
 ) -> dict[str, Any] | None:
     """Dump provider metadata for a UI text part holding one or more consecutive text parts.
 
     The UI text part loads back as one text part, so it keeps the first part's fields, as merged text always has, with
-    every part's citations: ours with their anchors moved onto the merged text, and the provider's, which replay
-    sends back, joined under `provider_details['citations']`. The provider name comes from a part with citations
-    when the first part has none, since replay only sends back citations from the provider that produced them.
+    every part's citations, with their anchors moved onto the merged text. The provider name comes from a part with
+    citations when the first part has none, so the merged part keeps the provider name its citations came from.
     `canonical_system_for` gives the `canonical_system` of the response the parts are in that applies to that provider.
     """
     first = parts[0]
     provider_name = first.provider_name or next((part.provider_name for part in parts if part.citations), None)
-    provider_details = first.provider_details
-    if len(parts) > 1:
-        raw_citations: list[object] = []
-        offset = 0
-        for part in parts:
-            citations = (part.provider_details or {}).get('citations')
-            if part.provider_name == provider_name and isinstance(citations, list):
-                raw_citations.extend(
-                    _offset_raw_citation(citation, offset) for citation in cast(list[object], citations)
-                )
-            offset += len(part.content)
-        if raw_citations:
-            provider_details = {**(provider_details or {}), 'citations': raw_citations}
     return dump_provider_metadata(
+        part_kind=first.part_kind,
         id=first.id,
         provider_name=provider_name,
-        provider_details=provider_details,
+        provider_details=first.provider_details,
         canonical_system=canonical_system_for(provider_name) if canonical_system_for is not None else None,
         citations=dump_citations(merged_text_citations(parts)),
     )

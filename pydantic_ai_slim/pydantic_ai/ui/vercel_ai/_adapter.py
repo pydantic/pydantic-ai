@@ -876,6 +876,7 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
                         ui_parts.append(TextUIPart(text=part.content, state='done'))
                 case ThinkingPart():
                     provider_metadata = dump_provider_metadata(
+                        part_kind=part.part_kind,
                         id=part.id,
                         signature=part.signature,
                         provider_name=part.provider_name,
@@ -891,6 +892,7 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
                             url=part.content.data_uri,
                             media_type=part.content.media_type,
                             provider_metadata=dump_provider_metadata(
+                                part_kind=part.part_kind,
                                 id=part.id,
                                 provider_name=part.provider_name,
                                 provider_details=part.provider_details,
@@ -952,6 +954,9 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
 
             call_meta = dump_provider_metadata(
                 wrapper_key=None,
+                part_kind=part.part_kind,
+                part_tool_kind=part.tool_kind,
+                part_tool_name=part.tool_name,
                 id=part.id,
                 provider_name=part.provider_name,
                 provider_details=part.provider_details,
@@ -960,6 +965,9 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
             )
             return_meta = dump_provider_metadata(
                 wrapper_key=None,
+                part_kind=builtin_return.part_kind,
+                part_tool_kind=builtin_return.tool_kind,
+                part_tool_name=builtin_return.tool_name,
                 provider_name=builtin_return.provider_name,
                 provider_details=builtin_return.provider_details,
                 tool_kind=builtin_return.tool_kind,
@@ -1006,6 +1014,9 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
                 )
         else:
             call_provider_metadata = dump_provider_metadata(
+                part_kind=part.part_kind,
+                part_tool_kind=part.tool_kind,
+                part_tool_name=part.tool_name,
                 id=part.id,
                 provider_name=part.provider_name,
                 provider_details=part.provider_details,
@@ -1054,6 +1065,9 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
             else None
         )
         call_provider_metadata = dump_provider_metadata(
+            part_kind=part.part_kind,
+            part_tool_kind=part.tool_kind,
+            part_tool_name=part.tool_name,
             id=part.id,
             provider_name=part.provider_name,
             provider_details=part.provider_details,
@@ -1185,6 +1199,11 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
 
         Consecutive `TextPart`s come back as one, with the first part's `id` and `provider_details` and all of
         their citations, anchored in the merged text.
+
+        A part's `provider_details` keep only the keys needed to continue the conversation, such as
+        Gemini's `thought_signature`; the rest, which can hold retrieval or citation data, never reach the client.
+        A provider's raw `provider_details['citations']` is among what is dropped. A `CompactionPart`'s go whole,
+        since replay needs its `signature` and `encrypted_content`.
 
         A response's [`canonical_system`][pydantic_ai.messages.ModelResponse.canonical_system] rides in the
         `providerMetadata` of each part with the response's `provider_name`, and comes back on the loaded response

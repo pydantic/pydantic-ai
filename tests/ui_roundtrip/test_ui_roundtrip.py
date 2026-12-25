@@ -66,6 +66,7 @@ from pydantic_ai.messages import (
     BinaryContent,
     BinaryImage,
     CompactionPart,
+    FilePart,
     ImageUrl,
     InstructionCapabilityPart,
     ModelMessage,
@@ -74,6 +75,8 @@ from pydantic_ai.messages import (
     ModelResponse,
     ModelResponsePart,
     ModelSettingsDeltaPart,
+    NativeToolCallPart,
+    NativeToolReturnPart,
     OperatorSource,
     OutputToolResultEvent,
     PartEndEvent,
@@ -903,6 +906,89 @@ SCENARIOS = [
         ],
     ),
     Scenario(
+        id='unread_provider_details',
+        script=_tool_call_script,
+        setup=_get_weather,
+        gaps={
+            **_gaps(
+                '`sanitize_messages` drops the native tool parts the adapters load back from a client-held '
+                'history, so the wire request loses the seed native pair that server-held history sends',
+                ('wire', 'dump', 'vercel', 'anthropic'),
+                ('wire', 'stream', 'vercel', 'anthropic'),
+                ('wire', 'dump', 'vercel', 'openai'),
+                ('wire', 'stream', 'vercel', 'openai'),
+                ('wire', 'dump', 'agui', 'anthropic'),
+                ('wire', 'stream', 'agui', 'anthropic'),
+                ('wire', 'dump', 'agui', 'openai'),
+                ('wire', 'stream', 'agui', 'openai'),
+            ),
+            **_gaps(
+                "a part's `provider_details` keys continuing the conversation reads are the only ones sent to the "
+                'client, and the harness dumps and loads without `preserve_file_data`, so the file part itself is '
+                'never emitted; server-held history keeps it whole',
+                ('load', 'dump', 'agui'),
+                ('load', 'stream', 'agui'),
+            ),
+        },
+        # Thinking, file and native parts carrying both keys replay reads and keys nothing reads: the read keys
+        # are sent to the client, the unread ones stay on the server.
+        seed=[
+            ModelRequest(parts=[UserPromptPart('Question 0')]),
+            ModelResponse(
+                parts=[
+                    ThinkingPart(
+                        'Checking the weather.',
+                        provider_name='anthropic',
+                        provider_details={
+                            'raw_content': 'raw chain of thought',
+                            'unread_probe_key': 'retrieved chunk text',
+                        },
+                    ),
+                    FilePart(
+                        BinaryImage(data=_PNG.data, media_type='image/png'),
+                        provider_name='anthropic',
+                        provider_details={'thought_signature': 'c2ln', 'unread_probe_key': 'retrieved chunk text'},
+                    ),
+                    NativeToolCallPart(
+                        'web_search',
+                        {'query': 'weather'},
+                        tool_call_id='srv_1',
+                        provider_name='anthropic',
+                        provider_details={
+                            'anthropic_caller': {'type': 'web_search_20250305', 'tool_id': 'srv_1'},
+                            'unread_probe_key': 'retrieved chunk text',
+                        },
+                    ),
+                    NativeToolReturnPart(
+                        'web_search',
+                        {'results': ['sunny']},
+                        tool_call_id='srv_1',
+                        provider_name='anthropic',
+                        provider_details={
+                            'anthropic_caller': {'type': 'web_search_20250305', 'tool_id': 'srv_1'},
+                            'unread_probe_key': 'retrieved chunk text',
+                        },
+                    ),
+                    TextPart(
+                        'Let me check.',
+                        provider_name='anthropic',
+                        provider_details={'unread_probe_key': 'retrieved chunk text'},
+                    ),
+                    ToolCallPart(
+                        'get_weather',
+                        {'city': 'Paris'},
+                        tool_call_id='call-0',
+                        provider_name='anthropic',
+                        provider_details={'unread_probe_key': 'retrieved chunk text'},
+                    ),
+                ],
+                provider_name='anthropic',
+            ),
+            ModelRequest(parts=[ToolReturnPart('get_weather', 'Sunny in Paris', tool_call_id='call-0')]),
+            ModelResponse(parts=[TextPart('It is sunny in Paris.')]),
+        ],
+    ),
+    Scenario(
         id='canonical_system',
         script=_interleaved_thinking_script,
         setup=_get_weather,
@@ -1726,6 +1812,7 @@ def test_server_held_history_has_none_of_the_client_round_trip_gaps() -> None:
             'output_validation_feedback',
             'structured_content',
             'tool_availability_delta',
+            'unread_provider_details',
         ]
     )
 

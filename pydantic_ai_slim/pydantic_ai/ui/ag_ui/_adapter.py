@@ -64,6 +64,7 @@ from ...messages import (
     UserContent,
     UserPromptPart,
     VideoUrl,
+    _replayed_provider_details,  # pyright: ignore[reportPrivateUsage]
     _retry_feedback_speaks_for_the_harness,  # pyright: ignore[reportPrivateUsage]
     _translate_legacy_retry_part,  # pyright: ignore[reportPrivateUsage]
     narrow_message_parts,
@@ -882,6 +883,10 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
         - `NativeToolCallPart.id`, `.provider_details` are lost (only `.provider_name` survives
           via the prefixed tool call ID).
         - `NativeToolReturnPart.provider_details` is lost.
+        - A `ThinkingPart`'s and a `FilePart`'s `provider_details` keep only the keys needed
+          to continue the conversation, such as Gemini's `thought_signature`; the rest, which can hold retrieval
+          or citation data, never reach the client. A `CompactionPart`'s go whole, since replay needs its
+          `signature` and `encrypted_content`.
         - `tool_kind` is lost when `ag_ui_version < '0.1.11'` (before its `encrypted_value` carrier
           existed), so typed tool parts reload as their base classes.
         - A failed, denied, interrupted or skipped (native) tool return keeps its `tool_kind`, but reloads as a
@@ -1621,8 +1626,8 @@ def _dump_file_part(part: FilePart, context: _DumpResponseContext) -> None:
         file_content['id'] = part.id
     if part.provider_name is not None:
         file_content['provider_name'] = part.provider_name
-    if part.provider_details is not None:
-        file_content['provider_details'] = part.provider_details
+    if provider_details := _replayed_provider_details(part.part_kind, part.provider_details):
+        file_content['provider_details'] = provider_details
     if (canonical_system := part_canonical_system(context.msg, part.provider_name)) is not None:
         file_content['canonical_system'] = canonical_system
     if part.content.vendor_metadata is not None:

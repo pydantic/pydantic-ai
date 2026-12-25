@@ -3166,8 +3166,8 @@ def test_reasoning_message_thinking_roundtrip() -> None:
 
 
 @requires_ag_ui('0.1.11')
-async def test_reasoning_events_with_all_metadata() -> None:
-    """Test that REASONING_* events emit encryptedValue with all metadata fields."""
+async def test_reasoning_events_with_metadata() -> None:
+    """Test that REASONING_* events emit encryptedValue with metadata fields, keeping only replayed `provider_details` keys."""
     run_input = create_input(UserMessage(id='msg_1', content='test'))
     event_stream = AGUIEventStream(run_input, accept=SSE_CONTENT_TYPE, ag_ui_version='0.1.11')
 
@@ -3195,7 +3195,7 @@ async def test_reasoning_events_with_all_metadata() -> None:
                 'type': 'REASONING_ENCRYPTED_VALUE',
                 'subtype': 'message',
                 'entity_id': IsStr(),
-                'encrypted_value': '{"id": "thinking-123", "signature": "sig_xyz", "provider_name": "anthropic", "provider_details": {"model": "claude-sonnet-4-5"}}',
+                'encrypted_value': '{"id": "thinking-123", "signature": "sig_xyz", "provider_name": "anthropic"}',
             },
             {'type': 'REASONING_END', 'message_id': IsStr()},
         ]
@@ -3519,7 +3519,7 @@ def test_dump_load_roundtrip_drops_message_level_recovery_metadata() -> None:
 
 @requires_ag_ui('0.1.11')
 def test_dump_load_roundtrip_thinking() -> None:
-    """Test full round-trip for thinking parts with all metadata."""
+    """Test the round-trip for thinking parts with all metadata except unread `provider_details` keys, which are dropped."""
     original: list[ModelMessage] = [
         ModelRequest(parts=[UserPromptPart(content='Think about this')]),
         ModelResponse(
@@ -3529,7 +3529,7 @@ def test_dump_load_roundtrip_thinking() -> None:
                     id='think-001',
                     signature='sig_xyz',
                     provider_name='anthropic',
-                    provider_details={'model': 'claude-sonnet-4-5'},
+                    provider_details={'raw_content': 'raw reasoning', 'model': 'claude-sonnet-4-5'},
                 ),
                 TextPart(content='Conclusion'),
             ]
@@ -3540,6 +3540,8 @@ def test_dump_load_roundtrip_thinking() -> None:
     reloaded = AGUIAdapter.load_messages(ag_ui_msgs)
     _sync_load_bookkeeping(original, reloaded)
 
+    # The unread `provider_details` key doesn't come back; the replay key does.
+    message(original, ModelResponse, index=1).parts[0].provider_details = {'raw_content': 'raw reasoning'}
     assert reloaded == original
 
 
@@ -3824,8 +3826,9 @@ def test_dump_load_merged_text_keeps_the_provider_fields_it_can() -> None:
 
 
 @requires_ag_ui('0.1.11')
-def test_a_thinking_parts_empty_provider_details_survive_the_round_trip() -> None:
-    """A thinking part's empty `provider_details` reload as `{}`, as they do on `main`: only text and tool-call parts are filtered.
+def test_a_thinking_parts_empty_provider_details_drop_on_the_round_trip() -> None:
+    """A thinking part's empty `provider_details` reload as `None`: thinking parts take the same kept-keys filter
+    as text and tool-call parts, so nothing replay doesn't need reaches the client.
 
     It is a unit test on a hand-built response: it pins the persisted format, which no recorded request shows.
     """
@@ -3836,7 +3839,7 @@ def test_a_thinking_parts_empty_provider_details_survive_the_round_trip() -> Non
 
     reloaded = AGUIAdapter.load_messages(AGUIAdapter.dump_messages(history, ag_ui_version='0.1.11'))
 
-    assert [part.provider_details for part in reloaded[-1].parts if isinstance(part, ThinkingPart)] == [{}]
+    assert [part.provider_details for part in reloaded[-1].parts if isinstance(part, ThinkingPart)] == [None]
 
 
 @requires_ag_ui('0.1.11')
@@ -5393,7 +5396,7 @@ def test_dump_load_roundtrip_binary_content() -> None:
                             content=BinaryImage(data=b'generated file content', media_type='image/png'),
                             id='file-001',
                             provider_name='openai',
-                            provider_details={'model': 'gpt-image'},
+                            provider_details={'thought_signature': 'sig-file', 'model': 'gpt-image'},
                         ),
                         TextPart(content='Here is your generated image.'),
                     ]
@@ -5440,7 +5443,7 @@ def test_dump_load_roundtrip_binary_content() -> None:
     ],
 )
 def test_dump_load_roundtrip_file_part(original: list[ModelMessage]) -> None:
-    """Test round-trip for FilePart variants: full attributes, minimal, and file-only response.
+    """Test round-trip for FilePart variants: full attributes, minimal, and file-only response; unread `provider_details` keys are dropped.
 
     Note: BinaryImage is used because from_data_uri() returns BinaryImage for image/* media types.
     """
@@ -5448,6 +5451,10 @@ def test_dump_load_roundtrip_file_part(original: list[ModelMessage]) -> None:
     reloaded = AGUIAdapter.load_messages(ag_ui_msgs, preserve_file_data=True)
     _sync_load_bookkeeping(original, reloaded)
 
+    # The unread `provider_details` key doesn't come back; the kept key does.
+    for part in message(original, ModelResponse, index=-1).parts:
+        if isinstance(part, FilePart) and part.provider_details:
+            part.provider_details = {'thought_signature': part.provider_details['thought_signature']}
     assert reloaded == original
 
 
@@ -15670,6 +15677,58 @@ async def test_resent_run_input_run_id_fails_the_run():
     assert errors == [IsStr(regex=r"^`run_id='run-1'` already appears in `message_history`\..*")]
 
 
+_PRIVATE_CHUNK_TEXT = 'PRIVATE-CHUNK-TEXT'
+_RETRIEVAL_DETAILS = {
+    'citations': [{'grounding_chunks': [{'retrieved_context': {'text': _PRIVATE_CHUNK_TEXT}}]}],
+    'thought_signature': 'sig',
+}
+
+
+@requires_ag_ui('0.1.19')
+def test_dump_messages_keeps_only_replay_keys_of_thinking_and_file_provider_details() -> None:
+    """Retrieval data a provider puts in a part's `provider_details` doesn't reach the client; the keys replay needs do.
+
+    Not VCR-backed: no model returns this shape offline, and the claim is about the dumped carriers.
+    """
+    dumped = AGUIAdapter.dump_messages(
+        [
+            ModelRequest(parts=[UserPromptPart('q')]),
+            ModelResponse(
+                parts=[
+                    ThinkingPart('hmm', provider_name='google', provider_details=_RETRIEVAL_DETAILS),
+                    FilePart(
+                        BinaryImage(data=b'img', media_type='image/png'),
+                        provider_name='google',
+                        provider_details=_RETRIEVAL_DETAILS,
+                    ),
+                ],
+                provider_name='google',
+            ),
+        ],
+        ag_ui_version='0.1.19',
+        preserve_file_data=True,
+    )
+    payload = json.dumps([message.model_dump(mode='json', by_alias=True, exclude_none=True) for message in dumped])
+    assert _PRIVATE_CHUNK_TEXT not in payload
+    assert payload.count('thought_signature') == 2
+
+
+@requires_ag_ui('0.1.11')
+async def test_reasoning_events_keep_only_replay_keys_of_provider_details() -> None:
+    """The streamed `REASONING_ENCRYPTED_VALUE` carries the same replay keys as `dump_messages`.
+
+    Not VCR-backed: see `test_dump_messages_keeps_only_replay_keys_of_thinking_and_file_provider_details`.
+    """
+    event_stream = AGUIEventStream(create_input(UserMessage(id='msg_1', content='q')), ag_ui_version='0.1.11')
+    part = ThinkingPart('hmm', provider_name='google', provider_details=_RETRIEVAL_DETAILS)
+    events = [e async for e in event_stream.handle_thinking_start(part)]
+    events += [e async for e in event_stream.handle_thinking_end(part)]
+    [encrypted] = [e for e in events if e.type == 'REASONING_ENCRYPTED_VALUE']
+    assert encrypted.model_dump(exclude_none=True)['encrypted_value'] == snapshot(
+        '{"provider_name": "google", "provider_details": {"thought_signature": "sig"}}'
+    )
+
+
 async def test_builtin_tool_search_return_from_previous_request() -> None:
     """A native tool return reported in a later request than its call is skipped, not a stream error.
 
@@ -15949,7 +16008,9 @@ async def test_appending_system_prompt_keeps_its_identity_through_client_held_hi
         ),
     ],
 )
-def test_load_malformed_system_prompt_identity(claim: dict[str, Any], expected: tuple[str | None, str | None]) -> None:
+def test_load_malformed_system_prompt_identity(
+    claim: dict[str, object], expected: tuple[str | None, str | None]
+) -> None:
     """A system prompt identity the client mangled loads without the fields it got wrong, and the prompt still loads.
 
     It is a unit test on hand-built messages: the claim is client-echoed, so no run produces a mangled one.
@@ -15967,3 +16028,60 @@ def test_load_malformed_system_prompt_identity(claim: dict[str, Any], expected: 
         for part in message.parts
         if isinstance(part, SystemPromptPart)
     ] == [('Be brief.', *expected)]
+
+
+@requires_ag_ui('0.1.19')
+def test_dump_messages_keeps_replayed_keys_of_thinking_provider_details() -> None:
+    """A thinking part's `provider_details` keep the keys replay reads (`raw_content`, `timing_item`) and drop the rest.
+
+    Not VCR-backed: no model returns this shape offline, and the claim is about the dumped carrier.
+    """
+    dumped = AGUIAdapter.dump_messages(
+        [
+            ModelRequest(parts=[UserPromptPart('q')]),
+            ModelResponse(
+                parts=[
+                    ThinkingPart(
+                        'hmm',
+                        provider_name='openai',
+                        provider_details={
+                            'raw_content': 'raw reasoning',
+                            'timing_item': {'type': 'current_time_reminder'},
+                            'unread_probe_key': 'retrieved chunk text',
+                        },
+                    )
+                ],
+                provider_name='openai',
+            ),
+        ],
+        ag_ui_version='0.1.19',
+    )
+    payload = json.dumps([message.model_dump(mode='json', by_alias=True, exclude_none=True) for message in dumped])
+    assert 'raw reasoning' in payload
+    assert 'current_time_reminder' in payload
+    assert 'retrieved chunk text' not in payload
+
+
+@requires_ag_ui('0.1.11')
+async def test_reasoning_events_keep_replayed_keys_of_thinking_provider_details() -> None:
+    """The streamed `REASONING_ENCRYPTED_VALUE` carries the same replayed keys as `dump_messages`.
+
+    Not VCR-backed: see `test_dump_messages_keeps_replayed_keys_of_thinking_provider_details`.
+    """
+    event_stream = AGUIEventStream(create_input(UserMessage(id='msg_1', content='q')), ag_ui_version='0.1.11')
+    part = ThinkingPart(
+        'hmm',
+        provider_name='openai',
+        provider_details={
+            'raw_content': 'raw reasoning',
+            'timing_item': {'type': 'current_time_reminder'},
+            'unread_probe_key': 'retrieved chunk text',
+        },
+    )
+    events = [e async for e in event_stream.handle_thinking_start(part)]
+    events += [e async for e in event_stream.handle_thinking_end(part)]
+    [encrypted] = [e for e in events if e.type == 'REASONING_ENCRYPTED_VALUE']
+    assert encrypted.model_dump(exclude_none=True)['encrypted_value'] == snapshot(
+        '{"provider_name": "openai", "provider_details": {"raw_content": "raw reasoning", '
+        '"timing_item": {"type": "current_time_reminder"}}}'
+    )
