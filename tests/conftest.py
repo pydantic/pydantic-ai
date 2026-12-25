@@ -814,6 +814,8 @@ BLOCKBUSTER_EXEMPTIONS: list[tuple[str, str, str | tuple[str, ...]]] = [
     ),
     # Pygments looks plugin lexers up in installed packages' metadata when a code block names a language it doesn't ship.
     *((func, 'pygments/plugin.py', 'iter_entry_points') for func in ('os.stat', 'os.listdir', 'io.TextIOWrapper.read')),
+    # anyio's `create_unix_listener` checks `os.stat` on the target path before binding and chmodding in a worker thread.
+    ('os.stat', 'anyio/_core/_sockets.py', 'setup_unix_local_socket'),
     # FastAPI finds an endpoint's source file the first time it serves the route, and caches it.
     ('os.stat', 'fastapi/routing.py', '_extract_endpoint_context'),
     # beartype's import hook writes a module's bytecode cache the first time it imports it.

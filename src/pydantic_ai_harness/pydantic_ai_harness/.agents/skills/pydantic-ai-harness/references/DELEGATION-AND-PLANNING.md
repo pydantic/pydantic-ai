@@ -415,7 +415,8 @@ Use `Peers` when independently run sessions need to exchange messages without co
 | Deployment | Network | Registration |
 | --- | --- | --- |
 | Multiple agents in one Python process | `InMemoryPeerNetwork()` | Static `Peers(network)` auto-registers by `address` or `agent.name` |
-| Multiple local processes on one machine (e.g. CLI tabs) | `SqlitePeerNetwork(path)` | Host calls `await network.register(addr)` on startup and `await network.unregister(addr)` on exit |
+| Multiple local processes on one machine (durable across restarts, cross-platform) | `SqlitePeerNetwork(path)` | Host calls `await network.register(addr)` on startup and `await network.unregister(addr)` on exit |
+| Multiple local processes on Linux/macOS (live-only, instant `on_message` push wake-up) | `LocalSocketPeerNetwork(directory)` | Open with `async with LocalSocketPeerNetwork(directory) as network:`, call `await network.register(addr)` |
 | Multi-worker server across machines (e.g. Postgres) | Custom `PeerNetwork` + `PeerEndpoint` | Managed by the host database |
 
 ### Setup patterns

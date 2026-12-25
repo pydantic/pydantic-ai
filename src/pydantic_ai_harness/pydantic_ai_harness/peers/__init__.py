@@ -3,6 +3,7 @@
 from pydantic_ai_harness.peers._capability import PEER_TOOL_NAMES, Peers
 from pydantic_ai_harness.peers._message import PeerMessagePart, read_peer_message
 from pydantic_ai_harness.peers._network import InMemoryPeerNetwork
+from pydantic_ai_harness.peers._socket import LocalSocketPeerNetwork
 from pydantic_ai_harness.peers._sqlite import SqlitePeerNetwork
 from pydantic_ai_harness.peers._types import (
     MAX_MESSAGE_BYTES,
@@ -24,6 +25,7 @@ __all__ = [
     'PEER_TOOL_NAMES',
     'DeliveryStatus',
     'InMemoryPeerNetwork',
+    'LocalSocketPeerNetwork',
     'PeerDelivery',
     'PeerEndpoint',
     'PeerInfo',

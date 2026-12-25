@@ -339,22 +339,46 @@ class InMemoryPeerNetwork:
         return await self._receive(recipient, message, create=True)
 
     async def _receive(self, recipient: str, message: PeerMessage, *, create: bool) -> PeerDelivery:
+        delivery, _ = await self._receive_checked(recipient, message, create=create)
+        return delivery
+
+    async def _receive_checked(
+        self, recipient: str, message: PeerMessage, *, create: bool, track_new: bool = False
+    ) -> tuple[PeerDelivery, bool]:
         async with self._lock_mailbox(recipient, create=create) as member:
             if member is None or (not create and not member.registered):
                 raise LookupError(f'No peer {recipient!r}.')
             if message.id in member.acked_ids:
                 pending_count = len(await member.inbox.pending())
-                return PeerDelivery(
-                    message_id=message.id,
-                    status='delivered',
-                    pending=pending_count,
+                return (
+                    PeerDelivery(
+                        message_id=message.id,
+                        status='delivered',
+                        pending=pending_count,
+                    ),
+                    False,
                 )
+            already_pending = track_new and any(m.id == message.id for m in await member.inbox.pending())
             delivery = await member.inbox.receive(message)
             if delivery.status == 'refused':
                 await self._prune_mailbox_if_idle(recipient, member)
-                return delivery
+                return delivery, False
             status: DeliveryStatus = 'delivered' if member.owner_run_id is not None else 'queued'
-            return replace(delivery, status=status)
+            return replace(delivery, status=status), not already_pending
+
+    async def _listed_info(self, member: _Mailbox) -> PeerInfo:
+        if member.info.status == 'waiting':
+            effective_status: PeerStatus = 'waiting'
+        elif member.info.status == 'running' or member.owner_run_id is not None:
+            effective_status = 'running'
+        else:
+            effective_status = 'idle'
+        return replace(
+            member.info,
+            status=effective_status,
+            pending=len(await member.inbox.pending()),
+            accepts_messages=member.inbox.accepting,
+        )
 
     async def _list_peers_for(self, address: str) -> list[PeerInfo]:
         peers: list[PeerInfo] = []
@@ -363,20 +387,7 @@ class InMemoryPeerNetwork:
                 continue
             if self._allow_discover is not None and not self._allow_discover(address, peer_addr):
                 continue
-            if member.info.status == 'waiting':
-                effective_status: PeerStatus = 'waiting'
-            elif member.info.status == 'running' or member.owner_run_id is not None:
-                effective_status = 'running'
-            else:
-                effective_status = 'idle'
-            peers.append(
-                replace(
-                    member.info,
-                    status=effective_status,
-                    pending=len(await member.inbox.pending()),
-                    accepts_messages=member.inbox.accepting,
-                )
-            )
+            peers.append(await self._listed_info(member))
         return peers
 
     async def _send_from(
