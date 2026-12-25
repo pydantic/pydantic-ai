@@ -1678,6 +1678,43 @@ class Bar(BaseModel):
     assert got_tool_call_name == snapshot('final_result_Bar')
 
 
+def test_run_context_output_type():
+    """`RunContext.output_type` is what the run must produce: the run's own `output_type`, or else the agent's."""
+    seen: list[Any] = []
+
+    @dataclass
+    class RecordOutputType(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            seen.append(ctx.output_type)
+
+    agent = Agent(TestModel(), output_type=Foo, capabilities=[RecordOutputType()])
+
+    @agent.tool
+    def record(ctx: RunContext[None]) -> str:
+        seen.append(ctx.output_type)
+        return 'ok'
+
+    agent.run_sync('go')
+    assert seen == [Foo, Foo]
+
+    seen.clear()
+    agent.run_sync('go', output_type=[Bar, str])
+    assert seen == [[Bar, str], [Bar, str]]
+
+
+def test_run_context_output_type_defaults_to_str():
+    seen: list[Any] = []
+    agent = Agent(TestModel())
+
+    @agent.tool
+    def record(ctx: RunContext[None]) -> str:
+        seen.append(ctx.output_type)
+        return 'ok'
+
+    agent.run_sync('go')
+    assert seen == [str]
+
+
 def test_output_type_generic_class_name_sanitization():
     """Test that generic class names with brackets are properly sanitized."""
     # This will have a name like "ResultGeneric[StringData]" which needs sanitization

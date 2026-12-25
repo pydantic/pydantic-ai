@@ -1869,6 +1869,8 @@ class GraphAgentDeps(Generic[DepsT, OutputDataT]):
     """Resolve the agent's and capabilities' instruction parts, with the ids of the blocks they remove."""
 
     output_schema: _output.OutputSchema[OutputDataT]
+    output_type: OutputSpec[Any]
+    """The output type the run was given, or the agent's own: what `output_schema` was built from."""
     output_validators: list[_output.OutputValidator[DepsT, OutputDataT]]
     validation_context: Any | Callable[[RunContext[DepsT]], Any]
 
@@ -8158,6 +8160,7 @@ def build_run_context(
         _model_id=ctx.deps.model_id,
         usage=ctx.state.usage,
         usage_limits=ctx.deps.usage_limits,
+        output_type=ctx.deps.output_type,
         deadline=ctx.deps.deadline,
         prompt=ctx.deps.prompt,
         messages=ctx.state.message_history,

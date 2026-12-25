@@ -71,6 +71,7 @@ if TYPE_CHECKING:
     from .durable_exec._toolset import RunHeldToolset
     from .in_flight import InFlightRegistry
     from .models import AbstractModel, ModelRequestParameters
+    from .output import OutputSpec
     from .realtime import RealtimeModelSettings, RealtimeSession
     from .settings import ModelSettings
     from .tool_manager import ToolManager
@@ -310,6 +311,13 @@ class RunContext(Generic[RunContextAgentDepsT]):
     with a duplicate copy. Combine it with [`usage`][pydantic_ai.tools.RunContext.usage] to compute
     how much budget remains. Treat it as read-only: it is the live object the run enforces against, so
     mutating a field here *would* change what the run enforces on subsequent requests.
+    """
+    output_type: OutputSpec[Any] | None = None
+    """The output type this run must produce: the `output_type` passed to the run method, or else the agent's own.
+
+    It is the specification as it was given, such as `str`, a Pydantic model, a
+    [`ToolOutput`][pydantic_ai.output.ToolOutput] or a list of alternatives. `None` on a `RunContext` that isn't
+    backed by a run.
     """
     deadline: datetime | None = None
     """The time (timezone-aware, in UTC) by which this run must finish, or `None` if it has no deadline.
