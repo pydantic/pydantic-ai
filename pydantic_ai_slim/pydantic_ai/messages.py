@@ -1734,6 +1734,7 @@ _image_format_lookup: dict[str, ImageFormat] = {
     'image/webp': 'webp',
 }
 _video_format_lookup: dict[str, VideoFormat] = {
+    'video/matroska': 'mkv',
     'video/x-matroska': 'mkv',
     'video/quicktime': 'mov',
     'video/mp4': 'mp4',

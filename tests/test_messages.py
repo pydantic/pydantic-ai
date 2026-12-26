@@ -435,6 +435,7 @@ def test_binary_audio_requires_audio_media_type():
 @pytest.mark.parametrize(
     'media_type, format',
     [
+        ('video/matroska', 'mkv'),
         ('video/x-matroska', 'mkv'),
         ('video/quicktime', 'mov'),
         ('video/mp4', 'mp4'),
@@ -705,6 +706,7 @@ def test_from_data_uri_escaped_plus_and_alnum():
         pytest.param(VideoUrl('foobar.mp4'), 'video/mp4', 'mp4', id='mp4'),
         pytest.param(VideoUrl('foobar.mov'), 'video/quicktime', 'mov', id='mov'),
         pytest.param(VideoUrl('foobar.mkv'), 'video/x-matroska', 'mkv', id='mkv'),
+        pytest.param(VideoUrl('foobar', media_type='video/matroska'), 'video/matroska', 'mkv', id='matroska'),
         pytest.param(VideoUrl('foobar.webm'), 'video/webm', 'webm', id='webm'),
         pytest.param(VideoUrl('foobar.flv'), 'video/x-flv', 'flv', id='flv'),
         pytest.param(VideoUrl('foobar.mpeg'), 'video/mpeg', 'mpeg', id='mpeg'),
@@ -1798,6 +1800,8 @@ def test_uploaded_file_format():
     # Test with video media_type
     uploaded_file = UploadedFile(file_id='file-abc123', provider_name='anthropic', media_type='video/mp4')
     assert uploaded_file.format == 'mp4'
+    uploaded_file = UploadedFile(file_id='s3://bucket/clip.mkv', provider_name='bedrock', media_type='video/matroska')
+    assert uploaded_file.format == 'mkv'
 
     # Test with audio media_type
     uploaded_file = UploadedFile(file_id='file-abc123', provider_name='anthropic', media_type='audio/wav')
