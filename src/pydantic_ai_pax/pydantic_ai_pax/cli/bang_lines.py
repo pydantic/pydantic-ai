@@ -1,13 +1,16 @@
 """`!` lines run beside the live composer: shown in its panel, stopped with Esc, moved to the background with Ctrl+B."""
 
+import math
 import time
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from typing import TypeAlias
 
 import anyio
-from anyio import create_task_group
+from anyio import create_memory_object_stream, create_task_group
 from anyio.abc import TaskGroup
+from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
 from rich.text import Text
 
 from pydantic_ai_pax.ui.prompt.interrupts import Interrupts
@@ -29,6 +32,8 @@ class BangLine:
     echo: bool = True
     """Whether it runs in the foreground, streaming to the transcript: not once backgrounded, nor one typed during a turn."""
     backgrounded: bool = False
+    cancelled: bool = False
+    """Whether `cancel` was called, so a line stopped before its first `run` never starts."""
     moved: anyio.Event = field(default_factory=anyio.Event)
     done: anyio.Event = field(default_factory=anyio.Event)
     _interrupts: Interrupts = field(default_factory=lambda: Interrupts(signals=False))
@@ -43,7 +48,8 @@ class BangLine:
         return await self._interrupts.run(operation)
 
     def cancel(self) -> None:
-        """Stop the innermost `run`: the command once it started, else the workspace resolution."""
+        """Stop the innermost `run`: the command once it started, else the workspace resolution. Before both, the line never starts."""
+        self.cancelled = True
         self._interrupts.cancel(exit_on_repeat=False)
 
     async def settled(self) -> None:
@@ -59,6 +65,9 @@ class BangLine:
             race.cancel_scope.cancel()
 
 
+_Execute: TypeAlias = Callable[[BangLine], Awaitable[None]]
+
+
 class BangLines:
     """The `!` lines a session runs, and the task group that keeps backgrounded ones running until it ends."""
 
@@ -66,44 +75,58 @@ class BangLines:
         self.clock = clock
         self.lines: list[BangLine] = []
         self._started = 0
-        self._group: TaskGroup | None = None
+        self._starts: MemoryObjectSendStream[tuple[BangLine, _Execute]] | None = None
 
     @asynccontextmanager
     async def opened(self) -> AsyncGenerator[None]:
         """Run lines until the session ends, stopping those still running then; the body's own error propagates unchanged."""
+        send, receive = create_memory_object_stream[tuple[BangLine, _Execute]](math.inf)
         try:
-            async with create_task_group() as group:
-                self._group = group
-                try:
-                    yield
-                finally:
-                    self._group = None
-                    group.cancel_scope.cancel()
+            with send, receive:
+                async with create_task_group() as group:
+                    group.start_soon(self._spawn, group, receive)
+                    self._starts = send
+                    try:
+                        yield
+                    finally:
+                        self._starts = None
+                        group.cancel_scope.cancel()
         except BaseExceptionGroup as errors:
             if len(errors.exceptions) == 1:
                 raise errors.exceptions[0] from None
             raise  # pragma: no cover -- a line failing beside a failing session
+        finally:
+            # Those the session ended before `_spawn` started them.
+            self.lines.clear()
 
     @property
     def open(self) -> bool:
-        return self._group is not None
+        return self._starts is not None
 
-    def start(self, command: str, execute: Callable[[BangLine], Awaitable[None]], *, echo: bool = True) -> BangLine:
-        """Start `execute` for `command`'s line in the session's group, listed in the panel until it ends."""
-        assert self._group is not None
+    def start(self, command: str, execute: _Execute, *, echo: bool = True) -> BangLine:
+        """Start `execute` for `command`'s line in the session's group, listed in the panel until it ends.
+
+        Key handlers call this from an input reader callback, outside any task, where a task group can't start one
+        (`NoEventLoopError`), so a task of the group does.
+        """
+        assert self._starts is not None
         self._started += 1
         line = BangLine(command, self.clock(), id=f'sh{self._started}', echo=echo)
+        self._starts.send_nowait((line, execute))
         self.lines.append(line)
-
-        async def body() -> None:
-            try:
-                await line.run(execute(line))
-            finally:
-                self.lines.remove(line)
-                line.done.set()
-
-        self._group.start_soon(body)
         return line
+
+    async def _spawn(self, group: TaskGroup, starts: MemoryObjectReceiveStream[tuple[BangLine, _Execute]]) -> None:
+        async for line, execute in starts:
+            group.start_soon(self._run, line, execute)
+
+    async def _run(self, line: BangLine, execute: _Execute) -> None:
+        try:
+            if not line.cancelled:
+                await line.run(execute(line))
+        finally:
+            self.lines.remove(line)
+            line.done.set()
 
     def busy(self) -> bool:
         return bool(self.lines)
