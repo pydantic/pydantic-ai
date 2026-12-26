@@ -1,8 +1,9 @@
 """A local [BoxLite](https://github.com/boxlite-ai/boxlite) micro-VM behind Pydantic AI's `WorkspaceBackend` protocol.
 
 SDK behavior verified 2026-10-20 against boxlite 0.10.7 on macOS (Apple silicon), see
-https://github.com/boxlite-ai/boxlite/tree/main/sdks/python. Re-check these before changing acquisition,
-command, or error handling:
+https://github.com/boxlite-ai/boxlite/tree/main/sdks/python. The versions the `boxlite` extra allows, 0.12.0 and
+newer, have not been run against a real box: only how they start and end a command was compared, in BoxLite's
+source at 0.12.0 and 0.15.0. Re-check these before changing acquisition, command, or error handling:
 
 - A process opens one runtime per BoxLite home directory (`~/.boxlite`, or `BOXLITE_HOME`). A second
   process opening the same one fails with a Rust panic, which Python sees as a `BaseException`.
@@ -13,7 +14,7 @@ command, or error handling:
 - A box stops when this process drops its last handle to it or exits. With `auto_delete=0` its disk,
   unflushed writes included, survives, and `get` plus `start()` boots it again.
 - `Box.exec` leaves the command's stdin open. It raises for a missing `cwd`. From 0.12.0 on, a missing program
-  exits 127 instead of raising (read in BoxLite's source, not run:
+  exits 127 and one that isn't executable exits 126, where 0.10.7 raised (from source only:
   https://github.com/boxlite-ai/boxlite/pull/2220).
 - Output and exit status come over separate streams: `Execution.wait()` returns when the process exits,
   but its output ends only once every process holding its pipes has exited; a caller can stop reading
@@ -666,7 +667,7 @@ class BoxLiteSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsDisplay)
             if 'spawn_failed' in str(error):
                 raise WorkspaceError(
                     f'Could not start the command in BoxLite box {_key(box)}: {error}. '
-                    f'The working_dir {working_dir!r} or `/bin/sh` is missing in the box.'
+                    f'The working_dir {working_dir!r} is missing in the box.'
                 ) from error
             raise
 
