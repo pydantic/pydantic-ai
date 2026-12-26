@@ -2386,12 +2386,12 @@ _YAML_UNSAFE_TITLE = re.compile(
     | ^[-+]?(?:[0-9][0-9_]*(?::[0-5]?[0-9])+\.[0-9_]*|\.(?:inf|Inf|INF))$
     | ^\.(?:nan|NaN|NAN)$
     # read back as a date or timestamp
-    | ^\d{4}-\d\d-\d\d$
-    | ^\d{4}-\d\d?-\d\d?(?:[Tt]|[ ]+)\d\d?:\d\d:\d\d(?:\.\d*)?(?:[ ]*(?:Z|[-+]\d\d?(?::\d\d)?))?$
+    | ^[0-9]{4}-[0-9][0-9]-[0-9][0-9]$
+    | ^[0-9]{4}-[0-9][0-9]?-[0-9][0-9]?(?:[Tt]|[ ]+)[0-9][0-9]?:[0-9][0-9]:[0-9][0-9](?:\.[0-9]*)?(?:[ ]*(?:Z|[-+][0-9][0-9]?(?::[0-9][0-9])?))?$
     """,
     re.VERBOSE,
 )
-"""Matches a title that YAML would not read back unchanged if written unquoted."""
+"""Matches a title that PyYAML (YAML 1.1) would not read back unchanged if written unquoted."""
 
 NodeKind = Literal['broadcast', 'map', 'join', 'start', 'end', 'step', 'decision']
 

@@ -45,7 +45,9 @@ def test_render_quotes_title_that_yaml_would_not_read_back(title: str):
     assert yaml.safe_load(frontmatter) == {'title': title}
 
 
-@pytest.mark.parametrize('title', ['My Graph', 'Import:Phase#1', 'C# [v2], 100% "done"', '-5 degrees', '2026 roadmap'])
+@pytest.mark.parametrize(
+    'title', ['My Graph', 'Import:Phase#1', 'C# [v2], 100% "done"', '-5 degrees', '2026 roadmap', '٢٠٢٦-12-26']
+)
 def test_render_keeps_plain_title_unquoted(title: str):
     g = GraphBuilder()
     g.add_edge(g.start_node, g.end_node)
