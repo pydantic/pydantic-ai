@@ -154,9 +154,11 @@ from ._context_size import (
 )
 from ._conversation_marks import stored_boundary
 from ._deferred_capabilities import (
+    _holds_client_loads,  # pyright: ignore[reportPrivateUsage]
     _parse_loaded_capabilities,  # pyright: ignore[reportPrivateUsage]
     code_unloaded_capability_ids,
     code_unloaded_prepared_tools,
+    host_only_capability_ids,
     lowered_catalog_block_id,
     parse_loaded_capabilities,
     prepared_tools_record,
@@ -1576,7 +1578,11 @@ def _keep_capability_loads(
     would otherwise go without them (#16742).
     """
     messages = keep_loaded_state(
-        original, compacted, kept_from=kept_from, deferred_ids=deferred_capability_ids(run_context)
+        original,
+        compacted,
+        kept_from=kept_from,
+        deferred_ids=deferred_capability_ids(run_context),
+        host_only=host_only_capability_ids(run_context.capabilities),
     )
     messages = keep_lowered_instructions(original, messages, kept_from=kept_from)
     messages = keep_surviving_parts(original, messages, kept_from=kept_from, run_id=run_context.run_id)
@@ -2598,7 +2604,7 @@ def _history_to_start(stored: list[_messages.ModelMessage], *, resends_tail: boo
     count as this run's rather than those of the earlier run that recorded them (#20061). Only that request keeps the
     id: the rest is cleaned as before. A trail whose requests don't all carry the same id keeps none.
     """
-    messages = _clean_message_history(stored)
+    messages = _clean_message_history(stored, keep_client_loads_apart=True)
     tail = messages[-1] if messages else None
     if resends_tail and isinstance(tail, _messages.ModelRequest) and tail.run_id is None:
         trailing = itertools.takewhile(lambda message: isinstance(message, _messages.ModelRequest), reversed(stored))
@@ -5519,9 +5525,9 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         ctx.state.appended_messages.append(
             ctx.state.message_history, self.request, given=self.is_resuming_without_prompt
         )
-        self._capability_load_records = _deliver_capability_loads(ctx, self.request)
+        load_request, self._capability_load_records = _deliver_capability_loads(ctx, self.request)
         self._capability_load_records = _keep_loaded_state_across_response_compaction(
-            ctx, self.request, self._capability_load_records
+            ctx, load_request, self._capability_load_records
         )
 
         ctx.state.run_step += 1
@@ -5550,7 +5556,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             ctx, run_context, self._capability_load_records, resolved=ctx.deps.tool_manager.tool_defs
         )
         self._capability_load_records = _reveal_tools_of_loads_before_run(
-            ctx, self.request, self._capability_load_records
+            ctx, load_request, self._capability_load_records
         )
         await _deactivate_unloads(run_context, self._capability_load_records)
         # With the toolsets of what's active entered, so a hook can use them.
@@ -5573,7 +5579,11 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             raise exceptions.UserError('No message history, user prompt, or instructions provided')
 
         self._resolved_loaded_parts = await _get_loaded_instructions(
-            ctx, run_context, LoadedInstructionValues.of(ctx.state.message_history).values
+            ctx,
+            run_context,
+            LoadedInstructionValues.of(
+                ctx.state.message_history, host_only=host_only_capability_ids(ctx.deps.capabilities)
+            ).values,
         )
         # Instructions below operator authority are delivered through history too, so hooks see them as loaded ones.
         (
@@ -5938,6 +5948,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         if loads:
             loads = _with_reveals(loads, _load_reveals(ctx, loads))
             parts = with_unload_withdrawals(messages, loads)
+            _keep_code_loads_apart(ctx, messages)
             for target in _history_recording_targets(ctx, messages):
                 target.parts = [*target.parts, *parts]
             self._capability_load_records.extend(loads)
@@ -6012,7 +6023,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             for record in loads
             if isinstance(record, _messages.CapabilityLoadDeltaPart)
             for capability_id in record.loaded
-        } | registered_loaded_capability_ids(request_context.messages, ctx.deps.capabilities.keys())
+        } | registered_loaded_capability_ids(request_context.messages, ctx.deps.capabilities)
         newly_active = (loaded & ctx.deps.capabilities.keys()) - (
             ctx.deps.tool_manager.resolved_capability_ids or frozenset()
         )
@@ -6166,7 +6177,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         # prefix.
         # Loaded capabilities' instructions reach the model through history: changes to them are appended
         # after the prefix's, and they leave the parts the model is sent.
-        loaded = LoadedInstructionValues.of(messages).values
+        loaded = LoadedInstructionValues.of(messages, host_only=host_only_capability_ids(ctx.deps.capabilities)).values
         # A hook that added a `load_capability` exchange loaded a capability after the instructions were
         # resolved. Its instructions are resolved now, so they're stated on the request that reveals its tools.
         self._resolved_loaded_parts |= await _get_loaded_instructions(
@@ -6248,6 +6259,10 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             loaded_parts,
             recording_targets,
             history=ctx.state.message_history,
+            # This also skips withdrawing the block of a capability that isn't deferred itself but sits in deferred
+            # groups that are all host-only, when a stale `load_capability` exchange named its own id: a compaction
+            # can then state that block again. Acceptable: uncompacted, the block was in history all along, and the
+            # loader never answered such an id as a load, so no history a run recorded holds that exchange.
             keep_without_parts={
                 capability_id
                 for capability_id, capability in ctx.deps.capabilities.items()
@@ -6493,7 +6508,9 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         if not resuming:
             # Normalize consecutive trailing requests for model adapters without changing stored history.
             messages = _clean_message_history(list(messages), repair_last_response=True)
-            model_request_parameters = _with_outgoing_reveal_state(model_request_parameters, messages)
+            model_request_parameters = _with_outgoing_reveal_state(
+                model_request_parameters, messages, host_only=host_only_capability_ids(run_context.capabilities)
+            )
             request_context.model_request_parameters = model_request_parameters
             adapted = model.prepare_messages(messages, model_request_parameters)
             # This pass folds a `ModelRequest` that `prepare_messages` inserted into the request ahead of
@@ -6507,7 +6524,9 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             request_context.messages = messages
             await self._check_counted_tokens(ctx, run_context, request_context)
         else:
-            model_request_parameters = _with_outgoing_reveal_state(model_request_parameters, list(messages))
+            model_request_parameters = _with_outgoing_reveal_state(
+                model_request_parameters, list(messages), host_only=host_only_capability_ids(run_context.capabilities)
+            )
             request_context.model_request_parameters = model_request_parameters
             if _continuation_needs_prepare(messages):
                 # Projection can split a foreign native tool-search exchange into a trailing
@@ -7801,11 +7820,12 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
             # The model that served the response, which may not be the step's, as when `ModelFallback` moved on.
             (self._serving_model or ctx.deps.model)._compaction_window_predicate(self.model_response),  # pyright: ignore[reportPrivateUsage]
         )
+        host_only = host_only_capability_ids(ctx.deps.capabilities)
         # Held in a local because it lands in two places below.
         anchored_evidence = AnchoredEvidence(
             discovered_tool_names=frozenset(_discovered_tool_names_in_order(evidence_window))
             - ctx.deps.discovered_tool_names,
-            loaded_capability_ids=frozenset(_parse_loaded_capabilities(evidence_window))
+            loaded_capability_ids=frozenset(_parse_loaded_capabilities(evidence_window, host_only=host_only))
             - ctx.deps.loaded_capability_ids,
         )
         run_context = replace(
@@ -8231,8 +8251,10 @@ def run_cancelled_snapshot(
 
 def _deliver_capability_loads(
     ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, Any]], request: _messages.ModelRequest
-) -> list[_enqueue.CapabilityLoadRecord]:
+) -> tuple[_messages.ModelRequest, list[_enqueue.CapabilityLoadRecord]]:
     """Record the capability loads `RunContext.load_capability` queued on `request`, the request being prepared.
+
+    On a request of their own after it when it holds a client's loads (see `_keep_code_loads_apart`).
 
     Each is a `CapabilityLoadDeltaPart` naming the capability; `_reveal_tools_of_loads_before_run` then adds the
     `ToolAvailabilityDeltaPart` revealing its tools, the reveal a model's `load_capability` call leaves after its
@@ -8240,14 +8262,40 @@ def _deliver_capability_loads(
     `_refresh_loaded_capability_ids`, so the request sees the loaded capability in full: its tools,
     instructions, model settings, native tools, and hooks.
 
-    Returns the records, which the request emits as events once its hooks have run, so a UI that rebuilds
-    history from the event stream keeps them.
+    Returns the request they're recorded on, and the records, which the request emits as events once its hooks have
+    run, so a UI that rebuilds history from the event stream keeps them.
     """
     queue = ctx.state.pending_messages
     assert isinstance(queue, _enqueue.PendingMessageQueue)
     if loads := queue.pop_capability_loads():
-        request.parts = [*request.parts, *with_unload_withdrawals(ctx.state.message_history, loads)]
-    return loads
+        parts = with_unload_withdrawals(ctx.state.message_history, loads)
+        request = _keep_code_loads_apart(ctx, ctx.state.message_history) or request
+        request.parts = [*request.parts, *parts]
+    return request, loads
+
+
+def _keep_code_loads_apart(
+    ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, Any]], messages: list[_messages.ModelMessage]
+) -> _messages.ModelRequest | None:
+    """Add a request for loads from code after the history's last request if that holds a client's loads.
+
+    That's a run resuming without a prompt from a client's history, whose last request is the one it sends. The mark
+    `sanitize_messages` puts on it covers the whole request, so a load from code recorded on it would read as the
+    client's, which a run drops for a capability only application code can load. The request added goes at the end
+    of history, and of `messages`, the outgoing history, when that ends on the same request, so it's where this
+    step's records go (see `_history_recording_targets`); the copy sent to the model merges the two, and a run keeps
+    them apart (see `_marks_code_loads_as_clients`). Returns it, or `None` when none is needed.
+    """
+    history = ctx.state.message_history
+    last = history[-1] if history else None
+    if not isinstance(last, _messages.ModelRequest) or not _holds_client_loads(last):
+        return None
+    request = _messages.ModelRequest(parts=[])
+    fill_run_metadata(request, run_id=ctx.state.run_id, conversation_id=ctx.state.conversation_id)
+    ctx.state.appended_messages.append(history, request)
+    if messages is not history and messages and messages[-1] is last:
+        messages.append(request)
+    return request
 
 
 def with_unload_withdrawals(
@@ -8294,6 +8342,24 @@ def _record_capability_unloads(
     ctx.state.event_stream_buffer.append(_messages.CapabilityLoadDeltaEvent(part=part))
 
 
+def _split_client_loads(
+    added: list[_messages.ModelMessage],
+) -> tuple[list[_messages.ModelMessage], list[_enqueue.CapabilityLoadRecord]]:
+    """The requests `keep_loaded_state` added that hold a client's loads, and the records the others hold.
+
+    A client's loads keep the request marked as `sanitize_messages` marks one, so they stay a client's loads.
+    """
+    from_client = [message for message in added if _holds_client_loads(message)]
+    records = [
+        part
+        for message in added
+        if not _holds_client_loads(message)
+        for part in message.parts
+        if isinstance(part, _enqueue.CapabilityLoadRecord)
+    ]
+    return from_client, records
+
+
 def _keep_loaded_state_across_response_compaction(
     ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, Any]],
     request: _messages.ModelRequest,
@@ -8320,15 +8386,15 @@ def _keep_loaded_state_across_response_compaction(
     deferred_ids = deferred_capability_ids(build_run_context(ctx))
     unloaded = code_unloaded_capability_ids(history).keys()
     deferred_ids = None if deferred_ids is None else deferred_ids - unloaded
-    restored = keep_loaded_state(history[:index], history, kept_from=len(history), deferred_ids=deferred_ids)
+    restored = keep_loaded_state(
+        history[:index],
+        history,
+        kept_from=len(history),
+        deferred_ids=deferred_ids,
+        host_only=host_only_capability_ids(ctx.deps.capabilities),
+    )
     existing = {id(message) for message in history}
-    records = [
-        part
-        for message in restored
-        if id(message) not in existing
-        for part in message.parts
-        if isinstance(part, _enqueue.CapabilityLoadRecord)
-    ]
+    from_client, records = _split_client_loads([message for message in restored if id(message) not in existing])
     surviving = [
         part
         for message in keep_surviving_parts(
@@ -8348,7 +8414,30 @@ def _keep_loaded_state_across_response_compaction(
     ]
     kept = len(request.parts) - len(delivered)
     request.parts = [*request.parts[:kept], *surviving, *records, *request.parts[kept:]]
+    if from_client:
+        _record_client_loads_before(ctx, from_client)
     return [*records, *delivered]
+
+
+def _record_client_loads_before(
+    ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, Any]], requests: list[_messages.ModelMessage]
+) -> None:
+    """Record `requests`, holding a client's loads, right before the request being prepared, the history's last.
+
+    Their own requests, so `sanitize_messages`'s mark covers only them; ahead of the one being prepared, which is what
+    the next records and states go on. The records are emitted as events now, as they aren't the step's own.
+    """
+    for request in requests:
+        fill_run_metadata(request, run_id=ctx.state.run_id, conversation_id=ctx.state.conversation_id)
+    ctx.state.appended_messages.insert_before_last(ctx.state.message_history, *requests)
+    ctx.state.event_stream_buffer.extend(
+        _messages.CapabilityLoadDeltaEvent(part=part)
+        if isinstance(part, _messages.CapabilityLoadDeltaPart)
+        else _messages.ToolAvailabilityDeltaEvent(part=part)
+        for request in requests
+        for part in request.parts
+        if isinstance(part, _enqueue.CapabilityLoadRecord)
+    )
 
 
 def _reveal_tools_of_loads_before_run(
@@ -8498,7 +8587,7 @@ def _refresh_loaded_capability_ids(ctx: GraphRunContext[GraphAgentState, GraphAg
     ):
         return
 
-    loaded_capability_ids = registered_loaded_capability_ids(ctx.state.message_history, ctx.deps.capabilities.keys())
+    loaded_capability_ids = registered_loaded_capability_ids(ctx.state.message_history, ctx.deps.capabilities)
 
     # Mutate in place (not reassign): this set is shared by reference with the run's `RunContext`
     # copies made via `replace(ctx, ...)`, so clear + update keeps them all in sync.
@@ -9012,7 +9101,10 @@ def _continuation_needs_prepare(messages: list[_messages.ModelMessage]) -> bool:
 
 
 def _with_outgoing_reveal_state(
-    parameters: models.ModelRequestParameters, messages: list[_messages.ModelMessage]
+    parameters: models.ModelRequestParameters,
+    messages: list[_messages.ModelMessage],
+    *,
+    host_only: Collection[str],
 ) -> models.ModelRequestParameters:
     """Make per-request reveal state match the history that will be sent to the model.
 
@@ -9021,7 +9113,7 @@ def _with_outgoing_reveal_state(
     offered a tool it has not been properly given — and never one `ToolManager` would refuse to
     run. An always-on capability's search-gated tools are unaffected: they carry no load marker by
     design, and `deferred_capability_ids` is read from the capability instances, so they are not
-    in it.
+    in it. A `load_capability` exchange for a capability in `host_only` doesn't show it as loaded.
     """
     return replace(
         parameters,
@@ -9029,7 +9121,8 @@ def _with_outgoing_reveal_state(
             parse_discovered_tools(messages),
             parameters.function_tools,
             deferred_capability_ids=parameters.deferred_capability_ids,
-            loaded_capability_ids=parse_loaded_capabilities(messages) | code_unloaded_capability_ids(messages).keys(),
+            loaded_capability_ids=parse_loaded_capabilities(messages, host_only=host_only)
+            | code_unloaded_capability_ids(messages).keys(),
         ),
     )
 
@@ -9811,8 +9904,8 @@ def _merged_stored_tail(
         first -= 1
     if not appended or first == boundary:
         return None
-    stored = _merge_consecutive_messages(given[first:boundary])
-    merged = _merge_consecutive_messages([*stored, *appended])
+    stored = _merge_consecutive_messages(given[first:boundary], keep_client_loads_apart=True)
+    merged = _merge_consecutive_messages([*stored, *appended], keep_client_loads_apart=True)
     if len(merged) != len(stored):
         return None
     parts = merged[-1].parts

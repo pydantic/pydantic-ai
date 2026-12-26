@@ -23,10 +23,18 @@ from __future__ import annotations
 from collections.abc import Collection, Iterator, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from itertools import groupby
 
-from pydantic_ai._deferred_capabilities import LoadExchanges, code_unloaded_capability_ids, code_unloaded_prepared_tools
+from pydantic_ai._deferred_capabilities import (
+    LoadExchanges,
+    _holds_client_loads,  # pyright: ignore[reportPrivateUsage]
+    code_unloaded_capability_ids,
+    code_unloaded_prepared_tools,
+)
 from pydantic_ai._instructions import loaded_instruction_id, restated_lowered_instructions
 from pydantic_ai.messages import (
+    _PYDANTIC_AI_METADATA_KEY,  # pyright: ignore[reportPrivateUsage]
+    _UNSTATED_LOADS_KEY,  # pyright: ignore[reportPrivateUsage]
     CapabilityLoadDeltaPart,
     CapabilityPart,
     CompactionPart,
@@ -41,6 +49,7 @@ from pydantic_ai.messages import (
     ModelResponsePart,
     ToolAvailabilityDeltaPart,
     _names_client_tools,  # pyright: ignore[reportPrivateUsage]
+    _sanitized_request_metadata,  # pyright: ignore[reportPrivateUsage]
     post_compaction_window,
 )
 from pydantic_ai.tools import AgentDepsT, RunContext
@@ -52,46 +61,69 @@ class _Load:
     capability_id: str
     tools: list[str] | None
     """The tools the load revealed, if any."""
+    from_client: bool = False
+    """Whether the load is in a client's history, as `sanitize_messages` marked it."""
+    unconfirmed: bool = False
+    """Whether it's a `load_capability` exchange read without knowing which capabilities only application code can load.
+
+    Recorded again, the load is marked as a client's is, so a run drops it for such a capability, as it would the
+    exchange. The reveal is the model's own, so it isn't marked as a client's: a run counts its tools as given.
+    """
 
     private_tools: list[str] = field(default_factory=lambda: [])
     """Which of `tools` a client is never sent, as the load's reveal recorded them."""
 
 
-def _loads(messages: Sequence[ModelMessage]) -> dict[str, _Load]:
+def _loads(messages: Sequence[ModelMessage], host_only: Collection[str] | None = ()) -> dict[str, _Load]:
     """The capabilities loaded in the post-compaction window of *messages*, in load order, with the tools each revealed.
 
     A load is the model's `load_capability` exchange or a `CapabilityLoadDeltaPart`, and one that a later
-    `CapabilityLoadDeltaPart` unloads is left out. A model's load reveals its
+    `CapabilityLoadDeltaPart` unloads is left out. An exchange for a capability in *host_only*, one only application
+    code can load, isn't a load (see `LoadExchanges`). When *host_only* is `None`, unknown, every exchange is a load,
+    one that's `unconfirmed`: a run drops it, as it would the exchange, if only application code can load the
+    capability. A model's load reveals its
     tools in a `ToolAvailabilityDeltaPart` with its call's `tool_call_id`, and a load from code in the one right
     after its delta with the same `tool_call_id`: that of the tool call it was made in, or `None`. A load
-    without tools leaves no reveal, so adjacency alone would credit it with someone else's.
+    without tools leaves no reveal, so adjacency alone would credit it with someone else's. A load or reveal in a
+    client's history, which `sanitize_messages` marks, is one from a client.
     """
-    exchanges = LoadExchanges()
+    exchanges = LoadExchanges(host_only=host_only or ())
     loads: dict[str, _Load] = {}
     calls: dict[str, str] = {}
     """The capability each completed `load_capability` call loaded, by its `tool_call_id`."""
-    for part, previous in _parts_with_previous(post_compaction_window(messages)):
+    for part, previous, from_client in _parts_with_previous(post_compaction_window(messages)):
         if isinstance(part, ToolAvailabilityDeltaPart) and (owner := _reveal_owner(part, previous, calls)):
-            loads[owner] = _Load(owner, part.tools_added, list(part._private_tools))  # pyright: ignore[reportPrivateUsage]
+            load = loads.get(owner)
+            loads[owner] = _Load(
+                owner,
+                part.tools_added,
+                from_client=from_client or (load is not None and load.from_client),
+                unconfirmed=load is not None and load.unconfirmed,
+                private_tools=list(part._private_tools),  # pyright: ignore[reportPrivateUsage]
+            )
         for capability_id in exchanges.unloads(part):
             loads.pop(capability_id)
         for capability_id in exchanges.loads(part):
             # Moved to the end, so a capability loaded again keeps its latest place in the load order.
             loads.pop(capability_id, None)
-            loads[capability_id] = _Load(capability_id, None)
-            if isinstance(part, LoadCapabilityReturnPart):
+            exchange = isinstance(part, LoadCapabilityReturnPart)
+            loads[capability_id] = _Load(
+                capability_id, None, from_client=from_client, unconfirmed=exchange and host_only is None
+            )
+            if exchange:
                 calls[part.tool_call_id] = capability_id
     return loads
 
 
 def _parts_with_previous(
     messages: Sequence[ModelMessage],
-) -> Iterator[tuple[ModelRequestPart | ModelResponsePart, ModelRequestPart | ModelResponsePart | None]]:
-    """Each part of *messages* with the one before it in the same message, if any."""
+) -> Iterator[tuple[ModelRequestPart | ModelResponsePart, ModelRequestPart | ModelResponsePart | None, bool]]:
+    """Each part of *messages* with the one before it in its message, if any, and whether a client's history holds it."""
     for message in messages:
+        from_client = _holds_client_loads(message)
         previous: ModelRequestPart | ModelResponsePart | None = None
         for part in message.parts:
-            yield part, previous
+            yield part, previous, from_client
             previous = part
 
 
@@ -151,19 +183,34 @@ def _insert_index(compacted: Sequence[ModelMessage], kept_from: int) -> int:
     return min(leading, kept_from, last)
 
 
-def _recorded_loads(loads: Sequence[_Load]) -> ModelRequest:
+def _recorded_loads(loads: Sequence[_Load]) -> list[ModelRequest]:
     """The deltas recording *loads* again: per load, a `CapabilityLoadDeltaPart` and the reveal of its tools, if any.
 
-    The records a load from code leaves, without a tool call: the model made no exchange after the compaction.
+    The records a load from code leaves, without a tool call: the model made no exchange after the compaction. The
+    loads from a client's history go in requests marked as `sanitize_messages` marks a client's, so a compaction
+    doesn't make them loads from code, nor their reveals the server's: a run still drops such a load of a capability
+    only application code can load, and doesn't count the tools it reveals as given. An `unconfirmed` load, an
+    exchange a compaction that doesn't know which capabilities only application code can load records again (see
+    `_loads`), goes in a request whose load alone is marked so: its reveal is the model's own.
     """
-    parts: list[ModelRequestPart] = []
-    for load in loads:
-        parts.append(CapabilityLoadDeltaPart(loaded=[load.capability_id]))
-        if load.tools:
-            parts.append(
-                ToolAvailabilityDeltaPart(tools_added=list(load.tools), _private_tools=list(load.private_tools))
-            )
-    return ModelRequest(parts=parts)
+    requests: list[ModelRequest] = []
+    for (from_client, unconfirmed), group in groupby(
+        loads, key=lambda load: (load.from_client, load.unconfirmed and not load.from_client)
+    ):
+        parts: list[ModelRequestPart] = []
+        for load in group:
+            parts.append(CapabilityLoadDeltaPart(loaded=[load.capability_id]))
+            if load.tools:
+                parts.append(
+                    ToolAvailabilityDeltaPart(tools_added=list(load.tools), _private_tools=list(load.private_tools))
+                )
+        request = ModelRequest(parts=parts)
+        if from_client:
+            request = replace(request, metadata=_sanitized_request_metadata(request, parts, []))
+        elif unconfirmed:
+            request = replace(request, metadata={_PYDANTIC_AI_METADATA_KEY: {_UNSTATED_LOADS_KEY: True}})
+        requests.append(request)
+    return requests
 
 
 def keep_capability_loads(
@@ -172,12 +219,17 @@ def keep_capability_loads(
     *,
     kept_from: int,
     deferred_ids: Collection[str] | None,
+    host_only: Collection[str] | None = None,
 ) -> list[ModelMessage]:
     """Record again each deferred capability load *compacted* lost from *original*.
 
     A load is lost when its record, the model's `load_capability` exchange or a `CapabilityLoadDeltaPart`, is
     in *original*'s post-compaction window but not in *compacted*'s, and its capability is in *deferred_ids*,
     the capabilities the run still registers as deferred (`None` when that's unknown, which keeps every load).
+    An exchange for a capability in *host_only*, one only application code can load, isn't a load, so it isn't
+    recorded again as a `CapabilityLoadDeltaPart`, which would load it. When *host_only* is `None`, as outside a run,
+    which capabilities those are is unknown, so an exchange is recorded again with its load marked as a client's
+    would be: one the next run drops if only application code can load the capability. Its reveal isn't marked.
     Each is recorded again after the compaction that replaced it, in load order, as a `CapabilityLoadDeltaPart`
     followed by the `ToolAvailabilityDeltaPart` revealing its tools, if the load revealed any, so core keeps the
     capability loaded and delivers its current instructions again.
@@ -188,16 +240,16 @@ def keep_capability_loads(
     be a summary a strategy wrote into a request or a provider's in a response. A no-op when nothing was
     lost, including on its own result, so calling it again on what it returned changes nothing.
     """
-    after = _loads(compacted)
+    after = _loads(compacted, host_only)
     lost = [
         load
-        for capability_id, load in _loads(original).items()
+        for capability_id, load in _loads(original, host_only).items()
         if capability_id not in after and (deferred_ids is None or capability_id in deferred_ids)
     ]
     if not lost:
         return compacted
     index = _insert_index(compacted, kept_from)
-    return [*compacted[:index], _recorded_loads(lost), *compacted[index:]]
+    return [*compacted[:index], *_recorded_loads(lost), *compacted[index:]]
 
 
 def _load_reveals(messages: Sequence[ModelMessage]) -> set[str]:
@@ -268,15 +320,20 @@ def keep_loaded_state(
     *,
     kept_from: int,
     deferred_ids: Collection[str] | None,
+    host_only: Collection[str] | None = None,
 ) -> list[ModelMessage]:
     """Keep the capability loads, revocations and tool discoveries *compacted* lost from *original*.
 
     See `keep_capability_loads`, `keep_capability_revocations` and `keep_tool_discoveries`; *kept_from* is the index in *compacted* where the
-    kept messages start. The reveal goes ahead of the load records wherever they go: consecutive requests merge
-    when a run starts, and right after a `CapabilityLoadDeltaPart` it would pass for what that load revealed.
+    kept messages start, and *host_only* the capabilities only application code can load, `None` when that's unknown,
+    as outside a run. The reveal goes ahead of
+    the load records wherever they go: consecutive requests merge when a run starts, and right after a
+    `CapabilityLoadDeltaPart` it would pass for what that load revealed.
     """
     index = _insert_index(compacted, kept_from)
-    result = keep_capability_loads(original, compacted, kept_from=kept_from, deferred_ids=deferred_ids)
+    result = keep_capability_loads(
+        original, compacted, kept_from=kept_from, deferred_ids=deferred_ids, host_only=host_only
+    )
     # After the load records, so a load recorded again can't read as ending a revocation.
     result = keep_capability_revocations(
         original, result, index=index + len(result) - len(compacted), deferred_ids=deferred_ids

@@ -547,9 +547,13 @@ class LoadedInstructionValues:
         return [capability_id for capability_id in self._fold.statements if capability_id in self._changed]
 
     @classmethod
-    def of(cls, messages: Sequence[ModelMessage]) -> LoadedInstructionValues:
-        """The values at the end of `messages`."""
-        loaded = cls()
+    def of(cls, messages: Sequence[ModelMessage], *, host_only: Collection[str] = ()) -> LoadedInstructionValues:
+        """The values at the end of `messages`.
+
+        A `load_capability` exchange for a capability in `host_only`, one only application code can load, doesn't
+        bring its block into scope (see `LoadExchanges`).
+        """
+        loaded = cls(_loads=LoadExchanges(host_only=host_only))
         for index, part in loaded_window_parts(messages):
             if loaded.tracks(part):
                 loaded.apply(part)
@@ -782,6 +786,10 @@ def restate_loaded_instructions(original: Sequence[ModelMessage], compacted: lis
     can forge, so a load it alone states is left to the next request, which resolves the capability's instructions.
     A load whose instructions an instruction change in `compacted` states, a withdrawal included, is left as the
     compaction left it. Only those decide it: a legacy load result's `instructions` in `compacted` is ignored here.
+
+    It reads a `load_capability` exchange as a load whatever capability it names, as `_loaded_instruction_changes`
+    does: a host-only capability's exchange left in history has its block withdrawn by the step's instruction records,
+    which a run writes before it compacts, so `original` holds no text for it to state again.
     """
     before = LoadedInstructionValues.of(original)
     before_values = before.values

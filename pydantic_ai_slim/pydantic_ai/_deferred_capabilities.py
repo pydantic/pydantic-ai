@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
 from functools import cache
 from typing import TYPE_CHECKING, Annotated, Any, Literal, NotRequired
@@ -32,6 +32,7 @@ from .messages import (
 
 if TYPE_CHECKING:
     from ._run_context import RunContext
+    from .capabilities.abstract import AbstractCapability
     from .messages import ModelMessage, ModelRequestPart, ModelResponsePart
     from .tools import ToolDefinition
 
@@ -176,7 +177,59 @@ _TYPED_PART_TAGS_BY_TYPE[LoadCapabilityCallPart] = 'capability-load-call'
 _TYPED_PART_TAGS_BY_TYPE[LoadCapabilityReturnPart] = 'capability-load-return'
 
 
-def parse_loaded_capabilities(messages: Sequence[ModelMessage]) -> set[str]:
+def is_host_only(capability: AbstractCapability[Any]) -> bool:
+    """Whether only application code can load `capability`: it's deferred, and the model can't load it.
+
+    The one place that reads [`model_loadable`][pydantic_ai.capabilities.AbstractCapability.model_loadable] outside
+    the capability classes, so a host-only capability is told apart the same way everywhere.
+    """
+    return capability.defer_loading is True and not capability.model_loadable
+
+
+def host_only_capability_ids(capabilities: Mapping[str, AbstractCapability[Any]]) -> frozenset[str]:
+    """The ids of the capabilities in `capabilities` that only application code can load (see `is_host_only`).
+
+    That includes a capability that isn't deferred itself but is part of deferred groups that all are: it loads only
+    with them, so a load of its own id that a client's history holds doesn't load it either.
+    """
+    host_only = {capability_id for capability_id, capability in capabilities.items() if is_host_only(capability)}
+    if not host_only:
+        # The common case, with every capability loadable by the model: no group walk.
+        return frozenset()
+    beneath_host_only = {id(inner) for group_id in host_only for inner in registered_beneath(capabilities[group_id])}
+    return frozenset(
+        host_only
+        | {
+            capability_id
+            for capability_id, capability in capabilities.items()
+            if capability.defer_loading is not True
+            and id(capability) in beneath_host_only
+            and all(
+                is_host_only(capabilities[group_id]) for group_id in deferred_groups_holding(capabilities, capability)
+            )
+        }
+    )
+
+
+def deferred_groups_holding(
+    capabilities: Mapping[str, AbstractCapability[Any]], capability: AbstractCapability[Any]
+) -> list[str]:
+    """The ids of the deferred capabilities in `capabilities` that `capability` is registered beneath, and loads with."""
+    return [
+        group_id
+        for group_id, group in capabilities.items()
+        if group.defer_loading is True and any(inner is capability for inner in registered_beneath(group))
+    ]
+
+
+def registered_beneath(capability: AbstractCapability[Any]) -> list[AbstractCapability[Any]]:
+    """What `capability` registers beneath itself: `apply` visits the capability first."""
+    visited: list[AbstractCapability[Any]] = []
+    capability.apply(visited.append)
+    return visited[1:]
+
+
+def parse_loaded_capabilities(messages: Sequence[ModelMessage], *, host_only: Collection[str] = ()) -> set[str]:
     """Parse visible history to find capabilities loaded via `load_capability`.
 
     Every [`CompactionPart`][pydantic_ai.messages.CompactionPart] resets the derived
@@ -189,16 +242,23 @@ def parse_loaded_capabilities(messages: Sequence[ModelMessage]) -> set[str]:
 
     Only the [`post_compaction_window`][pydantic_ai.messages.post_compaction_window] is scanned —
     the one definition of the boundary — so only pairs entirely after the boundary count.
+
+    A `load_capability` exchange for a capability in `host_only` loads nothing (see `LoadExchanges`).
     """
     # This module loads while `messages` is still mid-import (see the module-level import note),
     # and `post_compaction_window` is defined after that point, so it can only be imported at call time.
     from .messages import post_compaction_window
 
-    return _parse_loaded_capabilities(post_compaction_window(messages))
+    return _parse_loaded_capabilities(post_compaction_window(messages), host_only=host_only)
 
 
-def registered_loaded_capability_ids(messages: Sequence[ModelMessage], capability_ids: Collection[str]) -> set[str]:
+def registered_loaded_capability_ids(
+    messages: Sequence[ModelMessage], capabilities: Mapping[str, AbstractCapability[Any]]
+) -> set[str]:
     """`parse_loaded_capabilities`, narrowed to capabilities this run actually registered.
+
+    A capability only application code can load counts as loaded only by a `CapabilityLoadDeltaPart`: a
+    `load_capability` exchange for it, which the run would have answered as an unknown id, loads nothing.
 
     History outlives configuration: a conversation resumed against a smaller capability set still
     carries the load records of capabilities that are no longer configured, and without this
@@ -210,12 +270,12 @@ def registered_loaded_capability_ids(messages: Sequence[ModelMessage], capabilit
     Leans on the registry being seeded once at run start. Capabilities registered mid-run would make
     this a moving target and would need the narrowing reapplied wherever they land.
     """
-    return parse_loaded_capabilities(messages) & set(capability_ids)
+    return parse_loaded_capabilities(messages, host_only=host_only_capability_ids(capabilities)) & capabilities.keys()
 
 
-def _parse_loaded_capabilities(messages: Sequence[ModelMessage]) -> set[str]:
+def _parse_loaded_capabilities(messages: Sequence[ModelMessage], *, host_only: Collection[str] = ()) -> set[str]:
     """Parse capability-load evidence from an already-selected message window."""
-    exchanges = LoadExchanges()
+    exchanges = LoadExchanges(host_only=host_only)
     for message in messages:
         for part in message.parts:
             exchanges.loads(part)
@@ -239,7 +299,14 @@ class LoadExchanges:
     no-op return for an already-active capability still confirms the load to the model, but counting it as a
     load again would state the capability's instructions a second time and reset what later changes are
     diffed against.
+
+    A `load_capability` exchange for a capability in `host_only`, one only application code can load, loads
+    nothing: the model's call for it is answered as an unknown id, so such an exchange in history was made up, or
+    recorded before the capability was host-only. Only a `CapabilityLoadDeltaPart` loads it.
     """
+
+    host_only: Collection[str] = frozenset()
+    """The capabilities only application code can load, whose `load_capability` exchanges load nothing."""
 
     _calls: dict[str, str] = field(default_factory=dict[str, str])
 
@@ -251,7 +318,10 @@ class LoadExchanges:
         Only the call/return pairing: `loads` also counts a capability loaded without a `load_capability` call.
         """
         if isinstance(part, LoadCapabilityCallPart):
-            if part.capability_id is not None:
+            if part.capability_id in self.host_only:
+                # The call takes over its id, so a return for it doesn't load what an earlier call with that id named.
+                self._calls.pop(part.tool_call_id, None)
+            elif part.capability_id is not None:
                 self._calls[part.tool_call_id] = part.capability_id
         elif isinstance(part, LoadCapabilityReturnPart):
             capability_id = self._calls.get(part.tool_call_id)
@@ -604,13 +674,48 @@ def without_client_loads_of_revoked(messages: Sequence[ModelMessage] | None) -> 
     return filter_revoked_loads(messages, revoked)
 
 
+def without_client_loads_of_host_only(
+    messages: list[ModelMessage],
+    capabilities: Mapping[str, AbstractCapability[Any]],
+    *,
+    keep_positions: bool = False,
+) -> list[ModelMessage]:
+    """`messages` without the loads a client's history holds of capabilities only application code can load.
+
+    A client's history passed through [`sanitize_messages`][pydantic_ai.messages.sanitize_messages] can hold a
+    `CapabilityLoadDeltaPart` or a `load_capability` exchange naming any capability, so a run drops those of a
+    host-only capability (see `is_host_only`) once its capabilities are resolved, before it reads which are loaded,
+    as it drops those of a revoked one. Returns `messages` itself when there is nothing to drop, so a run that checks
+    again on each step (see `refresh_per_step_capabilities`) doesn't replace its messages when nothing changed.
+
+    With `keep_positions`, for a run that has already started, every message keeps its place: one left with nothing
+    is kept empty rather than dropped, since the run has noted positions in its history, like where its new messages
+    start.
+    """
+    host_only = host_only_capability_ids(capabilities)
+    if not host_only or not any(_holds_client_loads(message) for message in messages):
+        return messages
+    filtered = filter_revoked_loads(messages, set(host_only), keep_emptied_responses=keep_positions)
+    unchanged = len(filtered) == len(messages) and all(
+        len(new.parts) == len(old.parts) and all(kept is part for kept, part in zip(new.parts, old.parts))
+        for new, old in zip(filtered, messages)
+    )
+    return messages if unchanged else filtered
+
+
 def filter_revoked_loads(
-    messages: Sequence[ModelMessage], revoked: set[str], *, client_start: int | None = None
+    messages: Sequence[ModelMessage],
+    revoked: set[str],
+    *,
+    client_start: int | None = None,
+    keep_emptied_responses: bool = False,
 ) -> list[ModelMessage]:
     """Filter sanitized history, or return just the client suffix for a UI adapter before sanitization.
 
     Observe calls in order, like `LoadExchanges.observe`. An id can be reused, so each return belongs to the
     most recent parseable call with that id. A trusted call can disallow a client's return, never the reverse.
+    With `keep_emptied_responses`, a sanitized response left with no parts is kept empty instead of dropped, so the
+    history keeps its length, as an emptied request does.
     """
     blocked: set[str] = set()
     start = client_start or 0
@@ -624,10 +729,17 @@ def filter_revoked_loads(
             result.append(message)
         elif parts:
             result.append(replace(message, parts=parts))
-        elif client_start is None and isinstance(message, ModelRequest):
-            # After sanitization, dropping a request could expose an earlier tool call to promptless resume.
-            result.append(replace(message, parts=[CapabilityLoadDeltaPart(loaded=[])]))
+        elif client_start is None and (emptied := _emptied(message, keep_emptied_responses)) is not None:
+            result.append(emptied)
     return result
+
+
+def _emptied(message: ModelMessage, keep_emptied_responses: bool) -> ModelMessage | None:
+    """What stands in for a sanitized message `filter_revoked_loads` left with no parts, if anything."""
+    if isinstance(message, ModelRequest):
+        # After sanitization, dropping a request could expose an earlier tool call to promptless resume.
+        return replace(message, parts=[CapabilityLoadDeltaPart(loaded=[])])
+    return replace(message, parts=[]) if keep_emptied_responses else None
 
 
 def _without_load_of(

@@ -17,6 +17,8 @@ from pydantic_ai._deferred_capabilities import (
     LoadCapabilityCallPart,
     LoadCapabilityReturn,
     context_code_unloaded_capability_ids,
+    deferred_groups_holding,
+    is_host_only,
 )
 from pydantic_ai._enqueue import CapabilityLoadRecord, PendingMessage, PendingMessageQueue
 from pydantic_ai._instructions import resolve_sourced_instructions
@@ -137,26 +139,8 @@ class DeferredCapabilityLoaderToolset(WrapperToolset[AgentDepsT]):
     ) -> ToolReturn[LoadCapabilityReturn]:
         capability_id = tool_args['id']
         capability = ctx.capabilities.get(capability_id)
-        if capability is None:
-            # An unload from code that the model can't undo: the capability isn't offered, so it isn't listed either.
-            unavailable = _revoked_capability_ids(ctx)
-            # Only ids the model can actually load belong here — the same set the
-            # deferred catalog lists. `ctx.capabilities` also holds internal
-            # capabilities (the loader itself, tool search, ...) whose ids are
-            # meaningless, and sometimes randomly suffixed, to the model.
-            available_ids = (
-                ', '.join(
-                    repr(cap_id)
-                    for cap_id, cap in sorted(ctx.capabilities.items())
-                    if cap.defer_loading is True and cap_id not in unavailable
-                )
-                or 'none'
-            )
-            raise ModelRetry(
-                LOAD_CAPABILITY_UNKNOWN_ID_MESSAGE_TEMPLATE.format(
-                    capability_id=capability_id, available_ids=available_ids
-                )
-            )
+        if capability is None or _hidden_from_model(ctx, capability_id, capability):
+            raise ModelRetry(_unknown_capability_message(ctx, capability_id))
         if capability_id in ctx.active_capability_ids:
             # A load of an already-active capability is a success-shaped no-op, not a
             # retry (#8096): the call cannot change anything, so spending the run's
@@ -171,7 +155,13 @@ class DeferredCapabilityLoaderToolset(WrapperToolset[AgentDepsT]):
             )
         if capability.defer_loading is not True:
             # Inactive without being deferred itself, so it sits inside a deferred capability that isn't loaded yet.
-            raise ModelRetry(_part_of_unloaded_group_message(ctx, capability_id))
+            # Only the groups the model can load are named.
+            groups = [
+                group_id
+                for group_id in _unloaded_groups(ctx, capability_id)
+                if not is_host_only(ctx.capabilities[group_id])
+            ]
+            raise ModelRetry(_part_of_unloaded_group_message(capability_id, groups))
         if capability_id in _revoked_capability_ids(ctx):
             raise ModelRetry(LOAD_CAPABILITY_UNLOADED_MESSAGE_TEMPLATE.format(capability_id=capability_id))
         if _is_duplicate_load_in_response(ctx, capability_id):
@@ -388,6 +378,40 @@ def _revoked_capability_ids(ctx: RunContext[Any]) -> set[str]:
     return {id_ for id_, reloadable in context_code_unloaded_capability_ids(ctx).items() if not reloadable}
 
 
+def _hidden_from_model(ctx: RunContext[Any], capability_id: str, capability: AbstractCapability[Any]) -> bool:
+    """Whether a `load_capability` call for `capability_id` is answered as for an id that isn't registered.
+
+    That's a capability only application code can load, and an inactive member of deferred groups that all are:
+    the model is never told their ids, so its call doesn't confirm that one exists.
+    """
+    if is_host_only(capability):
+        return True
+    if capability.defer_loading is True or capability_id in ctx.active_capability_ids:
+        return False
+    groups = _unloaded_groups(ctx, capability_id)
+    return bool(groups) and all(is_host_only(ctx.capabilities[group_id]) for group_id in groups)
+
+
+def _unknown_capability_message(ctx: RunContext[Any], capability_id: str) -> str:
+    """What the model is told for a `load_capability` call naming an id it can't load, with the ids it can."""
+    # An unload from code that the model can't undo: the capability isn't offered, so it isn't listed either.
+    unavailable = _revoked_capability_ids(ctx)
+    # Only ids the model can actually load belong here — the same set the
+    # deferred catalog lists. `ctx.capabilities` also holds internal
+    # capabilities (the loader itself, tool search, ...) whose ids are
+    # meaningless, and sometimes randomly suffixed, to the model, and capabilities
+    # only application code can load, whose ids the model is never told.
+    available_ids = (
+        ', '.join(
+            repr(cap_id)
+            for cap_id, cap in sorted(ctx.capabilities.items())
+            if cap.defer_loading is True and not is_host_only(cap) and cap_id not in unavailable
+        )
+        or 'none'
+    )
+    return LOAD_CAPABILITY_UNKNOWN_ID_MESSAGE_TEMPLATE.format(capability_id=capability_id, available_ids=available_ids)
+
+
 async def resolve_loaded_capability_instructions(
     capability_id: str, toolset: AbstractToolset[AgentDepsT], ctx: RunContext[AgentDepsT]
 ) -> list[InstructionPart]:
@@ -513,7 +537,7 @@ def load_capability(capability: str | AbstractCapability[AgentDepsT], ctx: RunCo
         return False
     if ctx.capabilities[capability_id].defer_loading is not True:
         # Inactive without being deferred itself, so it sits inside a deferred capability that isn't loaded yet.
-        raise UserError(_part_of_unloaded_group_message(ctx, capability_id))
+        raise UserError(_part_of_unloaded_group_message(capability_id, _unloaded_groups(ctx, capability_id)))
 
     # Recorded without a `load_capability` call, which the request may have no tool for: a
     # `CapabilityLoadDeltaPart` naming the capability. Its toolsets aren't listed until it's active, so the run
@@ -550,11 +574,12 @@ def unload_capability(
         # no-op that mustn't veto the unload.
         return False
     # Delivered with the request being prepared or the next one, like a load. A load of the capability that's still
-    # queued is cancelled instead.
+    # queued is cancelled instead. One only application code can load is never reloadable by the model, so the
+    # model isn't told it can load it again, and a client's load can't undo the unload either.
     return pending_messages.append_capability_unload(
         capability_id,
         loaded=capability_id in ctx.loaded_capability_ids,
-        reloadable=reloadable,
+        reloadable=reloadable and not is_host_only(ctx.capabilities[capability_id]),
         # As the model was last given them: the capability's `prepare_tools`, which stops running with the unload,
         # had its say over the step's tools. In the order they were offered in, which the record's hash covers.
         tool_defs=[tool_def for tool_def in ctx.tools.values() if tool_def.capability_id == capability_id],
@@ -591,8 +616,11 @@ def _model_loads(
     """Whether the model's own `load_capability` calls in the response being handled load `capability_id`.
 
     The one being executed during a tool call, or the one `after_model_request` is handling. Before a request, the
-    last response's calls have already run.
+    last response's calls have already run. Never for a capability only application code can load, whose
+    `load_capability` call is answered as an unknown id.
     """
+    if is_host_only(ctx.capabilities[capability_id]):
+        return False
     if in_tool_call:
         return bool(_executing_load_calls(ctx, capability_id))
     assert window is not None
@@ -648,16 +676,14 @@ def _registered_capability_id(capability: str | AbstractCapability[AgentDepsT], 
     return capability_id
 
 
-def _part_of_unloaded_group_message(ctx: RunContext[Any], capability_id: str) -> str:
-    """Say which unloaded deferred capability the inactive, non-deferred `capability_id` loads with."""
-    capability = ctx.capabilities[capability_id]
-    groups = [
-        group_id
-        for group_id, group in ctx.capabilities.items()
-        if group.defer_loading is True
-        and group_id not in ctx.loaded_capability_ids
-        and any(inner is capability for inner in registered_beneath(group))
-    ]
+def _unloaded_groups(ctx: RunContext[Any], capability_id: str) -> list[str]:
+    """The unloaded deferred capabilities the inactive, non-deferred `capability_id` loads with."""
+    groups = deferred_groups_holding(ctx.capabilities, ctx.capabilities[capability_id])
+    return [group_id for group_id in groups if group_id not in ctx.loaded_capability_ids]
+
+
+def _part_of_unloaded_group_message(capability_id: str, groups: list[str]) -> str:
+    """Say which unloaded deferred capabilities, `groups`, the inactive, non-deferred `capability_id` loads with."""
     names = ' or '.join(repr(group_id) for group_id in groups)
     return (
         f'Capability {capability_id!r} is part of deferred capability {names} and loads with it. Load {names} instead.'
@@ -666,12 +692,7 @@ def _part_of_unloaded_group_message(ctx: RunContext[Any], capability_id: str) ->
 
 def _not_deferred_message(ctx: RunContext[Any], capability_id: str) -> str:
     """Say why `capability_id` can't be unloaded: it isn't deferred, or it's loaded with the deferred group it's part of."""
-    capability = ctx.capabilities[capability_id]
-    groups = [
-        group_id
-        for group_id, group in ctx.capabilities.items()
-        if group.defer_loading is True and any(inner is capability for inner in registered_beneath(group))
-    ]
+    groups = deferred_groups_holding(ctx.capabilities, ctx.capabilities[capability_id])
     if groups:
         names = ' or '.join(repr(group_id) for group_id in groups)
         return f'Capability {capability_id!r} is part of deferred capability {names} and unloads with it. Unload {names} instead.'
@@ -725,10 +746,3 @@ def revealed_tool_names(
 
     names = capability_tool_names(tool_defs, capability_id)
     return visible_tool_names([tool_defs[name] for name in names], ctx)
-
-
-def registered_beneath(capability: AbstractCapability[Any]) -> list[AbstractCapability[Any]]:
-    """What `capability` registers beneath itself: `apply` visits the capability first."""
-    visited: list[AbstractCapability[Any]] = []
-    capability.apply(visited.append)
-    return visited[1:]

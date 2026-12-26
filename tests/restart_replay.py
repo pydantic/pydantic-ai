@@ -111,6 +111,9 @@ class Turn:
     """The results or approvals of the calls the previous run deferred."""
     fork_at: int | None = None
     """Start from the first `fork_at` messages of the previous run's history instead of all of it: a rewind."""
+    append: tuple[ModelMessage, ...] = ()
+    """Messages added to the end of the history the turn starts from: history the application holds that no run of the
+    agent made, such as an exchange the model couldn't have made."""
 
 
 @dataclass
@@ -224,7 +227,7 @@ async def record_reference(make_agent: AgentFactory, respond: FunctionDef, turns
     """Run the reference conversation on one agent and record every request and the cuts in front of each.
 
     A string turn is a prompt. Each turn continues from the previous turn's history, or from a prefix of it with
-    `Turn.fork_at`.
+    `Turn.fork_at`, followed by `Turn.append`.
     """
     reference = Reference()
 
@@ -236,7 +239,7 @@ async def record_reference(make_agent: AgentFactory, respond: FunctionDef, turns
     agent = make_agent(FunctionModel(recording, model_name=MODEL_NAME))
     previous: list[ModelMessage] = []
     for turn_index, turn in enumerate(_turns(turns), start=1):
-        start = previous if turn.fork_at is None else previous[: turn.fork_at]
+        start = [*(previous if turn.fork_at is None else previous[: turn.fork_at]), *copy.deepcopy(turn.append)]
         async with agent.iter(
             turn.prompt, message_history=start, deferred_tool_results=turn.deferred_tool_results
         ) as run:

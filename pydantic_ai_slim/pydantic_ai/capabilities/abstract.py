@@ -697,6 +697,31 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
     override is optional and only adds routing context to the load catalog.
     """
 
+    model_loadable: bool = field(default=True, init=False)
+    """Whether the model can load this capability itself. `False` requires `defer_loading=True`.
+
+    With `False`, only application code loads and unloads it, with
+    [`RunContext.load_capability`][pydantic_ai.tools.RunContext.load_capability] and
+    [`RunContext.unload_capability`][pydantic_ai.tools.RunContext.unload_capability]: it's left out of the load
+    catalog, the `load_capability` tool answers its `id` as unknown, a call to one of its tools before it's loaded
+    is refused as not available, without pointing the model at `load_capability`, and a `load_capability` exchange
+    for it in message history, including one in a client's history, doesn't load it. Without `defer_loading=True`,
+    the capability would be active from the start of every run, so the run raises a
+    [`UserError`][pydantic_ai.exceptions.UserError] instead. An agent whose deferred capabilities
+    are all like this has no `load_capability` tool. Its unloads can't be undone by the model either, as with
+    `reloadable=False`.
+
+    Not a constructor argument, so it isn't part of agent specs either: a capability only application code can
+    load needs that code. Pass it to [`Capability`][pydantic_ai.capabilities.Capability], declare
+    `model_loadable: bool = field(default=False, init=False)` on a dataclass subclass, or set it on the instance. A
+    subclass that declares it as a plain field with a default makes it a constructor argument, and so part of specs.
+
+    Wrapping, merging and copying keep it: a wrapper gets `False` over a deferred capability with
+    `model_loadable=False`, whether it adopts the wrapped capability's `id` or has one of its own, and wrapping never
+    turns a wrapper's own `False` into `True`. Capabilities merged under one `id` get `False` if any of them has it,
+    and so does a fresh instance `for_run` or `for_agent` returns.
+    """
+
     @classmethod
     def combine(cls, capabilities: Sequence[AbstractCapability[AgentDepsT]]) -> AbstractCapability[AgentDepsT]:
         """Combine capabilities that resolved to the same `id` into the one the run will use.
@@ -1151,12 +1176,15 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
 
         Both the class's `authority` and a `with_authority` lowering: an override that builds a fresh instance, such as
         through `dataclasses.replace`, or one of another class, would otherwise drop it and raise the authority back.
+        The same goes for `model_loadable=False`, which isn't a constructor argument, so a fresh instance resets it.
         """
         ceiling = self._effective_authority
         if resolved is not self and resolved._effective_authority != _lower_authority(
             resolved._effective_authority, ceiling
         ):
             resolved = resolved.with_authority(ceiling)
+        if not self.model_loadable and resolved.model_loadable:
+            resolved = _utils.replace_no_init(resolved, model_loadable=False)
         record_resolution(self, resolved)
         return resolved
 
@@ -3047,10 +3075,17 @@ def _resolve_duplicates(
 def _no_less_deferred(
     combined: AbstractCapability[AgentDepsT], merged: Sequence[AbstractCapability[AgentDepsT]]
 ) -> AbstractCapability[AgentDepsT]:
-    """`combined`, deferred if any of `merged` is: combining never reveals what one of them kept hidden until loaded."""
-    if combined.defer_loading is True or not any(capability.defer_loading is True for capability in merged):
-        return combined
-    return _utils.replace_no_init(combined, defer_loading=True)
+    """`combined`, deferred if any of `merged` is, and kept from the model if any is.
+
+    Combining never reveals what one of them kept hidden until loaded, nor lets the model load what one of them
+    left to the application.
+    """
+    changes: dict[str, bool] = {}
+    if combined.defer_loading is not True and any(capability.defer_loading is True for capability in merged):
+        changes['defer_loading'] = True
+    if combined.model_loadable and not all(capability.model_loadable for capability in merged):
+        changes['model_loadable'] = False
+    return _utils.replace_no_init(combined, **changes) if changes else combined
 
 
 def _no_more_trusted(

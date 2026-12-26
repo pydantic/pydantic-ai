@@ -911,6 +911,8 @@ TRANSFORM_EXEMPT: dict[str, str] = {
             'pydantic_ai._capability_loads._without_records_of',
             'pydantic_ai._deferred_capabilities.filter_revoked_loads',
             'pydantic_ai._deferred_capabilities.without_client_loads_of_revoked',
+            'pydantic_ai._deferred_capabilities.without_client_loads_of_host_only',
+            'pydantic_ai.agent._drop_client_loads_of_host_only',
             'pydantic_ai._capability_loads.keep_tool_discoveries',
             'pydantic_ai._capability_loads.keep_loaded_state',
             'pydantic_ai._capability_loads.keep_lowered_instructions',
