@@ -10,7 +10,16 @@ from typing import Any
 
 import pytest
 
-from pydantic_ai import Agent, ModelMessage, ModelRequest, ModelResponse, SystemPromptPart, TextPart, UserPromptPart
+from pydantic_ai import (
+    Agent,
+    BinaryContent,
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    SystemPromptPart,
+    TextPart,
+    UserPromptPart,
+)
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.settings import ModelSettings, ThinkingLevel
 
@@ -18,6 +27,8 @@ from ..conftest import try_import
 
 with try_import() as imports_successful:
     from openai.types.chat.chat_completion_message import ChatCompletionMessage
+    from openai.types.chat.chat_completion_message_function_tool_call import ChatCompletionMessageFunctionToolCall
+    from openai.types.chat.chat_completion_message_tool_call import Function
 
     from pydantic_ai.models.openai import OpenAIChatModel
     from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
@@ -108,6 +119,58 @@ async def test_later_system_block_is_sealed_where_that_was_followed_best(
     message = later_message(request)
     assert message['role'] == 'user'
     assert ('<system verified>' in str(message['content'])) is sealed
+
+
+async def test_one_leading_system_message_where_the_template_takes_no_second(allow_model_requests: None):
+    """Qwen3.8 Flash Next's template raises on a second leading system message; Qwen4's renders each in place."""
+    roles: dict[str, list[str]] = {}
+    for name in (FLASH_NEXT, QWEN4):
+        client = MockOpenAI.create_mock(completion_message(ChatCompletionMessage(content='ok', role='assistant')))
+        model = OpenAIChatModel(name, provider=OpenAICompatibleProvider('local', openai_client=client))
+        await Agent(model, system_prompt=['A', 'B'], instructions='C').run('Hi')
+        roles[name] = [m['role'] for m in get_mock_chat_completion_kwargs(client)[0]['messages']]
+    assert roles == {FLASH_NEXT: ['system', 'user'], QWEN4: ['system', 'system', 'system', 'user']}
+
+
+PDF = BinaryContent(data=b'%PDF-1.4', media_type='application/pdf')
+WAV = BinaryContent(data=b'RIFF0000WAVE', media_type='audio/wav')
+
+
+@pytest.mark.parametrize(
+    ('name', 'file', 'sent'),
+    [
+        (FLASH_NEXT, PDF, False),
+        (FLASH_NEXT, WAV, False),
+        (QWEN4, PDF, False),
+        (QWEN4, WAV, True),
+        (MUSE, PDF, False),
+        (MUSE, WAV, False),
+        (DEEPSEEK, PDF, True),
+        (DEEPSEEK, WAV, True),
+    ],
+)
+async def test_returned_file_is_sent_only_where_the_template_takes_it(
+    allow_model_requests: None, name: str, file: BinaryContent, sent: bool
+):
+    """A file a tool returns that the template raises on or drops is replaced by a note naming it."""
+    tool_call = ChatCompletionMessageFunctionToolCall(
+        id='call_1', type='function', function=Function(name='fetch', arguments='{}')
+    )
+    client = MockOpenAI.create_mock(
+        [
+            completion_message(ChatCompletionMessage(content=None, role='assistant', tool_calls=[tool_call])),
+            completion_message(ChatCompletionMessage(content='ok', role='assistant')),
+        ]
+    )
+    agent = Agent(OpenAIChatModel(name, provider=OpenAICompatibleProvider('local', openai_client=client)))
+
+    @agent.tool_plain
+    def fetch() -> BinaryContent:
+        return file
+
+    await agent.run('Hi')
+    (tool_message,) = [m for m in get_mock_chat_completion_kwargs(client)[1]['messages'] if m['role'] == 'tool']
+    assert ('was not sent' not in str(tool_message['content'])) is sent
 
 
 @pytest.mark.parametrize('name', ['qwen4-35b-a3bx', 'muse-glimmer-1.0-30b', 'muse-spark-1', 'qwen3.8-27b'])
