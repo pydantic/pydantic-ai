@@ -18,13 +18,16 @@ it, and the caller raises it again from the record:
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Generator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import TypeGuard
 
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.durable_exec import NON_RETRYABLE_ERRORS
 from pydantic_ai.durable_exec._toolset import FAILED_UNIT_SIDE_EFFECTS_KEY
 from pydantic_ai.exceptions import (
+    ModelAPIError,
     SuspendedResponseExpired,
     UnexpectedModelBehavior,
     UsageLimitExceeded,
@@ -32,15 +35,18 @@ from pydantic_ai.exceptions import (
 )
 from pydantic_ai.workspaces import WorkspaceReadOnlyError, WorkspaceTimeoutError, WorkspaceUnavailableError
 
+from ._model_errors import model_error_record, rebuild_model_error
 from ._retry_after import Step
 
 __all__ = (
     'failure_record',
     'is_recorded_failure',
+    'journaling_model_errors',
     'journals_failure',
     'raise_recorded_failure',
     'rebuild_failure',
     'recorded_failure',
+    'retrying_model_errors',
     'step_recording_non_retryable',
 )
 
@@ -48,6 +54,11 @@ _FAILURE_KEY = '__pydantic_ai_harness_non_retryable__'
 
 _SIDE_EFFECTS_KEY = 'side_effects'
 """The key of a journaled failure's record that keeps what the step's body enqueued and emitted before it raised."""
+
+_MODEL_ERROR_KEY = '__pydantic_ai_harness_model_error__'
+"""The key of a journaled model error, the `model_error_record` of a failed model request."""
+
+_retrying_model_errors: ContextVar[bool] = ContextVar('pydantic_ai_harness.non_retryable.retrying_model_errors')
 
 _BUILT_FROM_MESSAGE: dict[str, Callable[[str], Exception]] = {
     error_type.__name__: error_type
@@ -62,6 +73,25 @@ _BUILT_FROM_MESSAGE: dict[str, Callable[[str], Exception]] = {
     )
 }
 """The non-retryable error classes rebuilt from the recorded message alone."""
+
+
+@contextmanager
+def retrying_model_errors(retrying: bool) -> Generator[None]:
+    """Set whether the run going retries failed model requests itself, with `RetryOnModelErrors`."""
+    token = _retrying_model_errors.set(retrying)
+    try:
+        yield
+    finally:
+        _retrying_model_errors.reset(token)
+
+
+def journaling_model_errors() -> bool:
+    """Whether a model step journals the model error it fails with.
+
+    It does when the run retries failed requests itself: a replay must then fail as the request did, rather than send
+    it again, so that `RetryOnModelErrors` counts each request once across the whole task.
+    """
+    return _retrying_model_errors.get(False)
 
 
 def failure_record(error: Exception) -> dict[str, str]:
@@ -122,11 +152,13 @@ def raise_recorded_failure(value: object) -> None:
         raise rebuild_failure(record)
 
 
-async def step_recording_non_retryable(name: str, body: Callable[[], Awaitable[object]], *, step: Step) -> object:
+async def step_recording_non_retryable(
+    name: str, body: Callable[[], Awaitable[object]], *, step: Step, model_errors: bool = False
+) -> object:
     """Run `body` as the step `name`, journaling a non-retryable failure as the step's result.
 
-    The attempt that runs `body` raises the error itself; an attempt that replays the step raises it rebuilt from
-    the journal.
+    With `model_errors`, a model error that can be rebuilt is journaled too. The attempt that runs `body` raises the
+    error itself; an attempt that replays the step raises it rebuilt from the journal.
     """
     raised: list[Exception] = []
 
@@ -134,13 +166,29 @@ async def step_recording_non_retryable(name: str, body: Callable[[], Awaitable[o
         try:
             return await body()
         except Exception as error:
-            if not journals_failure(error):
+            if journals_failure(error):
+                result = recorded_failure(error)
+            elif (
+                model_errors and isinstance(error, ModelAPIError) and (record := model_error_record(error)) is not None
+            ):
+                result = {_MODEL_ERROR_KEY: record}
+            else:
                 raise
             raised.append(error)
-            return recorded_failure(error)
+            return result
 
     result = await step(name, attempt)
     if raised:
         raise raised[0]
     raise_recorded_failure(result)
+    _raise_recorded_model_error(result)
     return result
+
+
+def _raise_recorded_model_error(value: object) -> None:
+    """Raise the model error a journaled step result recorded, if it recorded one."""
+    if not (is_str_dict(value) and _MODEL_ERROR_KEY in value):
+        return
+    if (error := rebuild_model_error(value[_MODEL_ERROR_KEY])) is None:
+        raise UserError(f'A journaled model error could not be rebuilt: {value[_MODEL_ERROR_KEY]!r}')
+    raise error

@@ -10,8 +10,10 @@ from __future__ import annotations
 import gc
 import weakref
 from collections.abc import AsyncIterable, AsyncIterator, Callable
+from datetime import datetime, timedelta
 from typing import Literal, Self
 
+import anyio
 import pytest
 from pydantic import BaseModel, Field, ValidationError
 
@@ -23,8 +25,16 @@ from inline_snapshot import snapshot
 from pgtask import Task, get_current_task
 
 from pydantic_ai import Agent, Tool, ToolReturn
-from pydantic_ai.capabilities import AbstractCapability, Capability, durable_operation
-from pydantic_ai.exceptions import ModelHTTPError, ModelRateLimitError, ModelRetry, RunCancelled, ToolFailed, UserError
+from pydantic_ai.capabilities import AbstractCapability, Capability, RetryOnModelErrors, durable_operation
+from pydantic_ai.exceptions import (
+    ModelHTTPError,
+    ModelRateLimitError,
+    ModelRetry,
+    ModelUnavailableError,
+    RunCancelled,
+    ToolFailed,
+    UserError,
+)
 from pydantic_ai.mcp import MCPToolset
 from pydantic_ai.messages import (
     AgentStreamEvent,
@@ -55,7 +65,7 @@ from ...conftest import try_import
 from .._background_job import BackgroundJobModel
 from .._replay_divergence_cases import FALLBACK_CODE, falling_back_toolset, lookup_agents, run_code_model
 from .._tool_calls import StartSecondCallFirst
-from ._task import PGTaskDatabase, checkpoints, run_in_task, tool_result
+from ._task import PGTaskDatabase, checkpoints, run_in_task, run_until_finished, tool_result
 
 with try_import() as code_mode_available:
     from pydantic_ai_harness import CodeMode
@@ -1477,6 +1487,185 @@ class TestRetryAfter:
 
         assert counter['calls'] == 1
         assert await checkpoints(pgtask_db, task_id) == {}
+
+
+def _unavailable(calls: list[int], failures: int) -> FunctionModel:
+    """Fails its first `failures` requests with a transient error, then answers with the request's number."""
+
+    def fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        calls.append(len(calls) + 1)
+        if len(calls) <= failures:
+            raise ModelUnavailableError('fn', 'unavailable')
+        return ModelResponse(parts=[TextPart(content=f'answer {len(calls)}')])
+
+    return FunctionModel(fn, model_name='fn')
+
+
+class TestRetryOnModelErrors:
+    """`RetryOnModelErrors` has one budget for the task: a failed request is saved, so no replay sends it again."""
+
+    @pytest.mark.parametrize('max_attempts', [1, 3])
+    async def test_resumes_and_task_retries_share_one_budget(
+        self, pgtask_db: PGTaskDatabase, max_attempts: int
+    ) -> None:
+        calls: list[int] = []
+        errors: list[type[Exception]] = []
+        agent = Agent(
+            _unavailable(calls, failures=100),
+            name='budget',
+            capabilities=[PGTaskDurability(), RetryOnModelErrors(max_attempts=3, initial_delay=0)],
+        )
+
+        async def body() -> None:
+            try:
+                await agent.run('hi')
+            except ModelUnavailableError as error:
+                errors.append(type(error))
+                raise
+
+        _, state = await run_until_finished(pgtask_db, body, max_attempts=max_attempts)
+
+        assert state == 'failed'
+        assert calls == [1, 2, 3]
+        assert errors == [ModelUnavailableError] * max_attempts
+
+    async def test_task_retry_after_the_run_replays_the_answer(self, pgtask_db: PGTaskDatabase) -> None:
+        calls: list[int] = []
+        outputs: list[str] = []
+        agent = Agent(
+            _unavailable(calls, failures=2),
+            name='answered',
+            capabilities=[PGTaskDurability(), RetryOnModelErrors(max_attempts=3, initial_delay=0)],
+        )
+
+        async def body() -> None:
+            outputs.append((await agent.run('hi')).output)
+            if len(outputs) == 1:
+                raise RuntimeError('retry the task')
+
+        _, state = await run_until_finished(pgtask_db, body, max_attempts=2)
+
+        assert state == 'succeeded'
+        assert calls == [1, 2, 3]
+        assert outputs == ['answer 3', 'answer 3']
+
+    async def test_retry_after_is_waited_by_the_capability_alone(self, pgtask_db: PGTaskDatabase) -> None:
+        """No `.retry_after` step is saved, so the model is requested `max_attempts` times in all."""
+        calls: list[int] = []
+
+        def fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            calls.append(len(calls) + 1)
+            raise ModelHTTPError.for_category(ModelRateLimitError, status_code=429, model_name='fn', retry_after=0.0)
+
+        agent = Agent(
+            FunctionModel(fn, model_name='fn'),
+            name='limited',
+            capabilities=[PGTaskDurability(), RetryOnModelErrors(max_attempts=3)],
+        )
+
+        async def body() -> None:
+            await agent.run('hi')
+
+        task_id, state = await run_until_finished(pgtask_db, body, max_attempts=3)
+
+        assert state == 'failed'
+        assert calls == [1, 2, 3]
+        assert not [name for name, _ in await checkpoints(pgtask_db, task_id) if name.endswith('.retry_after')]
+
+    async def test_without_the_capability_a_task_retry_sends_the_request_again(self, pgtask_db: PGTaskDatabase) -> None:
+        calls: list[int] = []
+        agent = Agent(_unavailable(calls, failures=1), name='plain', capabilities=[PGTaskDurability()])
+
+        async def body() -> None:
+            await agent.run('hi')
+
+        _, state = await run_until_finished(pgtask_db, body, max_attempts=2)
+
+        assert state == 'succeeded'
+        assert calls == [1, 2]
+
+    async def test_a_capability_added_for_the_run_shares_the_budget(self, pgtask_db: PGTaskDatabase) -> None:
+        calls: list[int] = []
+        agent = Agent(_unavailable(calls, failures=100), name='per_run', capabilities=[PGTaskDurability()])
+
+        async def body() -> None:
+            await agent.run('hi', capabilities=[RetryOnModelErrors(max_attempts=2, initial_delay=0)])
+
+        _, state = await run_until_finished(pgtask_db, body, max_attempts=2)
+
+        assert state == 'failed'
+        assert calls == [1, 2]
+
+    async def test_failed_attempt_timing_survives_a_replay(self, pgtask_db: PGTaskDatabase) -> None:
+        calls: list[int] = []
+
+        async def fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            calls.append(len(calls) + 1)
+            if len(calls) == 1:
+                # The step must take measurable time, which a replay that re-measured it wouldn't reproduce.
+                await anyio.sleep(0.05)  # real-wait: the recorded duration
+                raise ModelUnavailableError('fn', 'unavailable')
+            return ModelResponse(parts=[TextPart(content='answered')])
+
+        agent = Agent(
+            FunctionModel(fn, model_name='fn'),
+            name='timed',
+            capabilities=[PGTaskDurability(), RetryOnModelErrors(initial_delay=0)],
+        )
+        recorded: list[list[tuple[str, datetime, timedelta]]] = []
+
+        async def body() -> None:
+            result = await agent.run('hi')
+            recorded.append([(a.kind, a.timestamp, a.duration) for a in result.response.failed_attempts or []])
+            if len(recorded) == 1:
+                raise RuntimeError('retry the task')
+
+        await run_until_finished(pgtask_db, body, max_attempts=2)
+
+        first, replayed = recorded
+        assert [kind for kind, _, _ in first] == ['retry']
+        assert first[0][2] >= timedelta(seconds=0.05)
+        assert replayed == first
+        assert calls == [1, 2]
+
+    async def test_a_saved_retry_after_wait_still_replays(self, pgtask_db: PGTaskDatabase) -> None:
+        """A task saved before failed requests were holds a wait record, which the run reads as it did."""
+        calls: list[int] = []
+        agent = Agent(
+            _unavailable(calls, failures=0),
+            name='old',
+            capabilities=[PGTaskDurability(), RetryOnModelErrors()],
+        )
+
+        outputs: list[str] = []
+
+        async def body() -> None:
+            outputs.append((await agent.run('hi')).output)
+
+        _, state = await run_until_finished(
+            pgtask_db, body, seed={('old__model.request', 0): {'__pydantic_ai_harness_retry_after__': 0.0}}
+        )
+
+        assert (state, outputs, calls) == ('succeeded', ['answer 1'], [1])
+
+    async def test_a_saved_error_that_cannot_be_rebuilt_fails_the_run(self, pgtask_db: PGTaskDatabase) -> None:
+        calls: list[int] = []
+        errors: list[str] = []
+        agent = Agent(_unavailable(calls, failures=0), name='gone', capabilities=[PGTaskDurability()])
+
+        async def body() -> None:
+            try:
+                await agent.run('hi')
+            except UserError as error:
+                errors.append(str(error))
+                raise
+
+        _, state = await run_until_finished(
+            pgtask_db, body, seed={('gone__model.request', 0): {'__pydantic_ai_harness_model_error__': {}}}
+        )
+
+        assert (state, calls) == ('failed', [])
+        assert errors == ['A journaled model error could not be rebuilt: {}']
 
 
 class TestExecutionAttempt:

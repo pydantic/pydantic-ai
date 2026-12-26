@@ -43,13 +43,20 @@ from pydantic_ai.capabilities import (
     DurableTraits,
     DynamicCapability,
     ModelFallback,
+    RetryOnModelErrors,
     Toolset,
     durable_operation,
 )
 from pydantic_ai.durable_exec import _patches as patches
 from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.durable_exec._toolset import CallToolResult
-from pydantic_ai.exceptions import ModelHTTPError, ModelRateLimitError, ModelRetry, UserError
+from pydantic_ai.exceptions import (
+    ModelHTTPError,
+    ModelRateLimitError,
+    ModelRetry,
+    ModelUnavailableError,
+    UserError,
+)
 from pydantic_ai.mcp import MCPToolset
 from pydantic_ai.messages import (
     AgentStreamEvent,
@@ -1418,6 +1425,186 @@ class TestCodeMode:
             with pytest.raises(ReplayDivergenceError, match='call_tool:multiply'):
                 await agent.run('go')
         assert multiplied == [11]
+
+
+def _unavailable(calls: list[int], failures: int) -> FunctionModel:
+    """Fails its first `failures` requests with a transient error, then answers with the request's number."""
+
+    def fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        calls.append(len(calls) + 1)
+        if len(calls) <= failures:
+            raise ModelUnavailableError('fn', 'unavailable')
+        return ModelResponse(parts=[TextPart(content=f'answer {len(calls)}')])
+
+    return FunctionModel(fn, model_name='fn')
+
+
+async def _run_through_waits(
+    absurd: AsyncAbsurd, monkeypatch: pytest.MonkeyPatch, body: Callable[[], Awaitable[None]]
+) -> str:
+    """Run `body` in a task, waking it each time it suspends, and return the task's id once `body` returns."""
+    async with running_task_context(absurd) as ctx:
+        try:
+            await body()
+            return ctx.task_id
+        except SuspendTask:
+            pass
+    now = datetime.now(UTC)
+    for hours in range(1, 10):
+        later = now + timedelta(hours=hours)
+        monkeypatch.setattr(absurd_sdk, '_get_current_time', lambda later=later: later)
+        async with wake_sleeping_task(absurd, ctx.task_id, later):
+            try:
+                await body()
+                return ctx.task_id
+            except SuspendTask:
+                pass
+    raise AssertionError('the task never stopped suspending')  # pragma: no cover
+
+
+class TestRetryOnModelErrors:
+    """`RetryOnModelErrors` has one budget for the task: a failed request is saved, so no replay sends it again."""
+
+    async def test_resumes_and_task_retries_share_one_budget(
+        self, absurd: AsyncAbsurd, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        calls: list[int] = []
+        agent = Agent(
+            _unavailable(calls, failures=100),
+            name='budget',
+            capabilities=[AbsurdDurability(), RetryOnModelErrors(max_attempts=3, initial_delay=30)],
+        )
+
+        async def body() -> None:
+            with pytest.raises(ModelUnavailableError):
+                await agent.run('hi')
+
+        task_id = await _run_through_waits(absurd, monkeypatch, body)
+        async with reenter_running_task(absurd, task_id):
+            await body()
+
+        assert calls == [1, 2, 3]
+
+    async def test_task_retry_after_the_run_replays_the_answer(
+        self, absurd: AsyncAbsurd, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        calls: list[int] = []
+        outputs: list[str] = []
+        agent = Agent(
+            _unavailable(calls, failures=2),
+            name='answered',
+            capabilities=[AbsurdDurability(), RetryOnModelErrors(max_attempts=3, initial_delay=30)],
+        )
+
+        async def body() -> None:
+            outputs.append((await agent.run('hi')).output)
+
+        task_id = await _run_through_waits(absurd, monkeypatch, body)
+        async with reenter_running_task(absurd, task_id):
+            await body()
+
+        assert calls == [1, 2, 3]
+        assert outputs == ['answer 3', 'answer 3']
+
+    async def test_retry_after_is_waited_by_the_capability_alone(
+        self, absurd: AsyncAbsurd, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """No `.retry_after` step is saved, so the model is requested `max_attempts` times in all."""
+        calls: list[int] = []
+
+        def fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            calls.append(len(calls) + 1)
+            raise ModelHTTPError.for_category(ModelRateLimitError, status_code=429, model_name='fn', retry_after=20.0)
+
+        agent = Agent(
+            FunctionModel(fn, model_name='fn'),
+            name='limited',
+            capabilities=[AbsurdDurability(), RetryOnModelErrors(max_attempts=3)],
+        )
+
+        async def body() -> None:
+            with pytest.raises(ModelRateLimitError):
+                await agent.run('hi')
+
+        task_id = await _run_through_waits(absurd, monkeypatch, body)
+
+        assert calls == [1, 2, 3]
+        assert not [name for name in await checkpoints(absurd, task_id) if '.retry_after' in name]
+
+    async def test_without_the_capability_a_task_retry_sends_the_request_again(self, absurd: AsyncAbsurd) -> None:
+        calls: list[int] = []
+        agent = Agent(_unavailable(calls, failures=1), name='plain', capabilities=[AbsurdDurability()])
+
+        async with running_task_context(absurd) as ctx:
+            with pytest.raises(ModelUnavailableError):
+                await agent.run('hi')
+        async with reenter_running_task(absurd, ctx.task_id):
+            assert (await agent.run('hi')).output == 'answer 2'
+
+        assert calls == [1, 2]
+
+    async def test_a_capability_added_for_the_run_shares_the_budget(self, absurd: AsyncAbsurd) -> None:
+        calls: list[int] = []
+        agent = Agent(_unavailable(calls, failures=100), name='per_run', capabilities=[AbsurdDurability()])
+
+        async def run() -> None:
+            with pytest.raises(ModelUnavailableError):
+                await agent.run('hi', capabilities=[RetryOnModelErrors(max_attempts=2, initial_delay=0)])
+
+        async with running_task_context(absurd) as ctx:
+            await run()
+        async with reenter_running_task(absurd, ctx.task_id):
+            await run()
+
+        assert calls == [1, 2]
+
+    async def test_failed_attempt_timing_survives_a_replay(self, absurd: AsyncAbsurd) -> None:
+        calls: list[int] = []
+
+        async def fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            calls.append(len(calls) + 1)
+            if len(calls) == 1:
+                # The step must take measurable time, which a replay that re-measured it wouldn't reproduce.
+                await asyncio.sleep(0.05)  # real-wait: the recorded duration
+                raise ModelUnavailableError('fn', 'unavailable')
+            return ModelResponse(parts=[TextPart(content='answered')])
+
+        agent = Agent(
+            FunctionModel(fn, model_name='fn'),
+            name='timed',
+            capabilities=[AbsurdDurability(), RetryOnModelErrors(initial_delay=0)],
+        )
+
+        async def run() -> list[tuple[str, datetime, timedelta]]:
+            result = await agent.run('hi')
+            return [(a.kind, a.timestamp, a.duration) for a in result.response.failed_attempts or []]
+
+        async with running_task_context(absurd) as ctx:
+            first = await run()
+        async with reenter_running_task(absurd, ctx.task_id):
+            replayed = await run()
+
+        assert [kind for kind, _, _ in first] == ['retry']
+        assert first[0][2] >= timedelta(seconds=0.05)
+        assert replayed == first
+        assert calls == [1, 2]
+
+    async def test_a_saved_retry_after_wait_still_replays(self, absurd: AsyncAbsurd) -> None:
+        """A task saved before failed requests were holds a wait record, which the run reads as it did."""
+        calls: list[int] = []
+        agent = Agent(
+            _unavailable(calls, failures=0), name='old', capabilities=[AbsurdDurability(), RetryOnModelErrors()]
+        )
+
+        async def waited() -> JsonValue:
+            return {'__pydantic_ai_harness_retry_after__': 0.0}
+
+        async with running_task_context(absurd) as ctx:
+            await ctx.step('old__model.request', waited)
+        async with reenter_running_task(absurd, ctx.task_id):
+            assert (await agent.run('hi')).output == 'answer 1'
+
+        assert calls == [1]
 
 
 class TestDurableSleep:

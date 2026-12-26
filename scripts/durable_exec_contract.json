@@ -2110,9 +2110,11 @@
     },
     "RunContext.root_capability": {
       "engines": [
+        "absurd",
         "dbos",
         "durable_exec",
         "hatchet",
+        "pgtask",
         "temporal"
       ],
       "kinds": [
@@ -2132,7 +2134,9 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_durability.py::DBOSDurability.prepare_tools",
         "pydantic_ai_slim/pydantic_ai/durable_exec/hatchet/_durability.py::HatchetDurability.wrap_run",
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_durability.py::TemporalDurability.wrap_run",
-        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_durability.py::_unheard"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_durability.py::_unheard",
+        "src/pydantic_ai_harness/pydantic_ai_harness/absurd/_capability.py::AbsurdDurability.wrap_run",
+        "src/pydantic_ai_harness/pydantic_ai_harness/pgtask/_capability.py::PGTaskDurability.wrap_run"
       ]
     },
     "RunContext.run_id": {
