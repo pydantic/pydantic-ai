@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sys
 from dataclasses import dataclass, field
+from functools import partial, update_wrapper
 from importlib import import_module
 from pathlib import Path
 from typing import Annotated, Any
@@ -216,6 +217,42 @@ async def test_basenode_type_hints_inferred():
     result = await graph.run(state=state, inputs=StartNode())
     assert result == 'normal exit'
     assert state.log == ['StartNode', 'MiddleNode']
+
+
+@pytest.mark.parametrize(
+    ('kind', 'expected'), [('instance', 8), ('partial', 12), ('partial_instance', 16), ('wrapped', 20)]
+)
+async def test_step_infers_basenode_edge_from_callable(kind: str, expected: int) -> None:
+    @dataclass
+    class Finish(BaseNode[None, None, int]):
+        value: int
+
+        async def run(self, ctx: GraphRunContext[None, None]) -> End[int]:
+            return End(self.value)
+
+    async def create(ctx: object, *, value: int = 20) -> Finish:
+        return Finish(value)
+
+    class Create:
+        async def __call__(self, ctx: object, *, value: int = 8) -> Finish:
+            return await create(ctx, value=value)
+
+    class Wrapper:
+        async def __call__(self, ctx: object) -> object:
+            return await create(ctx)
+
+    g = GraphBuilder(output_type=int)
+    if kind == 'instance':
+        step = g.step(Create(), node_id='create')
+    elif kind == 'partial':
+        step = g.step(partial(create, value=12), node_id='create')
+    elif kind == 'partial_instance':
+        step = g.step(partial(Create(), value=16), node_id='create')
+    else:
+        step = g.step(update_wrapper(Wrapper(), create), node_id='create')
+
+    g.add(g.node(Finish), g.edge_from(g.start_node).to(step))
+    assert await g.build().run() == expected
 
 
 async def test_basenode_conditional_return():
