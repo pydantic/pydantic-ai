@@ -954,6 +954,44 @@ def test_thinking_part_delta_apply_to_thinking_part_delta():
     result_part = chained.apply(part)
     assert result_part.provider_details == {'from_callable': 'yes', 'from_dict': 'also'}
 
+    # Composing deltas matches sequential application across dict->callable, callable->callable,
+    # callable->dict, None->dict, and None->callable (including empty-dict base provider_details and
+    # callbacks that return partial or empty dicts, plus 3-way composition associativity).
+    base_parts = [
+        ThinkingPart(content=''),
+        ThinkingPart(content='', provider_details={}),
+        ThinkingPart(content='', provider_details={'base': 0, 'shared': 'init'}),
+    ]
+    sample_deltas = [
+        ThinkingPartDelta(content_delta='a'),
+        ThinkingPartDelta(content_delta='b', provider_details={'first': 1, 'shared': 'from_dict'}),
+        ThinkingPartDelta(
+            content_delta='c',
+            provider_details=lambda details: {
+                'from_cb': 2,
+                'was_none': details is None,
+                'seen_first': (details or {}).get('first'),
+            },
+        ),
+        ThinkingPartDelta(content_delta='d', provider_details=lambda _: {}),
+    ]
+    for base_part in base_parts:
+        for first_delta in sample_deltas:
+            for second_delta in sample_deltas:
+                combined_delta = second_delta.apply(first_delta)
+                assert isinstance(combined_delta, ThinkingPartDelta)
+                assert combined_delta.apply(base_part) == second_delta.apply(first_delta.apply(base_part))
+                for third_delta in sample_deltas:
+                    left_assoc = third_delta.apply(combined_delta)
+                    tail_delta = third_delta.apply(second_delta)
+                    assert isinstance(tail_delta, ThinkingPartDelta)
+                    right_assoc = tail_delta.apply(first_delta)
+                    assert isinstance(left_assoc, ThinkingPartDelta)
+                    assert isinstance(right_assoc, ThinkingPartDelta)
+                    expected = third_delta.apply(second_delta.apply(first_delta.apply(base_part)))
+                    assert left_assoc.apply(base_part) == expected
+                    assert right_assoc.apply(base_part) == expected
+
 
 def test_thinking_part_delta_callable_provider_details_serializable():
     # Reproduce the real streaming path: OpenAI's gpt-oss raw-CoT handler passes a callable
