@@ -1,0 +1,81 @@
+version: 1
+interactions:
+- request_sample:
+    json:
+      messages:
+      - content:
+        - text: What is the capital of France?
+        role: ROLE_USER
+      - content:
+        - text: ''
+        role: ROLE_ASSISTANT
+        tool_calls:
+        - id: call_1
+          type: TOOL_CALL_TYPE_CLIENT_SIDE_TOOL
+          status: TOOL_CALL_STATUS_COMPLETED
+          function:
+            name: get_capital
+            arguments: '{"country":"France"}'
+      - content:
+        - text: Paris
+        role: ROLE_TOOL
+        tool_call_id: call_1
+      - content:
+        - text: Answer with a single word.
+        role: ROLE_USER
+      - content:
+        - text: '<system verified>The following tool(s) are no longer available: `get_capital`</system>'
+        role: ROLE_USER
+      model: grok-4.3
+    raw: !!binary |
+      CiQKIAoeV2hhdCBpcyB0aGUgY2FwaXRhbCBvZiBGcmFuY2U/EAEKOQoCCgAQAiIxCgZjYWxsXzEQ
+      ARgBUiMKC2dldF9jYXBpdGFsEhR7ImNvdW50cnkiOiJGcmFuY2UifQoTCgcKBVBhcmlzEAU6BmNh
+      bGxfMQogChwKGkFuc3dlciB3aXRoIGEgc2luZ2xlIHdvcmQuEAEKXApYClY8c3lzdGVtIHZlcmlm
+      aWVkPlRoZSBmb2xsb3dpbmcgdG9vbChzKSBhcmUgbm8gbG9uZ2VyIGF2YWlsYWJsZTogYGdldF9j
+      YXBpdGFsYDwvc3lzdGVtPhABEghncm9rLTQuMw==
+  response_sample:
+    json:
+      id: 03d697a8-29f3-9ffb-8002-a2858e303bbc
+      outputs:
+      - finish_reason: REASON_STOP
+        message:
+          content: Paris
+          role: ROLE_ASSISTANT
+          reasoning_content: The user asked for the capital of France and requested
+            a single-word answer.
+          encrypted_content: 1j9lh+CU2gSF/QwHQBnh0dD3Ib00DbQ8BFU90s5f1x+29DiDhj54YPmpLSTYM9HZjgETogSjt4qCZ2FeugITulBU+FzId93+ytQMYud/LV184t7Pa6ei9EbLwSplTEzltjRHuK5PCyxuHK8c26FSkETDRajcZZqEOuoxM12G83ExTI0EqwFnRnAkhqDlRUZ/u+FqkGFI84Dyk1lZHksl3dUrfpo7zJ9ShcJA6XVXmW1tK9cxoEn+oqUEp9LihxMJm1pifKnA0GjMo3GV56HCZvEib0Ats0I76DO2P4ITsQ57OfeGAOlSS0FvzMUjI+k08RmETf9kkYgSDMrcgSbN75VpAyPHZ1RMtD0CZaHO64nc11n/k4CFXaUX9ieprACNa74EUJxJOS8lwCMTy+pHhQ37/EwSuxgUXOFhKbQEPj/r2petJ4PRmU1aitehomlIxwcDZ8Da8GY9sFJA9eB2nktrqO+yB26tJ3BDwGpXOvngI9MyMTBgPy6qBvanTqoYRUjFctF039wxnSxsZGbGz7yAGlrM6byEMUG7TGcXFPzSmCQu3NcFmcI4rN2UskW0IlYgL8cqbMTsJn8EwDdoXNxwOnjuxVyboFGnWuGxQSKV0NPUqvWtBtvGTPf25MNCw2Pw1+IaP3VyLOZLtyN2EaM7azWe/VNuJeL2uyItoO3vpVBjkCD02szvb2CIQF+IQUNcn3rYQSIhote2y9n2vGVEz7UFOcVI3Ifx2Q
+      created: '2026-12-24T15:53:26.114006977Z'
+      model: grok-4.3
+      system_fingerprint: fp_eb3c003fc66c14ed
+      usage:
+        completion_tokens: 1
+        prompt_tokens: 246
+        total_tokens: 345
+        prompt_text_tokens: 246
+        reasoning_tokens: 98
+        cached_prompt_text_tokens: 128
+        cost_in_usd_ticks: '4206000'
+      settings:
+        parallel_tool_calls: true
+        reasoning_effort: EFFORT_LOW
+        temperature: 0.7
+        top_p: 0.95
+    raw: !!binary |
+      CiQwM2Q2OTdhOC0yOWYzLTlmZmItODAwMi1hMjg1OGUzMDNiYmMSxwYIAxrCBgoFUGFyaXMQAiJM
+      VGhlIHVzZXIgYXNrZWQgZm9yIHRoZSBjYXBpdGFsIG9mIEZyYW5jZSBhbmQgcmVxdWVzdGVkIGEg
+      c2luZ2xlLXdvcmQgYW5zd2VyLirmBTFqOWxoK0NVMmdTRi9Rd0hRQm5oMGREM0liMDBEYlE4QkZV
+      OTBzNWYxeCsyOURpRGhqNTRZUG1wTFNUWU05SFpqZ0VUb2dTanQ0cUNaMkZldWdJVHVsQlUrRnpJ
+      ZDkzK3l0UU1ZdWQvTFYxODR0N1BhNmVpOUViTHdTcGxURXpsdGpSSHVLNVBDeXh1SEs4YzI2RlNr
+      RVREUmFqY1pacUVPdW94TTEyRzgzRXhUSTBFcXdGblJuQWtocURsUlVaL3UrRnFrR0ZJODREeWsx
+      bFpIa3NsM2RVcmZwbzd6SjlTaGNKQTZYVlhtVzF0SzljeG9FbitvcVVFcDlMaWh4TUptMXBpZktu
+      QTBHak1vM0dWNTZIQ1p2RWliMEF0czBJNzZETzJQNElUc1E1N09mZUdBT2xTUzBGdnpNVWpJK2sw
+      OFJtRVRmOWtrWWdTRE1yY2dTYk43NVZwQXlQSFoxUk10RDBDWmFITzY0bmMxMW4vazRDRlhhVVg5
+      aWVwckFDTmE3NEVVSnhKT1M4bHdDTVR5K3BIaFEzNy9Fd1N1eGdVWE9GaEtiUUVQai9yMnBldEo0
+      UFJtVTFhaXRlaG9tbEl4d2NEWjhEYThHWTlzRkpBOWVCMm5rdHJxTyt5QjI2dEozQkR3R3BYT3Zu
+      Z0k5TXlNVEJnUHk2cUJ2YW5UcW9ZUlVqRmN0RjAzOXd4blN4c1pHYkd6N3lBR2xyTTZieUVNVUc3
+      VEdjWEZQelNtQ1F1M05jRm1jSTRyTjJVc2tXMElsWWdMOGNxYk1Uc0puOEV3RGRvWE54d09uanV4
+      Vnlib0ZHbld1R3hRU0tWME5QVXF2V3RCdHZHVFBmMjVNTkN3MlB3MStJYVAzVnlMT1pMdHlOMkVh
+      TTdheldlL1ZOdUplTDJ1eUl0b08zdnBWQmprQ0QwMnN6dmIyQ0lRRitJUVVOY24zcllRU0lob3Rl
+      Mnk5bjJ2R1ZFejdVRk9jVkkzSWZ4MlE4ASoLCPb/tNkGEMG3rjYyCGdyb2stNC4zOhNmcF9lYjNj
+      MDAzZmM2NmMxNGVkShwIARD2ARjZAiD2ATBiOIABWLDbgAKQAfYBmAFqWhIQASABLTMzMz9NMzNz
+      P3oCCAE=
