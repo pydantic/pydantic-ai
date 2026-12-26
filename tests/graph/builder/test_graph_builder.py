@@ -9,8 +9,10 @@ import pytest
 from pydantic_graph import GraphBuilder, StepContext
 from pydantic_graph.exceptions import GraphValidationError
 from pydantic_graph.graph_builder import GraphBuildingError
+from pydantic_graph.id_types import NodeID
 from pydantic_graph.join import reduce_list_append, reduce_sum
 from pydantic_graph.node import Fork
+from pydantic_graph.step import Step
 
 
 @dataclass
@@ -284,6 +286,7 @@ async def test_generated_decision_id_skips_step_id(explicit_id: str | None):
     graph = g.build()
 
     assert set(graph.nodes) == {'__start__', '__end__', 'decision', 'decision_2'}
+    assert isinstance(graph.nodes[NodeID('decision')], Step)
     assert await graph.run(inputs=41) == 42
 
 
@@ -300,7 +303,8 @@ async def test_generated_fork_id_skips_step_id():
     g.add_edge(collect, g.end_node)
     graph = g.build()
 
-    assert 'broadcast_2' in graph.nodes
+    assert isinstance(graph.nodes[NodeID('broadcast')], Step)
+    assert isinstance(graph.nodes[NodeID('broadcast_2')], Fork)
     assert await graph.run(inputs=1) == [2, 2]
 
 
@@ -317,14 +321,41 @@ async def test_generated_ids_skip_each_other():
     first = g.join(agg, initial=0)
     second = g.join(agg_2, initial=0)
     third = g.join(agg, initial=0)
+    total = g.join(reduce_sum, initial=0, node_id='total')
 
-    g.add_edge(g.start_node, first)
-    g.add_edge(first, second)
-    g.add_edge(second, third)
-    g.add_edge(third, g.end_node)
-    graph = g.build(validate_graph_structure=False)
+    g.add(g.edge_from(g.start_node).to(first, second, third))
+    g.add_edge(first, total)
+    g.add_edge(second, total)
+    g.add_edge(third, total)
+    g.add_edge(total, g.end_node)
+    graph = g.build()
 
-    assert set(graph.nodes) == {'__start__', '__end__', 'agg', 'agg_2', 'agg_3'}
+    assert (first.id, second.id, third.id) == ('agg', 'agg_2', 'agg_3')
+    assert await graph.run(inputs=1) == 12
+
+
+async def test_added_broadcast_fork_id_skips_step_id():
+    g = GraphBuilder(input_type=int, output_type=list[int])
+
+    @g.step
+    async def a(ctx: StepContext[None, None, int]) -> int:
+        return ctx.inputs + 1
+
+    @g.step(node_id='a_broadcast_fork')
+    async def b(ctx: StepContext[None, None, int]) -> int:
+        return ctx.inputs + 10
+
+    collect = g.join(reduce_list_append, initial_factory=list[int])
+    g.add_edge(g.start_node, a)
+    g.add_edge(a, b)
+    g.add_edge(a, collect)
+    g.add_edge(b, collect)
+    g.add_edge(collect, g.end_node)
+    graph = g.build()
+
+    assert isinstance(graph.nodes[NodeID('a_broadcast_fork')], Step)
+    assert isinstance(graph.nodes[NodeID('a_broadcast_fork_2')], Fork)
+    assert sorted(await graph.run(inputs=1)) == [2, 12]
 
 
 async def test_multiple_destinations_creates_broadcast_fork():
