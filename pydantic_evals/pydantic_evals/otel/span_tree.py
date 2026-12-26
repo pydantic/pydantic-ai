@@ -492,7 +492,7 @@ SpanPredicate = Callable[[SpanNode], bool]
 class SpanTree:
     """A container that builds a hierarchy of SpanNode objects from a list of finished spans.
 
-    You can then search or iterate the tree to make your assertions (using DFS for traversal).
+    You can then search or iterate the tree to make your assertions. Iterating the tree visits spans in start order.
     """
 
     roots: list[SpanNode] = field(default_factory=list[SpanNode])
@@ -539,11 +539,11 @@ class SpanTree:
     # Node filtering and iteration
     # -------------------------------------------------------------------------
     def find(self, predicate: SpanQuery | SpanPredicate) -> list[SpanNode]:
-        """Find all nodes in the entire tree that match the predicate, scanning from each root in DFS order."""
+        """Find all nodes in the entire tree that match the predicate, in start order."""
         return list(self._filter(predicate))
 
     def first(self, predicate: SpanQuery | SpanPredicate) -> SpanNode | None:
-        """Find the first node that matches a predicate, scanning from each root in DFS order. Returns `None` if not found."""
+        """Find the first node, in start order, that matches a predicate. Returns `None` if not found."""
         return next(self._filter(predicate), None)
 
     def any(self, predicate: SpanQuery | SpanPredicate) -> bool:
