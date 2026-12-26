@@ -68,6 +68,7 @@ from pydantic_ai import (
     WebCitationSource,
     capture_run_messages,
 )
+from pydantic_ai._model_request_attempts import carried_partial_response
 from pydantic_ai.agent import Agent
 from pydantic_ai.capabilities import (
     AbstractCapability,
@@ -21328,6 +21329,89 @@ async def test_forced_stream_without_events_raises(allow_model_requests: None):
     model = OpenAICodexModel('gpt-5.6-luna', provider=OpenAICodexProvider(openai_client=mock_client))
     with pytest.raises(ModelEmptyResponseError, match='without content'):
         await model.request([ModelRequest(parts=[UserPromptPart('hi')])], None, ModelRequestParameters())
+
+
+def _failed_stream_events(*, with_usage: bool) -> list[resp.ResponseStreamEvent]:
+    """A minimal stream that sends `response.created` then `response.failed` with or without usage.
+
+    Used to verify that the drain loop in `request()` carries billed usage on the error it raises.
+    """
+    base = {
+        **_failed_response_json({'code': 'server_error', 'message': 'The model failed'}),
+        'status': 'in_progress',
+    }
+    failed = {
+        **_failed_response_json({'code': 'server_error', 'message': 'The model failed'}),
+        'status': 'failed',
+        **(
+            {
+                'usage': {
+                    'input_tokens': 2000,
+                    'output_tokens': 100,
+                    'total_tokens': 2100,
+                    'input_tokens_details': {'cached_tokens': 0, 'cache_write_tokens': 0},
+                    'output_tokens_details': {'reasoning_tokens': 0},
+                }
+            }
+            if with_usage
+            else {}
+        ),
+    }
+    return [
+        resp.ResponseCreatedEvent(
+            type='response.created',
+            response=resp.Response.model_validate(base),
+            sequence_number=0,
+        ),
+        resp.ResponseFailedEvent(
+            type='response.failed',
+            response=resp.Response.model_validate(failed),
+            sequence_number=1,
+        ),
+    ]
+
+
+async def test_drain_failed_response_records_usage(allow_model_requests: None):
+    """The drain branch in `request()` carries billed usage on the error when the provider reports it.
+
+    A unit test because there is no real provider endpoint that exposes the drain path, and the
+    production call site (the drain loop) cannot be reached through a VCR recording.  The mock
+    reproduces the in-process behavior: `response.created` followed by `response.failed` with usage
+    of 2000/100.  On main, the error raised by `_map_failed` escapes the drain and the run counts
+    zero; with the fix, the partial is carried and the attempt record counts 2000/100.
+    """
+    mock_client = MockOpenAIResponses.create_mock_stream(_failed_stream_events(with_usage=True))
+    model = OpenAIResponsesModel(
+        'gpt-5',
+        provider=OpenAIProvider(openai_client=mock_client),
+        profile=OpenAIModelProfile(openai_responses_requires_streaming=True),
+    )
+    with pytest.raises(ModelServerError) as exc_info:
+        await model.request([ModelRequest(parts=[UserPromptPart('hi')])], None, ModelRequestParameters())
+
+    assert exc_info.value.in_stream is True
+    partial = carried_partial_response(exc_info.value)
+    assert partial is not None
+    assert partial.usage.input_tokens == 2000
+    assert partial.usage.output_tokens == 100
+
+
+async def test_drain_failed_response_without_usage_unchanged(allow_model_requests: None):
+    """The drain branch raises without carrying a partial when the provider reports no usage.
+
+    Verifies no regression for the common case where a failed response carries no usage fields.
+    """
+    mock_client = MockOpenAIResponses.create_mock_stream(_failed_stream_events(with_usage=False))
+    model = OpenAIResponsesModel(
+        'gpt-5',
+        provider=OpenAIProvider(openai_client=mock_client),
+        profile=OpenAIModelProfile(openai_responses_requires_streaming=True),
+    )
+    with pytest.raises(ModelServerError) as exc_info:
+        await model.request([ModelRequest(parts=[UserPromptPart('hi')])], None, ModelRequestParameters())
+
+    assert exc_info.value.in_stream is True
+    assert carried_partial_response(exc_info.value) is None
 
 
 # --- Session affinity (mirrors the official Codex client's session/thread identifiers) ---

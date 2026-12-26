@@ -7,7 +7,7 @@ import functools
 import importlib
 import warnings
 from collections.abc import AsyncGenerator, Iterator, Mapping, Sequence, Set
-from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from functools import cached_property
@@ -59,6 +59,7 @@ from ... import ModelHTTPError, UnexpectedModelBehavior, _utils, usage
 from ..._file_input import NamedToolFiles, registered_media_type, unsupported_file_input
 from ..._http import to_httpx2_timeout
 from ..._instrumentation import current_model_request_span
+from ..._model_request_attempts import carry_partial_response
 from ..._run_context import RunContext
 from ..._special_tokens import break_special_tokens
 from ..._thinking_part import render_replayed_thinking
@@ -1051,8 +1052,17 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
                     model_request_parameters,
                     history=self._history_to_record(messages, settings, model_request_parameters),
                 )
-                async for _ in streamed_response:
-                    pass
+                try:
+                    async for _ in streamed_response:
+                        pass
+                except Exception as error:
+                    # The provider may have billed for the stream before it failed, like input tokens
+                    # it reported on opening it. The stream is discarded, so carry its usage on the
+                    # error so the attempt record counts it.
+                    with suppress(Exception):
+                        if (partial := streamed_response.get()).usage.has_values():
+                            carry_partial_response(error, partial)
+                    raise
             return streamed_response.get()
         else:
             response = await self._responses_create(
