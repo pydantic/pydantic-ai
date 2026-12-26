@@ -558,6 +558,8 @@ agent = Agent('{{ openai:medium }}', capabilities=[Instrumentation(settings=inst
 Agent.instrument_all(instrumentation_settings)
 ```
 
+It applies to the spans Pydantic AI creates, not to those of other instrumentation in the same process. The xAI SDK creates its own spans, with prompts and responses, without being asked to: [turn them off](models/xai.md#tracing) if you use [`XaiModel`][pydantic_ai.models.xai.XaiModel].
+
 This setting is particularly useful in production environments where compliance requirements or data sensitivity concerns make it necessary to limit what content is sent to your observability platform.
 
 ### Run metadata on model and tool spans
