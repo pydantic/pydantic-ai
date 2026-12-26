@@ -2016,6 +2016,7 @@ def test_google_embedding_usage_presence(provider: str, token_count: int | None)
         pytest.param(['a'], id='one-text'),
         pytest.param(
             ['a', 'b'],
+            # google-genai sends them since https://github.com/googleapis/python-genai/releases/tag/v3.4.0
             id='several-texts',
             marks=pytest.mark.skipif(
                 google_imports_successful() and Version(google_genai_version) < Version('3.4'),
@@ -2332,6 +2333,7 @@ class TestGoogle:
     @pytest.mark.skipif(
         not os.getenv('CI', False), reason='Requires properly configured local google vertex config to pass'
     )
+    # google-genai sends several texts on Google Cloud since https://github.com/googleapis/python-genai/releases/tag/v3.4.0
     @pytest.mark.skipif(
         google_imports_successful() and Version(google_genai_version) < Version('3.4'),
         reason='google-genai before 3.4 refuses several texts for `gemini-embedding-2` on Google Cloud',

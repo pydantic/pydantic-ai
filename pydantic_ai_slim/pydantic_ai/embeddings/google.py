@@ -369,9 +369,10 @@ def _map_usage(
 
     Usage is measured when the response carries a token count, whichever provider name is configured: either
     client can be passed to either provider. Google Cloud (formerly known as Vertex AI) returns `token_count` in
-    embedding statistics. It and the Gemini API also return `prompt_token_count` in the response's usage metadata,
-    except that some models send none, as `gemini-embedding-001` on the Gemini API did when probed
-    (https://github.com/pydantic/pydantic-ai/issues/6781).
+    embedding statistics. It and the Gemini API also return `prompt_token_count` in the response's usage metadata
+    (https://ai.google.dev/api/embeddings), except that some models send none, as `gemini-embedding-001` on the
+    Gemini API did when probed
+    (https://github.com/pydantic/pydantic-ai/issues/6781#issuecomment-5282261998).
     """
     total_tokens = 0
     usage_reported = False
@@ -382,10 +383,11 @@ def _map_usage(
                 total_tokens += int(emb.statistics.token_count)  # pragma: lax no cover
                 usage_reported = True
     # `:batchEmbedContents` reports the tokens once, in `usage_metadata`, not per embedding. google-genai has that field
-    # since 3.1.0, and sends several texts on Google Cloud since 3.4.0
-    # (https://github.com/googleapis/python-genai/blob/main/CHANGELOG.md). Before 3.1.0, for one text on Google Cloud,
-    # its `_EmbedContentResponse_from_vertex` copies only a non-zero count into the statistics, so a reported zero can't
-    # be told from a missing count there.
+    # since 3.1.0 (https://github.com/googleapis/python-genai/releases/tag/v3.1.0), and sends several texts on Google
+    # Cloud ("Gemini Enterprise" in its changelog) since 3.4.0
+    # (https://github.com/googleapis/python-genai/releases/tag/v3.4.0). Before 3.1.0, for one text on Google Cloud, its
+    # `_EmbedContentResponse_from_vertex` copies only a non-zero count into the statistics, so a reported zero can't be
+    # told from a missing count there (https://github.com/googleapis/python-genai/blob/v3.0.0/google/genai/models.py).
     usage_metadata = getattr(response, 'usage_metadata', None)
     if usage_metadata is not None and usage_metadata.prompt_token_count is not None:
         # The same tokens as the statistics, when both are present.
