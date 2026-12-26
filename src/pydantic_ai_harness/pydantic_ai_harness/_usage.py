@@ -2,18 +2,40 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Generator
+from contextlib import contextmanager
 from dataclasses import replace
 from typing import TypeVar
 
 from pydantic_ai import RunContext
 from pydantic_ai._usage_reservations import (
+    RequestReservation,
     claimed_request as claimed_request,
+    reserved_requests,
     reserved_usage_limits,
 )
 from pydantic_ai.usage import RunUsage, UsageLimits
 
 T = TypeVar('T')
+
+
+@contextmanager
+def reserved_request(ctx: RunContext[object]) -> Generator[None]:
+    """Reserve one request against `ctx.usage` for the block, released on exit, counted or not.
+
+    For a model call a capability makes itself, outside the request step that reserves the pending
+    request: while it runs on a usage of its own (a nested run's copy, a judge's), runs sharing
+    `ctx.usage` see the request in flight and can't send past `request_limit` meanwhile. The caller
+    counts the request in `ctx.usage` with no `await` before the block exits, so no run sees it both
+    reserved and counted. With no usage limits there is nothing to reserve.
+    """
+    reservation = RequestReservation(ctx.usage)
+    if ctx.usage_limits is not None:
+        reservation.reserve(ctx.usage_limits)
+    try:
+        yield
+    finally:
+        reservation.release()
 
 
 def has_request_room(ctx: RunContext[object]) -> bool:
@@ -28,9 +50,17 @@ def leaves_a_turn_after_nested_request(ctx: RunContext[object]) -> bool:
     A nested request made from a hook before a model request, such as a compaction's summary, would otherwise spend
     the request the run needs after that one: the pending request becomes the run's last, after a capability like
     `WrapUpAtLimits` already decided it isn't, and the run ends at the limit instead of wrapping up.
+
+    Requests other runs sharing `ctx.usage` have reserved count against the room too, and the pending request's own
+    reservation doesn't: `limits_before_parent_request` already accounted for that one.
     """
     limits = limits_before_parent_request(ctx.usage_limits)
-    return limits is None or limits.request_limit is None or ctx.usage.requests + 2 <= limits.request_limit
+    if limits is None or limits.request_limit is None:
+        return True
+    # `_reserve_request` runs at the start of the request step, before the compaction hooks, so the step's own
+    # request is already in the ledger.
+    others = max(reserved_requests(ctx.usage) - 1, 0)
+    return ctx.usage.requests + others + 2 <= limits.request_limit
 
 
 def limits_before_parent_request(limits: UsageLimits | None) -> UsageLimits | None:
@@ -42,10 +72,11 @@ def limits_before_parent_request(limits: UsageLimits | None) -> UsageLimits | No
     for a nested run on the shared `ctx.usage`.
 
     A pre-check from `before_model_request` that compares `usage.requests` against the limit and hands no
-    limits to a nested run also keeps the flat subtraction, as `WrapUpAtLimits` and
-    `leaves_a_turn_after_nested_request` do: `usage.requests` doesn't yet include the step's own reserved
-    request, and `request_step_usage_limits` would also subtract sibling reservations, which changes when
-    the check fires.
+    limits to a nested run also keeps the flat subtraction, as `WrapUpAtLimits` does: `usage.requests`
+    doesn't yet include the step's own reserved request, and `request_step_usage_limits` would also subtract
+    sibling reservations, which changes when the check fires. `leaves_a_turn_after_nested_request` instead
+    counts other runs' reservations explicitly, excluding the step's own, so an automatic compaction declines
+    rather than raising when siblings fill the limit.
     """
     if limits is None or limits.request_limit is None:
         return limits

@@ -61,6 +61,7 @@ from pydantic_ai_harness.compaction import (
 )
 from pydantic_ai_harness.compaction._summary import SUMMARY_METADATA_KEY
 from pydantic_ai_harness.sub_agents import DelegationTask, TaskOutputPart
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from ...conftest import try_import
 from .._nested_settings import nested
@@ -892,6 +893,220 @@ Say more.
                 usage_limits=UsageLimits(request_limit=1),
             )
         assert judge.prompts == []
+
+    async def test_reserves_the_judging_against_a_shared_request_limit(self) -> None:
+        usage = RunUsage()
+        limits = UsageLimits(request_limit=2)
+        sent: list[str] = []
+        judging = anyio.Event()
+        release = anyio.Event()
+
+        async def judge(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            sent.append('judge')
+            judging.set()
+            await release.wait()
+            return ModelResponse(
+                parts=[ToolCallPart(info.output_tools[0].name, {'needed_verbatim': 0.1, 'still_matters': 0.8})]
+            )
+
+        def parent(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            sent.append('parent')
+            return ModelResponse(parts=[TextPart('done')])
+
+        def other(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            sent.append('other')  # pragma: no cover
+            return ModelResponse(parts=[TextPart('done')])  # pragma: no cover
+
+        agent = Agent(
+            FunctionModel(parent),
+            capabilities=[RelevanceCompaction(FunctionModel(judge), keep_tokens=1)],
+        )
+
+        async def run_parent() -> None:
+            await agent.run(
+                'next please',
+                compact=True,
+                message_history=_history('KEEP a ', 'GIST b ')[:-1],
+                usage=usage,
+                usage_limits=limits,
+            )
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(run_parent)
+            try:
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await judging.wait()
+                with pytest.raises(UsageLimitExceeded, match='request_limit of 2'):
+                    await Agent(FunctionModel(other)).run('hi', usage=usage, usage_limits=limits)
+            finally:
+                release.set()
+
+        assert sent == ['judge', 'judge', 'parent']
+        assert usage.requests == 2
+        # Nothing stays reserved: a run sharing `usage` still gets the request the limit leaves it.
+        await Agent(FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('done')]))).run(
+            'hi', usage=usage, usage_limits=UsageLimits(request_limit=usage.requests + 1)
+        )
+
+    async def test_a_cancelled_judging_counts_the_completed_judges(self) -> None:
+        """An outer cancel still counts the judges that completed into the shared usage, and releases the reservation."""
+        usage = RunUsage()
+        judging = anyio.Event()
+        release = anyio.Event()
+        completed = anyio.Event()
+        calls = 0
+
+        async def judge(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                completed.set()
+                return ModelResponse(
+                    parts=[ToolCallPart(info.output_tools[0].name, {'needed_verbatim': 0.1, 'still_matters': 0.8})],
+                    usage=RequestUsage(input_tokens=111, output_tokens=7),
+                )
+            judging.set()
+            await release.wait()
+            return ModelResponse(  # pragma: no cover
+                parts=[ToolCallPart(info.output_tools[0].name, {'needed_verbatim': 0.1, 'still_matters': 0.8})]
+            )  # pragma: no cover
+
+        sent: list[str] = []
+
+        def parent(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            sent.append('parent')  # pragma: no cover
+            return ModelResponse(parts=[TextPart('done')])  # pragma: no cover
+
+        agent = Agent(
+            FunctionModel(parent),
+            capabilities=[RelevanceCompaction(FunctionModel(judge), keep_tokens=1)],
+        )
+        scope = anyio.CancelScope()
+
+        async def run_parent() -> None:
+            with scope:
+                await agent.run(
+                    'next please',
+                    compact=True,
+                    message_history=_history('KEEP a ', 'GIST b ')[:-1],
+                    usage=usage,
+                    usage_limits=UsageLimits(request_limit=10),
+                )
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(run_parent)
+            try:
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await judging.wait()
+                    await completed.wait()
+                scope.cancel()
+            finally:
+                release.set()
+
+        assert sent == []
+        # The set counts as one request, and the completed judge's tokens are in the shared usage.
+        assert usage.requests == 1
+        assert usage.input_tokens == 111
+        # Nothing stays reserved: a run sharing `usage` still gets the request the limit leaves it.
+        await Agent(FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('done')]))).run(
+            'hi', usage=usage, usage_limits=UsageLimits(request_limit=usage.requests + 1)
+        )
+
+    async def test_automatic_judging_declines_when_a_sibling_reservation_fills_the_limit(self) -> None:
+        usage = RunUsage()
+        limits = UsageLimits(request_limit=3)
+        sibling_in_flight = anyio.Event()
+        release = anyio.Event()
+
+        async def sibling(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            sibling_in_flight.set()
+            await release.wait()
+            return ModelResponse(parts=[TextPart('done')])
+
+        async def run_sibling() -> None:
+            await Agent(FunctionModel(sibling)).run('hi', usage=usage, usage_limits=limits)
+
+        sent: list[str] = []
+
+        def judge(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            sent.append('judge')  # pragma: no cover
+            return ModelResponse(  # pragma: no cover
+                parts=[ToolCallPart(info.output_tools[0].name, {'needed_verbatim': 0.1, 'still_matters': 0.8})]
+            )
+
+        def parent(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            sent.append('parent')
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(
+            FunctionModel(parent),
+            capabilities=[RelevanceCompaction(FunctionModel(judge), keep_tokens=1)],
+        )
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(run_sibling)
+            try:
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await sibling_in_flight.wait()
+                await agent.run(
+                    'next please',
+                    compact={'reason': 'threshold'},
+                    message_history=_history('KEEP a ', 'GIST b ')[:-1],
+                    usage=usage,
+                    usage_limits=limits,
+                )
+            finally:
+                release.set()
+
+        assert sent == ['parent']
+
+    async def test_automatic_judging_runs_when_a_sibling_reservation_leaves_room(self) -> None:
+        usage = RunUsage()
+        limits = UsageLimits(request_limit=4)
+        sibling_in_flight = anyio.Event()
+        release = anyio.Event()
+
+        async def sibling(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            sibling_in_flight.set()
+            await release.wait()
+            return ModelResponse(parts=[TextPart('done')])
+
+        async def run_sibling() -> None:
+            await Agent(FunctionModel(sibling)).run('hi', usage=usage, usage_limits=limits)
+
+        sent: list[str] = []
+
+        def judge(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            sent.append('judge')
+            return ModelResponse(
+                parts=[ToolCallPart(info.output_tools[0].name, {'needed_verbatim': 0.1, 'still_matters': 0.8})]
+            )
+
+        def parent(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            sent.append('parent')
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(
+            FunctionModel(parent),
+            capabilities=[RelevanceCompaction(FunctionModel(judge), keep_tokens=1)],
+        )
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(run_sibling)
+            try:
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await sibling_in_flight.wait()
+                await agent.run(
+                    'next please',
+                    compact={'reason': 'threshold'},
+                    message_history=_history('KEEP a ', 'GIST b ')[:-1],
+                    usage=usage,
+                    usage_limits=limits,
+                )
+            finally:
+                release.set()
+
+        assert sent == ['judge', 'judge', 'parent']
 
     async def test_judges_a_compaction_without_usage_limits(self) -> None:
         """A handler called with a context of its own, rather than in a run, has no limits to check the judge against."""
