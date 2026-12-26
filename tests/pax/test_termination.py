@@ -258,7 +258,8 @@ async def test_closing_the_terminal_during_a_turn_saves_the_reply_and_the_finish
                 os.write(leader, b'go\r')
                 await shows('partial reply')
                 (tmp_path / 'release').touch()
-                await shows('line-2')
+                # `line-2` alone also shows in the panel while the command still runs.
+                await shows('Ran in the background')
                 os.close(leader)
                 status = await anyio.to_thread.run_sync(process.wait, abandon_on_cancel=True)
         finally:
