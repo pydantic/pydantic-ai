@@ -11,7 +11,7 @@ from pydantic_ai._json_schema import JsonSchema, JsonSchemaTransformer
 from pydantic_ai._utils import secret_value
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.native_tools import SUPPORTED_NATIVE_TOOLS
-from pydantic_ai.profiles import merge_profile
+from pydantic_ai.profiles import InlineDefsJsonSchemaTransformer, merge_profile
 from pydantic_ai.profiles._special_tokens import special_token_route_profile
 from pydantic_ai.profiles.amazon import amazon_model_profile
 from pydantic_ai.profiles.anthropic import (
@@ -133,6 +133,38 @@ class _OpenRouterGoogleJsonSchemaTransformer(JsonSchemaTransformer):
                 schema['description'] = f'Format: {fmt}'
 
         return schema
+
+
+class _OpenRouterInlineDefsJsonSchemaTransformer(InlineDefsJsonSchemaTransformer):
+    """`InlineDefsJsonSchemaTransformer` with OpenAI's strict-compatibility check, for OpenRouter.
+
+    OpenRouter forwards `strict` to the endpoint it picks, but `InlineDefsJsonSchemaTransformer` never checks the
+    schema, so with `strict=None` it would claim strict mode for a schema that strict mode refuses.
+    A compatible schema goes out in the form `OpenAIJsonSchemaTransformer` gives it, which adds the
+    `additionalProperties: false` that strict mode requires:
+    https://platform.openai.com/docs/guides/function-calling#strict-mode
+    """
+
+    def walk(self) -> JsonSchema:
+        inlined = super().walk()
+        if self.strict is not None:
+            return inlined
+        try:
+            check = OpenAIJsonSchemaTransformer(inlined)
+            checked = check.walk()
+        except Exception:
+            # The check can raise on a malformed schema that this transformer sends as is, such as `required: null`.
+            self.is_strict_compatible = False
+            return inlined
+        self.is_strict_compatible = check.is_strict_compatible
+        return checked if check.is_strict_compatible else inlined
+
+
+def _with_strict_compatibility_check(profile: ModelProfile | None) -> ModelProfile | None:
+    """`profile`, with `InlineDefsJsonSchemaTransformer` swapped for the one that checks strict compatibility."""
+    if profile is None or profile.get('json_schema_transformer') is not InlineDefsJsonSchemaTransformer:
+        return profile
+    return merge_profile(profile, ModelProfile(json_schema_transformer=_OpenRouterInlineDefsJsonSchemaTransformer))
 
 
 def _openrouter_google_model_profile(model_name: str) -> ModelProfile | None:
@@ -422,6 +454,8 @@ class OpenRouterProvider(_OpenAISDKProvider):
             and profile is not None
             and profile.get('openai_supports_prompt_cache_breakpoints', False)
         )
+
+        profile = _with_strict_compatibility_check(profile)
 
         # Four-layer merge:
         # 1. Fallback layer — `OpenAIJsonSchemaTransformer` is the default unless an upstream profile sets one explicitly
