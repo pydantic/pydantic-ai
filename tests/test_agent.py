@@ -3382,6 +3382,10 @@ def test_output_type_union_function_member_runtime_uncheckable_arg(
     assert result.output == expected
 
 
+def union_any_to_str(value: Any) -> str:
+    return f'any {value!r}'
+
+
 @pytest.mark.parametrize(
     'output_type_factory',
     [
@@ -3399,16 +3403,17 @@ def test_output_type_union_function_member_runtime_uncheckable_arg(
             id='typed-dict-or-none-arg',
         ),
         pytest.param(union_ints_alias_to_str, {'ids': [1, 2]}, 'ints alias [1, 2]', id='generic-list-alias-arg'),
+        pytest.param(union_any_to_str, {'value': {'x': 1}}, "any {'x': 1}", id='any-arg'),
     ],
 )
-async def test_output_type_union_function_member_optional_or_alias_arg_streamed(
+async def test_output_type_union_function_member_optional_or_alias_or_any_arg_streamed(
     output_type_factory: Callable[[Any], Any],
     output_function: Callable[..., str],
     data: dict[str, object],
     expected: str,
 ):
-    """When streaming, a union output function whose argument is optional or a type alias runs on every partial
-    output and on the final one, instead of the partial argument passing through or `TypeError` being raised.
+    """When streaming, a union output function whose argument is optional, a type alias, or `Any` runs on every
+    partial output and on the final one, instead of the partial argument passing through or `TypeError` being raised.
     """
     text = json.dumps({'result': {'kind': output_function.__name__, 'data': data}})
 
@@ -3423,6 +3428,110 @@ async def test_output_type_union_function_member_optional_or_alias_arg_streamed(
         outputs = [output async for output in result.stream_output(debounce_by=None)]
     assert outputs[-1] == expected
     assert all(isinstance(output, str) for output in outputs)
+    if output_function is union_any_to_str:
+        assert outputs == ['any {}', "any {'x': 1}", "any {'x': 1}"]
+
+
+@pytest.mark.parametrize(
+    'output_type_factory',
+    [
+        pytest.param(NativeOutput, id='native'),
+        pytest.param(PromptedOutput, id='prompted'),
+    ],
+)
+@pytest.mark.parametrize(
+    'members,picked,data,hook_value,expected',
+    [
+        pytest.param(
+            [union_any_to_str, Banana],
+            'union_any_to_str',
+            {'value': {'x': 1}},
+            None,
+            "any {'x': 1}",
+            id='picked-any-no-hook',
+        ),
+        pytest.param(
+            [union_any_to_str, Banana],
+            'union_any_to_str',
+            {'value': {'x': 1}},
+            'blocked',
+            "any 'blocked'",
+            id='picked-any-hook-value-matches-no-member',
+        ),
+        pytest.param(
+            [union_any_to_str, Banana],
+            'union_any_to_str',
+            {'value': {'x': 1}},
+            Banana(length=2.0),
+            Banana(length=2.0),
+            id='picked-any-hook-swaps-in-other-member',
+        ),
+        pytest.param(
+            [union_any_to_str, union_int_to_str],
+            'union_any_to_str',
+            {'value': 5},
+            None,
+            'int 5',
+            id='int-member-still-wins-as-on-main',
+        ),
+        pytest.param(
+            [union_int_to_str, union_any_to_str],
+            'union_int_to_str',
+            {'number': 5},
+            'blocked',
+            'blocked',
+            id='any-member-not-picked-never-captures',
+        ),
+    ],
+)
+def test_output_type_union_function_member_any_arg(
+    output_type_factory: Callable[[Any], Any],
+    members: list[object],
+    picked: str,
+    data: dict[str, object],
+    hook_value: object,
+    expected: object,
+):
+    """A union output function whose argument is `Any` runs when the model picks it, also after a hook replaced the
+    value with one no member's type matches. A value another member's type matches still reaches that member.
+
+    Not a VCR test: a provider cannot be made to pick a given union member on demand, and a hook's replacement value is
+    not something a provider can produce, so the dispatch is pinned in-memory with a `FunctionModel`.
+    """
+
+    def replace_output(ctx: RunContext[Any], /, *, output_context: OutputContext, output: Any) -> object:
+        return hook_value
+
+    def return_member(_: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        text = json.dumps({'result': {'kind': picked, 'data': data}})
+        return ModelResponse(parts=[TextPart(content=text)])
+
+    agent = Agent(
+        FunctionModel(return_member),
+        output_type=output_type_factory(members),
+        capabilities=[Hooks(before_output_process=replace_output)] if hook_value is not None else [],
+    )
+    assert agent.run_sync('Hello').output == expected
+
+
+def test_output_type_union_function_member_any_arg_not_picked_after_validation_error():
+    """A value that `on_output_validate_error` returns comes with no picked member, so an `Any` argument matches nothing.
+
+    Not a VCR test: no provider can be made to send output that fails validation on demand.
+    """
+
+    def recover(ctx: RunContext[Any], /, *, output_context: OutputContext, output: Any, error: Exception) -> object:
+        return 'recovered'
+
+    def return_invalid(_: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart(content='not json')])
+
+    agent = Agent(
+        FunctionModel(return_invalid),
+        output_type=NativeOutput([union_any_to_str, Banana]),
+        capabilities=[Hooks(output_validate_error=recover)],
+    )
+    assert agent.run_sync('Hello').output == 'recovered'
 
 
 UnionIntsListAlias = TypeAliasType('UnionIntsListAlias', list[int])
