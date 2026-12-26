@@ -12,7 +12,9 @@ command, or error handling:
   BoxLite's bundled `bwrap` (verified on GitHub's `ubuntu-latest`).
 - A box stops when this process drops its last handle to it or exits. With `auto_delete=0` its disk,
   unflushed writes included, survives, and `get` plus `start()` boots it again.
-- `Box.exec` raises instead of exiting 127 for a missing program, and leaves the command's stdin open.
+- `Box.exec` leaves the command's stdin open. It raises for a missing `cwd`. From 0.12.0 on, a missing program
+  exits 127 instead of raising (read in BoxLite's source, not run:
+  https://github.com/boxlite-ai/boxlite/pull/2220).
 - Output and exit status come over separate streams: `Execution.wait()` returns when the process exits,
   but its output ends only once every process holding its pipes has exited; a caller can stop reading
   it there, and the box's next exec works as usual. The guest buffers 1 MiB of
