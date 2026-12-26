@@ -2333,8 +2333,8 @@ class TestGoogle:
         not os.getenv('CI', False), reason='Requires properly configured local google vertex config to pass'
     )
     @pytest.mark.skipif(
-        google_imports_successful() and int(google_genai_version.split('.', 1)[0]) < 3,
-        reason='google-genai 2.x refuses several texts for `gemini-embedding-2` on Google Cloud',
+        google_imports_successful() and Version(google_genai_version) < Version('3.4'),
+        reason='google-genai before 3.4 refuses several texts for `gemini-embedding-2` on Google Cloud',
     )
     @pytest.mark.vcr()
     async def test_vertex_documents(
