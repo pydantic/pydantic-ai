@@ -1,0 +1,77 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: https://api.sarvam.ai/v2/chat/completions
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "161"
+      content-type:
+      - application/json
+      host:
+      - api.sarvam.ai
+    body:
+      type: json
+      content:
+        model: deepseekv4.1-flash-1214
+        stream: false
+        messages:
+        - role: user
+          content: What is 17 * 23? Reply with just the number.
+        reasoning_effort: max
+  response:
+    status: 200
+    headers:
+      cache-control:
+      - no-store, no-cache, must-revalidate
+      connection:
+      - keep-alive
+      content-length:
+      - "539"
+      content-security-policy:
+      - default-src 'none'; frame-ancestors 'none'
+      content-type:
+      - application/json
+      expires:
+      - "0"
+      permissions-policy:
+      - geolocation=(), camera=(), microphone=(), payment=()
+      pragma:
+      - no-cache
+      referrer-policy:
+      - strict-origin-when-cross-origin
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains
+      vary:
+      - Origin
+    body:
+      type: json
+      content:
+        id: 20261223_a0e3c9c8-d403-40ff-b4aa-8b5238d123fc
+        choices:
+        - index: 0
+          message:
+            content: "391"
+            refusal: null
+            role: assistant
+            reasoning_content: We need answer just number. 17*23 = 391. Need comply.
+          finish_reason: stop
+          logprobs: null
+        created: 1798045809
+        model: deepseekv4.1-flash-1214
+        object: chat.completion
+        usage:
+          prompt_tokens: 44
+          completion_tokens: 20
+          total_tokens: 64
+          prompt_tokens_details:
+            cached_tokens: 0
+          completion_tokens_details:
+            reasoning_tokens: 20
+  recorded_at: 2026-12-23T17:10:10.003710+00:00

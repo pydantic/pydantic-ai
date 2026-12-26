@@ -1,0 +1,321 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: https://api.sarvam.ai/v2/chat/completions
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "482"
+      content-type:
+      - application/json
+      host:
+      - api.sarvam.ai
+    body:
+      type: json
+      content:
+        model: qwen38-27b
+        stream: false
+        messages:
+        - role: user
+          content: Order 3 mangoes.
+        tool_choice: auto
+        tools:
+        - type: function
+          function:
+            name: final_result
+            description: The final response which ends this conversation
+            parameters:
+              properties:
+                item:
+                  properties:
+                    name:
+                      type: string
+                    quantity:
+                      type: integer
+                  required:
+                  - name
+                  - quantity
+                  title: Item
+                  type: object
+              required:
+              - item
+              title: Order
+              type: object
+            strict: true
+  response:
+    status: 200
+    headers:
+      cache-control:
+      - no-store, no-cache, must-revalidate
+      connection:
+      - keep-alive
+      content-length:
+      - "1434"
+      content-security-policy:
+      - default-src 'none'; frame-ancestors 'none'
+      content-type:
+      - application/json
+      expires:
+      - "0"
+      permissions-policy:
+      - geolocation=(), camera=(), microphone=(), payment=()
+      pragma:
+      - no-cache
+      referrer-policy:
+      - strict-origin-when-cross-origin
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains
+      vary:
+      - Origin
+    body:
+      type: json
+      content:
+        id: 20261223_c8d2ccae-0585-4fe7-a548-bacb2189dee2
+        choices:
+        - index: 0
+          message:
+            content: "\n\n"
+            refusal: null
+            tool_calls:
+            - id: call-55f1baa8-669e-4c4e-99ed-29fdd179792b
+              type: function
+              function:
+                name: final_result
+                arguments: "{\"item\":{\"name\":\"mangoes\",\"quantity\":3}}"
+            role: assistant
+            reasoning: |
+              We need respond to user "Order 3 mangoes." Need use final_result tool. Need likely item name mangoes quantity 3. Need maybe singular? The schema item name string quantity integer. We should call final_result with item {name: "mangoes", quantity: 3}. Then final? The tool is final response which ends conversation. We can just tool call. Ensure strict JSON no extra.
+            reasoning_content: |
+              We need respond to user "Order 3 mangoes." Need use final_result tool. Need likely item name mangoes quantity 3. Need maybe singular? The schema item name string quantity integer. We should call final_result with item {name: "mangoes", quantity: 3}. Then final? The tool is final response which ends conversation. We can just tool call. Ensure strict JSON no extra.
+          finish_reason: tool_calls
+          logprobs: null
+        created: 1798048254
+        model: qwen38-27b
+        object: chat.completion
+        usage:
+          prompt_tokens: 360
+          completion_tokens: 126
+          total_tokens: 486
+          prompt_tokens_details:
+            cached_tokens: 0
+          completion_tokens_details:
+            reasoning_tokens: 86
+  recorded_at: 2026-12-23T17:50:57.934668+00:00
+- request:
+    method: POST
+    uri: https://api.sarvam.ai/v2/chat/completions
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "508"
+      content-type:
+      - application/json
+      host:
+      - api.sarvam.ai
+    body:
+      type: json
+      content:
+        model: qwen38-27b
+        stream: false
+        messages:
+        - role: user
+          content: Order 3 mangoes.
+        reasoning_effort: high
+        tool_choice: auto
+        tools:
+        - type: function
+          function:
+            name: final_result
+            description: The final response which ends this conversation
+            parameters:
+              properties:
+                item:
+                  properties:
+                    name:
+                      type: string
+                    quantity:
+                      type: integer
+                  required:
+                  - name
+                  - quantity
+                  title: Item
+                  type: object
+              required:
+              - item
+              title: Order
+              type: object
+            strict: true
+  response:
+    status: 200
+    headers:
+      cache-control:
+      - no-store, no-cache, must-revalidate
+      connection:
+      - keep-alive
+      content-length:
+      - "1003"
+      content-security-policy:
+      - default-src 'none'; frame-ancestors 'none'
+      content-type:
+      - application/json
+      expires:
+      - "0"
+      permissions-policy:
+      - geolocation=(), camera=(), microphone=(), payment=()
+      pragma:
+      - no-cache
+      referrer-policy:
+      - strict-origin-when-cross-origin
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains
+      vary:
+      - Origin
+    body:
+      type: json
+      content:
+        id: 20261223_f05a7045-004e-46a8-aec9-5ff8490015a9
+        choices:
+        - index: 0
+          message:
+            content: "\n\n"
+            refusal: null
+            tool_calls:
+            - id: call-40fd7e2c-efcc-455b-97a0-28b5a81990be
+              type: function
+              function:
+                name: final_result
+                arguments: "{\"item\":{\"name\":\"mangoes\",\"quantity\":3}}"
+            role: assistant
+            reasoning: |
+              We need respond to user "Order 3 mangoes." Need use final_result tool with item name and quantity. Likely name "mangoes" quantity 3. Need final call.
+            reasoning_content: |
+              We need respond to user "Order 3 mangoes." Need use final_result tool with item name and quantity. Likely name "mangoes" quantity 3. Need final call.
+          finish_reason: tool_calls
+          logprobs: null
+        created: 1798048258
+        model: qwen38-27b
+        object: chat.completion
+        usage:
+          prompt_tokens: 360
+          completion_tokens: 80
+          total_tokens: 440
+          prompt_tokens_details:
+            cached_tokens: 160
+          completion_tokens_details:
+            reasoning_tokens: 42
+  recorded_at: 2026-12-23T17:51:00.911886+00:00
+- request:
+    method: POST
+    uri: https://api.sarvam.ai/v2/chat/completions
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "512"
+      content-type:
+      - application/json
+      host:
+      - api.sarvam.ai
+    body:
+      type: json
+      content:
+        model: qwen38-27b
+        stream: false
+        messages:
+        - role: user
+          content: Order 3 mangoes.
+        reasoning_effort: none
+        tool_choice: required
+        tools:
+        - type: function
+          function:
+            name: final_result
+            description: The final response which ends this conversation
+            parameters:
+              properties:
+                item:
+                  properties:
+                    name:
+                      type: string
+                    quantity:
+                      type: integer
+                  required:
+                  - name
+                  - quantity
+                  title: Item
+                  type: object
+              required:
+              - item
+              title: Order
+              type: object
+            strict: true
+  response:
+    status: 200
+    headers:
+      cache-control:
+      - no-store, no-cache, must-revalidate
+      connection:
+      - keep-alive
+      content-length:
+      - "650"
+      content-security-policy:
+      - default-src 'none'; frame-ancestors 'none'
+      content-type:
+      - application/json
+      expires:
+      - "0"
+      permissions-policy:
+      - geolocation=(), camera=(), microphone=(), payment=()
+      pragma:
+      - no-cache
+      referrer-policy:
+      - strict-origin-when-cross-origin
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains
+      vary:
+      - Origin
+    body:
+      type: json
+      content:
+        id: 20261223_a2f6157e-1214-43be-95c8-2c1af927867f
+        choices:
+        - index: 0
+          message:
+            content: null
+            refusal: null
+            tool_calls:
+            - id: call-f880928d-cf65-4f89-a949-e89b3aef63c6
+              type: function
+              function:
+                name: final_result
+                arguments: "{\"item\": {\"name\": \"mangoes\", \"quantity\": 3}}"
+            role: assistant
+          finish_reason: tool_calls
+          logprobs: null
+        created: 1798048260
+        model: qwen38-27b
+        object: chat.completion
+        usage:
+          prompt_tokens: 324
+          completion_tokens: 30
+          total_tokens: 354
+          prompt_tokens_details:
+            cached_tokens: 0
+          completion_tokens_details:
+            reasoning_tokens: 0
+  recorded_at: 2026-12-23T17:51:01.259676+00:00

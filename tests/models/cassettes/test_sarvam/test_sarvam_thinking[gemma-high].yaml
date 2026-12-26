@@ -1,0 +1,80 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: https://api.sarvam.ai/v2/chat/completions
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "145"
+      content-type:
+      - application/json
+      host:
+      - api.sarvam.ai
+    body:
+      type: json
+      content:
+        model: gemma4
+        stream: false
+        messages:
+        - role: user
+          content: What is 17 * 23? Reply with just the number.
+        reasoning_effort: high
+  response:
+    status: 200
+    headers:
+      cache-control:
+      - no-store, no-cache, must-revalidate
+      connection:
+      - keep-alive
+      content-length:
+      - "626"
+      content-security-policy:
+      - default-src 'none'; frame-ancestors 'none'
+      content-type:
+      - application/json
+      expires:
+      - "0"
+      permissions-policy:
+      - geolocation=(), camera=(), microphone=(), payment=()
+      pragma:
+      - no-cache
+      referrer-policy:
+      - strict-origin-when-cross-origin
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains
+      vary:
+      - Origin
+    body:
+      type: json
+      content:
+        id: 20261223_70a976a2-038b-400f-b3ba-a05415ebafb1
+        choices:
+        - index: 0
+          message:
+            content: "391"
+            refusal: null
+            role: assistant
+            reasoning_content: |-
+              The user wants the result of 17 multiplied by 23.
+              17 * 23 = 17 * (20 + 3) = (17 * 20) + (17 * 3) = 340 + 51 = 391.
+              The user requested "just the number".
+          finish_reason: stop
+          logprobs: null
+        created: 1798045810
+        model: gemma4
+        object: chat.completion
+        usage:
+          prompt_tokens: 32
+          completion_tokens: 83
+          total_tokens: 115
+          prompt_tokens_details:
+            cached_tokens: 0
+          completion_tokens_details:
+            reasoning_tokens: 78
+  recorded_at: 2026-12-23T17:10:10.739842+00:00

@@ -1,0 +1,106 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: https://api.sarvam.ai/v2/chat/completions
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "501"
+      content-type:
+      - application/json
+      host:
+      - api.sarvam.ai
+    body:
+      type: json
+      content:
+        model: sarvam-105b
+        stream: false
+        messages:
+        - role: system
+          content: |
+            
+            Always respond with a JSON object that's compatible with this schema:
+            
+            {"properties": {"answer": {"type": "integer"}}, "required": ["answer"], "type": "object", "additionalProperties": false, "title": "Answer"}
+            
+            Don't include any text or Markdown fencing before or after.
+        - role: user
+          content: >-
+            I had 23 apples, used 20, bought 6 more, then doubled them and gave away 5. How
+            many now?
+  response:
+    status: 200
+    headers:
+      cache-control:
+      - no-store, no-cache, must-revalidate
+      connection:
+      - keep-alive
+      content-length:
+      - "1149"
+      content-security-policy:
+      - default-src 'none'; frame-ancestors 'none'
+      content-type:
+      - application/json
+      expires:
+      - "0"
+      permissions-policy:
+      - geolocation=(), camera=(), microphone=(), payment=()
+      pragma:
+      - no-cache
+      referrer-policy:
+      - strict-origin-when-cross-origin
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains
+      vary:
+      - Origin
+    body:
+      type: json
+      content:
+        id: 20261223_89421b5d-7d11-4d7b-8b6e-c8996446646a
+        choices:
+        - index: 0
+          message:
+            content: |-
+              
+              {"answer":13}
+            refusal: null
+            role: assistant
+            reasoning_content: |-
+              We need to parse the user's request. The user asks: "I had 23 apples, used 20, bought 6 more, then doubled them and gave away 5. How many now?"
+              
+              We need to compute the result:
+              
+              Start: 23 apples.
+              Used 20: 23 - 20 = 3.
+              Bought 6 more: 3 + 6 = 9.
+              Then doubled them: 9 * 2 = 18.
+              Gave away 5: 18 - 5 = 13.
+              
+              So answer is 13.
+              
+              We must respond with a JSON object compatible with the schema:
+              {"properties": {"answer": {"type": "integer"}}, "required": ["answer"], "type": "object", "additionalProperties": false, "title": "Answer"}
+              
+              So output: {"answer":13}
+              
+              No text before or after. Ensure valid JSON. No markdown fencing.
+          finish_reason: stop
+          logprobs: null
+        created: 1798045985
+        model: sarvam-105b
+        object: chat.completion
+        usage:
+          prompt_tokens: 115
+          completion_tokens: 220
+          total_tokens: 335
+          prompt_tokens_details:
+            cached_tokens: 96
+          completion_tokens_details:
+            reasoning_tokens: 211
+  recorded_at: 2026-12-23T17:13:06.464540+00:00
