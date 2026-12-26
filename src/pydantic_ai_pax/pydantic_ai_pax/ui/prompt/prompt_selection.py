@@ -9,13 +9,15 @@ opening links, so a click opens the hyperlink painted under it, or a URL read fr
 
 import math
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TypeAlias
 
 from termflow.ansi.utils import visible_length
 from termflow.live import Region, ScreenBuffer
 from termflow.live.buffer import REVERSE, WIDE_TAIL
+
+from pydantic_ai_pax.ui.prompt.code_pan import CodeRow
 
 Cell: TypeAlias = tuple[int, int]
 """A zero-based `(row, column)` on screen."""
@@ -25,7 +27,10 @@ MOTION = 32
 """Added to the button while it moves held down."""
 WHEEL_UP = 64
 WHEEL_DOWN = 65
-_MODIFIERS = 4 | 8 | 16
+WHEEL_LEFT = 66
+WHEEL_RIGHT = 67
+_SHIFT = 4
+_MODIFIERS = _SHIFT | 8 | 16
 """Shift, Alt, and Ctrl add these to the button."""
 _REPORT = re.compile(r'\x1b\[<(\d{1,5});(\d{1,5});(\d{1,5})([mM])')
 """Bounded fields: a malformed report too long for `int` is not a report, rather than an error."""
@@ -49,6 +54,7 @@ class MouseReport:
     """The button, motion, and wheel code, without modifiers."""
     cell: Cell
     released: bool
+    shift: bool = False
 
 
 def mouse_report(data: str) -> MouseReport | None:
@@ -57,7 +63,12 @@ def mouse_report(data: str) -> MouseReport | None:
     if report is None:
         return None
     button, column, row, final = report.groups()
-    return MouseReport(button=int(button) & ~_MODIFIERS, cell=(int(row) - 1, int(column) - 1), released=final == 'm')
+    return MouseReport(
+        button=int(button) & ~_MODIFIERS,
+        cell=(int(row) - 1, int(column) - 1),
+        released=final == 'm',
+        shift=bool(int(button) & _SHIFT),
+    )
 
 
 @dataclass(kw_only=True)
@@ -131,16 +142,23 @@ class Selection:
         start, end = (index(cell) for cell in sorted((self.anchor, self.head)))
         span = range(_text_cell(frame, start), end + 1)
         if self.clicks > 1:
-            return widen(frame, span, rows=rows, joins=joins, within=in_word if self.clicks == 2 else lambda _: True)
+            return widen(frame, span, rows=rows, joins=joins, within=in_word if self.clicks == 2 else _anything)
         return span
 
     def highlight(
-        self, frame: ScreenBuffer, *, rows: int, joins: Sequence[bool], previous: ScreenBuffer | None
+        self,
+        frame: ScreenBuffer,
+        *,
+        rows: int,
+        joins: Sequence[bool],
+        previous: ScreenBuffer | None,
+        code: Mapping[int, CodeRow] | None = None,
     ) -> None:
         """Show the selected cells in reverse video, or drop the selection if output moved them.
 
         The selection holds screen cells, not transcript rows, so new output that scrolls the
         view, or a widget that redraws, must not leave it over text the user never selected.
+        `code` holds the frame's panned code rows; a scrollbar among them is no text, so it stays plain.
         """
         span = self.span(frame, rows=rows, joins=joins)
         if previous is not None and (
@@ -148,16 +166,27 @@ class Selection:
         ):
             self.clear()
             return
+        bars = {row for row, painted in (code or {}).items() if painted.line is None}
         for index in span:
+            if index // frame.width in bars:
+                continue
             # Set, not toggled: a cell that is already reverse video, such as the cursor, still looks selected.
             frame.attrs[index] |= REVERSE
 
-    def text(self, frame: ScreenBuffer, *, rows: int, joins: Sequence[bool]) -> str:
+    def text(
+        self, frame: ScreenBuffer, *, rows: int, joins: Sequence[bool], code: Mapping[int, CodeRow] | None = None
+    ) -> str:
         """The selected characters, without trailing blanks or blank rows after them.
 
-        Each row ends its line unless the next one wraps on from it, as `joins` says.
+        Each row ends its line unless the next one wraps on from it, as `joins` says. `code` holds the
+        frame's panned code rows; see `cells_text`.
         """
-        return cells_text(frame, self.span(frame, rows=rows, joins=joins), joins=joins)
+        span = self.span(frame, rows=rows, joins=joins)
+        return cells_text(frame, span, joins=joins, code=code, whole=self.whole(span))
+
+    def whole(self, span: range) -> range:
+        """The cells of `span` that select all the text hidden past them: none after a double-click, which selects a word."""
+        return range(0) if self.clicks == 2 else span
 
 
 def widen(
@@ -168,19 +197,43 @@ def widen(
     return range(start, _reach(frame, span.stop - 1, 1, rows=rows, joins=joins, within=within) + 1)
 
 
-def cells_text(frame: ScreenBuffer, span: range, *, joins: Sequence[bool]) -> str:
-    """The characters at `span`, one line per row unless the next row wraps on from it, as `joins` says."""
+def cells_text(
+    frame: ScreenBuffer,
+    span: range,
+    *,
+    joins: Sequence[bool],
+    code: Mapping[int, CodeRow] | None = None,
+    whole: range = range(0),
+) -> str:
+    """The characters at `span`, one line per row unless the next row wraps on from it, as `joins` says.
+
+    `code` holds the frame's panned code rows. Their scrollbars are left out, and an edge cell of theirs also
+    stands for the code hidden past it: all of it for a cell in `whole`, else the rest of the word it cuts.
+    """
     width = frame.width
     last = (span.stop - 1) // width
     text = line = ''
     for row in range(span.start // width, last + 1):
-        cells = ''.join(frame.chars[max(span.start, row * width) : min(span.stop, (row + 1) * width)])
+        first, end = max(span.start, row * width), min(span.stop, (row + 1) * width)
+        if (painted := (code or {}).get(row)) is not None:
+            text += _code_text(painted, range(first, end), width=width, whole=whole)
+            continue
+        cells = ''.join(frame.chars[first:end])
         if row < last and _joined(joins, row + 1):
             line += cells[:-1] if _padding(frame, (row + 1) * width - 1, joins) else cells
         else:
             text += (line + cells).rstrip() + '\n'
             line = ''
     return text.rstrip('\n')
+
+
+def _code_text(row: CodeRow, cells: range, *, width: int, whole: range) -> str:
+    """The line of code that `cells`, all on one panned `row`, stand for; nothing for a scrollbar."""
+    if row.line is None:
+        return ''
+    before, after = (_anything if edge in whole else in_word for edge in (cells.start, cells.stop - 1))
+    left = cells.start - cells.start % width
+    return row.text(range(cells.start - left, cells.stop - left), before=before, after=after).rstrip() + '\n'
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -294,6 +347,10 @@ def _joined(joins: Sequence[bool], index: int) -> bool:
 def in_word(char: str) -> bool:
     """Whether a cell belongs to a double-click's word; a double-width character's tail cell does."""
     return not char.isspace() and char not in WORD_BOUNDARIES
+
+
+def _anything(char: str) -> bool:
+    return True
 
 
 def flow_rows(rows: Sequence[str], continued: Sequence[bool]) -> str:
