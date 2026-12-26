@@ -403,15 +403,15 @@ def set_default_judge_model(model: models.Model | models.KnownModelName | str) -
 
 
 def _is_byte_buffer(value: object) -> bool:
-    """Whether `value` is binary data as single bytes. A `memoryview` of wider items holds elements, not bytes."""
-    return isinstance(value, (bytes, bytearray)) or (isinstance(value, memoryview) and value.itemsize == 1)
+    """Whether `value` is binary data as bytes. A `memoryview` of any other format holds elements, not bytes."""
+    return isinstance(value, (bytes, bytearray)) or (isinstance(value, memoryview) and value.format in ('B', 'c'))
 
 
 def _stringify(value: Any) -> str:
     if isinstance(value, str):
         return value
     if _is_byte_buffer(value) and isinstance(value, memoryview):
-        # `to_json` raises on a `memoryview`, and its `repr` is only an address.
+        # A `memoryview` that holds bytes: `to_json` raises on it, and its `repr` is only an address.
         value = value.tobytes()
     try:
         # If the value can be serialized to JSON, use that.
@@ -435,7 +435,7 @@ _NUMBERED_SECTION_NAME = re.compile(rf'(?:{_SECTION_NAMES})_([0-9]+)', re.IGNORE
 
 def _section_items(content: Any) -> list[str | UserContent]:
     """The content of a section as a list of strings or UserContent, handling different content types."""
-    # A byte buffer is a `Sequence` of ints, so it's one item rather than one per byte.
+    # A byte buffer is a `Sequence`, so it would otherwise become one item per byte.
     if _is_byte_buffer(content):
         return [_stringify(content)]
     items: Sequence[str | UserContent] = (  # pyright: ignore[reportUnknownVariableType]

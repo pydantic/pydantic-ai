@@ -2,6 +2,7 @@ from __future__ import annotations as _annotations
 
 import re
 from array import array
+from collections.abc import Callable
 from typing import Any, Literal
 
 import pytest
@@ -809,9 +810,16 @@ async def test_section_tags_are_numbered_when_the_frame_of_a_text_file_contains_
     assert prompts == [['<Output_1>', file, '</Output_1>', '<Rubric_1>', 'R', '</Rubric_1>']]
 
 
-@pytest.mark.parametrize('buffer_type', [bytes, bytearray, memoryview])
+def _char_view(data: bytes) -> memoryview[bytes]:
+    return memoryview(data).cast('c')
+
+
+@pytest.mark.parametrize(
+    'buffer_type',
+    [bytes, bytearray, memoryview, pytest.param(_char_view, id='memoryview-c')],
+)
 async def test_a_binary_buffer_reaches_the_judge_as_one_item(
-    buffer_type: type[bytes] | type[bytearray] | type[memoryview],
+    buffer_type: Callable[[bytes], bytes | bytearray | memoryview],
 ) -> None:
     """A buffer is a `Sequence` of ints, so iterating it would give the judge one number per byte.
 
@@ -854,19 +862,28 @@ async def test_an_undecodable_buffer_reaches_the_judge_as_its_repr(
     assert prompts == [f'<Output>\n{expected}\n</Output>\n<Rubric>\nR\n</Rubric>']
 
 
-async def test_a_memoryview_of_wider_items_reaches_the_judge_as_its_elements() -> None:
-    """Its bytes would not show the numbers it holds, so only a view of single bytes is one item.
+@pytest.mark.parametrize(
+    'view,elements',
+    [
+        pytest.param(memoryview(array('i', [1, 2])), '1\n2', id='int'),
+        pytest.param(memoryview(array('b', [-1, 2])), '-1\n2', id='signed-char'),
+        pytest.param(memoryview(bytes([1, 0])).cast('?'), 'true\nfalse', id='bool'),
+    ],
+)
+async def test_a_memoryview_of_other_formats_reaches_the_judge_as_its_elements(
+    view: memoryview[int] | memoryview[bool], elements: str
+) -> None:
+    """Its bytes would not show the values it holds, so only a `'B'` or `'c'` view is one item.
 
     Not a VCR test: cassette matchers don't fail on how the prompt renders its content.
     """
-    view = memoryview(array('i', [1, 2]))
     model, prompts = _prompt_capture()
     await judge_output(view, 'R', model=model)
-    # Nested in a list, a wider view is not converted to bytes, so it still renders as its `repr`, an address.
+    # Nested in a list, such a view is not converted to bytes, so it still renders as its `repr`, an address.
     await judge_output([view], 'R', model=model)
 
     assert prompts == [
-        '<Output>\n1\n2\n</Output>\n<Rubric>\nR\n</Rubric>',
+        f'<Output>\n{elements}\n</Output>\n<Rubric>\nR\n</Rubric>',
         f'<Output>\n{view!r}\n</Output>\n<Rubric>\nR\n</Rubric>',
     ]
 
