@@ -251,7 +251,10 @@ async def test_closing_the_terminal_during_a_turn_saves_the_reply_and_the_finish
         try:
             with anyio.fail_after(READINESS_WAIT_TIMEOUT):
                 await shows('ready')
-                os.write(leader, b'!until [ -e release ]; do sleep 0.01; done; echo line-$((1+1))\r')
+                os.write(leader, b'!until [ -e release ]; do sleep 0.01; done; echo line-$((1+1))')
+                # Pax draws `ready` just before it takes the terminal, which until then turns Enter into a newline.
+                await shows('shell mode')
+                os.write(leader, b'\r')
                 await shows('Ctrl+B')
                 os.write(leader, b'\x02')
                 await shows('to background')
