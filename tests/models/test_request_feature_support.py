@@ -85,17 +85,12 @@ def _replayed_answer(*, with_thinking: bool) -> Callable[[Model], list[ModelMess
     def history(model: Model) -> list[ModelMessage]:
         parts: list[TextPart | ThinkingPart] = [TextPart('Probe answer.')]
         if with_thinking:
-            # OpenRouter replays only a part carrying the reasoning detail type its own responses record.
-            details = (
-                {'type': 'reasoning.text', 'format': 'unknown', 'index': 0} if model.system == 'openrouter' else None
-            )
             parts.insert(
                 0,
                 ThinkingPart(
                     'Probe thought.',
                     signature='cHJvYmUtc2lnbmF0dXJl',
                     provider_name=model.system,
-                    provider_details=details,
                 ),
             )
         return [
