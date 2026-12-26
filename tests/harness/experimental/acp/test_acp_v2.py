@@ -14,6 +14,7 @@ import logging
 import socket
 from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass, replace
+from typing import Literal
 
 import anyio
 import pytest
@@ -317,6 +318,61 @@ class TestV2LifecycleAndStreaming:
         chunks = [u for u in relevant if isinstance(u, v2_schema.UserMessageChunk)]
         assert [chunk.message_id for chunk in chunks] == [first.message_id, second.message_id]
         assert [chunk.content for chunk in chunks] == [_v2_text('one'), _v2_text('two')]
+
+    @pytest.mark.parametrize('end', ['cancel_session', 'close_session'])
+    async def test_prompt_cancelled_before_its_turn_is_still_echoed(
+        self, end: Literal['cancel_session', 'close_session']
+    ) -> None:
+        running = asyncio.Event()
+
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            running.set()
+            await asyncio.Event().wait()
+            yield 'unreachable'  # pragma: no cover
+
+        adapter = PydanticAIACPv2Agent(
+            Agent(FunctionModel(stream_function=stream)), session_store=InMemorySessionStore()
+        )
+        client = V2WireClient()
+        sid = await _start_v2(adapter, client)
+        first = await adapter.prompt(session_id=sid, prompt=[_v2_text('one')])
+        await running.wait()
+        queued = await adapter.prompt(session_id=sid, prompt=[_v2_text('two')])
+        # The last prompt's task has not taken its first step when it is cancelled.
+        unstarted = await adapter.prompt(session_id=sid, prompt=[_v2_text('three')])
+        if end == 'cancel_session':
+            await adapter.cancel_session(sid)
+        else:
+            await adapter.close_session(sid)
+        await client.wait_for_idle()
+
+        chunks = [u for u in client.updates if isinstance(u, v2_schema.UserMessageChunk)]
+        assert [(chunk.message_id, chunk.content) for chunk in chunks] == [
+            (first.message_id, _v2_text('one')),
+            (queued.message_id, _v2_text('two')),
+            (unstarted.message_id, _v2_text('three')),
+        ]
+
+    async def test_prompt_cancelled_while_reporting_running_is_still_echoed(self) -> None:
+        sending, cancelled = asyncio.Event(), asyncio.Event()
+
+        class SlowRunningClient(V2WireClient):
+            async def session_update(self, session_id: str, update: v2_schema.SessionUpdate, **kwargs: object) -> None:
+                await super().session_update(session_id, update, **kwargs)
+                if isinstance(update, v2_schema.RunningSessionStateUpdate):
+                    sending.set()
+                    await cancelled.wait()
+
+        adapter = PydanticAIACPv2Agent(Agent(TestModel()))
+        client = SlowRunningClient()
+        sid = await _start_v2(adapter, client)
+        receipt = await adapter.prompt(session_id=sid, prompt=[_v2_text('one')])
+        await sending.wait()
+        await adapter.cancel_session(sid)
+        await client.wait_for_idle()
+
+        chunks = [u for u in client.updates if isinstance(u, v2_schema.UserMessageChunk)]
+        assert [chunk.message_id for chunk in chunks] == [receipt.message_id]
 
     async def test_resume_replay_emits_one_user_message_chunk_per_prompt(self) -> None:
         adapter = PydanticAIACPv2Agent(Agent(TestModel(custom_output_text='ok')), session_store=InMemorySessionStore())

@@ -584,6 +584,7 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
         if idempotency_key is not None:
             state.idempotency_keys[idempotency_key] = message_id
 
+        state.unechoed_prompts[message_id] = prompt
         task = asyncio.create_task(
             self._execute_prompt(state, message_id, prompt, user_content),
             name=f'acp-v2-turn-{state.session_id}-{message_id}',
@@ -613,6 +614,7 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
             return
         for task in list(state.queued_turns):
             task.cancel()
+        await self._echo_dropped_prompts(state)
 
     async def close_session(self, session_id: str, **kwargs: object) -> v2_schema.CloseSessionResponse:
         """Cancel any in-flight or queued turns and discard all state for the session."""
@@ -680,6 +682,34 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
         for task in tasks:
             with contextlib.suppress(asyncio.CancelledError):
                 task.exception()
+        await self._echo_dropped_prompts(state)
+
+    async def _echo_dropped_prompts(self, state: V2SessionState[AgentDepsT]) -> None:
+        """Echo the prompts whose cancelled turns never did: their receipts already reported them as inserted."""
+        with anyio.CancelScope(shield=True), contextlib.suppress(Exception):
+            # The list is taken before the first await, so a prompt accepted meanwhile is left to its own turn.
+            for message_id in list(state.unechoed_prompts):
+                await self._echo_prompt(state, message_id)
+
+    async def _echo_prompt(self, state: V2SessionState[AgentDepsT], message_id: str) -> None:
+        """Echo a prompt live, once, in updates that each fit a client's read buffer."""
+        assert self._conn is not None
+        for block in state.unechoed_prompts.pop(message_id, []):
+            wire_size = len(json.dumps(block.model_dump(mode='json', by_alias=True, exclude_none=True)))
+            if wire_size <= MAX_TEXT_UPDATE_BYTES:
+                chunk = v2_schema.UserMessageChunk(message_id=message_id, content=block)
+                await self._conn.session_update(session_id=state.session_id, update=chunk)
+            elif isinstance(block, v2_schema.TextContentBlock):
+                for text in chunk_text(block.text):
+                    part = v2_schema.UserMessageChunk(
+                        message_id=message_id, content=block.model_copy(update={'text': text})
+                    )
+                    await self._conn.session_update(session_id=state.session_id, update=part)
+            else:
+                # Other blocks can't be split. An update without `content` still reports the message id, and
+                # leaves the content the client holds unchanged.
+                update = v2_schema.UserMessageUpdate(message_id=message_id)
+                await self._conn.session_update(session_id=state.session_id, update=update)
 
     async def _send_cancelled_idle(self, session_id: str, *, usage: RunUsage | None = None) -> None:
         assert self._conn is not None
@@ -751,6 +781,7 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
             approval_names=approval_names,
             known_non_approval_names=known_non_approval_names,
         )
+        turn.updates.extend(v2_schema.UserMessageChunk(message_id=user_message_id, content=block) for block in prompt)
         state.active_turn_updates = turn.updates
 
         captured: list[ModelMessage] = []
@@ -758,7 +789,7 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
             running = v2_schema.RunningSessionStateUpdate()
             state.current_state = running
             await conn.session_update(session_id=state.session_id, update=running)
-            await self._echo_prompt(turn, user_message_id, prompt)
+            await self._echo_prompt(state, user_message_id)
             while True:
                 with capture_run_messages() as captured:
                     async with self._agent.run_stream_events(
@@ -879,26 +910,6 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
             await self._emit_text(turn, delta.content_delta, thought=False)
         elif isinstance(delta, ThinkingPartDelta) and delta.content_delta:
             await self._emit_text(turn, delta.content_delta, thought=True)
-
-    async def _echo_prompt(self, turn: _V2TurnState, message_id: str, prompt: list[V2PromptContentBlock]) -> None:
-        """Record each prompt block for replay, and echo it live in updates that fit a client's read buffer."""
-        for block in prompt:
-            chunk = v2_schema.UserMessageChunk(message_id=message_id, content=block)
-            turn.updates.append(chunk)
-            wire_size = len(json.dumps(block.model_dump(mode='json', by_alias=True, exclude_none=True)))
-            if wire_size <= MAX_TEXT_UPDATE_BYTES:
-                await turn.conn.session_update(session_id=turn.session_id, update=chunk)
-            elif isinstance(block, v2_schema.TextContentBlock):
-                for text in chunk_text(block.text):
-                    part = v2_schema.UserMessageChunk(
-                        message_id=message_id, content=block.model_copy(update={'text': text})
-                    )
-                    await turn.conn.session_update(session_id=turn.session_id, update=part)
-            else:
-                # Other blocks can't be split. An update without `content` still reports the message id, and
-                # leaves the content the client holds unchanged.
-                update = v2_schema.UserMessageUpdate(message_id=message_id)
-                await turn.conn.session_update(session_id=turn.session_id, update=update)
 
     async def _send_update(self, turn: _V2TurnState, update: v2_schema.SessionUpdate) -> None:
         turn.updates.append(update)
