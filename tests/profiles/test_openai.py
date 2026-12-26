@@ -455,7 +455,10 @@ def test_delegates_unprompted(model_name: str, delegates: bool):
     ],
 )
 def test_image_output_only_for_gpt_4_1_among_4_1_names(model_name: str, supports_image_output: bool):
-    """`4.1` in a model name only means image output when the model is GPT-4.1."""
+    """`4.1` in a model name only means image output when the model is GPT-4.1.
+
+    Not a VCR test: the claim is the resolved flag per model id, which no single recorded request exposes.
+    """
     assert openai_model_profile(model_name).get('supports_image_output', False) is supports_image_output
 
 
