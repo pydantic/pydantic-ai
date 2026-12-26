@@ -25,7 +25,7 @@ Keep a candidate only when all of these hold:
 
 - It is an open issue with no open PR, or the author's own open PR with no approving review and no merge-queue entry.
 - Nobody but the author is assigned to it.
-- No other owner holds an active claim on it, and the open-PR search in [`initialize-worktree`](../initialize-worktree/SKILL.md) → "Step 2 — Study" shows no other owner.
+- No other owner holds an active claim on it, and no comment or linked PR shows that someone else is working on it.
 - It has no `flake` label, is not a dependency bump, and has no `compatibility impact` label.
 - It is related to the PR.
 
