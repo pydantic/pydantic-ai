@@ -205,7 +205,7 @@ class _Line:
 
     def drop_rows(self) -> None:
         self._rows: tuple[tuple[int, str], tuple[str, ...]] = ((0, ''), ())
-        self._whole: tuple[str, CodeText] | None = None
+        self._unwrapped: tuple[str, CodeText] | None = None
 
     release = drop_rows
 
@@ -224,11 +224,11 @@ class _Line:
             self._rows = (key, tuple(row for piece in pieces for row in wrap(piece, width=width)))
         return self._rows[1]
 
-    def whole(self) -> CodeText:
+    def unwrapped(self) -> CodeText:
         """The unwrapped line in the current theme, for a code block that pans."""
-        if self._whole is None or self._whole[0] != theme.name():
-            self._whole = (theme.name(), CodeText(_clean(self._themed())))
-        return self._whole[1]
+        if self._unwrapped is None or self._unwrapped[0] != theme.name():
+            self._unwrapped = (theme.name(), CodeText(_clean(self._themed())))
+        return self._unwrapped[1]
 
     def continued(self, *, width: int) -> tuple[bool, ...]:
         """Per row at `width`, whether it wraps on from the row above rather than starting the line."""
@@ -564,7 +564,7 @@ class MarkdownBlock(io.StringIO):
         """The code block `lines` as one that pans, or `None` when it fits or `width` leaves its scrollbar no room."""
         if width < MIN_WIDTH:
             return None
-        whole = tuple(line.whole() for line in lines)
+        whole = tuple(line.unwrapped() for line in lines)
         cells = max(line.cells for line in whole)
         if cells <= width:
             return None

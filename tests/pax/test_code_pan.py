@@ -20,7 +20,7 @@ from tests.pax.test_prompt_surface import ROWS, Screen, clicks, drag, highlighte
 
 LONG = 'alpha bravo charlie delta echo foxtrot golf hotel'
 """49 cells, so a 20-cell panel leaves 29 to pan."""
-CODE = f'```\n{LONG}\nshort\n```'
+FENCED = f'```\n{LONG}\nshort\n```'
 WHEEL_LEFT, WHEEL_RIGHT, SHIFT_WHEEL_UP, SHIFT_WHEEL_DOWN = 66, 67, 68, 69
 
 
@@ -57,7 +57,7 @@ def wheel(button: int, *, row: int, column: int = 5) -> str:
 
 
 def test_a_long_line_is_clipped_over_a_scrollbar_and_the_wheel_pans_it() -> None:
-    screen = screen_with(CODE)
+    screen = screen_with(FENCED)
     assert screen.lines()[:5] == [
         'text ' + '─' * 15,
         'alpha bravo charlie…',
@@ -86,7 +86,7 @@ def test_only_overflowing_code_pans() -> None:
 
 
 def test_the_vertical_wheel_over_long_code_scrolls_the_transcript() -> None:
-    screen = screen_with('\n\n'.join('abcdefgh') + f'\n\n{CODE}', height=12)
+    screen = screen_with('\n\n'.join('abcdefgh') + f'\n\n{FENCED}', height=12)
     row = next(index for index, line in enumerate(screen.lines(), 1) if '→' in line)
     before = screen.lines()
     send(screen, wheel(64, row=row))
@@ -94,7 +94,7 @@ def test_the_vertical_wheel_over_long_code_scrolls_the_transcript() -> None:
 
 
 def test_the_arrows_step_and_the_thumb_drags_without_selecting() -> None:
-    screen = screen_with(CODE)
+    screen = screen_with(FENCED)
     send(screen, press(20, 4), release(20, 4))
     assert screen.lines()[1] == '…' + LONG[ARROW_COLUMNS + 1 :][:18] + '…'
     send(screen, press(1, 4), release(1, 4))
@@ -112,7 +112,7 @@ def test_the_arrows_step_and_the_thumb_drags_without_selecting() -> None:
 
 
 def test_a_click_on_the_track_jumps_there_and_holds_the_thumb() -> None:
-    screen = screen_with(CODE)
+    screen = screen_with(FENCED)
     send(screen, press(13, 4))
     assert screen.lines()[3] == '← ───────━━━━━━─── →', 'centred on the pointer'
     send(screen, drag(12, 4))
@@ -125,7 +125,7 @@ def test_a_click_on_the_track_jumps_there_and_holds_the_thumb() -> None:
 
 
 def test_panning_drops_the_selection() -> None:
-    screen = screen_with(CODE)
+    screen = screen_with(FENCED)
     send(screen, press(1, 2), drag(5, 2), release(5, 2))
     assert highlighted(screen.surface) == ['alpha']
     send(screen, wheel(WHEEL_RIGHT, row=2))
@@ -149,7 +149,7 @@ def test_copies_hold_the_whole_line_and_no_chrome() -> None:
 
 
 def test_a_double_click_copies_the_rest_of_a_word_the_edge_cuts() -> None:
-    screen = screen_with(CODE)
+    screen = screen_with(FENCED)
     send(screen, wheel(WHEEL_RIGHT, row=2), wheel(WHEEL_RIGHT, row=2))
     assert screen.lines()[1] == '…vo charlie delta e…'
     assert clicks(screen, 2, 2, 2) == 'bravo'
@@ -160,7 +160,7 @@ def test_a_double_click_copies_the_rest_of_a_word_the_edge_cuts() -> None:
 
 
 def test_each_block_keeps_its_own_offset_across_resizes() -> None:
-    screen = screen_with(f'{CODE}\n\n{CODE}', height=20)
+    screen = screen_with(f'{FENCED}\n\n{FENCED}', height=20)
     send(screen, *[wheel(WHEEL_RIGHT, row=9)] * 20)
     assert screen.lines()[1] == 'alpha bravo charlie…'
     assert screen.lines()[7].endswith('golf hotel')
@@ -186,7 +186,7 @@ def test_a_panel_too_narrow_for_a_scrollbar_wraps() -> None:
 def test_inline_code_wraps_until_the_panel_fills_the_terminal() -> None:
     screen = Screen(width=20, height=16, inline=True)
     screen.surface.paint(ROWS)
-    show(screen.surface, CODE)
+    show(screen.surface, FENCED)
     screen.surface.refresh()
     assert not screen.terminal.alternate
     assert screen.lines()[1:5] == ['alpha bravo charlie', 'delta echo foxtrot', 'golf hotel', 'short']
@@ -198,7 +198,7 @@ def test_inline_code_wraps_until_the_panel_fills_the_terminal() -> None:
 
 
 def test_the_scrollback_gets_whole_lines() -> None:
-    screen = screen_with(CODE, width=60)
+    screen = screen_with(FENCED, width=60)
     screen.terminal.resize(width=20, height=16)
     screen.surface.resize_notice()
     screen.surface.paint(ROWS)
@@ -223,7 +223,7 @@ async def test_a_streaming_block_pans_as_it_grows_and_keeps_its_offset_once_lexe
     assert screen.lines()[1:3] == ['alpha bravo charlie…', '← ━━━━━━────────── →']
     send(screen, wheel(WHEEL_RIGHT, row=2))
     await renderer.on_stream_event(PartDeltaEvent(index=0, delta=TextPartDelta('short\n```\n')))
-    await renderer.on_stream_event(PartEndEvent(index=0, part=TextPart(CODE)))
+    await renderer.on_stream_event(PartEndEvent(index=0, part=TextPart(FENCED)))
     screen.surface.refresh()
     assert screen.lines()[1:4] == ['… bravo charlie del…', '…', '← ─━━━━━━───────── →']
 
@@ -255,7 +255,7 @@ def test_a_url_the_edge_cuts_does_not_open() -> None:
 
 
 def test_a_reload_keeps_the_offsets() -> None:
-    screen = screen_with(CODE)
+    screen = screen_with(FENCED)
     send(screen, wheel(WHEEL_RIGHT, row=2))
     TranscriptBuffer.rebind(screen.surface.transcript)
     screen.surface.resize_notice()
@@ -268,7 +268,7 @@ def test_a_theme_change_repaints_the_scrollbar_and_ellipsis() -> None:
     screen = Screen(width=20, height=16)
     with theme.use(lambda: names[0], output=screen.terminal):
         screen.surface.paint(ROWS)
-        show(screen.surface, CODE)
+        show(screen.surface, FENCED)
         screen.surface.refresh()
         for name in ('tokyo_night', 'solarized_light'):
             names[0] = name

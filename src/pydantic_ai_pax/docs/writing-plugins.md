@@ -762,7 +762,7 @@ screen. Only changed cells paint. PageUp/PageDown and mouse-wheel input scroll
 output without changing the draft. New output does not move a scrolled view.
 A mouse drag selects painted cells, a double-click a word, and a triple-click a line, and
 releasing the button copies them to the clipboard, with no line break where the panel wrapped a line.
-An answer's code block wider than the panel pans sideways under a scrollbar, which copies and selections leave out.
+An answer's code block wider than the panel pans sideways under a scrollbar; copies and selections leave the scrollbar out.
 On exit, the retained transcript prints into native terminal scrollback.
 Resize, theme changes, and returning from a menu repaint from the transcript.
 Assistant Markdown renders again at the new width and theme once its part
