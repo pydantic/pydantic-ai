@@ -255,6 +255,48 @@ async def test_span_node_find_descendants(span_tree: SpanTree):
     assert not root_node.matches({'max_descendant_count': 0})
 
 
+async def test_span_node_descendants_order(span_tree: SpanTree):
+    """Descendants are walked depth-first, visiting siblings in start order."""
+    root_node = span_tree.roots[0]
+
+    assert [node.name for node in root_node.descendants] == snapshot(
+        ['child1', 'grandchild1', 'grandchild2', 'child2', 'grandchild3']
+    )
+
+
+async def test_span_node_first_descendant_repeated_name():
+    """With a repeated span name, the earlier span in depth-first order is returned first."""
+    tree = SpanTree()
+    tree.add_spans(
+        [
+            SpanNode(
+                name=name,
+                trace_id=1,
+                span_id=span_id,
+                parent_span_id=parent_span_id,
+                start_timestamp=datetime.fromtimestamp(span_id, tz=UTC),
+                end_timestamp=datetime.fromtimestamp(span_id + 1, tz=UTC),
+                attributes={},
+            )
+            for name, span_id, parent_span_id in [('root', 1, None), ('tool_call', 2, 1), ('tool_call', 3, 1)]
+        ]
+    )
+    root_node = tree.roots[0]
+    query = SpanQuery(name_equals='tool_call')
+
+    first = root_node.first_descendant(query)
+    assert first is not None
+    assert first.span_id == 2
+    assert [node.span_id for node in root_node.find_descendants(query)] == snapshot([2, 3])
+
+
+async def test_span_node_descendants_order_with_pruning(span_tree: SpanTree):
+    root_node = span_tree.roots[0]
+    descendants = root_node.find_descendants(lambda _: True, stop_recursing_when={'name_equals': 'child1'})
+
+    assert [node.name for node in descendants] == snapshot(['child1', 'child2', 'grandchild3'])
+
+
 async def test_span_node_matches(span_tree: SpanTree):
     """Test the matches method of SpanNode."""
     root_node = span_tree.roots[0]
