@@ -22,7 +22,7 @@ pytest.importorskip('fastmcp')
 
 from fastmcp import FastMCP
 from inline_snapshot import snapshot
-from pgtask import Task, get_current_task
+from pgtask import JSONValue, Task, get_current_task
 
 from pydantic_ai import Agent, Tool, ToolReturn
 from pydantic_ai.capabilities import AbstractCapability, Capability, RetryOnModelErrors, durable_operation
@@ -1648,24 +1648,45 @@ class TestRetryOnModelErrors:
 
         assert (state, outputs, calls) == ('succeeded', ['answer 1'], [1])
 
-    async def test_a_saved_error_that_cannot_be_rebuilt_fails_the_run(self, pgtask_db: PGTaskDatabase) -> None:
+    @pytest.mark.parametrize(
+        'record',
+        [
+            pytest.param({}, id='unknown-record'),
+            pytest.param(
+                {
+                    'error': {'type': 'ModelAPIError', 'model_name': 'm', 'message': 'unavailable'},
+                    'streamed': {'kind': 'response', 'parts': [{'part_kind': 'unknown', 'content': 'secret output'}]},
+                },
+                id='invalid-streamed-response',
+            ),
+        ],
+    )
+    async def test_a_saved_error_that_cannot_be_rebuilt_fails_the_run(
+        self, pgtask_db: PGTaskDatabase, record: JSONValue
+    ) -> None:
         calls: list[int] = []
-        errors: list[str] = []
+        errors: list[UserError] = []
         agent = Agent(_unavailable(calls, failures=0), name='gone', capabilities=[PGTaskDurability()])
 
         async def body() -> None:
             try:
                 await agent.run('hi')
             except UserError as error:
-                errors.append(str(error))
+                errors.append(error)
                 raise
 
         _, state = await run_until_finished(
-            pgtask_db, body, seed={('gone__model.request', 0): {'__pydantic_ai_harness_model_error__': {}}}
+            pgtask_db, body, seed={('gone__model.request', 0): {'__pydantic_ai_harness_model_error__': record}}
         )
 
         assert (state, calls) == ('failed', [])
-        assert errors == ['A journaled model error could not be rebuilt by this worker.']
+        assert [(str(error), error.__context__) for error in errors] == [
+            (
+                "The model error saved by step 'gone__model.request' can't be rebuilt by this worker, likely because "
+                'another version of Pydantic AI saved it. Deploy the same version to all workers.',
+                None,
+            )
+        ]
 
 
 class TestExecutionAttempt:

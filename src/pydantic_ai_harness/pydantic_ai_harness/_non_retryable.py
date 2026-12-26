@@ -27,6 +27,8 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import TypeGuard
 
+from pydantic import ValidationError
+
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.durable_exec import NON_RETRYABLE_ERRORS
 from pydantic_ai.durable_exec._toolset import FAILED_UNIT_SIDE_EFFECTS_KEY
@@ -185,14 +187,22 @@ async def step_recording_non_retryable(
     if raised:
         raise raised[0]
     raise_recorded_failure(result)
-    _raise_recorded_model_error(result)
+    _raise_recorded_model_error(name, result)
     return result
 
 
-def _raise_recorded_model_error(value: object) -> None:
-    """Raise the model error a journaled step result recorded, if it recorded one."""
+def _raise_recorded_model_error(name: str, value: object) -> None:
+    """Raise the model error the journaled result of the step `name` recorded, if it recorded one."""
     if not (is_str_dict(value) and _MODEL_ERROR_KEY in value):
         return
-    if (error := rebuild_model_error(value[_MODEL_ERROR_KEY])) is None:
-        raise UserError('A journaled model error could not be rebuilt by this worker.')
+    try:
+        error = rebuild_model_error(value[_MODEL_ERROR_KEY])
+    except ValidationError:
+        # Its text holds the input, which is model output: it must not become the error's text or context.
+        error = None
+    if error is None:
+        raise UserError(
+            f"The model error saved by step {name!r} can't be rebuilt by this worker, likely because another version of "
+            'Pydantic AI saved it. Deploy the same version to all workers.'
+        )
     raise error
