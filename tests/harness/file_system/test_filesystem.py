@@ -1412,6 +1412,14 @@ class TestEditFile:
         with pytest.raises(ModelRetry, match='found 2 times'):
             await toolset.edit_file('repeat.txt', 'foo', 'baz', workspace=ws)
 
+    async def test_edit_overlapping_ambiguous_match(
+        self, toolset: FileSystemToolset[None], fs_root: Path, ws: LocalWorkspaceBackend
+    ) -> None:
+        (fs_root / 'overlap.txt').write_text('aaa\n')
+        with pytest.raises(ModelRetry, match='found 2 times'):
+            await toolset.edit_file('overlap.txt', 'aa', 'b', workspace=ws)
+        assert (fs_root / 'overlap.txt').read_text() == 'aaa\n'
+
     async def test_edit_missing_file(self, toolset: FileSystemToolset[None], ws: LocalWorkspaceBackend) -> None:
         with pytest.raises(ModelRetry, match='File not found'):
             await toolset.edit_file('ghost.txt', 'x', 'y', workspace=ws)
