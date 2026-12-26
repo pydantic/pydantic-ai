@@ -158,12 +158,17 @@ class ConversationRecord:
 
 
 class ConversationConflict(UserError):
-    """Raised when a conversation changed in the store since it was read, so writing it would lose those changes.
+    """Raised when a conversation can't be written without overwriting another one.
 
     It's an expected outcome when more than one writer changes the same conversation. Load it again
     and decide what to do: after a save, run the turn again only if repeating its tool calls is safe;
     after an [`update`][pydantic_ai.conversation_store.ConversationStore.update] whose
-    `expected_title` no longer matched, don't retry. It subclasses
+    `expected_title` no longer matched, don't retry.
+
+    A `conversation_id` is unique across the whole store, not per `scope=`, so a save also raises this
+    when the ID already belongs to another conversation, including one saved with another scope.
+    Loading again doesn't help there: save the new conversation under an ID the store doesn't have, or
+    keep using the conversation it loaded with the scope it was saved with. It subclasses
     [`UserError`][pydantic_ai.exceptions.UserError], so a broad `except UserError` catches it too.
     """
 
@@ -175,7 +180,8 @@ class ConversationConflict(UserError):
         super().__init__(
             message
             or f'Conversation {conversation_id!r} was saved or deleted since it was loaded, '
-            'or already exists in the store. Load it again before saving.'
+            'or its ID already belongs to another conversation, possibly in another scope. '
+            'Load it again if it was loaded from the store, or save it under a new ID.'
         )
 
 
@@ -335,8 +341,9 @@ class ConversationStore(ABC):
             messages, say with a billing row or a rating. Empty when there was nothing new.
 
         Raises:
-            ConversationConflict: If the conversation was saved or deleted since it was loaded, one
-                with its `conversation_id` already exists when it wasn't loaded from the store, or
+            ConversationConflict: If the conversation was saved or deleted since it was loaded, its
+                `conversation_id` already belongs to a conversation in the store, possibly one saved
+                with another `scope`, as IDs are unique across the store rather than per scope, or
                 it was saved with another `scope`.
         """
         result: AgentRunResult[Any] | None

@@ -2657,6 +2657,17 @@ async def test_a_scope_keeps_a_conversation_to_its_owner() -> None:
     assert await store.load(conversation_id) is None
 
 
+async def test_a_conversation_id_is_unique_across_scopes() -> None:
+    store = InMemoryConversationStore()
+    await store.save(Conversation(conversation_id='shared'), scope='alice')
+
+    # `scope=` filters what the store returns, it doesn't namespace IDs.
+    with pytest.raises(ConversationConflict):
+        await store.save(Conversation(conversation_id='shared'), scope='bob')
+    assert await store.load('shared', scope='bob') is None
+    assert await store.read_record('shared') is not None
+
+
 async def test_saving_a_result_lets_its_conversation_continue_and_save_again() -> None:
     store = InMemoryConversationStore()
     agent = Agent(TestModel())

@@ -81,11 +81,15 @@ asyncio.run(main())
 A save is checked against the conversation's [`revision`][pydantic_ai.conversation.Conversation.revision], which
 `load` sets and a run carries through to its result. When someone else saved the conversation in between, or a
 conversation with that ID already exists, `save` raises
-[`ConversationConflict`][pydantic_ai.conversation_store.ConversationConflict] instead of overwriting it. `save` advances
+[`ConversationConflict`][pydantic_ai.conversation_store.ConversationConflict] instead of overwriting it. Loading the
+conversation again only helps the first case: an ID is unique across the store, so a new conversation reusing a stored
+ID conflicts whatever scope it's saved with and needs an ID no conversation holds. `save` advances
 the revision of the conversation you pass it, so keep that conversation in a variable to save again or continue from.
 
 A conversation's `scope` is kept on its record only. Entries, messages and branches have none, and a message that
-conversations in two scopes hold is stored once. So `scope` filters what the store returns, and isolating tenants
+conversations in two scopes hold is stored once. `scope=` therefore filters what the store returns rather than naming
+the conversation: a saved conversation holds its ID across every scope, so saving a second conversation under that ID
+raises `ConversationConflict`, and isolating tenants
 stays with your application: row-level security on the entries or messages tables would make a second tenant's
 `load` fail.
 
