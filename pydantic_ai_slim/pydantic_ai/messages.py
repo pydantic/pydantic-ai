@@ -529,7 +529,7 @@ class VideoUrl(FileUrl):
 
         The choice of supported formats were based on the Bedrock Converse API. Other APIs don't require to use a format.
         """
-        if format := _video_format_lookup.get(self.media_type):
+        if format := _video_format_lookup.get(_without_parameters(self.media_type)):
             return format
         raise ValueError(f'Unknown media type: {self.media_type}')
 
@@ -578,7 +578,7 @@ class AudioUrl(FileUrl):
     @property
     def format(self) -> AudioFormat:
         """The file format of the audio file."""
-        if format := _audio_format_lookup.get(self.media_type):
+        if format := _audio_format_lookup.get(_without_parameters(self.media_type)):
             return format
         raise ValueError(f'Unknown media type: {self.media_type}')
 
@@ -626,7 +626,7 @@ class ImageUrl(FileUrl):
 
         The choice of supported formats were based on the Bedrock Converse API. Other APIs don't require to use a format.
         """
-        if format := _image_format_lookup.get(self.media_type):
+        if format := _image_format_lookup.get(_without_parameters(self.media_type)):
             return format
         raise ValueError(f'Unknown media type: {self.media_type}')
 
@@ -671,7 +671,7 @@ class DocumentUrl(FileUrl):
     @property
     def format(self) -> str:
         """The file format of the document, such as `'pdf'` or `'pptx'`: the extension its media type is known by."""
-        if format := _document_format(self.media_type):
+        if format := _document_format(_without_parameters(self.media_type)):
             return format
         raise ValueError(f'Unknown document media type: {self.media_type}')
 
@@ -997,14 +997,15 @@ class BinaryContent:
     @property
     def format(self) -> str:
         """The file format of the binary content."""
+        media_type = _without_parameters(self.media_type)
         if self.is_audio:
-            format = _audio_format_lookup.get(self.media_type)
+            format = _audio_format_lookup.get(media_type)
         elif self.is_image:
-            format = _image_format_lookup.get(self.media_type)
+            format = _image_format_lookup.get(media_type)
         elif self.is_video:
-            format = _video_format_lookup.get(self.media_type)
+            format = _video_format_lookup.get(media_type)
         else:
-            format = _document_format(self.media_type)
+            format = _document_format(media_type)
         if format is None:
             raise ValueError(f'Unknown media type: {self.media_type}')
         return format
@@ -1246,7 +1247,7 @@ class UploadedFile:
         Maps media types to format strings (e.g. `'image/png'` -> `'png'`). Covers image, video,
         audio, and document types. Currently used by Bedrock, which requires explicit format strings.
         """
-        media_type = self.media_type
+        media_type = _without_parameters(self.media_type)
         try:
             if media_type.startswith('image/'):
                 return _image_format_lookup[media_type]
@@ -1257,7 +1258,7 @@ class UploadedFile:
             else:
                 return _document_format_lookup[media_type]
         except KeyError as e:
-            raise ValueError(f'Unknown media type: {media_type}') from e
+            raise ValueError(f'Unknown media type: {self.media_type}') from e
 
     __repr__ = _utils.dataclasses_no_defaults_repr
 
@@ -1694,6 +1695,13 @@ _document_format_lookup: dict[str, DocumentFormat] = {
     'application/msword': 'doc',
     'application/vnd.ms-excel': 'xls',
 }
+
+
+def _without_parameters(media_type: str) -> str:
+    """`media_type` without parameters such as `;charset=utf-8`, for format lookups."""
+    base, separator, _ = media_type.partition(';')
+    # A value with no `;` is returned untouched, surrounding whitespace included.
+    return base.rstrip() if separator else media_type
 
 
 def _document_format(media_type: str) -> str | None:

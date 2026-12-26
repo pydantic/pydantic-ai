@@ -590,6 +590,41 @@ def test_binary_content_unknown_media_type():
         other.format
 
 
+@pytest.mark.parametrize(
+    'media_type,format',
+    [
+        ('image/png;charset=utf-8', 'png'),
+        ('image/png ; charset=utf-8', 'png'),
+        ('audio/mpeg;codecs=mp3', 'mp3'),
+        ('video/mp4;codecs=avc1', 'mp4'),
+        ('text/plain;charset=utf-8', 'txt'),
+        ('application/pdf;charset=binary', 'pdf'),
+        # Without parameters, the value is looked up as is.
+        ('application/pdf ', 'bin'),
+    ],
+)
+def test_binary_content_format_ignores_media_type_parameters(media_type: str, format: str):
+    """Unit test: `format` comes from the media type alone, and `media_type` keeps its parameters."""
+    binary_content = BinaryContent(data=b'Hello, world!', media_type=media_type)
+    assert binary_content.format == format
+    assert binary_content.media_type == media_type
+
+
+@pytest.mark.parametrize(
+    'file,format',
+    [
+        (ImageUrl('https://example.com/a', media_type='image/png;charset=utf-8'), 'png'),
+        (AudioUrl('https://example.com/a', media_type='audio/mpeg;codecs=mp3'), 'mp3'),
+        (VideoUrl('https://example.com/a', media_type='video/mp4;codecs=avc1'), 'mp4'),
+        (DocumentUrl('https://example.com/a', media_type='text/plain;charset=utf-8'), 'txt'),
+        (UploadedFile(file_id='f', provider_name='openai', media_type='application/pdf;charset=binary'), 'pdf'),
+    ],
+)
+def test_file_format_ignores_media_type_parameters(file: FileUrl | UploadedFile, format: str):
+    """Unit test: every file part derives `format` the same way from a media type with parameters."""
+    assert file.format == format
+
+
 def test_binary_content_text_like_is_not_a_document():
     """Text-like content outside the known document types is left to the model adapter, which inlines it as text."""
     json_content = BinaryContent(data=b'{}', media_type='application/json')
