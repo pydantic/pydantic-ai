@@ -55,7 +55,7 @@ Stage 2 lists, Stage 2 wins.
 
 ## Scope: fold, split or stop
 
-These rules bound what joins a PR after it opens and, under the bundle step in [pr-agent.md](pr-agent.md), before its first push. PR size is not the measure: a PR grows only along
+These rules bound what joins a PR after it opens and, under the bundle step in [bundle.md](../pushing-commits-to-the-repo/bundle.md), before its first push. PR size is not the measure: a PR grows only along
 its own root cause. A flake that fails the PR's CI follows step 2 of `pushing-commits-to-the-repo`
 → "After you push — the loop" instead.
 
@@ -101,11 +101,13 @@ its own root cause. A flake that fails the PR's CI follows step 2 of `pushing-co
   "`TestModel`", which overrides the value floor, the fold conditions and the stop rule above. Fold
   such a gap at Stage 1.
 
+### Before the first push: bundle related small items
+
 Add a candidate only when every condition below holds:
 
 - You can finish it before the first push.
 - For a runtime item, you can state the shared root cause in one sentence.
-- For a runtime item, it meets the value floor and the fold conditions in "Scope: fold, split or stop".
+- For a runtime item, it meets the value floor and the fold conditions in this section.
 - For an issue you did not already own, it has an obvious fix or maintainer guidance on the acceptable solution.
 - The PR stays within `size: M`, 10 changed files and 5 items.
 
