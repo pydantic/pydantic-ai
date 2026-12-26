@@ -88,6 +88,23 @@ The [`extra_headers`][pydantic_ai.settings.ModelSettings.extra_headers] model se
 
 The Mistral provider also accepts a legacy `httpx.AsyncClient` during Pydantic AI v2, but emits a deprecation warning. Use `httpx2.AsyncClient` for new code; legacy HTTPX client support will be removed in Pydantic AI v3.
 
+## Watermarking
+
+Mistral can mark generated text with an imperceptible watermark, which its detection API can find later. Marking is off by default and must be requested on every API request; the organization setting in the Mistral console does not apply to API requests. To request it, set [`mistral_watermarking`][pydantic_ai.models.mistral.MistralModelSettings.mistral_watermarking] on the agent, so it applies to every run of that agent:
+
+```python {run_agent="agent"}
+from pydantic_ai import Agent
+from pydantic_ai.models.mistral import MistralModelSettings
+
+agent = Agent(
+    'mistral:mistral-large-latest',
+    model_settings=MistralModelSettings(mistral_watermarking=True),
+)
+...
+```
+
+A single run can override the agent-level settings through its own `model_settings`. Pydantic AI forwards the flag only; it neither detects nor strips watermarks. Detection is statistical and has limits: text under about 200 tokens may not be reliably detected, constrained output such as JSON mode carries less signal, source code isn't marked at all, lowering `temperature`, `top_p` or `top_k`, setting `min_p`, or setting presence, frequency or repetition penalties weakens the watermark, and detection can miss marked output or flag text Mistral did not generate. See [Mistral's watermarking documentation](https://docs.mistral.ai/inference/watermarking) for the detection API and its limits.
+
 ## Tool call IDs
 
 Mistral's tool-calling chat template uses tool call IDs of exactly 9 ASCII letters and digits, and models that validate them reject any other ID with a 400 error. That includes IDs from another provider, like OpenAI's `call_...` or Anthropic's `toolu_...`, and the `pyd_ai_...` IDs Pydantic AI generates. A [message history](../message-history.md) started on another model, or a [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel] that switches to Mistral, can contain such IDs.

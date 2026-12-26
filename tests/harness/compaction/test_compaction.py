@@ -210,6 +210,9 @@ with try_import() as google_imports:
 with try_import() as bedrock_imports:
     from pydantic_ai.models.bedrock import BedrockModelSettings
 
+with try_import() as mistral_imports:
+    from pydantic_ai.models.mistral import MistralModelSettings
+
 try:
     from logfire.testing import CaptureLogfire
 
@@ -1361,6 +1364,7 @@ _EXPECTED_INHERITED_SUMMARY_SETTINGS: frozenset[str] = frozenset(
         'google_labels',
         'google_model_armor_config',
         'google_safety_settings',
+        'mistral_watermarking',
         'openai_moderation',
         'openai_prompt_cache_retention',
         'openai_safety_identifier',
@@ -1826,6 +1830,13 @@ class TestCompaction:
             bedrock_inference_profile='us.anthropic.claude-sonnet-4-5-20250929-v1:0',
         )
         assert await _run_summary_settings(run_settings) == [nested(expected), run_settings]
+
+    @pytest.mark.skipif(not mistral_imports(), reason='mistral not installed')
+    async def test_summary_inherits_mistral_watermarking(self):
+        """The watermarking compliance choice inherits while the prompt cache key does not."""
+        run_settings = MistralModelSettings(mistral_watermarking=True, mistral_prompt_cache_key='conv-123')
+        expected = MistralModelSettings(mistral_watermarking=True)
+        assert await _run_summary_settings(run_settings) == [expected, run_settings]
 
     @pytest.mark.parametrize(
         'run_model_settings',
