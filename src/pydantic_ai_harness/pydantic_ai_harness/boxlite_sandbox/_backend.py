@@ -1,9 +1,10 @@
 """A local [BoxLite](https://github.com/boxlite-ai/boxlite) micro-VM behind Pydantic AI's `WorkspaceBackend` protocol.
 
 SDK behavior verified 2026-10-20 against boxlite 0.10.7 on macOS (Apple silicon), see
-https://github.com/boxlite-ai/boxlite/tree/main/sdks/python. The versions the `boxlite` extra allows, 0.12.0 and
-newer, have not been run against a real box: only how they start and end a command was compared, in BoxLite's
-source at 0.12.0 and 0.15.0. Re-check these before changing acquisition, command, or error handling:
+https://github.com/boxlite-ai/boxlite/tree/main/sdks/python. The points below are what 0.10.7 did, except where one
+names a later version. The versions the `boxlite` extra allows have not been run against a real box: in their
+source, at 0.12.0 and 0.15.0, only what `Box.exec` reports for a command it can't start was checked. Re-check
+these before changing acquisition, command, or error handling:
 
 - A process opens one runtime per BoxLite home directory (`~/.boxlite`, or `BOXLITE_HOME`). A second
   process opening the same one fails with a Rust panic, which Python sees as a `BaseException`.
