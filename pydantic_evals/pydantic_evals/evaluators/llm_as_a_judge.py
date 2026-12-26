@@ -405,6 +405,9 @@ def set_default_judge_model(model: models.Model | models.KnownModelName | str) -
 def _stringify(value: Any) -> str:
     if isinstance(value, str):
         return value
+    if isinstance(value, memoryview):
+        # `to_json` raises on a `memoryview`, and its `repr` is only an address.
+        value = value.tobytes()
     try:
         # If the value can be serialized to JSON, use that.
         # If that behavior is undesirable, the user could manually call repr on the arguments to the judge_* functions
@@ -427,6 +430,9 @@ _NUMBERED_SECTION_NAME = re.compile(rf'(?:{_SECTION_NAMES})_([0-9]+)', re.IGNORE
 
 def _section_items(content: Any) -> list[str | UserContent]:
     """The content of a section as a list of strings or UserContent, handling different content types."""
+    # A binary buffer is a `Sequence` of ints, so it's one item rather than one per byte.
+    if isinstance(content, (bytes, bytearray, memoryview)):
+        return [_stringify(content)]
     items: Sequence[str | UserContent] = (  # pyright: ignore[reportUnknownVariableType]
         content if isinstance(content, Sequence) and not isinstance(content, str) else [content]
     )

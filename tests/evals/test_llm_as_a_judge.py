@@ -808,6 +808,41 @@ async def test_section_tags_are_numbered_when_the_frame_of_a_text_file_contains_
     assert prompts == [['<Output_1>', file, '</Output_1>', '<Rubric_1>', 'R', '</Rubric_1>']]
 
 
+@pytest.mark.parametrize('buffer_type', [bytes, bytearray, memoryview])
+def test_build_prompt_renders_a_binary_buffer_as_one_item(
+    buffer_type: type[bytes] | type[bytearray] | type[memoryview],
+) -> None:
+    """A buffer is a `Sequence` of ints, so iterating it would give the judge one number per byte (#7927)."""
+    prompt, _ = _build_prompt(
+        inputs=buffer_type(b'in'), output=buffer_type(b'fox'), expected_output=buffer_type(b'ex'), rubric='r'
+    )
+    assert prompt == snapshot("""\
+<Input>
+"in"
+</Input>
+<Output>
+"fox"
+</Output>
+<ExpectedOutput>
+"ex"
+</ExpectedOutput>
+<Rubric>
+r
+</Rubric>\
+""")
+
+
+@pytest.mark.parametrize('buffer_type', [bytes, bytearray, memoryview])
+def test_build_prompt_renders_an_undecodable_buffer_as_its_repr(
+    buffer_type: type[bytes] | type[bytearray] | type[memoryview],
+) -> None:
+    buffer = buffer_type(b'\xff\x00')
+    prompt, _ = _build_prompt(output=buffer)
+    # A `memoryview`'s own `repr` is its address, so it renders like the `bytes` it views.
+    expected = repr(bytes(buffer) if isinstance(buffer, memoryview) else buffer)
+    assert prompt == f'<Output>\n{expected}\n</Output>'
+
+
 async def test_judge_output_mock(mocker: MockerFixture):
     """Test judge_output function with mocked agent."""
     # Mock the agent run method
