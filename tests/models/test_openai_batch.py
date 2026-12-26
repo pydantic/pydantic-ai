@@ -7,12 +7,14 @@ on demand (an expired or failed batch, error lines), which are served by an in-p
 
 from __future__ import annotations
 
+import hashlib
 import json
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from decimal import Decimal
-from typing import Any
+from typing import Any, Literal, assert_never
 from unittest.mock import Mock
 
 import pytest
@@ -46,6 +48,7 @@ with try_import() as imports_successful:
     import httpx
     import httpx2
     from openai import AsyncAzureOpenAI, AsyncOpenAI
+    from openai._base_client import platform_headers
     from openai.auth import WorkloadIdentity
 
     from pydantic_ai.models.openai import (
@@ -619,6 +622,53 @@ async def test_batch_status_maps_every_openai_status(
     assert batch.status == status
     assert batch.request_count == 3
     assert batch.provider_details == {'status': openai_status, 'input_file_id': 'file-input'}
+
+
+@pytest.mark.parametrize('call', ['encode', 'create', 'status', 'results', 'cancel'])
+async def test_batch_reads_the_platform_off_the_event_loop(
+    allow_model_requests: None,
+    platform_probe_threads: list[int],
+    call: Literal['encode', 'create', 'status', 'results', 'cancel'],
+) -> None:
+    """Each batch call can be the first in a process to need the headers the SDK reads the platform for.
+
+    A unit test, as which thread reads the platform isn't visible in a recording.
+    """
+    model = _fake_model(_FakeBatchAPI(batch=_batch_json('completed', output_file_id='file-output')))
+    # A group of the endpoint and model only, which collecting a batch accepts without reading the credential.
+    group = json.dumps(
+        {'endpoint': hashlib.sha256(b'https://api.openai.com/v1/').hexdigest(), 'model': model.model_name}
+    )
+    batch = Batch(
+        id='batch_1',
+        model_name=model.model_name,
+        provider_name='openai',
+        group=group,
+        status='ended',
+        created_at=datetime(2026, 1, 1, tzinfo=UTC),
+        request_count=1,
+        provider_details={'status': 'completed', 'input_file_id': 'file-input'},
+    )
+
+    if call == 'encode':
+        await model.batch_encode(_request())
+    elif call == 'create':
+        # Encoding fills the cache, which a request encoded by another process wouldn't have.
+        request = await model.batch_encode(_request())
+        platform_probe_threads.clear()
+        platform_headers.cache_clear()  # pyright: ignore[reportFunctionMemberAccess]
+        await model.batch_create([request])
+    elif call == 'status':
+        await model.batch_status(batch)
+    elif call == 'results':
+        await model.batch_results(batch)
+    elif call == 'cancel':
+        await model.batch_cancel(batch)
+    else:
+        assert_never(call)
+
+    assert platform_probe_threads
+    assert threading.get_ident() not in platform_probe_threads
 
 
 async def test_batch_cancel(allow_model_requests: None) -> None:

@@ -223,6 +223,7 @@ from ._native_tools import (
     web_search_results_for_replay,
 )
 from ._persistent import add_clock, persistent_reasoning, timing_input, timing_part
+from ._platform_headers import load_platform_headers
 from ._reasoning import (
     drop_sampling_params_for_reasoning,
     is_empty_reasoning_part,
@@ -728,6 +729,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             ),
             None,
         )
+        await load_platform_headers(self.client)
         try:
             with map_api_errors(self.model_name, self._provider.model_id_namespace):
                 return await self._websocket.states[loop].reserve(

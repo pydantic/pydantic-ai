@@ -66,6 +66,7 @@ from ..messages import (
 )
 from ..models import ModelRequestParameters
 from ..models.openai._errors import map_api_errors as map_openai_api_errors
+from ..models.openai._platform_headers import load_platform_headers
 from ..profiles.openai import OPENAI_REASONING_EFFORT_MAP
 from ..providers import Provider, infer_provider
 from ..providers.azure import AzureProvider
@@ -1860,6 +1861,7 @@ class OpenAIRealtimeModel(RealtimeModel):
         return self._provider.client._client  # pyright: ignore[reportPrivateUsage]
 
     async def _webrtc_headers(self) -> dict[str, str]:
+        await load_platform_headers(self._provider.client)
         headers = {
             key: value
             for key, value in self._provider.client.default_headers.items()

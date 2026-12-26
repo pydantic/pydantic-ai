@@ -990,6 +990,18 @@ async def test_entering_keeps_the_socket_open_across_runs(
     ]
 
 
+async def test_reserving_a_lane_reads_the_platform_off_the_event_loop(
+    allow_model_requests: None, sockets: SocketHarness, platform_probe_threads: list[int]
+):
+    """A unit test, as which thread reads the platform isn't visible in a recording."""
+    sockets.pending[0].responses = deque([text_events('first', 'resp_first')])
+
+    await Agent(websocket_model()).run('first')
+
+    assert platform_probe_threads
+    assert threading.get_ident() not in platform_probe_threads
+
+
 async def test_request_outliving_its_lease_keeps_the_socket_until_it_finishes(
     allow_model_requests: None, sockets: SocketHarness
 ):

@@ -12,7 +12,6 @@ The redirect tests check that a dial through `RealtimeConnect` follows a redirec
 
 from __future__ import annotations as _annotations
 
-import platform
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from typing import Any, Literal, assert_never
@@ -738,17 +737,6 @@ SIGNALING_CASES = [
 ]
 
 
-@pytest.fixture(scope='module')
-def platform_cached() -> None:
-    """Fill `platform`'s cache before a test reads an OpenAI client's `default_headers` on the event loop.
-
-    The SDK builds its platform headers on that first read, running `uname -p` once per process, and BlockBuster
-    stops that blocking call halfway, leaking the child process. The batch path's read of them is
-    https://github.com/pydantic/pydantic-ai/issues/12444.
-    """
-    platform.platform()
-
-
 @pytest.mark.parametrize(
     'case',
     [
@@ -764,7 +752,7 @@ def platform_cached() -> None:
         for case in SIGNALING_CASES
     ],
 )
-async def test_rejected_signaling_request(case: SignalingCase, platform_cached: None) -> None:
+async def test_rejected_signaling_request(case: SignalingCase) -> None:
     rejection = case.rejection
     transport = httpx2.MockTransport(
         lambda request: httpx2.Response(rejection.status, content=rejection.body, headers=list(rejection.headers))
@@ -797,7 +785,7 @@ async def test_rejected_signaling_request(case: SignalingCase, platform_cached: 
 
 
 @pytest.mark.vcr
-async def test_recorded_client_secret_rejection(platform_cached: None) -> None:
+async def test_recorded_client_secret_rejection() -> None:
     """A real rejection, recorded from OpenAI with a bogus key, reads like the SDK's error for it.
 
     Neither OpenAI Realtime nor Gemini Live rejects the WebSocket upgrade for a bogus key: both accept it and report
