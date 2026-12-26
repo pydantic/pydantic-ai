@@ -222,16 +222,16 @@ with a different step sequence: let them finish on the previous version before u
 - The waits between checks of a background response or a [`BatchModelRequests`](../batch.md#durable-execution) batch are
   Absurd sleeps: the task is suspended until a wait is over, so no worker holds it while a batch is
   processed. When Absurd wakes the task, its run passes the waits it already did straight away.
-- With [`RetryOnModelErrors`](../capabilities/retry-on-model-errors.md), a model request that fails is checkpointed with its error,
-  and a resumed or retried task raises that error again without sending the request. So `max_attempts`
-  counts a request's attempts across every run of the task: a task retry adds none, and still covers a
-  crash. The capability does the waiting for a `retry_after` itself, so one longer than its `max_delay`
-  isn't retried. The run has no replay-safe clock, so with a `request_timeout` or a run deadline, a
-  resumed task can decide differently whether to retry than it did the first time. Only Pydantic AI's own
-  model errors are saved: with any other exception `retry_on` names, such as your own `ModelAPIError`
-  subclass, the step runs again as before, so the request is sent again when the task resumes or is retried. An agent that
-  runs this way writes a kind of checkpoint earlier versions can't read, so when you upgrade, drain
-  in-flight tasks and deploy all workers together.
+- With [`RetryOnModelErrors`](../capabilities/retry-on-model-errors.md), a model request that fails is
+  checkpointed with its error, and a resumed or retried task raises that error again without sending the
+  request. So `max_attempts` counts a request's attempts across every run of the task: a task retry adds
+  none, and still covers a crash. The capability does the waiting for a `retry_after` itself, so one longer
+  than its `max_delay` isn't retried. The run has no replay-safe clock, so with a `request_timeout` or a run
+  deadline, a resumed task can decide differently whether to retry than it did the first time. Only Pydantic
+  AI's own model errors are saved: with any other exception `retry_on` names, such as your own
+  `ModelAPIError` subclass, the step runs again as before, so the request is sent again when the task
+  resumes or is retried. An agent with `RetryOnModelErrors` writes a kind of checkpoint earlier versions
+  can't read, so when you upgrade, drain in-flight tasks and deploy all workers together.
 - Without it, a model request that fails with a model error that has a `retry_after` (read from a provider's
   `Retry-After` header, for example) is checkpointed as a failed attempt. The task then sleeps that
   long with Absurd's durable `sleep_for` (the `{name}__model.request.retry_after` step), which
