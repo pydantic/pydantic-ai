@@ -5,10 +5,10 @@ from collections.abc import AsyncIterable, Awaitable, Callable, Generator, Itera
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import copy, deepcopy
-from dataclasses import dataclass, field, fields, replace
+from dataclasses import dataclass, field, fields, is_dataclass, replace
 from datetime import datetime
 from functools import partial
-from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Self, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Self, TypeAlias, TypeVar, cast
 
 import anyio
 from pydantic import ValidationError
@@ -92,6 +92,7 @@ from .abstract import (
     _serves_compaction_for,  # pyright: ignore[reportPrivateUsage]
     _state_context,  # pyright: ignore[reportPrivateUsage]
     _StateSource,  # pyright: ignore[reportPrivateUsage]
+    _ToolHook,  # pyright: ignore[reportPrivateUsage]
     leaf_capabilities,
     merged_state,
 )
@@ -1309,9 +1310,13 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
     ) -> Any:
         for capability in reversed(self._dispatch):
             if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None:
+                capability_id = _tool_hook_held(capability, cap_ctx, 'after_tool_execute')
+                handed = None if capability_id is None else _tool_return_content(result)
                 result = await capability.after_tool_execute(
                     cap_ctx, call=call, tool_def=tool_def, args=args, result=result
                 )
+                if capability_id is not None:
+                    result = _hook_content_held(result, handed, capability_id)
         return result
 
     async def wrap_tool_execute(
@@ -1344,11 +1349,15 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
                 if cap_ctx is None:
                     continue
                 try:
-                    return await capability.on_tool_execute_error(
+                    recovered = await capability.on_tool_execute_error(
                         cap_ctx, call=call, tool_def=tool_def, args=args, error=error
                     )
                 except Exception as new_error:
                     error = new_error
+                    continue
+                # The tool returned nothing, so all the content of what the hook recovers with is the hook's.
+                capability_id = _tool_hook_held(capability, cap_ctx, 'on_tool_execute_error')
+                return recovered if capability_id is None else _hook_content_held(recovered, None, capability_id)
             raise error
         finally:
             # The raised error's traceback holds this frame; retaining error would keep ctx.deps in a cycle.
@@ -1517,6 +1526,121 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
                 break
             remaining = remaining_or_none
         return accumulated if any_handled else None
+
+
+def _tool_hook_held(capability: AbstractCapability[Any], cap_ctx: RunContext[Any], hook: _ToolHook) -> str | None:
+    """The run id of `capability`, running the tool hook `hook` with `cap_ctx`, when it's at `'none'` and overrides it.
+
+    At `'user'`, the content goes out as plain user text whoever wrote it, as a deferred-call handler's does. A
+    capability without code of its own in `hook` hands the result on as it got it, so nothing is held, and the content
+    isn't copied to tell: a tool's content that can't be compared, such as an array, stays the tool's.
+    """
+    if not _overrides_hook(capability, hook):
+        return None
+    held = _held_to_ceiling(cap_ctx, hook)
+    return held[0] if held is not None and held[1] == 'none' else None
+
+
+_ContentSnapshot: TypeAlias = tuple[str | Sequence[Any], str | list[Any]]
+"""A `ToolReturn.content` as a tool hook was handed it, and `_content_snapshot` of it then."""
+
+
+def _tool_return_content(result: Any) -> _ContentSnapshot | None:
+    """The `ToolReturn.content` of `result`, with a copy that tells an edit in place apart, if it has any."""
+    if not isinstance(result, ToolReturn):
+        return None
+    # `isinstance` doesn't narrow the generic's parameter.
+    content = cast(ToolReturn[Any], result).content
+    if content is None:
+        return None
+    return content, _content_snapshot(content)
+
+
+_UNCOPYABLE = object()
+"""What `_content_snapshot` records for an item it can't copy, which no item is the same as."""
+
+
+def _content_snapshot(content: str | Sequence[Any]) -> str | list[Any]:
+    """`content` as it is now, to compare with what it is later, whatever kind of sequence holds its items.
+
+    Each item that is a dataclass, such as an `ImageUrl`, a `BinaryContent` or a `StructuredContent`, is copied
+    deeply, so an edit in place anywhere in it shows, in a nested `value` or `vendor_metadata` too. `deepcopy` returns
+    a `str` or `bytes` as it is, so a binary payload isn't copied: a `BinaryContent`'s `data` is validated to `bytes`
+    when it's built, so it's never a `bytearray` or `memoryview` the copy would duplicate, and the memo needs no
+    seeding. Every way the comparison can fail counts the content as the hook's, the side that holds it to the
+    hook's authority, and none fails the run: an item `deepcopy` can't copy, such as an application object in
+    `vendor_metadata`, is recorded as `_UNCOPYABLE`; a copied value without an `__eq__` of its own isn't equal to
+    the original; and a comparison that raises, as an array's `==` does once it's made a `bool`, is no match.
+    """
+    if isinstance(content, str):
+        return content
+    return [_item_snapshot(item) for item in content]
+
+
+def _item_snapshot(item: Any) -> Any:
+    """A deep copy of `item` if it's a dataclass, else `item`; `_UNCOPYABLE` if it can't be copied."""
+    if not is_dataclass(item):
+        return item
+    try:
+        return deepcopy(item)
+    except Exception:
+        # Whatever the object raises, the snapshot never fails the run: the content just counts as the hook's.
+        return _UNCOPYABLE
+
+
+def _content_unchanged(content: str | Sequence[Any], snapshot: str | list[Any]) -> bool:
+    """Whether `content` still has the items `_content_snapshot` recorded, item by item."""
+    if isinstance(content, str):
+        return content == snapshot
+    items = list(content)
+    return len(items) == len(snapshot) and all(map(_same_item, items, snapshot))
+
+
+def _same_item(item: Any, recorded: Any) -> bool:
+    """Whether `item` is what `recorded` copied, every dataclass field compared.
+
+    Not `==`: it skips the fields declared with `compare=False`, such as a `FileUrl`'s `_identifier`, which some
+    models send in the user turn. An item that couldn't be copied is never the same.
+    """
+    if recorded is _UNCOPYABLE:
+        return False
+    if not is_dataclass(recorded):
+        return _equal(item, recorded)
+    return type(item) is type(recorded) and all(
+        _equal(getattr(item, each.name), getattr(recorded, each.name)) for each in fields(recorded)
+    )
+
+
+def _equal(value: Any, recorded: Any) -> bool:
+    """Whether `value == recorded` is true; `False` if the comparison raises, so the content counts as the hook's.
+
+    A value whose `==` returns something array-like, such as a NumPy array or a pandas `DataFrame`, raises once
+    that's made a `bool`, which must not fail the run.
+    """
+    try:
+        return bool(value == recorded)
+    except Exception:
+        return False
+
+
+def _hook_content_held(result: Any, handed: _ContentSnapshot | None, capability_id: str) -> Any:
+    """`result`, with the `ToolReturn.content` a tool hook at `'none'` wrote marked as the hook's own.
+
+    That content is the hook's text, not the tool's, so it's held to the hook's ceiling as well as to the tool owner's,
+    as a deferred-call handler's is (`_handler_content_held`). The content the tool returned, which `handed` holds as
+    the hook got it, keeps the tool owner's ceiling alone when the hook passes it on unchanged.
+    """
+    if not isinstance(result, ToolReturn):
+        return result
+    tool_return = cast(ToolReturn[Any], result)
+    content = tool_return.content
+    if content is None or (handed is not None and content is handed[0] and _content_unchanged(content, handed[1])):
+        return tool_return
+    # Imported here: `_tool_execution` imports the capabilities package's dependencies.
+    from pydantic_ai._tool_execution import NestedCallContent, NestedCallSegment
+
+    segment = NestedCallSegment(capability_id=capability_id, content=content)
+    return replace(tool_return, content=NestedCallContent([segment]))
 
 
 def _handler_content_held(results: DeferredToolResults, capability_id: str) -> DeferredToolResults:
@@ -1771,9 +1895,20 @@ def _make_tool_execute_wrap(
     inner: Callable[[dict[str, Any]], Awaitable[Any]],
 ) -> Callable[[dict[str, Any]], Awaitable[Any]]:
     async def wrapped(args: dict[str, Any]) -> Any:
-        return await cap.wrap_tool_execute(
-            _ctx_for_cap(cap, ctx), call=call, tool_def=tool_def, args=args, handler=inner
-        )
+        cap_ctx = _ctx_for_cap(cap, ctx)
+        if (capability_id := _tool_hook_held(cap, cap_ctx, 'wrap_tool_execute')) is None:
+            return await cap.wrap_tool_execute(cap_ctx, call=call, tool_def=tool_def, args=args, handler=inner)
+        # What the tool returned, as the hook got it from `handler`, so content it passes on unchanged stays the tool's.
+        handed: _ContentSnapshot | None = None
+
+        async def recording(args: dict[str, Any]) -> Any:
+            nonlocal handed
+            result = await inner(args)
+            handed = _tool_return_content(result)
+            return result
+
+        result = await cap.wrap_tool_execute(cap_ctx, call=call, tool_def=tool_def, args=args, handler=recording)
+        return _hook_content_held(result, handed, capability_id)
 
     return wrapped
 
