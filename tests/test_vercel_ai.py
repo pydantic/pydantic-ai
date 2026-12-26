@@ -11283,7 +11283,7 @@ async def test_event_stream_tool_input_error_with_provider_metadata():
             args={'key': 'value'},
             id='tool_call_id_err',
             provider_name='anthropic',
-            provider_details={'index': 0},
+            provider_details={'index': 0, 'namespace': 'ns', 'retrieved_text': 'unread'},
         )
         yield PartStartEvent(index=0, part=part)
         yield PartEndEvent(index=0, part=part)
@@ -11319,7 +11319,7 @@ async def test_event_stream_tool_input_error_with_provider_metadata():
                     'pydantic_ai': {
                         'id': 'tool_call_id_err',
                         'provider_name': 'anthropic',
-                        'provider_details': {'index': 0},
+                        'provider_details': {'index': 0, 'namespace': 'ns'},
                     }
                 },
             },
@@ -11333,7 +11333,7 @@ async def test_event_stream_tool_input_error_with_provider_metadata():
                     'pydantic_ai': {
                         'id': 'tool_call_id_err',
                         'provider_name': 'anthropic',
-                        'provider_details': {'index': 0},
+                        'provider_details': {'index': 0, 'namespace': 'ns'},
                     }
                 },
                 'errorText': 'Validation failed: bad arg',
@@ -11769,7 +11769,7 @@ async def test_event_stream_tool_call_end_with_provider_metadata_v5():
             args={'key': 'value'},
             id='tool_call_id_123',
             provider_name='anthropic',
-            provider_details={'index': 0},
+            provider_details={'index': 0, 'namespace': 'ns', 'retrieved_text': 'unread'},
         )
         yield PartStartEvent(index=0, part=part)
         yield PartEndEvent(index=0, part=part)
@@ -11806,7 +11806,7 @@ async def test_event_stream_tool_call_end_with_provider_metadata_v5():
                     'pydantic_ai': {
                         'id': 'tool_call_id_123',
                         'provider_name': 'anthropic',
-                        'provider_details': {'index': 0},
+                        'provider_details': {'index': 0, 'namespace': 'ns'},
                     }
                 },
             },
@@ -11827,7 +11827,7 @@ async def test_event_stream_tool_call_end_with_provider_metadata_v6():
             args={'key': 'value'},
             id='tool_call_id_123',
             provider_name='anthropic',
-            provider_details={'index': 0},
+            provider_details={'index': 0, 'namespace': 'ns', 'retrieved_text': 'unread'},
         )
         yield PartStartEvent(index=0, part=part)
         yield PartEndEvent(index=0, part=part)
@@ -11861,7 +11861,7 @@ async def test_event_stream_tool_call_end_with_provider_metadata_v6():
                     'pydantic_ai': {
                         'id': 'tool_call_id_123',
                         'provider_name': 'anthropic',
-                        'provider_details': {'index': 0},
+                        'provider_details': {'index': 0, 'namespace': 'ns'},
                     }
                 },
             },
@@ -11875,7 +11875,7 @@ async def test_event_stream_tool_call_end_with_provider_metadata_v6():
                     'pydantic_ai': {
                         'id': 'tool_call_id_123',
                         'provider_name': 'anthropic',
-                        'provider_details': {'index': 0},
+                        'provider_details': {'index': 0, 'namespace': 'ns'},
                     }
                 },
             },
