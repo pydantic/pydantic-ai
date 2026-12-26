@@ -7,9 +7,9 @@ they start in, whatever the session's workspace is: `cli/cli.py` loads it at sta
 and `app._decide_trust` right after you answer Yes at a trust question about the folder's trust scope. Otherwise it
 says it is not loaded.
 
-A `.env` never changes where Pax keeps its own files, which browser it launches, where it sends telemetry, or the port
-and token of a web UI it serves again after `/update`, so the variables that set them (`IGNORED_VARIABLES` and
-`TELEMETRY_PREFIXES`) are read from your environment only, and the trust decision is read before any `.env` loads.
+A `.env` never changes where Pax keeps its own files, which browser it launches, where it sends telemetry, or what
+`/update` hands to the build it starts, so the variables that set them (`IGNORED_VARIABLES`, `TELEMETRY_PREFIXES` and
+`HANDOFF_PREFIXES`) are read from your environment only, and the trust decision is read before any `.env` loads.
 
 The names a `.env` sets are recorded in `PAX_DOTENV_VARS` (`DOTENV_VARS_ENV`), so the environment
 `runtime.git_command.without_api_keys` builds for commands can leave them out: the `.env` is Pax's own configuration.
@@ -36,20 +36,13 @@ PATH_VARIABLES = ('XDG_CONFIG_HOME', 'XDG_STATE_HOME', 'HOME', 'USERPROFILE', 'H
 BROWSER_AND_TELEMETRY_VARIABLES = ('CHROME_PATH', 'LOGFIRE_BASE_URL')
 """The browser binary the `browser` plugin launches, and the Logfire endpoint the `observability` plugin sends to."""
 
-WEB_HANDOFF_VARIABLES = ('PAX_RELAUNCH_WEB', 'CLAI_RELAUNCH_WEB')
-"""The port and token of the web UI that `/update` hands to the new build, which serves it again (`cli/cli.py`).
-
-The new build reads them after the first build loaded the `.env`, so one set there would choose them (#19182).
-"""
-
-IGNORED_VARIABLES = (*PATH_VARIABLES, *BROWSER_AND_TELEMETRY_VARIABLES, *WEB_HANDOFF_VARIABLES)
+IGNORED_VARIABLES = (*PATH_VARIABLES, *BROWSER_AND_TELEMETRY_VARIABLES)
 """What a `.env` cannot set: your environment still can."""
 
 _IGNORED_BECAUSE = {
     **dict.fromkeys(PATH_VARIABLES, "a `.env` cannot move Pax's own folders"),
     'CHROME_PATH': 'a `.env` cannot pick the browser Pax launches',
     'LOGFIRE_BASE_URL': 'a `.env` cannot pick where Pax sends telemetry',
-    **dict.fromkeys(WEB_HANDOFF_VARIABLES, 'a `.env` cannot pick the port and token Pax serves the web UI on'),
 }
 """Why each of `IGNORED_VARIABLES` is ignored, for the notice that says so."""
 
@@ -62,14 +55,26 @@ the export destination.
 
 _TELEMETRY_BECAUSE = 'a `.env` cannot pick where Pax sends telemetry'
 
+HANDOFF_PREFIXES = ('PAX_RELAUNCH_', 'CLAI_RELAUNCH_')
+"""Prefixes of the variables `/update` hands to the build it starts (`cli/cli.py`): a `.env` cannot set them.
+
+Such as the port and token of the web UI it serves again, and the folder the session moved to. The new build reads
+them after the first build loaded the `.env`, so one set there would choose them (#19182). Matched by prefix, so a
+handoff variable added later is covered too.
+"""
+
+_HANDOFF_BECAUSE = 'a `.env` cannot set what `/update` hands to the new build'
+
 
 def _is_ignored(name: str) -> bool:
-    """Whether a `.env` cannot set `name`: one of `IGNORED_VARIABLES`, or a telemetry variable."""
-    return name in IGNORED_VARIABLES or name.upper().startswith(TELEMETRY_PREFIXES)
+    """Whether a `.env` cannot set `name`: one of `IGNORED_VARIABLES`, a telemetry variable or an `/update` handoff."""
+    return name in IGNORED_VARIABLES or name.upper().startswith((*TELEMETRY_PREFIXES, *HANDOFF_PREFIXES))
 
 
 def _ignored_because(name: str) -> str:
-    return _IGNORED_BECAUSE.get(name, _TELEMETRY_BECAUSE)
+    if name in _IGNORED_BECAUSE:
+        return _IGNORED_BECAUSE[name]
+    return _HANDOFF_BECAUSE if name.upper().startswith(HANDOFF_PREFIXES) else _TELEMETRY_BECAUSE
 
 
 DOTENV_VARS_ENV = 'PAX_DOTENV_VARS'
@@ -269,9 +274,9 @@ def _say_ignored(path: str, ignored: list[str]) -> None:
 def load_launch_dotenv(folder: Path) -> None:
     """Load `folder`'s own `.env`, keeping what your environment sets.
 
-    Values for `IGNORED_VARIABLES` and the telemetry variables (`TELEMETRY_PREFIXES`) are ignored, with a notice: Pax's
-    own folders, its browser, its telemetry export and the web UI port and token `/update` hands over are set from your
-    environment, not by a project's `.env`.
+    Values for `IGNORED_VARIABLES`, the telemetry variables (`TELEMETRY_PREFIXES`) and the `/update` handoff variables
+    (`HANDOFF_PREFIXES`) are ignored, with a notice: Pax's own folders, its browser, its telemetry export and what
+    `/update` hands to the new build are set from your environment, not by a project's `.env`.
 
     The names it does set are added to `PAX_DOTENV_VARS`, so the commands Pax starts leave them out. An inherited
     `PAX_DOTENV_VARS` only adds names, so a preset value can never make Pax pass on more, and one the `.env` itself sets
