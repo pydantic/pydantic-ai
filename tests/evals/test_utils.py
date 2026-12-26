@@ -154,6 +154,33 @@ def test_get_unwrapped_function_name_callable_class():
     )
 
 
+def test_get_unwrapped_function_name_wrapped_callable_instance():
+    """Partials and decorators around a callable instance are named after it, while a class-based decorator keeps its own name."""
+
+    class CallableClass:
+        def __call__(self):
+            pass
+
+    class ClassDecorator:
+        def __init__(self, func: Callable[[], None]):
+            functools.update_wrapper(self, func)
+
+        def __call__(self):
+            pass
+
+    @functools.wraps(CallableClass())
+    def decorated():
+        pass
+
+    expected = 'test_get_unwrapped_function_name_wrapped_callable_instance.<locals>.CallableClass.__call__'
+    assert get_unwrapped_function_name(partial(CallableClass())) == expected
+    assert get_unwrapped_function_name(partial(partial(CallableClass()))) == expected
+    assert get_unwrapped_function_name(decorated) == expected
+    assert get_unwrapped_function_name(ClassDecorator(CallableClass())) == (
+        'test_get_unwrapped_function_name_wrapped_callable_instance.<locals>.ClassDecorator.__call__'
+    )
+
+
 def test_get_unwrapped_function_name_method():
     """Test get_unwrapped_function_name with method."""
 
