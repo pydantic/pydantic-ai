@@ -560,6 +560,7 @@ Cases whose task raised an error are in `ctx.report.failures` rather than `ctx.r
 In this example, a case passes only if it has assertions, all of them are true, and no evaluator failed.
 A crashed case counts against the pass rate of its group, but has no scores to average.
 The headline pools every case instead of averaging the group rates, and cases without the key are grouped as `unknown`.
+In this example, the crashed case makes the headline lower than the report's `Averages` row, which covers successful cases only.
 
 ```python
 from collections import Counter
