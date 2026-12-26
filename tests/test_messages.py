@@ -19,7 +19,8 @@ from types import FrameType
 from typing import Annotated, Any, Literal, cast, get_args, get_origin, overload
 
 import pytest
-from pydantic import BaseModel, TypeAdapter, ValidationError
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
+from pydantic.alias_generators import to_camel
 from pydantic_core import PydanticSerializationError, to_json, to_jsonable_python
 
 from pydantic_ai import (
@@ -70,6 +71,7 @@ from pydantic_ai import (
     ToolAvailabilityDeltaPart,
     ToolCallPart,
     ToolDenied,
+    ToolKind,
     ToolReturn,
     ToolReturnPart,
     UploadedFile,
@@ -81,6 +83,7 @@ from pydantic_ai import (
     _media_types,
 )
 from pydantic_ai._parts_manager import ModelResponsePartsManager
+from pydantic_ai.conversation import Conversation, ConversationTypeAdapter
 from pydantic_ai.exceptions import PydanticAIDeprecationWarning
 from pydantic_ai.messages import (
     _FILE_ITEM_KEYS,  # pyright: ignore[reportPrivateUsage]
@@ -2225,6 +2228,167 @@ def test_tool_return_file_shaped_mappings_stay_mappings(content: dict[str, Any],
     assert message_part(loaded, ToolReturnPart).content == expected
     assert json.loads(ModelMessagesTypeAdapter.dump_json(loaded))[0]['parts'][0]['content'] == expected_dump
     assert ModelMessagesTypeAdapter.dump_python(loaded)[0]['parts'][0]['content'] == expected_dump
+
+
+def test_tool_return_aliased_model_keeps_aliases_through_stored_history():
+    """A `serialize_by_alias=True` model keeps its aliases in stored history and reloads typed.
+
+    Not a VCR test: no provider exchange happens, and the claim is about the stored JSON text and the typed
+    reload, which cassette matching does not assert. Pins the recipe documented in
+    [message history](../docs/message-history.md): the model-facing text is
+    the same before and after a round trip through `ModelMessagesTypeAdapter` and `ConversationTypeAdapter`,
+    and `typed_content` and `typed_metadata` read the stored values back. The model has no alias generator,
+    so each validation step is load-bearing: `order_id` and `line_id` have only a `serialization_alias` and
+    validate by their alias through `AliasChoices`, and `customer_name` validates by its name through
+    `validate_by_name=True`.
+    """
+
+    class AliasedResult(BaseModel):
+        model_config = ConfigDict(validate_by_name=True, serialize_by_alias=True)
+
+        order_id: int = Field(
+            serialization_alias='orderId',
+            validation_alias=AliasChoices('order_id', 'orderId'),
+        )
+        customer_name: str = Field(alias='customerName')
+        line_id: int = Field(
+            default=0,
+            validation_alias=AliasChoices('line_id', 'lineId'),
+            serialization_alias='lineId',
+        )
+
+    kind = ToolKind('probe', 'aliased', content=AliasedResult, metadata=AliasedResult)
+
+    class AliasedReturnPart(ToolReturnPart[AliasedResult, AliasedResult], kind=kind):
+        pass
+
+    content = AliasedResult(order_id=7, customerName='Ann', line_id=3)
+    # Validating by field name as well as by alias is what `validate_by_name=True` adds.
+    assert AliasedResult.model_validate({'order_id': 7, 'customer_name': 'Ann', 'line_id': 3}) == content
+    part = AliasedReturnPart(tool_name='t', content=content, tool_call_id='c', metadata=content)
+    messages: list[ModelMessage] = [ModelRequest(parts=[part])]
+
+    loaded = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(messages))
+    reloaded = message_part(loaded, ToolReturnPart)
+    assert reloaded.model_response_str() == part.model_response_str() == '{"orderId":7,"customerName":"Ann","lineId":3}'
+    assert reloaded.typed_content == content
+    assert reloaded.typed_metadata == content
+
+    conversation = ConversationTypeAdapter.validate_json(
+        ConversationTypeAdapter.dump_json(Conversation(messages=messages))
+    )
+    carried = message_part(conversation.messages, ToolReturnPart)
+    assert carried.model_response_str() == '{"orderId":7,"customerName":"Ann","lineId":3}'
+    assert carried.typed_content == content
+    assert carried.typed_metadata == content
+
+    # The documented fallback for a model without the recipe: dumping `by_alias=True` keeps the
+    # model-facing text, but a field with only a `serialization_alias` reloads typed at its default.
+    class FallbackResult(BaseModel):
+        order_id: int = Field(default=0, serialization_alias='orderId')
+
+    fallback_kind = ToolKind('probe', 'fallback', content=FallbackResult, metadata=FallbackResult)
+
+    class FallbackReturnPart(ToolReturnPart[FallbackResult, FallbackResult], kind=fallback_kind):
+        pass
+
+    fallback = FallbackReturnPart(
+        tool_name='t', content=FallbackResult(order_id=7), tool_call_id='c', metadata=FallbackResult(order_id=7)
+    )
+    fallback_messages: list[ModelMessage] = [ModelRequest(parts=[fallback])]
+
+    fallback_loaded = ModelMessagesTypeAdapter.validate_json(
+        ModelMessagesTypeAdapter.dump_json(fallback_messages, by_alias=True)
+    )
+    fallback_reloaded = message_part(fallback_loaded, ToolReturnPart)
+    assert fallback_reloaded.model_response_str() == fallback.model_response_str() == '{"orderId":7}'
+    assert fallback_reloaded.typed_content == FallbackResult()
+    assert fallback_reloaded.typed_metadata == FallbackResult()
+
+    # With no default, the fallback part does not reload as the model at all: it stays a base part
+    # whose `typed_content` is the stored mapping.
+    class RequiredFallbackResult(BaseModel):
+        order_id: int = Field(serialization_alias='orderId')
+
+    required_kind = ToolKind('probe', 'required-fallback', content=RequiredFallbackResult)
+
+    class RequiredFallbackReturnPart(ToolReturnPart[RequiredFallbackResult], kind=required_kind):
+        pass
+
+    required = RequiredFallbackReturnPart(tool_name='t', content=RequiredFallbackResult(order_id=7), tool_call_id='c')
+    required_messages: list[ModelMessage] = [ModelRequest(parts=[required])]
+
+    required_loaded = ModelMessagesTypeAdapter.validate_json(
+        ModelMessagesTypeAdapter.dump_json(required_messages, by_alias=True)
+    )
+    required_reloaded = message_part(required_loaded, ToolReturnPart)
+    assert required_reloaded.model_response_str() == required.model_response_str() == '{"orderId":7}'
+    assert not isinstance(required_reloaded, RequiredFallbackReturnPart)
+    assert required_reloaded.typed_content == {'orderId': 7}
+
+
+def test_tool_return_alias_only_metadata_reloads_typed():
+    """A metadata model that validates only by its alias reloads into `typed_metadata`.
+
+    Not a VCR test: no provider exchange happens, and the claim is about the stored JSON and the typed
+    reload, which cassette matching does not assert. Pins the metadata shape in
+    [issue #19052](https://github.com/pydantic/pydantic-ai/issues/19052): `alias_generator=to_camel` with
+    `serialize_by_alias=True` and no `validate_by_name`, so the stored aliases are the only keys the
+    reload can validate from.
+    """
+
+    class CamelMetadata(BaseModel):
+        model_config = ConfigDict(alias_generator=to_camel, serialize_by_alias=True)
+
+        order_id: int
+        customer_name: str
+
+    metadata = CamelMetadata.model_validate({'orderId': 7, 'customerName': 'Ann'})
+    kind = ToolKind('probe', 'camel-metadata', content=str, metadata=CamelMetadata)
+
+    class CamelMetadataPart(ToolReturnPart[str, CamelMetadata], kind=kind):
+        pass
+
+    part = CamelMetadataPart(tool_name='t', content='hi', tool_call_id='c', metadata=metadata)
+    messages: list[ModelMessage] = [ModelRequest(parts=[part])]
+
+    dumped = ModelMessagesTypeAdapter.dump_json(messages)
+    assert json.loads(dumped)[0]['parts'][0]['metadata'] == {'orderId': 7, 'customerName': 'Ann'}
+
+    loaded = ModelMessagesTypeAdapter.validate_json(dumped)
+    assert message_part(loaded, ToolReturnPart).typed_metadata == metadata
+
+
+def test_tool_return_aliased_bytes_model_keeps_model_facing_text():
+    """Aliased content holding `bytes` keeps the same model-facing text across a round trip.
+
+    Not a VCR test: no provider exchange happens, and the claim is about the model-facing text before
+    and after a round trip, which cassette matching does not assert. Pins the shape in
+    [issue #19054](https://github.com/pydantic/pydantic-ai/issues/19054): a `bytes` field on a model
+    with `serialize_by_alias=True`.
+    """
+
+    class BytesContent(BaseModel):
+        model_config = ConfigDict(alias_generator=to_camel, serialize_by_alias=True, validate_by_name=True)
+
+        payload_data: bytes
+        order_id: int = 0
+
+    kind = ToolKind('probe', 'bytes-content', content=BytesContent)
+
+    class BytesContentPart(ToolReturnPart[BytesContent], kind=kind):
+        pass
+
+    part = BytesContentPart(
+        tool_name='t', content=BytesContent(payload_data=b'hello\x00world', order_id=7), tool_call_id='c'
+    )
+    messages: list[ModelMessage] = [ModelRequest(parts=[part])]
+
+    loaded = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(messages))
+    reloaded = message_part(loaded, ToolReturnPart)
+    assert (
+        reloaded.model_response_str() == part.model_response_str() == '{"payloadData":"hello\\u0000world","orderId":7}'
+    )
 
 
 def _dumped_file(item: FileUrl | UploadedFile) -> dict[str, Any]:
