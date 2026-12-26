@@ -15,6 +15,7 @@ from inline_snapshot import snapshot
 
 from pydantic_ai import Agent, AgentRunResultEvent, RunContext, capture_run_messages
 from pydantic_ai._instructions import recorded_prefix
+from pydantic_ai._token_estimate import estimate_context_tokens
 from pydantic_ai.capabilities import AbstractCapability, Capability, Hooks, ModelFallback, ProcessHistory
 from pydantic_ai.exceptions import ModelHTTPError, UserError
 from pydantic_ai.messages import (
@@ -54,6 +55,7 @@ from pydantic_ai.settings import ModelSettings
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai.usage import RequestUsage
 from tests.function_model_prefix import (
+    EMPTY_REWRITE_WITHDRAWS_BLOCK,
     HOOK_REWRITES_REQUEST,
     INSTRUCTIONS_CHANGE_MID_RUN,
     REQUEST_SCOPED_PROMPT_DROPPED,
@@ -895,7 +897,7 @@ def _state_agent() -> Agent[InstructionPart | None, str]:
     return agent
 
 
-@pytest.mark.moves_cache_prefix(reason='an empty rewrite-mode part removes its block from the prefix')
+@pytest.mark.moves_cache_prefix(reason=EMPTY_REWRITE_WITHDRAWS_BLOCK)
 async def test_instruction_updates_empty_rewrite_part_removes_its_block():
     """An empty rewrite-mode part with an id takes an appended block out of a new window, with no withdrawal."""
     agent = _state_agent()
@@ -908,6 +910,147 @@ async def test_instruction_updates_empty_rewrite_part_removes_its_block():
     assert not any(isinstance(part, InstructionDeltaPart) for part in request.parts)
     assert baseline_of(request) == []
     assert request.instructions == 'Base'
+
+
+@pytest.mark.moves_cache_prefix(reason=EMPTY_REWRITE_WITHDRAWS_BLOCK)
+async def test_instruction_updates_empty_window_records_its_baseline_once():
+    """A window left with no blocks records its empty baseline once, not again on each later or resumed request."""
+    agent = _state_agent()
+    result = await agent.run('Hi', deps=InstructionPart(content='A', on_change='append'))
+    empty = InstructionPart(content='', on_change='rewrite')
+    requests: list[ModelMessage] = []
+    for prompt in ['Again', 'Once more', 'And again']:
+        result = await agent.run(prompt, message_history=result.all_messages(), deps=empty)
+        requests.extend(message for message in result.new_messages() if isinstance(message, ModelRequest))
+    assert [baseline_of(request) for request in requests] == snapshot([[], None, None])
+    # A new append-mode block after the empty window opens a new window carrying it.
+    result = await agent.run(
+        'Back again', message_history=result.all_messages(), deps=InstructionPart(content='B', on_change='append')
+    )
+    request = result.new_messages()[0]
+    assert isinstance(request, ModelRequest)
+    assert recorded(baseline_of(request)) == [f'sha256:{_sha256("Base")}', 'B']
+    assert request.instructions == 'Base\n\nB'
+
+
+@pytest.mark.moves_cache_prefix(reason=INSTRUCTIONS_CHANGE_MID_RUN)
+async def test_instruction_updates_empty_window_records_its_baseline_once_mid_run():
+    """A later request in the same run records no second empty baseline, alike to a resumed run."""
+    sent: list[str | None] = []
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        sent.append(info.instructions)
+        if len(sent) < 3:
+            return ModelResponse(parts=[ToolCallPart('withdraw', {}, tool_call_id=f'call-{len(sent)}')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    current = [InstructionPart(content='A', on_change='append')]
+    agent = Agent(FunctionModel(model_fn), instructions='Base', deps_type=list[InstructionPart])
+
+    @agent.instructions(name='state')
+    def state(ctx: RunContext[list[InstructionPart]]) -> InstructionPart:
+        return ctx.deps[0]
+
+    @agent.tool_plain
+    def withdraw() -> str:
+        current[0] = InstructionPart(content='', on_change='rewrite')
+        return 'withdrawn'
+
+    result = await agent.run('Continue.', deps=current)
+    requests = [message for message in result.all_messages() if isinstance(message, ModelRequest)]
+    assert [
+        recorded(baseline_of(requests[0])),
+        baseline_of(requests[1]),
+        baseline_of(requests[2]),
+    ] == snapshot([[f'sha256:{_sha256("Base")}', 'A'], [], None])
+
+
+@pytest.mark.moves_cache_prefix(reason=EMPTY_REWRITE_WITHDRAWS_BLOCK)
+async def test_instruction_updates_empty_window_with_recorded_changes_is_ended():
+    """An empty window holding recorded changes is still ended once, so its changes stop applying."""
+    agent = Agent(TestModel(custom_output_text='ok'), deps_type=InstructionPart | None)
+
+    @agent.instructions(name='state')
+    def state(ctx: RunContext[InstructionPart | None]) -> InstructionPart | None:
+        return ctx.deps
+
+    empty = InstructionPart(content='', on_change='rewrite')
+    history = (await agent.run('Hi', deps=InstructionPart(content='A', on_change='append'))).all_messages()
+    # The empty rewrite part withdraws `A`, recording the empty baseline once.
+    history = (await agent.run('Again', message_history=history, deps=empty)).all_messages()
+    # `B` is first seen in that empty window, so it's delivered as a recorded change in it.
+    history = (
+        await agent.run('Once more', message_history=history, deps=InstructionPart(content='B', on_change='append'))
+    ).all_messages()
+    # Withdrawing `B` ends the empty window even though it holds no blocks, because it holds the change.
+    result = await agent.run('And again', message_history=history, deps=empty)
+    assert baseline_of(result.new_messages()[0]) == []
+    result = await agent.run('Still again', message_history=result.all_messages(), deps=empty)
+    assert baseline_of(result.new_messages()[0]) is None
+
+
+@pytest.mark.moves_cache_prefix(reason=EMPTY_REWRITE_WITHDRAWS_BLOCK)
+async def test_instruction_updates_history_with_several_empty_baselines_stops_growing():
+    """A history already saved with several empty baselines loads and records no further empty baseline."""
+    agent = _state_agent()
+    result = await agent.run('Hi', deps=InstructionPart(content='A', on_change='append'))
+    empty = InstructionPart(content='', on_change='rewrite')
+    result = await agent.run('Again', message_history=result.all_messages(), deps=empty)
+    history = result.all_messages()
+    for prompt in ['Poisoned', 'Poisoned again']:
+        history = [
+            *history,
+            ModelRequest(parts=[UserPromptPart(prompt), InstructionBaselinePart(instructions=[])]),
+            ModelResponse(parts=[TextPart('ok')]),
+        ]
+    loaded = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(history))
+    result = await agent.run('Once more', message_history=loaded, deps=empty)
+    assert baseline_of(result.new_messages()[0]) is None
+
+
+@pytest.mark.moves_cache_prefix(reason=EMPTY_REWRITE_WITHDRAWS_BLOCK)
+async def test_instruction_updates_lowered_statement_in_empty_window_is_counted_and_sent():
+    """A lowered capability's statement recorded in an empty window is still sent, and the token estimate counts it.
+
+    The statement's block is below `'operator'`, so it never makes the window's recorded values non-empty and
+    records no baseline of its own. The window stays at the empty baseline it was recorded after, so the estimate
+    counts the text the model is still sent on later requests.
+    """
+    received: list[list[ModelMessage]] = []
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        received.append(messages)
+        return ModelResponse(parts=[TextPart('ok')])
+
+    agent = Agent(
+        FunctionModel(model_fn, profile=ModelProfile(supports_inline_system_prompts=True)),
+        instructions='Base',
+        deps_type=InstructionPart | None,
+    )
+
+    @agent.instructions(name='state')
+    def state(ctx: RunContext[InstructionPart | None]) -> InstructionPart | None:
+        return ctx.deps
+
+    lowered = Capability[InstructionPart | None](instructions='Unnamed note.').with_authority('none')
+    empty = InstructionPart(content='', on_change='rewrite')
+    history = (await agent.run('Hi', deps=InstructionPart(content='A', on_change='append'))).all_messages()
+    history = (await agent.run('Again', message_history=history, deps=empty)).all_messages()
+    history = (await agent.run('Once more', message_history=history, deps=empty, capabilities=[lowered])).all_messages()
+    result = await agent.run('And again', message_history=history, deps=empty, capabilities=[lowered])
+    history = result.all_messages()
+
+    requests = [message for message in history if isinstance(message, ModelRequest)]
+    assert [baseline_of(request) for request in requests[2:]] == snapshot([None, None])
+    # The model is sent the statement in the request that recorded it, and on later requests alike.
+    assert any(
+        'Unnamed note.' in str(getattr(part, 'content', ''))
+        for message in received[-1]
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+    )
+    # The estimate `CompactionThreshold` consumes counts the statement the model is still sent.
+    assert estimate_context_tokens(history) == snapshot(104)
 
 
 @pytest.mark.parametrize(
