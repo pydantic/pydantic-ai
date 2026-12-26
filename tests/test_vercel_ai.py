@@ -9,6 +9,7 @@ import warnings
 from collections.abc import AsyncIterator, Callable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from functools import partial
 from typing import Any, Literal, cast
 
 import pytest
@@ -204,8 +205,10 @@ with try_import() as starlette_import_successful:
         DoneChunk,
         ErrorChunk,
         FileChunk,
+        ReasoningDeltaChunk,
         SourceDocumentChunk,
         SourceUrlChunk,
+        TextDeltaChunk,
         TextEndChunk,
         ToolInputAvailableChunk,
         ToolInputStartChunk,
@@ -19382,3 +19385,86 @@ async def test_tool_call_stream_keeps_only_replayed_keys_of_provider_details():
     assert chunk.provider_metadata == snapshot(
         {'pydantic_ai': {'provider_name': 'openai', 'provider_details': {'namespace': 'ns'}}}
     )
+
+
+@pytest.mark.parametrize(
+    'delta, replayed',
+    [
+        pytest.param(
+            TextPartDelta(
+                content_delta='x',
+                provider_name='google',
+                provider_details={'google_interactions_step_index': 1, _UNREAD_KEY: _UNREAD_VALUE},
+            ),
+            {'google_interactions_step_index': 1},
+            id='text',
+        ),
+        pytest.param(
+            ThinkingPartDelta(
+                content_delta='x',
+                provider_name='openai',
+                provider_details={'raw_content': 'raw reasoning', _UNREAD_KEY: _UNREAD_VALUE},
+            ),
+            {'raw_content': 'raw reasoning'},
+            id='thinking',
+        ),
+    ],
+)
+async def test_delta_stream_keeps_only_replayed_keys_of_provider_details(
+    delta: TextPartDelta | ThinkingPartDelta, replayed: dict[str, str | int]
+):
+    """A delta chunk's metadata carries the keys replay reads for the delta's kind and leaves out the rest.
+
+    Not VCR-backed: hand-built deltas, no model request.
+    """
+    event_stream = VercelAIEventStream()
+    if isinstance(delta, TextPartDelta):
+        chunks = [chunk async for chunk in event_stream.handle_text_delta(delta)]
+    else:
+        chunks = [chunk async for chunk in event_stream.handle_thinking_delta(delta)]
+    [chunk] = chunks
+    assert isinstance(chunk, TextDeltaChunk | ReasoningDeltaChunk)
+    assert chunk.provider_metadata == {
+        'pydantic_ai': {'provider_name': delta.provider_name, 'provider_details': replayed}
+    }
+
+
+async def test_delta_stream_leaves_callable_provider_details_out_of_the_metadata():
+    """A delta's callable `provider_details` has no value until it's applied to its part, so the metadata omits it.
+
+    Not VCR-backed: a hand-built delta, no model request.
+    """
+    delta = ThinkingPartDelta(content_delta='x', provider_name='openai', provider_details=lambda existing: {})
+    [chunk] = [chunk async for chunk in VercelAIEventStream().handle_thinking_delta(delta)]
+    assert isinstance(chunk, ReasoningDeltaChunk)
+    assert chunk.provider_metadata == {'pydantic_ai': {'provider_name': 'openai'}}
+    assert chunk.model_dump(mode='json', by_alias=True)['providerMetadata'] == chunk.provider_metadata
+
+
+@pytest.mark.parametrize(
+    'part_type',
+    [
+        pytest.param(NativeToolSearchCallPart, id='typed'),
+        pytest.param(partial(NativeToolCallPart, 'tool_search'), id='by-tool-name'),
+    ],
+)
+async def test_tool_search_call_stream_keeps_tool_search_replay_keys(part_type: Callable[..., NativeToolCallPart]):
+    """A tool search call's chunks carry its tool search replay keys in the metadata and leave out the rest.
+
+    Not VCR-backed: hand-built parts, no model request.
+    """
+    replayed = {'strategy': 'regex', 'extra_input': {'limit': 1}, 'call_id': 'call_1', 'status': 'completed'}
+    part = part_type(
+        args={'queries': ['refund']},
+        tool_call_id='srv_1',
+        provider_name='anthropic',
+        provider_details={**replayed, _UNREAD_KEY: _UNREAD_VALUE},
+    )
+    event_stream = VercelAIEventStream()
+    chunks = [chunk async for chunk in event_stream.handle_builtin_tool_call_start(part)]
+    chunks += [chunk async for chunk in event_stream.handle_builtin_tool_call_end(part)]
+    metadata = [c.provider_metadata for c in chunks if isinstance(c, ToolInputStartChunk | ToolInputAvailableChunk)]
+    assert len(metadata) == 2
+    for provider_metadata in metadata:
+        assert provider_metadata is not None
+        assert provider_metadata['pydantic_ai']['provider_details'] == replayed
