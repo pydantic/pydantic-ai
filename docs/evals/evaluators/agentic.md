@@ -164,6 +164,7 @@ dataset = Dataset(
 - `match_mode` (`Literal['exact', 'subset']`, default `'subset'`):
     - `'subset'` — every expected key/value is present in the actual arguments. Note that this applies only to top-level keys: an expected *value* (including a nested dict) must compare equal to the actual value in full.
     - `'exact'` — deep equality; unexpected keys also fail.
+    - In both modes, a boolean matches only a boolean, at any depth in dicts and lists: `1` does not match `True`.
 - `occurrence` (`Literal['first', 'last'] | int`, default `'first'`): Which invocation to inspect if the tool is called multiple times. Integer indexes are 0-based.
 - `include_failed` (`bool`, default `False`): Whether tool-call attempts that ended in an error are considered. When `True`, each attempt counts as a separate occurrence.
 - `evaluation_name` (`str | None`): Custom name in reports.
