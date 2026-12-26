@@ -4899,6 +4899,30 @@ class CompactionPart:
     Pydantic AI Harness's `SummarizingCompaction` marks the summaries it writes here.
     """
 
+    replaced_authority: Annotated[Authority | None, pydantic.Field(exclude_if=lambda authority: authority is None)] = (
+        field(default=None, compare=False)
+    )
+    """The lowest [authority][pydantic_ai.messages.Authority] of the history this part replaced, or `None` when that isn't known.
+
+    So a reader of the history can tell whether the run had read content with less authority, such as a tool's
+    output, before the compaction, without seeing the parts the summary stands in for. Read `None` as `'none'`, the
+    lowest: it's what a part has that was stored before this field existed, came from a provider's own compaction
+    in a model response, or was written by code that didn't record it.
+
+    Recorded by the agent run when a [`compact_history`][pydantic_ai.capabilities.AbstractCapability.compact_history]
+    hook compacts, for any capability: the lowest of the authority each request part it replaced reached the model
+    with, `'none'` for each provider-native tool result in the responses it replaced, and this field of each earlier
+    compaction part it replaced. The model's own output, such as its text
+    and tool calls, adds nothing: it was written from parts that are counted, in the replaced history or before it.
+    A value the hook set itself is only ever lowered, and a capability below `'operator'` that compacted caps it at
+    its own authority, since it wrote the summary.
+
+    Never sent to the model, and left out of the serialized part when `None`. Equality leaves it out too: it says
+    where the replaced history came from rather than what the part is, so a compacted history compares as it did
+    before the field existed. A capability below `'operator'` still can't change it on a part it received: its hooks
+    are checked for that edit as for any other.
+    """
+
     own_model: Annotated[bool, pydantic.Field(exclude_if=lambda own_model: not own_model)] = False
     """Whether the model continuing this conversation wrote the summary, as Pydantic AI Harness's
     `InContextCompaction` has it do, rather than a separate summarization model.
@@ -4931,8 +4955,11 @@ class CompactionPart:
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         # Unpickling (DBOS and Prefect records) skips `__post_init__`, which migrates a part pickled before
-        # `encrypted_content` and `kind` were fields.
-        self.__dict__.update({'encrypted_content': None, 'kind': 'summary', 'own_model': False, **state})
+        # `encrypted_content` and `kind` were fields, and skips the defaults of fields added since, like
+        # `replaced_authority` and `own_model`.
+        self.__dict__.update(
+            {'encrypted_content': None, 'kind': 'summary', 'replaced_authority': None, 'own_model': False, **state}
+        )
         self.__post_init__()
 
     @property
@@ -8709,6 +8736,9 @@ def sanitize_messages(
       carry the leading [`SystemPromptPart`][pydantic_ai.messages.SystemPromptPart]s: they are
       re-sent to the model even where the provider's own compaction state would normally let them
       be skipped.
+    - [`CompactionPart.replaced_authority`][pydantic_ai.messages.CompactionPart.replaced_authority], resetting it
+      to `None`, which reads as the lowest authority. Only the server records what a compaction replaced, so a
+      client can't pass off a summary of untrusted content as one of the user's turns.
     - [`CompactionPart.own_model`][pydantic_ai.messages.CompactionPart.own_model], resetting it to `False`: only
       the server knows which model wrote a summary.
     - [`CompactionPart`][pydantic_ai.messages.CompactionPart]s, when `strip_compaction_parts=True`
@@ -9470,13 +9500,17 @@ def _client_compaction_part(part: CompactionPart) -> CompactionPart:
     """`part` without what only the server records on it, which a client could otherwise forge.
 
     The provenance stamp in `provider_details`, which a client could use to keep the standing system prompt from
-    being sent again, and `own_model`, which a client could set to claim the conversation's own model wrote a summary.
+    being sent again; `replaced_authority`, which a client could raise to pass off a summary of untrusted content
+    as one of the user's turns (unrecorded, it reads as the lowest); and `own_model`, which a client could set to
+    claim the conversation's own model wrote a summary.
     """
     if part.provider_details is not None and STANDING_PROMPT_PLANTED_KEY in part.provider_details:
         provider_details = {
             key: value for key, value in part.provider_details.items() if key != STANDING_PROMPT_PLANTED_KEY
         }
         part = replace(part, provider_details=provider_details)
+    if part.replaced_authority is not None:
+        part = replace(part, replaced_authority=None)
     if part.own_model:
         part = replace(part, own_model=False)
     return part
@@ -9799,9 +9833,10 @@ def _sanitize_response_parts(
 ) -> list[ModelResponsePart]:
     """Sanitize unsafe metadata and file references in an untrusted response's parts.
 
-    Strips compaction provenance stamps from `CompactionPart.provider_details`, resets `CompactionPart.own_model`,
-    and resets `ui_visibility` on tool call and return parts. With `strip_provider_part_state`, drops native tool
-    parts and the other parts' provider state, as `sanitize_messages` describes. Drops
+    Strips compaction provenance stamps from `CompactionPart.provider_details`, resets
+    `CompactionPart.replaced_authority` and `CompactionPart.own_model`, and resets `ui_visibility` on tool call
+    and return parts. With `strip_provider_part_state`, drops native tool parts and the other parts' provider
+    state, as `sanitize_messages` describes. Drops
     non-allowlisted schemes and resets non-allowlisted `force_download` values on
     [`FileUrl`][pydantic_ai.messages.FileUrl]s nested in tool return parts, and drops
     [`UploadedFile`][pydantic_ai.messages.UploadedFile]s nested in tool return parts unless

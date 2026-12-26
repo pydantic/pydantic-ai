@@ -140,7 +140,7 @@ from ._capability_loads import (
     keep_surviving_parts,
     latest_compaction_index,
 )
-from ._capability_parts import has_capability_parts
+from ._capability_parts import has_capability_parts, replaced_authority
 from ._capability_state import CapabilityStateValues
 from ._compaction_requests import CompactionRequests, RequestedCompaction
 from ._compaction_view import CompactionView
@@ -1489,6 +1489,26 @@ async def _compacted_size(
     if not await replay_patched(run_context, COMPACTED_SIZE_PATCH):
         return None
     return last, estimate_token_count(committed)
+
+
+def _record_replaced_authority(record: _messages.CompactionRecord, handed: Sequence[_messages.ModelMessage]) -> None:
+    """Record on a compaction's part the lowest authority of the history it summarized, lowering any the handler set.
+
+    That's the lower of the persistent history it replaced and `handed`, the messages the handler summarized as this
+    request substituted them, which can hold less. See
+    [`CompactionPart.replaced_authority`][pydantic_ai.messages.CompactionPart.replaced_authority].
+    """
+    # Set when the compaction was made; only a record loaded from a serialized result lacks it.
+    summarized = record.summarized
+    assert summarized is not None
+    recorded = _messages._lower_authority(  # pyright: ignore[reportPrivateUsage]
+        replaced_authority(summarized), replaced_authority(handed)
+    )
+    if (stated := record.part.replaced_authority) is not None:
+        recorded = _messages._lower_authority(recorded, stated)  # pyright: ignore[reportPrivateUsage]
+    # In place: the part is the one in the committed history, found there by identity, and it's only ever lowered,
+    # so a handler that hands back a part it was given (an earlier summary it reuses) can't have it raised.
+    record.part.replaced_authority = recorded
 
 
 def _drop_added_request(
@@ -6692,6 +6712,9 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             replaced=history,
             metadata=result.metadata,
         )
+        # `kept_from` is in the compacted messages: the handler summarized all of `view.messages` but the kept tail.
+        kept_tail = len(result.messages) - kept_from
+        _record_replaced_authority(record, view.messages[: len(view.messages) - kept_tail])
         # Committed at the provider boundary, like a response: billed whether or not the attempt is accepted.
         compaction.billed = _messages.ModelResponse(
             parts=[result.part],

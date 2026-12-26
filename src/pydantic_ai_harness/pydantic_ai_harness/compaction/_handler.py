@@ -330,6 +330,7 @@ def with_cleared_note(messages: list[ModelMessage], cleared: int) -> tuple[list[
             content=f'{text}\n\n{notes}' if text else notes,
             kind=previous.kind,
             metadata=metadata,
+            replaced_authority=previous.replaced_authority,
             own_model=previous.own_model,
         )
     else:
