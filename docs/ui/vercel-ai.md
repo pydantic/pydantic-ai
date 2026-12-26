@@ -305,6 +305,7 @@ A few things to know:
 - Consecutive text parts, such as Anthropic's separately cited blocks, are shown as one text part. Read citations from `citations` in the metadata, which match the combined text. When the frontend sends combined text back, its citations stay in the metadata but go to Anthropic as plain text.
 - Anchor positions count characters the way Python does. JavaScript counts some characters, such as emoji, as two, so slice `Array.from(text)` rather than the string itself.
 - Google and OpenAI Chat send citations at the end of the response. When a tool call follows the text, those citations don't reach the frontend, so they're also missing from the history it sends back.
+- A part's raw `provider_details['citations']` aren't sent to the frontend: only the [`provider_details` keys needed to continue the conversation](overview.md#what-it-doesnt-cover) are.
 
 ## Enqueued messages
 

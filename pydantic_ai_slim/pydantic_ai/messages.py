@@ -9936,9 +9936,10 @@ _REPLAYED_PART_DETAILS_KEYS: dict[str, frozenset[str]] = {
 """Part `provider_details` keys, by `part_kind`, that continuing the conversation reads besides `_KEPT_PART_DETAILS_KEYS`.
 
 They name provider state or repeat what the provider said, so `sanitize_messages` doesn't take them from a client.
-The UI adapters do send them, so a server that reloads a history it dumped sends the model the request it would have
-sent before the dump, and a computer call reloads with the `confirmation` its runner reads. Every key a model reads
-from a response part's `provider_details` to build a request is here, in `_KEPT_PART_DETAILS_KEYS`, in
+The Vercel AI adapter sends them, as do the AG-UI adapter's thinking and file carriers, so a server that reloads a
+history it dumped through the Vercel AI adapter sends the model the request it would have sent before the dump, and a
+computer call reloads with the `confirmation` its runner reads. Every key a model reads from a response part's
+`provider_details` to build a request is here, in `_KEPT_PART_DETAILS_KEYS`, in
 `_TOOL_SEARCH_REPLAYED_PART_DETAILS_KEYS` for a tool search part, or sent whole with a Google Interactions native
 step or a `CompactionPart`, with one deliberate exception: a text part's raw `citations`, which the Vercel adapter
 drops even though Anthropic and OpenAI Responses read them to build a request; the Vercel adapter still sends the
