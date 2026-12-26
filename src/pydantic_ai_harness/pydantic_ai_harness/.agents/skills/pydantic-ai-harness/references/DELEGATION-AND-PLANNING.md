@@ -707,6 +707,12 @@ annotation only counts if it checks it. `metadata={'background': 'optional'}` ad
 argument the model sets per call (your function never receives it; a tool with its own
 `run_in_background` parameter raises `UserError`).
 
+Pass `auto_background_after=<seconds>` to move a foreground call still running after that long to the
+background without restarting it, and `background_on_queued_work=True` to move it as soon as content is
+queued for the run (a user message or `ctx.enqueue()`), so the model can address it while the call runs.
+Both are off by default, apply to the calls `calls.background()` can move, and skip tools with
+`metadata={'background': False}`.
+
 Pass `calls=RunningCalls()` (from `pydantic_ai_harness`) to let external code move a running foreground
 call to the background without restarting it; combine `tools=[]` and `model_facing=False` alongside
 `calls=...` for host- or user-driven backgrounding only (no model instructions, automatic backgrounding,
