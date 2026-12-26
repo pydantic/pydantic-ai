@@ -273,7 +273,7 @@ async def test_duplicate_node_ids_error():
 
 @pytest.mark.parametrize('explicit_id', ['decision', None])
 async def test_generated_decision_id_skips_step_id(explicit_id: str | None):
-    """A step that takes a generated ID, by `node_id` or by function name, is not replaced by an unnamed node."""
+    """A step named `decision`, by `node_id` or by function name, keeps that ID, and the unnamed decision is renamed."""
     g = GraphBuilder(input_type=int, output_type=int)
 
     async def decision(ctx: StepContext[None, None, int]) -> int:
@@ -330,7 +330,9 @@ async def test_generated_ids_skip_each_other():
     g.add_edge(total, g.end_node)
     graph = g.build()
 
-    assert (first.id, second.id, third.id) == ('agg', 'agg_2', 'agg_3')
+    assert graph.nodes[NodeID('agg')] is first
+    assert graph.nodes[NodeID('agg_2')] is second
+    assert graph.nodes[NodeID('agg_3')] is third
     assert await graph.run(inputs=1) == 12
 
 

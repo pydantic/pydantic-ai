@@ -33,7 +33,7 @@ Each rule names its source. A PR that changes one changes documented behavior an
 
 - Tasks start in a fixed order: a broadcast starts its branches in `.to()` order, and a map starts one task per item in iteration order. A change to start order can break replay of a durable workflow that was paused across the upgrade. (#11408, [docs/graph/builder/parallel.md](../docs/graph/builder/parallel.md))
 - A join reduces outputs in completion order, not input order. This is documented behavior; do not sort inside the runner. (#11405, [docs/graph/builder/parallel.md](../docs/graph/builder/parallel.md#execution-order))
-- Node IDs are stable across rebuilds. A placeholder ID becomes its base name (`map`, `broadcast`, `decision`, or the reducer's name), with `_2`, `_3` suffixes in insertion order of `nodes`, skipping any ID another node already uses, and so does the `<source>_broadcast_fork` ID of an added broadcast fork (#16028). Mermaid output depends on that. (`id_types.py`, `_build_placeholder_node_id_remapping`)
+- Node IDs are stable across rebuilds. A placeholder ID becomes its base name (`map`, `broadcast`, `decision`, or the reducer's name), with `_2`, `_3` suffixes in insertion order of `nodes`, skipping any ID another node already uses, including the `<source>_broadcast_fork` ID of an added broadcast fork (#16028). Mermaid output depends on that. (`id_types.py`, `_build_placeholder_node_id_remapping`, `_normalize_forks`)
 - Task IDs and node run IDs come from two per-run counters, not `uuid4`, so a durable replay gets the same IDs. (#3460)
 
 ### Errors and cancellation
