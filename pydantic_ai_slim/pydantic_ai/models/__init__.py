@@ -2566,14 +2566,15 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         `needs_json_string_tool_returns`, a successful tool return of a string goes out as a `{"tool_output": ...}`
         JSON string field.
 
-        Subclasses normally don't need to override this. An agent run calls it on the history as stored before
-        each request attempt, so [`request`][pydantic_ai.models.Model.request] gets prepared messages, in the same
-        shape regardless of which provider produced the prior turn.
+        Subclasses normally don't need to override this. An agent run calls it on the history as stored before it
+        sends a request to [`request`][pydantic_ai.models.Model.request], so that sees the same shape regardless of
+        which provider produced the prior turn. A run resuming a suspended response calls it only when the history
+        holds instruction changes or capability parts.
 
-        Pass it a stored history, never its own output: it isn't idempotent. A second pass reads the notes,
-        `<system>` blocks and retry fences the first one added as user text, and notes or wraps them again. A model
-        that routes to other models, like [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel], returns the
-        history unchanged here and prepares it for each model it sends it to.
+        Pass it a stored history, never its own output: it isn't idempotent. A second pass notes and wraps again,
+        so text that already got a lookalike note gets another. A model that routes to other models, like
+        [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel], returns the history unchanged here and prepares
+        it for each model it sends it to.
 
         Args:
             messages: The history to pre-process.
