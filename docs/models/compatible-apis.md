@@ -585,6 +585,10 @@ agent = Agent(model)
 
 Model IDs with a `<vendor>/` prefix, such as `moonshotai/kimi-k3`, get the profile of their family, as [Other endpoints](#other-endpoints) explains. IDs without one, such as `deepseek-v4.1-flash`, get the profile OpenAI-compatible APIs share, which ignores the [`thinking`](../capabilities/thinking.md) setting. To control reasoning for those, set [`openai_reasoning_effort`][pydantic_ai.models.openai.OpenAIChatModelSettings.openai_reasoning_effort] to a level `GET https://api.inference.net/v1/models` [lists in the model's `reasoning_efforts`](https://inference.net/docs/api/reasoning/). That endpoint lists the current model IDs without an API key; Inference.net also publishes a [model catalog](https://inference.net/models/).
 
+### Cheaper Inference
+
+[Cheaper Inference](https://www.cheaperinference.com/docs) offers an OpenAI-compatible API at `https://api.cheaperinference.com/v1`. Use [`OpenAICompatibleProvider`][pydantic_ai.providers.openai_compatible.OpenAICompatibleProvider] with the stable name `'cheaperinference'`, that `base_url`, and your API key, following the [Other endpoints](#other-endpoints) example. Pass a model ID from its [model catalog](https://www.cheaperinference.com/models) unchanged to [`OpenAIChatModel`][pydantic_ai.models.openai.OpenAIChatModel]. IDs without a `vendor/` prefix use the shared OpenAI-compatible profile; configure a [model profile](#model-profile) when you need model-family-specific behavior.
+
 ### Oracle Cloud Infrastructure (OCI) Generative AI {#oci-generative-ai}
 
 [OCI Generative AI](https://docs.oracle.com/en-us/iaas/Content/generative-ai/home.htm) serves an [OpenAI-compatible API](https://docs.oracle.com/en-us/iaas/Content/generative-ai/openai-compatible-api.htm) at `https://inference.generativeai.<region>.oci.oraclecloud.com/openai/v1`. Create a [Generative AI API key](https://docs.oracle.com/en-us/iaas/Content/generative-ai/api-keys.htm) in the region of the model you want to use, and pass it as `api_key`:

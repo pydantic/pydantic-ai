@@ -62,6 +62,16 @@ OPENAI_API_KEY='your-api-key' \
   -m pydantic_ai_examples.pydantic_model
 ```
 
+#### Observability with Logfire
+
+To view example runs in [Logfire](../logfire.md), configure a Logfire project as described in [Using Logfire](../logfire.md#using-logfire), then run the example with [`logfire run`](https://pydantic.dev/docs/logfire/reference/cli/#run-run):
+
+```bash
+logfire run -m pydantic_ai_examples.pydantic_model
+```
+
+With uv, use `uv run logfire run -m pydantic_ai_examples.pydantic_model`. The command enables instrumentation for supported installed packages without editing the example; model-provider credentials are still required.
+
 ---
 
 You'll probably want to edit examples in addition to just running them. You can copy the examples to a new directory with:

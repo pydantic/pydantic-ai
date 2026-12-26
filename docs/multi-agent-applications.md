@@ -76,6 +76,7 @@ async def joke_factory(ctx: RunContext, count: int) -> list[str]:
     r = await joke_generation_agent.run(  # (4)!
         f'Please generate {count} jokes.',
         usage=ctx.usage,  # (5)!
+        usage_limits=ctx.usage_limits,
     )
     return r.output  # (6)!
 
@@ -102,7 +103,7 @@ RunUsage(
 2. Passing `name` is optional but recommended when you run more than one agent: it labels each agent's run span, so naming both lets you tell the parent and delegate apart in [Logfire](logfire.md). When omitted, the name is inferred from the variable the agent is assigned to and falls back to `'agent'` when it can't be (e.g. agents kept in a list or dict).
 3. The "delegate" agent, which is called from within a tool of the parent agent.
 4. Call the delegate agent from within a tool of the parent agent.
-5. Pass the usage from the parent agent to the delegate agent so the final [`result.usage`][pydantic_ai.agent.AgentRunResult.usage] includes the usage from both agents.
+5. Pass `usage=ctx.usage` so the final [`result.usage`][pydantic_ai.agent.AgentRunResult.usage] includes both agents, and `usage_limits=ctx.usage_limits` so the delegate checks the parent's limits during its run. Sharing usage alone does not share the limits. Pass `deps=ctx.deps` too if the delegate needs the same dependencies; a manually delegated run does not inherit these arguments automatically.
 6. Since the function returns `#!python list[str]`, and the `output_type` of `joke_generation_agent` is also `#!python list[str]`, we can simply return `#!python r.output` from the tool.
 
 _(This example is complete, it can be run "as is")_
