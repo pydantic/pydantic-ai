@@ -237,8 +237,8 @@ class AnthropicProvider(Provider[AsyncAnthropicClient]):
             # (https://platform.claude.com/docs/en/build-with-claude/structured-outputs/schema-rules#explicit-limits),
             # so they are set here rather than in the shared profile. `AnthropicModel` resets the limits to
             # the standard values per client, keeping the raised ones only on the plain `AsyncAnthropic`
-            # client the recording verified; the Google Cloud, Bedrock, Bedrock Mantle, and Claude Platform
-            # on AWS clients keep the standard limits, as does Bedrock Converse.
+            # client the recording verified; the Google Cloud, Bedrock, Bedrock Mantle, Vertex, Foundry, and
+            # Claude Platform on AWS clients keep the standard limits, as does Bedrock Converse.
             AnthropicModelProfile(
                 anthropic_max_strict_tools=_RAISED_MAX_STRICT_TOOLS
                 if raised_strict_schema_limits

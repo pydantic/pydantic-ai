@@ -516,13 +516,15 @@ _COUNT_TOKENS_SERVER_TOOLS_UNVERIFIED_CLIENTS = (
 _STRICT_SCHEMA_LIMITS_UNVERIFIED_CLIENTS = (AsyncAnthropicFoundry, AsyncAnthropicVertex)
 # Claude 5.6's raised strict-schema limits were verified live only on the plain `AsyncAnthropic` client (the
 # Claude API, the Pydantic AI Gateway's proxied plain client included). The Google Cloud, Bedrock, Bedrock
-# Mantle, and Claude Platform on AWS (`AsyncAnthropicAWS`, an `AsyncAnthropic` subclass) clients keep the
-# standard limits until theirs are verified.
+# Mantle, Vertex, Foundry, and Claude Platform on AWS (`AsyncAnthropicAWS`, an `AsyncAnthropic` subclass)
+# clients keep the standard limits until theirs are verified.
 _RAISED_STRICT_SCHEMA_LIMITS_UNVERIFIED_CLIENTS = (
     AsyncAnthropicAWS,
     AsyncAnthropicBedrock,
     AsyncAnthropicBedrockMantle,
+    AsyncAnthropicFoundry,
     AsyncAnthropicGoogleCloud,
+    AsyncAnthropicVertex,
 )
 # Fast mode is documented for these models on Claude Models on Google Cloud but not on the Claude API, where
 # the API rejects `speed: 'fast'`; the Google Cloud client opts them back in.
@@ -1185,7 +1187,8 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         Anthropic's strict-schema limits are only checked on the clients they were verified on, and a user whose
         Vertex or Foundry deployment is known to enforce them can opt in with `anthropic_enforces_strict_schema_limits`.
         Claude 5.6's raised limits are likewise only kept on the plain `AsyncAnthropic` client they were verified
-        on; the Google Cloud, Bedrock, Bedrock Mantle, and Claude Platform on AWS clients keep the standard limits.
+        on; the Google Cloud, Bedrock, Bedrock Mantle, Vertex, Foundry, and Claude Platform on AWS clients keep
+        the standard limits.
 
         `ComputerTool` is left out of `supported_native_tools` on the Vertex AI, Foundry and Claude Platform on AWS
         clients, where it is unverified. A user who has checked it there can add it to `supported_native_tools`.
@@ -1315,9 +1318,9 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
     ) -> ModelProfile:
         """Turn the strict-schema limit checks off on the clients they were not verified on.
 
-        Vertex and Foundry keep the standard limits unchecked; the Google Cloud, Bedrock, Bedrock Mantle, and
-        Claude Platform on AWS clients keep the standard limits checked, because Claude 5.6's raised limits
-        were verified live only on the plain `AsyncAnthropic` client.
+        Vertex and Foundry keep the standard limits unchecked unless the user opts in; the Google Cloud, Bedrock,
+        Bedrock Mantle, Vertex, Foundry, and Claude Platform on AWS clients keep the standard limits, because
+        Claude 5.6's raised limits were verified live only on the plain `AsyncAnthropic` client.
         """
         if isinstance(client, _STRICT_SCHEMA_LIMITS_UNVERIFIED_CLIENTS):
             profile = merge_profile(profile, AnthropicModelProfile(anthropic_enforces_strict_schema_limits=False))
