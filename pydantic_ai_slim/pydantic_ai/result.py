@@ -798,6 +798,13 @@ class StreamedRunResult(Generic[AgentDepsT, OutputDataT]):
     _settled: AgentRunResult[OutputDataT] | None = field(default=None, init=False)
     """The settled result `result` built, so saving it to a store updates the one every later `result` returns."""
 
+    _stream_exited: bool = field(default=False, init=False)
+    """Whether the model-request stream this result streams from has exited.
+
+    The graph commits the streamed response to its history when that stream exits, so until then
+    `_settled_full_history` takes the response from this result's own copy of the history instead.
+    """
+
     is_complete: bool = field(default=False, init=False)
     """Whether the stream has all been received.
 
@@ -919,10 +926,16 @@ class StreamedRunResult(Generic[AgentDepsT, OutputDataT]):
 
         if not record.full or record.messages is None:
             return AppendedMessages()
-        # The run kept its full history when it ended, with the streamed response, which the run commits itself, but
-        # not the request with the tool returns the stream added to its copy after it. Content queued at a deferred
-        # pause is in both, recorded before the run committed the response, so the copy's order is kept for it.
-        added = [message for message in self._all_messages[start:] if isinstance(message, _messages.ModelRequest)]
+        streamed = self._all_messages[start:]
+        if not self._stream_exited:
+            # The graph commits the streamed response only when the model-request stream exits, which an
+            # in-block first read precedes, so the copy's tail holds the response and its tool returns.
+            added = streamed
+        else:
+            # The record already holds the committed response, but not the request with the tool returns the
+            # stream added to its copy after it. Content queued at a deferred pause is in both, recorded before
+            # the response was committed, so the copy's order is kept for it.
+            added = [message for message in streamed if isinstance(message, _messages.ModelRequest)]
         in_copy = {id(message) for message in added}
         kept = [message for message in record.messages if id(message) not in in_copy]
         return AppendedMessages([*kept, *added], record.new_message_index, full=True)
