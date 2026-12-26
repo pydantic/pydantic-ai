@@ -65,6 +65,10 @@ _MODULE_PROTOCOLS: dict[str, Protocol] = {
     'test_openai_live_ws_and_http': 'openai-live',
     'test_elevenlabs_agents_ws_and_http': 'elevenlabs-agents',
 }
+# Feature modules parametrized over providers, whose cassettes are named by the case id in brackets.
+_FEATURE_CASE_PROTOCOLS: dict[str, dict[str, Protocol]] = {
+    'test_framing_notes_ws': {'openai': 'openai', 'openai_live': 'openai-live', 'gemini': 'gemini'},
+}
 _PARITY_PROTOCOLS: dict[str, Protocol] = {
     'openai': 'openai',
     'gateway-openai': 'openai',
@@ -87,6 +91,8 @@ def cassette_protocol(path: Path) -> Protocol:
     module = path.parent.name
     if module == 'test_gateway_ws':
         return 'gemini' if 'gemini' in path.stem else 'openai'
+    if (cases := _FEATURE_CASE_PROTOCOLS.get(module)) is not None:
+        return cases[path.stem.split('[', 1)[1].rstrip(']')]
     if module in ('test_parity_ws', 'test_parity_ws_and_http'):
         variant = path.stem.split('[', 1)[1].rstrip(']')
         return next(
