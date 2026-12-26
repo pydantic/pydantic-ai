@@ -1665,7 +1665,7 @@ class TestRetryOnModelErrors:
         )
 
         assert (state, calls) == ('failed', [])
-        assert errors == ['A journaled model error could not be rebuilt: {}']
+        assert errors == ['A journaled model error could not be rebuilt by this worker.']
 
 
 class TestExecutionAttempt:

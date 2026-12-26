@@ -194,5 +194,5 @@ def _raise_recorded_model_error(value: object) -> None:
     if not (is_str_dict(value) and _MODEL_ERROR_KEY in value):
         return
     if (error := rebuild_model_error(value[_MODEL_ERROR_KEY])) is None:
-        raise UserError(f'A journaled model error could not be rebuilt: {value[_MODEL_ERROR_KEY]!r}')
+        raise UserError('A journaled model error could not be rebuilt by this worker.')
     raise error
