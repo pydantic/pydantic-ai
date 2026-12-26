@@ -342,7 +342,7 @@ async def test_invalid_extra_body(body: object):
     with pytest.raises(UserError, match=r'Cloudflare.*extra_body'):
         await captured.model.decide(
             DecisionRequest(state='state', questions={'q': NoulQuestion(instructions='Question?')}),
-            {'extra_body': body},
+            {'extra_body': body},  # pyright: ignore[reportArgumentType]
         )
     assert captured.requests == []
 

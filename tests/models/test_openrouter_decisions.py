@@ -331,7 +331,7 @@ async def test_unencodable_extra_body():
 async def test_non_mapping_extra_body():
     """A non-mapping `extra_body` is rejected naming OpenRouter before any request is sent."""
     with pytest.raises(UserError, match='`extra_body` must be a mapping to send it to OpenRouter'):
-        await mock_model(ok()).decide(REQUEST, {'extra_body': ['not-a-mapping']})
+        await mock_model(ok()).decide(REQUEST, {'extra_body': ['not-a-mapping']})  # pyright: ignore[reportArgumentType]
 
 
 async def test_images_are_refused():

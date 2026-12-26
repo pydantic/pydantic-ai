@@ -2247,7 +2247,10 @@ def test_model_json_schema_with_capabilities():
                             'title': 'Service Tier',
                             'type': 'string',
                         },
-                        'extra_body': {'title': 'Extra Body'},
+                        'extra_body': {
+                            'anyOf': [{'additionalProperties': True, 'type': 'object'}, {'type': 'null'}],
+                            'title': 'Extra Body',
+                        },
                     },
                     'title': 'ModelSettings',
                     'type': 'object',
@@ -3952,6 +3955,18 @@ def test_model_json_schema_with_capabilities():
             'type': 'object',
         }
     )
+
+
+@pytest.mark.skipif(not jsonschema_imports_successful(), reason='jsonschema not installed')
+def test_model_json_schema_rejects_non_mapping_extra_body():
+    # Unit (not VCR): this pins the generated schema's own validation, which no API response produces — no cassette could exercise it.
+    """`ModelSettings.extra_body` is typed `Mapping[str, object] | None`, so the generated spec schema rejects a non-mapping value while accepting a mapping or `None`."""
+    schema = AgentSpec.model_json_schema_with_capabilities()
+    validator = validator_for(schema)(schema)
+
+    assert list(validator.iter_errors({'model_settings': {'extra_body': ['not-a-mapping']}}))
+    assert list(validator.iter_errors({'model_settings': {'extra_body': {'key': 1}}})) == []
+    assert list(validator.iter_errors({'model_settings': {'extra_body': None}})) == []
 
 
 def test_model_json_schema_with_custom_capabilities():

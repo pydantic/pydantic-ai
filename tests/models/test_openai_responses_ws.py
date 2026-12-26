@@ -3185,7 +3185,7 @@ async def test_socket_extra_body_cannot_change_the_frame(
     allow_model_requests: None, sockets: SocketHarness, extra_body: object
 ):
     # Exercise malformed runtime settings outside the declared type.
-    settings: OpenAIResponsesModelSettings = {'extra_body': extra_body}
+    settings: OpenAIResponsesModelSettings = {'extra_body': extra_body}  # pyright: ignore[reportAssignmentType]
     model = websocket_model()
     async with model:
         with pytest.raises(UserError, match='Responses WebSocket `extra_body`'):

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, TypeAlias
 
@@ -843,8 +844,8 @@ class ModelSettings(TypedDict, total=False):
     mapping table applies to them.
     """
 
-    extra_body: object
-    """Extra body to send to the model.
+    extra_body: Mapping[str, object] | None
+    """Extra body to send to the model. `None` adds no fields of your own, and clears an `extra_body` set at a lower level, such as on the model or agent. Fields the model class adds itself are still sent.
 
     Supported by:
 

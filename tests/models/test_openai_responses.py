@@ -16035,7 +16035,7 @@ async def test_responses_count_tokens_rejects_extra_body_without_string_keys(all
     """
     mock_client = MockOpenAIResponses.create_mock([])
     model = OpenAIResponsesModel('gpt-5', provider=OpenAIProvider(openai_client=mock_client))
-    settings = OpenAIResponsesModelSettings(extra_body={1: 'x'})
+    settings = OpenAIResponsesModelSettings(extra_body={1: 'x'})  # pyright: ignore[reportArgumentType]
 
     with pytest.raises(UserError, match='`extra_body` must have string keys'):
         await model.count_tokens([ModelRequest.user_text_prompt('hi')], settings, ModelRequestParameters())

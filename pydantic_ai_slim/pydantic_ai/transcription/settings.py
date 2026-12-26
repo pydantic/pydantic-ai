@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
 from typing_extensions import TypedDict
 
@@ -66,8 +66,8 @@ class TranscriptionSettings(TypedDict, total=False):
     Never recorded in OpenTelemetry spans.
     """
 
-    extra_body: object
-    """Extra body to send to the model.
+    extra_body: Mapping[str, object] | None
+    """Extra body to send to the model. `None` adds no fields of your own, and clears an `extra_body` set at a lower level.
 
     This follows the existing `ModelSettings` and `EmbeddingSettings` escape-hatch pattern.
     Prefer provider-prefixed typed settings when a setting is part of the supported public API.

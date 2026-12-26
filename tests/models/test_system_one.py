@@ -500,7 +500,7 @@ async def test_extra_headers_override_provider_api_key(allow_model_requests: Non
 async def test_extra_body_must_be_a_mapping(allow_model_requests: None):
     agent = Agent(mock_model(ticket_answers), output_type=Ticket)
     with pytest.raises(UserError, match='`extra_body` must be a mapping'):
-        await agent.run('Charged twice.', model_settings={'extra_body': ['not', 'a', 'mapping']})
+        await agent.run('Charged twice.', model_settings={'extra_body': ['not', 'a', 'mapping']})  # pyright: ignore[reportArgumentType]
 
 
 async def test_extra_body_that_will_not_encode(allow_model_requests: None):
