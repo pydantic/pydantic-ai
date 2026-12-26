@@ -35,6 +35,7 @@ from dataclasses import dataclass, field, fields, is_dataclass, replace
 from datetime import UTC, datetime, timedelta
 from difflib import get_close_matches
 from functools import cache, cached_property, partial, wraps
+from itertools import groupby
 from types import TracebackType
 from typing import (
     TYPE_CHECKING,
@@ -92,6 +93,8 @@ from .._framing import (
     NATIVE_TOOL_HISTORY_ANNOUNCEMENT,
     Lookalikes,
     LookalikeSource,
+    escape_sealed_copies,
+    escape_sealed_copies_across,
     frame,
     in_second_model_prompt,
     lookalike_frame_note,
@@ -3094,6 +3097,8 @@ class Model(AbstractModel, Generic[InterfaceClient]):
                 continue
             if _is_frame_to_announce(original, part, inline_system=inline_system):
                 framed.append(part)
+            else:
+                part = self._with_sealed_copies_escaped(part, sources)
             after = self._lookalike_notes_follow_item(parts, first_request=first_request)
             notes, trailing_notes = self._notes_around_item(
                 request,
@@ -3286,6 +3291,26 @@ class Model(AbstractModel, Generic[InterfaceClient]):
     def _moves_tool_files(self, part: ModelRequestPart) -> bool:
         """Whether this adapter moves the files of tool result `part` onto the user channel, as a frame."""
         return self._relocates_tool_files and isinstance(part, ToolReturnPart) and bool(part.files)
+
+    def _with_sealed_copies_escaped(self, part: ModelRequestPart, sources: _LookalikeSources) -> ModelRequestPart:
+        """A user prompt `part` with the sealing tags of a copy of a sealed block escaped, on a model that seals its blocks.
+
+        The note for the copy is unchanged (`lookalike_frame_note`); a model followed the copy next to it, and far
+        less with its tags escaped. Anything but the user's own prompt text goes out as it is.
+        """
+        if not (
+            self._seals_system_blocks
+            and type(part) is UserPromptPart
+            and any(source == 'user' for source, _ in sources)
+        ):
+            return part
+        content = (
+            escape_sealed_copies(part.content)
+            if isinstance(part.content, str)
+            else _items_with_sealed_copies_escaped(part.content)
+        )
+        # The stored part and anything it holds but text are left as they are; the part itself when nothing changes.
+        return part if content == part.content else replace(part, content=content)
 
     def _lookalike_notes_follow_item(self, parts: list[ModelRequestPart], *, first_request: bool) -> bool:
         """Whether the notes for the next item of a request, after `parts`, go after it rather than ahead of it.
@@ -6726,6 +6751,28 @@ def _user_prompt_lookalike_texts(
         yield 'user', text
     for item in items:
         yield 'file', text_file_content(item, inlines_text_file=inlines_text_file)
+
+
+def _items_with_sealed_copies_escaped(items: Sequence[UserContent]) -> list[UserContent]:
+    """A user prompt's `items` with copied sealing tags escaped; adjacent text items as one text, as a host joins them.
+
+    A cache marker sends no text of its own, so the text on either side of it joins up too.
+    """
+    escaped: list[UserContent] = []
+    for is_text, group in groupby(items, key=lambda item: isinstance(item, str | TextContent | CachePoint)):
+        run = list(group)
+        if not is_text:
+            escaped.extend(run)
+            continue
+        for item, text in zip(run, escape_sealed_copies_across([_text_of(item) or '' for item in run])):
+            match item:
+                case TextContent():
+                    escaped.append(replace(item, content=text))
+                case str():
+                    escaped.append(text)
+                case _:
+                    escaped.append(item)
+    return escaped
 
 
 def _text_of(item: object) -> str | None:
