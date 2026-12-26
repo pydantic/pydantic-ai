@@ -3827,8 +3827,8 @@ def test_dump_load_merged_text_keeps_the_provider_fields_it_can() -> None:
 
 @requires_ag_ui('0.1.11')
 def test_a_thinking_parts_empty_provider_details_drop_on_the_round_trip() -> None:
-    """A thinking part's empty `provider_details` reload as `None`: thinking parts keep only the keys continuing
-    the conversation reads for their kind, so nothing replay doesn't need reaches the client.
+    """A thinking part's empty `provider_details` reload as `None`: in the part's metadata, thinking parts keep only
+    the keys that continuing the conversation reads for their kind, so the empty dict isn't carried.
 
     It is a unit test on a hand-built response: it pins the persisted format, which no recorded request shows.
     """
