@@ -597,6 +597,9 @@ ROUTE_CASES: list[tuple[str, str, str, bool]] = [
     ('openai_compatible', 'OpenAICompatibleProvider', 'qwen/qwen3.8-27b', True),
     ('openai_compatible', 'OpenAICompatibleProvider', 'anthropic/claude-haiku-5-5', False),
     ('openai_compatible', 'OpenAICompatibleProvider', 'plain-local-model', True),
+    # Muse Glimmer's weights are public, unlike the Muse models on Meta's own API.
+    ('openai_compatible', 'OpenAICompatibleProvider', 'Muse-Glimmer-1.5-30B-8bit', True),
+    ('openai_compatible', 'OpenAICompatibleProvider', 'muse-spark-1.0', False),
     ('litellm', 'LiteLLMProvider', 'deepseek/deepseek-v4-pro', True),
     ('litellm', 'LiteLLMProvider', 'openai/gpt-6-luna', False),
     ('openrouter', 'OpenRouterProvider', 'qwen/qwen3.8-27b', True),

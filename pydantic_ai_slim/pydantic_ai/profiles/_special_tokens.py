@@ -68,6 +68,7 @@ _CLOSED_MODEL_PREFIXES: Final = (
     'command',
     'gemini',
     'grok',
+    # Meta's hosted Muse models. Muse Glimmer is the exception below.
     'muse-',
     'nova-',
     'sonar',
@@ -90,9 +91,17 @@ _CLOSED_MODEL_PREFIXES: Final = (
 )
 
 
+_OPEN_WEIGHT_PREFIXES: Final = (
+    'gpt-oss',
+    # Meta publishes Muse Glimmer's weights and chat template, so a self-hosted server renders it like any open model.
+    'muse-glimmer',
+)
+"""Open-weight models whose names start like a closed model's."""
+
+
 def _is_closed_model(model_name: str) -> bool:
     bare_name = model_name.lower().removeprefix('~').rpartition('/')[2]
-    return bare_name.startswith(_CLOSED_MODEL_PREFIXES) and not bare_name.startswith('gpt-oss')
+    return bare_name.startswith(_CLOSED_MODEL_PREFIXES) and not bare_name.startswith(_OPEN_WEIGHT_PREFIXES)
 
 
 def special_token_route_profile(route: _SpecialTokenRoute, model_name: str) -> ModelProfile:
