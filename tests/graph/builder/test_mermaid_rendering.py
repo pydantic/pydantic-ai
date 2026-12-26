@@ -34,10 +34,6 @@ class SimpleState:
         'null',
         '2026',
         '2026-12-26',
-        '08',
-        '1e5',
-        '0o7',
-        '+.5',
         'Import: \U0001f600 \x85\u2028\x7f',
     ],
 )
@@ -66,6 +62,14 @@ def test_render_keeps_already_quoted_title(title: str):
     g.add_edge(g.start_node, g.end_node)
 
     assert g.build().render(title=title).split('\n')[:3] == ['---', f'title: {title}', '---']
+
+
+@pytest.mark.parametrize('title', ['08', '1e5', '0o7', '+.5'])
+def test_render_quotes_title_that_mermaid_reads_as_number(title: str):
+    g = GraphBuilder()
+    g.add_edge(g.start_node, g.end_node)
+
+    assert g.build().render(title=title).split('\n')[:3] == ['---', f'title: "{title}"', '---']
 
 
 async def test_render_with_step_label():
