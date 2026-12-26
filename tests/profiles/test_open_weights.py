@@ -71,6 +71,11 @@ async def sent_request(
         (MUSE, 'high', 'high'),
         (DEEPSEEK, 'medium', 'high'),
         (DEEPSEEK, 'max', 'max'),
+        # The release's own name, with no suffix.
+        ('Qwen3.8-Flash-Next', 'high', 'xhigh'),
+        ('Qwen4-35B-A3B', 'medium', 'high'),
+        ('Muse-Glimmer-1.5', False, 'low'),
+        ('DeepSeek-V4.1-Flash-1214', 'max', 'max'),
         ('some-other-model', 'high', None),
         (f'some-gateway/{QWEN4}', 'high', None),
     ],
