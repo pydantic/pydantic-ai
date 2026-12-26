@@ -68,8 +68,20 @@ run, call it on `result.workspace`. With only a stored ref, for example in a dow
 capability that created the sandbox (`DockerContainer`, `E2BSandbox` and the other harness sandboxes that create their
 own environment; wrappers such as `BubblewrappedWorkspace` have none), configured the same way (its `working_dir` and
 `env` carry over), in `Workspace(...)`: the backend attaches on first use, without starting a run. Serve only paths the app chose: `read_file` doesn't confine a path to the working
-directory (absolute paths and `..` reach any file the environment can read), so check a path from the client or the
-model with `realpath` against `working_dir()` first.
+directory (absolute paths and `..` reach any file the environment can read), so check a path from the client with
+`await workspace.in_working_dir(path)` first. That keeps the read inside the working directory, but the client still
+picks which file there it gets, so keep nothing in the working directory the user shouldn't have.
+
+To let the model pick the files the user gets, instruct it "To give the user a file, link it as
+[name](sandbox:/absolute/path)." and add `file_links(part.content)` (from `pydantic_ai.workspaces`) to each reply
+`TextPart`'s `citations`. It is a pure function returning one `Citation` per link outside code, with a
+`FileCitationSource` whose `location.path` is the absolute path in the workspace of `result.response.workspace_ref`,
+and an anchor on the link so a UI can swap in its own download URL. The citations then travel with message history
+and UI adapters like web citations. Read one with `await workspace.read_file(source)`, which reads only inside the
+working directory and raises `PermissionError` otherwise. It doesn't check that the model linked the file: history a
+client sends back can name any file in the working directory, such as a `.env` or spilled tool output. To serve only
+the files the model linked, look the citation up in history the server stored, never in client-sent history, and read
+it from the workspace of the `workspace_ref` the server kept.
 
 `move(src, dst)` and `copy(src, dst)` take `dst` as the new path (never a directory to put `src` in), replace a file
 there and raise `IsADirectoryError` for a directory there (`NotADirectoryError` for a file there when `src` is a directory).
