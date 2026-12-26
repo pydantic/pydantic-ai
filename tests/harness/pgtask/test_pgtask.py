@@ -1654,7 +1654,12 @@ class TestRetryOnModelErrors:
             pytest.param({}, id='unknown-record'),
             pytest.param(
                 {
-                    'error': {'type': 'ModelAPIError', 'model_name': 'm', 'message': 'unavailable'},
+                    'error': {
+                        'module': 'pydantic_ai.exceptions',
+                        'qualname': 'ModelAPIError',
+                        'args': ['m', 'unavailable'],
+                        'state': None,
+                    },
                     'streamed': {'kind': 'response', 'parts': [{'part_kind': 'unknown', 'content': 'secret output'}]},
                 },
                 id='invalid-streamed-response',
