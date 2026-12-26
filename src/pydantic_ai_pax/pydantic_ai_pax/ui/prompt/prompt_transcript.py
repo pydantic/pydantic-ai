@@ -564,11 +564,11 @@ class MarkdownBlock(io.StringIO):
         """The code block `lines` as one that pans, or `None` when it fits or `width` leaves its scrollbar no room."""
         if width < MIN_WIDTH:
             return None
-        whole = tuple(line.unwrapped() for line in lines)
-        cells = max(line.cells for line in whole)
+        unwrapped = tuple(line.unwrapped() for line in lines)
+        cells = max(line.cells for line in unwrapped)
         if cells <= width:
             return None
-        return CodeRun(top=top, lines=whole, width=width, cells=cells, offsets=self._offsets, block=block)
+        return CodeRun(top=top, lines=unwrapped, width=width, cells=cells, offsets=self._offsets, block=block)
 
     def continued(self, *, width: int, pan: bool = False) -> tuple[bool, ...]:
         """Per row at `width`, whether it wraps on from the row above rather than starting a line."""
