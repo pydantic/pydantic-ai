@@ -424,7 +424,7 @@ class TestLogfireHistorySource:
             assert "attributes->>'gen_ai.agent.call.id' <> ''" in sql
             assert 'span_id =' not in sql
         list_sql, history_sql = client.calls[1][0], client.calls[2][0]
-        assert list_sql.startswith("SELECT attributes->>'gen_ai.agent.call.id' AS run_id,")
+        assert "FROM (SELECT attributes->>'gen_ai.agent.call.id' AS run_id," in list_sql
         assert f"(attributes->>'gen_ai.agent.call.id' = '{OTHER_RUN}')" in history_sql
         search_sql, search_limit = client.calls[0]
         assert search_sql.startswith("SELECT run_id, conversation_id, messages FROM (SELECT attributes->>'gen_ai.agent")
@@ -592,6 +592,25 @@ class TestLogfireHistorySource:
         assert (default + timedelta(days=30), default_end) == (IsNow(tz=UTC), None)
         assert [(start + timedelta(days=1), end) for start, end in one_day] == [(IsNow(tz=UTC), None)] * 3
 
+    async def test_a_run_with_several_spans_is_listed_once_and_read_from_its_latest(self) -> None:
+        """#19918: a retried or resumed run can record its run id on more than one span.
+
+        Logfire groups the spans by run id, so the listing limit counts runs, and a run started when its first span
+        did. Its history is read from its latest span.
+        """
+        client = FakeClient()
+        source = LogfireHistorySource(client, service_name='svc')
+        await source.list_runs()
+        await source.run_history(run_id=RUN)
+        (list_sql, list_limit), (history_sql, history_limit) = client.calls
+        assert list_sql.startswith('SELECT run_id, max(conversation_id) AS conversation_id, ')
+        assert 'min(start_timestamp) AS start_timestamp FROM (SELECT ' in list_sql
+        assert list_sql.endswith(') GROUP BY run_id ORDER BY min(start_timestamp) DESC')
+        assert list_limit == 10_000
+        # The query API returns rows in the order asked for, so the one row read is the run's latest span.
+        assert history_sql.endswith('ORDER BY start_timestamp DESC')
+        assert history_limit == 1
+
     async def test_list_runs(self) -> None:
         client = FakeClient(
             [{'run_id': 's1', 'conversation_id': 'c1', 'agent_name': 'a', 'start_timestamp': '2026-12-11T10:00:00Z'}]
@@ -608,7 +627,7 @@ class TestLogfireHistorySource:
         client = FakeClient(newest_first)
         runs = await LogfireHistorySource(client, service_name='svc').list_runs()
         ((sql, limit),) = client.calls
-        assert sql.endswith('ORDER BY start_timestamp DESC')
+        assert sql.endswith('ORDER BY min(start_timestamp) DESC')
         assert limit == 10_000
         assert [r.run_id for r in runs] == ['s1', 's2']
 

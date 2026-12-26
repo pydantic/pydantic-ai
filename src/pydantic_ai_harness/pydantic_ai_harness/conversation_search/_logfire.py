@@ -567,11 +567,19 @@ class LogfireHistorySource:
 
         With `agents='self'` the searching agent is only known inside a search, so called directly this returns `[]`;
         pass `agents='all'` or a list of names to list runs outside a search.
+
+        A run with several spans, as a retried or resumed run can have, is listed once, started when its first span did,
+        so `MAX_LISTED_RUNS` counts runs, not spans.
         """
-        sql = (
+        spans = (
             f'SELECT {_RUN_ID} AS run_id, {_CONVERSATION_ID} AS conversation_id, '
             "attributes->>'gen_ai.agent.name' AS agent_name, start_timestamp "
-            f'FROM records WHERE {self._where(None, None)} ORDER BY start_timestamp DESC'
+            f'FROM records WHERE {self._where(None, None)}'
+        )
+        # A run's spans share its conversation and agent name, so `max` only picks the one value they hold.
+        sql = (
+            'SELECT run_id, max(conversation_id) AS conversation_id, max(agent_name) AS agent_name, '
+            f'min(start_timestamp) AS start_timestamp FROM ({spans}) GROUP BY run_id ORDER BY min(start_timestamp) DESC'
         )
         return [
             RunRecord(
@@ -592,14 +600,15 @@ class LogfireHistorySource:
         With `agents='self'`, called outside a search, every run is out of scope; pass `agents='all'` or names instead.
 
         The history is the run's as it stood when the run ended: if a compaction ran during the run, this holds its
-        summary, not the messages it dropped.
+        summary, not the messages it dropped. A run with several spans, as a retried or resumed run can have, is read
+        from its latest.
         """
         if not _valid_run_id(run_id):
             return []
         sql = (
             "SELECT attributes->'pydantic_ai.all_messages' AS messages, "
             "attributes->>'pydantic_ai.new_message_index' AS new_index "
-            f'FROM records WHERE {self._where(None, run_id)}'
+            f'FROM records WHERE {self._where(None, run_id)} ORDER BY start_timestamp DESC'
         )
         rows = await self._query(sql, 1)
         if not rows:
