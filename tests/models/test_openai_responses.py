@@ -1207,6 +1207,23 @@ async def test_openai_responses_gpt_5_4_minimal_thinking_uses_low_effort(
 
 
 @pytest.mark.vcr(additional_matchers=['body'])
+async def test_openai_responses_tool_name_outside_charset_hint(allow_model_requests: None, openai_api_key: str):
+    """The Responses API rejects a dotted tool name with a 400; the error hints at the tool and how to rename it."""
+    model = OpenAIResponsesModel('gpt-6.1-terra', provider=OpenAIProvider(api_key=openai_api_key))
+    agent = Agent(model, tools=[Tool(lambda: 'ok', name='admin.tools.list')])
+    with pytest.raises(ModelHTTPError) as exc_info:
+        await agent.run('Call the tool.')
+
+    assert isinstance(exc_info.value, ModelRequestRejectedError)
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.hint == (
+        'This API only accepts letters, digits, `_` and `-` in a tool name, which rules out '
+        "'admin.tools.list'. Rename a tool with `name=` where it is defined or with `.renamed()` on its toolset, "
+        'or change the prefix that adds the characters'
+    )
+
+
+@pytest.mark.vcr(additional_matchers=['body'])
 @pytest.mark.parametrize(
     'model_name,thinking,expected_effort',
     [

@@ -2,9 +2,9 @@
 
 from __future__ import annotations as _annotations
 
-from collections.abc import Generator, Mapping
+from collections.abc import Generator, Mapping, Set as AbstractSet
 from contextlib import contextmanager
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx2
 from openai import (
@@ -43,17 +43,32 @@ from .._transport_errors import transport_error_message
 TRANSPORT_STATUS_ERRORS = (httpx2.HTTPStatusError, _LegacyHTTPStatusError)
 """A status a retrying transport gave up on, on an `httpx2` or a legacy `httpx` client, which `openai` doesn't wrap."""
 
+if TYPE_CHECKING:
+    from ...tools import ToolDefinition
+
 
 @contextmanager
 def map_api_errors(
-    model_name: str, model_id_namespace: str = 'openai', *, forced_tool_choice: bool = False
+    model_name: str,
+    model_id_namespace: str = 'openai',
+    *,
+    forced_tool_choice: bool = False,
+    tool_defs: Mapping[str, ToolDefinition] | None = None,
+    url_derived_toolset_ids: AbstractSet[str] | None = None,
 ) -> Generator[None]:
     """Raise the Pydantic AI error for an OpenAI SDK error; `forced_tool_choice` is whether the request forced a tool."""
     try:
         yield
     except APIStatusError as e:
         if e.status_code >= 400:
-            raise map_status_error(e, model_name, model_id_namespace, forced_tool_choice=forced_tool_choice) from e
+            raise map_status_error(
+                e,
+                model_name,
+                model_id_namespace,
+                forced_tool_choice=forced_tool_choice,
+                tool_defs=tool_defs,
+                url_derived_toolset_ids=url_derived_toolset_ids,
+            ) from e
         raise ModelAPIError(model_name=model_name, message=e.message) from e  # pragma: lax no cover
     except APIConnectionError as e:
         raise map_connection_error(e, model_name) from e
@@ -63,7 +78,12 @@ def map_api_errors(
         raise _model_errors.stream_error(model_name, e.message, e.body) from e
     except TRANSPORT_STATUS_ERRORS as e:
         raise map_transport_status_error(
-            e, model_name, model_id_namespace, forced_tool_choice=forced_tool_choice
+            e,
+            model_name,
+            model_id_namespace,
+            forced_tool_choice=forced_tool_choice,
+            tool_defs=tool_defs,
+            url_derived_toolset_ids=url_derived_toolset_ids,
         ) from e
     except (httpx2.TransportError, _LegacyTransportError) as e:
         # For a streamed request, `openai` reads the body of an error status outside its own transport error handling,
@@ -82,7 +102,13 @@ def map_api_errors(
 
 
 def map_status_error(
-    e: APIStatusError, model_name: str, model_id_namespace: str, *, forced_tool_choice: bool = False
+    e: APIStatusError,
+    model_name: str,
+    model_id_namespace: str,
+    *,
+    forced_tool_choice: bool = False,
+    tool_defs: Mapping[str, ToolDefinition] | None = None,
+    url_derived_toolset_ids: AbstractSet[str] | None = None,
 ) -> ModelHTTPError:
     return status_error(
         model_name,
@@ -94,6 +120,8 @@ def map_status_error(
         message=e.message,
         headers=dict(e.response.headers),
         forced_tool_choice=forced_tool_choice,
+        tool_defs=tool_defs,
+        url_derived_toolset_ids=url_derived_toolset_ids,
     )
 
 
@@ -103,6 +131,8 @@ def map_transport_status_error(
     model_id_namespace: str,
     *,
     forced_tool_choice: bool = False,
+    tool_defs: Mapping[str, ToolDefinition] | None = None,
+    url_derived_toolset_ids: AbstractSet[str] | None = None,
 ) -> ModelHTTPError:
     """The error for a status a retrying transport gave up on, which `openai` lets through unwrapped."""
     body, error, text = _model_errors.transport_error_body(e.response)
@@ -118,6 +148,8 @@ def map_transport_status_error(
         headers=dict(e.response.headers),
         error_object=error,
         forced_tool_choice=forced_tool_choice,
+        tool_defs=tool_defs,
+        url_derived_toolset_ids=url_derived_toolset_ids,
     )
 
 
@@ -133,6 +165,8 @@ def status_error(
     headers: Mapping[str, str] | None = None,
     error_object: Mapping[str, object] | None = None,
     forced_tool_choice: bool = False,
+    tool_defs: Mapping[str, ToolDefinition] | None = None,
+    url_derived_toolset_ids: AbstractSet[str] | None = None,
 ) -> ModelHTTPError:
     """The error for an HTTP error status, which a batch also reports for each request that failed.
 
@@ -188,6 +222,7 @@ def status_error(
         body=body,
         headers=headers,
         suggested_model_id=suggested_model_id,
+        hint=_model_errors.invalid_tool_name_hint(status_code, message, tool_defs, url_derived_toolset_ids),
         provider_error_code=code,
         provider_error_type=error_type,
     )
