@@ -869,6 +869,21 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
 
         assert summarize.calls == 1
 
+    async def test_an_unmeasured_filtered_record_is_left_to_the_next_handler_and_counted(self):
+        filtered = ModelResponse(
+            parts=[TextPart('<summary>partial</summary>')],
+            finish_reason='content_filter',
+            usage=RequestUsage(unmeasured_requests=1),
+        )
+        recorder = Recorder(record=filtered)
+        summarize = Summarize()
+        agent = Agent(FunctionModel(recorder), capabilities=[InContextCompaction(), summarize])
+
+        result = await agent.run('next', message_history=history(), compact={'reason': 'threshold'})
+
+        assert summarize.calls == 1
+        assert result.usage.unmeasured_requests == 1
+
     async def test_sends_no_earlier_agent_instructions(self):
         recorder = Recorder(record='<summary>s</summary>')
         agent = Agent(FunctionModel(recorder), capabilities=[InContextCompaction()])
@@ -981,6 +996,22 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
 
         assert priced.usage.cost == Decimal('0.01')
         assert result.usage.cost is not None and result.usage.cost >= Decimal('0.01')
+
+    async def test_a_skipped_record_that_omitted_usage_keeps_its_known_cost(self):
+        unmeasured = ModelResponse(
+            parts=[TextPart('no record')],
+            usage=RequestUsage(web_searches=1, unmeasured_requests=1),
+            model_name='gpt-4o',
+            provider_name='openai',
+        )
+        model = FunctionModel(Recorder(record=unmeasured), model_name='gpt-4o')
+        agent = Agent(model, capabilities=[InContextCompaction(), Summarize()])
+
+        result = await agent.run('next', message_history=history(), compact={'reason': 'threshold'})
+
+        # The web search is billed per call, so its fee is known without the token counts the response omitted.
+        assert result.usage.cost is not None and result.usage.cost >= Decimal('0.01')
+        assert result.usage.unmeasured_requests == 1
 
     @pytest.mark.skipif(not logfire_installed(), reason='logfire not installed')
     async def test_records_a_compaction_on_a_span(self, capfire: CaptureLogfire):

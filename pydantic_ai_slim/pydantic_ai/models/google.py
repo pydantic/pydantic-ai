@@ -139,6 +139,7 @@ try:
         FunctionResponsePartDict,
         GenerateContentConfigDict,
         GenerateContentResponse,
+        GenerateContentResponseUsageMetadata,
         GenerationConfigDict,
         GoogleSearchDict,
         GroundingChunk,
@@ -2010,7 +2011,7 @@ class GeminiStreamedResponse(StreamedResponse):
     def _add_chunk_usage(self, chunk: GenerateContentResponse) -> None:
         self._add_usage(
             _metadata_as_usage(chunk, self._provider_name, self._provider_url, self._usage),
-            reported=chunk.usage_metadata is not None,
+            reported=(metadata := chunk.usage_metadata) is not None and _metadata_has_token_counts(metadata),
             cumulative=True,
         )
         if (initial_input_tokens := _initial_input_tokens(chunk)) is not None:
@@ -3082,7 +3083,7 @@ def _metadata_as_usage(
     existing_usage: usage.RequestUsage | None = None,
 ) -> usage.RequestUsage:
     metadata = response.usage_metadata
-    if metadata is None:
+    if metadata is None or not _metadata_has_token_counts(metadata):
         return existing_usage or usage.RequestUsage(unmeasured_requests=1)
     return _usage_metadata_as_usage(
         prompt_token_count=metadata.prompt_token_count,
@@ -3099,6 +3100,38 @@ def _metadata_as_usage(
         provider=provider,
         provider_url=provider_url,
         existing_usage=existing_usage,
+    )
+
+
+def _metadata_has_token_counts(metadata: GenerateContentResponseUsageMetadata) -> bool:
+    """Whether usage metadata carries a token count that can be priced.
+
+    `total_token_count` and `traffic_type` do not count: a total cannot be split into input and output for pricing,
+    and metadata carrying only those (an empty object, a Model Armor block) omits usage like absent metadata does.
+    A reported count of zero does count: tested with `is not None`, never truthiness, because the provider reported
+    it — omitted usage and reported zero are different (`UsageBase.unmeasured_requests`).
+
+    This is the canonical gate for generate-content responses. Its field list mirrors the guard in
+    `_usage_metadata_as_usage`, which serves the Live realtime caller that bypasses this gate; keep the two in sync.
+    """
+    return any(
+        count is not None
+        for count in (
+            metadata.prompt_token_count,
+            metadata.candidates_token_count,
+            metadata.cached_content_token_count,
+            metadata.thoughts_token_count,
+            metadata.tool_use_prompt_token_count,
+        )
+    ) or any(
+        detail.modality is not None and detail.token_count is not None
+        for details in (
+            metadata.prompt_tokens_details,
+            metadata.cache_tokens_details,
+            metadata.candidates_tokens_details,
+            metadata.tool_use_prompt_tokens_details,
+        )
+        for detail in details or []
     )
 
 
@@ -3189,6 +3222,7 @@ def _usage_metadata_as_usage(
     [`RequestUsage.extract`][pydantic_ai.usage.RequestUsage.extract] reads for the typed fields; it
     speaks the generate-content field names, so a Live caller translates before handing it over.
     """
+    # Field list mirrors `_metadata_has_token_counts`, the generate-content gate; keep in sync.
     if not any(
         (
             prompt_token_count,
