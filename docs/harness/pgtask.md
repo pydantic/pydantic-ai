@@ -199,7 +199,9 @@ Postgres, and the reason not to rename an agent or toolset while its tasks are s
   counts a request's attempts across every run of the task: a task retry adds none, and still covers a
   crash. The capability does the waiting for a `retry_after` itself, so one longer than its `max_delay`
   isn't retried. The run has no replay-safe clock, so with a `request_timeout` or a run deadline, a
-  resumed task can decide differently whether to retry than it did the first time. An agent that
+  resumed task can decide differently whether to retry than it did the first time. Only Pydantic AI's own
+  model errors are saved: with any other exception `retry_on` names, such as your own `ModelAPIError`
+  subclass, the step runs again as before, so the request is sent again when the task resumes or is retried. An agent that
   runs this way writes a kind of checkpoint earlier versions can't read, so when you upgrade, drain
   in-flight tasks and deploy all workers together.
 - Without it, a model request that fails with a model error that has a `retry_after` (read from a provider's

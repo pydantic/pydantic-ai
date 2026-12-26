@@ -11,6 +11,9 @@ the message. So the unit encodes the model error, as JSON, where the engine carr
 - Azure Durable Task and Render Workflows retry every failure, so a model error a retry can't fix
   (`fails_every_attempt`) is returned as the unit's result instead, with `model_error_record`, and the caller raises
   it from the record with `rebuild_model_error`.
+- Absurd and pgtask run the request in a step of the task itself, so the attempt that ran it raises the model error
+  as it is. In a run with `RetryOnModelErrors`, the step also records it with `model_error_record`, and a replay
+  raises it from the record with `rebuild_model_error`.
 
 Only Pydantic AI's own error classes are rebuilt (see `pydantic_ai.durable_exec._model_error_codec`); any other
 error, or one whose fields can't be encoded, fails as the engine's own error as before.

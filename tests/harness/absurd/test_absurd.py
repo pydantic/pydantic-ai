@@ -1442,13 +1442,10 @@ def _unavailable(calls: list[int], failures: int) -> FunctionModel:
 async def _run_through_waits(
     absurd: AsyncAbsurd, monkeypatch: pytest.MonkeyPatch, body: Callable[[], Awaitable[None]]
 ) -> str:
-    """Run `body` in a task, waking it each time it suspends, and return the task's id once `body` returns."""
+    """Run `body`, which suspends, in a task, waking it until `body` returns, and return the task's id."""
     async with running_task_context(absurd) as ctx:
-        try:
+        with pytest.raises(SuspendTask):
             await body()
-            return ctx.task_id
-        except SuspendTask:
-            pass
     now = datetime.now(UTC)
     for hours in range(1, 10):
         later = now + timedelta(hours=hours)

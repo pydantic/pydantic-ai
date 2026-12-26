@@ -14,6 +14,10 @@ it, and the caller raises it again from the record:
   `journals_failure`), as workflow code that caught it on the first attempt, like `ModelFallback` catching a
   `ContentFilterError`, must catch it again on a replay. The journaled failure keeps what the step's body enqueued
   and emitted before it raised, so a replay delivers them as the first attempt did.
+
+On Absurd and pgtask, a run with `RetryOnModelErrors` also journals each model request that failed with a model error
+that can be rebuilt, retryable or not (see `retrying_model_errors`): a replay then raises it without sending the request
+again, so the capability counts each request once.
 """
 
 from __future__ import annotations
