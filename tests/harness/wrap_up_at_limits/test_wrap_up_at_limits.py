@@ -261,6 +261,34 @@ class TestWrapUpAtLimits:
         assert sorted(looked_up) == ['t0', 't1', 't2', 't3']
         assert wrapped_up_by(result.new_messages()) == 'tool_calls_limit'
 
+    async def test_tool_calls_a_delegate_makes_are_reserved_for(self) -> None:
+        def delegate(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if info.model_settings and info.model_settings.get('tool_choice') == 'none':
+                return ModelResponse(parts=[TextPart('what I found so far')])
+            return ModelResponse(parts=[ToolCallPart('delegate_task', {'agent_name': 'researcher', 'task': 'look'})])
+
+        def research(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) > 1:
+                return ModelResponse(parts=[TextPart('notes')])
+            return ModelResponse(parts=[ToolCallPart('look_up', {'topic': f't{i}'}) for i in range(4)])
+
+        child = Agent(FunctionModel(research), name='researcher', description='Looks things up.')
+        looked_up: list[str] = []
+
+        @child.tool_plain
+        def look_up(topic: str) -> str:
+            looked_up.append(topic)
+            return f'notes on {topic}'
+
+        agent = Agent(FunctionModel(delegate), capabilities=[SubAgents(agents=[SubAgent(child)]), WrapUpAtLimits()])
+
+        # The first delegation uses five of the eight calls, the delegate's four included.
+        result = await agent.run('Research', usage_limits=UsageLimits(tool_calls_limit=8))
+
+        assert result.output == 'what I found so far'
+        assert sorted(looked_up) == ['t0', 't1', 't2', 't3']
+        assert wrapped_up_by(result.new_messages()) == 'tool_calls_limit'
+
     @pytest.mark.parametrize(
         ('limits', 'limit'),
         [
