@@ -746,7 +746,6 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
             approval_names=approval_names,
             known_non_approval_names=known_non_approval_names,
         )
-        turn.updates.extend(v2_schema.UserMessageChunk(message_id=user_message_id, content=block) for block in prompt)
         state.active_turn_updates = turn.updates
 
         captured: list[ModelMessage] = []
@@ -754,6 +753,8 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
             running = v2_schema.RunningSessionStateUpdate()
             state.current_state = running
             await conn.session_update(session_id=state.session_id, update=running)
+            for block in prompt:
+                await self._send_update(turn, v2_schema.UserMessageChunk(message_id=user_message_id, content=block))
             while True:
                 with capture_run_messages() as captured:
                     async with self._agent.run_stream_events(
