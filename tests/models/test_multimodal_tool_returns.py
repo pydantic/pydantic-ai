@@ -274,14 +274,16 @@ ERROR_OVERRIDES: dict[tuple[ProviderName, FileType, ContentSource | None, Return
     # `file` content part), so OpenAIChatModel raises before the request. Responses maps it to
     # `input_image` and succeeds (see the matrix success path + test_uploaded_image_maps_to_input_image_responses).
     ('openai_chat', 'image', 'uploaded_file', None): ExpectError(
-        UserError, r'Referencing an uploaded image by `file_id` is not supported by OpenAIChatModel'
+        ModelFeatureUnsupportedError,
+        r'Referencing an uploaded image by `file_id` is not supported by OpenAIChatModel',
+        feature='uploaded_file_input',
     ),
-    # Bedrock UploadedFile audio raises UserError (not NotImplementedError like binary/url)
+    # Bedrock UploadedFile audio raises ModelFeatureUnsupportedError (not NotImplementedError like binary/url)
     ('bedrock_nova', 'audio', 'uploaded_file', None): ExpectError(
-        UserError, r'Audio files are not supported for Bedrock UploadedFile'
+        ModelFeatureUnsupportedError, r'Audio files are not supported for Bedrock UploadedFile', feature='audio_input'
     ),
     ('bedrock_claude', 'audio', 'uploaded_file', None): ExpectError(
-        UserError, r'Audio files are not supported for Bedrock UploadedFile'
+        ModelFeatureUnsupportedError, r'Audio files are not supported for Bedrock UploadedFile', feature='audio_input'
     ),
     # Claude on Bedrock doesn't support s3Uri for images
     ('bedrock_claude', 'image', 'uploaded_file', None): ExpectError(ModelHTTPError, r"doesn't support the s3Uri field"),

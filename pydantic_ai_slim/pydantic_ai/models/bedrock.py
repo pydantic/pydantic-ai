@@ -89,6 +89,7 @@ from pydantic_ai._run_context import RunContext
 from pydantic_ai._thinking_part import REDACTED_THINKING_PART_IDS, render_replayed_thinking
 from pydantic_ai.exceptions import (
     ModelAPIError,
+    ModelFeatureUnsupportedError,
     ModelHTTPError,
     ModelNotFoundError,
     ModelSchemaTooComplexError,
@@ -530,10 +531,10 @@ def _make_video_block(format: str, source: DocumentSourceTypeDef) -> ContentBloc
 
 
 def _make_document_block(
-    name: str, format: str, source: DocumentSourceTypeDef, *, include_citations: bool
+    name: str, format: str, source: DocumentSourceTypeDef, *, include_citations: bool, model_name: str
 ) -> ContentBlockUnionTypeDef:
     if format not in _SUPPORTED_DOCUMENT_FORMATS:
-        raise UserError(f'Unsupported document format: {format}')
+        raise ModelFeatureUnsupportedError(model_name, 'document_input', f'Unsupported document format: {format}')
     document: DocumentBlockTypeDef = {'name': name, 'format': format, 'source': source}
     # Bedrock rejects citations on a document read from S3.
     if include_citations and format in {'txt', 'pdf'} and 's3Location' not in source:
@@ -2407,6 +2408,7 @@ class BedrockConverseModel(Model[BaseClient]):
                     file.format,
                     _make_document_source(file.data, file.media_type, include_citations=include_citations),
                     include_citations=include_citations,
+                    model_name=model_name,
                 )
             elif file.is_video:
                 return _make_video_block(file.format, {'bytes': file.data})
@@ -2436,7 +2438,11 @@ class BedrockConverseModel(Model[BaseClient]):
             return _make_image_block(format, source)
         elif isinstance(file, DocumentUrl):
             return _make_document_block(
-                f'Document {next(document_count)}', format, source, include_citations=include_citations
+                f'Document {next(document_count)}',
+                format,
+                source,
+                include_citations=include_citations,
+                model_name=model_name,
             )
         else:
             return _make_video_block(format, source)
@@ -2503,17 +2509,28 @@ class BedrockConverseModel(Model[BaseClient]):
         try:
             format = item.format
         except ValueError as e:
-            raise UserError(f'Unsupported media type for Bedrock UploadedFile: {item.media_type}') from e
+            feature = 'audio_input' if item.media_type.startswith('audio/') else file_input_feature(item)
+            raise ModelFeatureUnsupportedError(
+                self.model_name,
+                feature,
+                f'Unsupported media type for Bedrock UploadedFile: {item.media_type}',
+            ) from e
 
         if item.media_type.startswith('image/'):
             return _make_image_block(format, source)
         elif item.media_type.startswith('video/'):
             return _make_video_block(format, source)
         elif item.media_type.startswith('audio/'):
-            raise UserError('Audio files are not supported for Bedrock UploadedFile')
+            raise ModelFeatureUnsupportedError(
+                self.model_name, 'audio_input', 'Audio files are not supported for Bedrock UploadedFile'
+            )
         else:
             return _make_document_block(
-                f'Document {next(document_count)}', format, source, include_citations=include_citations
+                f'Document {next(document_count)}',
+                format,
+                source,
+                include_citations=include_citations,
+                model_name=self.model_name,
             )
 
     def _map_cache_point(

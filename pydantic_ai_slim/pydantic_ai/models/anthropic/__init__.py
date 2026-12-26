@@ -2604,7 +2604,8 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         already perform — so the beta is added exactly when the wire shape
         requires it. `UploadedFile`s for other providers are intentionally
         ignored here; they will raise the existing `UserError` later in the
-        request-mapping path, as will Anthropic ones on a client without the Files API.
+        request-mapping path. Anthropic ones on a client without the Files API raise
+        `ModelFeatureUnsupportedError` there instead.
         """
         if not self.profile.get('anthropic_accepts_file_and_container_ids', True):
             return False
@@ -3457,9 +3458,11 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
     def _validate_uploaded_file_provider(self, item: UploadedFile) -> None:
         super()._validate_uploaded_file_provider(item)
         if not self.profile.get('anthropic_accepts_file_and_container_ids', True):
-            raise UserError(
+            raise ModelFeatureUnsupportedError(
+                self.model_name,
+                'uploaded_file_input',
                 f'`UploadedFile` {item.file_id!r} is an Anthropic Files API file, which '
-                f'`{type(self.client).__name__}` does not support. Send the file content instead.'
+                f'`{type(self.client).__name__}` does not support. Send the file content instead.',
             )
 
     def _add_container_uploads(
@@ -4600,9 +4603,12 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
                 ),
                 include_citations,
             )
-        raise UserError(
+        feature = 'audio_input' if item.media_type.startswith('audio/') else file_input_feature(item)
+        raise ModelFeatureUnsupportedError(
+            self.model_name,
+            feature,
             f'Unsupported media type {item.media_type!r} for Anthropic file upload. '
-            'Only image and document (text/application) types are supported.'
+            'Only image and document (text/application) types are supported.',
         )
 
     def _requested_native_computer(

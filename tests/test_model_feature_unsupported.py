@@ -64,6 +64,7 @@ with try_import() as openai_available:
 
 with try_import() as anthropic_available:
     from pydantic_ai.models.anthropic import AnthropicModel
+    from pydantic_ai.profiles.anthropic import AnthropicModelProfile
     from pydantic_ai.providers.anthropic import AnthropicProvider
 
 with try_import() as cohere_available:
@@ -451,6 +452,196 @@ async def test_model_fallback_moves_past_an_unsupported_file():
     _assert_skipped_openai_for_video(result, seen)
 
 
+@needs_openai
+async def test_fallback_model_moves_past_a_chat_model_that_cannot_take_a_document():
+    """A Chat model configured without document input rejects the document while mapping, so the chain falls past it.
+
+    Not a VCR test: the first model rejects the document before any request is sent, and the backup is a
+    `FunctionModel`.
+    """
+    seen: list[ModelMessage] = []
+
+    def answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.extend(messages)
+        return ModelResponse(parts=[TextPart('saw the document')])
+
+    document = BinaryContent(b'%PDF-1.4 test', media_type='application/pdf')
+    first = OpenAIChatModel(
+        'gpt-4o',
+        provider=OpenAIProvider(api_key='test', base_url=LOCAL_BASE_URL),
+        profile=OpenAIModelProfile(openai_chat_supports_document_input=False),
+    )
+    model = FallbackModel(first, FunctionModel(answer, model_name='backup'))
+    result = await Agent(model).run(['Summarize this document', document])
+
+    assert result.output == 'saw the document'
+    assert any(
+        isinstance(part, UserPromptPart) and not isinstance(part.content, str) and document in part.content
+        for message in seen
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+    )
+    response = result.all_messages()[-1]
+    assert isinstance(response, ModelResponse)
+    assert response.failed_attempts is not None
+    [attempt] = response.failed_attempts
+    assert attempt.model_name == 'gpt-4o'
+    assert attempt.error is not None
+    assert 'does not support document input via the Chat Completions API' in attempt.error
+
+
+@needs_bedrock
+async def test_fallback_model_moves_past_a_bedrock_uploaded_file_with_an_unsupported_media_type():
+    """Bedrock refuses an `UploadedFile` whose media type has no format while mapping, so the chain falls past it.
+
+    Not a VCR test: the first model rejects the file before any request is sent, and the backup is a `FunctionModel`.
+    """
+    seen: list[ModelMessage] = []
+
+    def answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.extend(messages)
+        return ModelResponse(parts=[TextPart('saw the file')])
+
+    provider = BedrockProvider(
+        region_name='us-east-1', aws_access_key_id='test', aws_secret_access_key='test', base_url=LOCAL_BASE_URL
+    )
+    first = BedrockConverseModel('us.amazon.nova-pro-v1:0', provider=provider)
+    model = FallbackModel(first, FunctionModel(answer, model_name='backup'))
+    result = await Agent(model).run(
+        ['Analyze this file', UploadedFile(file_id='s3://bucket/file', provider_name='bedrock')]
+    )
+
+    assert result.output == 'saw the file'
+    response = result.all_messages()[-1]
+    assert isinstance(response, ModelResponse)
+    assert response.failed_attempts is not None
+    [attempt] = response.failed_attempts
+    assert attempt.model_name == 'us.amazon.nova-pro-v1:0'
+    assert attempt.error is not None
+    assert 'Unsupported media type for Bedrock UploadedFile' in attempt.error
+
+
+@needs_bedrock
+async def test_fallback_model_moves_past_a_bedrock_uploaded_audio_file():
+    """Bedrock takes no audio `UploadedFile` and rejects it while mapping, so the chain falls past it.
+
+    Not a VCR test: the first model rejects the file before any request is sent, and the backup is a `FunctionModel`.
+    """
+    seen: list[ModelMessage] = []
+
+    def answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.extend(messages)
+        return ModelResponse(parts=[TextPart('saw the file')])
+
+    provider = BedrockProvider(
+        region_name='us-east-1', aws_access_key_id='test', aws_secret_access_key='test', base_url=LOCAL_BASE_URL
+    )
+    first = BedrockConverseModel('us.amazon.nova-pro-v1:0', provider=provider)
+    model = FallbackModel(first, FunctionModel(answer, model_name='backup'))
+    result = await Agent(model).run(
+        [
+            'Listen to this file',
+            UploadedFile(file_id='s3://bucket/clip.mp3', provider_name='bedrock', media_type='audio/mpeg'),
+        ]
+    )
+
+    assert result.output == 'saw the file'
+    response = result.all_messages()[-1]
+    assert isinstance(response, ModelResponse)
+    assert response.failed_attempts is not None
+    [attempt] = response.failed_attempts
+    assert attempt.model_name == 'us.amazon.nova-pro-v1:0'
+    assert attempt.error is not None
+    assert 'Audio files are not supported for Bedrock UploadedFile' in attempt.error
+
+
+@needs_openai
+async def test_fallback_model_moves_past_a_chat_model_that_cannot_reference_an_uploaded_image():
+    """Chat Completions can't reference an uploaded image by `file_id` and rejects it while mapping, so the chain falls past it.
+
+    Not a VCR test: the first model rejects the file before any request is sent, and the backup is a `FunctionModel`.
+    """
+    seen: list[ModelMessage] = []
+
+    def answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.extend(messages)
+        return ModelResponse(parts=[TextPart('saw the image')])
+
+    model = FallbackModel(_chat_model(), FunctionModel(answer, model_name='backup'))
+    result = await Agent(model).run(
+        ['Describe this image', UploadedFile(file_id='file-123', provider_name='openai', media_type='image/png')]
+    )
+
+    assert result.output == 'saw the image'
+    response = result.all_messages()[-1]
+    assert isinstance(response, ModelResponse)
+    assert response.failed_attempts is not None
+    [attempt] = response.failed_attempts
+    assert attempt.model_name == 'gpt-4o'
+    assert attempt.error is not None
+    assert 'Referencing an uploaded image by `file_id` is not supported by OpenAIChatModel' in attempt.error
+
+
+@needs_anthropic
+async def test_fallback_model_moves_past_an_anthropic_uploaded_file_with_an_unsupported_media_type():
+    """Anthropic takes no audio `UploadedFile` and rejects it while mapping, so the chain falls past it.
+
+    Not a VCR test: the first model rejects the file before any request is sent, and the backup is a `FunctionModel`.
+    """
+    seen: list[ModelMessage] = []
+
+    def answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.extend(messages)
+        return ModelResponse(parts=[TextPart('saw the file')])
+
+    first = AnthropicModel('claude-sonnet-4-5', provider=AnthropicProvider(api_key='test', base_url=LOCAL_BASE_URL))
+    model = FallbackModel(first, FunctionModel(answer, model_name='backup'))
+    result = await Agent(model).run(
+        ['Listen to this file', UploadedFile(file_id='file-123', provider_name='anthropic', media_type='audio/mpeg')]
+    )
+
+    assert result.output == 'saw the file'
+    response = result.all_messages()[-1]
+    assert isinstance(response, ModelResponse)
+    assert response.failed_attempts is not None
+    [attempt] = response.failed_attempts
+    assert attempt.model_name == 'claude-sonnet-4-5'
+    assert attempt.error is not None
+    assert "Unsupported media type 'audio/mpeg' for Anthropic file upload" in attempt.error
+
+
+@needs_anthropic
+async def test_fallback_model_moves_past_an_anthropic_client_that_cannot_take_a_files_api_file():
+    """A client without Files API support (Bedrock, Vertex, Foundry) rejects an Anthropic `UploadedFile` while mapping, so the chain falls past it.
+
+    Not a VCR test: the first model rejects the file before any request is sent, and the backup is a `FunctionModel`.
+    """
+    seen: list[ModelMessage] = []
+
+    def answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.extend(messages)
+        return ModelResponse(parts=[TextPart('saw the file')])
+
+    first = AnthropicModel(
+        'claude-sonnet-4-5',
+        provider=AnthropicProvider(api_key='test', base_url=LOCAL_BASE_URL),
+        profile=AnthropicModelProfile(anthropic_accepts_file_and_container_ids=False),
+    )
+    model = FallbackModel(first, FunctionModel(answer, model_name='backup'))
+    result = await Agent(model).run(
+        ['Analyze this file', UploadedFile(file_id='file-123', provider_name='anthropic', media_type='image/png')]
+    )
+
+    assert result.output == 'saw the file'
+    response = result.all_messages()[-1]
+    assert isinstance(response, ModelResponse)
+    assert response.failed_attempts is not None
+    [attempt] = response.failed_attempts
+    assert attempt.model_name == 'claude-sonnet-4-5'
+    assert attempt.error is not None
+    assert 'is an Anthropic Files API file, which' in attempt.error
+
+
 @needs_cohere
 @pytest.mark.parametrize(
     'item, feature',
@@ -492,10 +683,12 @@ DOCX = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
         (BinaryContent(b'x', media_type='audio/wav'), 'audio_input'),
         (BinaryContent(b'x', media_type=DOCX), 'document_input'),
         (DocumentUrl(url='http://localhost/a.docx', media_type=DOCX), 'document_input'),
+        (UploadedFile(file_id='file-1', provider_name='anthropic', media_type='audio/mpeg'), 'audio_input'),
+        (UploadedFile(file_id='file-1', provider_name='anthropic', media_type='video/mp4'), 'uploaded_file_input'),
     ],
 )
 async def test_anthropic_file_input_feature(
-    item: AudioUrl | VideoUrl | DocumentUrl | BinaryContent,
+    item: AudioUrl | VideoUrl | DocumentUrl | BinaryContent | UploadedFile,
     feature: str,
 ):
     """Each kind of file input Anthropic can't take reaches its `.feature` through `agent.run`, before any request.

@@ -2217,10 +2217,11 @@ async def test_document_input_not_supported(
     agent = Agent(m)
 
     with pytest.raises(
-        UserError,
+        ModelFeatureUnsupportedError,
         match="'openai' provider does not support document input via the Chat Completions API",
-    ):
+    ) as exc_info:
         await agent.run(['Summarize this document', content])
+    assert exc_info.value.feature == 'document_input'
 
 
 async def test_document_as_binary_content_input_with_tool(
@@ -7702,8 +7703,11 @@ async def test_openai_provider_with_azure_client_uses_azure_behavior(
             assert model.profile.get('supported_document_media_types') == snapshot(
                 frozenset({'text/csv', 'text/html', 'text/markdown', 'text/plain'})
             )
-            with pytest.raises(UserError, match="Azure's Chat Completions API does not support document input"):
+            with pytest.raises(
+                ModelFeatureUnsupportedError, match="Azure's Chat Completions API does not support document input"
+            ) as exc_info:
                 await Agent(model).run([BinaryContent(data=b'%PDF-1.4 test', media_type='application/pdf')])
+            assert exc_info.value.feature == 'document_input'
 
             profiles: list[tuple[ModelProfile | Callable[[ModelProfile], ModelProfile], bool | None]] = [
                 ({}, False),
