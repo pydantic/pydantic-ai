@@ -641,9 +641,13 @@ async def test_iter_error_caught_without_override_re_raises_on_continue():
             await run.next()
 
 
-@pytest.mark.parametrize('failing', ['reducer', 'step'])
-async def test_iter_exit_cancels_waiting_task_after_caught_run_ending_error(failing: str):
-    """An error that ends the run, caught inside the graph context, must not leave exit waiting on other tasks."""
+@pytest.mark.parametrize(
+    'failing,caught',
+    [('reducer', 'inside'), ('step', 'inside'), ('reducer', 'outside')],
+    ids=['reducer', 'step', 'reducer-caught-outside'],
+)
+async def test_iter_exit_cancels_waiting_task_after_run_ending_error(failing: str, caught: str):
+    """An error that ends the run must not leave exit waiting on other tasks, wherever the caller catches it."""
     g = GraphBuilder(input_type=list[int], output_type=int)
     started = anyio.Event()
     cancelled = anyio.Event()
@@ -672,17 +676,23 @@ async def test_iter_exit_cancels_waiting_task_after_caught_run_ending_error(fail
     )
 
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-        async with g.build().iter(inputs=[0, 1]) as run:
+        if caught == 'outside':
             with pytest.raises(ValueError, match='bad item'):
-                async for _event in run:
-                    pass
-            if failing == 'step':
-                # Advancing without `override_next` re-raises the step's error and ends the run.
+                async with g.build().iter(inputs=[0, 1]) as run:
+                    async for _event in run:
+                        pass
+        else:
+            async with g.build().iter(inputs=[0, 1]) as run:
                 with pytest.raises(ValueError, match='bad item'):
-                    await run.next()
-            # The caller's code after the error still runs alongside the unfinished task.
-            await anyio.lowlevel.checkpoint()
-            assert not cancelled.is_set()
+                    async for _event in run:
+                        pass
+                if failing == 'step':
+                    # Advancing without `override_next` re-raises the step's error and ends the run.
+                    with pytest.raises(ValueError, match='bad item'):
+                        await run.next()
+                # The caller's code after the error still runs alongside the unfinished task.
+                await anyio.lowlevel.checkpoint()
+                assert not cancelled.is_set()
         assert cancelled.is_set()
 
 
