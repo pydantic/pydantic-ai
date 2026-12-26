@@ -269,6 +269,64 @@ async def test_duplicate_node_ids_error():
         )
 
 
+@pytest.mark.parametrize('explicit_id', ['decision', None])
+async def test_generated_decision_id_skips_step_id(explicit_id: str | None):
+    """A step that takes a generated ID, by `node_id` or by function name, is not replaced by an unnamed node."""
+    g = GraphBuilder(input_type=int, output_type=int)
+
+    async def decision(ctx: StepContext[None, None, int]) -> int:
+        return ctx.inputs + 1
+
+    step = g.step(decision, node_id=explicit_id)
+    route = g.decision().branch(g.match(int).to(g.end_node))
+    g.add_edge(g.start_node, step)
+    g.add_edge(step, route)
+    graph = g.build()
+
+    assert set(graph.nodes) == {'__start__', '__end__', 'decision', 'decision_2'}
+    assert await graph.run(inputs=41) == 42
+
+
+async def test_generated_fork_id_skips_step_id():
+    g = GraphBuilder(input_type=int, output_type=list[int])
+
+    @g.step(node_id='broadcast')
+    async def increment(ctx: StepContext[None, None, int]) -> int:
+        return ctx.inputs + 1
+
+    collect = g.join(reduce_list_append, initial_factory=list[int])
+    g.add_edge(g.start_node, increment)
+    g.add(g.edge_from(increment).broadcast(lambda b: [b.to(collect), b.to(collect)]))
+    g.add_edge(collect, g.end_node)
+    graph = g.build()
+
+    assert 'broadcast_2' in graph.nodes
+    assert await graph.run(inputs=1) == [2, 2]
+
+
+async def test_generated_ids_skip_each_other():
+    """The suffixed ID of a repeated name can be the name of another unnamed node."""
+    g = GraphBuilder(input_type=int, output_type=int)
+
+    def agg(current: int, inputs: int) -> int:
+        return current + inputs
+
+    def agg_2(current: int, inputs: int) -> int:
+        return current + inputs * 10
+
+    first = g.join(agg, initial=0)
+    second = g.join(agg_2, initial=0)
+    third = g.join(agg, initial=0)
+
+    g.add_edge(g.start_node, first)
+    g.add_edge(first, second)
+    g.add_edge(second, third)
+    g.add_edge(third, g.end_node)
+    graph = g.build(validate_graph_structure=False)
+
+    assert set(graph.nodes) == {'__start__', '__end__', 'agg', 'agg_2', 'agg_3'}
+
+
 async def test_multiple_destinations_creates_broadcast_fork():
     """Test that using .to() with multiple arguments creates a broadcast fork."""
     g = GraphBuilder(state_type=SimpleState, output_type=list[int])
