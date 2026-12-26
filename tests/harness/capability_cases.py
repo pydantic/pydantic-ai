@@ -1696,6 +1696,9 @@ CASES: dict[str, CapabilityCase] = {
     'BoxdSandbox': CapabilityCase(Anonymous(_SANDBOX), requires='boxd'),
     # Supplies the run's workspace backend; the tools and instructions over it come from the capabilities that use it.
     'BedrockAgentCoreSandbox': CapabilityCase(Anonymous(_SANDBOX), requires='boto3', streams=()),
+    'AzureContainerAppsSandbox': CapabilityCase(
+        Anonymous(_SANDBOX), requires='azure.containerapps.sandbox', streams=()
+    ),
     'SmolSandbox': CapabilityCase(Anonymous(_SANDBOX), requires='smol'),
     'BoxLiteSandbox': CapabilityCase(Anonymous(_SANDBOX), requires='boxlite'),
     'BubblewrappedWorkspace': CapabilityCase(
