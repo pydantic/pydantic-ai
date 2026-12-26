@@ -5648,6 +5648,7 @@ async def test_a_model_alias_is_preserved_only_without_a_request_hook_swap(switc
     child = Agent(
         'chain:review',
         name='worker',
+        deps_type=type(None),
         defer_model_check=True,
         capabilities=[ResolveModelId(lambda ctx, name: first), SwitchModel()],
     )
