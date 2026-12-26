@@ -20,7 +20,6 @@ from pydantic_ai.messages import (
     _AUTHORITY_RANK,  # pyright: ignore[reportPrivateUsage]
     Authority,
     CompactionPart,
-    CompactionSurvival,
     DataCapabilityPart,
     InstructionCapabilityPart,
     ModelMessage,
@@ -32,7 +31,6 @@ from pydantic_ai.messages import (
     WorkspaceSource,
     post_compaction_window,
 )
-from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import AgentToolset
 from pydantic_ai.workspaces import (
@@ -113,6 +111,18 @@ _DIGEST_DESCRIPTION = (
     'The instruction file of the directory `{directory}` in the repository, relative to the working directory.'
 )
 """The description of a file stated under a digest key at `'operator'`, which names its directory."""
+_AUTOLOAD_PREFIX = 'repo_context:file:'
+"""What the key of an autoloaded file below `'operator'` starts with, before the file's label.
+
+No nested file's key starts with it, as each starts with `_STATE_PREFIX` or `_DIGEST_PREFIX`."""
+_AUTOLOAD_DIGEST_PREFIX = 'repo_context:file_sha256:'
+"""What the key of an autoloaded file below `'operator'` starts with, before a digest, when no key can hold its label.
+
+No label's key starts with it, as each starts with `_AUTOLOAD_PREFIX`."""
+_AUTOLOAD_DESCRIPTION = (
+    'An instruction file for the whole working directory, from a directory above it or configured by the application.'
+)
+"""The description of an autoloaded file below `'operator'`, which the framework's note names."""
 _NESTED_AUTHORITY_PATCH = 'pydantic_ai_harness:repo_context_nested_file_authority'
 """The durable replay patch for classifying a nested file by its authority, which added workspace calls per file: a run
 a durable engine recorded before it replays along the earlier path, so its recorded results stay where it recorded
@@ -134,27 +144,23 @@ _UNPATCHED_NESTED_EXCLUDE = ('node_modules', '.venv', 'venv', 'site-packages')
 _NESTED_NOTE_ORIGIN = 'pydantic-ai-harness.repo_context.nested_note.v1'
 """The `origin` in the `metadata` of the user-channel text an earlier version enqueued as a nested note, next to the
 surfaced `directory`; still recognized in a saved history, so a note in it isn't surfaced again."""
-_AUTOLOAD_SURVIVAL = CompactionSurvival(keep_latest_by=('directory', 'path'), lifetime='run')
-"""How an autoloaded `ContextFilePart` survives a compaction: its latest text per file is put back for the run that
-loaded it, which loads it again in each run. A nested file is keyed state, which the framework states again
-after a compaction."""
 
 
 @dataclass(kw_only=True)
 class ContextFilePart(
     DataCapabilityPart[str], namespace='repo_context', name='context_file', tag='context_file', attributes=('path',)
 ):
-    """An instruction file's contents, sent as repository data rather than as instructions.
+    """An instruction file's contents, sent as repository data, as an earlier version sent it.
 
-    The walk-up sends an ancestor's or extra source's file this way when it's below `'operator'`
-    [authority][pydantic_ai.workspaces.Workspace.authority_of]: repository data on the user channel, in a
-    `<pyai:data kind="repo_context.context_file">` frame naming the file. Find them in history by this type. Nested
-    traversal states a nested file as a `ContextFileState` instead; a history saved by an earlier version can hold a
-    nested file as this part too.
+    No longer sent: the walk-up states an ancestor's or extra source's file below `'operator'`
+    [authority][pydantic_ai.workspaces.Workspace.authority_of], and nested traversal a nested file, as a
+    `ContextFileState`. Kept so histories that hold one still load, and its files can be found in them by this type:
+    repository data on the user channel, in a `<pyai:data kind="repo_context.context_file">` frame naming the file. A
+    durable run recorded before nested files were keyed state replays sending a file in a nested clone as this part.
 
-    The kind declares no survival policy: the autoload sets one on each ancestor's or extra source's part, a `'run'`
-    [`compaction_survival`][pydantic_ai.messages.CapabilityPart.compaction_survival] keyed by `directory` and `path`,
-    so a compaction in the run that loaded the file puts it back. A nested file saved as this part carries none.
+    The kind declares no survival policy: an earlier version set a `'run'`
+    [`compaction_survival`][pydantic_ai.messages.CapabilityPart.compaction_survival] keyed by `directory` and `path`
+    on each ancestor's or extra source's part, so a compaction in the run that loaded the file put it back.
     """
 
     path: str
@@ -198,7 +204,7 @@ class ContextFilePathPart(
 
 
 class ContextFileState(StatePart, namespace='repo_context', name='context_file_state', description=_STATE_DESCRIPTION):
-    """A nested instruction file's contents, as `RepoContext(nested_inject='contents')` states it.
+    """An instruction file's contents, as nested traversal states a nested file and the walk-up one below `'operator'`.
 
     A statement of [keyed state](https://pydantic.dev/docs/ai/capabilities/custom/#state), one key per surfaced
     directory: `repo_context/` and the directory's path relative to the working directory, such as `repo_context/src`
@@ -211,6 +217,13 @@ class ContextFileState(StatePart, namespace='repo_context', name='context_file_s
     and below it as repository data, behind a note naming the file's author. A changed file is sent as a change, a
     file that's gone is withdrawn, and the framework states every file again after a compaction. Read the current one
     with `ContextFileState.current(messages, 'repo_context/src')`.
+
+    The walk-up states an ancestor's or extra source's file this way when it's below `'operator'`: as repository data,
+    keyed by the file's label, such as `repo_context:file:../AGENTS.md` for an ancestor's file or
+    `repo_context:file:extra:shared/AGENTS.md` for an extra source's. A label no key can hold, such as
+    `~/.claude/CLAUDE.md`, is keyed `repo_context:file_sha256:` and a digest instead, and the framework's note can't
+    name the file either. A label a second file has too is keyed by a digest the same way, and the note still names
+    that file. The walk-up reads its files at each run's start.
     """
 
 
@@ -224,14 +237,12 @@ class _RunState:
     unloaded_file: ContextFile | None = None
     """The working directory's own walk-up file when it's below `'operator'` authority, named in the instructions."""
 
-    data_parts: list[ContextFilePart] = field(default_factory=list[ContextFilePart])
-    """Autoloaded ancestor and extra-source files below `'operator'` authority, sent as repository data."""
+    data_state: dict[str, ContextFileState] = field(default_factory=dict[str, ContextFileState])
+    """Autoloaded ancestor and extra-source files below `'operator'` authority, stated as repository data, by key."""
 
-    pending_data: set[tuple[str, str]] = field(default_factory=set[tuple[str, str]])
-    """`(directory, path)` keys whose `data_parts` entry is enqueued but not yet in history."""
-
-    data_compaction: CompactionPart | None = None
-    """The latest compaction in history when `pending_data` was last checked; a new one clears them."""
+    data_files: set[tuple[str, str]] = field(default_factory=set[tuple[str, str]])
+    """The `(directory, label)` of each file in `data_state`, which a `ContextFilePart` an earlier version sent for it
+    also has: that part isn't a nested note."""
 
     loaded_dirs: set[str] = field(default_factory=set[str])
     """Directories whose instruction files Strategy 1 put in the instructions, which Strategy 3 never repeats."""
@@ -301,8 +312,8 @@ class RepoContext(AbstractCapability[AgentDepsT]):
        conversation is appended rather than rewritten. A file below `'operator'`
        [authority][pydantic_ai.workspaces.Workspace.authority_of] is never put in the
        instructions: the working directory's own file is named there for the model
-       to read with its file tools, and an ancestor's file, which those tools can't
-       reach, is sent as repository data, a `ContextFilePart`.
+       to read with its file tools, and an ancestor's or extra source's file, which
+       those tools may not reach, is stated as repository data, a `ContextFileState`.
 
     2. Asset inventory (`tools=['inventory_agent_context']`, off by default): a tool that
        reports where the repo's coding-assistant assets live (`.claude`/`.agents`/`.codex`/
@@ -562,7 +573,8 @@ class RepoContext(AbstractCapability[AgentDepsT]):
     async def _load_run_context(self, ctx: RunContext[AgentDepsT]) -> None:
         # A load by the model that failed partway is retried on the same copy: start again from fresh run state.
         state = self._state(ctx)
-        state.data_parts = []
+        state.data_state = {}
+        state.data_files = set()
         state.unloaded_file = None
         require_workspace(ctx.workspace, 'RepoContext', ctx.messages)
         if self.nested_traversal:
@@ -599,19 +611,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
             else:
                 self._lowered = True
                 loaded_labels.append(item.label)
-                state.data_parts.append(
-                    ContextFilePart(
-                        content=context_file_part_content(context_file),
-                        source=await WorkspaceSource.from_workspace(
-                            autoload_view,
-                            context_file.path.as_posix(),
-                            label=item.label if item.source != 'walk_up' else None,
-                        ),
-                        path=item.label,
-                        directory=str(context_file.directory),
-                        compaction_survival=_AUTOLOAD_SURVIVAL,
-                    )
-                )
+                await self._state_autoloaded(state, autoload_view, item)
         self._loaded_file_labels = tuple(loaded_labels)
         # Strategy 1 already loaded these directories (or an identical copy at the same level), so nested traversal has
         # nothing to add there. A file that appears in `working_dir` later in the run is still surfaced.
@@ -619,6 +619,22 @@ class RepoContext(AbstractCapability[AgentDepsT]):
             state.loaded_dirs.update(loaded_extra_dirs)
             if await dir_context_file_path(workspace, working_dir, self.filenames, state.excluded_files) is not None:
                 state.loaded_dirs.add(str(working_dir))
+
+    async def _state_autoloaded(self, state: _RunState, autoload_view: Workspace, item: LoadedContextFile) -> None:
+        """Keep an ancestor's or extra source's file below `'operator'` for `get_state`, keyed by its label."""
+        context_file = item.file
+        directory = str(context_file.directory)
+        source = await WorkspaceSource.from_workspace(
+            autoload_view, context_file.path.as_posix(), label=item.label if item.source != 'walk_up' else None
+        )
+        # This lookup comes after the read, so a link retargeted since could find more authority: the level the file
+        # was read at caps it, as a statement at `'operator'` would speak in the application's voice.
+        source = source.lowered(item.authority)
+        key = _autoload_key(item.label, directory, taken=state.data_state.keys())
+        state.data_state[key] = ContextFileState(
+            content=context_file_part_content(context_file), source=source, description=_AUTOLOAD_DESCRIPTION
+        )
+        state.data_files.add((directory, item.label))
 
     async def _reconcile_stated_files(self, state: _RunState, workspace: Workspace) -> None:
         """Bring the nested files the history states in line with this run's workspace, before its first request.
@@ -771,35 +787,19 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         """
         return bool(self.asset_roots) and all(in_working_dir(root) for root in self.asset_roots)
 
-    async def before_model_request(
-        self, ctx: RunContext[AgentDepsT], request_context: ModelRequestContext
-    ) -> ModelRequestContext:
-        """Send autoloaded ancestor and extra-source files below `'operator'` authority as repository data.
+    def get_state(self, ctx: RunContext[AgentDepsT]) -> Mapping[str, ContextFileState | None]:
+        """State the autoloaded files below `'operator'` and every nested file the conversation surfaced.
 
-        Each goes in unless the history the model sees already holds it with the same text, checked on every request:
-        a conversation records a file again when it changed. A compaction in the run puts the file back where it
-        records what it dropped; one a history processor dropped goes back at the end of the request being sent. A run
-        that resumes from tool results sends a changed file after them too: unlike user text, the part's frame and note
-        say it's the repository's file, not a new message from the user.
+        Each as a `ContextFileState`: an ancestor's or extra source's file keyed by its label, read at the run's start,
+        and a nested file keyed by its directory, the files a traversal read this run over the ones the history states,
+        so a file isn't read again until a run surfaces its directory again. Nothing here touches the workspace. The
+        framework records only what changed, before the user's prompt in a request that has one, states every key again
+        after a compaction, and withdraws a key left out, such as an autoloaded file that's gone or now `'operator'`.
         """
         state = self._state(ctx)
-        if not state.data_parts:
-            return request_context
-        state.data_compaction = _sync_and_enqueue_data_parts(
-            ctx, state.data_parts, state.pending_data, state.data_compaction
-        )
-        return request_context
-
-    def get_state(self, ctx: RunContext[AgentDepsT]) -> Mapping[str, ContextFileState | None] | None:
-        """State every nested file the conversation surfaced, as a `ContextFileState` keyed by its directory.
-
-        The files a traversal read this run, over the ones the history states, so a file isn't read again until a
-        run surfaces its directory again: nothing here touches the workspace. The framework records only what
-        changed, and states every key again after a compaction.
-        """
         if not self.nested_traversal:
-            return None
-        return self._files(self._state(ctx))
+            return state.data_state
+        return {**state.data_state, **self._files(state)}
 
     def get_toolset(self) -> AgentToolset[AgentDepsT] | None:
         """The asset-inventory toolset, or `None` when the tool is disabled."""
@@ -851,10 +851,9 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         working_dir = await self._working_dir(state, ctx.workspace)
         real_working_dir: Path | None = None
         git_states: dict[Path, _GitState] = {}
-        # The autoload's own parts share the type, but they aren't nested notes: a file extra source in a nested
-        # directory isn't one of `_loaded_dirs`, and a replayed run reads its contents as a note's.
-        preloaded = {(part.directory, part.path) for part in state.data_parts}
-        in_history = _notes_in_window(ctx.messages, preloaded)
+        # The parts an earlier version's autoload sent share the type, but they aren't nested notes: a file extra source
+        # in a nested directory isn't one of `_loaded_dirs`, and a replayed run reads its contents as a note's.
+        in_history = _notes_in_window(ctx.messages, state.data_files)
         self._sync_pointers(state, ctx.messages, in_history)
         for current in self._chain_until_excluded(state, directory, working_dir):
             # Already surfaced, so it passed the check below then; skipping it first saves a `realpath`, which is a
@@ -1327,13 +1326,51 @@ def _state_key(label: str) -> str:
     return key
 
 
+def _autoload_key(label: str, directory: str, *, taken: Collection[str]) -> str:
+    """The `ContextFileState` key for the autoloaded file `label` names, such as `repo_context:file:../AGENTS.md`.
+
+    A label no key can hold, such as `~/.claude/CLAUDE.md`, is keyed by a digest of it instead. A key already `taken` by
+    another file, as extra sources can share a label, is keyed by a digest of the label, or failing that of the file's
+    directory and label, numbered for each further file in that directory with that label, in the order the walk-up
+    loads them.
+    """
+    key = _AUTOLOAD_PREFIX + label
+    if key not in taken and _is_state_key(key):
+        return key
+    key = _AUTOLOAD_DIGEST_PREFIX + hashlib.sha256(label.encode()).hexdigest()[:16]
+    seed = f'{directory}\n{label}'
+    count = 0
+    while key in taken:
+        key = _AUTOLOAD_DIGEST_PREFIX + hashlib.sha256(seed.encode()).hexdigest()[:16]
+        count += 1
+        seed = f'{directory}\n{label}\n{count}'
+    return key
+
+
+def _is_state_key(key: str) -> bool:
+    """Whether `key` can be a `StatePart.key`, as the framework's own rule decides, so this can't drift from it."""
+    try:
+        ContextFileState(key=key, content='')
+    except UserError:
+        return False
+    return True
+
+
+def _is_autoload_key(key: str) -> bool:
+    """Whether `key` is an autoloaded file's, which `get_state` states afresh each run, rather than a nested file's."""
+    return key.startswith((_AUTOLOAD_PREFIX, _AUTOLOAD_DIGEST_PREFIX))
+
+
 def _describable(label: str) -> bool:
     """Whether a description, in the application's voice, can name the directory `label`: no line break or tag in it."""
     return label.isprintable() and '<' not in label and '>' not in label
 
 
 def _stated_files(messages: Sequence[ModelMessage]) -> dict[str, ContextFileState]:
-    """The latest value of each `ContextFileState` key `messages` state, leaving out the withdrawn ones."""
+    """The latest value of each nested file's `ContextFileState` key `messages` state, leaving out the withdrawn ones.
+
+    An autoloaded file's key is left out too: the walk-up reads its files again each run.
+    """
     latest: dict[str, ContextFileState] = {}
     for message in messages:
         if isinstance(message, ModelRequest):
@@ -1346,7 +1383,7 @@ def _stated_files(messages: Sequence[ModelMessage]) -> dict[str, ContextFileStat
             description=part.description if key.startswith(_DIGEST_PREFIX) else None,
         )
         for key, part in latest.items()
-        if not part.withdrawn
+        if not part.withdrawn and not _is_autoload_key(key)
     }
 
 
@@ -1489,40 +1526,6 @@ async def _lower_source(workspace: Workspace, context_file: ContextFile, label: 
     return min((by_link, by_target), key=lambda source: _AUTHORITY_RANK[source.authority])
 
 
-def _sync_and_enqueue_data_parts(
-    ctx: RunContext[Any],
-    parts: Sequence[ContextFilePart],
-    pending: set[tuple[str, str]],
-    last_compaction: CompactionPart | None,
-) -> CompactionPart | None:
-    compaction = _latest_compaction(ctx.messages)
-    if compaction is not last_compaction:
-        # Whatever was enqueued before this compaction may not survive it.
-        pending.clear()
-    latest = _latest_context_files(ctx.messages)
-    for part in parts:
-        key = (part.directory, part.path)
-        if latest.get(key) == part.content:
-            pending.discard(key)
-        # Enqueued parts land in the request being sent, so one is only still pending when this hook runs
-        # again for that same request, as after an earlier hook's retry.
-        elif key not in pending:  # pragma: no branch
-            pending.add(key)
-            ctx.enqueue(part)
-    return compaction
-
-
-def _latest_context_files(messages: Sequence[ModelMessage]) -> dict[tuple[str, str], str]:
-    """The text of the latest `ContextFilePart` for each `(directory, path)` in the post-compaction window."""
-    return {
-        (part.directory, part.path): part.content
-        for message in post_compaction_window(messages)
-        if isinstance(message, ModelRequest)
-        for part in message.parts
-        if isinstance(part, ContextFilePart)
-    }
-
-
 def _latest_compaction(messages: Sequence[ModelMessage]) -> CompactionPart | None:
     for message in reversed(messages):
         for part in reversed(message.parts):
@@ -1534,7 +1537,7 @@ def _latest_compaction(messages: Sequence[ModelMessage]) -> CompactionPart | Non
 def _notes_in_window(messages: Sequence[ModelMessage], preloaded: Collection[tuple[str, str]]) -> dict[str, str | None]:
     """Each directory with a note in the post-compaction window, mapped to the contents its latest note inlined.
 
-    A part whose `(directory, path)` is in `preloaded`, one the autoload sent, isn't a note.
+    A part whose `(directory, path)` is in `preloaded`, one an earlier version's autoload sent, isn't a note.
     """
     return {
         directory: content
