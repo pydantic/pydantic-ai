@@ -70,7 +70,8 @@ from pydantic_ai_pax.ui.rendering.explored_group import ExploredGroup
 from pydantic_ai_pax.ui.rendering.grep_output import GrepOutput
 from pydantic_ai_pax.ui.rendering.markdown_table import table_lines
 from pydantic_ai_pax.ui.rendering.native_tool_calls import native_stream_event
-from pydantic_ai_pax.ui.rendering.task_reports import print_task_report
+from pydantic_ai_pax.ui.rendering.task_failures import print_row
+from pydantic_ai_pax.ui.rendering.task_reports import TaskReports
 from pydantic_ai_pax.ui.rendering.tool_group import ToolCallGroup
 from pydantic_ai_pax.ui.rendering.tool_output import (
     PROSE,
@@ -544,6 +545,7 @@ class StreamRenderer:
         self._group = ToolCallGroup(console, colors=color_system(console)) if tool_calls == 'grouped' else None
         self._explored = ExploredGroup(self._tool_output)
         self._compaction = CompactionNotice()
+        self.task_reports = TaskReports()
         self._delegations: set[str] = set()
         """Delegation calls in flight, whose outcome the task row already shows."""
         self.smooth_seconds = smooth_seconds
@@ -582,6 +584,8 @@ class StreamRenderer:
     async def on_stream_event(self, event: AgentStreamEvent) -> None:
         """Bind this callback to `Session.on_stream_event`."""
         self._before_event()
+        if isinstance(event, (PartStartEvent, FunctionToolCallEvent)):
+            self.task_reports.close()
         if self._markdown is not None and self.console.file is not self._output:
             await self._follow_console(self._markdown)
         if await self._render_sandbox_call(event):
@@ -689,7 +693,7 @@ class StreamRenderer:
         """Render a delivered or replayed background task report."""
         await self._prepare_standalone_block()
         self.stop_loading()
-        print_task_report(self.console, part, render_markdown=render_markdown)
+        self.task_reports.print(self.console, part, render_markdown=render_markdown)
 
     def _open_plugin_rendered_part(self, event: AgentStreamEvent) -> None:
         """Open a text or thinking part a plugin rendered the start of, so the rest of it streams as usual."""
@@ -797,7 +801,7 @@ class StreamRenderer:
         self._compaction.cancel()
         await self.finish()
         self.stop_loading()
-        self.console.print(renderable)
+        print_row(self.console, renderable)
         self.console.print()
 
     async def pause(self) -> None:

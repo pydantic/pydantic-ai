@@ -461,6 +461,22 @@ def bedrock_code_category(code: str | None, message: object) -> HTTPErrorCategor
             return None
 
 
+BEDROCK_STREAM_EXCEPTION_STATUS_CODES: dict[str, int] = {
+    'throttlingexception': 429,
+    'serviceunavailableexception': 503,
+    'internalserverexception': 500,
+    'validationexception': 400,
+    'modelstreamerrorexception': 424,
+    'modeltimeoutexception': 408,
+}
+"""The HTTP status Bedrock documents for each exception event in a response stream, by its lowercased code.
+
+See https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_ConverseStreamOutput.html and
+https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_ResponseStream.html. A
+`modelStreamErrorException` also has an `originalStatusCode`, but botocore leaves it out of the error it raises.
+"""
+
+
 def stream_error(model_name: str, message: str, body: object) -> ModelAPIError:
     """Map an error object sent inside a 200 stream by an OpenAI-compatible API, classified by its `code` or `type`.
 

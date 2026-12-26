@@ -196,7 +196,23 @@ Then capabilities that shape the run without adding tools:
 
 7. A private [`CompactionThreshold`](https://pydantic.dev/docs/ai/capabilities/compaction/#compacting-past-a-size-threshold)
    at 70% of the model's context window, or of 200,000 tokens when the model's window is unknown, and
-   [`ClearToolResults`](https://pydantic.dev/docs/ai/harness/compaction/)`(min_clear_fraction=0.25)`, the only capability that serves that threshold. To avoid rewriting the prompt cache for a few results, it waits until clearing old results frees at least a quarter of the history's estimated tokens. Past 90% of the window it clears whatever it can, using 200,000 tokens when the model's window is unknown, as the threshold does. A summarizer next to `Coder` keeps its own threshold, even when `ClearToolResults` declines. When another compaction strategy is bound after `Coder` in capability order (a deferred one once it's loaded), this `ClearToolResults` leaves it the requests any capability may serve: another threshold's request, a manual compaction such as a `/compact` command, and one the model asks for go to that strategy, and `ClearToolResults` doesn't clear when it declines. A strategy listed before `Coder` is asked first, and `ClearToolResults` clears where it declines. It always clears for its own threshold and when a request overflowed the model's context window. On the `fallback` of a threshold scoped to another strategy that declined, it clears unless a strategy outside that threshold's scope is bound after it. With `Coder` alone, it serves every request, as a plain `ClearToolResults` does.
+   [`ClearToolResults`](https://pydantic.dev/docs/ai/harness/compaction/)`(min_clear_fraction=0.25)`, the only capability that serves that threshold.
+
+   It waits until clearing old results frees at least a quarter of the history's estimated tokens, so it doesn't
+   rewrite the prompt cache for a few results. Past 90% of the window it clears whatever it can, using
+   200,000 tokens when the model's window is unknown, as the threshold does. With `Coder` alone, it also serves
+   every other compaction request: another threshold's, a manual compaction such as a `/compact` command, and one
+   the model asks for.
+
+   When you bind another compaction strategy next to `Coder`, such as a summarizer with a threshold of its own,
+   that strategy takes over those other requests and keeps its own threshold. A deferred strategy takes over once
+   it's loaded. `ClearToolResults` still clears at its own threshold and when a request overflowed the model's
+   context window.
+
+   Order decides what happens when that strategy declines. Listed after `Coder`, it gets the request and
+   `ClearToolResults` doesn't clear in its place. Listed before `Coder`, it's asked first and `ClearToolResults`
+   clears where it declines. On the `fallback` of a threshold scoped to another strategy that declined,
+   `ClearToolResults` clears unless a strategy outside that threshold's scope is listed after `Coder`.
 8. A private [`ToolOutputLimits`](https://pydantic.dev/docs/ai/harness/tool-output-limits/) specialization that spills any tool result over 64,000 characters
    to a file in the run's workspace, under `.pydantic-ai-harness/tool-output/`. The model gets a marker naming the
    file and a preview of its start and end, and reads the rest with `read_file` and searches it with `grep`; the marker

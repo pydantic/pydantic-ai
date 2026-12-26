@@ -16286,6 +16286,68 @@ async def test_openai_responses_refusal_streaming(
     assert 'finish_reason' not in response_msg['provider_details']
 
 
+@pytest.mark.parametrize('terminal_status', ['completed', 'incomplete', 'failed'])
+async def test_openai_responses_streamed_moderation_on_any_terminal_event(
+    allow_model_requests: None, terminal_status: Literal['completed', 'incomplete', 'failed']
+):
+    """A stream keeps the moderation results of whichever terminal event ends it, as `request()` does.
+
+    OpenAI sends them on a `response.incomplete` too, such as for a response cut off at `max_output_tokens`. A mock:
+    a live recording can't make a moderated response end `failed` without an error.
+    """
+    result = {
+        'categories': {'violence': False},
+        'category_applied_input_types': {'violence': ['text']},
+        'category_scores': {'violence': 0.0006},
+        'flagged': False,
+        'model': 'omni-moderation-latest',
+        'type': 'moderation_result',
+    }
+    final = resp.Response.model_validate(
+        {
+            'id': 'resp_001',
+            'model': 'gpt-4o',
+            'object': 'response',
+            'created_at': 1704067200,
+            'output': [],
+            'parallel_tool_calls': True,
+            'tool_choice': 'auto',
+            'tools': [],
+            'status': terminal_status,
+            'incomplete_details': {'reason': 'max_output_tokens'} if terminal_status == 'incomplete' else None,
+            'moderation': {'input': result, 'output': result},
+        }
+    )
+    terminal_event: resp.ResponseStreamEvent
+    if terminal_status == 'completed':
+        terminal_event = resp.ResponseCompletedEvent(response=final, type='response.completed', sequence_number=1)
+    elif terminal_status == 'incomplete':
+        terminal_event = resp.ResponseIncompleteEvent(response=final, type='response.incomplete', sequence_number=1)
+    else:
+        terminal_event = resp.ResponseFailedEvent(response=final, type='response.failed', sequence_number=1)
+    created = final.model_copy(update={'status': 'in_progress', 'moderation': None, 'incomplete_details': None})
+    events: list[resp.ResponseStreamEvent] = [
+        resp.ResponseCreatedEvent(response=created, type='response.created', sequence_number=0),
+        terminal_event,
+    ]
+    messages: list[ModelMessage] = [ModelRequest.user_text_prompt('Write a story.')]
+
+    stream_model = OpenAIResponsesModel(
+        'gpt-4o', provider=OpenAIProvider(openai_client=MockOpenAIResponses.create_mock_stream(events))
+    )
+    async with stream_model.request_stream(messages, None, ModelRequestParameters()) as streamed:
+        async for _ in streamed:
+            pass
+    request_model = OpenAIResponsesModel(
+        'gpt-4o', provider=OpenAIProvider(openai_client=MockOpenAIResponses.create_mock(final))
+    )
+    whole = await request_model.request(messages, None, ModelRequestParameters())
+
+    expected = {'input': result, 'output': result}
+    assert (streamed.get().provider_details or {}).get('moderation') == expected
+    assert (whole.provider_details or {}).get('moderation') == expected
+
+
 async def test_custom_http_stream_cancel_errors(allow_model_requests: None):
     events: list[resp.ResponseStreamEvent] = [
         resp.ResponseCreatedEvent(
@@ -20620,8 +20682,9 @@ async def test_openai_responses_function_call_grouping_includes_local_tool_searc
                     parts=[
                         ToolCallPart('read', {}, tool_call_id='call-a'),
                         ThinkingPart(content='native item follows'),
-                        NativeToolCallPart('web_search', {}, tool_call_id='native-a', provider_name='other'),
-                        NativeToolReturnPart('web_search', 'result', tool_call_id='native-a', provider_name='other'),
+                        # The provider's own: another provider's native item goes as a frame, which is plain text.
+                        NativeToolCallPart('web_search', {}, tool_call_id='native-a', provider_name='openai'),
+                        NativeToolReturnPart('web_search', 'result', tool_call_id='native-a', provider_name='openai'),
                     ]
                 ),
                 ModelRequest(parts=[ToolReturnPart('read', 'contents', tool_call_id='call-a')]),

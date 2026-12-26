@@ -26,18 +26,17 @@ relative `directory`), `FileSystem` on the agent and `inject_memory=True` (the d
 (`unless_tool_kind=READ_FILE_KIND`, fixed for the run) and an instruction block named `directory`
 (`on_change='append'`, present and empty from the first request until a file reader is on the run; its text
 counts against `max_tokens`) gives the scope's directory, e.g. `.agent-memory/main/`. The guidance names no reader, so it stays static. By default a bounded excerpt of `MEMORY.md` plus the list
-of other files is recorded in message history as a delimited user-role part in a `<pyai:data kind="memory.snapshot">` frame,
-with the user's prompt on a run's first request, and only when memory changed since the latest snapshot in
-history (after the latest compaction boundary). History stays append-only: earlier snapshots are kept,
-a later one for the same memory supersedes them, and a
-change made during a run (including `write_memory`) reaches the model with the next user prompt,
-not after tool results (the exception: re-enqueuing the run's own snapshot when compaction drops
-it mid tool loop; harness strategies keep it as pinned content, and core adds the latest one back after any other compaction,
-provider-native included; core doesn't add back a snapshot stored by an earlier release without
-`compaction_survival`, and `Memory`'s re-enqueue covers that case). It is only added before the model's first response in a run, so a deferred `Memory`
-loaded mid-run waits for the next prompt. Snapshots are `MemorySnapshotPart`s (a `DataCapabilityPart` from
-`pydantic_ai_harness.memory`, `<pyai:data kind="memory.snapshot">` frame, `scope_hash` and `memory_id` fields); find them by type. List
-compaction before `Memory`.
+of other files is stated as keyed state: a `MemoryState` (a `StatePart` from `pydantic_ai_harness.memory`, in a
+`<pyai:data kind="memory.state" key="...">` frame) keyed by the capability's `id` (`memory` by default; an `id` no
+state key can hold is keyed `memory:sha256:<digest>`), never by the scope. `Memory` loads it once per run, on its
+first request, from `get_state`; Pydantic AI records it before the user's prompt only when it differs from what the
+model last received (as a diff when shorter), and states it again in full after any compaction, provider-native
+included. Read the current one with `MemoryState.current(messages, key)`. A change made during a run (including
+`write_memory`) reaches the model on the next run with a prompt, not after tool results (the exception: the
+restatement after a compaction mid tool loop goes at the end of that request). A run resuming without a prompt
+(deferred approval, suspended response) or a deferred `Memory` loaded mid-run loads nothing, so changed memory waits
+for the next prompt. With `inject_memory=False` the history's latest statement stays current. `MemorySnapshotPart`
+is deprecated: earlier releases' snapshots still load, and the first run after them states memory once more.
 
 ```python
 from pydantic_ai import Agent
@@ -267,7 +266,27 @@ both raises `UserError`). On a large existing database the first search indexes 
 minutes, so build the index in the background first (see the docs' Indexed search section). A source you write must
 enforce `conversation_id` and `run_id` itself, and
 a non-default `max_scanned_messages`, `bm25_k1` or `bm25_b` raises `UserError` with it. The gotchas below about
-scanning, ranking and tokenizing apply to a `HistorySource`.
+scanning, ranking and tokenizing apply to a `HistorySource`. With `scope='all'` and a
+`SqliteIndexedHistorySource` whose store has no `max_snapshots_per_run`, the instructions also tell the model not to copy events, decisions or one-off details into
+memory, since search can find them; `Memory` then holds lasting facts and preferences.
+
+To search an instrumented agent's past runs in Logfire, with nothing stored locally, use the shipped
+`LogfireHistorySource()` (install `pydantic-ai-harness[logfire]` with `logfire>=5.0.0`; a given `client` is reused
+across queries, the default one is built per query). With no arguments it uses the configuration the instrumentation uses (`logfire.configure()`):
+the project API key from `LOGFIRE_API_KEY` (it needs `project:read_otlp`, plus `project:write_otlp` to also send; a
+write token can't query; the key must belong to the project the agent sends to), the service name, and the deployment
+environment (runs with no environment when none is configured; `environment=[...]` changes it, `[]` searches nothing;
+an environment set only via `OTEL_RESOURCE_ATTRIBUTES` isn't seen, so set it in `configure()`). Or pass `client` (an
+`AsyncLogfireQueryClient` with a read token) and `service_name`. By default agents share runs under the same
+`name` (`'agent'` if unnamed); `agents='all'` or a list of names widens it (list old names after a
+rename). `conversation_ids` (an allowlist; empty searches nothing) narrows further; the model never chooses the scope.
+If the run isn't traced or `include_content=False`, the result starts with a note that it isn't being recorded. A
+custom source can scope itself per run the same way by implementing an async `RunScopedHistorySource.for_run(ctx)`. A Logfire
+key reads its whole project, so the key's project, not the source, is the boundary: use one project per tenant or pass each user's `conversation_ids`. The
+traces need message content (`include_content=True`, the default) and instrumentation version 3 or later. A run's
+span holds its history as it stood at the end, so messages compacted away within a run are not searchable; use
+`StepPersistence` with `SqliteIndexedHistorySource` for agents that compact within a run. Optional:
+`lookback=timedelta(days=30)`, `max_runs=20` (whole conversations read and ranked per search).
 
 Gotchas:
 - `scope` defaults to `'conversation'`. A step store has no per-run store resolver or
@@ -386,6 +405,9 @@ A host that lets a person invoke a skill (a `/code-review src/app.py` command) r
 with `catalog = await skills.load(LocalWorkspaceBackend('.'))` and sends
 `skill.render(arguments)` as the prompt: `$ARGUMENTS` in the body is substituted, else
 `ARGUMENTS: ...` is appended (indexed forms like `$0` and `$ARGUMENTS[0]` are left as-is).
+`await skill_source(workspace, skill.path)` (from `pydantic_ai_harness.skills`) is the `WorkspaceSource` a run
+gives the skill's file: when its `authority` is below `'operator'`, send the text in a capability part with that source,
+not as the prompt. For a library lowered with `with_authority('none')`, use `source.lowered('none')`.
 `catalog.skipped` lists the `SKILL.md` files and library paths left out as `SkippedSkill(path,
 reason, message)`, `reason` one of `'invalid'`, `'duplicate_name'`, `'not_a_directory'`,
 `'skill_package'`, `'unreadable'`, `'flagged'` (the `scanner=` skip), for the host to show; `load` emits no warnings itself.

@@ -604,6 +604,16 @@ These paths stay outside the policy:
   over `cdp_url`. A browser the session launches under an enforced policy sends
   no such reports, unless the session cannot read Playwright's own
   `--disable-features` list from its installed driver.
+- **Links to desktop apps**, such as `mailto:`, in a browser reached over
+  `cdp_url`. The default headless launch opens no desktop apps. With
+  `headless=False` and an enforced policy, a launched browser opens only `http`,
+  `https`, `about`, `blob` and `data` URLs and its own `chrome://` pages, so such a
+  link, or one to a `file://` page, leads to an error page. An administrator's
+  `URLBlocklist` and `URLAllowlist` policies each replace only the session's list of
+  the same name, so set both on a machine that has either. With only `URLBlocklist`,
+  entries such as `*` or `http://*` no longer block web pages, while an entry naming
+  a host does, and links to desktop apps open unless that list blocks them. With only
+  `URLAllowlist`, every other URL is refused.
 
 Where these paths matter, enforce egress outside the browser with a firewall or a
 filtering proxy that also covers UDP.

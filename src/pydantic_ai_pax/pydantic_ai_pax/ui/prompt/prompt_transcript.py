@@ -7,6 +7,7 @@ from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import wraps
+from itertools import islice
 from threading import RLock
 from typing import IO, Concatenate, ParamSpec, Protocol, TypeVar, cast
 
@@ -850,6 +851,11 @@ class TranscriptBuffer:
     def unprinted(self) -> range:
         """Ids not yet in the terminal's own scrollback, ending with the unfinished line."""
         return range(max(self._first, self._printed), self.end + 1)
+
+    def is_unprinted(self, block: MarkdownBlock) -> bool:
+        """Whether `block` is retained and not yet in the terminal's own scrollback, so a change to it shows."""
+        with self.lock:
+            return any(item is block for item in islice(self._items, max(0, self._printed - self._first), None))
 
     def rows(self, item: int, *, width: int) -> tuple[str, ...]:
         """One item's rows; the unfinished line always has one, the writer's position."""

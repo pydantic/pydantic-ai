@@ -960,6 +960,11 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
     # The Messages API has no audio or video block, and its document block takes a PDF or plain text.
     _unsupported_file_inputs = frozenset({'audio', 'video'})
     _supported_media_types = {'document': frozenset({'application/pdf', 'text/plain'})}
+    # The Messages API takes `tool_use` and `tool_result` blocks on a request without `tools`, so a history's tool
+    # calls, including another provider's native tool calls sent as function tool calls, need no stubs, unlike on
+    # Converse.
+    # Recorded in `test_claude_toolset_calls_go_back_to_a_request_without_the_computer_tool` (harness computer use) and
+    # `test_gemini_web_search_continued_on_claude_without_tools` (`tests/models/test_native_tool_history_live.py`).
 
     _model_name: AnthropicModelName = field(repr=False)
     _provider: Provider[AsyncAnthropicClient] = field(repr=False)
@@ -3999,7 +4004,7 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
                 assistant_content_params.append(thinking_param)
 
     def _replays_native_tool_part(
-        self, message: ModelResponse, part: NativeToolCallPart | NativeToolReturnPart
+        self, response: ModelResponse, part: NativeToolCallPart | NativeToolReturnPart
     ) -> bool:
         """Whether a server-side tool call or result in history is sent back.
 
@@ -4008,10 +4013,12 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         state kept by the account that ran them, such as a container, so they only go back to the same provider.
         They're judged by `provider_name` alone, not by `accepts_server_state`, until a live check against two
         endpoints shows whether an endpoint rejects blocks from another: the one exception to judging server-side
-        state by endpoint. The container itself is judged by endpoint in `_get_container`.
+        state by endpoint. The container itself is judged by endpoint in `_get_container`. A part that isn't
+        this model's own (`Model._owns_native_tool_part`) and isn't sent back goes as a function tool call
+        (`Model._native_tool_parts_as_tool_calls`).
         """
         if part.tool_name in _STATELESS_NATIVE_TOOL_KINDS:
-            return self.accepts_stateless_artifacts(message, part)
+            return self.accepts_stateless_artifacts(response, part)
         return part.provider_name == self.system
 
     def _map_native_tool_call_part(

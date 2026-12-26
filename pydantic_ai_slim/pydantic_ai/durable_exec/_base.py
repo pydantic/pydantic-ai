@@ -37,7 +37,7 @@ from pydantic_core import PydanticSerializationError
 
 from pydantic_ai import FunctionToolset, ToolsetTool, _run_user
 from pydantic_ai._agent_graph import CallToolsNode, set_agent_graph_sleep
-from pydantic_ai._enqueue import recording_unit_side_effects, unit_bodies_run_here
+from pydantic_ai._enqueue import UnitSideEffects, unit_bodies_run_here
 from pydantic_ai._instrumentation import ContentPolicy, open_request_policy, request_policy_scope
 from pydantic_ai._request_settings import merge_request_settings, resolve_request_settings
 from pydantic_ai._run_context import get_current_run_context, set_current_run_context, tool_function_scope
@@ -174,9 +174,12 @@ from ._toolset import (
     ToolConfig,
     apply_unit_side_effects,
     call_dynamic_tool,
+    carrying_unit_side_effects,
     discovered_fingerprint_of,
+    failed_unit_side_effects,
     get_dynamic_tools,
     guard_run_context,
+    load_failed_unit_side_effects,
     opts_out_of_durable_unit,
     record_tool_call_result,
     resolve_tool_durable_config,
@@ -1246,7 +1249,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                                 HookHistoryWatch(request_context) if declaration.returns_model_request_context else None
                             )
                             usage_before = copy.copy(durable_ctx.usage)
-                            with recording_unit_side_effects() as effects:
+                            with carrying_unit_side_effects() as effects:
                                 result = await call_declaration(
                                     declaration,
                                     recovered,
@@ -1266,7 +1269,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                             model_id=params.model_id,
                         )
                         usage_before = copy.copy(durable_ctx.usage)
-                        with recording_unit_side_effects() as effects:
+                        with carrying_unit_side_effects() as effects:
                             result = await call_declaration(declaration, recovered, params=semantic_params)
                     return CapabilityOperationResult(
                         value=result, usage_delta=durable_ctx.usage - usage_before, side_effects=effects or None
@@ -1382,12 +1385,13 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         model_id = ctx.model_id if ctx.model_id is not None else self._find_model_id(cast('Model[Any]', model))
         usage_before = copy.copy(ctx.usage)
         with unit_bodies_run_here() as run_here:
-            result = cast(
-                CapabilityOperationResult[Any],
-                await self._bound_capability_operations[key](
-                    CapabilityOperationParams(run_context=ctx, arguments=arguments, model_id=model_id)
-                ),
-            )
+            async with self._delivering_failed_unit_side_effects(ctx, run_here):
+                result = cast(
+                    CapabilityOperationResult[Any],
+                    await self._bound_capability_operations[key](
+                        CapabilityOperationParams(run_context=ctx, arguments=arguments, model_id=model_id)
+                    ),
+                )
         await apply_unit_side_effects(ctx, result.side_effects, run_here=run_here)
         value = await self._operation_value(declaration, arguments, result.value, ctx)
         usage_delta = ctx.usage - usage_before
@@ -2299,6 +2303,43 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             return unwrap_recorded_tool_call_result(payload)
         return unwrap_tool_call_result(payload)
 
+    _delivers_failed_unit_side_effects: ClassVar[bool] = False
+    """Whether the run gets what a failed unit's body enqueued and emitted from the error itself.
+
+    Only for engines that raise the body's error in this process, or a copy that keeps its attributes, both on the
+    first run and on a recovery, like DBOS's pickled step errors. Otherwise a recovery, which raises the recorded
+    error, would deliver less than the first run did. Engines that send the error across a process boundary override
+    `_failed_unit_side_effects` instead.
+    """
+
+    def _failed_unit_side_effects(self, error: Exception) -> UnitSideEffects | None:
+        """What the durable unit body that raised `error` enqueued and emitted, taken off the error.
+
+        `None` unless the engine delivers them (see `_delivers_failed_unit_side_effects` and
+        `carrying_unit_side_effects`).
+        """
+        payload = failed_unit_side_effects(error)
+        if payload is None or not self._delivers_failed_unit_side_effects:
+            return None
+        return load_failed_unit_side_effects(payload)
+
+    @asynccontextmanager
+    async def _delivering_failed_unit_side_effects(
+        self, ctx: RunContext[AgentDepsT], run_here: set[str]
+    ) -> AsyncGenerator[None]:
+        """Around a call to a durable unit, queue what its body enqueued and emitted before it raised, then re-raise.
+
+        So the error a run recovers from, such as with an `on_tool_execute_error` hook, leaves the messages and events
+        of the tool or durable operation that raised it, as outside durable execution. A replay gets the same error
+        from the engine, so it delivers them again. Only the attempt the engine gives up on counts: an attempt the
+        engine retries isn't the unit's outcome.
+        """
+        try:
+            yield
+        except Exception as error:
+            await apply_unit_side_effects(ctx, self._failed_unit_side_effects(error), run_here=run_here)
+            raise
+
     async def _recorded_tool_result(
         self, payload: CallToolResult, ctx: RunContext[AgentDepsT], *, run_here: set[str]
     ) -> Any:
@@ -2498,9 +2539,10 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         ) -> Any:
             tool_args = dump_function_call_args(backend.parameter_transports, toolset, tool, tool_args)
             with self._tool_call_payload_errors(name), unit_bodies_run_here() as run_here:
-                payload = await call_tool(
-                    ToolsetCallToolParams(name, tool_args=tool_args, ctx=ctx, tool=tool), config=config
-                )
+                async with self._delivering_failed_unit_side_effects(ctx, run_here):
+                    payload = await call_tool(
+                        ToolsetCallToolParams(name, tool_args=tool_args, ctx=ctx, tool=tool), config=config
+                    )
             return await self._recorded_tool_result(payload, ctx, run_here=run_here)
 
         async def validate_args_operation(
@@ -2513,9 +2555,10 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         ) -> None:
             tool_args = dump_function_call_args(backend.parameter_transports, toolset, tool, tool_args)
             with self._tool_call_payload_errors(name), unit_bodies_run_here() as run_here:
-                payload = await validate_args(
-                    ToolsetCallToolParams(name, tool_args=tool_args, ctx=ctx, tool=tool), config=config
-                )
+                async with self._delivering_failed_unit_side_effects(ctx, run_here):
+                    payload = await validate_args(
+                        ToolsetCallToolParams(name, tool_args=tool_args, ctx=ctx, tool=tool), config=config
+                    )
             await self._recorded_tool_result(payload, ctx, run_here=run_here)
 
         return DurableFunctionToolset(
@@ -2603,16 +2646,17 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             config: Any,
         ) -> Any:
             with self._tool_call_payload_errors(name), unit_bodies_run_here() as run_here:
-                payload = await call_tool(
-                    DynamicToolsetCallToolParams(
-                        name,
-                        tool_args=tool_args,
-                        ctx=ctx,
-                        tool_def=tool.tool_def,
-                        discovered_fingerprint=discovered_fingerprint_of(tool),
-                    ),
-                    config=config,
-                )
+                async with self._delivering_failed_unit_side_effects(ctx, run_here):
+                    payload = await call_tool(
+                        DynamicToolsetCallToolParams(
+                            name,
+                            tool_args=tool_args,
+                            ctx=ctx,
+                            tool_def=tool.tool_def,
+                            discovered_fingerprint=discovered_fingerprint_of(tool),
+                        ),
+                        config=config,
+                    )
             return await self._recorded_tool_result(payload, ctx, run_here=run_here)
 
         async def validate_args_operation(
@@ -2624,16 +2668,17 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             config: Any,
         ) -> None:
             with self._tool_call_payload_errors(name), unit_bodies_run_here() as run_here:
-                payload = await validate_args(
-                    DynamicToolsetCallToolParams(
-                        name,
-                        tool_args=tool_args,
-                        ctx=ctx,
-                        tool_def=tool.tool_def,
-                        discovered_fingerprint=discovered_fingerprint_of(tool),
-                    ),
-                    config=config,
-                )
+                async with self._delivering_failed_unit_side_effects(ctx, run_here):
+                    payload = await validate_args(
+                        DynamicToolsetCallToolParams(
+                            name,
+                            tool_args=tool_args,
+                            ctx=ctx,
+                            tool_def=tool.tool_def,
+                            discovered_fingerprint=discovered_fingerprint_of(tool),
+                        ),
+                        config=config,
+                    )
             await self._recorded_tool_result(payload, ctx, run_here=run_here)
 
         return DurableDynamicToolset(
@@ -2801,9 +2846,10 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             config: Any,
         ) -> Any:
             with self._tool_call_payload_errors(name), unit_bodies_run_here() as run_here:
-                payload = await call_tool(
-                    ToolsetCallToolParams(name, tool_args=tool_args, ctx=ctx, tool=tool), config=config
-                )
+                async with self._delivering_failed_unit_side_effects(ctx, run_here):
+                    payload = await call_tool(
+                        ToolsetCallToolParams(name, tool_args=tool_args, ctx=ctx, tool=tool), config=config
+                    )
             return await self._recorded_tool_result(payload, ctx, run_here=run_here)
 
         return DurableMCPToolset(
@@ -2938,29 +2984,32 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         async def compact_messages_segment(
             compact_context: ModelRequestContext, instructions: str | None
         ) -> ModelResponse:
-            return await operations.compact_messages(
-                ModelCompactMessagesParams(
-                    model_id,
-                    request_context=compact_context,
-                    instructions=instructions,
-                    run_context=ctx,
+            async with self._model_request_dispatch_scope(ctx, active_model):
+                return await operations.compact_messages(
+                    ModelCompactMessagesParams(
+                        model_id,
+                        request_context=compact_context,
+                        instructions=instructions,
+                        run_context=ctx,
+                    )
                 )
-            )
 
         async def count_tokens_segment(count_context: ModelRequestContext) -> RequestUsage:
             if not self._counts_tokens_in_durable_unit():
+                # Replayed as recorded, so no capability is asked for settings in workflow code.
                 return await count_context.model.count_tokens(
                     count_context.messages, count_context.model_settings, count_context.model_request_parameters
                 )
-            counted = await operations.count_tokens(
-                ModelRequestParams(
-                    model_id,
-                    messages=count_context.messages,
-                    model_settings=count_context.model_settings,
-                    model_request_parameters=count_context.model_request_parameters,
-                    run_context=ctx,
+            async with self._model_request_dispatch_scope(ctx, count_context.model):
+                counted = await operations.count_tokens(
+                    ModelRequestParams(
+                        model_id,
+                        messages=count_context.messages,
+                        model_settings=count_context.model_settings,
+                        model_request_parameters=count_context.model_request_parameters,
+                        run_context=ctx,
+                    )
                 )
-            )
             match counted.error:
                 case ('NotImplementedError', message):
                     raise NotImplementedError(message)
@@ -3055,7 +3104,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
 
     @asynccontextmanager
     async def _model_request_dispatch_scope(self, ctx: RunContext[AgentDepsT], model: Model) -> AsyncGenerator[None]:
-        """Entered on the workflow side around dispatching a model request's unit.
+        """Entered on the workflow side around dispatching the unit of a model request, token count or compaction.
 
         An engine whose cache key is computed before its unit runs, like Prefect's, resolves the request's
         `resolve_model_settings` settings here, for the key and for the unit to read back.
@@ -3224,18 +3273,22 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             await model.cancel_suspended_response(params.response)
 
     async def _compact_messages_operation(self, params: ModelCompactMessagesParams) -> ModelResponse:
-        async with self._durable_model_scope(params.model_id, params.run_context) as (model, _):
-            params.request_context.model = model
-            return await model.compact_messages(params.request_context, instructions=params.instructions)
+        async with self._durable_model_scope(params.model_id, params.run_context) as (model, durable_ctx):
+            model_settings = merge_request_settings(
+                params.request_context.model_settings, await self._unit_request_settings(durable_ctx, model)
+            )
+            request_context = replace(params.request_context, model=model, model_settings=model_settings)
+            return await model.compact_messages(request_context, instructions=params.instructions)
 
     async def _count_tokens_operation(self, params: ModelRequestParams) -> CountTokensResult:
         request = next(message for message in reversed(params.messages) if isinstance(message, ModelRequest))
         before = dict(_framework_metadata(request))
-        async with self._durable_model_scope(params.model_id, params.run_context, serving=True) as (model, _):
+        async with self._durable_model_scope(params.model_id, params.run_context, serving=True) as (model, durable_ctx):
+            model_settings = merge_request_settings(
+                params.model_settings, await self._unit_request_settings(durable_ctx, model)
+            )
             try:
-                usage = await model.count_tokens(
-                    params.messages, params.model_settings, params.model_request_parameters
-                )
+                usage = await model.count_tokens(params.messages, model_settings, params.model_request_parameters)
             except NotImplementedError as error:
                 # A provider that serves no token counting raises a `UserError` that is also a `NotImplementedError`:
                 # it's recorded as the `UserError` it's documented as, so it fails the run instead of being retried.

@@ -520,6 +520,7 @@ def backgrounded_event(
             status_path=job.status_path,
             _status=job.watched_status,
             _is_alive=job.is_alive,
+            _kill=job.kill,
         ),
     )
 

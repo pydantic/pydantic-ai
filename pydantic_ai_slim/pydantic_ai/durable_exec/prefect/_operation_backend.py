@@ -9,6 +9,8 @@ from pydantic_ai.durable_exec._operation import (
     CapabilityOperationId,
     DurableOperationId,
     EventStreamHandlerId,
+    ModelCompactMessagesId,
+    ModelCountTokensId,
     ModelRequestId,
 )
 from pydantic_ai.durable_exec._operation_backend import CallableOperationBackend, RoleBasedOperationConfig
@@ -86,6 +88,6 @@ class PrefectOperationBackend(CallableOperationBackend[TaskConfig]):
             return await body()
 
         options: TaskConfig = config or {}
-        if isinstance(operation_id, ModelRequestId):
+        if isinstance(operation_id, ModelRequestId | ModelCountTokensId | ModelCompactMessagesId):
             options = uncached_if_settings_unkeyable(options)
         return await operation.with_options(name=name, **options)(name, *cache_key)

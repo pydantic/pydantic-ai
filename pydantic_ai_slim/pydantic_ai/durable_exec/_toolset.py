@@ -70,6 +70,7 @@ from pydantic_ai.toolsets.external import TOOL_SCHEMA_VALIDATOR
 from pydantic_ai.toolsets.function import FunctionToolsetTool
 from pydantic_ai.usage import RunUsage
 
+from ._codec import JSON_CODEC
 from ._engine_support import revalidate_function_args
 from ._operation import ToolsetCallToolParams
 
@@ -719,12 +720,79 @@ async def wrap_tool_call_result(coro: Awaitable[Any]) -> CallToolResult:
         )
 
 
+FAILED_UNIT_SIDE_EFFECTS_KEY = '_pydantic_ai_failed_unit_side_effects'
+"""The attribute, and the key of the wire detail, that carries what a unit's body enqueued and emitted before it raised."""
+
+
+@contextmanager
+def carrying_unit_side_effects() -> Generator[UnitSideEffects]:
+    """Record what the durable unit body inside enqueues and emits, and carry it on an error the body raises too.
+
+    Outside durable execution, a message a tool enqueued before it raised still reaches the model when the run
+    recovers from the error, such as with an `on_tool_execute_error` hook. So does an event it emitted. A unit whose
+    body raises has no result to carry them in, so the error carries them instead (see `failed_unit_side_effects`),
+    and the container delivers them before it raises the error. What the body changed of `tool_access='copy'`
+    capability state isn't carried: like the rest of a failed body's changes to the run, it's dropped.
+    """
+    with recording_unit_side_effects() as effects:
+        try:
+            yield effects
+        except Exception as error:
+            # Only this body's own record may reach the container: drop one the error already carries, such as one
+            # put on it by hand, which could hold an event attributed to another capability.
+            while failed_unit_side_effects(error) is not None:
+                pass
+            if (effects.enqueued or effects.emitted) and (payload := _failed_unit_payload(effects)) is not None:
+                setattr(error, FAILED_UNIT_SIDE_EFFECTS_KEY, payload)
+            raise
+
+
+def _failed_unit_payload(effects: UnitSideEffects) -> Any | None:
+    """`effects` as a JSON value, so they survive an engine pickling the error or sending it to another process.
+
+    `None` when they can't be dumped as JSON, such as an event with a field holding an arbitrary object or a value that
+    refers to itself: the body's own error is raised unchanged, without them, rather than replaced by the dump's error.
+    """
+    try:
+        return JSON_CODEC.dump(UnitSideEffects, effects)
+    except Exception:
+        # Whatever the dump raises, including a field serializer's own error, the body's error wins.
+        return None
+
+
+def failed_unit_side_effects(error: BaseException) -> Any | None:
+    """What the durable unit body that raised `error` enqueued and emitted, as the JSON value `carrying_unit_side_effects` set.
+
+    Looked up on `error` and the errors it was raised from, as an engine may raise its own error from the body's.
+    Taken off the error, so a container delivers them once, and an enclosing unit that the error goes on to end
+    carries its own.
+    """
+    current: BaseException | None = error
+    seen: set[int] = set()
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if (payload := current.__dict__.get(FAILED_UNIT_SIDE_EFFECTS_KEY)) is not None:
+            delattr(current, FAILED_UNIT_SIDE_EFFECTS_KEY)
+            return payload
+        current = current.__cause__
+    return None
+
+
+def load_failed_unit_side_effects(payload: Any) -> UnitSideEffects:
+    """The messages and events a `failed_unit_side_effects` payload holds.
+
+    Never capability state: a failed body's changes to it are dropped (see `carrying_unit_side_effects`).
+    """
+    return replace(JSON_CODEC.load(UnitSideEffects, payload), capability_state={})
+
+
 async def record_tool_call_result(coro: Awaitable[Any]) -> CallToolResult:
     """Run a tool call's durable unit body like `wrap_tool_call_result`, carrying what it enqueues and emits.
 
-    The container applies them with `apply_unit_side_effects` before it unwraps the result.
+    The container applies them with `apply_unit_side_effects` before it unwraps the result, or before it raises the
+    error the body raised (see `carrying_unit_side_effects`).
     """
-    with recording_unit_side_effects() as effects:
+    with carrying_unit_side_effects() as effects:
         result = await wrap_tool_call_result(coro)
     return replace(result, side_effects=effects) if effects else result
 

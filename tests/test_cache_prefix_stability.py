@@ -91,7 +91,7 @@ with try_import() as anthropic_imports_successful:
     from pydantic_ai.models.anthropic import AnthropicModel, AnthropicModelSettings
     from pydantic_ai.providers.anthropic import AnthropicProvider
 
-    from .models.test_anthropic import MockAnthropic, completion_message, get_mock_chat_completion_kwargs
+    from .models.mock_anthropic import MockAnthropic, completion_message, get_mock_chat_completion_kwargs
 
 pytestmark = [pytest.mark.vcr]
 

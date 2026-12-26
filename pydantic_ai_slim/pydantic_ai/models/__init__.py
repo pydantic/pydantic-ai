@@ -89,6 +89,7 @@ from .._file_input import (
 )
 from .._framing import (
     CONVERSATION_SUMMARY_TAG,
+    NATIVE_TOOL_HISTORY_ANNOUNCEMENT,
     Lookalikes,
     LookalikeSource,
     frame,
@@ -113,7 +114,7 @@ from .._instructions import (
     advance_instruction_window,
     instruction_window_start,
     is_lowered_statement,
-    named_capability_id,
+    statement_capability_id,
     superseded_at,
     window_boundary_index,
 )
@@ -121,6 +122,13 @@ from .._json_schema import (
     InlinedSchemaTooLargeError,
     JsonSchemaTransformer,
     JsonSchemaTransformerWithOutputOverride,
+)
+from .._native_tool_history import (
+    HISTORY_TOOL_STUB_DESCRIPTION,
+    HistoryToolCallPart,
+    NativeToolPart,
+    native_tool_parts_as_tool_calls,
+    safe_tool_name,
 )
 from .._output import StructuredTextOutputSchema
 from .._parts_manager import ModelResponsePartsManager
@@ -185,6 +193,7 @@ from ..messages import (
     ModelSource,
     MultiModalContent,
     NativeToolCallPart,
+    NativeToolReturnPart,
     NativeToolSearchReturnPart as NativeToolSearchReturnPart,
     OperatorText,
     PartEndEvent,
@@ -1708,6 +1717,135 @@ class Model(AbstractModel, Generic[InterfaceClient]):
             return True
         return provider.shares_server_state_with(response.provider_url)
 
+    _replays_foreign_native_tool_parts: ClassVar[bool] = True
+    """Whether the adapter sends back another provider's native tool part whose stateless data this model accepts.
+
+    `False` for an adapter that sends back no other provider's native tool parts, so that `prepare_messages` sends
+    each of them as a function tool call or return. See `_replays_native_tool_part`.
+    """
+
+    def _replays_native_tool_part(self, response: ModelResponse, part: NativeToolPart) -> bool:
+        """Whether this model's adapter sends `part`, a native tool call or result in `response`, back to its API as one.
+
+        `prepare_messages` sends each native tool part that isn't this model's own (`_owns_native_tool_part`) and that
+        this says the adapter doesn't send back as a function tool call or return instead
+        (`_native_tool_parts_as_tool_calls`), so an adapter whose rule
+        differs overrides this with the rule its message mapping follows. By default, a part whose stateless data this
+        model [`accepts`][pydantic_ai.models.Model.accepts_stateless_artifacts], unless
+        `_replays_foreign_native_tool_parts` says the adapter sends back none.
+        """
+        return self._replays_foreign_native_tool_parts and self.accepts_stateless_artifacts(response, part)
+
+    def _owns_native_tool_part(self, response: ModelResponse, part: NativeToolPart) -> bool:
+        """Whether `part`, a native tool call or result in `response`, is this model's own.
+
+        That's a part its adapter either sends back or leaves out on purpose, like an image generation call from an
+        unstored response, so it's never sent as a function tool call. By default, a part with this model's `system` as
+        its `provider_name` whose stateless data this model
+        [`accepts`][pydantic_ai.models.Model.accepts_stateless_artifacts]: one name can cover two canonical systems, like `google` for the Gemini API and Google Cloud, and a part from the other
+        one is another provider's here. An adapter that also judges its own parts by endpoint, or that shares its
+        `system` with another of the provider's APIs, like `GoogleInteractionsModel` with `GoogleModel`, overrides this.
+        """
+        return part.provider_name == self.system and self.accepts_stateless_artifacts(response, part)
+
+    def _sends_native_tool_part_as_tool_call(self, response: ModelResponse, part: NativeToolPart) -> bool:
+        """Whether `part` is a native tool call or result that this model's adapter neither sends back nor owns.
+
+        A part without a `provider_name` stays as it is, and so does this model's own part
+        (`_owns_native_tool_part`), sent back or left out by its adapter. Every other part the adapter doesn't send back
+        as one (`_replays_native_tool_part`) goes as a function tool call or return: one from another provider, one from
+        another provider name with the same canonical system, like Anthropic's on Claude through
+        `BedrockConverseModel`, and one with this model's `system` from another canonical system or endpoint, like
+        Gemini API history on Google Cloud.
+        """
+        return (
+            part.provider_name is not None
+            and not self._owns_native_tool_part(response, part)
+            and not self._replays_native_tool_part(response, part)
+        )
+
+    def _native_tool_parts_as_tool_calls(
+        self,
+        messages: list[ModelMessage],
+        model_request_parameters: ModelRequestParameters | None,
+        *,
+        standing_prompt_count: int,
+    ) -> list[ModelMessage]:
+        """`messages` with each native tool part this model's adapter neither sends back nor owns as a function tool's.
+
+        Each such call becomes a call to a function tool named after its native tool, in the assistant turn it's in,
+        and its result that tool's return, in a request right after the call (see `native_tool_parts_as_tool_calls`),
+        so the model sees what the other provider's tools did where they did it, rather than an answer with no record of
+        it. The call is the assistant's own, and the result is data in the tool result channel, which the lookalike
+        check reads as that tool's. A tool name that one of this request's tools or native tools, or a function tool
+        call in `messages`, already has is prefixed with the provider's name (`history_tool_name`), so the same history
+        renders the same bytes only with the same tools: a tool added with that name renames the earlier calls. A
+        message without such a part is returned as it is.
+
+        Unless the `framing_announcement` is `'never'`, `NATIVE_TOOL_HISTORY_ANNOUNCEMENT` goes with the first response
+        with such a call, as a note in the application's voice, which a model without inline system messages gets as a
+        `<system>` block, last in the request right before it (`_with_native_tool_history_note`). On a model that drops
+        the history before a compaction part (`_honors_compaction_boundaries`), it's the first response with such a call
+        after the latest one, so the window the model is sent keeps the announcement. The history alone decides where it
+        goes, so it's in the same place on every later request, and a stored response that continues the conversation
+        on the server already holds it.
+
+        `standing_prompt_count` is how many system prompts the first request opens with as the standing prompt. Where
+        no request comes before the first converted response, they go in a request of their own ahead of it
+        (`_standing_prompt_ahead_of`), so the request of returns after it doesn't become the first request.
+        """
+        converts = self._sends_native_tool_part_as_tool_call
+        messages = _standing_prompt_ahead_of(messages, converts, standing_prompt_count)
+        converted = native_tool_parts_as_tool_calls(
+            messages, converts, taken_names=_taken_tool_names(model_request_parameters, messages)
+        )
+        if converted is messages or self._framing_announcement(model_request_parameters) == 'never':
+            return converted
+        start = 0
+        if self._honors_compaction_boundaries and (
+            boundary := _latest_compaction_boundary(converted, self.accepts_stateless_artifacts)
+        ):
+            start = boundary[0] + 1
+        first = next((i for i in range(start, len(converted)) if _has_history_tool_call(converted[i])), None)
+        if first is None:
+            return converted
+        # The converted response's own timestamp, so a stored response's `history_digest` of this history matches.
+        note = _FrameworkNote(
+            content=OperatorText(NATIVE_TOOL_HISTORY_ANNOUNCEMENT),
+            timestamp=converted[first].timestamp or _utils.now_utc(),
+        )
+        return _with_native_tool_history_note(converted, first, note)
+
+    def _with_history_tool_stubs(
+        self,
+        messages: Sequence[ModelMessage],
+        model_settings: ModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+    ) -> tuple[ModelSettings | None, ModelRequestParameters]:
+        """The settings and parameters for a request of `messages`, with a stub for each tool they call, if needed.
+
+        For an API that rejects tool calls and results in the history of a request without tools, which another
+        provider's native tool calls become (`_native_tool_parts_as_tool_calls`), and which a run without the tools of
+        an earlier one has too: Converse, so `BedrockConverseModel` calls it where it prepares a request. The Messages
+        API takes them, so `AnthropicModel` doesn't. Only for a request that declares no tools or native tools and
+        whose `messages` have function tool calls: each name they call is declared as a tool with no parameters
+        whose description says it can't be called, and `tool_choice` is `'none'`, which an adapter sends where its API
+        has a native way to say it. A model that calls a stub anyway is told the tool doesn't exist, like for any
+        unknown tool. Every other request is returned as it is: one with tools gets no stubs next to them, so nothing
+        the request doesn't offer becomes callable, and the API takes calls to undeclared names in its history.
+
+        The names are read from every `ToolCallPart`, not only the calls `_native_tool_parts_as_tool_calls` made: under
+        durable execution the prepared messages are serialized before the request, which turns those into plain
+        `ToolCallPart`s, and a call to a tool an earlier run had needs a definition just the same.
+        """
+        if model_request_parameters.tool_defs or model_request_parameters.native_tools:
+            return model_settings, model_request_parameters
+        stubs = _history_tool_stubs(messages)
+        if not stubs:
+            return model_settings, model_request_parameters
+        settings: ModelSettings = {**(model_settings or {}), 'tool_choice': 'none'}
+        return settings, replace(model_request_parameters, function_tools=stubs)
+
     def _restore_response_scoped_tool_call_ids(
         self, messages: Sequence[ModelMessage], *, previous_response_id: str | None = None
     ) -> list[ModelMessage]:
@@ -2357,6 +2495,11 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         `ModelResponse(call) + ModelRequest(return)` so the adapter can render the
         provider-agnostic exchange.
 
+        Sends every other native tool call and result that isn't this model's own and that it can't send back as one
+        as a call to a function tool of the same name in its assistant turn and that tool's return in a request right
+        after it, announced once (see `_native_tool_parts_as_tool_calls`), so the model is still shown everything that
+        happened.
+
         Translates each retry part into the part that carries it on the wire, by its `retry.cause`: a
         `RetryFeedbackPart` for a `'validation_error'` or `'model_retry'` becomes a `UserPromptPart`
         fenced in `<pyai:validation_errors>` or `<pyai:retry_feedback>` behind an application attribution line,
@@ -2475,6 +2618,11 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         standing_prompt_count = _standing_system_prompt_count(first_request) if first_request else 0
         # Left out while they're still typed: once rendered, nothing says they were request-scoped.
         messages = _without_answered_parts(messages, is_downgraded_request_scoped)
+        # After the standing prompt is counted, so the announcement is never part of it, and ahead of `authored`, so
+        # a converted result is checked for lookalikes like any tool result.
+        messages = self._native_tool_parts_as_tool_calls(
+            messages, model_request_parameters, standing_prompt_count=standing_prompt_count
+        )
         # Kept as stored, after speech becomes user text: lookalike frames below are looked for in what the user, a
         # tool, a file or a summarizer wrote and in the text retry feedback quotes, never in the frame the framework
         # renders around it.
@@ -3776,6 +3924,110 @@ class _FrameworkInstructionPart(InstructionPart, _FrameworkAdded):
     """The announcement at the start of the instructions, on a model without inline system messages."""
 
 
+def _taken_tool_names(
+    model_request_parameters: ModelRequestParameters | None, messages: Sequence[ModelMessage]
+) -> set[str]:
+    """The tool names a request already uses: each tool's, each native tool's kind and ID, and each call's in history.
+
+    A call in the history keeps its name, so another provider's native tool call doesn't go under the same name as a
+    function tool the conversation called before.
+    """
+    names = set(_tool_call_names(messages))
+    if model_request_parameters is None:
+        return names
+    names.update(model_request_parameters.tool_defs)
+    for tool in model_request_parameters.native_tools:
+        names.update((tool.kind, safe_tool_name(tool.unique_id)))
+    return names
+
+
+def _tool_call_names(messages: Sequence[ModelMessage]) -> dict[str, None]:
+    """The name of each function tool `messages` call, in order of first call."""
+    return dict.fromkeys(
+        part.tool_name
+        for message in messages
+        if isinstance(message, ModelResponse)
+        for part in message.parts
+        if isinstance(part, ToolCallPart)
+    )
+
+
+def _has_history_tool_call(message: ModelMessage) -> bool:
+    """Whether `message` is a response with a call `native_tool_parts_as_tool_calls` made."""
+    return isinstance(message, ModelResponse) and any(isinstance(part, HistoryToolCallPart) for part in message.parts)
+
+
+def _history_tool_stubs(messages: Sequence[ModelMessage]) -> list[ToolDefinition]:
+    """A stub for each function tool `messages` call, in order of first call."""
+    return [
+        ToolDefinition(
+            name=name,
+            parameters_json_schema={'type': 'object', 'properties': {}},
+            description=HISTORY_TOOL_STUB_DESCRIPTION,
+        )
+        for name in _tool_call_names(messages)
+    ]
+
+
+def _standing_prompt_ahead_of(
+    messages: list[ModelMessage],
+    converts: Callable[[ModelResponse, NativeToolPart], bool],
+    standing_prompt_count: int,
+) -> list[ModelMessage]:
+    """`messages` with the standing system prompt moved to a request just before the first response `converts` picks.
+
+    Only where no request comes before that response: the request of returns after it would otherwise become the first
+    request and take the standing prompt's place. The standing prompt is the first `standing_prompt_count` parts of the
+    first request, which is left out if nothing else is in it.
+    """
+    first_converted = next(
+        (
+            index
+            for index, message in enumerate(messages)
+            if isinstance(message, ModelResponse)
+            and any(
+                isinstance(part, NativeToolCallPart | NativeToolReturnPart) and converts(message, part)
+                for part in message.parts
+            )
+        ),
+        None,
+    )
+    first_request = next((index for index, message in enumerate(messages) if isinstance(message, ModelRequest)), None)
+    if not standing_prompt_count or first_converted is None or first_request is None or first_request < first_converted:
+        return messages
+    holder = messages[first_request]
+    assert isinstance(holder, ModelRequest)
+    ahead = ModelRequest(parts=holder.parts[:standing_prompt_count], timestamp=holder.timestamp)
+    rest = [replace(holder, parts=holder.parts[standing_prompt_count:])] if holder.parts[standing_prompt_count:] else []
+    return [
+        *messages[:first_converted],
+        ahead,
+        *messages[first_converted:first_request],
+        *rest,
+        *messages[first_request + 1 :],
+    ]
+
+
+def _with_native_tool_history_note(
+    messages: list[ModelMessage], first: int, note: _FrameworkNote
+) -> list[ModelMessage]:
+    """`messages` with `note` last in the request right before the converted response at index `first`.
+
+    With a response right before it, the note gets a request of its own in front of the converted response, so it's
+    after a stored response that a request continues from, rather than in a request the server already holds. With
+    no request anywhere before it, a new request would become the first and take the standing system prompt's place,
+    so the note goes last in the first request after the converted response instead: the one with its calls' returns.
+    """
+    if first > 0 and isinstance(request := messages[first - 1], ModelRequest):
+        return [*messages[: first - 1], replace(request, parts=[*request.parts, note]), *messages[first:]]
+    if not any(isinstance(message, ModelRequest) for message in messages[:first]):
+        # `native_tool_parts_as_tool_calls` puts the request with the calls' returns right after them.
+        returns = messages[first + 1]
+        assert isinstance(returns, ModelRequest)
+        return [*messages[: first + 1], replace(returns, parts=[*returns.parts, note]), *messages[first + 2 :]]
+    return [*messages[:first], ModelRequest(parts=[note], timestamp=note.timestamp), *messages[first:]]
+
+
 def _is_framework_added(part: object) -> bool:
     """Whether `part` is a lookalike note or the announcement that Pydantic AI added to a request it's preparing."""
     return isinstance(part, _FrameworkAdded)
@@ -3936,19 +4188,23 @@ class StreamedResponse(ABC):
             async def iterator_with_final_event(
                 iterator: AsyncIterator[ModelResponseStreamEvent],
             ) -> AsyncIterator[ModelResponseStreamEvent]:
-                async for event in iterator:
-                    yield event
-                    if (
-                        final_result_event := _get_final_result_event(event, self.model_request_parameters)
-                    ) is not None:
-                        self.final_result_event = final_result_event
-                        yield final_result_event
-                        break
+                try:
+                    async for event in iterator:
+                        yield event
+                        if (
+                            final_result_event := _get_final_result_event(event, self.model_request_parameters)
+                        ) is not None:
+                            self.final_result_event = final_result_event
+                            yield final_result_event
+                            break
 
-                # If we broke out of the above loop, we need to yield the rest of the events
-                # If we didn't, this will just be a no-op
-                async for event in iterator:
-                    yield event
+                    # If we broke out of the above loop, we need to yield the rest of the events
+                    # If we didn't, this will just be a no-op
+                    async for event in iterator:
+                        yield event
+                finally:
+                    # Each layer closes the one it reads, so leaving the stream early leaves none to the GC (#20143).
+                    await _utils.aclose_if_supported(iterator)
 
             async def iterator_with_part_end(
                 iterator: AsyncIterator[ModelResponseStreamEvent],
@@ -3972,18 +4228,21 @@ class StreamedResponse(ABC):
                         canonical_system=self._part_canonical_system(part),
                     )
 
-                async for event in iterator:
-                    if isinstance(event, PartStartEvent):
-                        event.canonical_system = self._part_canonical_system(event.part)
-                        if last_start_event:
-                            end_event = part_end_event(event.part)
-                            if end_event:
-                                yield end_event
+                try:
+                    async for event in iterator:
+                        if isinstance(event, PartStartEvent):
+                            event.canonical_system = self._part_canonical_system(event.part)
+                            if last_start_event:
+                                end_event = part_end_event(event.part)
+                                if end_event:
+                                    yield end_event
 
-                            event.previous_part_kind = last_start_event.part.part_kind
-                        last_start_event = event
+                                event.previous_part_kind = last_start_event.part.part_kind
+                            last_start_event = event
 
-                    yield event
+                        yield event
+                finally:
+                    await _utils.aclose_if_supported(iterator)
 
                 end_event = part_end_event()
                 if end_event:
@@ -4023,6 +4282,8 @@ class StreamedResponse(ABC):
                     # `_cancelled`), so `get()` keeps `'complete'`.
                     if not self._cancelled:
                         self._finished = True
+                finally:
+                    await _utils.aclose_if_supported(iterator)
 
             events = restore_special_tokens_in_stream(
                 self._provider_events(), self._parts_manager.special_token_restorer
@@ -4038,15 +4299,18 @@ class StreamedResponse(ABC):
         """`iterator`, the provider's events, stamping `_provider_end_ns` as each arrives and when the stream ends."""
         # How long the consumer held the last event before asking for the next one.
         held_ns = 0
-        while True:
-            try:
-                event = await anext(iterator)
-            except StopAsyncIteration:
-                self._provider_end_ns = time.perf_counter_ns() - held_ns
-                return
-            self._provider_end_ns = received_ns = time.perf_counter_ns()
-            yield event
-            held_ns = time.perf_counter_ns() - received_ns
+        try:
+            while True:
+                try:
+                    event = await anext(iterator)
+                except StopAsyncIteration:
+                    self._provider_end_ns = time.perf_counter_ns() - held_ns
+                    return
+                self._provider_end_ns = received_ns = time.perf_counter_ns()
+                yield event
+                held_ns = time.perf_counter_ns() - received_ns
+        finally:
+            await _utils.aclose_if_supported(iterator)
 
     def _part_canonical_system(self, part: ModelResponsePart) -> str | None:
         """The `canonical_system` that applies to `part`: this response's, if `part` is from this response's provider."""
@@ -4107,8 +4371,12 @@ class StreamedResponse(ABC):
 
     async def _provider_events(self) -> AsyncIterator[ModelResponseStreamEvent]:
         """The provider's events, timed, then those of the text they held back as a possible thinking tag."""
-        async for event in self._timed_provider_events(self._get_event_iterator()):
-            yield event
+        events = self._timed_provider_events(self._get_event_iterator())
+        try:
+            async for event in events:
+                yield event
+        finally:
+            await _utils.aclose_if_supported(events)
         for event in self._parts_manager.flush_text_tags():
             yield event
 
@@ -6734,7 +7002,7 @@ def _project_lowered_statement(
         part,
         restated=restated,
         timestamp=message.timestamp or _utils.now_utc(),
-        supersedes_operator=supersedes_operator or named_capability_id(part.id) in superseded,
+        supersedes_operator=supersedes_operator or statement_capability_id(part) in superseded,
     )
 
 

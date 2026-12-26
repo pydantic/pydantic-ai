@@ -1497,14 +1497,23 @@ class RunContext(Generic[RunContextAgentDepsT]):
 
     def _calling_capability_id(self) -> str | None:
         """The run id of the capability whose hook or tool is using this context, or `None` outside one."""
-        capability = self._capability
+        capability = self._own_capability()
+        registry = self._capability_registry()
         if capability is not None:
-            return next((run_id for run_id, cap in self.capabilities.items() if cap is capability), capability.id)
+            return next((run_id for run_id, cap in registry.items() if cap is capability), capability.id)
         tool_capability_id = self._dispatched_tool_capability_id()
         # A tool whose capability a refresh took out of the run while it ran still names that capability.
-        if tool_capability_id in self.capabilities or self._dispatched_capability is not None:
+        if tool_capability_id in registry or self._dispatched_capability is not None:
             return tool_capability_id
         return None
+
+    def _capability_registry(self) -> dict[str, AbstractCapability[Any]]:
+        """The run's `capabilities`, or none in a durable unit's context, which doesn't carry the registry.
+
+        Read via `__dict__`: such a context, like a `TemporalRunContext` in an activity, raises on regular attribute
+        access, so attributing what a unit enqueues would fail there.
+        """
+        return self.__dict__.get('capabilities') or {}
 
     def _tool_owner_unresolved(self) -> bool:
         """Whether this context's tool may belong to a capability it can't name, so `attributed_to` must fail closed."""
@@ -1678,7 +1687,9 @@ class RunContext(Generic[RunContextAgentDepsT]):
         a wrapper such as `prefix_tools(...).with_authority(...)` is the owner of what the capability it wraps enqueues.
         """
         capability_id = self._calling_capability_id()
-        owner = self._capability if self._capability is not None else self.capabilities.get(capability_id or '')
+        owner = self._own_capability()
+        if owner is None:
+            owner = self._capability_registry().get(capability_id or '')
         if owner is None:
             # A tool whose capability a refresh took out of the run while it ran is still held to its authority.
             owner = self._dispatched_capability

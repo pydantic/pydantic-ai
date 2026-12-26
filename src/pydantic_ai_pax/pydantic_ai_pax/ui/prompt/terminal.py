@@ -185,6 +185,8 @@ class Terminal(Generic[DepsT, OutputT]):
             selected=lambda spans: self._shown().select(spans),
             transcript=self.transcript,
             chords={
+                'ctrl-x': lambda: self._shown().offer_stop(),
+                'ctrl-x ctrl-x': lambda: self._shown().stop_offered(),
                 'ctrl-x ctrl-s': lambda: self._shown().speculation.toggle(),
                 'ctrl-b': lambda: self._shown().promote_background(),
             },

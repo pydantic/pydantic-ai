@@ -13,17 +13,18 @@ from pydantic_ai.capabilities import LocalWorkspace
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai_harness.file_system import FileSystem
-from pydantic_ai_harness.repo_context import ContextFileInstructionPart, RepoContext
+from pydantic_ai_harness.repo_context import ContextFileState, RepoContext
 from tests.durable_exec.test_durable_unit_side_effects import JournalDurability
 
 
-def _nested_notes(messages: list[ModelMessage]) -> list[str]:
+def _nested_notes(messages: list[ModelMessage]) -> list[tuple[str, str | None]]:
+    """Each nested file stated, by key, with its text: `None` for a withdrawal."""
     return [
-        part.path
+        (part.key, part.text)
         for message in messages
         if isinstance(message, ModelRequest)
         for part in message.parts
-        if isinstance(part, ContextFileInstructionPart)
+        if isinstance(part, ContextFileState)
     ]
 
 
@@ -80,5 +81,5 @@ async def test_recovery_after_tool_units_surfaces_the_nested_file_once(tmp_path:
     assert result.output == 'done'
     # The recovery took both reads and the first response from the journal, and the replayed reads surfaced the
     # nested file again, once: the first read recorded it in the run's state, where the second read found it.
-    assert _nested_notes(result.all_messages()) == ['sub/AGENTS.md']
+    assert _nested_notes(result.all_messages()) == [('repo_context/sub', 'SUB RULES')]
     assert model_calls == [0, 1, 1]

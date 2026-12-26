@@ -16,9 +16,8 @@ with try_import() as imports_successful:
 pytestmark = [pytest.mark.skipif(not imports_successful(), reason='pydantic-evals not installed')]
 
 
-@pytest.mark.parametrize(
-    'value,expected',
-    [
+def test_default_render_number():
+    cases = [
         (0, snapshot('0')),
         (0.0, snapshot('0.000')),
         (17348, snapshot('17,348')),
@@ -36,15 +35,13 @@ pytestmark = [pytest.mark.skipif(not imports_successful(), reason='pydantic-eval
         (float('inf'), snapshot('inf')),
         (float('-inf'), snapshot('-inf')),
         (float('nan'), snapshot('nan')),
-    ],
-)
-def test_default_render_number(value: float | int, expected: str):
-    assert default_render_number(value) == expected
+    ]
+    for value, expected in cases:
+        assert default_render_number(value) == expected, value
 
 
-@pytest.mark.parametrize(
-    'old,new,expected',
-    [
+def test_default_render_number_diff():
+    cases: list[tuple[int | float, int | float, str | None]] = [
         (3, 3, snapshot(None)),
         (127.3, 127.3, snapshot(None)),
         (3, 4, snapshot('+1')),
@@ -76,26 +73,24 @@ def test_default_render_number(value: float | int, expected: str):
         (-0.02, -25.0, snapshot('-25.0 / -124,900.0%')),
         (-0.001, -25.0, snapshot('-25.0')),
         (-10.023, -10.024, snapshot('-0.001')),
-    ],
-)
-def test_default_render_number_diff(old: int | float, new: int | float, expected: str | None):
-    assert default_render_number_diff(old, new) == expected
+    ]
+    for old, new, expected in cases:
+        assert default_render_number_diff(old, new) == expected, (old, new)
 
 
-@pytest.mark.parametrize('old', [-2.0, -0.5, 0.5, 2.0])
-@pytest.mark.parametrize('new', [-5.0, -1.0, -0.25, 0.0, 0.25, 1.0, 5.0])
-def test_default_render_number_diff_sign_matches_direction(old: float, new: float):
+def test_default_render_number_diff_sign_matches_direction():
     """The absolute and relative halves of a diff never point in opposite directions, whatever the signs."""
-    rendered = default_render_number_diff(old, new)
-    assert rendered is not None
-    abs_part, _, rel_part = rendered.partition(' / ')
-    assert rel_part
-    assert abs_part.startswith('-') == rel_part.startswith('-')
+    for old in (-2.0, -0.5, 0.5, 2.0):
+        for new in (-5.0, -1.0, -0.25, 0.0, 0.25, 1.0, 5.0):
+            rendered = default_render_number_diff(old, new)
+            assert rendered is not None
+            abs_part, _, rel_part = rendered.partition(' / ')
+            assert rel_part
+            assert abs_part.startswith('-') == rel_part.startswith('-'), (old, new)
 
 
-@pytest.mark.parametrize(
-    'value,expected',
-    [
+def test_default_render_duration():
+    cases = [
         (-123.4567, snapshot('-123.5s')),
         (-0.1234567, snapshot('-123.5ms')),
         (-0.00001234567, snapshot('-12µs')),
@@ -114,15 +109,13 @@ def test_default_render_number_diff_sign_matches_direction(old: float, new: floa
         (1234.567, snapshot('1,234.6s')),
         (12345.67, snapshot('12,345.7s')),
         (123456.7, snapshot('123,456.7s')),
-    ],
-)
-def test_default_render_duration(value: float, expected: str):
-    assert default_render_duration(value) == expected
+    ]
+    for value, expected in cases:
+        assert default_render_duration(value) == expected, value
 
 
-@pytest.mark.parametrize(
-    'old,new,expected',
-    [
+def test_default_render_duration_diff():
+    cases: list[tuple[float, float, str | None]] = [
         (3, 3, snapshot(None)),
         (127.3, 127.3, snapshot(None)),
         (3, 4, snapshot('+1.0s / +33.3%')),
@@ -136,10 +129,9 @@ def test_default_render_duration(value: float, expected: str):
         (0.02, 25.0, snapshot('+25.0s / 1,250x')),
         (0.02, -25.0, snapshot('-25.0s / -1,250x')),
         (0.001, 25.0, snapshot('+25.0s')),
-    ],
-)
-def test_default_render_duration_diff(old: float, new: float, expected: str | None):
-    assert default_render_duration_diff(old, new) == expected
+    ]
+    for old, new, expected in cases:
+        assert default_render_duration_diff(old, new) == expected, (old, new)
 
 
 def test_default_duration_formatters_retain_microsecond_units():

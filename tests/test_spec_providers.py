@@ -51,6 +51,7 @@ def _unlocked_distributions() -> list[str]:
     return unlocked
 
 
+@pytest.mark.xdist_group(name='torch')
 @pytest.mark.slow(reason="regenerating the table imports every provider's SDK to read the providers' signatures")
 def test_spec_providers_table_is_generated() -> None:
     """The checked-in provider table is what the generator builds from the providers' signatures."""

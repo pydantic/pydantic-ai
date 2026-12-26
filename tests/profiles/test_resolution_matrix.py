@@ -1174,7 +1174,14 @@ def test_google_gemini_2_5_flash():
                 }
             ),
             'supported_document_media_types': frozenset(
-                {'application/pdf', 'text/csv', 'text/html', 'text/markdown', 'text/plain'}
+                {
+                    'application/pdf',
+                    'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+                    'text/csv',
+                    'text/html',
+                    'text/markdown',
+                    'text/plain',
+                }
             ),
         }
     )
@@ -1209,7 +1216,14 @@ def test_google_gemini_2_5_flash_image():
                 }
             ),
             'supported_document_media_types': frozenset(
-                {'application/pdf', 'text/csv', 'text/html', 'text/markdown', 'text/plain'}
+                {
+                    'application/pdf',
+                    'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+                    'text/csv',
+                    'text/html',
+                    'text/markdown',
+                    'text/plain',
+                }
             ),
         }
     )
@@ -5374,7 +5388,14 @@ def test_otari_gemini():
                 }
             ),
             'supported_document_media_types': frozenset(
-                {'application/pdf', 'text/csv', 'text/html', 'text/markdown', 'text/plain'}
+                {
+                    'application/pdf',
+                    'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+                    'text/csv',
+                    'text/html',
+                    'text/markdown',
+                    'text/plain',
+                }
             ),
             'may_tokenize_special_tokens_in_content': False,
         }

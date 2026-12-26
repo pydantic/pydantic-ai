@@ -90,15 +90,18 @@ class IPythonCodeMode(AbstractCapability[AgentDepsT]):
 
     Code still running then is interrupted with `KeyboardInterrupt`, and the kernel keeps its state.
     Code that ignores the interrupt for 5 more seconds gets its kernel shut down, and the next call
-    starts a fresh one. `None` removes the limit.
+    starts a fresh one. A killed kernel that doesn't exit can hold up shutdown for up to 30 more seconds.
+    `None` removes the limit.
     """
 
     kernel: IPythonKernel | None = None
     """A kernel to keep across agent runs, with its state.
 
     Unset, each run starts its own kernel when the model first runs code and shuts it down when the
-    run ends. Pass an `IPythonKernel` to share one kernel across the runs of a conversation; you own
-    it and shut it down.
+    run ends. With a `LocalWorkspace` or `WindowsWorkspace`, that kernel runs in the workspace's working
+    directory with the environment the workspace gives commands, not the agent process's. Pass an
+    `IPythonKernel` to share one kernel across the runs of a conversation; you own it and shut it down,
+    and it keeps the `cwd` and `env` you give it.
     """
 
     id: str | None = field(default='ipython_code_mode', kw_only=True)

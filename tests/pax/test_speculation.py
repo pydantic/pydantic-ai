@@ -238,6 +238,21 @@ class TestChord:
             assert live.buffer.text == 'a'
             assert plain(live.frame()[-1]).startswith('ready')
 
+    def test_a_chord_prefix_can_act_on_its_own_and_again_after_another_key(self) -> None:
+        """Ctrl+X acts, and completes its own chord only when pressed twice in a row.
+
+        Not a VCR test: `LivePrompt` key handling, with no model request.
+        """
+        chords = {'ctrl-x': lambda: 'offered', 'ctrl-x ctrl-x': lambda: 'confirmed', 'ctrl-b': lambda: 'moved'}
+        with live_prompt(height=24, pinned=lambda: '', chords=chords) as live:
+            seen: list[str] = []
+            for key in ('ctrl-x', 'ctrl-x', 'ctrl-x', 'ctrl-b', 'ctrl-x'):
+                live.feed(key)
+                seen.append(live.notice)
+            assert seen == ['offered', 'confirmed', 'offered', 'moved', 'offered']
+            live.feed('a')
+            assert (live.notice, live.buffer.text) == ('', 'a')
+
     def test_a_single_key_chord_acts_at_once_and_keeps_the_draft(self) -> None:
         presses: list[str] = []
 
