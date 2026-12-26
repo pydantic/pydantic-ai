@@ -28,6 +28,7 @@ from pydantic_ai.workspaces import (
     SupportsCommands,
     SupportsRealpath,
     UnavailableWorkspace,
+    WindowsWorkspaceBackend,
     Workspace,
     WorkspaceBackend,
     WorkspaceError,
@@ -40,6 +41,7 @@ from pydantic_ai.workspaces import (
 )
 from pydantic_ai.workspaces._authority_paths import authority_layer, is_within
 from pydantic_ai.workspaces.unavailable import NO_WORKSPACE
+from pydantic_ai.workspaces.windows import make_directory_private
 from pydantic_ai.workspaces.workspace import workspace_layers
 from pydantic_ai_harness._private_dir import restrict_private_dir
 from pydantic_ai_harness.bubblewrap_sandbox._workspace import BubblewrapWorkspace
@@ -385,23 +387,34 @@ async def metadata_dir(workspace: Workspace, name: str, *, temp_fallback: bool =
 
 
 async def restrict_metadata_dir(workspace: Workspace, file: Sequence[str] = ()) -> None:
-    """On a `LocalWorkspaceBackend`, make the `.pydantic-ai-harness` directory owner-only (`0700`).
+    """On a `LocalWorkspaceBackend` or `WindowsWorkspaceBackend`, keep other accounts out of `.pydantic-ai-harness`.
 
-    With `file`, the parts of a path below it, also create that file `0600` when it does not exist, before its
-    bytes are written; no file's mode is changed afterwards. Refuses a directory that another user
-    owns, with `PermissionError`. Other backends are left alone. This is host I/O the workspace's filesystem
-    operations cannot express, so call it only from code a durable engine runs as a unit, such as a
-    `durable_operation`, never from workflow code. A wrapper such as a sandbox does not confine it, which is why
-    it follows no symlink and writes no data.
+    On POSIX it is made owner-only (`0700`). With `file`, the parts of a path below it, also create that file `0600`
+    when it does not exist, before its bytes are written; no file's mode is changed afterwards. On Windows,
+    `make_directory_private` gives only the owner, SYSTEM and Administrators access to it and to each directory on the
+    way to `file`, which the file inherits: being able to reach a directory there doesn't depend on its parents' ACLs.
+    Refuses a directory that another user owns, with `PermissionError`. Other backends, and filesystems without ACLs on
+    Windows, are left alone. This is host I/O the workspace's filesystem operations cannot express, so call it only from
+    code a durable engine runs as a unit, such as a `durable_operation`, never from workflow code. A wrapper such as a
+    sandbox does not confine it, which is why it follows no symlink and writes no data.
     """
-    if not isinstance(workspace.backend, LocalWorkspaceBackend):
+    backend = workspace.backend
+    if not isinstance(backend, (LocalWorkspaceBackend, WindowsWorkspaceBackend)):
         return
     directory = Path(await workspace.working_dir()) / METADATA_DIR
 
     def restrict() -> None:
         # Deleted while a store still has it cached: create it again, owner-only from the start.
         directory.mkdir(mode=0o700, exist_ok=True)
-        restrict_private_dir(directory, 'Harness metadata directory', 'use it', file)
+        if isinstance(backend, WindowsWorkspaceBackend):
+            private = directory
+            make_directory_private(private)
+            for part in file[:-1]:
+                private /= part
+                private.mkdir(exist_ok=True)
+                make_directory_private(private)
+        else:
+            restrict_private_dir(directory, 'Harness metadata directory', 'use it', file)
 
     await anyio.to_thread.run_sync(restrict)
 

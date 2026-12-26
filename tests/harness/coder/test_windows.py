@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import json
 import re
+import subprocess
 import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -22,6 +23,7 @@ from pydantic_ai.workspaces import Workspace
 from pydantic_ai.workspaces.windows import WindowsWorkspaceBackend
 from pydantic_ai_harness import Coder
 from pydantic_ai_harness.file_system import FileSystem
+from pydantic_ai_harness.freehand import Freehand
 from pydantic_ai_harness.shell import Shell, ShellToolset
 from pydantic_ai_harness.shell._jobs import JobClaimedError
 from pydantic_ai_harness.tool_output_limits import Band, Spill, ToolOutputLimits, WorkspaceOverflowStore
@@ -29,6 +31,21 @@ from pydantic_ai_harness.tool_output_limits import Band, Spill, ToolOutputLimits
 from .._tool_calls import call_tool, call_tools
 
 windows_only = pytest.mark.skipif(sys.platform != 'win32', reason='runs PowerShell')
+
+
+def _accounts(path: Path) -> set[str]:
+    """The accounts `path`'s ACL names."""
+    acl = subprocess.run(['icacls', str(path)], check=True, capture_output=True, text=True).stdout
+    entries = acl.replace(str(path), '').splitlines()
+    return {entry.split(':(')[0].strip().split('\\')[-1] for entry in entries if ':(' in entry}
+
+
+_PRIVATE = {'SYSTEM', 'Administrators', 'OWNER RIGHTS'}
+
+
+def _let_users_read(path: Path) -> None:
+    subprocess.run(['icacls', str(path), '/grant', '*S-1-5-32-545:(OI)(CI)R'], check=True, capture_output=True)
+    assert 'Users' in _accounts(path)
 
 
 class _CountsRefusals(WindowsWorkspaceBackend):
@@ -373,3 +390,49 @@ class TestToolOutputLimitsOnWindows:
         assert 'line 100' in result.output
         assert 'Tool output too large' not in result.output
         assert await WorkspaceOverflowStore().read(Workspace(WindowsWorkspaceBackend(work)), handle) == payload.encode()
+
+    async def test_spills_are_owner_only(self, tmp_path: Path) -> None:
+        """A spill doesn't inherit the working directory's ACL, and one from an earlier release loses what it inherited."""
+        _let_users_read(tmp_path)
+        old = tmp_path / '.pydantic-ai-harness' / 'tool-output' / 'run' / 'call.0'
+        old.parent.mkdir(parents=True)
+        old.write_bytes(b'old')
+        assert 'Users' in _accounts(old)
+
+        workspace = Workspace(WindowsWorkspaceBackend(tmp_path))
+        store = WorkspaceOverflowStore()
+        new = Path(await store.write(workspace, 'run/call.1', b'new'))
+
+        for path in (old, new, *new.parents[:3]):
+            assert _accounts(path) == _PRIVATE, path
+        assert await store.read(workspace, 'run/call.0') == b'old'
+        assert await store.read(workspace, str(new)) == b'new'
+
+    @pytest.mark.parametrize('owned', ['.pydantic-ai-harness', '.pydantic-ai-harness/tool-output'])
+    async def test_a_directory_another_account_owns_is_refused(self, tmp_path: Path, owned: str) -> None:
+        directory = tmp_path / owned
+        directory.mkdir(parents=True)
+        subprocess.run(['icacls', str(directory), '/setowner', '*S-1-5-19'], check=True, capture_output=True)
+        with pytest.raises(PermissionError, match='not owned by the current user'):
+            await WorkspaceOverflowStore().write(Workspace(WindowsWorkspaceBackend(tmp_path)), 'run/call.0', b'data')
+        assert not list(directory.rglob('call.0'))
+
+    async def test_a_junction_below_the_store_directory_is_refused(self, tmp_path: Path) -> None:
+        other = tmp_path / '.pydantic-ai-harness' / 'tool-output' / 'other'
+        other.mkdir(parents=True)
+        link = other.with_name('run')
+        subprocess.run(['cmd', '/c', 'mklink', '/J', str(link), str(other)], check=True, capture_output=True)
+        with pytest.raises(PermissionError, match='symbolic link or junction'):
+            await WorkspaceOverflowStore().write(Workspace(WindowsWorkspaceBackend(tmp_path)), 'run/call.0', b'data')
+        assert not list(other.iterdir())
+
+
+@windows_only
+async def test_the_freehand_transcript_is_owner_only(tmp_path: Path) -> None:
+    _let_users_read(tmp_path)
+    agent = Agent(TestModel(call_tools=[]), capabilities=[WindowsWorkspace(tmp_path), Freehand()])
+    await agent.run('hi', conversation_id='conv')
+    [transcript] = tmp_path.glob('.pydantic-ai-harness/freehand/*/transcript.json')
+    assert b'hi' in transcript.read_bytes()
+    for path in (transcript, *transcript.parents[:3]):
+        assert _accounts(path) == _PRIVATE, path

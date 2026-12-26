@@ -99,7 +99,8 @@ class WorkspaceOverflowStore:
     With a `LocalWorkspaceBackend`, `.pydantic-ai-harness` is made owner-only (`0700`) and each file created `0600`
     (a file already at the key keeps its mode); a directory owned by another user is refused, with `PermissionError`
     or, when `tool-output` or `.gitignore` cannot be created in it, `WorkspaceError`. The store also refuses it when
-    reading.
+    reading. With a `WindowsWorkspaceBackend`, the directory's ACL gives only the owner, SYSTEM and Administrators
+    access, and what it holds inherits that; a directory another account owns is refused the same way.
 
     Files are not pruned: they go away with the sandbox, or when the directory is deleted for a
     local workspace. Set `workspace` to keep them in a workspace other than the run's.

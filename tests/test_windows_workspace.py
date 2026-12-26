@@ -36,6 +36,7 @@ from pydantic_ai.workspaces import (
 from pydantic_ai.workspaces.conformance import WorkspaceBackendSuite
 from pydantic_ai.workspaces.windows import (
     _job_objects,  # pyright: ignore[reportPrivateUsage]
+    make_directory_private,
     powershell_script,
 )
 
@@ -180,6 +181,91 @@ class TestWindowsCommands:
         assert result.workspace is not None
         assert result.workspace.ref == WorkspaceRef(provider='windows', id=str(tmp_path))
         assert result.workspace.platform == 'windows'
+
+
+def _icacls(path: Path, *args: str) -> str:
+    return subprocess.run(['icacls', str(path), *args], check=True, capture_output=True, text=True).stdout
+
+
+def _junction(link: Path, target: Path) -> None:
+    subprocess.run(['cmd', '/c', 'mklink', '/J', str(link), str(target)], check=True, capture_output=True)
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='checks the error on other platforms')
+def test_make_directory_private_only_runs_on_windows(tmp_path: Path) -> None:
+    with pytest.raises(NotImplementedError, match='only runs on Windows'):
+        make_directory_private(tmp_path)
+
+
+@windows_only
+class TestMakeDirectoryPrivate:
+    @pytest.fixture
+    def shared(self, tmp_path: Path) -> Path:
+        """A directory whose ACL lets every local user read what it holds."""
+        shared = tmp_path / 'shared'
+        shared.mkdir()
+        _icacls(shared, '/grant', '*S-1-5-32-545:(OI)(CI)R')
+        assert 'BUILTIN\\Users' in _icacls(shared)
+        return shared
+
+    def test_existing_contents_become_private(self, shared: Path) -> None:
+        file = shared / 'sub' / 'file.txt'
+        file.parent.mkdir()
+        file.write_text('secret')
+        for _ in range(2):  # The second call finds it private already.
+            assert make_directory_private(shared) is True
+            for path in (shared, file.parent, file):
+                entries = _icacls(path).replace(str(path), '').splitlines()
+                accounts = {entry.split(':(')[0].strip().split('\\')[-1] for entry in entries if ':(' in entry}
+                assert accounts == {'SYSTEM', 'Administrators', 'OWNER RIGHTS'}
+        assert file.read_text() == 'secret'
+
+    def test_a_junction_is_refused_and_one_inside_is_not_followed(self, tmp_path: Path, shared: Path) -> None:
+        _junction(tmp_path / 'link', shared)
+        with pytest.raises(PermissionError, match='symbolic link or junction'):
+            make_directory_private(tmp_path / 'link')
+        private = tmp_path / 'private'
+        private.mkdir()
+        _junction(private / 'link', shared)
+        make_directory_private(private)
+        assert 'BUILTIN\\Users' in _icacls(shared)
+
+    @pytest.mark.parametrize('owner', ['*S-1-5-19', '*S-1-1-0'], ids=['local-service', 'everyone'])
+    def test_a_directory_another_account_owns_is_refused(self, shared: Path, owner: str) -> None:
+        _icacls(shared, '/setowner', owner)
+        with pytest.raises(PermissionError, match='not owned by the current user'):
+            make_directory_private(shared)
+        assert 'BUILTIN\\Users' in _icacls(shared)
+
+    def test_a_filesystem_without_acls_is_left_alone(self, tmp_path: Path) -> None:
+        def diskpart(*commands: str) -> None:
+            script = tmp_path / 'diskpart.txt'
+            script.write_text('\n'.join(commands))
+            subprocess.run(['diskpart', '/s', str(script)], check=True, capture_output=True)
+
+        disk, mount = tmp_path / 'disk.vhd', tmp_path / 'mount'
+        mount.mkdir()
+        diskpart(f'create vdisk file="{disk}" maximum=32')
+        select = f'select vdisk file="{disk}"'
+        try:
+            diskpart(
+                select,
+                'attach vdisk',
+                'create partition primary',
+                'format fs=exfat quick',
+                f'assign mount="{mount}"',
+            )
+            directory = mount / 'directory'
+            directory.mkdir()
+            assert shutil.disk_usage(directory).total < 32 * 1024 * 1024
+            assert make_directory_private(directory) is False
+            (directory / 'file.txt').write_text('still writable')
+        finally:
+            diskpart(select, 'detach vdisk')
+
+    def test_a_missing_directory(self, tmp_path: Path) -> None:
+        with pytest.raises(FileNotFoundError):
+            make_directory_private(tmp_path / 'missing')
 
 
 class _NoJobObjects:
