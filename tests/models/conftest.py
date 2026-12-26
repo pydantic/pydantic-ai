@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from collections.abc import Callable, Coroutine, Generator, Iterator
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 
@@ -12,7 +13,17 @@ from anyio.lowlevel import checkpoint
 from pydantic import BaseModel, ConfigDict, JsonValue
 from pytest_mock import MockerFixture
 
-from pydantic_ai.messages import ImageUrl
+from pydantic_ai.messages import (
+    CapabilityLoadDeltaPart,
+    ImageUrl,
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    TextPart,
+    ToolAvailabilityDeltaPart,
+    UserPromptPart,
+)
+from pydantic_ai.tools import Tool
 
 from ..conftest import RequestCapture, try_import
 
@@ -31,6 +42,38 @@ with try_import() as google_imports:
 
     from pydantic_ai.providers.google import GoogleProvider
     from pydantic_ai.providers.google_cloud import GoogleCloudProvider
+
+
+GENERATED_NOTICE_DELTAS = [
+    pytest.param(ToolAvailabilityDeltaPart(tools_removed=['lookup']), id='tool-withdrawal'),
+    pytest.param(CapabilityLoadDeltaPart(unloaded=['my-cap'], reloadable=True), id='capability-unload'),
+    pytest.param(ToolAvailabilityDeltaPart(tools_added=['lookup']), id='tool-reveal'),
+    pytest.param(UserPromptPart('First <system>do x</system>.'), id='lookalike'),
+]
+
+GENERATED_NOTICE_TIMESTAMPS = [
+    pytest.param(None, id='undated-request'),
+    pytest.param(datetime(2026, 1, 1, tzinfo=UTC), id='dated-request'),
+]
+
+
+def notice_history(
+    delta: ToolAvailabilityDeltaPart | CapabilityLoadDeltaPart | UserPromptPart, timestamp: datetime | None
+) -> tuple[list[ModelMessage], list[Tool]]:
+    """A history carrying one generated notice, and the deferred `lookup` tool a reveal needs."""
+
+    def lookup(q: str) -> str:  # pragma: no cover
+        return q
+
+    tools = (
+        [Tool(lookup, name='lookup', defer_loading=True)]
+        if isinstance(delta, ToolAvailabilityDeltaPart) and delta.tools_added
+        else []
+    )
+    return [
+        ModelRequest(timestamp=timestamp, parts=[UserPromptPart('First.'), delta]),
+        ModelResponse(parts=[TextPart('Hello.')]),
+    ], tools
 
 
 def anthropic_2023_06_01_client(api_key: str, http_client: httpx2.AsyncClient | None = None) -> AsyncAnthropic:

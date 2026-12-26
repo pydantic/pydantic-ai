@@ -3014,7 +3014,7 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         """
         if pending is None or frame_at is None or (pending is _StateAnnouncement and other_frame):
             return pending
-        timestamp = request.timestamp or _utils.now_utc()
+        timestamp = request.timestamp or _UNDATED_REQUEST_TIME
         # The framework's fixed wording.
         parts.insert(
             frame_at,
@@ -3334,7 +3334,7 @@ class Model(AbstractModel, Generic[InterfaceClient]):
                     imitated=framed_kinds.imitated(found.kinds),
                 )
             ),
-            timestamp=request.timestamp or _utils.now_utc(),
+            timestamp=request.timestamp or _UNDATED_REQUEST_TIME,
         )
 
     def _announcement_index(
@@ -3802,7 +3802,7 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         # The framework's fixed wording.
         announcement = _FrameworkNote(
             content=OperatorText(self._system_prompt_announcement()),
-            timestamp=first_request.timestamp or _utils.now_utc(),
+            timestamp=first_request.timestamp or _UNDATED_REQUEST_TIME,
         )
         parts = [announcement, *first_request.parts]
         return [*messages[:first_request_idx], replace(first_request, parts=parts), *messages[first_request_idx + 1 :]]
@@ -5723,8 +5723,8 @@ def _convert_speech_parts(messages: list[ModelMessage], *, include_audio: bool) 
 _SUMMARIZER = ModelSource(SUMMARY_AUTHOR)
 """Who wrote a local summary: a model, so the summary has no authority whatever its history held."""
 
-_UNDATED_SUMMARY_TIME: Final = datetime(1970, 1, 1, tzinfo=UTC)
-"""The time a local summary renders with when its request has none, such as one a caller built: fixed, like the request's."""
+_UNDATED_REQUEST_TIME: Final = datetime(1970, 1, 1, tzinfo=UTC)
+"""The time a part rendered for a request with no `timestamp` takes, such as one a caller built: fixed, so the part renders the same on every request."""
 
 
 def _is_local_summary(part: ModelRequestPart) -> TypeGuard[CompactionPart]:
@@ -5754,7 +5754,7 @@ def _summaries_as_data(messages: list[ModelMessage], *, render: bool) -> list[Mo
                     source=_SUMMARIZER,
                     # The summary's own time, so the part renders the same on every request: a model that continues
                     # server-side state compares a digest of the history it was sent.
-                    timestamp=message.timestamp or _UNDATED_SUMMARY_TIME,
+                    timestamp=message.timestamp or _UNDATED_REQUEST_TIME,
                     rendering=_TRUNCATION_NOTE_RENDERING
                     if part.kind == 'truncation'
                     else _CONVERSATION_SUMMARY_RENDERING,
@@ -5971,7 +5971,7 @@ def _insert_instruction_restatement(
         return messages
     request_index, request = found
     # The instruction prefix the run already sends at operator authority, restated as it is.
-    restatement = system_voice(OperatorText(instructions), timestamp=request.timestamp or _utils.now_utc())
+    restatement = system_voice(OperatorText(instructions), timestamp=request.timestamp or _UNDATED_REQUEST_TIME)
     at = next(
         (index for index, part in enumerate(request.parts) if isinstance(part, InstructionDeltaPart)),
         len(request.parts),
@@ -6951,7 +6951,7 @@ def _project_instruction_state(
                 # effect until the compaction that ends the load.
                 # A block below operator authority went to `_project_lowered_statement` above: this one is operator's.
                 text = OperatorText(part.render(inline_system=inline_system, previous=loaded.apply(part)))
-                parts.append(system_voice(text, timestamp=message.timestamp or _utils.now_utc()))
+                parts.append(system_voice(text, timestamp=message.timestamp or _UNDATED_REQUEST_TIME))
             elif not isinstance(part, InstructionDeltaPart):
                 if in_loads_window:
                     loaded.observe(part)
@@ -6962,7 +6962,7 @@ def _project_instruction_state(
             elif index >= current_start and part_index > opened_at and part.id is not None:
                 # As above: a change below operator authority was projected as a lowered statement.
                 text = OperatorText(part.render(inline_system=inline_system, previous=values.apply(part)))
-                parts.append(system_voice(text, timestamp=message.timestamp or _utils.now_utc()))
+                parts.append(system_voice(text, timestamp=message.timestamp or _UNDATED_REQUEST_TIME))
         instructions = message.instructions
         if (
             window is not None
@@ -7001,7 +7001,7 @@ def _project_lowered_statement(
     return lowered_instruction_statement(
         part,
         restated=restated,
-        timestamp=message.timestamp or _utils.now_utc(),
+        timestamp=message.timestamp or _UNDATED_REQUEST_TIME,
         supersedes_operator=supersedes_operator or statement_capability_id(part) in superseded,
     )
 
@@ -7024,21 +7024,27 @@ def _drop_capability_load_deltas(messages: list[ModelMessage]) -> list[ModelMess
         return messages
     ended = unloaded_reveals(post_compaction_window(messages))
     return [
-        replace(message, parts=_request_parts_without_load_deltas(message.parts, ended))
+        replace(message, parts=_request_parts_without_load_deltas(message.parts, ended, message.timestamp))
         if isinstance(message, ModelRequest)
         else message
         for message in messages
     ]
 
 
-def _request_parts_without_load_deltas(parts: Sequence[ModelRequestPart], ended: set[int]) -> list[ModelRequestPart]:
+def _request_parts_without_load_deltas(
+    parts: Sequence[ModelRequestPart], ended: set[int], timestamp: datetime | None
+) -> list[ModelRequestPart]:
     """`parts` without their `CapabilityLoadDeltaPart`s, each unload note in its place, and the reveals in `ended`."""
     result: list[ModelRequestPart] = []
     for part in parts:
         if isinstance(part, CapabilityLoadDeltaPart):
             if notes := capability_unload_notes(part):
                 # Fixed wording around ids `capability_unload_notes` checked to be identifier-shaped.
-                result.append(system_voice(OperatorText('\n'.join(notes))))
+                # The note's own time, so it renders the same on every request: a model that continues server-side
+                # state compares a digest of the history it was sent, timestamps included.
+                result.append(
+                    system_voice(OperatorText('\n'.join(notes)), timestamp=timestamp or _UNDATED_REQUEST_TIME)
+                )
         elif id(part) not in ended:
             result.append(part)
     return result
@@ -7685,7 +7691,9 @@ def _replace_tool_search_exchanges_with_deltas(
     return transformed
 
 
-def _tool_change_announcement(announcement: LiteralString, names: Sequence[str]) -> list[SystemPromptPart]:
+def _tool_change_announcement(
+    announcement: LiteralString, names: Sequence[str], *, timestamp: datetime
+) -> list[SystemPromptPart]:
     """`announcement` naming `names`, or nothing if there are none.
 
     A name can come from a remote MCP server or a history a client supplied, so only an identifier-shaped one is named
@@ -7696,10 +7704,16 @@ def _tool_change_announcement(announcement: LiteralString, names: Sequence[str])
     if not named:
         return []
     # Fixed wording around names the check above held to identifiers.
-    return [system_voice(OperatorText(announcement.format(names=', '.join(f'`{name}`' for name in named))))]
+    return [
+        system_voice(
+            OperatorText(announcement.format(names=', '.join(f'`{name}`' for name in named))), timestamp=timestamp
+        )
+    ]
 
 
-def _tool_removal_announcements(part: ToolAvailabilityDeltaPart) -> list[ModelRequestPart] | None:
+def _tool_removal_announcements(
+    part: ToolAvailabilityDeltaPart, timestamp: datetime | None
+) -> list[ModelRequestPart] | None:
     """The note telling the model about `part`'s removals, followed by `part` with only its reveals, or `None` if it removes nothing.
 
     Removals aren't checked against the request's tools, as reveals are: a withdrawn tool is typically no longer
@@ -7709,14 +7723,21 @@ def _tool_removal_announcements(part: ToolAvailabilityDeltaPart) -> list[ModelRe
     if not part.tools_removed:
         return None
     reveal: list[ModelRequestPart] = [replace(part, tools_removed=[])] if part.tools_added else []
-    return [*_tool_change_announcement(TOOL_REMOVAL_ANNOUNCEMENT, part.tools_removed), *reveal]
+    # The notice's own time, so it renders the same on every request: a model that continues server-side state
+    # compares a digest of the history it was sent, timestamps included.
+    return [
+        *_tool_change_announcement(
+            TOOL_REMOVAL_ANNOUNCEMENT, part.tools_removed, timestamp=timestamp or _UNDATED_REQUEST_TIME
+        ),
+        *reveal,
+    ]
 
 
 def _tool_reveal_announcements(
-    part: ToolAvailabilityDeltaPart, *, deferred_tool_names: set[str] | None
+    part: ToolAvailabilityDeltaPart, timestamp: datetime | None, *, deferred_tool_names: set[str] | None
 ) -> list[ModelRequestPart]:
     """What `part` says to a model whose API can't express a reveal itself: the tools it reveals that are served deferred."""
-    announcement = _tool_availability_announcement(part, deferred_tool_names)
+    announcement = _tool_availability_announcement(part, deferred_tool_names, timestamp)
     return [announcement] if announcement is not None else []
 
 
@@ -7730,7 +7751,7 @@ def _announce_tool_removal_messages(messages: list[ModelMessage]) -> list[ModelM
 
 
 def _tool_availability_announcement(
-    part: ToolAvailabilityDeltaPart, deferred_tool_names: set[str] | None
+    part: ToolAvailabilityDeltaPart, deferred_tool_names: set[str] | None, timestamp: datetime | None
 ) -> SystemPromptPart | None:
     """The announcement for one delta, or `None` when it adds nothing currently revealed.
 
@@ -7747,7 +7768,13 @@ def _tool_availability_announcement(
     if unnamed := len(added) - len(named):
         sentences.append(_TOOL_AVAILABILITY_COUNT_ANNOUNCEMENT.format(count=unnamed))
     # Fixed wording around a count and names the check above held to identifiers.
-    return system_voice(OperatorText('. '.join(sentences))) if sentences else None
+    # The announcement's own time, so it renders the same on every request: a model that continues server-side
+    # state compares a digest of the history it was sent, timestamps included.
+    return (
+        system_voice(OperatorText('. '.join(sentences)), timestamp=timestamp or _UNDATED_REQUEST_TIME)
+        if sentences
+        else None
+    )
 
 
 def _announce_tool_availability_delta_messages(
@@ -7787,11 +7814,13 @@ def _announce_tool_availability_delta_messages(
 
 
 def _project_tool_availability_deltas(
-    messages: list[ModelMessage], project: Callable[[ToolAvailabilityDeltaPart], list[ModelRequestPart] | None]
+    messages: list[ModelMessage],
+    project: Callable[[ToolAvailabilityDeltaPart, datetime | None], list[ModelRequestPart] | None],
 ) -> list[ModelMessage]:
     """Replace each `ToolAvailabilityDeltaPart` with the parts `project` returns for it, after the request's tool results.
 
-    `project` returns `None` to keep a part as it is, and a request it keeps every part of is kept as it is.
+    `project` is called with each delta and its request's `timestamp`. It returns `None` to keep a part as it is,
+    and a request it keeps every part of is kept as it is.
     """
     transformed: list[ModelMessage] = []
     changed = False
@@ -7826,17 +7855,36 @@ def _project_tool_availability_deltas(
 
 
 def _projected_request_parts(
-    request: ModelRequest, project: Callable[[ToolAvailabilityDeltaPart], list[ModelRequestPart] | None]
+    request: ModelRequest,
+    project: Callable[[ToolAvailabilityDeltaPart, datetime | None], list[ModelRequestPart] | None],
 ) -> list[ModelRequestPart] | None:
     """`request`'s parts with each `ToolAvailabilityDeltaPart` `project` replaces replaced, or `None` if it replaces none."""
     projected = [
-        (part, project(part) if isinstance(part, ToolAvailabilityDeltaPart) else None) for part in request.parts
+        (part, project(part, request.timestamp) if isinstance(part, ToolAvailabilityDeltaPart) else None)
+        for part in request.parts
     ]
     if all(replacement is None for _, replacement in projected):
         return None
     return [
         new_part for part, replacement in projected for new_part in ([part] if replacement is None else replacement)
     ]
+
+
+def _synthesized_reveal_exchange(
+    message: ModelRequest, added: list[str], tool_call_id: str
+) -> tuple[ModelResponse, ToolSearchReturnPart]:
+    """The search exchange revealing `added`, stamped with `message`'s time so it renders the same on every request."""
+    timestamp = message.timestamp or _UNDATED_REQUEST_TIME
+    return (
+        ModelResponse(
+            parts=[ToolSearchCallPart(args={'queries': added}, tool_call_id=tool_call_id)], timestamp=timestamp
+        ),
+        ToolSearchReturnPart(
+            content={'discovered_tools': [{'name': name} for name in added]},
+            tool_call_id=tool_call_id,
+            timestamp=timestamp,
+        ),
+    )
 
 
 def _synthesize_tool_availability_delta_messages(
@@ -7941,15 +7989,9 @@ def _synthesize_tool_availability_delta_messages(
             if request_parts:
                 transformed.append(replace(message, parts=request_parts))
                 request_parts = []
-            transformed.append(
-                ModelResponse(parts=[ToolSearchCallPart(args={'queries': added}, tool_call_id=tool_call_id)])
-            )
-            request_parts.append(
-                ToolSearchReturnPart(
-                    content={'discovered_tools': [{'name': name} for name in added]},
-                    tool_call_id=tool_call_id,
-                )
-            )
+            exchange_call, exchange_return = _synthesized_reveal_exchange(message, added, tool_call_id)
+            transformed.append(exchange_call)
+            request_parts.append(exchange_return)
         if request_parts:
             transformed.append(replace(message, parts=request_parts))
 

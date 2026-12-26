@@ -24,6 +24,7 @@ from inline_snapshot import snapshot
 from pydantic_ai import (
     Agent,
     CachePoint,
+    CapabilityLoadDeltaPart,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -32,6 +33,7 @@ from pydantic_ai import (
     SystemPromptPart,
     TextContent,
     TextPart,
+    ToolAvailabilityDeltaPart,
     ToolReturn,
     ToolReturnPart,
     UploadedFile,
@@ -48,7 +50,7 @@ from pydantic_ai.native_tools import MCPServerTool
 from pydantic_ai.profiles import ModelProfile
 
 from ...conftest import RequestCapture, retrying_client, try_import
-from ..conftest import AnthropicModelFactory
+from ..conftest import GENERATED_NOTICE_DELTAS, GENERATED_NOTICE_TIMESTAMPS, AnthropicModelFactory, notice_history
 
 with try_import() as otel_sdk_imports_successful:
     from opentelemetry.sdk.trace import TracerProvider
@@ -192,6 +194,30 @@ async def test_create_then_continue(allow_model_requests: None, stream: bool):
     assert 'system' not in cont and 'tools' not in cont
     assert _user_texts(cont) == ['Again']
     assert all(_BETA in betas for betas in api.betas)
+
+
+@pytest.mark.parametrize('delta', GENERATED_NOTICE_DELTAS)
+@pytest.mark.parametrize('timestamp', GENERATED_NOTICE_TIMESTAMPS)
+async def test_thread_continues_after_a_generated_notice(
+    allow_model_requests: None,
+    timestamp: datetime | None,
+    delta: ToolAvailabilityDeltaPart | CapabilityLoadDeltaPart | UserPromptPart,
+):
+    """A tool withdrawal, a capability unload, a tool reveal, or a lookalike frame renders the same on every
+    request, so both follow-ups continue the thread with only their new message instead of recreating it."""
+    api = _Api()
+    async with _model(api) as model:
+        history, tools = notice_history(delta, timestamp)
+        agent = Agent(model, instructions='Support policies.', tools=tools, model_settings=_SETTINGS)
+        for question in ('Has it shipped?', 'When?', 'Which carrier?'):
+            history = (await agent.run(question, message_history=history)).all_messages()
+
+    create, first_follow_up, second_follow_up = api.bodies
+    assert create['thread'] == {'type': 'create'}
+    assert first_follow_up['thread'] == {'type': 'continue', 'previous_message_id': 'msg_1'}
+    assert _user_texts(first_follow_up) == ['When?']
+    assert second_follow_up['thread'] == {'type': 'continue', 'previous_message_id': 'msg_2'}
+    assert _user_texts(second_follow_up) == ['Which carrier?']
 
 
 async def _check_create_then_continue(model: AnthropicModel, request_capture: RequestCapture, stream: bool) -> None:

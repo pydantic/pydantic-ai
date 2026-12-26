@@ -10,15 +10,27 @@ HTTP cassettes the other model tests use, and cassette matching wouldn't check t
 from __future__ import annotations as _annotations
 
 from dataclasses import replace
+from datetime import datetime
 
 import pytest
 
-from pydantic_ai import Agent, ModelMessage, ModelRequest, ModelResponse, TextPart, ToolReturnPart, UserPromptPart
+from pydantic_ai import (
+    Agent,
+    CapabilityLoadDeltaPart,
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    TextPart,
+    ToolAvailabilityDeltaPart,
+    ToolReturnPart,
+    UserPromptPart,
+)
 from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.models._history_digest import continuation_digest, history_hasher
 
 from .._inline_snapshot import snapshot
 from ..conftest import try_import
+from .conftest import GENERATED_NOTICE_DELTAS, GENERATED_NOTICE_TIMESTAMPS, notice_history
 from .mock_xai import MockXai, create_response, create_tool_call, get_grok_text_chunk, get_mock_chat_create_kwargs
 
 with try_import() as imports_successful:
@@ -48,6 +60,41 @@ async def test_xai_previous_response_id_sends_only_what_follows_the_stored_respo
     second_kwargs = get_mock_chat_create_kwargs(mock_client)[1]
     assert second_kwargs['messages'] == snapshot([{'content': [{'text': 'again'}], 'role': 'ROLE_USER'}])
     assert second_kwargs['previous_response_id'] == 'grok-123'
+
+
+@pytest.mark.parametrize('delta', GENERATED_NOTICE_DELTAS)
+@pytest.mark.parametrize('timestamp', GENERATED_NOTICE_TIMESTAMPS)
+async def test_xai_continues_after_a_generated_notice(
+    allow_model_requests: None,
+    timestamp: datetime | None,
+    delta: ToolAvailabilityDeltaPart | CapabilityLoadDeltaPart | UserPromptPart,
+):
+    """A tool withdrawal, a capability unload, a tool reveal, or a lookalike frame renders the same on every
+    request, so both follow-ups continue the stored response with only their new message instead of resending
+    the history without the id."""
+    mock_client = MockXai.create_mock(
+        [create_response(content='first'), create_response(content='second'), create_response(content='third')]
+    )
+    m = XaiModel(XAI_NON_REASONING_MODEL, provider=XaiProvider(xai_client=mock_client))
+    history, tools = notice_history(delta, timestamp)
+    agent = Agent(
+        m, instructions='Support policies.', tools=tools, model_settings=XaiModelSettings(xai_store_messages=True)
+    )
+
+    settings_by_question = [
+        XaiModelSettings(xai_store_messages=True),
+        XaiModelSettings(xai_store_messages=True, xai_previous_response_id='grok-123'),
+        XaiModelSettings(xai_store_messages=True, xai_previous_response_id='grok-123'),
+    ]
+    for question, settings in zip(('Has it shipped?', 'When?', 'Which carrier?'), settings_by_question, strict=True):
+        result = await agent.run(question, message_history=history, model_settings=settings)
+        history = result.all_messages()
+
+    _, first_follow_up, second_follow_up = get_mock_chat_create_kwargs(mock_client)
+    assert first_follow_up['previous_response_id'] == 'grok-123'
+    assert first_follow_up['messages'] == snapshot([{'content': [{'text': 'When?'}], 'role': 'ROLE_USER'}])
+    assert second_follow_up['previous_response_id'] == 'grok-123'
+    assert second_follow_up['messages'] == snapshot([{'content': [{'text': 'Which carrier?'}], 'role': 'ROLE_USER'}])
 
 
 @pytest.mark.parametrize('change', ['instructions', 'history'])

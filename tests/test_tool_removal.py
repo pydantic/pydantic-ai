@@ -499,7 +499,7 @@ def test_a_revealed_name_that_is_not_a_plain_tool_name_is_not_announced():
 
     announced = [
         announcement.content
-        for announcement in _tool_reveal_announcements(part, deferred_tool_names=None)
+        for announcement in _tool_reveal_announcements(part, None, deferred_tool_names=None)
         if isinstance(announcement, SystemPromptPart)
     ]
 
