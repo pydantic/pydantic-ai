@@ -155,7 +155,10 @@ def test_get_unwrapped_function_name_callable_class():
 
 
 def test_get_unwrapped_function_name_wrapped_callable_instance():
-    """Partials and decorators around a callable instance are named after it, while a class-based decorator keeps its own name."""
+    """Partials and decorators around a callable instance are named after it, while a class-based decorator keeps its own name.
+
+    Not a VCR test: naming a task makes no model request.
+    """
 
     class CallableClass:
         def __call__(self):
