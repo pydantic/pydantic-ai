@@ -50,7 +50,8 @@ _CONTROL_FLOW_KEY = '__pydantic_ai_harness_absurd_control_flow__'
 _CONTROL_FLOW_KINDS = frozenset(
     {'approval_required', 'call_deferred', 'model_retry', 'validation_error', 'tool_failed', 'run_cancelled'}
 )
-# A `ToolReturn` whose `content` holds items that aren't `UserContent` is not checkpointed, so the call runs again on replay.
+# A `ToolReturn` whose `content` isn't `str`, `None`, or a sequence of `UserContent` items is not
+# checkpointed, so the call runs again on replay.
 # Stored under the reserved key, it could not be told apart from a raw value an earlier version stored there.
 _UNCHECKPOINTED_KINDS = frozenset({'tool_return_with_raw_content'})
 

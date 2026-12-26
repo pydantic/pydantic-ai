@@ -40,6 +40,7 @@ from pydantic_ai import (
     TextPart,
     Tool,
     ToolCallPart,
+    ToolReturn,
     ToolReturnPart,
     UserPromptPart,
 )
@@ -270,6 +271,7 @@ class App:
     after_run_durability: HatchetDurability[Any]
     run_after_run_failing: Standalone[Prompt, dict[str, str]]
     unserializable: Scenario
+    falsy_content: Scenario
     late_stream_failure: Scenario
     fallback: Scenario
     retrying: Scenario
@@ -386,6 +388,7 @@ def _build_app(hatchet: Hatchet, workspace_dir: Path) -> tuple[App, list[Any]]:
         after_run_durability=after_run_durability,
         run_after_run_failing=run_after_run_failing,
         unserializable=_build_unserializable(hatchet),
+        falsy_content=_build_falsy_content(hatchet),
         late_stream_failure=_build_late_stream_failure(hatchet),
         fallback=_build_fallback(hatchet),
         retrying=_build_retrying(hatchet),
@@ -413,6 +416,7 @@ def _build_app(hatchet: Hatchet, workspace_dir: Path) -> tuple[App, list[Any]]:
         run_after_run_failing,
         *after_run_durability.workflows,
         *app.unserializable.workflows,
+        *app.falsy_content.workflows,
         *app.late_stream_failure.workflows,
         *app.fallback.workflows,
         *app.retrying.workflows,
@@ -487,6 +491,27 @@ def _build_unserializable(hatchet: Hatchet) -> Scenario:
         except UserError as error:
             return {'error': str(error)}
         raise AssertionError('the serialization error was not raised')  # pragma: no cover
+
+    return Scenario(run=run, calls=tool_calls, workflows=[run, *durability.workflows])
+
+
+def _build_falsy_content(hatchet: Hatchet) -> Scenario:
+    """A tool whose `ToolReturn.content` is falsy (`0`), which a plain run drops."""
+    tool_calls: list[str] = []
+    durability = HatchetDurability[Any](hatchet)
+    agent = Agent(TestModel(call_tools=['falsy_tool']), name='falsy_content', capabilities=[durability])
+
+    @agent.tool_plain
+    async def falsy_tool() -> ToolReturn:
+        tool_calls.append('falsy_tool')
+        return ToolReturn('ok', content=cast(Any, 0))
+
+    @hatchet.durable_task(
+        name='pydantic_ai_test_falsy_content', input_validator=Prompt, idempotency=one_run_per_prompt()
+    )
+    async def run(input: Prompt, ctx: DurableContext) -> dict[str, Any]:
+        result = await agent.run(input.prompt)
+        return {'output': result.output}
 
     return Scenario(run=run, calls=tool_calls, workflows=[run, *durability.workflows])
 
@@ -1813,6 +1838,30 @@ async def test_unserializable_tool_result_is_not_retried(app: App):
         output = await _result(app.unserializable.run)
     assert 'failed to be serialized' in output['error']
     assert app.unserializable.calls == ['make_object']
+
+
+async def test_falsy_tool_return_content_matches_plain_run(app: App):
+    """Falsy `ToolReturn.content` (`0`) that a plain run drops is also dropped in a Hatchet run, which completes.
+
+    The legacy journal shape never decoded `0`, so before the raw whole-content shape the durable run finished
+    without the tool call instead of matching the plain run.
+    """
+
+    async def falsy_tool() -> ToolReturn:
+        return ToolReturn('ok', content=cast(Any, 0))
+
+    plain_agent = Agent(
+        TestModel(call_tools=['falsy_tool']),
+        name='falsy_content_plain',
+        toolsets=[FunctionToolset([falsy_tool], id='functions')],
+    )
+    plain_output = (await plain_agent.run('hi')).output
+
+    app.falsy_content.calls.clear()
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        output = await _result(app.falsy_content.run)
+    assert output == {'output': plain_output}
+    assert app.falsy_content.calls == ['falsy_tool']
 
 
 async def test_stream_failing_after_output_does_not_fall_back(app: App):

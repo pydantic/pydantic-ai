@@ -470,8 +470,8 @@ Gotchas:
   `id`. Both are part of every step name, so renaming either makes in-flight tasks re-run those steps.
 - Tool return values are stored as JSON. A tool call that ends in `ModelRetry`, `ToolFailed`,
   `CallDeferred`, or `ApprovalRequired` is checkpointed too, so a replay serves that outcome. Only a
-  call whose `ToolReturn.content` holds items that aren't `UserContent`, and tools from a
-  `DynamicToolset`, are not checkpointed and re-run.
+  call whose `ToolReturn.content` isn't `str`, `None`, or a sequence of `UserContent` items is not
+  checkpointed and re-runs.
 - Function, MCP, or dynamic toolsets passed with `run(toolsets=...)` inside a task raise `UserError`;
   `ExternalToolset` is fine.
 - A replayed tool call with other arguments than its recorded step (code changed, or a Code Mode snippet

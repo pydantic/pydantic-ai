@@ -2548,6 +2548,51 @@ async def test_tool_return_content_in_workflow_matches_plain_run(client: Client)
         assert not [event for event in history.events if event.HasField('activity_task_failed_event_attributes')]
 
 
+async def _falsy_content_tool() -> ToolReturn:
+    return ToolReturn('ok', content=cast(Any, 0))
+
+
+_falsy_content_agent = Agent(
+    TestModel(), name='falsy_content_agent', tools=[_falsy_content_tool], capabilities=[TemporalDurability()]
+)
+
+
+@workflow.defn
+class FalsyToolReturnContentWorkflow:
+    @workflow.run
+    async def run(self) -> str:
+        return (await _falsy_content_agent.run('go')).output
+
+
+async def test_falsy_tool_return_content_in_workflow_matches_plain_run(client: Client) -> None:
+    """Falsy `ToolReturn.content` (`0`) that a plain run drops is also dropped in a workflow, which completes.
+
+    The legacy journal shape never decoded `0`, so before the raw whole-content shape the workflow task failed
+    decoding the recorded result and looped instead of finishing.
+    """
+    plain_output = (await _falsy_content_agent.run('go')).output
+
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[FalsyToolReturnContentWorkflow],
+        plugins=[AgentPlugin(_falsy_content_agent)],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ):
+        handle = client.get_workflow_handle(f'tool_return_falsy_content_{uuid.uuid4()}')
+        output = await client.execute_workflow(FalsyToolReturnContentWorkflow.run, id=handle.id, task_queue=TASK_QUEUE)
+        history = await handle.fetch_history()
+
+    assert output == plain_output
+    scheduled = [
+        event.activity_task_scheduled_event_attributes.activity_type.name
+        for event in history.events
+        if event.HasField('activity_task_scheduled_event_attributes')
+    ]
+    assert scheduled.count('agent__falsy_content_agent__toolset__<agent>__call_tool') == 1
+    assert not [event for event in history.events if event.HasField('activity_task_failed_event_attributes')]
+
+
 # --- Heartbeat supervision ---
 # Unit tests on the internal `heartbeating` helper: a `beat()` crash requires simulating an
 # SDK failure that no workflow-level test can trigger, and the exception-precedence contract
