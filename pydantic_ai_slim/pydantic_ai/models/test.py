@@ -644,7 +644,7 @@ class _JsonSchemaTestData:
             case type_:
                 raise NotImplementedError(f'Unknown type: {type_}, please submit a PR to extend JsonSchemaTestData!')
 
-    def _resolve_ref(self, ref: str) -> dict[str, Any]:
+    def _resolve_ref(self, ref: str) -> dict[str, Any] | bool:
         """Look up a JSON Schema `$ref` in the schema's `$defs`, or as a local JSON pointer like `#/properties/from`."""
         name = ref.removeprefix('#/$defs/')
         if name not in self.defs:
@@ -663,7 +663,7 @@ class _JsonSchemaTestData:
         self._active_refs.add(ref)
         try:
             resolved = self._resolve_ref(ref)
-            if required:
+            if required and not isinstance(resolved, bool):
                 resolved = {**resolved, 'required': [*resolved.get('required', []), *required]}
             return self._gen_any(resolved)
         finally:
