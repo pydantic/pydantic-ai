@@ -821,7 +821,7 @@ def _char_view(data: bytes) -> memoryview[bytes]:
 async def test_a_binary_buffer_reaches_the_judge_as_one_item(
     buffer_type: Callable[[bytes], bytes | bytearray | memoryview],
 ) -> None:
-    """A buffer is a `Sequence` of ints, so iterating it would give the judge one number per byte.
+    """A buffer is a `Sequence`, so iterating it would give the judge one item per byte.
 
     Not a VCR test: cassette matchers don't fail on how the prompt renders its content.
     """
