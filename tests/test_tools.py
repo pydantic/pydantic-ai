@@ -6066,8 +6066,11 @@ def test_return_schema_tool_return_generic():
         pytest.param(ToolReturn | None, Any | None, id='bare-member'),
     ],
 )
-def test_return_schema_tool_return_in_union(annotation: Any, plain_annotation: Any):
-    """Each `ToolReturn[T]` member of a union is described as `T`."""
+def test_return_schema_tool_return_in_union(annotation: object, plain_annotation: object):
+    """Each `ToolReturn[T]` member of a union is described as `T`.
+
+    Not a VCR test: the return schema is built from the annotation before any model request.
+    """
 
     def my_tool() -> None:
         pass  # pragma: no cover
