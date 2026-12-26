@@ -3,11 +3,11 @@
 import io
 import re
 from collections import OrderedDict, deque
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import wraps
-from itertools import islice
+from itertools import groupby, islice
 from threading import RLock
 from typing import IO, Concatenate, ParamSpec, Protocol, TypeVar, cast
 
@@ -19,6 +19,7 @@ from rich.text import Text
 from termflow.ansi.utils import visible_length
 
 from pydantic_ai.messages import TextPart
+from pydantic_ai_pax.ui.prompt.code_pan import CODE, MIN_WIDTH, CodeRow, CodeRun, CodeText
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.cells import cell_breaks
 from pydantic_ai_pax.ui.rendering.recolor import recolor
@@ -107,7 +108,7 @@ def _clean(line: Text) -> Text:
     return text
 
 
-def _encode(text: Text) -> str:
+def encode(text: Text) -> str:
     """Only SGR and hyperlinks are replayed, never other controls."""
     return ''.join(
         render_ansi(text=segment.text, style=segment.style) if segment.style else segment.text
@@ -122,7 +123,7 @@ def wrap(line: Text, *, width: int) -> tuple[str, ...]:
     for piece in text.divide(cell_breaks(text.plain, width)):
         if visible_length(piece.plain) > width:  # a lone cluster wider than the row; Rich may measure others apart
             piece.truncate(width, overflow='crop')
-        rows.append(_encode(piece))
+        rows.append(encode(piece))
     return tuple(rows)
 
 
@@ -187,7 +188,9 @@ class _Line:
     """
 
     def __init__(self, text: Text, *, theme_name: str | None) -> None:
-        self.text = text
+        self.code = text.plain.startswith(CODE)
+        """Whether this is a line of fenced code, which wraps between words or pans instead of wrapping by cell."""
+        self.text = text[len(CODE) :] if self.code else text
         self.theme_name = theme_name
         self.drop_rows()
 
@@ -196,11 +199,13 @@ class _Line:
         line.__class__ = cls
         # Lines retained before themes were recorded were painted in the theme of the reload.
         vars(line).setdefault('theme_name', theme.name())
+        vars(line).setdefault('code', False)
         line.drop_rows()
         return line
 
     def drop_rows(self) -> None:
         self._rows: tuple[tuple[int, str], tuple[str, ...]] = ((0, ''), ())
+        self._unwrapped: tuple[str, CodeText] | None = None
 
     release = drop_rows
 
@@ -214,15 +219,24 @@ class _Line:
     def rows(self, *, width: int) -> tuple[str, ...]:
         key = (width, theme.name())
         if self._rows[0] != key:
-            self._rows = (key, wrap(self._themed(), width=width))
+            text = self._themed()
+            pieces = _clean(text).wrap(_CONSOLE, width) if self.code else [text]
+            self._rows = (key, tuple(row for piece in pieces for row in wrap(piece, width=width)))
         return self._rows[1]
+
+    def unwrapped(self) -> CodeText:
+        """The unwrapped line in the current theme, for a code block that pans."""
+        if self._unwrapped is None or self._unwrapped[0] != theme.name():
+            self._unwrapped = (theme.name(), CodeText(_clean(self._themed())))
+        return self._unwrapped[1]
 
     def continued(self, *, width: int) -> tuple[bool, ...]:
         """Per row at `width`, whether it wraps on from the row above rather than starting the line."""
-        return tuple(index > 0 for index in range(len(self.rows(width=width))))
+        # Rows wrapped between words are separate lines: joining them would copy the blanks that pad them.
+        return tuple(index > 0 and not self.code for index in range(len(self.rows(width=width))))
 
     def printed(self, *, width: int) -> str:
-        return _encode(_clean(self._themed())) + '\n'
+        return encode(_clean(self._themed())) + '\n'
 
 
 class _Lines:
@@ -384,6 +398,10 @@ class MarkdownBlock(io.StringIO):
         self._rows: tuple[object, tuple[str, ...]] = ((), ())
         self._continued: tuple[bool, ...] = ()
         """Per cached row, whether it wraps on from the row above."""
+        self._runs: tuple[CodeRun, ...] = ()
+        """The code blocks that pan in the cached rows."""
+        self._offsets: dict[int, int] = {}
+        """How far each code block is panned, by its place among this part's code blocks."""
         self._revision = 0
         self._extra_chars = 0
 
@@ -403,6 +421,7 @@ class MarkdownBlock(io.StringIO):
         vars(block).setdefault('_revision', 0)
         vars(block).setdefault('_extra_chars', 0)
         vars(block).setdefault('released', _ignore)
+        vars(block).setdefault('_offsets', {})
         # Blocks from before a reload have no wrap flags, so render their rows again.
         block.drop_rows()
         return block
@@ -485,7 +504,7 @@ class MarkdownBlock(io.StringIO):
 
         An ended block's lines drop theirs too, while a streaming block's keep them so each frame wraps only new lines.
         """
-        self._rows, self._continued = ((), ()), ()
+        self._rows, self._continued, self._runs = ((), ()), (), ()
         if not self.streaming:
             for line in self._stream.lines:
                 line.drop_rows()
@@ -511,21 +530,55 @@ class MarkdownBlock(io.StringIO):
         rendered.write(render(source=self.source, width=width))
         return rendered.all()
 
-    def rows(self, *, width: int) -> tuple[str, ...]:
-        """Rows at `width`; the cache follows theme, source, and `details`, not just width."""
+    def rows(self, *, width: int, pan: bool = False) -> tuple[str, ...]:
+        """Rows at `width`; the cache follows theme, source, and `details`, not just width.
+
+        With `pan`, each line of a code block wider than `width` is one row holding the whole line, and an
+        empty row under the block stands for its scrollbar. `code_row` paints both.
+        """
         source = None if self.source is None else len(self.source)
         expanded = self.details and self.expanded is not None
-        key = (width, theme.render_key(), source, self._stream.revision, self._revision, self.streaming, expanded)
+        key = (width, theme.render_key(), source, self._stream.revision, self._revision, self.streaming, expanded, pan)
         if self._rows[0] != key:
-            lines = self._lines(width=width)
-            self._rows = (key, tuple(row for line in lines for row in line.rows(width=width)))
-            self._continued = tuple(flag for line in lines for flag in line.continued(width=width))
+            rows: list[str] = []
+            continued: list[bool] = []
+            runs: list[CodeRun] = []
+            blocks = 0
+            # A rule separates two code blocks, so each run of code lines is one block.
+            for code, group in groupby(self._lines(width=width), key=lambda line: line.code):
+                lines = list(group)
+                blocks += code
+                run = self._code_run(lines, top=len(rows), width=width, block=blocks) if code and pan else None
+                if run is not None:
+                    runs.append(run)
+                    rows += [*(encode(line.text) for line in run.lines), '']
+                    continued += [False] * (len(lines) + 1)
+                    continue
+                for line in lines:
+                    rows += line.rows(width=width)
+                    continued += line.continued(width=width)
+            self._rows, self._continued, self._runs = (key, tuple(rows)), tuple(continued), tuple(runs)
         return self._rows[1]
 
-    def continued(self, *, width: int) -> tuple[bool, ...]:
+    def _code_run(self, lines: Sequence[_Line], *, top: int, width: int, block: int) -> CodeRun | None:
+        """The code block `lines` as one that pans, or `None` when it fits or `width` leaves its scrollbar no room."""
+        if width < MIN_WIDTH:
+            return None
+        unwrapped = tuple(line.unwrapped() for line in lines)
+        cells = max(line.cells for line in unwrapped)
+        if cells <= width:
+            return None
+        return CodeRun(top=top, lines=unwrapped, width=width, cells=cells, offsets=self._offsets, block=block)
+
+    def continued(self, *, width: int, pan: bool = False) -> tuple[bool, ...]:
         """Per row at `width`, whether it wraps on from the row above rather than starting a line."""
-        self.rows(width=width)
+        self.rows(width=width, pan=pan)
         return self._continued
+
+    def code_row(self, row: int, *, width: int) -> CodeRow | None:
+        """The panned code or scrollbar on `row` of `rows(width=width, pan=True)`, or `None` for any other row."""
+        self.rows(width=width, pan=True)
+        return next((code for run in self._runs if (code := run.row(row)) is not None), None)
 
     def printed(self, *, width: int) -> str:
         return ''.join(line.printed(width=width) for line in self._lines(width=width))
@@ -563,6 +616,11 @@ class TranscriptBuffer:
         """Items before this id are already in the terminal's own scrollback."""
         self.details = False
         """Whether blocks with an expanded rendering show it; see `toggle_details`."""
+        self.pan_code = False
+        """Whether code wider than the view pans under a scrollbar rather than wrapping.
+
+        The surface sets it for each frame: only the alternate screen gets the mouse reports that pan.
+        """
         self._chars = 0
         self._lines = 0
         self._row_cache: OrderedDict[_Item, int] = OrderedDict()
@@ -604,6 +662,7 @@ class TranscriptBuffer:
         transcript._decoder.__class__ = TranscriptDecoder
         vars(transcript).setdefault('_pending_theme', theme.name())
         vars(transcript).setdefault('details', False)
+        vars(transcript).setdefault('pan_code', False)
         vars(transcript).setdefault('changed', _ignore)
         vars(transcript).setdefault('lock', RLock())
         transcript._row_cache = OrderedDict()
@@ -862,7 +921,9 @@ class TranscriptBuffer:
         if item == self.end:
             return _Line(self._tail(), theme_name=self._pending_theme).rows(width=width)
         entry = self._items[item - self._first]
-        rows = entry.rows(width=width)
+        rows = (
+            entry.rows(width=width, pan=self.pan_code) if isinstance(entry, MarkdownBlock) else entry.rows(width=width)
+        )
         self._cache_rows(entry, len(rows))
         return rows
 
@@ -871,9 +932,20 @@ class TranscriptBuffer:
         if item == self.end:
             return _Line(self._tail(), theme_name=self._pending_theme).continued(width=width)
         entry = self._items[item - self._first]
-        flags = entry.continued(width=width)
+        flags = (
+            entry.continued(width=width, pan=self.pan_code)
+            if isinstance(entry, MarkdownBlock)
+            else entry.continued(width=width)
+        )
         self._cache_rows(entry, len(flags))
         return flags
+
+    def code_row(self, item: int, row: int, *, width: int) -> CodeRow | None:
+        """The panned code or scrollbar on one of an item's rows, or `None` for any other row."""
+        if not self.pan_code or item == self.end:
+            return None
+        entry = self._items[item - self._first]
+        return entry.code_row(row, width=width) if isinstance(entry, MarkdownBlock) else None
 
     def _tail(self) -> Text:
         decoder = TranscriptDecoder()
