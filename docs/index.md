@@ -489,7 +489,7 @@ Or [install Pydantic AI](install.md), choose a model with the [Pydantic AI Model
 
 **Go deeper.** The [Agents guide](agent.md) is the core walkthrough; the [API Reference](api/agent.md) covers the full interface; the [Harness](https://pydantic.dev/docs/ai/harness/) has the batteries.
 
-**Get help.** Join [Slack](https://logfire.pydantic.dev/docs/join-slack/) or file an issue on [:simple-github: GitHub](https://github.com/pydantic/pydantic-ai/issues).
+**Get help.** Ask questions in `#pydantic-ai` on [Slack](https://logfire.pydantic.dev/docs/join-slack/), and report bugs as issues on [:simple-github: GitHub](https://github.com/pydantic/pydantic-ai/issues).
 
 ## Part of the Pydantic Stack
 

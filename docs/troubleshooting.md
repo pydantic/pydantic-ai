@@ -4,7 +4,7 @@ description: "Debug Pydantic AI agent runs and fix common errors involving event
 
 # Troubleshooting
 
-This page starts with how to debug an agent run, whether it raised an error or finished but did the wrong thing. It then lists common errors, headed by the error message where one exists. If your problem isn't covered here or elsewhere in the documentation, ask in the [Pydantic Slack](help.md) or create an issue on [GitHub](https://github.com/pydantic/pydantic-ai/issues).
+This page starts with how to debug an agent run, whether it raised an error or finished but did the wrong thing. It then lists common errors, headed by the error message where one exists. If your problem isn't covered here or elsewhere in the documentation, ask in the [Pydantic Slack](help.md). If you've found a bug, create an issue on [GitHub](https://github.com/pydantic/pydantic-ai/issues).
 
 ## Debugging an agent
 
