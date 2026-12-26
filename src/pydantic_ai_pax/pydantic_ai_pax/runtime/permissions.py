@@ -149,7 +149,7 @@ _PAX_COMMANDS = tuple(
         'sessions send',
         # It deletes saved runs' recovery checkpoints.
         'sessions prune',
-        # Builds before 0.81 can't read the checkpoints it rewrites.
+        # Builds before 0.81 can't read the checkpoints it rewrites, and builds before 0.83 read earlier ones cut short.
         'sessions compact',
     )
 )

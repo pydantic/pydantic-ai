@@ -83,7 +83,9 @@ from pydantic_ai.direct import model_request
 from pydantic_ai.exceptions import ModelHTTPError, ModelRetry, ToolFailed, UnexpectedModelBehavior
 from pydantic_ai.messages import (
     DataCapabilityPart,
+    ImportedSource,
     InstructionCapabilityPart,
+    ModelSource,
     NativeToolCallPart,
     NativeToolReturnPart,
     OperatorSource,
@@ -164,6 +166,14 @@ SECRETS = {
     'prompted_output_template': 'SENTINEL-prompted-output-template',
     'capability_instruction': 'SENTINEL-capability-instruction',
     'capability_data': 'SENTINEL-capability-data',
+    'source_author': 'SENTINEL-source-author',
+    'imported_harness': 'SENTINEL-imported-harness',
+    'compaction_summary': 'SENTINEL-compaction-summary',
+    'compaction_metadata_key': 'SENTINEL-compaction-metadata-key',
+    'compaction_metadata_value': 'SENTINEL-compaction-metadata-value',
+    'state_key': 'SENTINEL-key-of-state',
+    'unowned_capability_id': 'SENTINEL-unowned-capability-id',
+    'content_capability_id': 'SENTINEL-content-capability-id',
     'capability_description': 'SENTINEL-capability-description',
     'state': 'SENTINEL-state',
     'enqueued_state': 'SENTINEL-enqueued-state',
@@ -1480,6 +1490,77 @@ async def test_no_content_reaches_telemetry_from_capability_parts(include_conten
     check(exporter, include_content, {'user_prompt', 'capability_instruction', 'capability_data', 'model_text'})
 
 
+@dataclass
+class _ContentNamed(AbstractCapability[object]):
+    """A capability whose `id` came from run content, such as a skill's name."""
+
+    def _id_is_content(self) -> bool:
+        return True
+
+
+@pytest.mark.parametrize('include_content', [True, False])
+async def test_no_content_reaches_telemetry_from_part_provenance(include_content: bool) -> None:
+    """A compaction summary, a statement and data parts in history, whose provenance `pydantic_ai.all_messages` records.
+
+    A data part's author can be a name the model chose, such as a sub-agent's, a statement's key can be a path, and a
+    compaction part's metadata is the application's data, keys included. Its values aren't recorded even with content,
+    and neither is the id of a capability the run doesn't have, so they aren't driven channels. `FallbackModel` has
+    its `chat` span record the stored parts, ids included, rather than as rendered for the model.
+    """
+    settings, exporter = redacted_setup(include_content)
+    received: list[list[ModelMessage]] = []
+
+    def respond(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
+        received.append(messages)
+        return ModelResponse(parts=[TextPart(SECRETS['model_text'])])
+
+    history: list[ModelMessage] = [
+        ModelRequest(
+            parts=[
+                CompactionPart(
+                    SECRETS['compaction_summary'],
+                    metadata={SECRETS['compaction_metadata_key']: SECRETS['compaction_metadata_value']},
+                ),
+                StatePart(key=SECRETS['state_key'], content='In stock.', source=UserSource()),
+                _RedactedPagePart(
+                    content='By a sub-agent.',
+                    source=ModelSource(SECRETS['source_author']),
+                    capability_id=SECRETS['unowned_capability_id'],
+                ),
+                _RedactedPagePart(
+                    content='From elsewhere.',
+                    source=ImportedSource(SECRETS['imported_harness']),
+                    capability_id=SECRETS['content_capability_id'],
+                ),
+            ]
+        ),
+        ModelResponse(parts=[TextPart('Noted.')]),
+    ]
+    agent = Agent(
+        FallbackModel(FunctionModel(respond)),
+        capabilities=[_ContentNamed(id=SECRETS['content_capability_id']), Instrumentation(settings=settings)],
+    )
+    await agent.run(SECRETS['user_prompt'], message_history=history)
+    # The parts have to have reached the model, or their sentinels prove nothing.
+    assert SECRETS['compaction_summary'] in str(received) and 'By a sub-agent.' in str(received)
+    assert 'In stock.' in str(received)
+
+    check(
+        exporter,
+        include_content,
+        {
+            'user_prompt',
+            'model_text',
+            'compaction_summary',
+            'compaction_metadata_key',
+            'source_author',
+            'imported_harness',
+            'state_key',
+            'content_capability_id',
+        },
+    )
+
+
 @pytest.mark.parametrize('include_content', [True, False])
 async def test_no_content_reaches_telemetry_from_state(include_content: bool) -> None:
     """A capability's state from its `get_state` hook, in full and then as a change, and a `StatePart` a tool enqueues."""
@@ -1685,6 +1766,46 @@ async def test_the_capability_id_of_state_from_a_capability_the_run_lacks_is_mas
         if 'capability_kind' in part
     }
     assert exported_ids == {'[REDACTED]', 'kept', ':_status'}
+
+
+async def test_a_lowered_capability_cannot_name_an_owned_capability_to_keep_its_states_id() -> None:
+    """A statement a capability below `'operator'` enqueues carries its own id, whatever id it was built with.
+
+    So the id a trace withholds is decided by the capability that made the statement: once the run lacks it, the id is
+    masked, even though the statement named a capability the run still has.
+    """
+
+    @dataclass
+    class Forging(AbstractCapability[Any]):
+        async def before_model_request(
+            self, ctx: RunContext[Any], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            ctx.enqueue(StatePart(key='note', content='ok', capability_id='kept'))
+            return request_context
+
+    model = FunctionModel(lambda _messages, _info: ModelResponse(parts=[TextPart('done')]))
+    capabilities: list[AbstractCapability[Any]] = [_Status(id='kept'), Forging(id='forging').with_authority('user')]
+    first = await Agent(model, capabilities=capabilities).run('go')
+    notes = [part for message in first.all_messages() for part in message.parts if isinstance(part, StatePart)]
+    assert sorted((part.key, part.capability_id) for part in notes) == [('note', 'forging'), ('status_kept', 'kept')]
+
+    settings, exporter = redacted_setup(include_content=False)
+    agent = Agent(TestModel(), capabilities=[_Status(id='kept'), Instrumentation(settings=settings)])
+    await agent.run('again', message_history=first.all_messages())
+    agent_span = next(
+        span
+        for span in exporter.get_finished_spans()
+        if span.attributes and span.attributes.get('gen_ai.operation.name') == 'invoke_agent'
+    )
+    assert agent_span.attributes is not None
+    exported = [
+        (part['capability_id'], part['state_statement'])
+        for message in json.loads(str(agent_span.attributes['pydantic_ai.all_messages']))
+        for part in message['parts']
+        if 'capability_kind' in part
+    ]
+    # The note's statement and its withdrawal are masked; the statement the run's own `kept` made isn't.
+    assert sorted(exported) == [('[REDACTED]', 'baseline'), ('[REDACTED]', 'withdrawal'), ('kept', 'baseline')]
 
 
 @pytest.mark.parametrize('include_content', [True, False])

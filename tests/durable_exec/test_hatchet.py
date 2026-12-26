@@ -706,6 +706,32 @@ def _build_parallel(hatchet: Hatchet) -> StreamScenario:
     return StreamScenario(run=run, durability=durability, workflows=[run, *durability.workflows])
 
 
+def _build_execution_mode(hatchet: Hatchet) -> Scenario:
+    """One run in the default parallel execution mode and one in `'sequential'` mode, recording the mode each runs in."""
+    calls: list[str] = []
+
+    class ReadsMode(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            assert ctx.tool_manager is not None
+            calls.append(ctx.tool_manager.get_parallel_execution_mode())
+
+    durability = HatchetDurability[None](hatchet)
+    agent = Agent(
+        TestModel(custom_output_text='done'),
+        name='execution_mode',
+        deps_type=type(None),
+        capabilities=[durability, ReadsMode()],
+    )
+
+    @hatchet.durable_task(name='pydantic_ai_test_execution_mode', input_validator=Prompt)
+    async def run(input: Prompt, ctx: DurableContext) -> dict[str, str]:
+        await agent.run(input.prompt)
+        with agent.parallel_tool_call_execution_mode('sequential'):
+            return {'output': (await agent.run(input.prompt)).output}
+
+    return Scenario(run=run, calls=calls, workflows=[run, *durability.workflows])
+
+
 def _durable_run(
     hatchet: Hatchet,
     name: str,
@@ -1358,6 +1384,7 @@ def _build_scenarios(hatchet: Hatchet, workspace_dir: Path) -> dict[str, Scenari
         'computed_field_argument': _build_computed_field_argument(hatchet),
         'file_shaped_data': _build_file_shaped_data(hatchet),
         'unencodable_model_error': _build_unencodable_model_error(hatchet),
+        'execution_mode': _build_execution_mode(hatchet),
         'strict_deps': _build_strict_deps(hatchet, 'strict_deps', deps_type_on_capability=False),
         'deps_type': _build_strict_deps(hatchet, 'deps_type', deps_type_on_capability=True),
         **{
@@ -1723,6 +1750,12 @@ async def test_parallel_tool_results_are_published_in_call_order(app: App):
         events = [event async for event in app.parallel.durability.stream_agent_events(ref.workflow_run_id)]
     results = [event.part.tool_name for event in events if isinstance(event, FunctionToolResultEvent)]
     assert results == ['first', 'second']
+
+
+async def test_a_sequential_run_stays_sequential(app: App):
+    """A durable task orders a run's tool events by call, unless the run executes its tool calls one at a time."""
+    assert await _run(app, 'execution_mode') == {'output': 'done'}
+    assert app.scenarios['execution_mode'].calls == ['parallel_ordered_events', 'sequential']
 
 
 async def test_strict_deps_cross_the_task_boundary(app: App):
@@ -2803,9 +2836,11 @@ async def _replay_cut_short(app: App, workflow_run_id: str) -> dict[str, Any]:
     It waits for the replay itself to finish: the run's result reference can still hold the first run's result, so a
     test waiting on it could end before the replay started, and the replay would then run alongside the next test's
     run of this durable task and take its place as the latest state, cutting that run's stream short.
+
+    Callers call `finished_in_olap` before `aio_result()`, while the run still has its child tasks to go: opened
+    afterwards its stream ends at once, and the event log read below can still 404 in OLAP (#19684).
     """
     outputs = app.cut_short.outputs
-    await finished_in_olap(app.hatchet, workflow_run_id)
     # Every earlier execution put its output before it returned, so these are all from runs that finished.
     while not outputs.empty():
         outputs.get_nowait()
@@ -2828,6 +2863,7 @@ async def test_replay_past_cut_short_stream_rejection(app: App):
     scenario = app.cut_short
     scenario.calls.clear()
     ref = await scenario.run.aio_run(Prompt(prompt='cut'), wait_for_result=False)
+    await finished_in_olap(app.hatchet, ref.workflow_run_id)
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         first = await ref.aio_result()
     assert first['output'] == 'Blocked.'
@@ -2844,6 +2880,7 @@ async def test_replay_of_stream_recorded_without_its_timing(app: App, monkeypatc
     with monkeypatch.context() as patch:
         patch.setattr(HatchetDurability, '_times_streamed_responses', False)
         ref = await scenario.run.aio_run(Prompt(prompt='finish'), wait_for_result=False)
+        await finished_in_olap(app.hatchet, ref.workflow_run_id)
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             first = await ref.aio_result()
     assert first == {'output': 'Leaked answer.', 'rejected': []}

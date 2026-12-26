@@ -1,0 +1,5 @@
+{
+  "against": "v2.84.0",
+  "reason": "Pax 0.x: `Session.peer_input` is now a `PeerInbox`, the receive-only network that harness `Peers` reads, instead of the `PeerInput` capability it replaces (#17736). `put()` takes the text, sender and recipient rather than a prebuilt `PeerMessagePart`, and `pending` lists `PeerMessage`s. `LiveSession.send_message` is unchanged.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/20198"
+}

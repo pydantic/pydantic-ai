@@ -3,11 +3,16 @@
 Not VCR tests: they drive `SessionRuntime` and `LivePrompt` offline with local shell commands.
 """
 
+import asyncio
 import io
 import sys
-from collections.abc import AsyncGenerator, AsyncIterator, Sequence
+import threading
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
+from dataclasses import dataclass, field, replace
+from functools import partial
 from pathlib import Path
+from typing import ParamSpec
 
 import anyio
 import pytest
@@ -17,6 +22,7 @@ from prompt_toolkit.input.defaults import create_pipe_input
 from prompt_toolkit.output import DummyOutput
 from rich.console import Console
 from rich.text import Text
+from termflow.tui import MenuResult
 
 from pydantic_ai import Agent
 from pydantic_ai.messages import ModelMessage
@@ -29,13 +35,21 @@ from pydantic_ai_pax.cli.shell_passthrough import run_shell_command
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.runtime import session_runtime as session_runtime_module
+from pydantic_ai_pax.runtime.rewind import fork_points
 from pydantic_ai_pax.runtime.session import ConversationWorkspace, ShellLineWorkspace
-from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
+from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, TurnEnd, create_shell
+from pydantic_ai_pax.ui.menus.field_menu import TERMINAL
+from pydantic_ai_pax.ui.menus.fork import fork_conversation
+from pydantic_ai_pax.ui.menus.session_browser import SessionBrowser
 from pydantic_ai_pax.ui.prompt.interrupts import Interrupts
 from pydantic_ai_pax.ui.prompt.live_prompt import LivePrompt
 from tests._timeouts import READINESS_WAIT_TIMEOUT
+from tests.pax.menu_script import pick
 
 pytestmark = pytest.mark.skipif(sys.platform == 'win32', reason='uses POSIX shell syntax')
+
+_RunPromptParams = ParamSpec('_RunPromptParams')
 
 
 @asynccontextmanager
@@ -199,12 +213,18 @@ async def test_a_line_typed_during_a_turn_runs_at_once_and_is_saved_after_it(
         await answer.wait()
         yield 'done'
 
+    turn_ended = anyio.Event()
+
+    async def turn() -> None:
+        await runtime._dispatch_input('hello')  # pyright: ignore[reportPrivateUsage]
+        turn_ended.set()
+
     async with (
         live_shell(tmp_path, model=FunctionModel(stream_function=reply)) as (runtime, live),
         anyio.create_task_group() as group,
     ):
         assert not runtime.run_now('!echo before-turn')
-        group.start_soon(runtime._dispatch_input, 'hello')  # pyright: ignore[reportPrivateUsage]
+        group.start_soon(turn)
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             while not runtime.session.running:
                 await anyio.wait_all_tasks_blocked()
@@ -229,8 +249,8 @@ async def test_a_line_typed_during_a_turn_runs_at_once_and_is_saved_after_it(
         assert 'mid-turn-output' in shown_text
         answer.set()
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-            while runtime.session.running:
-                await anyio.wait_all_tasks_blocked()
+            # Not `session.running`, which clears before the turn saves the held line.
+            await turn_ended.wait()
         # The turn saved the held line as it ended.
         assert 'mid-turn-output' in str(runtime.session.messages)
 
@@ -366,6 +386,135 @@ async def test_a_line_from_a_cleared_conversation_is_not_saved_into_the_next(
             await line.done.wait()
         assert 'old-convo' not in await saved(runtime)
         assert 'ended after you left its conversation' in transcript(runtime, live)
+
+
+@dataclass
+class HeldMenu:
+    """A menu's worker thread, kept open until `picked` is set."""
+
+    opened: anyio.Event = field(default_factory=anyio.Event)
+    picked: threading.Event = field(default_factory=threading.Event)
+    loop: asyncio.AbstractEventLoop = field(default_factory=asyncio.get_running_loop)
+
+    def wait(self) -> None:
+        self.loop.call_soon_threadsafe(self.opened.set)
+        assert self.picked.wait(READINESS_WAIT_TIMEOUT)
+
+
+async def stored(runtime: SessionRuntime[None, str], conversation_id: str) -> str:
+    return str((await runtime.sessions.store.get(conversation_id=conversation_id)).messages)
+
+
+def _ended_after(
+    method: Callable[_RunPromptParams, Awaitable[TurnEnd]], ended: anyio.Event
+) -> Callable[_RunPromptParams, Awaitable[TurnEnd]]:
+    """`method` with `ended` set once it returns."""
+
+    async def wrapped(*args: _RunPromptParams.args, **kwargs: _RunPromptParams.kwargs) -> TurnEnd:
+        result = await method(*args, **kwargs)
+        ended.set()
+        return result
+
+    return wrapped
+
+
+async def test_a_line_held_when_the_turn_ends_under_the_resume_browser_is_saved_before_switching(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The browser opened mid-turn keeps the turn from saving its held lines, and picking a session leaves them."""
+    answer = anyio.Event()
+    turn_started = anyio.Event()
+    turn_ended = anyio.Event()
+
+    async def reply(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        if 'wait' in str(messages[-1]):
+            turn_started.set()
+            await answer.wait()
+        yield 'done'
+
+    async with live_shell(tmp_path, model=FunctionModel(stream_function=reply)) as (runtime, live):
+        await runtime._dispatch_input('other conversation')  # pyright: ignore[reportPrivateUsage]
+        other = runtime.session.conversation_id
+        await runtime._dispatch_input('/new')  # pyright: ignore[reportPrivateUsage]
+        left = runtime.session.conversation_id
+        real_run_prompt = session_runtime_module._run_prompt  # pyright: ignore[reportPrivateUsage]
+        monkeypatch.setattr(session_runtime_module, '_run_prompt', _ended_after(real_run_prompt, turn_ended))
+        menu = HeldMenu()
+
+        def browse(browser: SessionBrowser) -> str:
+            menu.wait()
+            return other
+
+        monkeypatch.setattr(SessionBrowser, 'run', browse)
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            try:
+                async with anyio.create_task_group() as group:
+                    group.start_soon(runtime._dispatch_input, 'wait')  # pyright: ignore[reportPrivateUsage]
+                    await turn_started.wait()
+                    assert runtime.run_now('!echo held-output')
+                    [line] = runtime.bang_lines.lines
+                    await line.done.wait()
+                    assert runtime.run_now('/resume')
+                    await menu.opened.wait()
+                    answer.set()
+                    await turn_ended.wait()
+                    menu.picked.set()
+            finally:
+                menu.picked.set()
+
+        assert runtime.session.conversation_id == other
+        assert 'held-output' in await stored(runtime, left)
+        assert 'held-output' not in await saved(runtime)
+        assert 'Not saved' not in transcript(runtime, live)
+
+
+@pytest.mark.parametrize('case', ['resume', 'full fork', 'earlier fork'])
+async def test_a_background_line_ending_under_a_menu_that_switches_is_saved_before_switching(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """A full fork gets the output too, as if the line had ended before `/fork`; one from an earlier turn doesn't."""
+    release = tmp_path / 'release'
+    async with live_shell(tmp_path) as (runtime, live):
+        await runtime._dispatch_input('other conversation')  # pyright: ignore[reportPrivateUsage]
+        other = runtime.session.conversation_id
+        await runtime._dispatch_input('/new')  # pyright: ignore[reportPrivateUsage]
+        await runtime._dispatch_input('first')  # pyright: ignore[reportPrivateUsage]
+        await runtime._dispatch_input('second')  # pyright: ignore[reportPrivateUsage]
+        left = runtime.session.conversation_id
+        earlier, full = fork_points(runtime.session.messages)
+        menu = HeldMenu()
+
+        def browse(browser: SessionBrowser) -> str:
+            menu.wait()
+            return other
+
+        def choose(_: object) -> MenuResult:
+            menu.wait()
+            return pick(earlier if case == 'earlier fork' else full)
+
+        monkeypatch.setattr(SessionBrowser, 'run', browse)
+        monkeypatch.setattr(
+            'pydantic_ai_pax.runtime.session_runtime.fork_conversation',
+            partial(fork_conversation, runners=replace(TERMINAL, run_list=choose)),
+        )
+        line = runtime._start_line(  # pyright: ignore[reportPrivateUsage]
+            f'echo held-output; until [ -e "{release}" ]; do sleep 0.01; done', foreground=False
+        )
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            try:
+                async with anyio.create_task_group() as group:
+                    group.start_soon(runtime._dispatch_input, '/resume' if case == 'resume' else '/fork')  # pyright: ignore[reportPrivateUsage]
+                    await menu.opened.wait()
+                    release.write_text('go')
+                    await line.done.wait()
+                    menu.picked.set()
+            finally:
+                menu.picked.set()
+
+        assert runtime.session.conversation_id != left
+        assert 'held-output' in await stored(runtime, left)
+        assert ('held-output' in await saved(runtime)) is (case == 'full fork')
+        assert 'Not saved' not in transcript(runtime, live)
 
 
 async def test_a_line_waits_for_a_dialog_holding_the_screen(tmp_path: Path) -> None:

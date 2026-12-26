@@ -19,7 +19,7 @@ CI already fails `tests/cost_guards.py` violations, orphan or partly played cass
 
 ### `high`: a supply-chain item
 
-- A package index other than `https://pypi.org/simple`, or an artifact URL outside `files.pythonhosted.org`.
+- A package index other than `https://pypi.org/simple`, or an artifact URL outside `files.pythonhosted.org`. One exception: in the root `pyproject.toml` and `uv.lock`, `torch` for Linux may come from the `explicit` index `https://download.pytorch.org/whl/cpu`, through a `torch` entry in `[tool.uv.sources]` with the marker `sys_platform == 'linux'`, with artifact URLs on `download-r2.pytorch.org` that each carry a `sha256` hash. Any other package from that index or host is still a finding.
 - A new `git`, `url` or `path` source, unless it pins a full commit SHA of a Pydantic repository.
 - The global `exclude-newer` removed or raised, an `exclude-newer-package` entry set to `false` for a package Pydantic does not publish, or a new cutoff with no reason comment.
 - In an npm lockfile, a `resolved` URL outside `registry.npmjs.org`, a missing `integrity`, or a `git+`, `file:` or tarball specifier.

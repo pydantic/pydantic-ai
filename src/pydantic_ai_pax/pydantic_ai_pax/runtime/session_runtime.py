@@ -97,6 +97,7 @@ from pydantic_ai_pax.models.context_window import saved_context_window
 from pydantic_ai_pax.models.profiles import base_model, provider_of
 from pydantic_ai_pax.models.resolver import ModelResolver
 from pydantic_ai_pax.plugins import (
+    BackgroundWork,
     CommandEnd,
     ConversationChanged,
     ConversationDeleted,
@@ -127,7 +128,7 @@ from pydantic_ai_pax.runtime.forks import Forks
 from pydantic_ai_pax.runtime.git_actions import git_commands
 from pydantic_ai_pax.runtime.imported_sessions import IMPORT_SOURCES
 from pydantic_ai_pax.runtime.live_runtimes import Served
-from pydantic_ai_pax.runtime.peer_input import NO_MESSAGES, peer_message
+from pydantic_ai_pax.runtime.peer_input import NO_MESSAGES
 from pydantic_ai_pax.runtime.permissions import (
     has_approval_handler,
     is_capability,
@@ -229,6 +230,7 @@ from pydantic_ai_pax.ui.rendering.tool_output import (
 )
 from pydantic_ai_pax.ui.rendering.usage_report import session_usage
 from pydantic_ai_pax.ui.rendering.welcome import print_welcome
+from pydantic_ai_pax.ui.terminal_osc import osc_title, terminal_writable
 
 DepsT = TypeVar('DepsT')
 OutputT = TypeVar('OutputT')
@@ -616,6 +618,7 @@ def create_shell(
         default_model=partial(_default_model, store=store, models=models, fallback=agent.model),
         default_model_name=partial(_default_model_name, store=store, fallback=agent.model),
         resolve_model=models.resolve,
+        expand_model=models.expand,
         model_settings=context.model_settings,
         composer=ask_in_composer,
         append_to_draft=lambda text: shell.append_to_draft(text),
@@ -1021,6 +1024,16 @@ def _register_session_commands(commands: Commands, shell: 'SessionRuntime[DepsT,
             args_during_turn=True,
         )
     )
+    rename = Command(
+        name='rename',
+        description='Rename this session: /rename TITLE; no title shows the current one',
+        handler=shell.rename_command,
+        raw=True,
+        during_turn=True,
+        args_during_turn=True,
+    )
+    commands.register(rename)
+    commands.register(replace(rename, name='name', description='Alias of /rename'))
     commands.register(
         Command(name='reload', description='Reload Pax code without restarting', handler=shell.request_reload)
     )
@@ -1136,6 +1149,11 @@ _DROPPED_SHOWN = 20
 
 _FAILED_TURNS_BEFORE_HOLDING_WAKES = 3
 """Turns failing in a row after which wake-ups wait for a prompt; a `UserError` holds them after one."""
+
+_STOPPING = 'Stopping background work...'
+
+_WORK_NAME_CHARS = 40
+"""How much of a command or timer prompt tells one piece of background work from another."""
 
 _WAKES_HELD = (
     'Automatic wake-ups are paused after this error, so it does not repeat. '
@@ -1270,7 +1288,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     _run_began: bool = field(default=False, init=False, repr=False)
     """Whether the running turn's run has started, so a session no longer running means it is over."""
     _closing: bool = field(default=False, init=False, repr=False)
-    _selections: set[asyncio.Task[None]] = field(default_factory=set[asyncio.Task[None]], init=False, repr=False)
+    _input_tasks: set[asyncio.Task[None]] = field(default_factory=set[asyncio.Task[None]], init=False, repr=False)
     _identity_pending: bool = field(default=False, init=False)
     _question_status: QuestionStatus[DepsT] = field(init=False, repr=False)
     _footer_activity: FooterActivity[DepsT] = field(init=False, repr=False)
@@ -1291,6 +1309,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
 
     A wake-up a failed run leaves, like a timer's it did not deliver, wakes the session again straight away.
     """
+    _stop_offer: set[tuple[str, str]] = field(default_factory=set[tuple[str, str]], init=False, repr=False)
+    """The kind and ID of the work the last Ctrl+X named, which a second one stops."""
     _interrupted_conversation: str | None = field(default=None, init=False, repr=False)
     """The conversation whose automated wake-ups wait for the user after its turn was interrupted."""
     _held_wake: str | None = field(default=None, init=False, repr=False)
@@ -1475,7 +1495,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         self._closing = True
         dropped = [
             *((text, ' (steering)') for text in self.session.unread_steering),
-            *((str(part.content), f' (from {one_line(part.sender)})') for part, _ in self.session.peer_input.pending),
+            *((peer.text, f' (from {one_line(peer.sender.handle)})') for peer in self.session.peer_input.pending),
             *((entry.text, '') for entry in self._queued_prompts()),
         ]
         out, where = self._dropped_console()
@@ -1494,7 +1514,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             try:
                 try:
                     try:
-                        await cancel_and_drain(*self._selections)
+                        await cancel_and_drain(*self._input_tasks)
                         await self._close_tools()
                         await self.session.save_unsaved_turn()
                     finally:
@@ -1615,10 +1635,11 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             spawn=self.fork_session,
             fire=self.loader.fire,
             models=self.context.store.models,
-            branch=lambda: fork_conversation(self.session),
+            branch=lambda: fork_conversation(self.session, before_fork=self._save_shell_parts),
             model_word=self._fork_model,
         )
         self.sessions.quiet = self.forks.quiet
+        self.sessions.before_switch = self._save_shell_parts
         self.session.on_unread_steering = self._report_unread_steering
         self.session.on_setup_error = self.capability_failed
         self.session.on_usage_changed = self.refresh_cost
@@ -1698,6 +1719,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             *permissions,
             self._question_status,
             self._footer_activity,
+            self.loader.prompt_plugins(),
             NON_STRICT_SCHEMAS,
         )
         if self.session.delegations is not None:
@@ -1939,7 +1961,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         interruption = self.interrupts.interruption(self) if self.turning else None
         running = self.turning and not self._run_over and interruption is None
         held = self._wakes_held_by_interrupt or bool(interruption)
-        self.session.peer_input.put(peer_message(text, sender=sender, recipient=self.live_session.id), steer=steer)
+        self.session.peer_input.put(text, sender=sender, recipient=self.live_session.id, steer=steer)
         if not running:
             self._peer_wake_requested = True
             self.wake()
@@ -1985,6 +2007,25 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             return False
         copy_text(text, output=output)
         return True
+
+    async def rename_command(self, args: list[str]) -> str:
+        """`/rename TITLE` retitles this session, saying so if its terminal tab won't show it; bare, it shows the title."""
+        if not args:
+            title = self.session.title
+            shown = 'This session has no title yet.' if title is None else f'Session title: {title}'
+            return f'{shown}\nUsage: /rename TITLE'
+        await self.sessions.rename(self.session.conversation_id, args[0])
+        return f'Renamed this session to: {self.session.title}{self._tab_title_note()}'
+
+    def _tab_title_note(self) -> str:
+        """How to have Pax title the terminal's tab, when one shows this session under another title."""
+        if self.terminal is None or not terminal_writable(self.console):
+            return ''
+        if self.terminal.title_state.last == osc_title(self.session.title or ''):
+            return ''
+        if self.loader.loaded('terminal_status') is None:
+            return "\nPax isn't setting the tab title: turn that on with /plugins enable terminal_status."
+        return "\nPax isn't setting the tab title here: set Tab title to on in /plugins configure terminal_status."
 
     def request_reload(self, args: list[str]) -> str:
         if args:
@@ -2283,8 +2324,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         if events:
             # One task per selection, so a drag over several answers reaches the plugin in transcript order.
             task = asyncio.create_task(self._fire_in_order(events))
-            self._selections.add(task)
-            task.add_done_callback(self._selections.discard)
+            self._input_tasks.add(task)
+            task.add_done_callback(self._input_tasks.discard)
 
     async def _fire_in_order(self, events: Sequence[TranscriptSelection]) -> None:
         async with self.loader.hold():
@@ -2352,6 +2393,69 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     def promote_background(self) -> str:
         """Ctrl+B: move a foreground `!` line to the background, else the turn's tasks or tool calls."""
         return self.bang_lines.promote() or self.tasks.promote()
+
+    def _background_work(self) -> list[BackgroundWork]:
+        """The conversation's background tasks, tool calls, shell jobs and timers; not `!` lines, which no turn started."""
+        return [
+            *self.tasks.background_work(),
+            *(
+                BackgroundWork(
+                    id=job.job_id,
+                    kind='shell job',
+                    name=job.command,
+                    stop=partial(self.shell_jobs.stop, job.job_id),
+                )
+                for job in self.shell_jobs.running(self.session.summary.id)
+            ),
+            *self.loader.background_work(),
+        ]
+
+    def offer_stop(self) -> str:
+        """Ctrl+X after Esc: name the background work that a second Ctrl+X stops, or count it where the names don't fit."""
+        work = self._background_work() if self._wakes_held_by_interrupt else []
+        self._stop_offer = {(item.kind, item.id) for item in work}
+        if not work:
+            return ''
+        named, counted = (f'{self._stop_key()} again stops {_name_work(work, names=names)}.' for names in (True, False))
+        return named if len(named) <= self.console.width else counted
+
+    def stop_offered(self) -> str:
+        """Stop the work the first Ctrl+X named that still runs, and nothing started since."""
+        offered, self._stop_offer = self._stop_offer, set[tuple[str, str]]()
+        work = [item for item in self._background_work() if (item.kind, item.id) in offered]
+        if not work:
+            return ''
+        task = asyncio.create_task(self._stop_work(work))
+        self._input_tasks.add(task)
+        task.add_done_callback(self._input_tasks.discard)
+        return _STOPPING
+
+    async def _stop_work(self, work: Sequence[BackgroundWork]) -> None:
+        failed: dict[tuple[str, str], str] = {}
+
+        async def stop(item: BackgroundWork) -> None:
+            try:
+                await item.stop()
+            except Exception as exc:  # noqa: BLE001 -- one that fails to stop must not keep the others running.
+                reason = one_line(error_message(exc))
+                failed[item.kind, item.id] = f'Could not stop {item.kind} {one_line(item.name)}: {reason}'
+
+        async with create_task_group() as stops:
+            for item in work:
+                stops.start_soon(stop, item)
+        if stopped := [item for item in work if (item.kind, item.id) not in failed]:
+            _report_muted(f'Stopped {_name_work(stopped)}.', self.console)
+        for message in failed.values():
+            self.console.print(message, style=theme.color(theme.WARNING), markup=False)
+        if self.editor is not None and self.editor.notice == _STOPPING:
+            self.editor.notice = ''
+            self.editor.paint()
+        if self._wakes_held_by_interrupt:
+            self._show_held_wakes()
+
+    def _stop_key(self) -> str:
+        assert self.editor is not None
+        return self.editor.control_hints().hint('task-stop').label
 
     def plugins_busy(self, text: str) -> bool:
         """Keep plugin-owned transports alive until all children using them settle."""
@@ -2523,15 +2627,9 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     def _hold_wakes_after_interrupt(self) -> None:
         self._interrupted_conversation = self.session.summary.id
         self._held_notice = ''
-        cid = self.session.summary.id
-        running: list[str] = []
-        bg_tasks = sum(1 for r in self.tasks.records() if r.background and r.status == 'running')
-        if bg_tasks:
-            running.append('1 background task (/tasks)' if bg_tasks == 1 else f'{bg_tasks} background tasks (/tasks)')
-        if self.shell_jobs.busy(cid):
-            running.append('background shell jobs')
-        if running:
-            _report_muted(f'Still running in background: {", ".join(running)}.', self.console)
+        if running := self._background_work():
+            hint = f' {self._stop_key()} stops all of it.' if self.editor is not None else ''
+            _report_muted(f'Still running in background: {_name_work(running)}.{hint}', self.console)
         self._show_held_wakes()
 
     async def _automated_turn(self) -> SessionEndReason | None:
@@ -2667,7 +2765,10 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             await line.done.wait()
 
     async def _save_shell_parts(self) -> None:
-        """Save finished `!` lines' parts for the next prompt; only the read loop does, between runs."""
+        """Save finished `!` lines' parts for the next prompt, between runs.
+
+        The read loop does, and so do the `/resume` browser and `/fork` before they switch, as a line can end while they are open.
+        """
         if not self._shell_parts or self.session.running:
             return
         finished, self._shell_parts = self._shell_parts, []
@@ -3371,6 +3472,20 @@ def _agent_sets_reasoning(agent: AbstractAgent[DepsT, OutputT]) -> bool:
     own = agent.model_settings
     return callable(own) or bool(
         own and own.keys() & {'thinking', 'openai_reasoning_effort', 'openai_reasoning_deadline'}
+    )
+
+
+def _name_work(work: Sequence[BackgroundWork], *, names: bool = True) -> str:
+    """`2 background tasks (Explore 1a2b3c4d, worker 5e6f7a8b), 1 timer (check CI)`, or only the counts."""
+    kinds: dict[tuple[str, str], list[str]] = {}
+    for item in work:
+        name = one_line(item.name)
+        kinds.setdefault((item.kind, item.plural or f'{item.kind}s'), []).append(
+            name if len(name) <= _WORK_NAME_CHARS else f'{name[: _WORK_NAME_CHARS - 3]}...'
+        )
+    return ', '.join(
+        f'{len(found)} {kind if len(found) == 1 else plural}' + (f' ({", ".join(found)})' if names else '')
+        for (kind, plural), found in kinds.items()
     )
 
 

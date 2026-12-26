@@ -478,7 +478,7 @@ async def prepared_toolset(
             assert isinstance(active, CodeModeToolset)
             yield run_capability, active, ctx, run_code
     finally:
-        await registry._aclose(raise_callback_errors=False)  # pyright: ignore[reportPrivateUsage]
+        await registry._aclose(run_error=None)  # pyright: ignore[reportPrivateUsage]
 
 
 @dataclass
