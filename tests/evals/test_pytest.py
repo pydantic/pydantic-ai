@@ -274,20 +274,56 @@ def test_eval_mark_rejects_static_and_class_methods_that_are_not_direct_tasks(
     assert "`pytest.mark.eval` test 'test_uppercase' must take the case inputs" in _output(result)
 
 
+@pytest.mark.parametrize(
+    ('wrapper', 'receiver'),
+    [pytest.param('staticmethod', '', id='static'), pytest.param('classmethod', 'cls, ', id='class')],
+)
+def test_eval_mark_rejects_parametrized_static_and_class_method_direct_tasks(
+    pytester: pytest.Pytester, wrapper: str, receiver: str
+) -> None:
+    pytester.makepyfile(
+        _with_dataset(
+            f"""
+            class TestUppercase:
+                @{wrapper}
+                @pytest.mark.eval(dataset)
+                @pytest.mark.parametrize('suffix', ['!'])
+                def test_uppercase({receiver}text: str, suffix: str) -> str:
+                    return text.upper() + suffix
+            """
+        )
+    )
+
+    result = _run(pytester)
+
+    assert result.ret != 0
+    assert (
+        '`pytest.mark.eval` can only be combined with `pytest.mark.parametrize` when `task_factory=True`.'
+    ) in _output(result)
+
+
 def test_eval_mark_static_and_class_method_task_factories_and_unmarked_methods(pytester: pytest.Pytester) -> None:
+    """Methods with their own marker are evaluated; unmarked static and class methods of a marked class are not."""
     pytester.makepyfile(
         _with_dataset(
             """
+            @pytest.mark.eval(dataset)
             class TestUppercase:
                 @staticmethod
                 @pytest.mark.eval(dataset, task_factory=True)
                 def test_static_factory(tmp_path):
-                    return str.upper
+                    def static_factory_task(text: str) -> str:
+                        return text.upper()
+
+                    return static_factory_task
 
                 @classmethod
                 @pytest.mark.eval(dataset, task_factory=True)
                 def test_class_factory(cls, tmp_path):
-                    return str.upper
+                    def class_factory_task(text: str) -> str:
+                        return text.upper()
+
+                    return class_factory_task
 
                 @staticmethod
                 def test_static(tmp_path):
@@ -303,6 +339,10 @@ def test_eval_mark_static_and_class_method_task_factories_and_unmarked_methods(p
     result = _run(pytester)
 
     result.assert_outcomes(passed=4)
+    result.stdout.fnmatch_lines(
+        ['*Evaluation Summary: static_factory_task*', '*Evaluation Summary: class_factory_task*']
+    )
+    assert result.stdout.str().count('Evaluation Summary') == 2
 
 
 def test_eval_mark_direct_task_parameters_with_defaults(pytester: pytest.Pytester) -> None:
