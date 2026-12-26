@@ -251,11 +251,48 @@ class TestV2LifecycleAndStreaming:
         receipt = await adapter.prompt(session_id=sid, prompt=[_v2_text('hi')])
         await client.wait_for_idle()
 
-        assert isinstance(client.updates[0], v2_schema.RunningSessionStateUpdate)
-        chunk = client.updates[1]
-        assert isinstance(chunk, v2_schema.UserMessageChunk)
-        assert chunk.message_id == receipt.message_id
-        assert chunk.content == _v2_text('hi')
+        assert client.updates[:2] == [
+            v2_schema.RunningSessionStateUpdate(),
+            v2_schema.UserMessageChunk(message_id=receipt.message_id, content=_v2_text('hi')),
+        ]
+
+    async def test_live_user_message_echoes_each_block_under_one_receipt_id(self) -> None:
+        adapter = PydanticAIACPv2Agent(Agent(TestModel(custom_output_text='ok')))
+        client = V2WireClient()
+        sid = await _start_v2(adapter, client)
+        receipt = await adapter.prompt(session_id=sid, prompt=[_v2_text('one'), _v2_text('two')])
+        await client.wait_for_idle()
+
+        assert client.updates[1:3] == [
+            v2_schema.UserMessageChunk(message_id=receipt.message_id, content=_v2_text('one')),
+            v2_schema.UserMessageChunk(message_id=receipt.message_id, content=_v2_text('two')),
+        ]
+
+    async def test_large_prompt_is_echoed_in_updates_a_client_can_read(self) -> None:
+        adapter = PydanticAIACPv2Agent(Agent(TestModel(custom_output_text='ok')), session_store=InMemorySessionStore())
+        client = V2WireClient()
+        sid = await _start_v2(adapter, client)
+        text = _v2_text('é' * 20_000)
+        image = v2_schema.ImageContentBlock(data='A' * 100_000, mime_type='image/png')
+        receipt = await adapter.prompt(session_id=sid, prompt=[text, image])
+        await client.wait_for_idle()
+
+        echo = [u for u in client.updates if isinstance(u, (v2_schema.UserMessageChunk, v2_schema.UserMessageUpdate))]
+        assert {u.message_id for u in echo} == {receipt.message_id}
+        # The SDK escapes non-ASCII text on the wire, and asyncio's default line buffer is 64 KiB.
+        assert all(len(json.dumps(u.model_dump(mode='json', exclude_unset=True))) < 64 * 1024 for u in echo)
+        chunks = [u.content for u in echo if isinstance(u, v2_schema.UserMessageChunk)]
+        assert ''.join(c.text for c in chunks if isinstance(c, v2_schema.TextContentBlock)) == text.text
+        # The image can't be split, so its echo carries no `content`, which leaves the client's content as is.
+        assert echo[-1] == v2_schema.UserMessageUpdate(message_id=receipt.message_id)
+        assert 'content' not in echo[-1].model_fields_set
+
+        client.updates.clear()
+        await adapter.resume_session(session_id=sid, cwd='/ws', replay_from=v2_schema.ReplayFromStartVariant())
+
+        # Replay keeps the blocks as the client sent them.
+        replayed = [u.content for u in client.updates if isinstance(u, v2_schema.UserMessageChunk)]
+        assert replayed == [text, image]
 
     async def test_queued_prompt_live_user_message_uses_each_receipt_id(self) -> None:
         release = asyncio.Event()
@@ -273,7 +310,11 @@ class TestV2LifecycleAndStreaming:
         await client.wait_for_idle(count=2)
 
         # Each queued turn echoes its own prompt at turn start, not at receipt time.
-        chunks = [u for u in client.updates if isinstance(u, v2_schema.UserMessageChunk)]
+        relevant = [
+            u for u in client.updates if isinstance(u, (v2_schema.UserMessageChunk, v2_schema.IdleSessionStateUpdate))
+        ]
+        assert [type(u) for u in relevant] == [v2_schema.UserMessageChunk, v2_schema.IdleSessionStateUpdate] * 2
+        chunks = [u for u in relevant if isinstance(u, v2_schema.UserMessageChunk)]
         assert [chunk.message_id for chunk in chunks] == [first.message_id, second.message_id]
         assert [chunk.content for chunk in chunks] == [_v2_text('one'), _v2_text('two')]
 
@@ -281,9 +322,9 @@ class TestV2LifecycleAndStreaming:
         adapter = PydanticAIACPv2Agent(Agent(TestModel(custom_output_text='ok')), session_store=InMemorySessionStore())
         client = V2WireClient()
         sid = await _start_v2(adapter, client)
-        await adapter.prompt(session_id=sid, prompt=[_v2_text('one')])
+        first = await adapter.prompt(session_id=sid, prompt=[_v2_text('one')])
         await client.wait_for_idle()
-        await adapter.prompt(session_id=sid, prompt=[_v2_text('two')])
+        second = await adapter.prompt(session_id=sid, prompt=[_v2_text('two')])
         await client.wait_for_idle(count=2)
         client.updates.clear()
 
@@ -291,7 +332,10 @@ class TestV2LifecycleAndStreaming:
 
         # The live echo is recorded once, so replay holds exactly one chunk per prompt.
         chunks = [u for u in client.updates if isinstance(u, v2_schema.UserMessageChunk)]
-        assert [chunk.content for chunk in chunks] == [_v2_text('one'), _v2_text('two')]
+        assert [(chunk.message_id, chunk.content) for chunk in chunks] == [
+            (first.message_id, _v2_text('one')),
+            (second.message_id, _v2_text('two')),
+        ]
 
     async def test_structured_output_emits_json_text(self) -> None:
         class Answer(BaseModel):

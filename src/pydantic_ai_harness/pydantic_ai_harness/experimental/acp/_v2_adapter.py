@@ -81,7 +81,12 @@ from pydantic_ai_harness.experimental.acp._presentation import (
     absolutize,
     default_coding_presenter,
 )
-from pydantic_ai_harness.experimental.acp._serialize import bounded_jsonable, chunk_text, jsonable
+from pydantic_ai_harness.experimental.acp._serialize import (
+    MAX_TEXT_UPDATE_BYTES,
+    bounded_jsonable,
+    chunk_text,
+    jsonable,
+)
 from pydantic_ai_harness.experimental.acp._session import ACPSessionConfig
 from pydantic_ai_harness.experimental.acp._store import SessionStore, StoredSession
 from pydantic_ai_harness.experimental.acp._v2_content import (
@@ -753,8 +758,7 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
             running = v2_schema.RunningSessionStateUpdate()
             state.current_state = running
             await conn.session_update(session_id=state.session_id, update=running)
-            for block in prompt:
-                await self._send_update(turn, v2_schema.UserMessageChunk(message_id=user_message_id, content=block))
+            await self._echo_prompt(turn, user_message_id, prompt)
             while True:
                 with capture_run_messages() as captured:
                     async with self._agent.run_stream_events(
@@ -875,6 +879,26 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
             await self._emit_text(turn, delta.content_delta, thought=False)
         elif isinstance(delta, ThinkingPartDelta) and delta.content_delta:
             await self._emit_text(turn, delta.content_delta, thought=True)
+
+    async def _echo_prompt(self, turn: _V2TurnState, message_id: str, prompt: list[V2PromptContentBlock]) -> None:
+        """Record each prompt block for replay, and echo it live in updates that fit a client's read buffer."""
+        for block in prompt:
+            chunk = v2_schema.UserMessageChunk(message_id=message_id, content=block)
+            turn.updates.append(chunk)
+            wire_size = len(json.dumps(block.model_dump(mode='json', by_alias=True, exclude_none=True)))
+            if wire_size <= MAX_TEXT_UPDATE_BYTES:
+                await turn.conn.session_update(session_id=turn.session_id, update=chunk)
+            elif isinstance(block, v2_schema.TextContentBlock):
+                for text in chunk_text(block.text):
+                    part = v2_schema.UserMessageChunk(
+                        message_id=message_id, content=block.model_copy(update={'text': text})
+                    )
+                    await turn.conn.session_update(session_id=turn.session_id, update=part)
+            else:
+                # Other blocks can't be split. An update without `content` still reports the message id, and
+                # leaves the content the client holds unchanged.
+                update = v2_schema.UserMessageUpdate(message_id=message_id)
+                await turn.conn.session_update(session_id=turn.session_id, update=update)
 
     async def _send_update(self, turn: _V2TurnState, update: v2_schema.SessionUpdate) -> None:
         turn.updates.append(update)
