@@ -84,10 +84,6 @@ class StateStatement:
     template: StatePart | None = None
     """The part the capability returned for the key, if it returned one: its class and its source, which `authority` caps."""
 
-    @property
-    def state_key(self) -> StateKey:
-        return (self.template.kind, self.key) if self.template is not None else (_BASE_KIND, self.key)
-
 
 _registered_base_kind = StatePart._registered_kind  # pyright: ignore[reportPrivateUsage]
 assert _registered_base_kind is not None
@@ -439,12 +435,14 @@ def record_state(
     producers: Collection[str],
     *,
     owners: Collection[str] | None = None,
+    shared: Collection[str] = (),
 ) -> list[StatePart]:
     """Record on `targets` what the model needs to be told about its state keys, for the request being sent.
 
     `statements` are the keys the capabilities state this request and `producers` every capability that states state,
     or that defers loading and isn't loaded, by id, and `owners` the ids of every capability the agent has, loaded or
-    not, or `None` to take every capability a statement names as still there. Besides those, a `StatePart` enqueued
+    not, or `None` to take every capability a statement names as still there. `shared` are the ids Pydantic AI assigned
+    that several of the agent's capabilities have (`_may_supersede`). Besides those, a `StatePart` enqueued
     during the step and already in `targets` is a statement too, unless its capability states the key itself: the
     capability's value is current.
 
@@ -455,11 +453,14 @@ def record_state(
     withdraw it, and its tools and instructions are gone with it. A key whose latest statement in `persisted` isn't the
     one the window ends with, because a compaction left it out, is stated again: its value, or its withdrawal.
 
+    A statement that may not replace or withdraw the key's latest statement (`_may_supersede`) records nothing.
+
     Returns the statements recorded, which are every `StatePart` `targets` hold now.
     """
-    wanted = _wanted(statements, _take_enqueued(targets), stored=_statements_by_record(persisted))
+    enqueued = _take_enqueued(targets)
     visible = StateFold.of(messages, window=True)
     history = StateFold.of(persisted, window=False)
+    wanted = _wanted(statements, enqueued, history, stored=_statements_by_record(persisted), shared=shared)
     live = history.values.live()
     for key, last in history.parts.items():
         if key in wanted:
@@ -496,6 +497,47 @@ def placed(parts: Sequence[ModelRequestPart], statements: Sequence[ModelRequestP
     return [*parts[:prompt_at], *before, *parts[prompt_at:], *after]
 
 
+def _may_supersede(part: StatePart, latest: StatePart | None, *, shared: Collection[str] = ()) -> bool:
+    """Whether `part` may replace or withdraw `latest`, an earlier statement of its key, in history or this request.
+
+    Only a statement from the capability that made `latest`, or with at least its authority, as each is sent, may. A key
+    is its kind and name alone, so otherwise a capability lowered below `'operator'` that states an operator
+    capability's key could replace that capability's statement, or end it with `on_change='rewrite'` or a withdrawal.
+    A withdrawn key holds nothing to replace, so any statement may state it again. The capability is the one that made
+    each part (`_maker`). The id Pydantic AI assigns a capability without one, `:<class_name>`, is shared by every
+    instance of its class, so statements naming it are one capability's only when the run has one such instance (not
+    one of `shared`), so that a single capability without an `id` whose authority dropped between runs can still
+    update its own key. A run-local `<...>` key names one instance. A part no capability made, the application's own from a plain
+    tool, a `Hooks` callback or `AgentRun.enqueue`, may replace any statement: a capability's always names it. That
+    relies on every path a capability's part takes stamping its id (`_stamped` on enqueue, `stamp_capability_parts` on a
+    held hook's appends, `capability_statements` for `get_state()`); a new path that doesn't would make its parts the
+    application's.
+    """
+    if latest is None or latest.withdrawn or part.capability_id is None:
+        return True
+    maker = _maker(part)
+    if maker is not None and maker not in shared and maker == _maker(latest):
+        return True
+    authority = effective_authority(latest)
+    return _lower_authority(effective_authority(part), authority) == authority
+
+
+def _maker(part: StatePart) -> str | None:
+    """The capability that made `part`, or `None` when the part doesn't say so for certain.
+
+    That's its `capability_id`, as long as a source naming a capability names the same one. `ctx.enqueue` stamps the
+    enqueuing capability on a lowered part's source, and recording a `get_state()` value sets `capability_id`, so a
+    lowered capability that names another one in the field it sets itself names two capabilities, and is none.
+    """
+    capability_id = part.capability_id
+    if capability_id is None:
+        return None
+    source = part.source
+    if isinstance(source, CapabilitySource) and source.capability_id != capability_id:
+        return None
+    return capability_id
+
+
 def _owner_gone(capability_id: str | None, owners: Collection[str] | None) -> bool:
     """Whether the capability `capability_id` names isn't one of `owners`.
 
@@ -517,6 +559,7 @@ def record_enqueued_state(
     recorded: Collection[str],
     earlier: Collection[str] = (),
     delivered: Sequence[ModelRequest] = (),
+    shared: Collection[str] = (),
 ) -> list[ModelRequest]:
     """Record the `StatePart`s enqueued onto `targets` during the `before_model_request` hooks.
 
@@ -524,7 +567,8 @@ def record_enqueued_state(
     left them. Any other `StatePart` in `targets` was enqueued, by a tool through the queue the hooks drain or by a
     hook, and is judged against `messages`, the request the hooks left, alone: it's dropped when its capability states
     the key itself, or when the model is sent the same statement already. Nothing the hooks redacted or removed is
-    stated again, so a hook that does has the last word on what the model is sent.
+    stated again, so a hook that does has the last word on what the model is sent. A part that may not replace or
+    withdraw the key's latest statement (`_may_supersede`) is dropped too.
 
     Run before the instruction changes are recorded on `targets`: it takes the enqueued parts out of them, which would
     move the position those changes are recorded from. `earlier` are the `record_id`s of the statements on the
@@ -532,16 +576,21 @@ def record_enqueued_state(
     only the first request, and its statements were recorded on an earlier step. `delivered` are the requests the
     queue delivered as messages of their own during the hooks, as a hook that enqueues a message after a statement
     leaves the statement: the statements on those still in `messages`, other than `targets`, are taken out to be judged
-    with the targets' own. No other request is touched. Returns the requests this left empty, for the caller to remove.
+    with the targets' own. No other request is touched. `shared` is as for `record_state`. Returns the requests this
+    left empty, for the caller to remove.
     """
-    stated = {statement.state_key for statement in statements}
     moved, emptied = _take_delivered(messages, targets, delivered, keep=recorded)
-    taken = {state_key(part): part for part in [*moved, *_take_enqueued(targets, keep={*recorded, *earlier})]}
-    enqueued = [part for key, part in taken.items() if key not in stated]
+    candidates = [*moved, *_take_enqueued(targets, keep={*recorded, *earlier})]
+    if not candidates:
+        return emptied
+    history = StateFold.of(messages, window=False)
+    # Only a statement that could be recorded takes its key: one dropped against history leaves the enqueued parts.
+    stated = _picked([_statement_part(statement) for statement in statements], history, shared=shared).keys()
+    enqueued = [part for key, part in _picked(candidates, history, shared=shared).items() if key not in stated]
     if not enqueued:
         return emptied
     visible = StateFold.of(messages, window=True)
-    live = StateFold.of(messages, window=False).values.live()
+    live = history.values.live()
     changes: list[ModelRequestPart] = [
         _statement(visible.values.statements.get(key), visible, part)
         for part in enqueued
@@ -750,16 +799,44 @@ def record_state_after_compaction(
 
 
 def _wanted(
-    statements: Sequence[StateStatement], enqueued: Sequence[StatePart], *, stored: Collection[str] = ()
+    statements: Sequence[StateStatement],
+    enqueued: Sequence[StatePart],
+    history: StateFold,
+    *,
+    stored: Collection[str] = (),
+    shared: Collection[str] = (),
 ) -> dict[StateKey, StatePart]:
     """What each key is to say this request: its capability's statement, or the part enqueued for it otherwise.
 
-    `stored` are the `record_id`s of the statements in history: see `_statement_part`.
+    `statements` are in composition order, several capabilities' of one key included. Of those, the later one's is
+    taken when it may replace the earlier one (`_may_supersede`), compared as the parts recorded. A statement that
+    can't replace the key's latest statement in `history` is left out first, so an earlier capability's own update
+    isn't lost to one that would be dropped. `enqueued` were judged against history already (`_take_enqueued`).
+    `stored` are the `record_id`s of the statements in history: see `_statement_part`. `shared` is as for
+    `record_state`.
     """
-    wanted = {statement.state_key: _statement_part(statement, stored=stored) for statement in statements}
-    for part in enqueued:
-        wanted.setdefault(state_key(part), part)
+    wanted = _picked([_statement_part(statement, stored=stored) for statement in statements], history, shared=shared)
+    for key, part in _picked(enqueued, history, shared=shared).items():
+        wanted.setdefault(key, part)
     return wanted
+
+
+def _picked(
+    parts: Sequence[StatePart], history: StateFold, *, shared: Collection[str] = ()
+) -> dict[StateKey, StatePart]:
+    """Per key, the last of `parts` that may replace the one picked before it and the key's latest statement in `history`.
+
+    A part that can't replace the latest statement in history (`_may_supersede`) is left out first, so an earlier
+    part's update, such as a capability's own, isn't lost to one that would be dropped.
+    """
+    picked: dict[StateKey, StatePart] = {}
+    for part in parts:
+        key = state_key(part)
+        if _may_supersede(part, picked.get(key), shared=shared) and _may_supersede(
+            part, history.parts.get(key), shared=shared
+        ):
+            picked[key] = part
+    return picked
 
 
 def _statement_part(statement: StateStatement, *, stored: Collection[str] = ()) -> StatePart:
@@ -838,23 +915,25 @@ def _fresh(part: StatePart, *, content: str | StructuredContent | None) -> State
 def _take_enqueued(targets: Sequence[ModelRequest], *, keep: Collection[str] = ()) -> list[StatePart]:
     """Take the `StatePart`s out of `targets`, which they were enqueued onto, to be recorded again as they're judged.
 
-    Those whose `record_id` is in `keep` were recorded already, and stay. Per key, the last part the first target holds
-    is taken, and the other targets' parts of that key with it: the first target is the request being sent, which may be
-    a hook's redacted copy of the next. A key only another target holds is one a hook left out of the request, so its
-    parts stay there, kept in history and not sent.
+    Those whose `record_id` is in `keep` were recorded already, and stay. Every part the first target holds is taken, in
+    order, for the caller to pick one per key (`_picked`), and the other targets' parts of those keys with them: the
+    first target is the request being sent, which may be a hook's redacted copy of the next. A key only another target
+    holds is one a hook left out of the request, so its parts stay there, kept in history and not sent.
     """
-    taken: dict[StateKey, StatePart] = {}
+    taken: list[StatePart] = []
+    held: set[StateKey] = set()
     for index, target in enumerate(targets):
         kept: list[ModelRequestPart] = []
         for part in target.parts:
             if not isinstance(part, StatePart) or part.record_id in keep:
                 kept.append(part)
             elif index == 0:
-                taken[state_key(part)] = part
-            elif state_key(part) not in taken:
+                held.add(state_key(part))
+                taken.append(part)
+            elif state_key(part) not in held:
                 kept.append(part)
         target.parts = kept
-    return list(taken.values())
+    return taken
 
 
 def has_state_parts(messages: Sequence[ModelMessage]) -> bool:
