@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import io
 import random
-import wave
 from collections.abc import Awaitable, Callable, MutableMapping, Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Literal, assert_never, overload
@@ -12,6 +10,7 @@ from typing import TYPE_CHECKING, Literal, assert_never, overload
 import anyio
 
 from .. import _model_errors
+from .._audio_utils import pcm_from_wav as pcm_from_wav, pcm_to_wav as pcm_to_wav
 from .._capability_parts import render_capability_parts_for_live_channel
 from .._framing import SYSTEM_TAG, frame
 from .._instrumentation import get_instructions
@@ -433,36 +432,6 @@ def seed_pcm_audio(*, audio: BinaryContent, provider_name: str, sample_rate: int
     )
 
 
-def pcm_from_wav(data: bytes, *, sample_rate: int, error_prefix: str) -> bytes:
-    """Extract mono PCM16 bytes from WAV data recorded at `sample_rate`.
-
-    `error_prefix` opens each error and says what the caller was doing with the audio.
-    """
-    try:
-        with wave.open(io.BytesIO(data), 'rb') as wav:
-            source_rate = wav.getframerate()
-            channels = wav.getnchannels()
-            sample_width = wav.getsampwidth()
-            compression = wav.getcomptype()
-            if source_rate != sample_rate:
-                raise UserError(
-                    f'{error_prefix}: it was recorded at {source_rate} Hz, but the session expects {sample_rate} Hz. '
-                    'Resample it first.'
-                )
-            if channels != 1 or sample_width != 2 or compression != 'NONE':
-                raise UserError(
-                    f'{error_prefix}: expected mono 16-bit PCM WAV, '
-                    f'got {channels} channel(s), {sample_width * 8}-bit samples, compression {compression!r}.'
-                )
-            frame_count = wav.getnframes()
-            pcm = wav.readframes(frame_count)
-            if len(pcm) != frame_count * channels * sample_width:
-                raise wave.Error('truncated audio data')
-    except (EOFError, wave.Error) as e:
-        raise UserError(f'{error_prefix}: it is not valid WAV audio.') from e
-    return pcm
-
-
 def require_pcm_audio(audio: BinaryAudio, *, provider_name: str) -> None:
     """Require the raw PCM media type accepted by realtime wire protocols."""
     if audio.media_type != 'audio/pcm':
@@ -470,17 +439,6 @@ def require_pcm_audio(audio: BinaryAudio, *, provider_name: str) -> None:
             f'{provider_name} realtime connections require raw PCM audio (`media_type="audio/pcm"`), '
             f'not {audio.media_type!r}. Send WAV audio through `RealtimeSession.send_audio()` so it can be unwrapped.'
         )
-
-
-def pcm_to_wav(data: bytes, sample_rate: int) -> bytes:
-    """Wrap mono 16-bit PCM bytes in a WAV container at `sample_rate`."""
-    buffer = io.BytesIO()
-    with wave.open(buffer, 'wb') as wav:
-        wav.setnchannels(1)
-        wav.setsampwidth(2)
-        wav.setframerate(sample_rate)
-        wav.writeframes(data)
-    return buffer.getvalue()
 
 
 def accumulate_transcript(accumulated: str, text: str) -> tuple[str, str]:

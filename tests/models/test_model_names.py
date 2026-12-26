@@ -23,6 +23,7 @@ from ..conftest import try_import
 with try_import() as imports_successful:
     from anthropic.types import ModelParam
     from openai.types import AllModels, AudioModel, EmbeddingModel, ImageModel
+    from openai.types.audio import SpeechModel as OpenAISdkSpeechModel
     from xai_sdk.types import ImageGenerationModel
     from xai_sdk.types.model import ChatModel
 
@@ -52,6 +53,7 @@ with try_import() as imports_successful:
     from pydantic_ai.providers.deepseek import DeepSeekModelName
     from pydantic_ai.providers.meta import MetaModelName
     from pydantic_ai.providers.moonshotai import MoonshotAIModelName
+    from pydantic_ai.speech.openai import LatestOpenAISpeechModelNames
     from pydantic_ai.transcription.openai import LatestOpenAITranscriptionModelNames
 
 if not imports_successful():  # pragma: lax no cover
@@ -59,7 +61,8 @@ if not imports_successful():  # pragma: lax no cover
     # Define placeholders so the module can be loaded for test collection
     ModelParam = AllModels = AudioModel = EmbeddingModel = ImageModel = ImageGenerationModel = ChatModel = None
     LatestOpenAIEmbeddingModelNames = LatestOpenAIImageModelNames = LatestXaiImageGenerationModelNames = None
-    LatestOpenAITranscriptionModelNames = None
+    LatestOpenAISpeechModelNames = LatestOpenAITranscriptionModelNames = None
+    OpenAISdkSpeechModel = None
     AnthropicModelName = BedrockModelName = BedrockMantleModelName = CerebrasModelName = CohereModelName = None
     GoogleModelName = GroqModelName = HuggingFaceModelName = MistralModelName = OpenAIModelName = None
     OpenAIDecisionsModelName = GoogleDecisionsModelName = None
@@ -240,6 +243,7 @@ SDK_MODEL_LITERALS = [
     SdkModelLiteral('openai-image', 'openai', ImageModel, LatestOpenAIImageModelNames),
     SdkModelLiteral('openai-embedding', 'openai', EmbeddingModel, LatestOpenAIEmbeddingModelNames),
     SdkModelLiteral('openai-transcription', 'openai', AudioModel, LatestOpenAITranscriptionModelNames),
+    SdkModelLiteral('openai-speech', 'openai', OpenAISdkSpeechModel, LatestOpenAISpeechModelNames),
     SdkModelLiteral(
         'anthropic',
         'anthropic',
@@ -407,6 +411,14 @@ SDK_MODEL_IDS: dict[str, list[str]] = {
             'gpt-4o-transcribe-diarize',
             'gpt-transcribe',
             'whisper-1',
+        ]
+    ),
+    'openai-speech': snapshot(
+        [
+            'gpt-4o-mini-tts',
+            'gpt-4o-mini-tts-2025-12-15',
+            'tts-1',
+            'tts-1-hd',
         ]
     ),
     'anthropic': snapshot(

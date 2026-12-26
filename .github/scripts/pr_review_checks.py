@@ -119,7 +119,7 @@ SPECIALIST_CHECKS: tuple[SpecialistCheck, ...] = (
         scope='instrumentation, spans, logs and the content controls on them, and the version check',
         paths=re.compile(
             r'pydantic_ai_slim/pydantic_ai/(_instrumentation|_otel_messages|_telemetry|_version_check|capabilities/instrumentation'
-            r'|models/instrumented|embeddings/instrumented|images/instrumented|transcription/instrumented'
+            r'|models/instrumented|embeddings/instrumented|images/instrumented|transcription/instrumented|speech/instrumented'
             r'|realtime/_instrumentation)\.py'
             r'|src/pydantic_ai_harness/pydantic_ai_harness/logfire/.*'
             r'|src/pydantic_ai_harness/pydantic_ai_harness/conversation_search/_logfire\.py'

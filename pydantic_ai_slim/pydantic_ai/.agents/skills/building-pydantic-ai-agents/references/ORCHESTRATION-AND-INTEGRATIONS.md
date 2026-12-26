@@ -307,6 +307,20 @@ Use `await transcriber.transcribe(...)` from async code. Built-in providers: `op
 
 Shared `TranscriptionSettings` carries `languages` (ISO-639-1 or BCP-47; pass whenever known because detection can guess wrong on short clips), `timestamps` (`True`, `False`, `'word'`, or `'segment'`), `diarize`, `keyterms`, `timeout`, `extra_headers`, `extra_body`, and `extra_query`; provider-specific options live on `<Provider>TranscriptionSettings` (e.g. `OpenAITranscriptionSettings`, `DeepgramTranscriptionSettings`, `ElevenLabsTranscriptionSettings`, `GroqTranscriptionSettings`, `CohereTranscriptionSettings`, `FishAudioTranscriptionSettings`). Override per-model capability flags (such as multi-language support on a custom Azure deployment) via `profile=` (`TranscriptionModelProfile`). `TranscriptionResult` holds `text`, detected `language`, `timestamps` (`SpeechTimestamp`, including optional `speaker_id`), `usage` (tokens or `audio_seconds`), `provider_details`, and `cost()`, plus `to_speech_part()` to turn it into a `SpeechPart`. Use `TestTranscriptionModel` with `transcriber.override(model=...)` in tests.
 
+## Synthesize Speech
+
+Use `SpeechGenerator(...)` for text-to-speech: text in and audio out, with both batch (`generate()` / `generate_sync()`) and streaming (`generate_stream()` / `generate_stream_sync()`).
+
+```python
+from pydantic_ai import SpeechGenerator
+
+generator = SpeechGenerator('openai:gpt-4o-mini-tts')
+result = generator.generate_sync('Hello world!', settings={'voice': 'alloy', 'output_format': 'wav'})
+part = result.to_speech_part()
+```
+
+Built-in providers: `openai:`, `elevenlabs:`, `google:`, and `fishaudio:`. Use `TestSpeechModel` with `generator.override(model=...)` in tests.
+
 ## Use LangChain Tools
 
 Third-party integrations to reach for:

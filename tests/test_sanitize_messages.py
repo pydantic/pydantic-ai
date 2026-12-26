@@ -2266,6 +2266,7 @@ POLICY: dict[type, Fields | Dropped] = {
             'cache_audio_read_tokens': _CONVERSATION,
             'output_audio_tokens': _CONVERSATION,
             'audio_seconds': _CONVERSATION,
+            'input_characters': _CONVERSATION,
             'details': _CONVERSATION,
             'cost': _CONVERSATION,
         }
@@ -2314,6 +2315,7 @@ _USAGE = RequestUsage(
     cache_audio_read_tokens=1,
     output_audio_tokens=1,
     audio_seconds=1.5,
+    input_characters=5,
     details={'extra': 1},
     cost=Decimal('0.01'),
 )

@@ -2,11 +2,12 @@ from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Any, ClassVar, Literal, TypeVar, get_args
+from typing import Any, ClassVar, Literal, get_args
 
 from typing_extensions import TypeAliasType
 
 from pydantic_ai import _utils
+from pydantic_ai._utils import require_provider
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import SpeechTimestamp
 from pydantic_ai.models import OpenAIChatCompatibleProvider, OpenAIResponsesCompatibleProvider
@@ -80,15 +81,6 @@ KnownTranscriptionModelName = TypeAliasType(
 OpenAITranscriptionCompatibleProvider = OpenAIChatCompatibleProvider | OpenAIResponsesCompatibleProvider
 
 
-_ProviderT = TypeVar('_ProviderT', bound=Provider[Any])
-
-
-def _require_provider(resolved: Provider[Any], expected: type[_ProviderT], model_cls: str, prefix: str) -> _ProviderT:
-    if not isinstance(resolved, expected):
-        raise UserError(f'`{model_cls}` requires a `{expected.__name__}` or `provider={prefix!r}`.')
-    return resolved
-
-
 def infer_transcription_model(
     model: TranscriptionModel | KnownTranscriptionModelName | str,
     *,
@@ -119,7 +111,7 @@ def infer_transcription_model(
         from ..providers.elevenlabs import ElevenLabsProvider
         from .elevenlabs import ElevenLabsTranscriptionModel
 
-        provider = _require_provider(
+        provider = require_provider(
             provider_factory(provider_name), ElevenLabsProvider, 'ElevenLabsTranscriptionModel', 'elevenlabs'
         )
         return ElevenLabsTranscriptionModel(model_name, provider=provider)
@@ -127,7 +119,7 @@ def infer_transcription_model(
         from ..providers.deepgram import DeepgramProvider
         from .deepgram import DeepgramTranscriptionModel
 
-        provider = _require_provider(
+        provider = require_provider(
             provider_factory(provider_name), DeepgramProvider, 'DeepgramTranscriptionModel', 'deepgram'
         )
         return DeepgramTranscriptionModel(model_name, provider=provider)
@@ -135,7 +127,7 @@ def infer_transcription_model(
         from ..providers.cohere import CohereProvider
         from .cohere import CohereTranscriptionModel
 
-        provider = _require_provider(
+        provider = require_provider(
             provider_factory(provider_name), CohereProvider, 'CohereTranscriptionModel', 'cohere'
         )
         return CohereTranscriptionModel(model_name, provider=provider)
@@ -143,7 +135,7 @@ def infer_transcription_model(
         from ..providers.fishaudio import FishAudioProvider
         from .fishaudio import FishAudioTranscriptionModel
 
-        provider = _require_provider(
+        provider = require_provider(
             provider_factory(provider_name), FishAudioProvider, 'FishAudioTranscriptionModel', 'fishaudio'
         )
         return FishAudioTranscriptionModel(model_name, provider=provider)
