@@ -268,7 +268,8 @@ async def from_key_reader(callback: Callable[[], None]) -> None:
     def read() -> None:
         try:
             callback()
-        except BaseException as exc:
+        # Only a regression gets here: caught, it fails the test at once instead of after its readiness timeout.
+        except BaseException as exc:  # pragma: no cover
             failed.append(exc)
         ran.set()
 
