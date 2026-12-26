@@ -21,6 +21,7 @@ import httpx
 import httpx2
 import pytest
 from opentelemetry.trace import StatusCode
+from packaging.version import Version
 from pytest_mock import MockerFixture
 
 from pydantic_ai._utils import BaseExceptionGroup
@@ -2017,8 +2018,8 @@ def test_google_embedding_usage_presence(provider: str, token_count: int | None)
             ['a', 'b'],
             id='several-texts',
             marks=pytest.mark.skipif(
-                google_imports_successful() and int(google_genai_version.split('.', 1)[0]) < 3,
-                reason='google-genai 2.x refuses several texts for `gemini-embedding-2` on Google Cloud',
+                google_imports_successful() and Version(google_genai_version) < Version('3.4'),
+                reason='google-genai before 3.4 refuses several texts for `gemini-embedding-2` on Google Cloud',
             ),
         ),
     ],
