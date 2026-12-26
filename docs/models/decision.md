@@ -341,7 +341,7 @@ Each field type is asked as one kind of question, and comes back as one kind of 
 | [`Choices(...)`][pydantic_ai.output.Choices] | pick one | the chosen option, or what it stands for | for options [known only at run time](#options-known-only-at-run-time), each with its meaning |
 | any pick-one in a union with `None` | pick one, or "None of these." | the option, or the field's default, or `None` | not for a rubric |
 | `float` with `ge=0` and an inclusive upper bound (`le=`) | the probability of yes | the probability, unrounded, in the field's own units | no confidence entry, since the probability is the answer |
-| an `IntEnum` mixing in [`UseAsRubric`][pydantic_ai.UseAsRubric], or [`Rubric(...)`][pydantic_ai.output.Rubric] | score against a rubric | the nearest level | every level described and no more than the backend's `max_score_levels`, or a `UserError`; the unrounded position is in `provider_details['scores']` |
+| an `IntEnum` mixing in [`UseAsRubric`][pydantic_ai.UseAsRubric], or [`Rubric(...)`][pydantic_ai.output.Rubric] | score against a rubric | the nearest level, or the position itself as `Annotated[float, MyRubric]` | every level described and no more than the backend's `max_score_levels`, or a `UserError`; the unrounded position is in `provider_details['scores']` |
 | `list` of a `Literal` or `Enum` of strings | one yes or no per option | the options answered yes | word its question about one option; its confidence is the least sure option's |
 | `dict` from a `Literal` or `Enum` to `bool` | one yes or no per option | every option, with its answer | the same question as the `list` |
 | a nested model of these | its fields, asked as `outer.inner` | the model | each question carries the fields and models it sits in |
@@ -430,6 +430,41 @@ print(result.output)
 assert result.response.provider_details is not None
 print(result.response.provider_details['scores'])
 #> {'clarity': 0.12}
+```
+
+#### The position as a `float`
+
+A rubric field typed `int` gets the nearest level, and a field typed `Annotated[float, MyRubric]`, where `MyRubric` is a [`Rubric()`][pydantic_ai.output.Rubric], gets the position itself: `1.5` where the `int` field gets `2`. Use it where the position matters more than the level, such as a threshold or a sort within one level. Plain `Annotated[float, Field(ge=0, le=1)]` is still a probability; it is the rubric that makes the `float` a position. The position is in the field's own numbers, so a rubric numbered from 1 gives a position between 1 and 3. The lowest and highest levels are the field's `minimum` and `maximum`, so a value outside them fails validation, and `provider_details['scores']` and `['probabilities']` are the same as for the `int` field. Its schema allows the range between the lowest and highest level beside the described levels, and it is that range that asks for a position: a `number` schema that lists only the levels, as a tool's own schema might, allows only them, so it gets the nearest level.
+
+```python {title="rubric_position.py"}
+from typing import Annotated
+
+from pydantic import BaseModel
+
+from pydantic_ai import Agent, Rubric
+
+Impact = Rubric(
+    {
+        1: 'Cosmetic, or nobody is blocked.',
+        2: 'Some users are blocked, and there is a workaround.',
+        3: 'Everyone is blocked, or money is at risk.',
+    }
+)
+
+
+class Triage(BaseModel):
+    """Triage a ticket."""
+
+    impact: Annotated[float, Impact]
+
+
+agent = Agent('openai:gpt-5.6', output_type=Triage)
+result = agent.run_sync('The checkout page has been down for ten minutes.')
+print(result.output)
+#> impact=2.5
+if result.output.impact > 2.25:
+    print('Page the on-call engineer.')
+    #> Page the on-call engineer.
 ```
 
 A nested model is its fields, asked as `outer.inner` and put back in place. Each of those questions carries what it sits in as its context, from the outside in: the description of each field on the way down and the docstring of each nested model, so `origin.city` and `destination.city` are told apart by where they sit even when both ask "Which city?". An `Enum` field with a description of its own, which takes the place of the `Enum`'s docstring as the question, gets that docstring in its context. A dot in a field name is how a nested field is named, so a field whose own name contains one is refused.

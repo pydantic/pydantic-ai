@@ -4,11 +4,12 @@ import copy
 import inspect
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Generic, Literal, Protocol, TypeGuard, cast, overload
 
 from pydantic import GetCoreSchemaHandler, GetJsonSchemaHandler
 from pydantic.json_schema import JsonSchemaValue
-from pydantic_core import core_schema
+from pydantic_core import PydanticCustomError, core_schema
 from typing_extensions import TypeAliasType, TypeForm, TypeVar
 
 from . import _utils, exceptions
@@ -694,7 +695,8 @@ def Rubric(
     code, mix [`UseAsRubric`][pydantic_ai.UseAsRubric] into an `IntEnum`.
 
     Like [`Choices()`][pydantic_ai.output.Choices] it returns a type, so it works as an `output_type`, and as a
-    field of a Pydantic model or a tool parameter through `Annotated[int, MyRubric]`.
+    field of a Pydantic model or a tool parameter through `Annotated[int, MyRubric]`. As `Annotated[float, MyRubric]`
+    a decision model fills the field with the position it scored, such as `1.04`, rather than the nearest level.
 
     Args:
         levels: The levels, as a sequence of descriptions, where each level's number is its position from 0, or
@@ -740,6 +742,21 @@ def Rubric(
     )
 
 
+_RUBRIC_POSITION = 'pydantic_ai_rubric_position'
+"""Marks the core schema of a rubric typed `float`, so its JSON schema lists the levels beside the span between them."""
+
+
+def _within_rubric(position: float, *, lowest: int, highest: int) -> float:
+    """*position* if it lies on the rubric's scale, from its lowest level to its highest."""
+    if not lowest <= position <= highest:
+        raise PydanticCustomError(
+            'rubric_position',
+            'Input should be between {lowest} and {highest}, the lowest and highest levels of the rubric',
+            {'lowest': lowest, 'highest': highest},
+        )
+    return position
+
+
 def _build_choices(
     resolved: dict[str | int, Choice[Any]], *, name: str, description: str | None, ordered: bool
 ) -> type[Any]:
@@ -757,6 +774,26 @@ def _build_choices(
         def __get_pydantic_core_schema__(
             cls, source_type: Any, handler: GetCoreSchemaHandler
         ) -> core_schema.CoreSchema:
+            if source_type is float:
+                if not ordered:
+                    raise exceptions.UserError(
+                        '`Choices` are not on a scale, so they cannot be a `float`. Use `Rubric` for a position.'
+                    )
+                # `Annotated[float, MyRubric]` is the position along the scale, between the levels, so the
+                # levels are only its bounds. They're checked after the field's own float schema, so what it
+                # adds, like `StrictFloat` or a `Field` constraint, still applies: neither can widen the scale.
+                # A rubric's keys are its whole-number levels, which `Rubric()` checked.
+                levels = cast('list[int]', list(choice_values))
+                return core_schema.no_info_after_validator_function(
+                    partial(_within_rubric, lowest=min(levels), highest=max(levels)),
+                    handler(source_type),
+                    metadata={_RUBRIC_POSITION: True},
+                )
+            if ordered and source_type is not int and source_type is not _Choices:
+                raise exceptions.UserError(
+                    f'A `Rubric` can only be used as `int` or `float`, not {source_type!r}: '
+                    'use `Annotated[int, MyRubric]` for a level or `Annotated[float, MyRubric]` for a position.'
+                )
             schema = core_schema.literal_schema(list(choice_values))
             # An action's value is resolved and called once the pick is final, not here: a validator has
             # nowhere to await, and streaming re-validates a completed value on every later chunk.
@@ -768,6 +805,12 @@ def _build_choices(
         def __get_pydantic_json_schema__(
             cls, core_schema: core_schema.CoreSchema, handler: GetJsonSchemaHandler
         ) -> JsonSchemaValue:
+            if core_schema.get('metadata', {}).get(_RUBRIC_POSITION):
+                # The levels stay described, as the points a position is read against, and the range beside them
+                # lets through every position between them: without it the `const`s would say only the levels
+                # themselves are valid.
+                span = {'type': 'number', 'minimum': json_schema['minimum'], 'maximum': json_schema['maximum']}
+                return {**json_schema, 'type': 'number', 'anyOf': [*json_schema['anyOf'], span]}
             return dict(json_schema)
 
     _Choices.__name__ = _Choices.__qualname__ = name
