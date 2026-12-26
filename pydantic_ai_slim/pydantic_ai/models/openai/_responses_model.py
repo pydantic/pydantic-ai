@@ -530,6 +530,9 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
     def batch_request_size(self, request: EncodedBatchRequest) -> int:
         return batch_module().request_size(request)
 
+    async def _prepare_batch_credential(self) -> None:
+        await load_platform_headers(batch_module().batch_client(self))
+
     def _batch_credential(self) -> str:
         return batch_module().batch_credential(self)
 

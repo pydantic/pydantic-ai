@@ -151,6 +151,9 @@ class WrapperModel(Model):
     def batch_request_size(self, request: EncodedBatchRequest) -> int:
         return self.wrapped.batch_request_size(request)
 
+    async def _prepare_batch_credential(self) -> None:
+        await self.wrapped._prepare_batch_credential()
+
     def _batch_credential(self) -> str:
         return self.wrapped._batch_credential()
 

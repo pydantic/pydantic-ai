@@ -1209,6 +1209,12 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         """
         return None
 
+    async def _prepare_batch_credential(self) -> None:
+        """Do, off the event loop, any blocking work `_batch_credential` needs before batch code calls it on the loop.
+
+        By default there is none.
+        """
+
     def _batch_credential(self) -> str:
         """Identifies the endpoint and credential this model reaches batches with.
 
