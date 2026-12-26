@@ -2566,18 +2566,20 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         `needs_json_string_tool_returns`, a successful tool return of a string goes out as a `{"tool_output": ...}`
         JSON string field.
 
-        Subclasses normally don't need to override this. An agent run calls it on a request's messages, after hooks
-        and history processors have edited them, and passes the result to
-        [`request`][pydantic_ai.models.Model.request], which then sees the same shape regardless of which provider
-        produced the prior turn. A run resuming a suspended response calls it only when the history holds instruction
-        changes or capability parts.
+        Subclasses normally don't need to override this. Unless it's resuming a suspended response, an agent run
+        calls it on a request's messages, after hooks and history processors have edited them, and passes the result
+        to [`request`][pydantic_ai.models.Model.request], which then sees the same shape regardless of which provider
+        produced the prior turn. A run resuming a suspended response calls it only when the history holds an
+        [`InstructionBaselinePart`][pydantic_ai.messages.InstructionBaselinePart], an
+        [`InstructionDeltaPart`][pydantic_ai.messages.InstructionDeltaPart] or a
+        [`CapabilityPart`][pydantic_ai.messages.CapabilityPart].
 
-        Pass it a stored history, never its own output: it isn't idempotent. A second pass notes and wraps again,
-        so text that already got a lookalike note gets another. A model that routes to other models, like
+        Pass it a stored history, never its own output: it isn't idempotent. A second pass can note and wrap again,
+        and text that already got a lookalike note gets another. A model that routes to other models, like
         [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel], returns the history unchanged here and prepares
         it for each model it sends it to. [`WrapperModel`][pydantic_ai.models.wrapper.WrapperModel] forwards this
-        method to the model it wraps, so what its `request` receives has already been through it and must not be
-        prepared again.
+        method to the model it wraps, so an agent run has already applied it, where needed, to the messages the
+        wrapper's `request` receives: don't prepare them again there.
 
         Args:
             messages: The history to pre-process.
