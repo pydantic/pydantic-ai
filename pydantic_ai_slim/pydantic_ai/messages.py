@@ -1724,6 +1724,7 @@ _audio_format_lookup: dict[str, AudioFormat] = {
     'audio/aiff': 'aiff',
     'audio/aac': 'aac',
     'audio/mp3': 'mp3',
+    'audio/x-aiff': 'aiff',
     'audio/x-wav': 'wav',
 }
 _image_format_lookup: dict[str, ImageFormat] = {

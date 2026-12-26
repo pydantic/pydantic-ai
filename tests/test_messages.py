@@ -388,6 +388,7 @@ def test_structured_content_round_trips_through_json():
         ('audio/mpeg', 'mp3'),
         ('audio/mp3', 'mp3'),
         ('audio/x-wav', 'wav'),
+        ('audio/x-aiff', 'aiff'),
     ],
 )
 def test_binary_content_audio(media_type: str, format: str):
@@ -484,6 +485,7 @@ def test_binary_content_document(media_type: str, format: str):
         pytest.param(AudioUrl('foobar.oga'), 'audio/ogg', 'oga', id='oga'),
         pytest.param(AudioUrl('foobar.flac'), 'audio/flac', 'flac', id='flac'),
         pytest.param(AudioUrl('foobar.aiff'), 'audio/aiff', 'aiff', id='aiff'),
+        pytest.param(AudioUrl('foobar.aif'), 'audio/x-aiff', 'aiff', id='aif'),
         pytest.param(AudioUrl('foobar.aac'), 'audio/aac', 'aac', id='aac'),
         pytest.param(AudioUrl('foobar', media_type='audio/mpeg'), 'audio/mpeg', 'mp3', id='mp3'),
         pytest.param(AudioUrl('foobar', media_type='audio/mp3'), 'audio/mp3', 'mp3', id='mp3-alias'),
