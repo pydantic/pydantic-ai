@@ -2385,13 +2385,24 @@ _YAML_UNSAFE_TITLE = re.compile(
     | ^(?:[-+]?[0-9][0-9_]*\.[0-9_]*(?:[eE][-+][0-9]+)?|\.[0-9][0-9_]*(?:[eE][-+][0-9]+)?)$
     | ^[-+]?(?:[0-9][0-9_]*(?::[0-5]?[0-9])+\.[0-9_]*|\.(?:inf|Inf|INF))$
     | ^\.(?:nan|NaN|NAN)$
+    # numbers to Mermaid's YAML 1.2 readers only, such as `08`, `0o7`, `+.5` and `1e5`
+    | ^[-+]?(?:0o[0-7]+|(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][-+]?[0-9]+)?)$
     # read back as a date or timestamp
     | ^[0-9]{4}-[0-9][0-9]-[0-9][0-9]$
     | ^[0-9]{4}-[0-9][0-9]?-[0-9][0-9]?(?:[Tt]|[ ]+)[0-9][0-9]?:[0-9][0-9]:[0-9][0-9](?:\.[0-9]*)?(?:[ ]*(?:Z|[-+][0-9][0-9]?(?::[0-9][0-9])?))?$
     """,
     re.VERBOSE,
 )
-"""Matches a title that PyYAML (YAML 1.1) would not read back unchanged if written unquoted."""
+"""Matches a title that PyYAML (YAML 1.1) or Mermaid (YAML 1.2) would not read back unchanged if written unquoted."""
+
+_YAML_QUOTED_TITLE = re.compile(
+    r"""[ ]*(?:
+    "(?:[^"\\]|\\(?:[0abtnvfre "/\\N_LP\t\n]|x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}))*"
+    | '(?:[^']|'')*'
+    )[ ]*""",
+    re.VERBOSE,
+)
+"""Matches a title that is already a quoted YAML scalar, written as it is so that its quotes aren't displayed."""
 
 NodeKind = Literal['broadcast', 'map', 'join', 'start', 'end', 'step', 'decision']
 
@@ -2482,7 +2493,7 @@ class MermaidGraph:
     ):
         lines: list[str] = []
         if title:
-            if _YAML_UNSAFE_TITLE.search(title):
+            if not _YAML_QUOTED_TITLE.fullmatch(title) and _YAML_UNSAFE_TITLE.search(title):
                 # A JSON string is a double-quoted YAML scalar, except for characters YAML doesn't allow raw.
                 title = re.sub(
                     r'[\x7f-\x9f\u2028\u2029\ud800-\udfff\ufffe\uffff]',
