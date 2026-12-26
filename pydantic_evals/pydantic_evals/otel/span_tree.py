@@ -520,12 +520,16 @@ class SpanTree:
         self.nodes_by_id = {node.node_key: node for node in nodes}
 
         # Build the parent/child relationships
+        tree_children: dict[str, list[SpanNode]] = {}
         for node in self.nodes_by_id.values():
             parent_node_key = node.parent_node_key
             if parent_node_key is not None:
                 parent_node = self.nodes_by_id.get(parent_node_key)
                 if parent_node is not None:
                     parent_node.add_child(node)
+                    tree_children.setdefault(parent_node_key, []).append(node)
+
+        self._order_tree_children(tree_children)
 
         # Determine the roots
         # A node is a "root" if its parent is None or if its parent's span_id is not in the current set of spans.
@@ -534,6 +538,24 @@ class SpanTree:
             parent_node_key = node.parent_node_key
             if parent_node_key is None or parent_node_key not in self.nodes_by_id:
                 self.roots.append(node)
+
+    def _order_tree_children(self, tree_children: dict[str, list[SpanNode]]) -> None:
+        """Put this tree's spans in start order under their parents, and drop the ones that moved elsewhere.
+
+        Needed after an earlier rebuild. Children attached with `add_child` that aren't in the tree keep their positions.
+        """
+        for node_key, node in self.nodes_by_id.items():
+            ordered = iter(tree_children.get(node_key, []))
+            children: dict[str, SpanNode] = {}
+            for child_key, child in node.children_by_id.items():
+                if child_key not in self.nodes_by_id:
+                    children[child_key] = child
+                elif self.nodes_by_id[child_key].parent_node_key == node_key:
+                    next_child = next(ordered)
+                    children[next_child.node_key] = next_child
+                elif child.parent is node:
+                    child.parent = None
+            node.children_by_id = children
 
     # -------------------------------------------------------------------------
     # Node filtering and iteration
