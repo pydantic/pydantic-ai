@@ -119,6 +119,7 @@ from ._openai_protocol import (
 from ._openai_webrtc import HANG_UP_MAX_RETRIES, HANG_UP_TIMEOUT, ignore_ended_call
 from ._utils import (
     DEFAULT_MAX_RECONNECTS,
+    EnqueuedText,
     InstructionChangeContext,
     SystemPromptText,
     inject_trace_context,
@@ -255,6 +256,9 @@ _START_INSTRUCTIONS_TOKEN_LIMIT = 16_384
 _CONTEXT_ENCODING = 'o200k_base'
 #: How a user's typed turn is put to Live as silent context, while the backend gets it as the user's message.
 _TYPED_TEXT_PREFIX = 'The user typed: '
+#: How text the application or a capability enqueued is put to Live: not as typed, which would make a capability's
+#: data, and the note about it, read as the caller's words. Pending a live check of how Live reads it (#20032).
+_ENQUEUED_TEXT_PREFIX = 'The application added: '
 
 #: The most history items and tokens a session can start with (checked live: 129 items, or 20 items of 422
 #: tokens, are refused). Each item costs a few tokens beyond its text: 20 items of 402 text tokens start.
@@ -1138,8 +1142,10 @@ class OpenAILiveConnection(RealtimeConnection):
         # System-prompt text is the operator's, not the user's: Live hears it as it is (`<system>`-tagged), and
         # the backend as a developer message. Framed as typed, Live took it for something the caller had said
         # (checked live: asked to list what they had said, 5 of 5 runs included it, and none of 5 this way).
+        # Enqueued text isn't the caller's either, so Live hears that the application added it.
         operator = isinstance(content, SystemPromptText)
-        thinking = content if operator else _TYPED_TEXT_PREFIX + content
+        prefix = _ENQUEUED_TEXT_PREFIX if isinstance(content, EnqueuedText) else _TYPED_TEXT_PREFIX
+        thinking = content if operator else prefix + content
         tells_live = await _context_tokens_over_cap(thinking) is None
         # Live opens the delegation that answers it under this id (`session.delegation.created`).
         event_id = f'pydantic_ai.text.{input_index}'

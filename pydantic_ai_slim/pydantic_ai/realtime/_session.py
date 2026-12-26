@@ -170,6 +170,7 @@ from ._instrumentation import (
 from ._lifecycle import LifecycleEvent, RealtimeFrame, ResponseStarted, StaleEvent
 from ._retained_audio import RetainedAudioBudget
 from ._utils import (
+    EnqueuedText,
     InstructionChangeContext,
     SystemPromptContext,
     SystemPromptText,
@@ -718,7 +719,7 @@ def _pending_message_text(pending: PendingMessage) -> str:
                 raise error
     if not texts:
         raise error
-    return '\n\n'.join(texts) if from_user else SystemPromptText('\n\n'.join(system_prompts))
+    return EnqueuedText('\n\n'.join(texts)) if from_user else SystemPromptText('\n\n'.join(system_prompts))
 
 
 def _pending_message_record(pending: PendingMessage) -> list[ModelRequestPart] | None:
