@@ -1071,6 +1071,42 @@ class TestCompactSnapshotDeltas:
         assert _delta_rows(full_db)[complete_seq][0] == interrupted_seq
         await _assert_reads_match(full, await _whole([*saved, interrupted]))
 
+    async def test_a_complete_snapshot_left_whole_by_an_unhinted_save_is_trimmed(self, tmp_path: Path) -> None:
+        incremental = _mirrored(tmp_path / 'incremental.db')
+        await _run(incremental, steps=6)
+        saved = await _saved(incremental)
+        interrupted = ContinuableSnapshot(
+            run_id='r1',
+            step_index=saved[-1].step_index + 1,
+            messages=[*saved[-1].messages, ModelRequest(parts=[UserPromptPart(content='and then?')])],
+            state='interrupted',
+        )
+        full_db = tmp_path / 'full.db'
+        full = await _full(full_db, [*saved, interrupted])
+        assert await full.compact_snapshot_deltas()
+        complete_seq, interrupted_seq = sorted(_newest_seqs(full_db))
+        # The newest `complete` snapshot stays whole, marked as a delta of the interrupted one.
+        assert _whole_snapshots(full_db)[complete_seq]
+
+        # The run is resumed in a new process, whose first save gets no incremental hint, so nothing trims it.
+        resumed = ContinuableSnapshot(
+            run_id='r1',
+            step_index=interrupted.step_index + 1,
+            messages=[*interrupted.messages, ModelResponse(parts=[TextPart('then this')])],
+        )
+        await full.save_snapshot(resumed)
+        assert _whole_snapshots(full_db)[complete_seq]
+
+        before = _ref_count(full_db)
+        # The interrupted snapshot becomes a delta of the resumed one, and the earlier `complete` one is trimmed.
+        assert await full.compact_snapshot_deltas() == 2
+        assert not _whole_snapshots(full_db)[complete_seq]
+        assert not _whole_snapshots(full_db)[interrupted_seq]
+        assert _ref_count(full_db) < before
+        assert all(_whole_snapshots(full_db)[seq] for seq in _newest_seqs(full_db))
+        await _assert_reads_match(full, await _whole([*saved, interrupted, resumed]))
+        assert await full.compact_snapshot_deltas() == 0
+
     async def test_every_run_is_rewritten_including_one_with_an_empty_id(self, tmp_path: Path) -> None:
         incremental_db = tmp_path / 'incremental.db'
         incremental = _mirrored(incremental_db)
