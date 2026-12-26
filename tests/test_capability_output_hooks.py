@@ -1370,10 +1370,10 @@ class TestWrapOutputValidate:
             pytest.param(False, 'first:1', True, id='earlier-result-type-mismatch-with-last-validated'),
         ],
     )
-    async def test_wrap_multiple_handler_calls_dispatches_to_last_validated_member(
+    async def test_wrap_multiple_handler_calls_union_member_dispatch(
         self, keep_last_validated_member: bool, expected: str, second_is_str: bool
     ):
-        """With repeated handler calls, the last validated member processes the returned value if it matches.
+        """With repeated handler calls, the last validated member processes a value of its type; another value is matched by type.
 
         Not a VCR test: which member processes the value is in-memory framework behavior.
         """

@@ -2592,10 +2592,12 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         `handler()` skips that lifecycle; calling it multiple times runs the lifecycle each time.
         With a union output type in native or prompted output, the member picked by the last call
         whose output validation succeeded processes the returned value if the value matches that
-        member's type, even when the hook returns an earlier call's result. Otherwise the value is
-        matched to a member by type. A call recovered by `on_output_validate_error` picks no member
-        and leaves the previous pick in place. To keep an earlier result's member, call the handler
-        for that member last.
+        member's type, even when the hook returns an earlier call's result. Otherwise the
+        [type-matching rules](../capabilities/custom.md#output-hooks) apply: they never match an
+        output function with more than one argument, and a value that matches no member can become
+        the output without any output function running. A call recovered by
+        `on_output_validate_error` picks no member and leaves the previous pick in place. To keep an
+        earlier result's member, call the handler for that member last.
         """
         return await handler(output)
 
