@@ -31,9 +31,10 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Literal, cast
 
 import anyio
+import httpx2
 import pytest
 from anyio import to_thread
-from pydantic import JsonValue
+from pydantic import JsonValue, TypeAdapter
 from rich.console import Console
 from termflow.tui.completion import CompleteEvent, Document
 
@@ -59,6 +60,7 @@ from pydantic_ai.workspaces import (
     SupportsFilesystem,
     Workspace,
     WorkspaceCommand,
+    WorkspaceError,
     WorkspaceRef,
     WorkspaceUnavailableError,
 )
@@ -84,6 +86,7 @@ from pydantic_ai_pax.builtin_plugins.sandbox.computer_use import COMPUTER_USE
 from pydantic_ai_pax.builtin_plugins.sandbox.providers import (
     GITHUB_HOSTS,
     GitHubCredential,
+    agent37 as agent37_provider,
     base as base_provider,
     boxd as boxd_provider,
     daytona as daytona_provider,
@@ -681,6 +684,7 @@ class TestCommand:
             'render',
             'sprites',
             'kubernetes',
+            'agent37',
             'bubblewrap',
             'delete',
         ]
@@ -2637,6 +2641,235 @@ class TestSprites:
         assert fake_sprites.names == set()
 
 
+_AGENT37_BODY = TypeAdapter(dict[str, object])
+_AGENT37_LAUNCH = TypeAdapter(tuple[str, dict[str, str], list[str]])
+
+AGENT37_REF = WorkspaceRef(provider='agent37', id='ab12cd34ef')
+AGENT37_KEY = 'a37-1'
+
+
+def _agent37_exec_result(stdout: str = '', *, exit_code: int = 0) -> httpx2.Response:
+    return httpx2.Response(200, json={'stdout': stdout, 'stderr': '', 'exit_code': exit_code, 'truncated': False})
+
+
+class FakeAgent37Wire:
+    """Agent37's control and exec planes, recorded; exec is answered, never run.
+
+    The harness's own Agent37 tests assert the same wire this way; running the exec commands here
+    would launch the harness's Python supervisor as a subprocess.
+    """
+
+    def __init__(self, *, home: str, working_dir: str) -> None:
+        self._real_client = httpx2.AsyncClient
+        self.home = home
+        self.working_dir = working_dir
+        self.instance: str | None = None
+        self.clients: list[httpx2.AsyncClient] = []
+        self.create_bodies: list[dict[str, object]] = []
+        self.exec_commands: list[str] = []
+        self.launches: list[tuple[str, dict[str, str], list[str]]] = []
+        self.resolved: list[str] = []
+        self.create_error = False
+        self.setup_error = False
+
+    async def handle(self, request: httpx2.Request) -> httpx2.Response:
+        if request.url.host == 'api.agent37.com':
+            assert request.headers['Authorization'] == f'Bearer {AGENT37_KEY}'
+            assert 'X-Agent37-Key' not in request.headers
+            if request.method == 'POST':
+                assert request.url.path == '/v1/instances'
+                if self.create_error:
+                    raise httpx2.ConnectError('Agent37 is down', request=request)
+                self.create_bodies.append(_AGENT37_BODY.validate_json(request.content))
+                self.instance = AGENT37_REF.id
+                return httpx2.Response(201, json={'id': AGENT37_REF.id, 'status': 'running'})
+            assert request.url.path == f'/v1/instances/{AGENT37_REF.id}'
+            if self.instance is None:
+                return httpx2.Response(404, json={'error': {'code': 'not_found'}})
+            if request.method == 'DELETE':
+                self.instance = None
+                return httpx2.Response(200, json={'id': AGENT37_REF.id, 'deleted': True})
+            assert request.method == 'GET'
+            return httpx2.Response(200, json={'id': AGENT37_REF.id, 'status': 'running'})
+        assert request.url == f'https://sandbox.agent37.app/v1/instances/{AGENT37_REF.id}/exec'
+        assert request.headers['X-Agent37-Key'] == AGENT37_KEY
+        assert 'Authorization' not in request.headers
+        command = _AGENT37_BODY.validate_json(request.content)['command']
+        assert isinstance(command, str)
+        self.exec_commands.append(command)
+        if command.endswith('&& pwd -P'):
+            return (
+                _agent37_exec_result('', exit_code=1)
+                if self.setup_error
+                else _agent37_exec_result(f'{self.working_dir}\n')
+            )
+        cwd, overlay, argv = _AGENT37_LAUNCH.validate_json(shlex.split(command)[-1])
+        self.launches.append((cwd, overlay, argv))
+        if argv[:1] == ['printenv'] and len(argv) == 2:
+            return (
+                _agent37_exec_result(f'{overlay[argv[1]]}\n')
+                if argv[1] in overlay
+                else _agent37_exec_result('', exit_code=1)
+            )
+        if argv == ['sh', '-c', 'printf %s "$HOME"']:
+            return _agent37_exec_result(self.home)
+        script = argv[2] if argv[:2] == ['/bin/sh', '-c'] and len(argv) == 3 else ''
+        if script.startswith('rest=') and '| base64' in script:
+            # The shell filesystem's `realpath`: `<bytes>\n<base64>`, no symlinks to follow here.
+            rest = shlex.split(script.split(';', 1)[0])[0].partition('=')[2]
+            value = f'/{rest}'
+            self.resolved.append(value)
+            return _agent37_exec_result(f'{len(value.encode())}\n{base64.b64encode(value.encode()).decode()}')
+        return _agent37_exec_result('')
+
+    def client(self, *args: object, **kwargs: object) -> httpx2.AsyncClient:
+        del args, kwargs
+        made = self._real_client(transport=httpx2.MockTransport(self.handle))
+        self.clients.append(made)
+        return made
+
+
+@pytest.fixture
+def fake_agent37(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[FakeAgent37Wire]:
+    """Agent37's wire as `httpx2.AsyncClient`, which every client Pax makes is wired to."""
+    wire = FakeAgent37Wire(home=str(tmp_path / 'home'), working_dir=str(tmp_path / 'workspace'))
+    monkeypatch.setattr(httpx2, 'AsyncClient', wire.client)
+    monkeypatch.delenv(agent37_provider.KEY_NAME, raising=False)
+    yield wire
+    assert all(client.is_closed for client in wire.clients)
+
+
+class TestAgent37:
+    """Agent37, through a fake of its control and exec planes."""
+
+    def test_missing(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv(agent37_provider.KEY_NAME, raising=False)
+        provider = agent37_provider.Agent37Provider()
+        assert provider.missing(desktop=True) == (
+            'Agent37 has no desktop for /computer-use. Use another provider, such as e2b or daytona.'
+        )
+        assert provider.missing() == (
+            'Add your Agent37 API key in /keys as AGENT37_API_KEY. '
+            'Make one at https://www.agent37.com/docs/agents-api/concepts#two-planes-one-key.'
+        )
+        monkeypatch.setenv(agent37_provider.KEY_NAME, AGENT37_KEY)
+        assert provider.missing() is None
+        monkeypatch.setattr(base_provider, 'find_spec', not_installed)
+        assert provider.missing() == (
+            "Agent37 support is not installed. Install Pax with it: uv tool install 'pydantic-ai-pax[agent37]'."
+        )
+
+    async def test_create_reopen_delete(self, fake_agent37: FakeAgent37Wire) -> None:
+        save_key(name='AGENT37_API_KEY', value=AGENT37_KEY)
+        provider = agent37_provider.Agent37Provider(working_dir=fake_agent37.working_dir)
+        ref, backend = await provider.create(github=GITHUB)
+        assert ref == backend.ref == AGENT37_REF
+        assert fake_agent37.create_bodies == [{'template': 'agent37-base', 'auto_sleep': False}]
+        await give_github_login(backend, GITHUB)
+        # The token went into the sandbox home by the file writes, base64-encoded in their commands:
+        # never plain in a command, and the exec plane is a POST body, never a URL.
+        assert {path.rsplit('/', 1)[-1] for path in fake_agent37.resolved} >= {'github-token', 'hosts.yml'}
+        assert not any('gho_x' in command for command in fake_agent37.exec_commands)
+        assert any(
+            base64.b64encode(GITHUB.token.encode()).decode() in command for command in fake_agent37.exec_commands
+        )
+        reopened = provider.reopen(ref)
+        # Pax's own environment reaches a command that brought none; the caller's env wins over it.
+        assert (await reopened.run(['printenv', 'GIT_TERMINAL_PROMPT'])).stdout == '0\n'
+        assert (await reopened.run(['printenv', 'API_KEY'], env={'API_KEY': 'sk-1'})).stdout == 'sk-1\n'
+        assert (
+            await reopened.run(['printenv', 'GIT_TERMINAL_PROMPT'], env={'GIT_TERMINAL_PROMPT': '1'})
+        ).stdout == '1\n'
+        # Every launch ran in the provider's working directory, so its `working_dir` reached the backend.
+        assert {cwd for cwd, _, _ in fake_agent37.launches} == {fake_agent37.working_dir}
+        await provider.close(reopened)
+        await provider.close(backend)
+        await provider.close(backend)  # Closing again has nothing left to close.
+        await provider.delete(ref)
+        assert fake_agent37.instance is None
+        await provider.delete(ref)  # Deleting an instance that is already gone is fine.
+        ref, backend = await provider.create(github=None)
+        await provider.close(backend)
+        await provider.delete(ref)
+
+    async def test_github_token_absent_from_telemetry(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+        """With Pax's observability plugin on and content included, the GitHub token reaches no exported span."""
+        from tests.pax.test_logfire import Recorder, close as close_plugin, load_logfire, make_host
+
+        save_key(name='AGENT37_API_KEY', value=AGENT37_KEY)
+        recorder = Recorder()
+        monkeypatch.setattr('pydantic_ai_pax.builtin_plugins.logfire.logfire.configure', recorder.configure)
+        # The transport delegates to the wire before instrumentation wraps it, as in test_logfire's httpx tests:
+        # a MockTransport would bypass the instrumentor's class-level wrap and trace nothing.
+        wire = FakeAgent37Wire(home=str(tmp_path / 'home'), working_dir=str(tmp_path / 'workspace'))
+
+        async def handle_async_request(
+            transport: httpx2.AsyncHTTPTransport, request: httpx2.Request
+        ) -> httpx2.Response:
+            del transport
+            return await wire.handle(request)
+
+        monkeypatch.setattr(httpx2.AsyncHTTPTransport, 'handle_async_request', handle_async_request)
+
+        real_client = httpx2.AsyncClient
+
+        def client(*args: object, **kwargs: object) -> httpx2.AsyncClient:
+            del args, kwargs
+            made = real_client(transport=httpx2.AsyncHTTPTransport())
+            wire.clients.append(made)
+            return made
+
+        plugin = load_logfire(make_host(httpx=True, include_content=True, ui_events=False))
+        await plugin.dispatch(SessionStart(agent=Agent(TestModel())))
+        monkeypatch.setattr(httpx2, 'AsyncClient', client)
+        provider = agent37_provider.Agent37Provider(working_dir=wire.working_dir)
+        try:
+            ref, backend = await provider.create(github=GITHUB)
+            await give_github_login(backend, GITHUB)
+        finally:
+            await close_plugin(plugin)
+        serialized = json.dumps(
+            [
+                {
+                    'name': span.name,
+                    'attributes': dict(span.attributes or {}),
+                    'events': [
+                        {'name': event.name, 'attributes': dict(event.attributes or {})} for event in span.events
+                    ],
+                }
+                for span in recorder.spans()
+            ],
+            default=str,
+        )
+        # The exec requests really were traced...
+        assert 'sandbox.agent37.app' in serialized
+        # ...but the token is in none of it, plain or base64-encoded.
+        assert GITHUB.token not in serialized
+        assert base64.b64encode(GITHUB.token.encode()).decode() not in serialized
+        await provider.close(backend)
+        await provider.delete(ref)
+        assert all(client.is_closed for client in wire.clients)
+
+    async def test_a_create_that_never_reaches_agent37_leaves_nothing_behind(
+        self, fake_agent37: FakeAgent37Wire
+    ) -> None:
+        # A connect error: nothing was sent, so no instance can exist. A response lost after Agent37
+        # received the create is not covered here because `Agent37SandboxBackend` does not recover it yet:
+        # https://github.com/pydantic/pydantic-ai/issues/20325
+        save_key(name='AGENT37_API_KEY', value=AGENT37_KEY)
+        fake_agent37.create_error = True
+        with pytest.raises(WorkspaceError, match='The Agent37 control request failed\\.'):
+            await agent37_provider.Agent37Provider(working_dir=fake_agent37.working_dir).create(github=GITHUB)
+        assert fake_agent37.instance is None
+
+    async def test_an_instance_whose_setup_failed_is_destroyed(self, fake_agent37: FakeAgent37Wire) -> None:
+        save_key(name='AGENT37_API_KEY', value=AGENT37_KEY)
+        fake_agent37.setup_error = True
+        with pytest.raises(WorkspaceError, match='Could not open the configured working directory'):
+            await agent37_provider.Agent37Provider(working_dir=fake_agent37.working_dir).create(github=None)
+        assert fake_agent37.instance is None
+
+
 @pytest.fixture
 async def fake_opensandbox(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> 'AsyncIterator[FakeOpenSandbox]':
     """The harness's OpenSandbox fake server, behind every transport the SDK opens, at the address in `/keys`."""
@@ -3082,13 +3315,14 @@ class TestLocal:
         assert (command.name, alias.name, computer_use_command.name) == ('workspace', 'sandbox', 'computer-use')
         assert command.description == (
             'Run a new conversation in a sandbox (local smol, local boxlite, e2b, boxd, daytona, opensandbox, modal, '
-            "render, sprites, kubernetes; local ones run a VM on this machine), wrap this folder's commands in "
+            "render, sprites, kubernetes, agent37; local ones run a VM on this machine), wrap this folder's commands in "
             'bubblewrap on Linux, or show where it runs'
         )
         assert await plugin.command([]) == (
             'This conversation runs on this machine. /workspace local smol or /workspace local boxlite or '
             '/workspace e2b or /workspace boxd or /workspace daytona or /workspace opensandbox or /workspace modal '
-            'or /workspace render or /workspace sprites or /workspace kubernetes moves a new conversation into a '
+            'or /workspace render or /workspace sprites or /workspace kubernetes or /workspace agent37 moves a new '
+            'conversation into a '
             'sandbox.'
         )
         assert list(plugin.complete(['local', ''])) == ['smol', 'boxlite']
@@ -4150,6 +4384,20 @@ async def test_e2b_create_and_delete_read_keys_off_the_event_loop(
     ref, _ = await e2b.create(github=None)
     assert reads == [False]
     await e2b.delete(ref)
+    assert reads == [False, False]
+
+
+async def test_agent37_create_and_delete_read_keys_off_the_event_loop(
+    fake_agent37: FakeAgent37Wire, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Agent37, through its fake control and exec planes."""
+    save_key(name='AGENT37_API_KEY', value=AGENT37_KEY)
+    reads = _key_reads(monkeypatch, agent37_provider)
+    provider = agent37_provider.Agent37Provider(working_dir=fake_agent37.working_dir)
+    ref, backend = await provider.create(github=None)
+    assert reads == [False]
+    await provider.close(backend)
+    await provider.delete(ref)
     assert reads == [False, False]
 
 
