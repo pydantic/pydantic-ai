@@ -3377,6 +3377,71 @@ def test_apply_walks_combined_and_wrapper_toolsets():
     assert inner2 in visited
 
 
+async def test_combined_toolset_get_tool_for_tool_def_lists_only_children_that_may_hold_the_name():
+    """A prefixed child can't hold a name without its prefix, so it isn't listed to rebuild one."""
+    listed: list[str] = []
+
+    class RecordingToolset(FunctionToolset[None]):
+        async def get_tools(self, ctx: RunContext[None]) -> dict[str, ToolsetTool[None]]:
+            listed.append(self.id or '')
+            return await super().get_tools(ctx)
+
+    def child(id: str, tool_name: str) -> RecordingToolset:
+        toolset = RecordingToolset(id=id)
+        toolset.add_function(lambda: id, name=tool_name)
+        return toolset
+
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    # The prefixes overlap, so a name starting with `a_b_` could belong to either of the first two.
+    combined = CombinedToolset(
+        [
+            PrefixedToolset(child('one', 'b_echo'), 'a'),
+            PrefixedToolset(child('two', 'ping'), 'a_b'),
+            PrefixedToolset(child('three', 'echo'), 'c'),
+        ]
+    )
+    tool_def = (await combined.get_tools(ctx))['a_b_echo'].tool_def
+
+    listed.clear()
+    tool = await combined.get_tool_for_tool_def(tool_def, ctx)
+    assert sorted(listed) == ['one', 'two']
+    assert tool.tool_def == tool_def
+    assert await combined.call_tool('a_b_echo', {}, ctx, tool) == 'one'
+
+    listed.clear()
+    with pytest.raises(KeyError):
+        await combined.get_tool_for_tool_def(ToolDefinition(name='missing'), ctx)
+    assert listed == []
+
+
+async def test_combined_toolset_get_tool_for_tool_def_lists_every_child_it_cannot_rule_out():
+    """A subclass that overrides `get_tools` may offer any name, so it is still listed, or left in charge."""
+
+    def echo() -> str:
+        return 'echo'
+
+    def ping() -> str:
+        return 'ping'
+
+    class Unprefixing(PrefixedToolset[None]):
+        async def get_tools(self, ctx: RunContext[None]) -> dict[str, ToolsetTool[None]]:
+            return await self.wrapped.get_tools(ctx)
+
+    class Hiding(CombinedToolset[None]):
+        async def get_tools(self, ctx: RunContext[None]) -> dict[str, ToolsetTool[None]]:
+            return {}
+
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    children = [Unprefixing(FunctionToolset([echo]), 'a'), PrefixedToolset(FunctionToolset([ping]), 'b')]
+    combined = CombinedToolset(children)
+    tool_def = (await combined.get_tools(ctx))['echo'].tool_def
+    tool = await combined.get_tool_for_tool_def(tool_def, ctx)
+    assert await combined.call_tool('echo', {}, ctx, tool) == 'echo'
+
+    with pytest.raises(KeyError):
+        await Hiding(children).get_tool_for_tool_def(tool_def, ctx)
+
+
 async def test_get_tool_for_tool_def_lists_tools_by_default():
     """The default rebuild lists the toolset's tools, which is always correct."""
     listings = 0

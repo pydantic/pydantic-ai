@@ -21,6 +21,10 @@ class PrefixedToolset(WrapperToolset[AgentDepsT]):
     def tool_name_conflict_hint(self) -> str:
         return 'Change the `prefix` attribute to avoid name conflicts.'
 
+    def _may_hold_tool_name(self, name: str) -> bool:
+        # A subclass that takes over `get_tools` may name its tools any way.
+        return type(self).get_tools is not PrefixedToolset.get_tools or name.startswith(f'{self.prefix}_')
+
     async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
         return {
             new_name: replace(

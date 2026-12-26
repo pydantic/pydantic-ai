@@ -271,6 +271,13 @@ class AbstractToolset(ABC, Generic[AgentDepsT]):
         """
         return not self._instruction_children()
 
+    def _may_hold_tool_name(self, name: str) -> bool:
+        """Whether `get_tools` could return a tool named `name`, answered without listing.
+
+        `False` lets a container skip this toolset when it rebuilds a single tool.
+        """
+        return True
+
     @abstractmethod
     async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
         """The tools that are available in this toolset."""
