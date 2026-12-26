@@ -862,6 +862,7 @@ async def test_a_memoryview_of_wider_items_reaches_the_judge_as_its_elements() -
     view = memoryview(array('i', [1, 2]))
     model, prompts = _prompt_capture()
     await judge_output(view, 'R', model=model)
+    # Nested in a list, a wider view is not converted to bytes, so it still renders as its `repr`, an address.
     await judge_output([view], 'R', model=model)
 
     assert prompts == [
