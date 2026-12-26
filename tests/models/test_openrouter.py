@@ -3787,7 +3787,7 @@ async def test_openrouter_inlined_schema_is_strict_only_when_compatible(
 ) -> None:
     """With `strict=None`, a tool is marked strict only if its inlined schema passes OpenAI's strict check.
 
-    A mock transport stands in for a cassette because replay doesn't compare the request body.
+    A mock transport stands in for a cassette: only the request body is under test.
     """
     body = await _openrouter_request_body(
         model_name,

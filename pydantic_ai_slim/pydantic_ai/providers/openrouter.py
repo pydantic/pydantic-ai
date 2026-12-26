@@ -138,8 +138,9 @@ class _OpenRouterGoogleJsonSchemaTransformer(JsonSchemaTransformer):
 class _OpenRouterInlineDefsJsonSchemaTransformer(InlineDefsJsonSchemaTransformer):
     """`InlineDefsJsonSchemaTransformer` with OpenAI's strict-compatibility check, for OpenRouter.
 
-    OpenRouter forwards `strict` to the endpoint it picks, but `InlineDefsJsonSchemaTransformer` never checks the
-    schema, so with `strict=None` it would claim strict mode for a schema that strict mode refuses.
+    `InlineDefsJsonSchemaTransformer` never checks the schema, so with `strict=None` it would claim strict mode for a
+    schema that strict mode refuses. Through OpenRouter, Amazon Bedrock answered such a tool with a 400:
+    https://github.com/pydantic/pydantic-ai/issues/16234
     A compatible schema goes out in the form `OpenAIJsonSchemaTransformer` gives it, which adds the
     `additionalProperties: false` that strict mode requires:
     https://platform.openai.com/docs/guides/function-calling#strict-mode
@@ -153,7 +154,8 @@ class _OpenRouterInlineDefsJsonSchemaTransformer(InlineDefsJsonSchemaTransformer
             check = OpenAIJsonSchemaTransformer(inlined)
             checked = check.walk()
         except Exception:
-            # The check can raise on a malformed schema that this transformer sends as is, such as `required: null`.
+            # Any failure means not strict: the check can raise on a schema this transformer sends as is, such as a
+            # `TypeError` on `required: null` or a `RecursionError` on a deeply nested one.
             self.is_strict_compatible = False
             return inlined
         self.is_strict_compatible = check.is_strict_compatible
