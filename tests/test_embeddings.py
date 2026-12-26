@@ -1786,6 +1786,8 @@ class _GoogleTaskPrefixCase:
     settings: GoogleEmbeddingSettings
     expected_texts: list[str]
     expected_task_type: str | None
+    expected_tokens: int
+    """The `promptTokenCount` the case's cassette records."""
     expected_warning: str | None = None
 
 
@@ -1800,6 +1802,7 @@ _GOOGLE_TASK_PREFIX_CASES: list[_GoogleTaskPrefixCase] = (
             settings=GoogleEmbeddingSettings(),
             expected_texts=['task: search result | query: Hello, world!'],
             expected_task_type=None,
+            expected_tokens=11,
         ),
         _GoogleTaskPrefixCase(
             id='asymmetric-query',
@@ -1809,6 +1812,7 @@ _GOOGLE_TASK_PREFIX_CASES: list[_GoogleTaskPrefixCase] = (
             settings=GoogleEmbeddingSettings(google_task='question answering'),
             expected_texts=['task: question answering | query: Hello, world!'],
             expected_task_type=None,
+            expected_tokens=11,
         ),
         _GoogleTaskPrefixCase(
             id='asymmetric-document-with-title',
@@ -1818,6 +1822,7 @@ _GOOGLE_TASK_PREFIX_CASES: list[_GoogleTaskPrefixCase] = (
             settings=GoogleEmbeddingSettings(google_task='search result', google_title='Greeting'),
             expected_texts=['title: Greeting | text: hello'],
             expected_task_type=None,
+            expected_tokens=7,
         ),
         _GoogleTaskPrefixCase(
             id='asymmetric-document-no-title',
@@ -1827,6 +1832,7 @@ _GOOGLE_TASK_PREFIX_CASES: list[_GoogleTaskPrefixCase] = (
             settings=GoogleEmbeddingSettings(),
             expected_texts=['title: none | text: hello', 'title: none | text: world'],
             expected_task_type=None,
+            expected_tokens=14,
         ),
         _GoogleTaskPrefixCase(
             id='symmetric-query',
@@ -1836,6 +1842,7 @@ _GOOGLE_TASK_PREFIX_CASES: list[_GoogleTaskPrefixCase] = (
             settings=GoogleEmbeddingSettings(google_task='classification'),
             expected_texts=['task: classification | query: hello'],
             expected_task_type=None,
+            expected_tokens=7,
         ),
         _GoogleTaskPrefixCase(
             id='symmetric-document-ignores-title',
@@ -1845,6 +1852,7 @@ _GOOGLE_TASK_PREFIX_CASES: list[_GoogleTaskPrefixCase] = (
             settings=GoogleEmbeddingSettings(google_task='clustering', google_title='ignored'),
             expected_texts=['task: clustering | query: hello'],
             expected_task_type=None,
+            expected_tokens=7,
         ),
         _GoogleTaskPrefixCase(
             id='symmetric-sentence-similarity-ignores-title',
@@ -1854,6 +1862,7 @@ _GOOGLE_TASK_PREFIX_CASES: list[_GoogleTaskPrefixCase] = (
             settings=GoogleEmbeddingSettings(google_task='sentence similarity', google_title='ignored'),
             expected_texts=['task: sentence similarity | query: hello'],
             expected_task_type=None,
+            expected_tokens=8,
         ),
         _GoogleTaskPrefixCase(
             id='asymmetric-document-empty-title',
@@ -1863,6 +1872,7 @@ _GOOGLE_TASK_PREFIX_CASES: list[_GoogleTaskPrefixCase] = (
             settings=GoogleEmbeddingSettings(google_title=''),
             expected_texts=['title: none | text: hello'],
             expected_task_type=None,
+            expected_tokens=7,
         ),
         _GoogleTaskPrefixCase(
             id='raw-passthrough',
@@ -1872,6 +1882,7 @@ _GOOGLE_TASK_PREFIX_CASES: list[_GoogleTaskPrefixCase] = (
             settings=GoogleEmbeddingSettings(google_task='raw'),
             expected_texts=['title: custom | text: hello'],
             expected_task_type=None,
+            expected_tokens=7,
         ),
         _GoogleTaskPrefixCase(
             id='task-type-ignored-on-embedding-2',
@@ -1881,6 +1892,7 @@ _GOOGLE_TASK_PREFIX_CASES: list[_GoogleTaskPrefixCase] = (
             settings=GoogleEmbeddingSettings(google_task='classification', google_task_type='RETRIEVAL_QUERY'),
             expected_texts=['task: classification | query: hello'],
             expected_task_type=None,
+            expected_tokens=7,
             expected_warning='`google_task_type` is not supported by `gemini-embedding-2`',
         ),
         _GoogleTaskPrefixCase(
@@ -1891,6 +1903,7 @@ _GOOGLE_TASK_PREFIX_CASES: list[_GoogleTaskPrefixCase] = (
             settings=GoogleEmbeddingSettings(google_task='classification'),
             expected_texts=['hello'],
             expected_task_type='RETRIEVAL_QUERY',
+            expected_tokens=1,
             expected_warning='`google_task` is only supported by `gemini-embedding-2`',
         ),
     ]
@@ -1941,6 +1954,11 @@ async def test_google_task_prefix(case: _GoogleTaskPrefixCase, gemini_api_key: s
     assert len(result.embeddings) == len(case.inputs)
     # The prefix is applied internally; the user gets their original (non-prefixed) text back.
     assert result.inputs == case.inputs
+    # google-genai before 3.1 has no `usage_metadata` on the response, so the recorded count never reaches us.
+    if 'usage_metadata' in EmbedContentResponse.model_fields:
+        assert result.usage == RequestUsage(input_tokens=case.expected_tokens)
+    else:  # pragma: lax no cover
+        assert result.usage == RequestUsage(unmeasured_requests=1)
 
 
 @pytest.mark.skipif(not google_imports_successful(), reason='Google not installed')
@@ -1986,7 +2004,55 @@ def test_google_embedding_usage_presence(provider: str, token_count: int | None)
     usage = google_embeddings._map_usage(response, provider, 'unused', 'unused')  # pyright: ignore[reportPrivateUsage]
 
     assert usage.input_tokens == (token_count or 0)
-    assert usage.unmeasured_requests == int(provider == 'google' and token_count is None)
+    assert usage.unmeasured_requests == int(token_count is None)
+
+
+@pytest.mark.skipif(not google_imports_successful(), reason='Google not installed')
+@pytest.mark.parametrize('provider_name', ['google', 'google-cloud'])
+@pytest.mark.parametrize(
+    'inputs',
+    [
+        pytest.param(['a'], id='one-text'),
+        pytest.param(
+            ['a', 'b'],
+            id='several-texts',
+            marks=pytest.mark.skipif(
+                google_imports_successful() and int(google_genai_version.split('.', 1)[0]) < 3,
+                reason='google-genai 2.x refuses several texts for `gemini-embedding-2` on Google Cloud',
+            ),
+        ),
+    ],
+)
+@pytest.mark.parametrize('token_count', [None, 0, 20])
+async def test_google_cloud_embedding_reported_usage(
+    allow_model_requests: None, provider_name: str, inputs: list[str], token_count: int | None
+):
+    """Usage is measured when Google Cloud's response carries a token count, under either provider name.
+
+    Mocked at the wire: no recording omits the count or reports zero.
+    """
+    usage_metadata: dict[str, object] = {'trafficType': 'ON_DEMAND'}
+    if token_count is not None:
+        usage_metadata['promptTokenCount'] = token_count
+    embedding = {'values': [1.0]}
+    embeddings = {'embedding': embedding} if len(inputs) == 1 else {'embeddings': [embedding, embedding]}
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, json={**embeddings, 'usageMetadata': usage_metadata})
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(respond), timeout=60) as http_client:
+        provider: GoogleProvider | GoogleCloudProvider = GoogleCloudProvider(api_key='key', http_client=http_client)
+        if provider_name == 'google':
+            provider = GoogleProvider(client=provider.client)
+        model = GoogleEmbeddingModel('gemini-embedding-2', provider=provider)
+        result = await Embedder(model).embed_query(inputs)
+
+    # For one text, google-genai copies a non-zero count into the embedding's statistics. Before 3.1 that copy is all
+    # it keeps, so a reported zero is lost there.
+    lost_by_sdk = token_count == 0 and 'usage_metadata' not in EmbedContentResponse.model_fields
+    assert result.usage == RequestUsage(
+        input_tokens=token_count or 0, unmeasured_requests=int(token_count is None or lost_by_sdk)
+    )
 
 
 @pytest.mark.skipif(not google_imports_successful(), reason='Google not installed')

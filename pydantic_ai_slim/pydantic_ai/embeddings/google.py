@@ -367,27 +367,25 @@ def _map_usage(
 ) -> RequestUsage:
     """Map Google embedding response to RequestUsage.
 
-    Note: The Gemini API doesn't return token usage information.
-    Google Cloud (formerly known as Vertex AI) returns token_count in embedding statistics, or for several texts in
-    the response's usage metadata.
+    Usage is measured when the response carries a token count, whichever provider name is configured: either
+    client can be passed to either provider. Google Cloud (formerly known as Vertex AI) returns `token_count` in
+    embedding statistics. It and the Gemini API also return `prompt_token_count` in the response's usage metadata,
+    except that some models, such as `gemini-embedding-001` on the Gemini API, send none.
     """
     total_tokens = 0
-    usage_reported = provider != 'google'
+    usage_reported = False
     if response.embeddings:  # pragma: no branch
         for emb in response.embeddings:
             if emb.statistics and emb.statistics.token_count is not None:
-                # Requires Vertex AI.
+                # Only Google Cloud sends statistics.
                 total_tokens += int(emb.statistics.token_count)  # pragma: lax no cover
                 usage_reported = True
-    # google-genai 3 sends several texts on Google Cloud to `:batchEmbedContents`, which reports their tokens once, in
-    # `usage_metadata`, not per embedding. google-genai 2.x has no `usage_metadata` field.
+    # `:batchEmbedContents` reports the tokens once, in `usage_metadata`, not per embedding. google-genai before 3.1
+    # has no `usage_metadata` field.
     usage_metadata = getattr(response, 'usage_metadata', None)
-    if (
-        provider != 'google'
-        and not total_tokens
-        and usage_metadata is not None
-        and usage_metadata.prompt_token_count is not None
-    ):
-        total_tokens = usage_metadata.prompt_token_count  # pragma: lax no cover
+    if usage_metadata is not None and usage_metadata.prompt_token_count is not None:
+        # The same tokens as the statistics, when both are present.
+        total_tokens = total_tokens or usage_metadata.prompt_token_count  # pragma: lax no cover
+        usage_reported = True
 
     return RequestUsage(input_tokens=total_tokens, unmeasured_requests=int(not usage_reported))
