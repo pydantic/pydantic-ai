@@ -1528,6 +1528,32 @@ class TestRetryOnModelErrors:
         assert calls == [1, 2, 3]
         assert not [name for name in await checkpoints(absurd, task_id) if '.retry_after' in name]
 
+    async def test_a_retry_after_past_max_delay_is_not_waited_or_sent_again(self, absurd: AsyncAbsurd) -> None:
+        calls: list[int] = []
+
+        def fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            calls.append(len(calls) + 1)
+            raise ModelHTTPError.for_category(ModelRateLimitError, status_code=429, model_name='fn', retry_after=60.0)
+
+        agent = Agent(
+            FunctionModel(fn, model_name='fn'),
+            name='too_long',
+            capabilities=[AbsurdDurability(), RetryOnModelErrors(max_attempts=3, max_delay=30)],
+        )
+
+        async def run() -> None:
+            # A wait would suspend the task here instead of raising the error.
+            with pytest.raises(ModelRateLimitError):
+                await agent.run('hi')
+
+        async with running_task_context(absurd) as ctx:
+            await run()
+        async with reenter_running_task(absurd, ctx.task_id):
+            await run()
+
+        assert calls == [1]
+        assert not [name for name in await checkpoints(absurd, ctx.task_id) if '.retry_after' in name]
+
     async def test_without_the_capability_a_task_retry_sends_the_request_again(self, absurd: AsyncAbsurd) -> None:
         calls: list[int] = []
         agent = Agent(_unavailable(calls, failures=1), name='plain', capabilities=[AbsurdDurability()])

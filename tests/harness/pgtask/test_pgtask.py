@@ -1572,6 +1572,28 @@ class TestRetryOnModelErrors:
         assert calls == [1, 2, 3]
         assert not [name for name, _ in await checkpoints(pgtask_db, task_id) if name.endswith('.retry_after')]
 
+    async def test_a_retry_after_past_max_delay_is_not_waited_or_sent_again(self, pgtask_db: PGTaskDatabase) -> None:
+        calls: list[int] = []
+
+        def fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            calls.append(len(calls) + 1)
+            raise ModelHTTPError.for_category(ModelRateLimitError, status_code=429, model_name='fn', retry_after=60.0)
+
+        agent = Agent(
+            FunctionModel(fn, model_name='fn'),
+            name='too_long',
+            capabilities=[PGTaskDurability(), RetryOnModelErrors(max_attempts=3, max_delay=30)],
+        )
+
+        async def body() -> None:
+            await agent.run('hi')
+
+        task_id, state = await run_until_finished(pgtask_db, body, max_attempts=3)
+
+        assert state == 'failed'
+        assert calls == [1]
+        assert not [name for name, _ in await checkpoints(pgtask_db, task_id) if name.endswith('.retry_after')]
+
     async def test_without_the_capability_a_task_retry_sends_the_request_again(self, pgtask_db: PGTaskDatabase) -> None:
         calls: list[int] = []
         agent = Agent(_unavailable(calls, failures=1), name='plain', capabilities=[PGTaskDurability()])
