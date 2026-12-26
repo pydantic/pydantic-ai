@@ -1722,6 +1722,7 @@ _audio_format_lookup: dict[str, AudioFormat] = {
     'audio/flac': 'flac',
     'audio/ogg': 'oga',
     'audio/aiff': 'aiff',
+    'audio/x-aiff': 'aiff',
     'audio/aac': 'aac',
     'audio/mp3': 'mp3',
     'audio/x-wav': 'wav',
@@ -1735,6 +1736,7 @@ _image_format_lookup: dict[str, ImageFormat] = {
 }
 _video_format_lookup: dict[str, VideoFormat] = {
     'video/x-matroska': 'mkv',
+    'video/matroska': 'mkv',
     'video/quicktime': 'mov',
     'video/mp4': 'mp4',
     'video/webm': 'webm',

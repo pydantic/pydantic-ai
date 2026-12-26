@@ -388,6 +388,8 @@ def test_structured_content_round_trips_through_json():
         ('audio/mpeg', 'mp3'),
         ('audio/mp3', 'mp3'),
         ('audio/x-wav', 'wav'),
+        ('audio/aiff', 'aiff'),
+        ('audio/x-aiff', 'aiff'),
     ],
 )
 def test_binary_content_audio(media_type: str, format: str):
@@ -436,6 +438,7 @@ def test_binary_audio_requires_audio_media_type():
     'media_type, format',
     [
         ('video/x-matroska', 'mkv'),
+        ('video/matroska', 'mkv'),
         ('video/quicktime', 'mov'),
         ('video/mp4', 'mp4'),
         ('video/webm', 'webm'),
@@ -484,6 +487,8 @@ def test_binary_content_document(media_type: str, format: str):
         pytest.param(AudioUrl('foobar.oga'), 'audio/ogg', 'oga', id='oga'),
         pytest.param(AudioUrl('foobar.flac'), 'audio/flac', 'flac', id='flac'),
         pytest.param(AudioUrl('foobar.aiff'), 'audio/aiff', 'aiff', id='aiff'),
+        pytest.param(AudioUrl('foobar.aif'), 'audio/x-aiff', 'aiff', id='aif'),
+        pytest.param(AudioUrl('foobar.aifc'), 'audio/x-aiff', 'aiff', id='aifc'),
         pytest.param(AudioUrl('foobar.aac'), 'audio/aac', 'aac', id='aac'),
         pytest.param(AudioUrl('foobar', media_type='audio/mpeg'), 'audio/mpeg', 'mp3', id='mp3'),
         pytest.param(AudioUrl('foobar', media_type='audio/mp3'), 'audio/mp3', 'mp3', id='mp3-alias'),
@@ -705,6 +710,7 @@ def test_from_data_uri_escaped_plus_and_alnum():
         pytest.param(VideoUrl('foobar.mp4'), 'video/mp4', 'mp4', id='mp4'),
         pytest.param(VideoUrl('foobar.mov'), 'video/quicktime', 'mov', id='mov'),
         pytest.param(VideoUrl('foobar.mkv'), 'video/x-matroska', 'mkv', id='mkv'),
+        pytest.param(VideoUrl('foobar', media_type='video/matroska'), 'video/matroska', 'mkv', id='mkv-registered'),
         pytest.param(VideoUrl('foobar.webm'), 'video/webm', 'webm', id='webm'),
         pytest.param(VideoUrl('foobar.flv'), 'video/x-flv', 'flv', id='flv'),
         pytest.param(VideoUrl('foobar.mpeg'), 'video/mpeg', 'mpeg', id='mpeg'),
@@ -1802,6 +1808,12 @@ def test_uploaded_file_format():
     # Test with audio media_type
     uploaded_file = UploadedFile(file_id='file-abc123', provider_name='anthropic', media_type='audio/wav')
     assert uploaded_file.format == 'wav'
+
+    # Media type aliases map to the same format as their counterparts
+    uploaded_file = UploadedFile(file_id='file-abc123', provider_name='anthropic', media_type='audio/x-aiff')
+    assert uploaded_file.format == 'aiff'
+    uploaded_file = UploadedFile(file_id='file-abc123', provider_name='anthropic', media_type='video/matroska')
+    assert uploaded_file.format == 'mkv'
 
     # Test with document media_type
     uploaded_file = UploadedFile(file_id='file-abc123', provider_name='anthropic', media_type='application/pdf')
