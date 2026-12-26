@@ -17,7 +17,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sys
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Collection, Iterable
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Final, Generic, NotRequired, cast
@@ -222,6 +222,8 @@ class DefinitionGate(WrapperToolset[AgentDepsT]):
         default_factory=dict[str, GateGroup[AgentDepsT]], init=False, repr=False, compare=False
     )
     _groups_step: int | None = field(default=None, init=False, repr=False, compare=False)
+    _catalog_tools_not_withdrawn: bool | None = field(default=None, init=False, repr=False, compare=False)
+    """Whether this run takes the gate catalog patch: asked once, when history first withdraws a catalog tool."""
 
     def _group(
         self, ctx: RunContext[AgentDepsT], tools: dict[str, ToolsetTool[AgentDepsT]]
@@ -351,6 +353,10 @@ class DefinitionGate(WrapperToolset[AgentDepsT]):
             failed_tools=parent.failed_tools,
             succeeded_tools=parent.succeeded_tools,
         )
+        # A tool in the group's catalog isn't refused as withdrawn: the gate offers it this step. A run
+        # recorded before that behaviour keeps the refusal.
+        if self._catalog_tools_not_withdrawn:
+            manager._unwithdraw(group.tools)  # pyright: ignore[reportPrivateUsage]
         # A deferred-call handler gets this context, so it must resolve the real tool, not the local one that shares its name.
         manager.ctx = replace(ctx, tool_manager=manager)
         return parent, manager
@@ -449,6 +455,33 @@ def _check_server_schema(name: str, tool: ToolsetTool[Any], arguments: dict[str,
     except PydanticCustomError as e:
         problems = (e.context or {}).get('problems', e.message())
         raise ModelRetry(f"The arguments for {name!r} don't fit its input schema: {problems}") from e
+
+
+async def ask_gate_catalog_patch(
+    tool: ToolsetTool[AgentDepsT], ctx: RunContext[AgentDepsT], tool_name: str, withdrawn: Callable[[], Collection[str]]
+) -> None:
+    """Ask a gate tool's catalog patch once, when a validated call names a tool history records as withdrawn.
+
+    Asked during upfront validation, before any call task starts, so the first ask lands at the same point
+    of every run and cannot race another durable unit. A run recorded before this behaviour answers `False`
+    and keeps refusing such a call; a run that never withdraws a gated tool never asks. The withdrawn set is
+    worked out only once the call is known to name a catalog tool, so validating any other tool is untouched.
+    """
+    # Imported here, as `agent/__init__` imports it, so this module's import graph stays inside the benchmark inputs.
+    from ..durable_exec._patches import GATE_CATALOG_TOOLS_NOT_WITHDRAWN_PATCH, replay_patched
+
+    gate = tool.toolset
+    group = gate_group_of(tool)
+    if (
+        group is not None
+        and tool_name in group.tools
+        and isinstance(gate, DefinitionGate)
+        and gate._catalog_tools_not_withdrawn is None  # pyright: ignore[reportPrivateUsage]
+        and tool_name in withdrawn()
+    ):
+        gate._catalog_tools_not_withdrawn = await replay_patched(  # pyright: ignore[reportPrivateUsage]
+            ctx, GATE_CATALOG_TOOLS_NOT_WITHDRAWN_PATCH
+        )
 
 
 def validate_gated_call(
