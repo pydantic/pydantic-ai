@@ -19,6 +19,8 @@ from pydantic_ai_pax.ui.menus.model_menu import configurable_models
 from pydantic_ai_pax.ui.menus.model_picker import (
     DeleteModel,
     EditChain,
+    EditDisplayLabel,
+    EditModelSettings,
     ModelPickerAction,
     RenameChain,
     build_model_picker,
@@ -178,9 +180,16 @@ def test_picker_lists_chains_after_models_with_their_keys(
     shown = capsys.readouterr().out
     rows = ['openai:gpt-5', 'Add a model...', 'Fallback chains', 'chain:best', 'New fallback chain...']
     assert [shown.index(row) for row in rows] == sorted(shown.index(row) for row in rows)
-    for key, action in [('ctrl-e', EditChain), ('ctrl-r', RenameChain)]:
-        # The key does nothing on a model that is not a chain, then acts on the chain.
-        keys(monkeypatch, 'model_picker', [key, '/', *'best', key])
+    for key, action, model_action in [
+        ('ctrl-e', EditChain, EditModelSettings),
+        ('ctrl-r', RenameChain, EditDisplayLabel),
+    ]:
+        # On an ordinary model the key opens its settings (Ctrl+E) or label editor (Ctrl+R);
+        # on the chain it edits or renames the chain.
+        keys(monkeypatch, 'model_picker', [key])
+        result = build_model_picker(context).run()
+        assert result.item is not None and result.item.value == model_action(name='openai-codex:gpt-6-astra')
+        keys(monkeypatch, 'model_picker', ['/', *'best', key])
         result = build_model_picker(context).run()
         assert result.item is not None and result.item.value == action(name='best')
     shown = capsys.readouterr().out

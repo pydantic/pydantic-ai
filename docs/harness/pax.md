@@ -481,11 +481,19 @@ You can also type a model name directly, such as `/model anthropic:claude-sonnet
 
 `/model add` lists every provider, then that provider's models, with the context size and
 price of each. Press <kbd>/</kbd> to search. Press <kbd>Enter</kbd> to use a model, or <kbd>Tab</kbd> to change its
-settings first, such as reasoning effort or thinking.
+settings first, such as reasoning effort or thinking. Saved models without an account prefix also appear under
+their provider, custom ones included; account-specific models are reached through the account choice. When
+authenticated discovery returns models for a provider, they replace that provider's list. Choose **Custom
+model...** to enter a provider, its model ID, and an optional display label,
+then configure its endpoint, API key, and request settings in the same flow.
 
 ![/model add showing Anthropic models with context size and prices](https://raw.githubusercontent.com/pydantic/pydantic-ai/main/src/pydantic_ai_pax/docs/images/model-add.png)
 
-Each model keeps its own settings. Change them later with `/model settings`, or use the
+Each model keeps its own settings. Change them, or its display label, later with
+`/model settings`. In `/model`, <kbd>Ctrl+E</kbd> opens model settings, <kbd>Ctrl+R</kbd>
+changes the display label, and <kbd>Ctrl+Y</kbd> copies a model's saved settings to a new
+model under a new ID, keeping its provider and account; a pooled (`@*`) model cannot
+be copied, and another provider or account means adding the model by hand. Or use the
 shortcuts: `/effort high` sets reasoning effort, and `/fast` picks the speed of Codex
 models, ultrafast by default on the models that offer it.
 

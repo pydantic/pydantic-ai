@@ -14,8 +14,20 @@ from pydantic import JsonValue, TypeAdapter, ValidationError
 
 from pydantic_ai_pax.config import SETTING_FIELDS, STORED_MAIN_CHANNEL, PluginSettings, Settings, resolve_settings
 from pydantic_ai_pax.config.input_bindings import InputBindings, canonical_key
+from pydantic_ai_pax.config.model_references import (
+    MODEL_PREFERENCES as MODEL_PREFERENCES,
+    MODEL_REFERENCES,
+    model_references,
+)
 from pydantic_ai_pax.config.plugin_requirements import Requirements, merged_requirements
 from pydantic_ai_pax.config.private_files import read_regular_file
+from pydantic_ai_pax.models.profiles import (
+    base_model,
+    connection_candidates,
+    is_pooled,
+    parse_model,
+    same_account,
+)
 
 # Re-exported: plugins imported them from here before `paths` existed.
 from pydantic_ai_pax.paths import (
@@ -89,8 +101,6 @@ _SCHEMA: dict[str, str] = {
 _PLAYWRIGHT_BROWSER_FACTORY = re.compile(r'pydantic_(?:clai2|ai_pax)\.builtin_plugins\.browser(?::\w+)?')
 _EXTENDED_BINDINGS_KEY = 'input.bindings.v2'
 """Companion settings row for binding actions and keys added after v2.78/v2.79, which older builds ignore."""
-MODEL_PREFERENCES = ('model', 'sessions.naming_model', 'run.decision_model')
-"""Preferences naming a saved model or chain, which removing or renaming it would leave dangling."""
 _LEGACY_BINDING_ACTIONS: tuple[Literal['send', 'steer', 'newline'], ...] = ('send', 'steer', 'newline')
 _LEGACY_BINDING_DEFAULTS: dict[str, str] = {'send': 'enter', 'steer': 'alt-enter', 'newline': 'shift-enter'}
 _LEGACY_BINDABLE_KEYS: frozenset[str] = frozenset(
@@ -355,10 +365,66 @@ class SettingsStore:
         with self._connect() as connection:
             return [row[0] for row in connection.execute('SELECT name FROM models ORDER BY name')]
 
-    def add_model(self, *, name: str) -> None:
-        """Remember a model without changing the active preference."""
+    def add_model(self, *, name: str, settings: dict[str, JsonValue] | None = None) -> None:
+        """Remember a model without selecting it; initial `settings` require an unused identity."""
         with self._connect() as connection:
+            if settings is not None:
+                connection.execute('BEGIN IMMEDIATE')
+                if _name_taken(connection, name):
+                    raise ValueError(f'{name!r} already has a saved entry or settings. Nothing was changed.')
+                if settings:
+                    connection.execute('INSERT INTO model_settings VALUES (?, ?)', (name, setting_json(settings)))
             connection.execute('INSERT OR IGNORE INTO models VALUES (?)', (name,))
+
+    def duplicate_model(
+        self,
+        *,
+        source: str,
+        name: str,
+        live_models: Iterable[str],
+    ) -> None:
+        """Copy `source`'s saved settings to `name`, carrying inherited connection bindings.
+
+        The copy keeps the source's provider and account exactly as written; only the model ID changes,
+        and a pooled (`@*`) model can neither be copied nor created by duplicating. The new ID must be
+        unused on the provider, on any account. The copy inherits the source's saved settings verbatim,
+        display label included, so it opens as a renamed twin the user can relabel in its settings.
+        """
+        if is_pooled(source) or is_pooled(name):
+            raise ValueError(
+                f'Cannot duplicate {source!r} as {name!r}: duplicating cannot copy or create a pooled '
+                '(@*) model. Nothing was changed.'
+            )
+        if not same_account(source, name):
+            raise ValueError(
+                f'Cannot duplicate {source!r} as {name!r}: a copy keeps the source provider and account '
+                f'({source.partition(":")[0]!r}); add another provider or account by hand. Nothing was changed.'
+            )
+        with self._connect() as connection:
+            connection.execute('BEGIN IMMEDIATE')
+            if _name_taken(connection, name):
+                raise ValueError(f'{name!r} already has a saved entry or settings. Nothing was changed.')
+            new_base = base_model(name)
+            for model in sorted(_model_inventory(connection, live_models)):
+                if base_model(model) != new_base:
+                    continue
+                try:
+                    parse_model(model)
+                except ValueError:
+                    continue
+                raise ValueError(
+                    f'Cannot duplicate {source!r} as {name!r}: {model!r} already uses this model ID. '
+                    'Choose another ID or add the model by hand. Nothing was changed.'
+                )
+            settings = _stored_model_settings(connection, source)
+            before = _model_connection_settings(connection, source, settings)
+            carried = _model_connection_settings(connection, name, settings)
+            for key, value in before.items():
+                if carried.get(key) != value:
+                    settings[key] = value
+            connection.execute('INSERT OR IGNORE INTO models VALUES (?)', (name,))
+            if settings:
+                connection.execute('INSERT INTO model_settings VALUES (?, ?)', (name, setting_json(settings)))
 
     def remove_model(self, *, name: str) -> bool:
         """Forget a model and its overrides; return `False` if a saved `model`, naming or decision model names it."""
@@ -380,14 +446,8 @@ class SettingsStore:
 
     def chains(self) -> dict[str, list[str]]:
         """Saved fallback chains by name, each its models in order; an unreadable row is skipped, not changed."""
-        chains: dict[str, list[str]] = {}
         with self._connect() as connection:
-            for name, models in connection.execute('SELECT name, models_json FROM model_chains ORDER BY name'):
-                try:
-                    chains[name] = _CHAIN.validate_json(models)
-                except ValidationError:
-                    continue
-        return chains
+            return _saved_chains(connection)
 
     def save_chain(self, *, name: str, models: list[str]) -> None:
         """Save a chain and offer it as `chain:NAME` in the model list."""
@@ -680,8 +740,12 @@ class SettingsStore:
     def model_settings(self, model: str) -> dict[str, JsonValue]:
         """Saved overrides for one model; empty when none."""
         with self._connect() as connection:
-            row = connection.execute('SELECT settings_json FROM model_settings WHERE model = ?', (model,)).fetchone()
-        return _JSON_OBJECT.validate_json(row[0]) if row else {}
+            return _stored_model_settings(connection, model)
+
+    def name_taken(self, name: str) -> bool:
+        """Whether a saved model or an unlisted settings row owns the identity."""
+        with self._connect() as connection:
+            return _name_taken(connection, name)
 
     def all_model_settings(self) -> dict[str, dict[str, JsonValue]]:
         """Saved overrides for every model that has any."""
@@ -785,3 +849,67 @@ def _saved_declaration(declaration: str) -> dict[str, JsonValue]:
         return _JSON_OBJECT.validate_json(declaration)
     except ValidationError:
         return {}
+
+
+def _name_taken(connection: sqlite3.Connection, name: str) -> bool:
+    """Whether a saved model or an unlisted settings row owns the identity."""
+    query = 'SELECT 1 FROM models WHERE name = ? UNION SELECT 1 FROM model_settings WHERE model = ?'
+    return connection.execute(query, (name, name)).fetchone() is not None
+
+
+def _stored_model_settings(connection: sqlite3.Connection, model: str) -> dict[str, JsonValue]:
+    """A model's raw overrides."""
+    row = connection.execute('SELECT settings_json FROM model_settings WHERE model = ?', (model,)).fetchone()
+    return _JSON_OBJECT.validate_json(row[0]) if row else {}
+
+
+def _model_connection_settings(
+    connection: sqlite3.Connection, model: str, exact: dict[str, JsonValue]
+) -> dict[str, str]:
+    """Resolve saved connection fields with ModelResolver's model, pool and default-account precedence."""
+    settings: dict[str, str] = {}
+    for key, names in connection_candidates(model).items():
+        for name in names:
+            saved = exact if name == model else _stored_model_settings(connection, name)
+            if isinstance(value := saved.get(key), str):
+                settings[key] = value
+                break
+    return settings
+
+
+def _saved_chains(connection: sqlite3.Connection) -> dict[str, list[str]]:
+    """Saved chains by name on `connection`; an unreadable row is skipped, not changed."""
+    chains: dict[str, list[str]] = {}
+    for name, raw in connection.execute('SELECT name, models_json FROM model_chains ORDER BY name'):
+        try:
+            chains[name] = _CHAIN.validate_json(raw)
+        except ValidationError:
+            continue
+    return chains
+
+
+def _model_inventory(connection: sqlite3.Connection, live_models: Iterable[str]) -> set[str]:
+    """Every model name duplicating must not reuse: saved models and settings, references, chains, and this process's live models."""
+    placeholders = ', '.join('?' * len(MODEL_REFERENCES))
+    values = {
+        key: _JSON.validate_json(raw)
+        for key, raw in connection.execute(
+            f'SELECT key, value_json FROM settings WHERE key IN ({placeholders})', MODEL_REFERENCES
+        )
+    }
+    models = set(live_models)
+    models.update(
+        row[0] for row in connection.execute('SELECT name FROM models UNION SELECT model FROM model_settings')
+    )
+    models.update(
+        model_references(
+            values,
+            plugins=(
+                _saved_declaration(raw).get('settings')
+                for (raw,) in connection.execute('SELECT declaration FROM plugins')
+            ),
+        )
+    )
+    for chain in _saved_chains(connection).values():
+        models.update(chain)
+    return models

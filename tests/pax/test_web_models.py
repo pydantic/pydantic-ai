@@ -113,7 +113,23 @@ def test_the_models_source_reads_and_resets_like_the_set_row(tmp_path: Path, mon
     assert source.reset(model).startswith('Reset model.') and applied == ['model', 'model']
 
 
+def test_the_models_source_summary_skips_the_display_label(tmp_path: Path) -> None:
+    """Not a VCR test: it exercises local settings/menu state with no model request."""
+    context, _ = make_context(tmp_path)
+    context.store.add_model(name='openai:labelled')
+    context.store.save_model_settings('openai:labelled', {'display_name': 'Labelled'})
+    source = ModelsSource(context)
+    row = next(row for row in source.rows() if row.key == 'openai:labelled')
+    assert row.label == 'Labelled (openai:labelled)'
+    assert source.current(row) == 'Defaults'
+    context.store.save_model_settings('openai:labelled', {'display_name': 'Labelled', 'thinking': 'high'})
+    row = next(row for row in source.rows() if row.key == 'openai:labelled')
+    assert row.label == 'Labelled (openai:labelled)'
+    assert source.current(row) == 'Thinking'
+
+
 async def test_adding_a_model_asks_provider_model_and_account(tmp_path: Path) -> None:
+    """Not a VCR test: it exercises local settings/menu state with no model request."""
     context, _ = make_context(tmp_path)
     assert await add_model(context, ScriptedDialogs([Back()])) == []
     dialogs = ScriptedDialogs(

@@ -1,12 +1,19 @@
-"""The `/model` commands and menus, the catalog behind it, and per-model settings."""
+"""The `/model` commands and menus, the catalog behind it, and per-model settings.
 
+Not a VCR test: the menu and store tests in this file drive scripted runners and local storage and make no model request.
+"""
+
+import sqlite3
 import sys
-from collections.abc import Callable
+import threading
+from collections.abc import Callable, Iterable
+from contextlib import closing
 from dataclasses import replace
 from io import StringIO
 from pathlib import Path
 from unittest.mock import Mock
 
+import httpx
 import pytest
 from genai_prices.data_snapshot import get_snapshot
 from genai_prices.types import Provider
@@ -17,24 +24,28 @@ from termflow.tui import MenuItem
 from termflow.tui.completion import CompleteEvent, Document
 from termflow.tui.keys import Key
 from termflow.tui.menu import Menu, MenuResult
+from termflow.tui.textinput import TextInputResult
 
 from pydantic_ai import Agent, ModelRequestContext, RunContext
 from pydantic_ai.capabilities import Hooks
-from pydantic_ai.models import infer_model
+from pydantic_ai.models import Model, infer_model
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai_pax import Session
 from pydantic_ai_pax.cli.command_context import CommandContext
-from pydantic_ai_pax.config import Settings
+from pydantic_ai_pax.config import PluginSettings, Settings
+from pydantic_ai_pax.config.credential_store import save_credentials
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models import model_catalog
-from pydantic_ai_pax.models.model_catalog import catalog, genai_prices_models, runnable_providers
+from pydantic_ai_pax.models.model_catalog import CatalogModel, catalog, genai_prices_models, runnable_providers
 from pydantic_ai_pax.models.model_settings import ModelSettingsForm, model_settings_from_json
+from pydantic_ai_pax.models.resolver import ModelResolver
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.ui.menus import model_menu
 from pydantic_ai_pax.ui.menus.field_menu import FieldMenu, Runners
 from pydantic_ai_pax.ui.menus.menu_worker import without_terminal
+from pydantic_ai_pax.ui.menus.model_identity import display_label
 from pydantic_ai_pax.ui.menus.model_menu import (
     ModelMenu,
     ModelSettingsSource,
@@ -44,13 +55,28 @@ from pydantic_ai_pax.ui.menus.model_menu import (
 )
 from pydantic_ai_pax.ui.menus.model_picker import (
     DeleteModel,
+    DuplicateModel,
+    EditDisplayLabel,
+    EditModelSettings,
     ModelPickerAction,
     build_model_picker,
     model_command,
     model_completions,
 )
 from pydantic_ai_pax.ui.menus.set_menu import SettingsSource
-from tests.pax.menu_script import QUIET, Script, make_context, pick, typed
+from tests.pax.menu_script import QUIET, Script, make_context, pick, preview, typed
+
+CLOSE = MenuResult(cancelled=True)
+
+
+class FocusScript(Script):
+    def __init__(self, lists: list[MenuResult], choices: list[MenuResult], texts: list[TextInputResult]) -> None:
+        super().__init__(lists=lists, choices=choices, texts=texts)
+        self.highlighted: list[object] = []
+
+    def run_list(self, menu: Menu) -> MenuResult:
+        self.highlighted.append(menu.highlighted.value if menu.highlighted is not None else None)
+        return super().run_list(menu)
 
 
 def test_catalog_merges_sources_and_only_lists_runnable_providers() -> None:
@@ -75,6 +101,58 @@ def test_catalog_merges_sources_and_only_lists_runnable_providers() -> None:
     assert astra.provider == 'openai-codex' and astra.context_window is None and astra.prices is None
     sonnet = next(model for model in merged if model.name.startswith('anthropic:claude') and model.prices)
     assert sonnet.context_window and 'MTok' in (sonnet.prices or '')
+
+
+@pytest.mark.parametrize(
+    ('current', 'offered'), [('openai:active', False), ('chain:fast', False), ('openai:active', True)]
+)
+def test_saved_chains_stay_out_of_the_provider_catalog(tmp_path: Path, current: str, offered: bool) -> None:
+    context, _ = make_context(tmp_path)
+    context.store.save_chain(name='fast', models=['openai:deployment'])
+    context.set_setting(['model', current])
+    if offered:
+        context.plugin_models = lambda: ('chain:fast',)
+    assert 'chain' not in model_menu.ModelMenu(context).providers()
+    assert 'chain:fast' in context.models()
+    assert context.store.chains() == {'fast': ['openai:deployment']}
+
+
+@pytest.mark.parametrize('profile', ['default', 'work', '*'])
+def test_account_picks_do_not_add_duplicate_catalog_rows(tmp_path: Path, profile: str) -> None:
+    context, _ = make_context(tmp_path)
+    plain = model_menu.ModelMenu(context, provider='openai').models[0].name
+    pinned = plain.replace('openai:', f'openai@{profile}:', 1)
+    context.store.add_model(name=pinned)
+    context.store.add_model(name='openai@work:custom-deployment')
+    context.store.add_model(name='openai:plain-deployment')
+    menu = model_menu.ModelMenu(context, provider='openai')
+    names = {model.name for model in menu.models}
+    assert plain in names
+    assert pinned not in names
+    assert 'openai@work:custom-deployment' not in names
+    assert 'openai:plain-deployment' in names
+    assert pinned in context.models()
+    context.set_setting(['model', pinned])
+    assert pinned in {model.name for model in model_menu.ModelMenu(context, provider='openai').models}
+
+
+def test_add_model_defaults_to_a_provider_and_catalog_model(tmp_path: Path) -> None:
+    context, _ = make_context(tmp_path)
+    menu = model_menu.ModelMenu(context, provider='openai')
+    highlighted = menu.build(menu.index_of(context.settings.model)).highlighted
+    assert highlighted is not None
+    assert highlighted.value == menu.models[0].name
+    default = menu.build().highlighted
+    assert default is not None
+    assert default.value == menu.models[0].name
+    provider = menu.build_providers().highlighted
+    assert provider is not None
+    assert provider.value == menu.providers()[0]
+    empty_menu = model_menu.ModelMenu(context, provider='not-a-provider')
+    assert empty_menu.index_of(None) == 0
+    empty = empty_menu.build().highlighted
+    assert empty is not None
+    assert empty.label == 'Custom model...'
 
 
 def test_catalog_only_suggests_supported_cloudflare_models(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -148,13 +226,14 @@ def test_model_settings_source(tmp_path: Path) -> None:
     source = ModelSettingsSource(store, 'openai:gpt-5')
     menu = FieldMenu(source)
     keys = [row.key for row in menu.rows]
-    assert keys[:3] == ['max_tokens', 'thinking', 'service_tier']
+    assert keys[:4] == ['display_name', 'max_tokens', 'thinking', 'service_tier']
     assert not {'temperature', 'top_p', 'seed', 'timeout', 'top_k'} & set(keys)
     thinking = menu.row_for('thinking')
     assert thinking is not None and thinking.choices == ('true', 'false', 'minimal', 'low', 'medium', 'high', 'xhigh')
     tier = menu.row_for('service_tier')
     assert tier is not None and tier.choices == ('auto', 'default', 'flex', 'priority')
-    max_tokens = menu.rows[0]
+    max_tokens = menu.row_for('max_tokens')
+    assert max_tokens is not None
     assert max_tokens.choices == () and source.title == 'Settings - openai:gpt-5'
     assert source.problem(max_tokens, '10') is None
     assert source.problem(max_tokens, '0') == 'Input should be greater than 0'
@@ -169,7 +248,7 @@ def test_model_settings_source(tmp_path: Path) -> None:
     assert 'current  high' in menu.details(MenuItem('thinking', value='thinking'))
 
 
-def test_provider_catalog_and_back_navigation(tmp_path: Path) -> None:
+def test_provider_catalog_and_back_navigation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     context, _ = make_context(tmp_path)
     menu = ModelMenu(context)
     assert menu.providers() == sorted(
@@ -197,6 +276,10 @@ def test_provider_catalog_and_back_navigation(tmp_path: Path) -> None:
     assert run_model_flow(menu, script.runners) == ['Saved model. Applied.']
     assert context.settings.model == 'openai-codex:gpt-5.6-luna'
     assert run_model_flow(menu, Script(lists=[pick('openai-codex'), pick(0)], choices=[], texts=[]).runners) == []
+    keys = iter(['home', 'enter'])
+    monkeypatch.setattr('pydantic_ai_pax.ui.menus.model_menu.menu_key', lambda: next(keys))
+    selected = menu.build_providers().run().item
+    assert selected is not None and selected.label == 'Custom model...'
 
 
 @pytest.mark.parametrize('shortcut', [Key.TAB, 'ctrl-s'])
@@ -205,16 +288,38 @@ def test_settings_shortcut_does_not_consume_search(
 ) -> None:
     context, _ = make_context(tmp_path)
     menu = ModelMenu(context)
-    keys = iter(['/', 's', shortcut])
+    keys = iter(['/', *'astra', shortcut])
     monkeypatch.setattr('pydantic_ai_pax.ui.menus.model_menu.menu_key', lambda: next(keys))
     widget = menu.build()
     result = widget.run()
     output = capsys.readouterr().out
     assert widget.highlighted is not None
-    assert 's' in str(widget.highlighted.value).lower()
+    assert 'gpt-6-astra' in str(widget.highlighted.value).lower()
     assert result == menu.settings_marker(widget, widget.highlighted)
     assert 'Tab settings' in output
     assert 'Ctrl+S' not in output
+    with pytest.raises(StopIteration):
+        next(keys)
+
+
+@pytest.mark.parametrize('shortcut', [Key.TAB, 'ctrl-s'])
+def test_settings_shortcut_leaves_custom_model_row_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shortcut: str
+) -> None:
+    context, _ = make_context(tmp_path)
+    menu = ModelMenu(context)
+    monkeypatch.setattr(model_menu, 'preview_width', lambda: 37)
+    custom_details = menu.details(menu.items()[0])
+    assert all(len(line) <= 37 for line in custom_details.splitlines())
+    assert ' '.join(custom_details.split()) == (
+        'Add a model not listed in the catalog. Enter its provider model ID and an optional display label, '
+        'then configure its endpoint and settings.'
+    )
+    keys = iter(['home', shortcut, Key.ESCAPE])
+    monkeypatch.setattr('pydantic_ai_pax.ui.menus.model_menu.menu_key', lambda: next(keys))
+    widget = menu.build()
+    assert widget.run().cancelled
+    assert widget.highlighted is not None and widget.highlighted.label == 'Custom model...'
     with pytest.raises(StopIteration):
         next(keys)
 
@@ -226,9 +331,10 @@ async def test_model_menu_rows_details_and_flow(tmp_path: Path) -> None:
     items = menu.items()
     current = next(item for item in items if item.value == menu.current)
     assert current.label == f'{menu.current} (current)'
-    assert all(item.label == item.value for item in items if item.value != menu.current)
+    assert items[0].label == 'Custom model...'
+    assert all(item.label == item.value for item in items[1:] if item.value != menu.current)
     assert menu.index_of(menu.current) == items.index(current)
-    assert menu.index_of('nope') == 0
+    assert menu.index_of('nope') == 1
     details = menu.details(current)
     assert 'provider  openai-codex' in details and 'context   unknown' in details and 'settings  none' in details
     priced = next(item for item in items if str(item.value).startswith('anthropic:claude'))
@@ -257,6 +363,73 @@ async def test_model_menu_rows_details_and_flow(tmp_path: Path) -> None:
     assert 'settings  max_tokens=42' in menu.details(priced)
     assert run_model_flow(menu, Script(lists=[MenuResult(cancelled=True)], choices=[], texts=[]).runners) == []
     assert run_model_flow(menu, Script(lists=[pick(0)], choices=[], texts=[]).runners) == []
+
+
+async def test_browse_refocuses_the_just_edited_model(tmp_path: Path) -> None:
+    """A second Tab-edit inside the browse loop reopens the list on the model just edited, not the stale focus."""
+    context, _ = make_context(tmp_path)
+    menu = ModelMenu(context, provider='anthropic')
+    anthropic = [item for item in menu.items() if isinstance(item.value, str)]
+    first, second = anthropic[1], anthropic[3]
+    first_marker = menu.settings_marker(object(), first)
+    second_marker = menu.settings_marker(object(), second)
+    assert first_marker is not None and second_marker is not None
+    closed = MenuResult(cancelled=True)
+    script = FocusScript(
+        lists=[pick('anthropic'), first_marker, closed, second_marker, closed, closed, closed],
+        choices=[],
+        texts=[],
+    )
+    assert await open_add_model_menu(context, console=QUIET, runners=script.runners) == 'No changes.'
+    model_lists = [value for value in script.highlighted if isinstance(value, str) and value.startswith('anthropic:')]
+    assert model_lists[1:] == [first.value, second.value]
+
+
+async def test_model_menu_rebuilds_stay_off_the_event_loop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    context, _ = make_context(tmp_path)
+    menu = ModelMenu(context, provider='anthropic')
+    anthropic = [item for item in menu.items() if isinstance(item.value, str)]
+    first_marker = menu.settings_marker(object(), anthropic[1])
+    second_marker = menu.settings_marker(object(), anthropic[3])
+    assert first_marker is not None and second_marker is not None
+    loop_thread = threading.get_ident()
+    built_on: list[int] = []
+    real_init = ModelMenu.__init__
+
+    def recording_init(
+        self: ModelMenu,
+        command_context: CommandContext,
+        *,
+        provider: str | None = None,
+        discovered: Iterable[CatalogModel] = (),
+    ) -> None:
+        built_on.append(threading.get_ident())
+        real_init(self, command_context, provider=provider, discovered=discovered)
+
+    monkeypatch.setattr(ModelMenu, '__init__', recording_init)
+    script = FocusScript(
+        lists=[pick('anthropic'), first_marker, CLOSE, second_marker, CLOSE, CLOSE, CLOSE],
+        choices=[],
+        texts=[],
+    )
+    assert await open_add_model_menu(context, console=QUIET, runners=script.runners) == 'No changes.'
+    assert built_on and loop_thread not in built_on
+
+    built_on.clear()
+
+    async def signed_in(*, console: Console) -> bool:
+        return True
+
+    async def copilot_models() -> list[CatalogModel]:
+        return [
+            CatalogModel(name='github-copilot:claude-haiku-4.5', provider='github-copilot', label='claude-haiku-4.5')
+        ]
+
+    monkeypatch.setattr(model_menu.github_copilot, 'ensure_login', signed_in)
+    monkeypatch.setattr(model_menu, 'github_copilot_models', copilot_models)
+    copilot_script = Script(lists=[pick('github-copilot'), CLOSE, CLOSE], choices=[], texts=[])
+    assert await open_add_model_menu(context, console=QUIET, runners=copilot_script.runners) == 'No changes.'
+    assert built_on and loop_thread not in built_on
 
 
 async def test_open_add_model_menu_and_settings_reach_the_run(tmp_path: Path) -> None:
@@ -515,12 +688,451 @@ async def test_delete_model_through_picker_keys(
     assert 'Deleted unused:model.' in capsys.readouterr().out
 
 
-@pytest.mark.parametrize('delete_key', ['ctrl-d', 'delete'])
-def test_cannot_delete_picker_status_row(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, delete_key: str) -> None:
+def test_model_picker_search_still_accepts_d(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     context, _ = make_context(tmp_path)
-    pressed = iter(['end', delete_key, 'escape'])
+    context.store.add_model(name='unused:model')
+    pressed = iter(['/', *'used:', 'enter', 'enter'])
+    monkeypatch.setattr('pydantic_ai_pax.ui.menus.model_picker.menu_key', lambda: next(pressed))
+    result = build_model_picker(context).run()
+    assert result.item is not None and result.item.value == 'unused:model'
+
+
+@pytest.mark.parametrize('key', ['ctrl-d', 'delete', 'ctrl-e', 'ctrl-r', 'ctrl-y'])
+def test_picker_management_keys_ignore_status_rows(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, key: str) -> None:
+    context, _ = make_context(tmp_path)
+    pressed = iter(['end', key, 'escape'])
     monkeypatch.setattr('pydantic_ai_pax.ui.menus.model_picker.menu_key', lambda: next(pressed))
     assert build_model_picker(context, message='Deleted unused:model.').run().cancelled
+
+
+async def _duplicate_proxy_to_dest(context: CommandContext, *, in_use: str = 'openai@work:dest') -> str:
+    context.store.add_model(
+        name='openai:proxy', settings={'base_url': 'https://proxy.example/v1', 'api_key': 'WORK_KEY'}
+    )
+    script = Script(lists=[pick(DuplicateModel(name='openai:proxy')), CLOSE], choices=[], texts=[typed('openai:dest')])
+    result = await model_command(context, [], console=QUIET, runners=script.runners)
+    assert f"'{in_use}' already uses this model ID" in result
+    assert 'openai:dest' not in context.store.models()
+    assert context.store.model_settings('openai:dest') == {}
+    return result
+
+
+async def test_duplicate_refuses_when_a_chain_member_uses_the_new_id(tmp_path: Path) -> None:
+    context, _ = make_context(tmp_path)
+    context.settings = context.settings.model_copy(update={'chains': {'team': ['openai@work:dest', 'openai:backup']}})
+    await _duplicate_proxy_to_dest(context)
+
+
+@pytest.mark.parametrize(
+    'overrides',
+    [
+        {'run.decision_model': 'openai@work:dest'},
+        {'sessions.naming_model': 'openai@work:dest'},
+        {'models.chains': {'team': ['openai@work:dest', 'openai:backup']}},
+    ],
+)
+async def test_duplicate_refuses_when_a_project_override_uses_the_new_id(
+    tmp_path: Path, overrides: dict[str, JsonValue]
+) -> None:
+    context, _ = make_context(tmp_path)
+    context.project = ProjectSettings(path=tmp_path / '.pax' / 'settings.json', overrides=overrides)
+    await _duplicate_proxy_to_dest(context)
+
+
+async def test_duplicate_refuses_when_a_project_plugin_pin_uses_the_new_id(tmp_path: Path) -> None:
+    context, _ = make_context(tmp_path)
+    context.project = ProjectSettings(
+        path=tmp_path / '.pax' / 'settings.json',
+        plugins=(
+            PluginSettings(
+                id='coder', factory='x:Plugin', settings={'delegate_models': {'w': {'model': 'openai@work:dest'}}}
+            ),
+        ),
+    )
+    await _duplicate_proxy_to_dest(context)
+
+
+async def test_duplicate_refuses_when_another_sessions_model_uses_the_new_id(tmp_path: Path) -> None:
+    context, _ = make_context(tmp_path)
+    other = CommandContext(
+        settings=context.settings.model_copy(update={'model': 'openai@work:dest'}),
+        store=context.store,
+        apply_setting=lambda key, settings: None,
+    )
+    context.model_contexts = lambda: [other]
+    # The other session's model reaches the store only through its startup sync; drop that
+    # entry so the reference exists only in the other session's live settings.
+    assert context.store.remove_model(name='openai@work:dest')
+    await _duplicate_proxy_to_dest(context)
+
+
+async def test_duplicate_refuses_when_a_saved_chain_member_uses_the_new_id(tmp_path: Path) -> None:
+    context, _ = make_context(tmp_path)
+    context.store.save_chain(name='team', models=['openai@work:dest', 'openai:backup'])
+    await _duplicate_proxy_to_dest(context)
+
+
+async def test_duplicate_refuses_when_a_pooled_chain_member_uses_the_new_id(tmp_path: Path) -> None:
+    context, _ = make_context(tmp_path)
+    context.store.save_chain(name='team', models=['openai@*:dest', 'openai:backup'])
+    await _duplicate_proxy_to_dest(context, in_use='openai@*:dest')
+
+
+async def test_duplicate_refuses_when_a_saved_plugin_pin_uses_the_new_id(tmp_path: Path) -> None:
+    context, _ = make_context(tmp_path)
+    context.store.save_plugin(PluginSettings(id='advisor', factory='x:Plugin', settings={'model': 'openai@work:dest'}))
+    await _duplicate_proxy_to_dest(context)
+
+
+async def test_picker_settings_action_opens_the_editor(tmp_path: Path) -> None:
+    context, _ = make_context(tmp_path)
+    context.store.add_model(name='openai:source')
+    context.store.save_model_settings('openai:source', {'max_tokens': 64})
+    script = Script(
+        lists=[pick(EditModelSettings(name='openai:source')), pick('max_tokens'), CLOSE, CLOSE],
+        choices=[],
+        texts=[typed('128')],
+    )
+    result = await model_command(context, [], console=QUIET, runners=script.runners)
+    assert 'Saved max_tokens for openai:source.' in result
+    assert context.store.model_settings('openai:source') == {'max_tokens': 128}
+
+
+async def test_duplicate_refuses_a_pooled_copy_and_keeps_the_plain_models_endpoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Not a VCR test: duplicating and resolving against local storage make no model request."""
+    context, _ = make_context(tmp_path)
+    store = context.store
+    store.add_model(name='openai:x', settings={'base_url': 'https://endpoint-a.example/v1'})
+    store.add_model(name='openai:other', settings={'base_url': 'https://endpoint-b.example/v1'})
+    with pytest.raises(ValueError, match='pooled'):
+        store.duplicate_model(source='openai:other', name='openai@*:x', live_models=())
+    store.add_model(name='openai@*:y', settings={'base_url': 'https://endpoint-b.example/v1'})
+    with pytest.raises(ValueError, match='pooled'):
+        store.duplicate_model(source='openai@*:y', name='openai@*:x', live_models=())
+    assert 'openai@*:x' not in store.models()
+    assert store.model_settings('openai@*:x') == {}
+    # Every pooled account still resolves the plain model's own endpoint.
+    monkeypatch.setenv('OPENAI_API_KEY', 'sk-test')
+    for account in ('work', 'side'):
+        save_credentials(account=f'openai@{account}', value='{"token": "sk-test"}')
+    resolver = ModelResolver(console=Console(file=StringIO()), plugins=lambda: {}, store=store)
+    for account in ('work', 'side'):
+        built = await resolver.resolve(f'openai@{account}:x')
+        assert isinstance(built, Model)
+        assert httpx.URL(built.base_url or '').host == 'endpoint-a.example'
+
+
+@pytest.mark.parametrize(
+    ('source_settings', 'name'),
+    [
+        ({'base_url': 'https://proxy.example/v1'}, 'claude-agent:sonnet'),
+        ({'api_key': 'WORK_KEY'}, 'openai-codex:gpt-6'),
+    ],
+)
+def test_duplicate_refuses_another_provider_and_saves_nothing(
+    tmp_path: Path, source_settings: dict[str, JsonValue], name: str
+) -> None:
+    context, _ = make_context(tmp_path)
+    context.store.add_model(name='openai:src', settings=source_settings)
+    with pytest.raises(ValueError, match='provider and account'):
+        context.store.duplicate_model(source='openai:src', name=name, live_models=())
+    assert name not in context.store.models()
+    assert context.store.model_settings(name) == {}
+
+
+@pytest.mark.parametrize(
+    ('source', 'name'),
+    [
+        ('openai:src', 'openai@work:copy'),
+        ('openai:src', 'openai@default:copy'),
+        ('openai@work:src', 'openai:copy'),
+    ],
+)
+def test_duplicate_refuses_a_different_account(tmp_path: Path, source: str, name: str) -> None:
+    context, _ = make_context(tmp_path)
+    context.store.add_model(name=source, settings={'api_key': 'WORK_KEY'})
+    with pytest.raises(ValueError, match='provider and account'):
+        context.store.duplicate_model(source=source, name=name, live_models=())
+    assert name not in context.store.models()
+    assert context.store.model_settings(name) == {}
+
+
+@pytest.mark.parametrize(
+    ('existing', 'source', 'name'),
+    [
+        ('openai@*:y', 'openai@work:src', 'openai@work:y'),
+        ('openai:y', 'openai@work:src', 'openai@work:y'),
+        ('openai@work:b', 'openai:src', 'openai:b'),
+    ],
+)
+def test_duplicate_refuses_an_id_in_use_on_the_provider(tmp_path: Path, existing: str, source: str, name: str) -> None:
+    context, _ = make_context(tmp_path)
+    context.store.add_model(name=existing, settings={'max_tokens': 5})
+    context.store.add_model(name=source, settings={'base_url': 'https://proxy.example/v1'})
+    with pytest.raises(ValueError) as excinfo:
+        context.store.duplicate_model(source=source, name=name, live_models=())
+    assert existing in str(excinfo.value) and 'already uses this model ID' in str(excinfo.value)
+    assert name not in context.store.models()
+    assert context.store.model_settings(name) == {}
+
+
+async def test_duplicate_model_prompt_refuses_a_pooled_name(tmp_path: Path) -> None:
+    context, _ = make_context(tmp_path)
+    context.set_setting(['model', 'openai:source'])
+    context.store.save_model_settings('openai:source', {'max_tokens': 64})
+    script = Script(
+        lists=[pick(DuplicateModel(name='openai:source')), CLOSE],
+        choices=[],
+        texts=[typed('openai@*:copy')],
+    )
+    result = await model_command(context, [], console=QUIET, runners=script.runners)
+    assert 'pooled (@*) model' in result
+    assert 'openai@*:copy' not in context.store.models()
+    assert context.store.model_settings('openai@*:copy') == {}
+
+
+async def test_duplicate_model_prompt_refuses_another_provider_prefix(tmp_path: Path) -> None:
+    context, _ = make_context(tmp_path)
+    context.set_setting(['model', 'openai:source'])
+    context.store.save_model_settings('openai:source', {'max_tokens': 64})
+    script = Script(
+        lists=[pick(DuplicateModel(name='openai:source')), CLOSE],
+        choices=[],
+        texts=[typed('anthropic:copy')],
+    )
+    result = await model_command(context, [], console=QUIET, runners=script.runners)
+    assert "'openai:' prefix" in result
+    assert 'anthropic:copy' not in context.store.models()
+    assert context.store.model_settings('anthropic:copy') == {}
+
+
+def test_picker_preview_does_not_advertise_duplicate_on_a_pooled_row(tmp_path: Path) -> None:
+    context, _ = make_context(tmp_path)
+    context.store.add_model(name='openai:deployment')
+    context.store.add_model(name='openai@*:deployment')
+    menu = build_model_picker(context)
+    items = {item.value: item for item in menu._items}  # pyright: ignore[reportPrivateUsage]
+    assert 'Ctrl+Y' not in preview(menu, items['openai@*:deployment'])
+    assert 'Ctrl+Y' in preview(menu, items['openai:deployment'])
+
+
+async def test_duplicate_model_copies_settings_and_opens_the_copy_editor(tmp_path: Path) -> None:
+    context, _ = make_context(tmp_path)
+    # The source is the current, delete-protected model; copying it is still allowed.
+    context.set_setting(['model', 'openai:source'])
+    saved: dict[str, JsonValue] = {
+        'display_name': 'Source',
+        'base_url': 'https://gateway.example/v1',
+        'api_key': 'WORK_KEY',
+        'max_tokens': 64,
+        'custom_params': {'extra_body.flag': True},
+        'future_field': {'value': 3},
+    }
+    context.store.save_model_settings('openai:source', saved)
+    script = Script(
+        lists=[pick(DuplicateModel(name='openai:source')), pick('max_tokens'), CLOSE, CLOSE],
+        choices=[],
+        texts=[typed('openai:copy'), typed('128')],
+    )
+    result = await model_command(context, [], console=QUIET, runners=script.runners)
+    assert 'Duplicated openai:source as openai:copy.' in result
+    assert context.store.model_settings('openai:copy') == {**saved, 'max_tokens': 128}
+    assert context.store.model_settings('openai:source') == saved
+    assert 'openai:copy' in context.store.models()
+
+
+@pytest.mark.parametrize(
+    ('name', 'expected'),
+    [
+        ('openai:taken', 'already has a saved entry or settings'),
+        ('chain:team', 'not a fallback chain'),
+        ('openai@Invalid:copy', 'must be 1 to 32 lowercase'),
+        ('barename', 'full provider model ID'),
+        ('openai:', 'full provider model ID'),
+        (':copy', 'full provider model ID'),
+        ('chain@work:copy', 'not a fallback chain'),
+    ],
+)
+async def test_duplicate_model_refuses_taken_names_and_creates_nothing(
+    tmp_path: Path, name: str, expected: str
+) -> None:
+    context, _ = make_context(tmp_path)
+    context.set_setting(['model', 'openai:source'])
+    context.set_setting(['models.chains', '{"team": ["openai:source", "openai:backup"]}'])
+    context.store.add_model(name='openai:taken')
+    context.store.save_model_settings('openai:taken', {'max_tokens': 5})
+    before = context.store.models()
+    script = Script(lists=[pick(DuplicateModel(name='openai:source')), CLOSE], choices=[], texts=[typed(name)])
+    result = await model_command(context, [], console=QUIET, runners=script.runners)
+    assert expected in result
+    assert context.store.models() == before
+    assert context.store.model_settings('openai:taken') == {'max_tokens': 5}
+    assert 'chain:team' not in context.store.models()
+
+
+async def test_duplicate_model_carries_inherited_connection_settings(tmp_path: Path) -> None:
+    context, _ = make_context(tmp_path)
+    context.store.save_model_settings('openai:my-vllm', {'base_url': 'https://vllm.internal/v1', 'api_key': 'WORK_KEY'})
+    script = Script(
+        lists=[pick(DuplicateModel(name='openai@work:my-vllm')), CLOSE, CLOSE],
+        choices=[],
+        texts=[typed('openai@work:my-vllm-2')],
+    )
+    result = await model_command(context, [], console=QUIET, runners=script.runners)
+    assert 'Duplicated openai@work:my-vllm as openai@work:my-vllm-2.' in result
+    # base_url inherits from the plain row; api_key does not cross profiles.
+    assert context.store.model_settings('openai@work:my-vllm-2') == {'base_url': 'https://vllm.internal/v1'}
+    # The default profile is another account, so duplicating to it is refused.
+    with pytest.raises(ValueError, match='provider and account'):
+        context.store.duplicate_model(source='openai:my-vllm', name='openai@default:my-vllm-2', live_models=[])
+    assert context.store.model_settings('openai@default:my-vllm-2') == {}
+
+
+async def test_duplicate_model_refuses_when_the_new_id_is_in_use_on_another_account(tmp_path: Path) -> None:
+    context, _ = make_context(tmp_path)
+    context.store.add_model(name='openai:proxy', settings={'base_url': 'https://proxy.example/v1'})
+    context.store.add_model(name='openai@work:dest')
+    script = Script(
+        lists=[pick(DuplicateModel(name='openai:proxy')), CLOSE],
+        choices=[],
+        texts=[typed('openai:dest')],
+    )
+    result = await model_command(context, [], console=QUIET, runners=script.runners)
+    assert "'openai@work:dest' already uses this model ID" in result
+    assert 'openai:dest' not in context.store.models()
+    assert context.store.model_settings('openai:dest') == {}
+
+
+async def test_duplicate_model_name_taken_at_save_creates_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    context, _ = make_context(tmp_path)
+    context.set_setting(['model', 'openai:source'])
+    context.store.save_model_settings('openai:source', {'max_tokens': 64})
+
+    def taken(
+        *,
+        source: str,
+        name: str,
+        live_models: Iterable[str] = (),
+    ) -> None:
+        raise ValueError(f'{name!r} already has a saved entry or settings. Nothing was changed.')
+
+    monkeypatch.setattr(context.store, 'duplicate_model', taken)
+    script = Script(
+        lists=[pick(DuplicateModel(name='openai:source')), CLOSE],
+        choices=[],
+        texts=[typed('openai:copy')],
+    )
+    result = await model_command(context, [], console=QUIET, runners=script.runners)
+    assert 'already has a saved entry or settings. Nothing was changed.' in result
+    assert 'openai:copy' not in context.store.models()
+    assert context.store.model_settings('openai:source') == {'max_tokens': 64}
+
+
+@pytest.mark.parametrize('answer', [TextInputResult(cancelled=True), typed('')])
+async def test_duplicate_model_cancel_creates_nothing(tmp_path: Path, answer: TextInputResult) -> None:
+    context, _ = make_context(tmp_path)
+    context.set_setting(['model', 'openai:source'])
+    context.store.save_model_settings('openai:source', {'max_tokens': 64})
+    before = context.store.models()
+    script = Script(
+        lists=[pick(DuplicateModel(name='openai:source')), CLOSE],
+        choices=[],
+        texts=[answer],
+    )
+    assert await model_command(context, [], console=QUIET, runners=script.runners) == 'No changes.'
+    assert context.store.models() == before
+    assert context.store.model_settings('openai:source') == {'max_tokens': 64}
+
+
+def test_picker_duplicate_key_only_acts_on_ordinary_models(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    context, _ = make_context(tmp_path)
+    context.set_setting(['model', 'openai:deployment'])
+    context.store.save_chain(name='best', models=['openai:deployment'])
+    context.store.add_model(name='openai@*:deployment')
+    for focus in (
+        'openai:deployment',
+        'openai@*:deployment',
+        'chain:best',
+        ModelPickerAction.ADD,
+        ModelPickerAction.NEW_CHAIN,
+    ):
+        pressed = iter(['ctrl-y', 'escape'])
+        monkeypatch.setattr('pydantic_ai_pax.ui.menus.model_picker.menu_key', lambda: next(pressed))
+        result = build_model_picker(context, focus=focus).run()
+        if focus == 'openai:deployment':
+            assert result.item is not None and result.item.value == DuplicateModel(name='openai:deployment')
+        else:
+            assert result.cancelled
+
+
+async def test_ordinary_picker_actions_return_to_the_updated_model(tmp_path: Path) -> None:
+    context, _ = make_context(tmp_path)
+    context.set_setting(['model', 'openai:old'])
+    context.store.add_model(name='openai:other')
+    script = FocusScript(
+        lists=[pick(EditDisplayLabel(name='openai:other')), CLOSE],
+        choices=[],
+        texts=[typed('Work')],
+    )
+    assert 'Saved' in await model_command(context, [], console=QUIET, runners=script.runners)
+    assert context.settings.model == 'openai:old'
+    assert display_label(context.store, 'openai:other').startswith('Work')
+    # The reopened picker starts on the edited model, not the current one.
+    assert script.highlighted[-1] == 'openai:other'
+
+
+async def test_label_cancel_keeps_the_entry(tmp_path: Path) -> None:
+    context, _ = make_context(tmp_path)
+    context.set_setting(['model', 'openai:old'])
+    script = Script(
+        lists=[pick(EditDisplayLabel(name='openai:old')), CLOSE],
+        choices=[],
+        texts=[TextInputResult(cancelled=True)],
+    )
+    assert await model_command(context, [], console=QUIET, runners=script.runners) == 'No changes.'
+    assert context.store.model_settings('openai:old') == {}
+    assert 'openai:old' in SettingsStore(context.store.path).models()
+
+
+def test_duplicate_model_store_refuses_a_taken_name_and_copies_settingless_models(tmp_path: Path) -> None:
+    context, _ = make_context(tmp_path)
+    store = context.store
+    store.add_model(name='openai:src', settings={'base_url': 'https://example.com/v1'})
+    store.add_model(name='openai:taken')
+    with pytest.raises(ValueError, match='already has a saved entry or settings'):
+        store.duplicate_model(source='openai:src', name='openai:taken', live_models=[])
+    store.duplicate_model(source='openai:taken', name='openai:copy', live_models=[])
+    assert 'openai:copy' in store.models()
+    assert store.model_settings('openai:copy') == {}
+
+
+@pytest.mark.parametrize('shortcut', ['ctrl-e', 'ctrl-r'])
+def test_picker_keys_on_an_ordinary_model(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shortcut: str) -> None:
+    context, _ = make_context(tmp_path)
+    context.set_setting(['model', 'openai:deployment'])
+    pressed = iter([shortcut])
+    monkeypatch.setattr('pydantic_ai_pax.ui.menus.model_picker.menu_key', lambda: next(pressed))
+    result = build_model_picker(context).run()
+    assert result.item is not None
+    expected = (
+        EditDisplayLabel(name='openai:deployment')
+        if shortcut == 'ctrl-r'
+        else EditModelSettings(name='openai:deployment')
+    )
+    assert result.item.value == expected
+
+
+def test_duplicate_skips_unreadable_saved_chains_and_unparseable_live_models(tmp_path: Path) -> None:
+    store = SettingsStore(tmp_path / 'config.db')
+    store.add_model(name='openai:src', settings={'base_url': 'https://example.com/v1'})
+    with closing(sqlite3.connect(store.path)) as connection, connection:
+        connection.execute("INSERT INTO model_chains VALUES ('broken', 'not json')")
+    store.duplicate_model(source='openai:src', name='openai:copy', live_models=['openai@Invalid:copy'])
+    assert 'openai:copy' in store.models()
 
 
 @pytest.mark.parametrize('confirmation', [MenuResult(cancelled=True), MenuResult(), pick(False)])
@@ -764,7 +1376,9 @@ def test_cloudflare_clef_does_not_require_chat_sdk(monkeypatch: pytest.MonkeyPat
     no_chat_import.assert_not_called()
 
 
-async def test_shell_registers_model_subcommands_and_deprecated_aliases(tmp_path: Path) -> None:
+async def test_shell_registers_model_subcommands_and_deprecated_aliases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     store = SettingsStore(tmp_path / 'config.db')
     shell = create_shell(
         Agent(TestModel()),
@@ -800,6 +1414,8 @@ async def test_shell_registers_model_subcommands_and_deprecated_aliases(tmp_path
         with pytest.raises(ValueError, match='opens a terminal menu or prompt'):
             await commands.execute_async('/model_settings unsaved:three')
     assert 'unsaved:three' not in store.models()
+    monkeypatch.setattr('pydantic_ai_pax.ui.menus.field_menu.menu_key', lambda: 'escape')
+    assert await commands.execute_async('/model_settings test') == 'No changes.'
 
 
 @pytest.mark.parametrize(
@@ -819,12 +1435,12 @@ def test_context_window_row_stores_and_clears(tmp_path: Path, model: str) -> Non
     assert 'context_window' not in store.model_settings(model)
 
 
-def test_a_chain_has_no_context_window_row(tmp_path: Path) -> None:
-    """Each model in a chain keeps its own window, so the chain's settings do not offer one."""
+def test_a_chain_has_no_context_window_or_display_label(tmp_path: Path) -> None:
+    """Each model in a chain keeps its own context window and display label."""
     store = SettingsStore(tmp_path / 'config.db')
     store.save_chain(name='pair', models=['anthropic:claude-sonnet-4-5', 'openai:gpt-5'])
     source = ModelSettingsSource(store, 'chain:pair', settings_as='anthropic:claude-sonnet-4-5')
-    assert 'context_window' not in [row.key for row in source.rows()]
+    assert {'context_window', 'display_name'}.isdisjoint(row.key for row in source.rows())
 
 
 def test_model_details_show_the_saved_context_window(tmp_path: Path) -> None:
@@ -935,5 +1551,6 @@ def test_model_picker_preview_wraps_to_its_pane(
     pane = [line.partition(' \u2502 ')[2] for line in frame if ' \u2502 ' in line]
     assert name in ''.join(pane)
     assert ' '.join(' '.join(pane).split()).endswith('removes this model and its settings after confirmation.')
+    assert 'Enter selects this model for the next prompt.' in ' '.join(' '.join(pane).split())
     if columns == 120:
         assert any('Ctrl+D or Delete removes this model and its' in line for line in pane)

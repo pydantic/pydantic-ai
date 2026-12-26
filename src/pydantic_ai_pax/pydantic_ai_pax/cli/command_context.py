@@ -22,6 +22,7 @@ from pydantic_ai_pax.config import (
     resolve_settings,
 )
 from pydantic_ai_pax.config.managed import LoadedManaged, layer_settings, load_managed_settings
+from pydantic_ai_pax.config.model_references import MODEL_REFERENCES, model_references
 from pydantic_ai_pax.config.project_settings import ProjectSettings, repository_directories, with_current_approvals
 from pydantic_ai_pax.config.settings_store import SettingsStore, setting_json
 from pydantic_ai_pax.ui import telemetry
@@ -58,6 +59,8 @@ class CommandContext:
     Differs for a plugin's `settings_from`, and for a chain, which shows its first model's; when a chain runs,
     its overrides apply to every model, and each model gets its own family's defaults.
     """
+    model_contexts: Callable[[], Sequence['CommandContext']] = lambda: ()
+    """Other live contexts sharing this model store, read when duplicate checks live references."""
     edits: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     """Held by each save, so the terminal's `/set` menu, typed commands, and the web UI, each on its own thread, never lose one."""
     settings_for: Callable[[ProjectSettings], Settings] | None = None
@@ -245,6 +248,19 @@ class CommandContext:
         from pydantic_ai_pax.models.chains import chains
 
         return chains(self.store, self.settings)
+
+    def live_model_references(self) -> set[str]:
+        """Every model ID referenced by this session, the other live sessions, or their projects."""
+        referenced: set[str] = set()
+        for context in (self, *self.model_contexts()):
+            referenced.update(model_references(context.project.overrides))
+            referenced.update(
+                model_references(
+                    {key: context.setting(key) for key in MODEL_REFERENCES},
+                    plugins=(plugin.settings for plugin in context.project.plugins),
+                )
+            )
+        return referenced
 
     def models(self) -> list[str]:
         """The saved `/model` list, then the `chains` setting's chains it does not hold."""

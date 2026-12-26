@@ -23,9 +23,9 @@ everything it does, in detail. For an overview with screenshots, start with the
 |---|---|
 | `/help` | List every command, including those plugins add |
 | `/model [NAME]` | Pick a saved model or fallback chain, or select `NAME`, adding it first if needed |
-| `/model add [NAME]` | Browse providers and their models |
+| `/model add [NAME]` | Browse providers or add a custom model by ID |
 | `/model decision [NAME\|off]` | Pick, set, or turn off the [decision model](#a-decision-model) |
-| `/model settings [NAME]` | Edit a saved model's request and thinking settings |
+| `/model settings [NAME]` | Edit a model's display label and request settings |
 | `/model chains` | Open the `/model` picker on its fallback chains (alias `/chain`) |
 | `/effort [VALUE\|reset]` | View or set the active model's reasoning effort |
 | `/fast [on\|off\|ultrafast]` | Codex speed (ultrafast by default where offered), shown only for `openai-codex:` models |
@@ -1085,7 +1085,7 @@ The currently configured model is kept in the list when upgrading.
 | --- | --- |
 | `/model` | Pick a saved model or chain, add one, or edit or delete one |
 | `/model NAME` | Select `NAME`, adding it first if needed |
-| `/model add` | Browse providers and their models |
+| `/model add` | Browse providers or add a custom model by ID |
 | `/model add NAME` | The same as `/model NAME` |
 | `/model decision` | Pick the [decision model](#a-decision-model), type one, or turn it off |
 | `/model decision NAME` | Set `run.decision_model` to `NAME` |
@@ -1120,6 +1120,30 @@ The current model, the saved default, and a model `sessions.naming_model` or
 the setting with `/set KEY VALUE`. **Keep model** or Esc cancels
 without changing anything.
 
+Choose **Custom model...** at the top of `/model add`, or in a provider's model
+list, to enter a model absent from the catalog. The wizard asks for a provider,
+its exact model ID (without the provider prefix), and an optional display label.
+Esc before the label is accepted saves nothing. After creation, the terminal
+opens settings for the endpoint, API key, and request parameters, then selects
+the model when you leave settings.
+
+In `/model`, **Ctrl+E** opens an ordinary model's settings and **Ctrl+R** edits its
+display label. **Ctrl+Y** copies an ordinary model's saved settings to a new model
+under a new ID, then opens the copy's settings; only the terminal picker has this
+shortcut. The copy keeps the source's provider and account exactly as written, so
+only the model ID changes, and a pooled (`@*`) model can neither be copied nor
+created by duplicating; to use another provider or account, add the model by hand.
+The copy keeps the source's display label and any inherited endpoint or API key.
+Pax refuses the duplicate, changing nothing, when the new ID is already in use
+on that provider, on any account; choose another ID or add the model by hand.
+The check covers models in use in this Pax process or saved in the database, not
+a model that another running Pax process takes only from its project file. An
+account's model uses the endpoint saved for the plain name when it has none of its
+own. Plugin pins in other shapes are not inventoried. These keys still edit and
+rename fallback chains on chain rows.
+**Display label** is cosmetic: menus show it alongside the provider-qualified ID,
+and requests keep using that ID. Clear or reset the label to show the ID alone.
+
 `/model add` opens a searchable provider list, then a model picker for that provider.
 Esc from the model list returns to providers. Providers are unique prefixes from
 the merged catalog, including `openai-codex`. Its suggestions include
@@ -1128,8 +1152,10 @@ the merged catalog, including `openai-codex`. Its suggestions include
 depends on your account. Unknown prices and context limits are not inferred.
 
 The model catalog combines genai-prices' catalog
-filtered to providers Pydantic AI can run, plus core's own model list, plus
-whatever you have set now. Cloudflare suggestions use a representative verified set of native
+filtered to providers Pydantic AI can run, plus core's own model list, plus your saved
+models without an account prefix (custom ones included) and plugin models. When
+authenticated discovery returns models for a provider, they replace that provider's
+entries. Cloudflare suggestions use a representative verified set of native
 chat models and the Clef decision models, under `cloudflare-decisions:`; embedding and image IDs are excluded. The left side shows model names and marks the current
 model; token counts stay in the details. The right side shows the provider, context window,
 prices, and any settings you have saved for that model. Enter
@@ -6156,6 +6182,6 @@ There is no separate Pax coverage check. The Pax source (`src/pydantic_ai_pax`) 
 because it runs only in `tests/pax/test_reload.py`'s subprocesses on a copy of the package, where
 coverage cannot attribute it. A Pax-only change reports `src/pydantic_ai_pax/*` alongside
 `tests/pax/*` in the coverage report, and a harness-only change does too, since both run the Pax
-suite — so the fast tier reports the same Pax source the full run gates and a Pax change that fails
+suite, so the fast tier reports the same Pax source the full run gates and a Pax change that fails
 coverage fails it on the PR itself. Passing Pax
 test jobs alone does not mean the coverage gate has passed.
