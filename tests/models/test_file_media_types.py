@@ -174,6 +174,31 @@ async def test_openai_chat_sends_an_audio_alias_in_its_format(
     assert formats == [{'audio/mp3': 'mp3', 'audio/x-wav': 'wav'}[media_type]]
 
 
+@pytest.mark.skipif(not openai_available(), reason='openai not installed')
+@pytest.mark.vcr()
+@pytest.mark.parametrize('source', ['binary', 'url'])
+async def test_openai_chat_sends_audio_whose_media_type_has_parameters(
+    allow_model_requests: None,
+    openai_api_key: str,
+    request_capture: RequestCapture,
+    assets_path: Path,
+    disable_ssrf_protection_for_vcr: None,
+    source: str,
+):
+    if source == 'binary':
+        audio = BinaryContent(assets_path.joinpath('marcelo.mp3').read_bytes(), media_type='audio/mpeg;codecs=mp3')
+    else:
+        audio = AudioUrl('https://cdn.openai.com/API/docs/audio/alloy.wav', media_type='audio/wav;codecs=1')
+    provider = OpenAIProvider(api_key=openai_api_key, http_client=request_capture.client)
+    agent = Agent(OpenAIChatModel('gpt-audio-1.5', provider=provider))
+
+    await agent.run(['What is said in this clip? One sentence.', audio])
+
+    [message] = _ChatBody.validate_python(request_capture.body('/chat/completions'))['messages']
+    formats = [part['input_audio']['format'] for part in message['content'] if 'input_audio' in part]
+    assert formats == [{'binary': 'mp3', 'url': 'wav'}[source]]
+
+
 @pytest.mark.skipif(not anthropic_available(), reason='anthropic not installed')
 @pytest.mark.vcr()
 async def test_anthropic_sends_image_jpg_as_jpeg(

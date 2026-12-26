@@ -599,6 +599,8 @@ def test_binary_content_unknown_media_type():
         ('video/mp4;codecs=avc1', 'mp4'),
         ('text/plain;charset=utf-8', 'txt'),
         ('application/pdf;charset=binary', 'pdf'),
+        ('application/json;charset=utf-8', 'json'),
+        ('application/custom;charset=utf-8', 'bin'),
         # Without parameters, the value is looked up as is.
         ('application/pdf ', 'bin'),
     ],
@@ -617,6 +619,9 @@ def test_binary_content_format_ignores_media_type_parameters(media_type: str, fo
         (AudioUrl('https://example.com/a', media_type='audio/mpeg;codecs=mp3'), 'mp3'),
         (VideoUrl('https://example.com/a', media_type='video/mp4;codecs=avc1'), 'mp4'),
         (DocumentUrl('https://example.com/a', media_type='text/plain;charset=utf-8'), 'txt'),
+        (DocumentUrl('https://example.com/a', media_type='application/pdf;charset=binary'), 'pdf'),
+        (DocumentUrl('https://example.com/a', media_type='application/yaml;charset=utf-8'), 'yaml'),
+        (DocumentUrl('https://example.com/a', media_type='application/custom;charset=utf-8'), 'bin'),
         (UploadedFile(file_id='f', provider_name='openai', media_type='application/pdf;charset=binary'), 'pdf'),
     ],
 )
