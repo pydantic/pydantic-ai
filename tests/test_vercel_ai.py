@@ -2319,7 +2319,7 @@ async def test_merged_text_parts_round_trip(parts: list[TextPart]):
     whether the message was dumped or streamed.
 
     Our citations' anchors are moved onto the merged text, so each still selects the text it did before. The
-    provider's raw citations stay server-side: they aren't in the UI part's `provider_details`.
+    provider's raw citations are left out of the part's metadata: they aren't in the UI part's `provider_details`.
 
     Unit test: merging is the adapter's own transformation, and no recorded response has merged text parts with both
     providers' citation shapes.
@@ -18308,7 +18308,8 @@ def _answer_beside_private_search() -> list[ModelMessage]:
 
 
 def test_dump_messages_keeps_only_replay_keys_of_part_provider_details():
-    """Retrieval data a provider puts in a part's `provider_details` doesn't reach the client; the keys replay needs do.
+    """Retrieval data a provider puts in a part's `provider_details` is left out of the part's metadata;
+    the keys replay needs do.
 
     Not VCR-backed: `ui_visibility='private'` is set by a capability, and no model returns this shape offline.
     """

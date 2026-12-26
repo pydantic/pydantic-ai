@@ -15686,7 +15686,8 @@ _RETRIEVAL_DETAILS = {
 
 @requires_ag_ui('0.1.19')
 def test_dump_messages_keeps_only_replay_keys_of_thinking_and_file_provider_details() -> None:
-    """Retrieval data a provider puts in a part's `provider_details` doesn't reach the client; the keys replay needs do.
+    """Retrieval data a provider puts in a part's `provider_details` is left out of the part's metadata;
+    the keys replay needs do.
 
     Not VCR-backed: no model returns this shape offline, and the claim is about the dumped carriers.
     """

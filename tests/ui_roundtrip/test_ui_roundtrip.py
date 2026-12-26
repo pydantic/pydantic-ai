@@ -931,7 +931,7 @@ SCENARIOS = [
             ),
         },
         # Thinking, file and native parts carrying both keys replay reads and keys nothing reads: the read keys
-        # are sent to the client, the unread ones stay on the server.
+        # are sent to the client, the unread ones are left out of the part's metadata.
         seed=[
             ModelRequest(parts=[UserPromptPart('Question 0')]),
             ModelResponse(

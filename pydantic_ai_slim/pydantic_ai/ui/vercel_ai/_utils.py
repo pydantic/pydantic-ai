@@ -156,8 +156,8 @@ def dump_provider_metadata(
         {'id': 'test_id', 'provider_name': 'test_provider', 'provider_details': {'phase': 'final'}}
     """
     if 'provider_details' in kwargs:
-        # Only the keys replay needs go to the client. The rest, such as a provider's retrieved citation text, stay
-        # server-side, as `ui_visibility` hides a tool's result but not the text it fed.
+        # Only the keys replay needs go into the part's metadata. The rest, such as a provider's raw citations, is left
+        # out.
         details = kwargs['provider_details']
         # A callable `ProviderDetailsDelta` (a streamed delta's transient merge callback, which resolves to a
         # concrete dict only once applied to its part) is not a dict, so it drops here as it does in JSON

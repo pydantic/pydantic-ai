@@ -9995,7 +9995,7 @@ def _replayed_provider_details(  # pyright: ignore[reportUnusedFunction]
 
     Those are `_KEPT_PART_DETAILS_KEYS` and the part kind's `_REPLAYED_PART_DETAILS_KEYS`, plus the tool search keys
     for a tool search part; a Google Interactions native step passes whole. The rest, such as a provider's raw
-    citations, stay on the server.
+    citations, are left out of the part's metadata.
     """
     if (
         details

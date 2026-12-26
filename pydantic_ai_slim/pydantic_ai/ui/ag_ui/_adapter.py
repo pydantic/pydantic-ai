@@ -885,8 +885,8 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
         - `NativeToolReturnPart.provider_details` is lost.
         - A `ThinkingPart`'s and a `FilePart`'s `provider_details` keep only the keys needed
           to continue the conversation, such as Gemini's `thought_signature`; the rest, which can hold retrieval
-          or citation data, never reach the client. A `CompactionPart`'s go whole, since replay needs its
-          `signature` and `encrypted_content`.
+          or citation data, is left out of the part's metadata. A `CompactionPart`'s go whole, since replay needs
+          its `signature` and `encrypted_content`.
         - `tool_kind` is lost when `ag_ui_version < '0.1.11'` (before its `encrypted_value` carrier
           existed), so typed tool parts reload as their base classes.
         - A failed, denied, interrupted or skipped (native) tool return keeps its `tool_kind`, but reloads as a
