@@ -194,6 +194,7 @@ RUNNABLE_HARNESS_PAGES = frozenset(
         'temporal.md',
         'timers.md',
         'tool-budgets.md',
+        'tool-sources.md',
         'wrap-up-at-limits.md',
     }
 )
@@ -2447,6 +2448,27 @@ async def model_logic(  # noqa: C901
     elif isinstance(m, ToolReturnPart) and m.tool_name == 'open_ticket_count':
         # docs/agent.md: the run user ID
         return ModelResponse(parts=[TextPart('You have 3 open tickets.')])
+    elif (
+        isinstance(m, UserPromptPart)
+        and m.content == 'How long do I have to return an item?'
+        and any(t.name == 'search_docs' for t in info.function_tools)
+    ):
+        # docs/harness/tool-sources.md: the user's own tool returns sources in metadata
+        return ModelResponse(
+            parts=[
+                ToolCallPart(
+                    tool_name='search_docs',
+                    args={'query': 'return policy'},
+                    tool_call_id='pyd_ai_tool_call_id',
+                )
+            ]
+        )
+    elif (
+        isinstance(m, ToolReturnPart)
+        and m.tool_name == 'search_docs'
+        and m.content == 'Returns are accepted within 30 days of purchase.'
+    ):
+        return ModelResponse(parts=[TextPart('Returns are accepted within 30 days of purchase.')])
     elif isinstance(m, ToolReturnPart) and m.tool_name == 'calculate_answer':
         return ModelResponse(
             parts=[TextPart('The answer to the ultimate question of life, the universe, and everything is 42.')]
