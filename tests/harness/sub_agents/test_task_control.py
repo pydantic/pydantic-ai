@@ -36,6 +36,7 @@ from pydantic_ai.capabilities import (
     AbstractCapability,
     HandleDeferredToolCalls,
     PrefixTools,
+    ResolveModelId,
     SelectModel,
     Toolset,
     on_event,
@@ -5624,6 +5625,41 @@ async def test_a_content_filter_after_a_model_switch_names_the_new_model(switch_
     parent = Agent(delegate_in_parallel('worker', 1), deps_type=type(None), capabilities=[sub_agents])
     result = await parent.run('go')
     assert 'Content filtered by function:second.' in result.output
+
+
+@pytest.mark.parametrize('switch_step', [None, 1, 2])
+async def test_a_model_alias_is_preserved_only_without_a_request_hook_swap(switch_step: int | None) -> None:
+    """Local models fail with and without a request hook replacing a string-resolved model."""
+
+    def blocked(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        raise ContentFilterError('blocked')
+
+    second = FunctionModel(blocked, model_name='second')
+    first = TestModel(model_name='first') if switch_step is not None else second
+
+    class SwitchModel(AbstractCapability[None]):
+        async def before_model_request(
+            self, ctx: RunContext[None], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            if switch_step is not None and ctx.run_step >= switch_step:
+                request_context.model = second
+            return request_context
+
+    child = Agent(
+        'chain:review',
+        name='worker',
+        defer_model_check=True,
+        capabilities=[ResolveModelId(lambda ctx, name: first), SwitchModel()],
+    )
+    child.tool_plain(name='step')(lambda: 'ok')
+    parent = Agent(
+        delegate_in_parallel('worker', 1),
+        deps_type=type(None),
+        capabilities=[SubAgents[None](agents=[SubAgent(child, on_model_error='return')])],
+    )
+    result = await parent.run('go')
+    expected = 'chain:review' if switch_step is None else 'function:second'
+    assert f'Content filtered by {expected}.' in result.output
 
 
 def _task_reports(ctx: RunContext[None]) -> DelegationReports:

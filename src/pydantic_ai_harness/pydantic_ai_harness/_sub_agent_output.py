@@ -81,8 +81,9 @@ class ServingModelRecorder(AbstractCapability[Any]):
     ) -> ModelRequestContext:
         model = request_context.model
         if self.model is None or model.model_id != self.model.model_id:
-            # Preserve a resolver's name (e.g. `chain:review`) rather than naming its internal fallback model.
-            self.answered_by = request_context.model_id or model.model_id
+            # Preserve a resolver's name only while a hook has not replaced the resolved model.
+            selected_id = request_context.model_id if model is ctx.model else None
+            self.answered_by = selected_id or model.model_id
         return request_context
 
     async def after_model_request(
