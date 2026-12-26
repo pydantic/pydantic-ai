@@ -1150,11 +1150,16 @@ def takes_run_context(callable_obj: Callable[..., Any]) -> bool:
 
 
 def is_call_ctx(annotation: Any) -> bool:
-    """Return whether the annotation is `RunContext`, parameterized or through a type alias."""
+    """Return whether the annotation is `RunContext`, parameterized, `Annotated`, or through a type alias."""
     from ._run_context import RunContext
 
     seen_aliases: set[int] = set()
-    while typing_objects.is_typealiastype(alias := get_origin(annotation) or annotation):
+    while True:
+        # `Annotated` and a type alias can wrap each other in any order, so unwrap both in one loop.
+        annotation = unwrap_annotated(annotation)
+        alias = get_origin(annotation) or annotation
+        if not typing_objects.is_typealiastype(alias):
+            break
         if id(alias) in seen_aliases:  # A circular alias never resolves to a concrete type.
             return False
         seen_aliases.add(id(alias))

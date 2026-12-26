@@ -1534,13 +1534,25 @@ agent = Agent('test', tools=[ctx_tool], deps_type=int)
 
 
 @pytest.mark.skipif(sys.version_info < (3, 12), reason='PEP 695 type alias syntax requires Python 3.12+')
-def test_pep695_recursive_type_alias_ctx():
+@pytest.mark.parametrize(
+    'alias_source',
+    ['type Loop = Loop', "from typing import Annotated\ntype Loop = Annotated[Loop, 'meta']"],
+    ids=['plain', 'annotated'],
+)
+def test_pep695_recursive_type_alias_ctx(alias_source: str):
+    """A cyclic type alias never resolves to a concrete type, so `is_call_ctx` returns `False` instead of looping.
+
+    Not an end-to-end test: a cyclic alias has no concrete type for schema generation, so predicate
+    termination is the only observable contract. Unwrapping `Annotated` must also not make a
+    non-context type count as context.
+    """
     from pydantic_ai._utils import is_call_ctx
 
     namespace: dict[str, Any] = {}
-    exec('type Loop = Loop', namespace)
+    exec(alias_source, namespace)
     # A self-referential alias unwraps to itself, so it must not be treated as a `RunContext` (or loop forever).
     assert is_call_ctx(namespace['Loop']) is False
+    assert is_call_ctx(Annotated[int, 'meta']) is False
 
 
 @pytest.mark.skipif(sys.version_info < (3, 12), reason='PEP 695 type alias syntax requires Python 3.12+')
@@ -1574,6 +1586,187 @@ agent = Agent('test', deps_type=int)
 
 @agent.tool
 def ctx_tool(x: int, ctx: Ctx) -> int:
+    return x
+    """)
+
+
+def test_annotated_ctx_decorator(create_module: Callable[[str], Any]):
+    """A direct `Annotated[RunContext[...], ...]` tool parameter is recognized as context at registration.
+
+    Not a VCR test: `RunContext` classification is a local signature check when
+    the tool is built, so a recorded model response adds no coverage.
+    """
+    mod = create_module("""
+from typing import Annotated
+
+from pydantic_ai import Agent, RunContext
+
+agent = Agent('test', deps_type=int)
+
+
+@agent.tool
+def ctx_tool(ctx: Annotated[RunContext[int], 'meta'], x: int) -> int:
+    return x + ctx.deps
+    """)
+    result = mod.agent.run_sync('foobar', deps=5)
+    assert result.output == snapshot('{"ctx_tool":5}')
+
+
+def test_annotated_ctx_tools_list(create_module: Callable[[str], Any]):
+    """A direct `Annotated[RunContext[...], ...]` in `tools=[...]` is recognized as context at registration.
+
+    Not a VCR test: `RunContext` classification is a local signature check when
+    the tool is built, so a recorded model response adds no coverage.
+    """
+    mod = create_module("""
+from typing import Annotated
+
+from pydantic_ai import Agent, RunContext
+
+
+def ctx_tool(ctx: Annotated[RunContext[int], 'meta'], x: int) -> int:
+    return x + ctx.deps
+
+
+agent = Agent('test', tools=[ctx_tool], deps_type=int)
+    """)
+    result = mod.agent.run_sync('foobar', deps=5)
+    assert result.output == snapshot('{"ctx_tool":5}')
+
+
+def test_annotated_ctx_plain_validator_is_context(create_module: Callable[[str], Any]):
+    """Schema-replacing metadata such as `PlainValidator` on a `RunContext` parameter doesn't turn it
+    into a model argument: it is injected as context like a bare `RunContext`, the validator never
+    runs, and `tool_plain` rejects it.
+
+    Not a VCR test: `RunContext` classification is a local signature check when
+    the tool is built, so a recorded model response adds no coverage.
+    """
+    mod = create_module("""
+from typing import Annotated
+
+from pydantic import PlainValidator
+
+from pydantic_ai import Agent, RunContext, Tool
+
+calls: list[object] = []
+
+
+def f(value: object) -> object:
+    calls.append(value)
+    return value
+
+
+class Deps:
+    value = 5
+
+
+def t(ctx: Annotated[RunContext[Deps], PlainValidator(f)], x: int) -> int:
+    return x + ctx.deps.value
+
+
+agent = Agent('test', tools=[t], deps_type=Deps)
+tool_schema = Tool(t).function_schema.json_schema
+""")
+    assert 'ctx' not in mod.tool_schema['properties']
+
+    result = mod.agent.run_sync('foobar', deps=mod.Deps())
+    assert result.output == snapshot('{"t":5}')
+    assert mod.calls == []
+
+    with pytest.raises(UserError, match='RunContext annotations can only be used with tools that take context'):
+        mod.agent.tool_plain(mod.t)
+
+
+def test_annotated_ctx_output_type(create_module: Callable[[str], Any]):
+    """An output function whose parameter is `Annotated[RunContext[...], ...]` receives the context.
+
+    Not a VCR test: `RunContext` classification is a local signature check when
+    the tool is built, so a recorded model response adds no coverage.
+    """
+    mod = create_module("""
+from typing import Annotated
+
+from pydantic_ai import Agent, RunContext
+
+
+def output_fn(ctx: Annotated[RunContext[int], 'meta']) -> str:
+    return f'deps={ctx.deps}'
+
+
+agent = Agent('test', output_type=output_fn, deps_type=int)
+    """)
+    result = mod.agent.run_sync('foobar', deps=5)
+    assert result.output == 'deps=5'
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason='PEP 695 type alias syntax requires Python 3.12+')
+def test_pep695_alias_of_annotated_ctx(create_module: Callable[[str], Any]):
+    """A PEP 695 alias of `Annotated[RunContext[...], ...]` is recognized as context at registration.
+
+    Not a VCR test: `RunContext` classification is a local signature check when
+    the tool is built, so a recorded model response adds no coverage.
+    """
+    mod = create_module("""
+from typing import Annotated
+
+from pydantic_ai import Agent, RunContext
+
+type Ctx = Annotated[RunContext[int], 'meta']
+
+
+def ctx_tool(ctx: Ctx, x: int) -> int:
+    return x + ctx.deps
+
+
+agent = Agent('test', tools=[ctx_tool], deps_type=int)
+    """)
+    result = mod.agent.run_sync('foobar', deps=5)
+    assert result.output == snapshot('{"ctx_tool":5}')
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason='PEP 695 type alias syntax requires Python 3.12+')
+def test_annotated_type_alias_ctx(create_module: Callable[[str], Any]):
+    """`Annotated` around a PEP 695 alias of `RunContext` is recognized as context at registration.
+
+    Not a VCR test: `RunContext` classification is a local signature check when
+    the tool is built, so a recorded model response adds no coverage.
+    """
+    mod = create_module("""
+from typing import Annotated
+
+from pydantic_ai import Agent, RunContext
+
+type Ctx = RunContext[int]
+
+
+def ctx_tool(ctx: Annotated[Ctx, 'meta'], x: int) -> int:
+    return x + ctx.deps
+
+
+agent = Agent('test', tools=[ctx_tool], deps_type=int)
+    """)
+    result = mod.agent.run_sync('foobar', deps=5)
+    assert result.output == snapshot('{"ctx_tool":5}')
+
+
+def test_annotated_ctx_second_position(create_module: Callable[[str], Any]):
+    """An `Annotated[RunContext[...], ...]` outside first position is rejected at registration.
+
+    Not a VCR test: `RunContext` classification is a local signature check when
+    the tool is built, so a recorded model response adds no coverage.
+    """
+    with pytest.raises(UserError, match='RunContext annotations can only be used as the first argument'):
+        create_module("""
+from typing import Annotated
+
+from pydantic_ai import Agent, RunContext
+
+agent = Agent('test', deps_type=int)
+
+
+@agent.tool
+def ctx_tool(x: int, ctx: Annotated[RunContext[int], 'meta']) -> int:
     return x
     """)
 
