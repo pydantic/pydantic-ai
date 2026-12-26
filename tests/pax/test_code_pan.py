@@ -11,7 +11,7 @@ from rich.text import Text
 from termflow.ansi.utils import visible_length
 
 from pydantic_ai import PartDeltaEvent, PartEndEvent, PartStartEvent, TextPart, TextPartDelta
-from pydantic_ai_pax.ui.prompt.code_pan import CodeText
+from pydantic_ai_pax.ui.prompt.code_pan import CODE, CodeText
 from pydantic_ai_pax.ui.prompt.prompt_surface import ARROW_COLUMNS, WHEEL_COLUMNS, PromptSurface
 from pydantic_ai_pax.ui.prompt.prompt_transcript import MarkdownBlock, TranscriptBuffer, encode
 from pydantic_ai_pax.ui.rendering import theme
@@ -263,7 +263,8 @@ def test_a_reload_keeps_the_offsets() -> None:
     assert screen.lines()[1] == '… bravo charlie del…'
 
 
-def test_a_theme_change_repaints_the_scrollbar_and_ellipsis() -> None:
+def test_a_theme_change_repaints_the_scrollbar_and_ellipsis(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv('COLORTERM', 'truecolor')
     names = ['default']
     screen = Screen(width=20, height=16)
     with theme.use(lambda: names[0], output=screen.terminal):
@@ -284,6 +285,14 @@ def test_a_theme_change_repaints_the_scrollbar_and_ellipsis() -> None:
             muted, accent = theme.color(theme.MUTED).lower(), theme.color(theme.ACCENT).removeprefix('bold ').lower()
             assert colours['…'] == muted
             assert colours['━'] == colours['→'] == accent
+
+
+def test_evicting_code_lines_releases_all_the_characters_they_were_charged() -> None:
+    render = partial(render_markdown, thinking=False, colors='truecolor', mark_code=True)
+    block = TranscriptBuffer(max_chars=20).markdown(render=render, width=20)
+    for _ in range(50):
+        block.write(CODE + 'ab\n')
+    assert (block.lines, block.chars) == (10, 20)
 
 
 @pytest.mark.parametrize('line', ['ab日本語cd👩‍👩‍👧ef🇫🇷gh é́ij', 'plain text of some length'])

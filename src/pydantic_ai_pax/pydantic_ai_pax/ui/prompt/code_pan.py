@@ -4,6 +4,7 @@ The transcript keeps each code line whole. Only painting clips it, so copies, pl
 prints on exit read the full line.
 """
 
+from array import array
 from bisect import bisect_left, bisect_right
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -32,9 +33,9 @@ class CodeText:
     def __init__(self, text: Text) -> None:
         """`text` must be safe to replay, with no tabs."""
         self.text = text
-        self._starts = [0]
+        self._starts = array('I', [0])
         """Each cluster's first character, then the line's length."""
-        self._columns = [0]
+        self._columns = array('I', [0])
         """Each cluster's first cell, then the line's width."""
         for cluster in iter_graphemes(text.plain):
             self._starts.append(self._starts[-1] + len(cluster))

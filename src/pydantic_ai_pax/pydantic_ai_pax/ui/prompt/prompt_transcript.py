@@ -294,7 +294,7 @@ class _Lines:
         for line in done:
             decoded = self._decoder.decode_line(line.removesuffix('\r'))[-self.max_chars :]
             self.lines.append(_Line(decoded, theme_name=started))
-            self.chars += len(decoded)
+            self.chars += len(self.lines[-1].text)
             started = theme.painted_in()
         self.pending_theme = started
         self._prune()
