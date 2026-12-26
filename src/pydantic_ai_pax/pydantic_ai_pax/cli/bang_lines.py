@@ -9,7 +9,8 @@ from typing import TypeAlias
 
 import anyio
 from anyio import create_memory_object_stream, create_task_group
-from anyio.streams.memory import MemoryObjectSendStream
+from anyio.abc import TaskGroup
+from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
 from rich.text import Text
 
 from pydantic_ai_pax.ui.prompt.interrupts import Interrupts
@@ -83,12 +84,7 @@ class BangLines:
         try:
             with send, receive:
                 async with create_task_group() as group:
-
-                    async def spawn() -> None:
-                        async for line, execute in receive:
-                            group.start_soon(self._run, line, execute)
-
-                    group.start_soon(spawn)
+                    group.start_soon(self._spawn, group, receive)
                     self._starts = send
                     try:
                         yield
@@ -100,7 +96,7 @@ class BangLines:
                 raise errors.exceptions[0] from None
             raise  # pragma: no cover -- a line failing beside a failing session
         finally:
-            # Those the session ended before `spawn` started them.
+            # Those the session ended before `_spawn` started them.
             self.lines.clear()
 
     @property
@@ -119,6 +115,10 @@ class BangLines:
         self._starts.send_nowait((line, execute))
         self.lines.append(line)
         return line
+
+    async def _spawn(self, group: TaskGroup, starts: MemoryObjectReceiveStream[tuple[BangLine, _Execute]]) -> None:
+        async for line, execute in starts:
+            group.start_soon(self._run, line, execute)
 
     async def _run(self, line: BangLine, execute: _Execute) -> None:
         try:

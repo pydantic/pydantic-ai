@@ -372,7 +372,8 @@ async def test_a_line_that_cannot_start_is_not_listed() -> None:
     ran: list[BangLine] = []
 
     async def execute(line: BangLine) -> None:
-        ran.append(line)  # pragma: no cover -- neither line starts
+        # Neither line starts.
+        ran.append(line)  # pragma: no cover
 
     async with lines.opened():
         # The session ends before the line's task starts.
