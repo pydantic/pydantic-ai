@@ -6047,6 +6047,63 @@ def test_openai_compatible_open_weight_family(model_name: str, thinking: dict[st
 
 @pytest.mark.skipif(not openai_imports(), reason='openai not installed')
 @pytest.mark.parametrize(
+    ('model_name', 'release'),
+    [
+        (
+            'Qwen3.8-Flash-Next-oQ4e-mtp',
+            {
+                'supports_thinking': True,
+                'thinking_enabled_by_default': True,
+                'openai_reasoning_efforts': frozenset({'none', 'low', 'medium', 'xhigh'}),
+                'openai_chat_supports_multiple_system_messages': False,
+                'openai_chat_supports_document_input': False,
+                'supports_audio_file_input': False,
+            },
+        ),
+        (
+            'Qwen4-35B-A3B-8bit',
+            {
+                'supports_thinking': True,
+                'thinking_enabled_by_default': True,
+                'openai_reasoning_efforts': frozenset({'none', 'low', 'high', 'xhigh'}),
+                'supports_inline_system_prompts': True,
+                'needs_sealed_system_blocks': True,
+                'openai_chat_supports_document_input': False,
+            },
+        ),
+        (
+            'Muse-Glimmer-1.5-30B-8bit',
+            {
+                'supports_thinking': True,
+                'thinking_always_enabled': True,
+                'thinking_enabled_by_default': True,
+                'openai_reasoning_efforts': frozenset({'low', 'medium', 'high', 'xhigh'}),
+                'needs_sealed_system_blocks': True,
+                'openai_chat_supports_document_input': False,
+                'supports_audio_file_input': False,
+            },
+        ),
+        (
+            'DeepSeek-V4.1-Flash-1214-oQ2.5e-mtp',
+            {
+                'supports_thinking': True,
+                'openai_reasoning_efforts': frozenset({'none', 'low', 'high', 'max'}),
+                'openai_chat_supports_max_reasoning_effort': True,
+                'supports_inline_system_prompts': True,
+            },
+        ),
+    ],
+)
+def test_openai_compatible_self_hosted_open_weight_release(model_name: str, release: dict[str, Any]):
+    """A self-hosted server's name for a listed open-weight release adds the release's flags, read from its chat
+    template, to what the same name gets behind a `vendor/` prefix, which a gateway would use.
+    """
+    vendor_prefixed = _normalize(OpenAICompatibleProvider.model_profile(f'self-hosted/{model_name}'))
+    assert _normalize(OpenAICompatibleProvider.model_profile(model_name)) == vendor_prefixed | release
+
+
+@pytest.mark.skipif(not openai_imports(), reason='openai not installed')
+@pytest.mark.parametrize(
     ('model_name', 'thinking'),
     [
         ('nemotron-3-super', _HYBRID_THINKING),
