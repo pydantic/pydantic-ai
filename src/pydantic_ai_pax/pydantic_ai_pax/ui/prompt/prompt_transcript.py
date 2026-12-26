@@ -533,8 +533,8 @@ class MarkdownBlock(io.StringIO):
     def rows(self, *, width: int, pan: bool = False) -> tuple[str, ...]:
         """Rows at `width`; the cache follows theme, source, and `details`, not just width.
 
-        With `pan`, each line of a code block wider than `width` is one row holding the whole line, and an
-        empty row under the block stands for its scrollbar. `code_row` paints both.
+        With `pan`, a code block wider than `width` has one empty row for each line and one for its scrollbar.
+        `code_row` paints them.
         """
         source = None if self.source is None else len(self.source)
         expanded = self.details and self.expanded is not None
@@ -551,7 +551,7 @@ class MarkdownBlock(io.StringIO):
                 run = self._code_run(lines, top=len(rows), width=width, block=blocks) if code and pan else None
                 if run is not None:
                     runs.append(run)
-                    rows += [*(encode(line.text) for line in run.lines), '']
+                    rows += [''] * (len(lines) + 1)
                     continued += [False] * (len(lines) + 1)
                     continue
                 for line in lines:

@@ -9,6 +9,7 @@ import pytest
 from rich.console import Console
 from rich.text import Text
 from termflow.ansi.utils import visible_length
+from wcwidth import iter_graphemes
 
 from pydantic_ai import PartDeltaEvent, PartEndEvent, PartStartEvent, TextPart, TextPartDelta
 from pydantic_ai_pax.ui.prompt.code_pan import CODE, CodeText
@@ -91,6 +92,17 @@ def test_the_vertical_wheel_over_long_code_scrolls_the_transcript() -> None:
     before = screen.lines()
     send(screen, wheel(64, row=row))
     assert screen.lines()[3] == before[0]
+
+
+def test_the_row_under_the_scroll_hint_does_not_pan() -> None:
+    screen = screen_with('```\n' + f'{LONG}\n' * 20 + '```', height=12)
+    send(screen, wheel(64, row=2))
+    before = screen.lines()
+    assert before[6] == 'alpha bravo charlie…' != before[7], 'the hint covers the last transcript row'
+    send(screen, wheel(WHEEL_RIGHT, row=8))
+    assert screen.lines() == before
+    send(screen, wheel(WHEEL_RIGHT, row=7))
+    assert screen.lines()[6] == '… bravo charlie del…'
 
 
 def test_the_arrows_step_and_the_thumb_drags_without_selecting() -> None:
@@ -228,6 +240,18 @@ async def test_a_streaming_block_pans_as_it_grows_and_keeps_its_offset_once_lexe
     assert screen.lines()[1:4] == ['… bravo charlie del…', '…', '← ─━━━━━━───────── →']
 
 
+def test_a_growing_block_measures_each_line_once() -> None:
+    render = partial(render_markdown, thinking=False, colors='truecolor', mark_code=True)
+    block = TranscriptBuffer().markdown(render=render, width=20, streaming=True)
+    block.write(f'{CODE}{LONG}\n')
+    first = block.code_row(0, width=20)
+    block.write(f'{CODE}short\n')
+    second = block.code_row(0, width=20)
+    assert first is not None and second is not None
+    assert len(second.run.lines) == 2
+    assert second.line is first.line
+
+
 def test_selected_code_is_found_in_the_source() -> None:
     source = f'alpha\n\n```\n{LONG}\n```'
     screen = screen_with(source)
@@ -261,6 +285,25 @@ def test_a_reload_keeps_the_offsets() -> None:
     screen.surface.resize_notice()
     screen.surface.paint(ROWS)
     assert screen.lines()[1] == '… bravo charlie del…'
+
+
+def test_a_transcript_from_before_code_panned_pans_once_it_renders_again() -> None:
+    screen = screen_with(FENCED)
+    transcript = screen.surface.transcript
+    [block] = [item for item in transcript._items if isinstance(item, MarkdownBlock)]  # pyright: ignore[reportPrivateUsage]
+    for line in block._stream.lines:  # pyright: ignore[reportPrivateUsage]
+        del vars(line)['code'], vars(line)['_unwrapped']
+    del vars(block)['_offsets'], vars(block)['_runs'], vars(transcript)['pan_code']
+    TranscriptBuffer.rebind(transcript)
+    screen.surface.resize_notice()
+    screen.surface.paint(ROWS)
+    assert screen.lines()[1:3] == ['alpha bravo charlie', 'delta echo foxtrot g'], 'its lines were not marked as code'
+
+    screen.terminal.resize(width=22, height=16)
+    screen.surface.resize_notice()
+    screen.surface.paint(ROWS)
+    send(screen, wheel(WHEEL_RIGHT, row=2))
+    assert screen.lines()[1] == '… bravo charlie delta…'
 
 
 def test_a_theme_change_repaints_the_scrollbar_and_ellipsis(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -298,12 +341,14 @@ def test_evicting_code_lines_releases_all_the_characters_they_were_charged() -> 
 @pytest.mark.parametrize('line', ['ab日本語cd👩‍👩‍👧ef🇫🇷gh é́ij', 'plain text of some length'])
 def test_clipping_never_splits_a_character_or_changes_the_width(line: str) -> None:
     code = CodeText(Text(line))
+    clusters = list(iter_graphemes(line))
     assert code.cells == visible_length(line)
     for offset in range(code.cells):
         for width in range(4, code.cells):
             row = Text.from_ansi(code.paint(offset=offset, width=width, encode=encode)).plain
             assert visible_length(row) <= width
-            assert row.strip(' …') in line
+            shown = list(iter_graphemes(row.strip(' …')))
+            assert shown in [clusters[start : start + len(shown)] for start in range(len(clusters))]
             if row.endswith('…') and len(row) > 1:
                 assert visible_length(row) == width, 'the right ellipsis stays at the edge'
 
