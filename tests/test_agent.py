@@ -58,6 +58,7 @@ from pydantic_ai import (
     RetryInfo,
     RunContext,
     SpeechPart,
+    StatePart,
     SystemPromptPart,
     TemplateStr,
     TextPart,
@@ -119,6 +120,7 @@ from tests.canonical_system_utils import StampedModel
 from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
 
 if TYPE_CHECKING:
+    from pydantic_ai import RunContext as TypeCheckingRunContext
     from pydantic_ai.models.openai import OpenAIChatModel
     from pydantic_ai.providers.alibaba import AlibabaProvider
     from pydantic_ai.providers.anthropic import AnthropicProvider
@@ -11703,6 +11705,40 @@ def test_instructions_decorator_with_parenthesis():
             conversation_id=IsStr(),
         )
     )
+
+
+@pytest.mark.skipif(sys.version_info < (3, 14), reason='an unquoted `TYPE_CHECKING`-only hint needs PEP 649')
+def test_functions_hinted_with_type_checking_only_names_are_told_apart_by_their_parameters():
+    """Instructions, system prompt, state and output validator functions hinted with a `TYPE_CHECKING`-only import.
+
+    On 3.14+ such a hint is evaluated lazily, and telling whether a function takes `RunContext`
+    counts its parameters without evaluating it.
+    """
+    agent = Agent('test')
+
+    @agent.instructions
+    def instructions(ctx: TypeCheckingRunContext) -> str:
+        return f'Answer in step {ctx.run_step}.'
+
+    @agent.system_prompt
+    def system_prompt(ctx: TypeCheckingRunContext) -> str:
+        return f'Be brief, step {ctx.run_step}.'
+
+    @agent.state(authority='operator')
+    def mode(ctx: TypeCheckingRunContext) -> str:
+        return f'shopping, step {ctx.run_step}'
+
+    @agent.output_validator
+    def shout(ctx: TypeCheckingRunContext, output: str) -> str:
+        return f'{output.upper()} at step {ctx.run_step}'
+
+    result = agent.run_sync('Hello')
+    request = result.all_messages()[0]
+    assert isinstance(request, ModelRequest)
+    assert request.instructions == 'Answer in step 1.'
+    assert [part.content for part in request.parts if isinstance(part, SystemPromptPart)] == ['Be brief, step 0.']
+    assert [part.text for part in request.parts if isinstance(part, StatePart)] == ['shopping, step 1']
+    assert result.output == 'SUCCESS (NO TOOL CALLS) at step 1'
 
 
 def test_instructions_with_message_history():

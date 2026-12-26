@@ -1029,6 +1029,21 @@ def own_annotations(cls: type) -> dict[str, Any]:
     return dict(inspect.get_annotations(cls))
 
 
+def signature_parameters(func: Callable[..., Any]) -> Mapping[str, inspect.Parameter]:
+    """The parameters of `func`, without forcing lazy (PEP 649) evaluation of its annotations.
+
+    On Python 3.14+ `inspect.signature` evaluates the annotations it reads, so a hint naming a
+    `TYPE_CHECKING`-only import raises `NameError` even where only the parameters are needed, such
+    as telling a function that takes `RunContext` from one that doesn't. `Format.FORWARDREF` leaves
+    such a hint as a `ForwardRef`.
+    """
+    if sys.version_info >= (3, 14):
+        import annotationlib
+
+        return inspect.signature(func, annotation_format=annotationlib.Format.FORWARDREF).parameters
+    return inspect.signature(func).parameters
+
+
 def prepend_class_annotations(cls: type, extra: dict[str, Any]) -> None:
     """Declare `extra` on `cls` ahead of the annotations written on it, for a later `@dataclass` to pick up.
 
