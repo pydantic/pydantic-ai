@@ -1,0 +1,272 @@
+"""`SIGTERM`, `SIGHUP` and a closed terminal end `chat` as `/exit` does, saving what the turn made so far.
+
+Not VCR tests: the signals land in local `FunctionModel` turns with no provider request.
+"""
+
+import os
+import signal
+import subprocess
+import sys
+import threading
+from collections.abc import AsyncIterator
+from io import StringIO
+from pathlib import Path
+from types import FrameType
+
+import anyio
+import anyio.lowlevel
+import anyio.to_thread
+import pytest
+from rich.console import Console
+
+from pydantic_ai import Agent
+from pydantic_ai.messages import ModelMessage
+from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStore
+from pydantic_ai_pax import chat
+from pydantic_ai_pax.config import PluginSettings
+from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.plugins import Plugin, SessionEnd
+from pydantic_ai_pax.runtime import termination
+from pydantic_ai_pax.runtime.termination import SHUTDOWN_LIMIT, end_on_signals
+from tests._timeouts import READINESS_WAIT_TIMEOUT
+from tests.pax.test_app_edges import inputs
+
+if sys.platform == 'win32':
+    pytest.skip('Pax handles neither signal on Windows', allow_module_level=True)
+
+import termios
+
+ENDED: list[str] = []
+"""What `Ends` saw, since the loader builds the plugin itself."""
+
+
+class Ends(Plugin):
+    """Records the session's end, during which another signal comes."""
+
+    async def on_session_end(self, event: SessionEnd) -> None:
+        if signal.getsignal(signal.SIGTERM) is signal.SIG_DFL:
+            ENDED.append('a second SIGTERM kills')
+            signal.raise_signal(signal.SIGHUP)
+        else:
+            ENDED.append('no signal yet')
+            signal.raise_signal(signal.SIGTERM)
+        await anyio.lowlevel.checkpoint()
+        ENDED.append(event.reason)
+
+
+@pytest.fixture
+def limits(monkeypatch: pytest.MonkeyPatch) -> list[tuple[float, int]]:
+    """The time limits set, which would otherwise end the test process."""
+    ENDED.clear()
+    limits: list[tuple[float, int]] = []
+
+    def record(seconds: float, status: int) -> None:
+        limits.append((seconds, status))
+
+    monkeypatch.setattr(termination, '_exit_after', record)
+    return limits
+
+
+async def run_chat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, signum: signal.Signals | None = None, plugins: bool = True
+) -> None:
+    """`chat` through one turn, which `signum` interrupts after part of its reply."""
+
+    async def reply(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'partial reply'
+        if signum is not None:
+            signal.raise_signal(signum)
+            await anyio.sleep_forever()
+
+    inputs(monkeypatch, ['go', '/exit'])
+    resumable: list[str] = []
+    try:
+        await chat(
+            Agent(FunctionModel(stream_function=reply)),
+            deps=None,
+            console=Console(file=StringIO()),
+            store=SettingsStore(tmp_path / 'config.db'),
+            builtin_plugins=[PluginSettings(id='ends', factory='tests.pax.test_termination:Ends')] if plugins else [],
+            on_resumable_exit=lambda session_id, folder: resumable.append(session_id),
+        )
+    finally:
+        assert len(resumable) == 1
+
+
+async def saved(folder: Path) -> str:
+    """The messages of the one conversation saved."""
+    store = SqliteSessionStore(database=folder / 'sessions.db')
+    [summary] = await store.listing()
+    return str((await store.get(conversation_id=summary.id)).messages)
+
+
+@pytest.mark.parametrize('signum', [signal.SIGTERM, signal.SIGHUP])
+async def test_a_signal_during_a_turn_saves_the_reply_and_ends_the_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limits: list[tuple[float, int]], signum: signal.Signals
+) -> None:
+    """The `SIGHUP` that comes as the plugin ends neither kills the process nor gives it more time."""
+    with pytest.raises(SystemExit) as exited:
+        await run_chat(tmp_path, monkeypatch, signum=signum)
+    assert exited.value.code == 128 + signum
+    assert ENDED == ['a second SIGTERM kills', 'exit']
+    assert 'partial reply' in await saved(tmp_path)
+    assert limits == [(SHUTDOWN_LIMIT, 128 + signum)]
+    assert signal.getsignal(signal.SIGTERM) is signal.getsignal(signal.SIGHUP) is signal.SIG_DFL
+
+
+async def test_a_signal_while_the_session_closes_lets_it_finish(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limits: list[tuple[float, int]]
+) -> None:
+    with pytest.raises(SystemExit) as exited:
+        await run_chat(tmp_path, monkeypatch)
+    assert exited.value.code == 128 + signal.SIGTERM
+    assert ENDED == ['no signal yet', 'exit']
+
+
+async def test_ignored_and_handled_signals_stay_as_they_are(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limits: list[tuple[float, int]]
+) -> None:
+    """`nohup` ignores `SIGHUP`, and an application that embeds `chat` may handle `SIGTERM` itself."""
+    handled: list[int] = []
+
+    def handle(signum: int, frame: FrameType | None) -> None:
+        handled.append(signum)
+
+    before = signal.signal(signal.SIGHUP, signal.SIG_IGN), signal.signal(signal.SIGTERM, handle)
+    try:
+        with end_on_signals():
+            signal.raise_signal(signal.SIGHUP)
+            signal.raise_signal(signal.SIGTERM)
+        assert (handled, limits) == ([signal.SIGTERM], [])
+        await run_chat(tmp_path, monkeypatch, plugins=False)
+        assert (signal.getsignal(signal.SIGHUP), signal.getsignal(signal.SIGTERM)) == (signal.SIG_IGN, handle)
+    finally:
+        signal.signal(signal.SIGHUP, before[0])
+        signal.signal(signal.SIGTERM, before[1])
+
+
+async def test_a_handled_sigterm_stays_handled_after_a_sighup(limits: list[tuple[float, int]]) -> None:
+    def handle(signum: int, frame: FrameType | None) -> None:
+        raise AssertionError('no SIGTERM comes')  # pragma: no cover
+
+    before = signal.signal(signal.SIGTERM, handle)
+    try:
+        with pytest.raises(SystemExit), end_on_signals():
+            signal.raise_signal(signal.SIGHUP)
+            assert signal.getsignal(signal.SIGTERM) is handle
+    finally:
+        signal.signal(signal.SIGTERM, before)
+
+
+async def test_a_signal_before_the_session_starts_cancels_its_start(limits: list[tuple[float, int]]) -> None:
+    with pytest.raises(SystemExit), end_on_signals() as ending:
+        signal.raise_signal(signal.SIGTERM)
+        await anyio.lowlevel.checkpoint()
+        with anyio.CancelScope() as scope:
+            ending.cancels(scope)
+            await anyio.sleep_forever()
+
+
+@pytest.mark.parametrize(('signalled', 'code'), [(True, 128 + signal.SIGTERM), (False, 0)])
+async def test_a_signal_overrides_a_restart(limits: list[tuple[float, int]], signalled: bool, code: int) -> None:
+    """`/update` ends `chat` with a `SystemExit` that restarts Pax."""
+    with pytest.raises(SystemExit) as exited, end_on_signals():
+        if signalled:
+            signal.raise_signal(signal.SIGTERM)
+        raise SystemExit(0)
+    assert exited.value.code == code
+
+
+def test_outside_the_main_thread_the_signals_are_left_alone() -> None:
+    seen: list[bool] = []
+
+    async def main() -> None:
+        with end_on_signals():
+            seen.append(signal.getsignal(signal.SIGTERM) is signal.SIG_DFL)
+
+    thread = threading.Thread(target=anyio.run, args=(main,))
+    thread.start()
+    thread.join()
+    assert seen == [True]
+
+
+async def test_output_goes_nowhere_only_once_its_terminal_is_gone(limits: list[tuple[float, int]]) -> None:
+    leader, follower = os.openpty()
+    stderr = os.dup(2)
+    try:
+        os.dup2(follower, 2)
+        with pytest.raises(SystemExit), end_on_signals():
+            signal.raise_signal(signal.SIGHUP)
+            assert os.isatty(2)
+            os.close(leader)
+            with pytest.raises(OSError):
+                os.write(2, b'lost')
+            signal.raise_signal(signal.SIGHUP)
+            assert os.write(2, b'nowhere') == 7
+    finally:
+        os.dup2(stderr, 2)
+        os.close(stderr)
+        os.close(follower)
+
+
+def test_the_time_limit_ends_the_process(monkeypatch: pytest.MonkeyPatch) -> None:
+    exits: list[int] = []
+    monkeypatch.setattr(os, '_exit', exits.append)
+    termination._exit_after(0, 143)  # pyright: ignore[reportPrivateUsage]
+    assert exits == [143]
+
+
+@pytest.mark.subprocess(reason='only a process with a controlling terminal gets `SIGHUP` as that terminal closes')
+@pytest.mark.slow(reason='starts a real session in a fresh interpreter and waits for it to shut down')
+async def test_closing_the_terminal_during_a_turn_saves_the_reply_and_the_finished_line(tmp_path: Path) -> None:
+    """The kernel sends the signal, and every later write to the terminal fails with `EIO`."""
+    leader, follower = os.openpty()
+    termios.tcsetwinsize(follower, (40, 120))
+    with (tmp_path / 'stderr').open('w+') as stderr:
+        process = subprocess.Popen(
+            [sys.executable, '-m', 'tests.pax.termination_script', str(tmp_path)],
+            stdin=follower,
+            stdout=follower,
+            stderr=stderr,
+            start_new_session=True,
+            cwd=tmp_path,
+            env={
+                **{name: value for name, value in os.environ.items() if not name.startswith('COVERAGE_')},
+                'PYTHONPATH': str(Path(__file__).parents[2]),
+                'TERM': 'xterm-256color',
+            },
+        )
+        os.close(follower)
+        screen = b''
+
+        def read_until(text: bytes) -> None:
+            nonlocal screen
+            while text not in screen:
+                screen += os.read(leader, 65536)
+
+        async def shows(text: str) -> None:
+            await anyio.to_thread.run_sync(read_until, text.encode(), abandon_on_cancel=True)
+
+        try:
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await shows('ready')
+                os.write(leader, b'!until [ -e release ]; do sleep 0.01; done; echo line-$((1+1))\r')
+                await shows('Ctrl+B')
+                os.write(leader, b'\x02')
+                await shows('to background')
+                os.write(leader, b'go\r')
+                await shows('partial reply')
+                (tmp_path / 'release').touch()
+                await shows('line-2')
+                os.close(leader)
+                status = await anyio.to_thread.run_sync(process.wait, abandon_on_cancel=True)
+        finally:
+            process.kill()
+            process.wait()
+        stderr.seek(0)
+        assert status == 128 + signal.SIGHUP, stderr.read()
+    messages = await saved(tmp_path)
+    assert 'partial reply' in messages
+    assert 'line-2' in messages
+    assert (tmp_path / 'ended').read_text() == 'exit'

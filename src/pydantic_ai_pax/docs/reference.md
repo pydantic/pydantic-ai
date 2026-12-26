@@ -4219,8 +4219,8 @@ a new session; `--session-id` then names it. `--continue` works with `-p` and
 `--web`, and takes `--fork-session` like `--resume SESSION-ID`. Only one of
 `--continue` and the `--resume` flags can be given.
 
-When a terminal session ends, with `/exit`, Ctrl+D, a second Ctrl+C, or an error, Pax prints the
-command that resumes the session the terminal showed:
+When a terminal session ends, with `/exit`, Ctrl+D, a second Ctrl+C, a termination signal, or an error,
+Pax prints the command that resumes the session the terminal showed:
 
 ```text
 Resume this session with:
@@ -4240,8 +4240,14 @@ When the folder was removed, for example with its worktree, Pax says so and prin
 whose browser can continue the session where you are. The line above the command quotes the folder
 and session ID it names as it would an argument, since pasting both lines runs that line too, and
 nothing prints when one of them cannot be quoted. Nothing prints for a session no prompt or `/rename`
-was saved in, or when `/update` restarts Pax. `-p`, `--web`, and `acp` print no command, and a process that is
-killed, such as by closing the terminal, cannot print one.
+was saved in, or when `/update` restarts Pax. `-p`, `--web`, and `acp` print no command.
+
+On macOS and Linux, `SIGTERM`, `SIGHUP`, and closing the terminal also end a terminal session cleanly. Pax
+cancels the running turn and saves its partial reply and the output of finished `!` lines, then plugins get
+`on_session_end`. It exits with status 143 for `SIGTERM` and 129 for `SIGHUP`. If this takes longer than 8
+seconds, Pax exits anyway. A `SIGTERM` after the first signal ends it at once; a repeated `SIGHUP` does not,
+because closing one terminal can send several. A `SIGHUP` that is ignored, as under `nohup`, stays ignored.
+Nothing can save the turn when Pax is killed with `SIGKILL`.
 
 From Python, `chat(on_resumable_exit=...)` receives that session's ID and folder.
 
