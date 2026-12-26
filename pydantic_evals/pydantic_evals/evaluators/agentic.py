@@ -530,17 +530,17 @@ def _diff_arguments(actual: dict[str, Any], expected: dict[str, Any], match_mode
 
 def _pairs_bool_with_number(actual: object, expected: object) -> bool:
     """Whether two values that compare equal pair a boolean with a number anywhere, as `True == 1` does."""
-    # An explicit stack: `==` accepts JSON nested deeper than Python's recursion limit.
+    # An explicit stack, so that walking deeply nested JSON can't raise `RecursionError`.
     pairs = [(actual, expected)]
     while pairs:
-        actual, expected = pairs.pop()
-        if isinstance(actual, bool) != isinstance(expected, bool):
-            if isinstance(actual, Number) and isinstance(expected, Number):
+        left, right = pairs.pop()
+        if isinstance(left, bool) != isinstance(right, bool):
+            if isinstance(left, Number) and isinstance(right, Number):
                 return True
-        elif is_str_dict(actual) and is_str_dict(expected):
-            pairs.extend((value, expected[key]) for key, value in actual.items())
-        elif is_list(actual) and is_list(expected):
-            pairs.extend(zip(actual, expected))
+        elif is_str_dict(left) and is_str_dict(right):
+            pairs.extend((value, right[key]) for key, value in left.items())
+        elif is_list(left) and is_list(right):
+            pairs.extend(zip(left, right))
     return False
 
 
