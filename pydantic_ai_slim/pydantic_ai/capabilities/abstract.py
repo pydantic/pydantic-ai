@@ -2590,9 +2590,6 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         `handler()` runs `before_output_validate`, output validation with
         `on_output_validate_error` recovery, and `after_output_validate`. Returning without calling
         `handler()` skips that lifecycle; calling it multiple times runs the lifecycle each time.
-        With a union output type, if the handler is called more than once, the picked member is
-        the one from the call whose result is returned; if anything else is returned, or several
-        calls returned the same object, it's the one from the last of those calls.
         """
         return await handler(output)
 

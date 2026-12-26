@@ -89,25 +89,6 @@ Usage `OutputValidatorFunc[AgentDepsT, T]`.
 DEFAULT_OUTPUT_TOOL_DESCRIPTION = 'The final response which ends this conversation'
 
 
-class _OutputValidationState:
-    """Per-invocation state shared by the validate and process handlers of one output.
-
-    `state` is the kind from the most recent successful validation. `handler_results`
-    records `(result, kind)` pairs as each validate-handler call returns, after
-    `after_output_validate` has run; recoveries from `on_output_validate_error` are not
-    recorded, so they come with no picked member. When `wrap_output_validate` returns,
-    `run_output_validate_hooks` freezes `picked_state` from the most recent recorded
-    result that is the returned value, else the last validation's `state` — before any
-    process hook can transform the value.
-    """
-
-    def __init__(self) -> None:
-        self.state: Any = None
-        self.handler_results: list[tuple[Any, Any]] = []
-        self.picked_state: Any = None
-        self.has_picked_state: bool = False
-
-
 def _build_output_handlers(
     processor: BaseOutputProcessor[OutputDataT],
     *,
@@ -117,31 +98,27 @@ def _build_output_handlers(
 ) -> tuple[
     Callable[[RawOutput], Awaitable[Any]],
     Callable[[Any], Awaitable[Any]],
-    _OutputValidationState,
 ]:
     """Build validate and process handlers that delegate to `processor.hook_validate`/`hook_execute`.
 
     Output hooks see the **semantic value** (what the model was asked to produce), not the
     internal dict-wrapped shape used by Pydantic validation. Each processor decides what its
     semantic value looks like via its `hook_validate`/`hook_execute` methods, and opaque
-    per-invocation state (e.g. the resolved union member) flows through the shared
-    `_OutputValidationState`, which `run_output_validate_hooks` fills in as handler calls return.
+    per-invocation state (e.g. the resolved union member) flows through the closure.
     """
-    validation_state = _OutputValidationState()
+    state: Any = None
 
     async def do_validate(data: RawOutput) -> Any:
-        semantic, validation_state.state = processor.hook_validate(
-            data, run_context=run_context, allow_partial=allow_partial
-        )
+        nonlocal state
+        semantic, state = processor.hook_validate(data, run_context=run_context, allow_partial=allow_partial)
         return semantic
 
     async def do_process(output: Any) -> Any:
-        resolved_state = validation_state.picked_state if validation_state.has_picked_state else validation_state.state
         return await processor.hook_execute(
-            output, resolved_state, run_context=run_context, wrap_validation_errors=wrap_validation_errors
+            output, state, run_context=run_context, wrap_validation_errors=wrap_validation_errors
         )
 
-    return do_validate, do_process, validation_state
+    return do_validate, do_process
 
 
 def _isinstance_maybe_generic(value: object, type_: type[Any] | NewType) -> bool:
@@ -355,7 +332,6 @@ async def run_output_validate_hooks(
     do_validate: Callable[[RawOutput], Awaitable[Any]],
     allow_partial: bool = False,
     wrap_validation_errors: bool = True,
-    validation_state: _OutputValidationState | None = None,
 ) -> Any:
     """Run `wrap_output_validate` around the complete output-validation lifecycle.
 
@@ -369,37 +345,22 @@ async def run_output_validate_hooks(
     async def lifecycle(output: RawOutput) -> Any:
         output = await capability.before_output_validate(run_context, output_context=output_context, output=output)
 
-        recovered = False
         try:
             validated = await do_validate(output)
         except (ValidationError, ModelRetry) as e:
             if allow_partial:
                 raise
-            recovered = True
             validated = await capability.on_output_validate_error(
                 run_context, output_context=output_context, output=output, error=e
             )
 
-        result = await capability.after_output_validate(run_context, output_context=output_context, output=validated)
-        if validation_state is not None and not recovered:
-            validation_state.handler_results.append((result, validation_state.state))
-        return result
+        return await capability.after_output_validate(run_context, output_context=output_context, output=validated)
 
     try:
         with output_pipeline_scope():
-            result = await capability.wrap_output_validate(
+            return await capability.wrap_output_validate(
                 run_context, output_context=output_context, output=output, handler=lifecycle
             )
-        if validation_state is not None:
-            # Freeze the picked member now, before process hooks can transform the value:
-            # the most recent handler result that is the returned value, else the last
-            # validation's kind, exactly as a single handler call would dispatch.
-            validation_state.picked_state = next(
-                (kind for value, kind in reversed(validation_state.handler_results) if value is result),
-                validation_state.state,
-            )
-            validation_state.has_picked_state = True
-        return result
     except (ValidationError, ModelRetry) as e:
         if wrap_validation_errors:
             raise make_retry_signal(e, run_context) from e
@@ -553,7 +514,7 @@ async def run_output_with_hooks(
     `wrap_output_process` wraps the complete output pipeline.
     """
     output_context = processor.get_output_context(schema)
-    do_validate, base_do_process, validation_state = _build_output_handlers(
+    do_validate, base_do_process = _build_output_handlers(
         processor, run_context=run_context, allow_partial=allow_partial, wrap_validation_errors=wrap_validation_errors
     )
 
@@ -576,7 +537,6 @@ async def run_output_with_hooks(
             do_validate=do_validate,
             allow_partial=allow_partial,
             wrap_validation_errors=wrap_validation_errors,
-            validation_state=validation_state,
         )
     else:
         # Text output: no real validation, just pass through the text
