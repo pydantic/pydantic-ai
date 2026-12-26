@@ -1363,22 +1363,23 @@ class TestWrapOutputValidate:
         assert result.output == {'value': 0}
 
     @pytest.mark.parametrize(
-        'keep_last_validated_member,expected',
+        'keep_last_validated_member,expected,second_is_str',
         [
-            pytest.param(False, 'second:1', id='earlier-result-returned-after-later-validation'),
-            pytest.param(True, 'first:1', id='kept-member-validated-last'),
+            pytest.param(False, 'second:1', False, id='earlier-result-returned-after-later-validation'),
+            pytest.param(True, 'first:1', False, id='kept-member-validated-last'),
+            pytest.param(False, 'first:1', True, id='earlier-result-type-mismatch-with-last-validated'),
         ],
     )
     async def test_wrap_multiple_handler_calls_dispatches_to_last_validated_member(
-        self, keep_last_validated_member: bool, expected: str
+        self, keep_last_validated_member: bool, expected: str, second_is_str: bool
     ):
-        """With repeated handler calls, the last validated member processes the returned value.
+        """With repeated handler calls, the last validated member processes the returned value if it matches.
 
-        Not a VCR test: no recorded provider response can produce the hook's second
-        candidate, so the repeated handler calls are driven by a `FunctionModel`.
+        Not a VCR test: which member processes the value is in-memory framework behavior.
         """
         first_json = '{"result":{"kind":"first","data":{"x":1}}}'
         second_json = '{"result":{"kind":"second","data":{"x":2}}}'
+        second_str_json = '{"result":{"kind":"second_str","data":{"x":"two"}}}'
 
         def first(x: int) -> str:
             return f'first:{x}'
@@ -1386,9 +1387,13 @@ class TestWrapOutputValidate:
         def second(x: int) -> str:
             return f'second:{x}'
 
+        def second_str(x: str) -> str:
+            return f'second:{x}'
+
         @dataclass
         class RepeatedHandlerCap(AbstractCapability[Any]):
             keep_last: bool
+            second_candidate: str
 
             async def wrap_output_validate(
                 self,
@@ -1399,17 +1404,20 @@ class TestWrapOutputValidate:
                 handler: Any,
             ) -> Any:
                 if self.keep_last:
-                    await handler(second_json)
+                    await handler(self.second_candidate)
                     return await handler(output)
                 result = await handler(output)
-                await handler(second_json)
+                await handler(self.second_candidate)
                 return result
 
         def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             return ModelResponse(parts=[TextPart(content=first_json)])
 
-        capabilities = [RepeatedHandlerCap(keep_last_validated_member)]
-        agent = Agent(FunctionModel(model_fn), output_type=PromptedOutput([first, second]), capabilities=capabilities)
+        capabilities = [
+            RepeatedHandlerCap(keep_last_validated_member, second_str_json if second_is_str else second_json)
+        ]
+        output_type = PromptedOutput([first, second_str]) if second_is_str else PromptedOutput([first, second])
+        agent = Agent(FunctionModel(model_fn), output_type=output_type, capabilities=capabilities)
         result = await agent.run('hello')
         assert result.output == expected
 
@@ -1418,7 +1426,7 @@ class TestWrapOutputValidate:
 
         stream_agent = Agent(
             FunctionModel(stream_function=stream_fn),
-            output_type=PromptedOutput([first, second]),
+            output_type=output_type,
             capabilities=capabilities,
         )
         async with stream_agent.run_stream('hello') as stream:
