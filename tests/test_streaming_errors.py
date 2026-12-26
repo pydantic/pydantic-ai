@@ -62,6 +62,7 @@ with try_import() as google_imports:
     from pydantic_ai.providers.google import GoogleProvider
 
 with try_import() as bedrock_imports:
+    from botocore.config import Config
     from botocore.exceptions import ClientError
     from botocore.hooks import HierarchicalEmitter
 
@@ -72,7 +73,9 @@ with try_import() as bedrock_imports:
     class _StubBedrockClient:
         def __init__(self, error: ClientError):
             self._error = error
-            self.meta = SimpleNamespace(endpoint_url='https://bedrock.stub', events=HierarchicalEmitter())
+            self.meta = SimpleNamespace(
+                endpoint_url='https://bedrock.stub', events=HierarchicalEmitter(), config=Config()
+            )
 
         def converse(self, **_: Any) -> None:  # pragma: lax no cover
             raise self._error
@@ -111,7 +114,9 @@ with try_import() as bedrock_imports:
 
         def __init__(self, error: ClientError):
             self._error = error
-            self.meta = SimpleNamespace(endpoint_url='https://bedrock.stub', events=HierarchicalEmitter())
+            self.meta = SimpleNamespace(
+                endpoint_url='https://bedrock.stub', events=HierarchicalEmitter(), config=Config()
+            )
 
         def converse_stream(self, **_: Any) -> dict[str, Any]:
             def _stream():

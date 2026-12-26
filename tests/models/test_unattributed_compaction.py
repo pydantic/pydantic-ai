@@ -103,6 +103,7 @@ with try_import() as cohere_available:
     from pydantic_ai.providers.cohere import CohereProvider
 
 with try_import() as bedrock_available:
+    from botocore.config import Config
     from botocore.hooks import HierarchicalEmitter
     from botocore.session import get_session
 
@@ -542,6 +543,7 @@ async def test_bedrock_sends_the_summary_as_framed_data(allow_model_requests: No
             endpoint_url='https://bedrock.stub',
             events=HierarchicalEmitter(),
             service_model=get_session().get_service_model('bedrock-runtime'),
+            config=Config(),
         )
 
         def converse(self, **kwargs: Any) -> None:
