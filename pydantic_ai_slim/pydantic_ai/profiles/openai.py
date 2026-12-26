@@ -1102,8 +1102,14 @@ class OpenAIJsonSchemaTransformer(JsonSchemaTransformer):
         super().__init__(schema, strict=strict)
         self.root_ref = schema.get('$ref')
         if self.root_ref is not None:
-            root_key = _definition_key(self.root_ref, self.defs)
-            root_schema = self.defs.get(root_key)
+            if self.root_ref.startswith('#/definitions/'):
+                raw_defs = schema.get('definitions')
+                defs_map = raw_defs if isinstance(raw_defs, dict) else {}
+                root_key = _definition_key(self.root_ref.removeprefix('#/definitions/'), defs_map)
+            else:
+                defs_map = self.defs
+                root_key = _definition_key(self.root_ref, defs_map)
+            root_schema = defs_map.get(root_key)
             if isinstance(root_schema, bool):
                 if not root_schema:
                     raise UserError('OpenAI does not support boolean `false` root schemas, which reject all inputs.')
@@ -1123,11 +1129,18 @@ class OpenAIJsonSchemaTransformer(JsonSchemaTransformer):
             result['definitions'] = {key: self._handle(value) for key, value in definitions.items()}
 
         # For recursive models, we need to tweak the schema to make it compatible with strict mode.
-        # Because the following should never change the semantics of the schema we apply it unconditionally.
-        if self.root_ref is not None:
+        # When `prefer_inlined_defs` already inlined the root `$ref` into `result`, do not overwrite it with raw defs.
+        if self.root_ref is not None and not self.prefer_inlined_defs:
             result.pop('$ref', None)  # We replace references to the self.root_ref with just '#' in the transform method
-            root_key = _definition_key(self.root_ref, self.defs)
-            root_schema = self.defs.get(root_key)
+            if result.get('anyOf') == [{'$ref': '#'}]:
+                result.pop('anyOf', None)
+            if self.root_ref.startswith('#/definitions/'):
+                defs_map = result.get('definitions') if isinstance(result.get('definitions'), dict) else {}
+                root_key = _definition_key(self.root_ref.removeprefix('#/definitions/'), defs_map)
+            else:
+                defs_map = self.defs
+                root_key = _definition_key(self.root_ref, defs_map)
+            root_schema = defs_map.get(root_key)
             assert not isinstance(root_schema, bool)
             result.update(root_schema or {})
 

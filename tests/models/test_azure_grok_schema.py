@@ -772,3 +772,105 @@ async def test_azure_grok_tool_schema(
     assert tool_schemas == case.tool_schemas
     if case.native_schema is not None:
         assert native_schemas == case.native_schema
+
+
+async def test_azure_grok_inlined_root_ref_not_overwritten() -> None:
+    import pytest
+
+    from pydantic_ai import Agent, Tool, UserError
+    from pydantic_ai.models.openai import OpenAIChatModel
+    from pydantic_ai.profiles.openai import OpenAIJsonSchemaTransformer
+    from pydantic_ai.providers.azure import AzureProvider, _AzureGrokJsonSchemaTransformer
+
+    azure_schema = {
+        '$ref': '#/$defs/Outer',
+        '$defs': {
+            'Outer': {
+                'type': 'object',
+                'title': 'Outer',
+                'properties': {
+                    'inner': {'$ref': '#/$defs/Inner'},
+                    'opt': {'type': 'string', 'default': 'x'},
+                },
+            },
+            'Inner': {
+                'type': 'object',
+                'title': 'Inner',
+                'properties': {'value': {'type': 'integer'}},
+                'required': ['value'],
+            },
+        },
+    }
+
+    transformed = _AzureGrokJsonSchemaTransformer(azure_schema, strict=True).walk()
+    assert transformed == {
+        'type': 'object',
+        'properties': {
+            'inner': {
+                'type': 'object',
+                'properties': {'value': {'type': 'integer'}},
+                'additionalProperties': False,
+                'required': ['value'],
+            },
+            'opt': {'type': 'string'},
+        },
+        'additionalProperties': False,
+        'required': ['inner', 'opt'],
+    }
+
+    from pydantic_ai._utils import check_object_json_schema
+    from pydantic_ai.models import _customize_tool_def
+    from pydantic_ai.tools import ToolDefinition
+
+    tool = Tool.from_schema(
+        lambda **kwargs: 'ok',
+        name='submit_outer',
+        description='Submit an outer payload.',
+        json_schema=azure_schema,
+    )
+    tool.strict = True
+    tool_def = ToolDefinition(
+        name=tool.name,
+        description=tool.description,
+        parameters_json_schema=check_object_json_schema(tool.tool_def.parameters_json_schema),
+        strict=tool.strict,
+    )
+    customized = _customize_tool_def(_AzureGrokJsonSchemaTransformer, tool_def)
+    assert customized.strict is True
+    assert customized.parameters_json_schema == transformed
+
+    openai_d7 = {
+        '$ref': '#/definitions/Node',
+        'definitions': {
+            'Node': {
+                'type': 'object',
+                'properties': {
+                    'value': {'type': 'string'},
+                    'next': {'anyOf': [{'$ref': '#/definitions/Node'}, {'type': 'null'}]},
+                },
+            }
+        },
+    }
+    assert OpenAIJsonSchemaTransformer(openai_d7, strict=True).walk() == {
+        'definitions': {
+            'Node': {
+                'type': 'object',
+                'properties': {
+                    'value': {'type': 'string'},
+                    'next': {'anyOf': [{'$ref': '#'}, {'type': 'null'}]},
+                },
+                'additionalProperties': False,
+                'required': ['value', 'next'],
+            }
+        },
+        'type': 'object',
+        'properties': {
+            'value': {'type': 'string'},
+            'next': {'anyOf': [{'$ref': '#'}, {'type': 'null'}]},
+        },
+        'additionalProperties': False,
+        'required': ['value', 'next'],
+    }
+
+    with pytest.raises(UserError, match='boolean `false` root schemas'):
+        OpenAIJsonSchemaTransformer({'$ref': '#/definitions/Never', 'definitions': {'Never': False}}, strict=True)
