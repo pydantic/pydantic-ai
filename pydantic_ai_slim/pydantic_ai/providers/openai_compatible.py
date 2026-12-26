@@ -11,6 +11,7 @@ from pydantic_ai._utils import secret_value
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.profiles import ModelProfile, merge_profile
 from pydantic_ai.profiles._family import ModelProfileFunc, vendor_family_model_profile
+from pydantic_ai.profiles._open_weights import open_weight_model_profile
 from pydantic_ai.profiles._special_tokens import special_token_route_profile
 from pydantic_ai.profiles.amazon import amazon_model_profile
 from pydantic_ai.profiles.groq import groq_model_profile
@@ -181,7 +182,8 @@ class OpenAICompatibleProvider(_OpenAISDKProvider):
             profile: The model profile for the service's models. A `ModelProfile` is merged over the default for
                 every model, and a function from the model name to a profile replaces it. The default gives a
                 `vendor/model` name that vendor's profile, and any other name the profile OpenAI-compatible
-                APIs share, without the features only OpenAI's own API supports.
+                APIs share, without the features only OpenAI's own API supports, plus the profile of the
+                open-weight release a self-hosted server's name for it starts with, for the few releases listed.
             canonical_system: The [`canonical_system`][pydantic_ai.providers.Provider.canonical_system] of the
                 stateless signed or encrypted data the service returns. Defaults to `name`. Set it to another
                 provider's canonical system only when that provider's keys verify this service's data, as for a
@@ -249,7 +251,11 @@ class OpenAICompatibleProvider(_OpenAISDKProvider):
     @staticmethod
     def model_profile(model_name: str) -> ModelProfile | None:
         """The default model profile for the named model, described in `__init__`, before `profile=` applies."""
-        return _vendor_prefixed_model_profile(model_name)
+        profile = _vendor_prefixed_model_profile(model_name)
+        if '/' in model_name:
+            # A gateway may not take what the model's own chat template does.
+            return profile
+        return merge_profile(profile, open_weight_model_profile(model_name))
 
     def _configured_model_profile(self, model_name: str) -> ModelProfile | None:
         """The default model profile with this provider's `profile=` applied."""
