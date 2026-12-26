@@ -895,11 +895,16 @@ def test_falsy_const_tool_args() -> None:
     ],
 )
 def test_json_pointer_ref_to_boolean_schema(schema: dict[str, Any]) -> None:
-    """A local JSON-pointer `$ref` to a boolean schema generates the same placeholder as the boolean itself.
+    """A local JSON-pointer `$ref` to a boolean schema generates the same placeholder as the boolean itself."""
+    calls: list[dict[str, Any]] = []
 
-    Unit test: no `Tool` signature produces this shape, and no provider is involved.
-    """
-    assert _JsonSchemaTestData(schema).generate() == {'to': 'a'}
+    def my_tool(**kwargs: Any) -> str:
+        calls.append(kwargs)
+        return 'ok'
+
+    tool = Tool.from_schema(my_tool, name='my_tool', description='d', json_schema=schema)
+    Agent(TestModel(), tools=[tool]).run_sync('hello')
+    assert calls == [{'to': 'a'}]
 
 
 @pytest.mark.parametrize(
