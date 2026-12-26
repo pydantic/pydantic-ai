@@ -3420,9 +3420,6 @@ async def test_combined_toolset_get_tool_for_tool_def_lists_every_child_it_canno
     def echo() -> str:
         return 'echo'
 
-    def ping() -> str:
-        return 'ping'
-
     class Unprefixing(PrefixedToolset[None]):
         async def get_tools(self, ctx: RunContext[None]) -> dict[str, ToolsetTool[None]]:
             return await self.wrapped.get_tools(ctx)
@@ -3432,7 +3429,7 @@ async def test_combined_toolset_get_tool_for_tool_def_lists_every_child_it_canno
             return {}
 
     ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
-    children = [Unprefixing(FunctionToolset([echo]), 'a'), PrefixedToolset(FunctionToolset([ping]), 'b')]
+    children = [Unprefixing(FunctionToolset([echo]), 'a'), PrefixedToolset(FunctionToolset[None](), 'b')]
     combined = CombinedToolset(children)
     tool_def = (await combined.get_tools(ctx))['echo'].tool_def
     tool = await combined.get_tool_for_tool_def(tool_def, ctx)
