@@ -55,6 +55,7 @@ from pydantic_ai_harness.experimental.acp import (
     ACPRouter,
     ACPSession,
     ACPSessionConfig,
+    ACPv2Client,
     ACPv2Session,
     InMemorySessionStore,
     PydanticAIACPAgent,
@@ -127,6 +128,128 @@ async def _start_v2(
     adapter.on_connect(client)
     await adapter.initialize(protocol_version=v2.PROTOCOL_VERSION, info=_CLIENT_INFO)
     return (await adapter.new_session(cwd=cwd)).session_id
+
+
+class _PausingConnection:
+    """Send through the real connection, then suspend the first matching update's sender, as a slow drain does."""
+
+    def __init__(self, conn: ACPv2Client, pause_on: type[v2_schema.SessionUpdate]) -> None:
+        self._conn = conn
+        self._pause_on = pause_on
+        self.paused = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def session_update(self, session_id: str, update: v2_schema.SessionUpdate) -> None:
+        await self._conn.session_update(session_id=session_id, update=update)
+        if isinstance(update, self._pause_on) and not self.paused.is_set():
+            self.paused.set()
+            await asyncio.wait_for(self.release.wait(), timeout=READINESS_WAIT_TIMEOUT)
+
+    async def request_permission(
+        self,
+        session_id: str,
+        title: str,
+        options: list[v2_schema.PermissionOption],
+        description: str | None = None,
+        subject: v2_schema.ToolCallPermissionSubjectVariant
+        | v2_schema.CommandPermissionSubjectVariant
+        | v2_schema.OtherPermissionSubject
+        | None = None,
+    ) -> v2_schema.RequestPermissionResponse:
+        raise NotImplementedError  # pragma: no cover
+
+
+class _PausingACPv2Agent(PydanticAIACPv2Agent[None, str]):
+    def __init__(self, pause_on: type[v2_schema.SessionUpdate]) -> None:
+        super().__init__(Agent(TestModel(custom_output_text='ok')))
+        self._pause_on = pause_on
+
+    def on_connect(self, conn: ACPv2Client) -> None:
+        self.pausing = _PausingConnection(conn, self._pause_on)
+        super().on_connect(self.pausing)
+
+
+def _user_echo_and_idle(updates: list[v2_schema.SessionUpdate]) -> list[str]:
+    """The live user-message texts and `idle` states, in the order the client received them."""
+    return [
+        u.content.text if isinstance(u, v2_schema.UserMessageChunk) else 'idle'
+        for u in updates
+        if isinstance(u, v2_schema.IdleSessionStateUpdate)
+        or (isinstance(u, v2_schema.UserMessageChunk) and isinstance(u.content, v2_schema.TextContentBlock))
+    ]
+
+
+class TestV2PromptEchoOrdering:
+    async def test_cancel_during_the_echo_still_delivers_the_whole_prompt(self) -> None:
+        adapter = _PausingACPv2Agent(v2_schema.UserMessageChunk)
+        async with wire_v2_agent(adapter) as (conn, client):
+            await conn.initialize(protocol_version=2, info=_CLIENT_INFO)
+            sid = (await conn.new_session(cwd='/ws')).session_id
+            await conn.prompt(session_id=sid, prompt=[_v2_text('one'), _v2_text('two')])
+            await asyncio.wait_for(adapter.pausing.paused.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            await conn.cancel_session(session_id=sid)
+            await client.wait_for_idle()
+
+            assert _user_echo_and_idle(client.updates) == ['one', 'two', 'idle']
+
+    async def test_prompt_waking_on_a_closed_adapter_is_echoed_before_its_idle(self) -> None:
+        started = asyncio.Event()
+
+        async def slow_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            yield 'started'
+            started.set()
+            await asyncio.Event().wait()
+
+        adapter = PydanticAIACPv2Agent(Agent(FunctionModel(stream_function=slow_stream)))
+        client = V2WireClient()
+        async with wire_v2_agent(adapter, client) as (conn, _):
+            await conn.initialize(protocol_version=2, info=_CLIENT_INFO)
+            first = (await conn.new_session(cwd='/r1')).session_id
+            second = (await conn.new_session(cwd='/r2')).session_id
+            await conn.prompt(session_id=first, prompt=[_v2_text('hold')])
+            await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            # Accepted and not yet started when `aclose()` clears the sessions.
+            await adapter.prompt(session_id=second, prompt=[_v2_text('raced')])
+            await adapter.aclose()
+            await client.wait_for_idle(count=2)
+
+            # Each prompt is echoed before its own session's `idle`.
+            seen = _user_echo_and_idle(client.updates)
+            assert 'raced' in seen
+            assert seen[seen.index('raced') + 1 :].count('idle') >= 1
+
+    async def test_close_session_echoes_queued_prompts_before_idle(self) -> None:
+        running = asyncio.Event()
+
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            running.set()
+            await asyncio.Event().wait()
+            yield 'unreachable'  # pragma: no cover
+
+        adapter = PydanticAIACPv2Agent(Agent(FunctionModel(stream_function=stream)))
+        async with wire_v2_agent(adapter) as (conn, client):
+            await conn.initialize(protocol_version=2, info=_CLIENT_INFO)
+            sid = (await conn.new_session(cwd='/ws')).session_id
+            await conn.prompt(session_id=sid, prompt=[_v2_text('one')])
+            await asyncio.wait_for(running.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            await conn.prompt(session_id=sid, prompt=[_v2_text('two')])
+            await conn.close_session(session_id=sid)
+            await client.wait_for_idle()
+
+            assert _user_echo_and_idle(client.updates) == ['one', 'two', 'idle']
+
+    async def test_resume_before_the_echo_shows_the_prompt_once(self) -> None:
+        adapter = _PausingACPv2Agent(v2_schema.RunningSessionStateUpdate)
+        async with wire_v2_agent(adapter) as (conn, client):
+            await conn.initialize(protocol_version=2, info=_CLIENT_INFO)
+            sid = (await conn.new_session(cwd='/ws')).session_id
+            await conn.prompt(session_id=sid, prompt=[_v2_text('one')])
+            await asyncio.wait_for(adapter.pausing.paused.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            await conn.resume_session(session_id=sid, cwd='/ws', replay_from=v2_schema.ReplayFromStartVariant())
+            adapter.pausing.release.set()
+            await client.wait_for_idle()
+
+            assert _user_echo_and_idle(client.updates) == ['one', 'idle']
 
 
 class TestV2LifecycleAndStreaming:
