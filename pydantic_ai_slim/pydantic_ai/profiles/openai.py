@@ -812,7 +812,8 @@ def openai_model_profile(model_name: str) -> ModelProfile:
     supports_image_output = (
         model_name.startswith(('gpt-5', *_GPT_6_MODEL_PREFIXES))
         or 'o3' in model_name
-        or '4.1' in model_name
+        # GPT-4.1, not any model with `4.1` in its name, such as DeepSeek V4.1.
+        or 'gpt-4.1' in model_name
         or '4o' in model_name
     )
 

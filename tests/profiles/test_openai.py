@@ -442,6 +442,24 @@ def test_delegates_unprompted(model_name: str, delegates: bool):
 
 
 @pytest.mark.parametrize(
+    ('model_name', 'supports_image_output'),
+    [
+        ('gpt-4.1', True),
+        ('gpt-4.1-mini', True),
+        ('gpt-4.1-nano-2025-04-14', True),
+        ('gpt-4o', True),
+        ('o3', True),
+        # Self-hosted servers name DeepSeek V4.1 after its folder, without a `vendor/` prefix.
+        ('DeepSeek-V4.1-Flash-1214', False),
+        ('deepseek-v4.1-flash', False),
+    ],
+)
+def test_image_output_only_for_gpt_4_1_among_4_1_names(model_name: str, supports_image_output: bool):
+    """`4.1` in a model name only means image output when the model is GPT-4.1."""
+    assert openai_model_profile(model_name).get('supports_image_output', False) is supports_image_output
+
+
+@pytest.mark.parametrize(
     'key', ['openai_chat_streaming_repeats_usage_totals', 'openai_chat_completion_tokens_omit_reasoning']
 )
 @pytest.mark.parametrize(
