@@ -329,7 +329,11 @@ Key fields: `llm=None`, `allowed_domains=None`, `block_ip_addresses=True`, `head
 `max_steps=50`, `use_vision=True` (`'auto'`/`False`), `output_schema=None`, `sensitive_data=None`,
 `extend_system_message=None` (steers the sub-agent), `guidance=None` (steers the host),
 `session_scope='call'` or `'agent'`, `cdp_url=None`, `browser_profile=None`, `browser_agent=None`
-(factory, for tests or custom setup), `browser_use_telemetry=False`.
+(factory, for tests or custom setup), `browser_use_telemetry=False`. For multi-tenant agents,
+`cdp_url`, `browser_profile`, `allowed_domains`, and `sensitive_data` also take a sync or async
+`RunContext` callable (requires `session_scope='call'`; `from_spec` stays static-only): `cdp_url`
+(`None`/blank) and `allowed_domains` (`None`/`[]`/non-list) fail closed with `UserError`, and the
+caller must return tenant-isolated browser endpoints or profiles.
 
 Gotchas:
 
@@ -357,8 +361,8 @@ Gotchas:
   that reaches 100 entries once the harness's `file://` rules (and, with `block_ip_addresses`, its
   localhost rules) are added raises `ValueError`.
   The default factory removes `read_file` and `upload_file`.
-  With `sensitive_data` set, every factory's `settings.tools` drops `evaluate`; a factory that builds
-  its own `Tools` must drop it too.
+  With `sensitive_data` set (or callable), every factory's `settings.tools` drops `evaluate`; a
+  factory that builds its own `Tools` must drop it too.
 - browser-use's per-run telemetry event (task, visited URLs, result) is off for the capability's
   agents; `browser_use_telemetry=True` sends it. Set `ANONYMIZED_TELEMETRY=false` to also stop
   browser-use's process-wide PostHog client (which captures uncaught exceptions).

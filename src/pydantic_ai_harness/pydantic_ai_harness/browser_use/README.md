@@ -310,6 +310,73 @@ domain, so add `allowed_domains` to bound where such a request can go.
   `ANONYMIZED_TELEMETRY=false` in the environment to disable browser-use
   telemetry entirely.
 
+## Per-run configuration
+
+To serve multiple users or tenants from one `Agent`, pass sync or async
+callables taking `RunContext[Deps]` to `cdp_url`, `browser_profile`,
+`allowed_domains`, or `sensitive_data`:
+
+```python
+from dataclasses import dataclass
+
+from pydantic_ai import Agent, RunContext
+from pydantic_ai_harness import BrowserUse
+
+
+@dataclass
+class TenantDeps:
+    cdp_url: str
+    allowed_domains: list[str]
+    secrets: dict[str, str | dict[str, str]] | None
+
+
+def tenant_cdp_url(ctx: RunContext[TenantDeps]) -> str:
+    return ctx.deps.cdp_url
+
+
+async def tenant_domains(ctx: RunContext[TenantDeps]) -> list[str]:
+    return ctx.deps.allowed_domains
+
+
+def tenant_secrets(ctx: RunContext[TenantDeps]) -> dict[str, str | dict[str, str]] | None:
+    return ctx.deps.secrets
+
+
+agent = Agent(
+    'anthropic:claude-sonnet-4-6',
+    deps_type=TenantDeps,
+    capabilities=[
+        BrowserUse(
+            cdp_url=tenant_cdp_url,
+            allowed_domains=tenant_domains,
+            sensitive_data=tenant_secrets,
+        )
+    ],
+)
+```
+
+Each `browse_web` call resolves its own `cdp_url`, profile, allowlist, and
+secrets, and redacts only the secrets it resolved. Tenant separation depends on
+what your callables return (distinct endpoints, profiles, and credentials); a
+shared static `browser_profile`, `user_data_dir`, or `cdp_url` is still shared
+across calls.
+
+- Requires `session_scope='call'` (combining per-run callables with
+  `session_scope='agent'` raises `UserError`).
+- `cdp_url` and `allowed_domains` callables fail closed with `UserError` on
+  `None` or empty values (`browser-use` treats `allowed_domains=[]` as
+  unrestricted).
+- A `browser_profile` callable may return `None` (or a profile with
+  `allowed_domains=None`), leaving navigation unrestricted unless
+  `allowed_domains` is also set; returning an explicit `allowed_domains=[]`
+  fails closed unless overridden by the capability's `allowed_domains`.
+- Sync callables run in a worker thread (the one set by
+  [UseThreadExecutor](https://pydantic.dev/docs/ai/capabilities/thread-executor/)
+  or [Agent.using_thread_executor()](https://pydantic.dev/docs/ai/api/agent/#pydantic_ai.agent.AbstractAgent.using_thread_executor),
+  if any); async callables run on the event loop. When callable `sensitive_data`
+  is paired with a custom `agent_settings.tools`, `evaluate` is excluded upfront
+  so tool availability does not depend on call order.
+
 ## Session reuse
 
 `session_scope` controls how long a browser lives, in words the three browser capabilities share: `'call'` is
