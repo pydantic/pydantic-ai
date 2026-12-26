@@ -129,6 +129,15 @@ async def test_a_change_to_the_final_newline_alone_shows(tmp_path: Path) -> None
     assert change.diff.diff.endswith('-x = 1\n+x = 1\n\\ No newline at end of file')
 
 
+async def test_overlapping_reverse_matches_leave_the_previous_content_unknown(tmp_path: Path) -> None:
+    (tmp_path / 'a.py').write_text('aaa')
+    history = History()
+    history.turn('edit', edit('a.py', 'b', 'aa'))
+    [change] = (await session_changes(history.messages, tmp_path, scope='session')).files
+    assert change.diff.diff == ''
+    assert change.note == 'Its content before these changes is not known, so it has no diff.'
+
+
 async def test_edits_of_a_file_the_session_did_not_create_are_undone_from_the_disk(tmp_path: Path) -> None:
     (tmp_path / 'main.py').write_text('x = 3\ny = 4\n')
     history = History()

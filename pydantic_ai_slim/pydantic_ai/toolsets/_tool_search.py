@@ -271,10 +271,15 @@ def withdrawn_tool_names(messages: Sequence[ModelMessage]) -> set[str]:
 
 
 def discovered_tool_names_in_order(messages: Sequence[ModelMessage]) -> tuple[str, ...]:
-    """Return discovered names in first-appearance order for byte-stable provider tool segments.
+    """Return discovered tool names, deduplicated in first-appearance order.
 
     Scans only the [`post_compaction_window`][pydantic_ai.messages.post_compaction_window], so both the
     reveal set and the wire ordering derive from what the model can actually see.
+
+    Pass a history slice to inspect discoveries at a checkpoint. Reads local and native tool-search
+    results, legacy search-result metadata, and tool-availability additions. Capability unloads end
+    their loads' reveals; a later load can reveal those names again. Other withdrawals do not erase
+    discovery evidence, so this is not a list of currently callable tools or an authorization check.
     """
     return _discovered_tool_names_in_order(post_compaction_window(messages))
 

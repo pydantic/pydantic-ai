@@ -81,7 +81,7 @@ from pydantic_ai.run import AgentRunResult
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tool_manager import ToolManager
 from pydantic_ai.tools import ToolDefinition
-from pydantic_ai.toolsets import AbstractToolset
+from pydantic_ai.toolsets import AbstractToolset, discovered_tool_names_in_order
 from pydantic_ai.toolsets._deferred_capability_loader import LOAD_CAPABILITY_TOOL_NAME
 from pydantic_ai.toolsets._tool_search import (
     ToolSearchToolset,
@@ -8646,6 +8646,34 @@ def test_tool_availability_delta_accumulates_onto_earlier_search_returns():
     assert parse_discovered_tools(messages) == {'old_tool', 'kept_tool', 'new_tool'}
 
 
+def test_public_discovered_tool_names_preserve_order_at_checkpoints() -> None:
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[ToolAvailabilityDeltaPart(tools_added=['zebra', 'alpha'])]),
+        ModelRequest(
+            parts=[
+                ToolSearchReturnPart(
+                    content={'discovered_tools': [{'name': 'alpha'}, {'name': 'beta'}]}, tool_call_id='local'
+                )
+            ]
+        ),
+        ModelResponse(
+            parts=[
+                NativeToolSearchReturnPart(
+                    content={'discovered_tools': [{'name': 'gamma'}, {'name': 'zebra'}]}, tool_call_id='native'
+                )
+            ]
+        ),
+        ModelRequest(
+            parts=[ToolReturnPart('search_tools', 'legacy', 'legacy', metadata={'discovered_tools': ['delta', 'beta']})]
+        ),
+        ModelRequest(parts=[ToolAvailabilityDeltaPart(tools_removed=['zebra'])]),
+    ]
+    assert discovered_tool_names_in_order([]) == ()
+    assert discovered_tool_names_in_order(messages[:1]) == ('zebra', 'alpha')
+    assert discovered_tool_names_in_order(messages[:2]) == ('zebra', 'alpha', 'beta')
+    assert discovered_tool_names_in_order(messages) == ('zebra', 'alpha', 'beta', 'gamma', 'delta')
+
+
 def test_compaction_resets_discovered_tools_at_part_boundary() -> None:
     """Compaction hides every discovery representation before the boundary, including
     earlier parts in the same response, while later visible discoveries still count."""
@@ -8682,6 +8710,8 @@ def test_compaction_resets_discovered_tools_at_part_boundary() -> None:
     ]
 
     assert parse_discovered_tools(messages) == {'native_after'}
+    assert discovered_tool_names_in_order(messages) == ('native_after',)
+    assert discovered_tool_names_in_order(messages[:1]) == ('typed_before', 'delta_before', 'legacy_before')
 
 
 def test_compaction_resets_loaded_capabilities_at_part_boundary() -> None:

@@ -372,7 +372,7 @@ def _map_usage(
     the response's usage metadata.
     """
     total_tokens = 0
-    usage_reported = provider != 'google'
+    usage_reported = False
     if response.embeddings:  # pragma: no branch
         for emb in response.embeddings:
             if emb.statistics and emb.statistics.token_count is not None:
@@ -389,5 +389,6 @@ def _map_usage(
         and usage_metadata.prompt_token_count is not None
     ):
         total_tokens = usage_metadata.prompt_token_count  # pragma: lax no cover
+        usage_reported = True
 
     return RequestUsage(input_tokens=total_tokens, unmeasured_requests=int(not usage_reported))

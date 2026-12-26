@@ -1078,6 +1078,8 @@ withheld, so the tool does not remain locked behind `defer_loading`.
 !!! note "Tool discovery and message history"
     Discovered tools are tracked in typed message parts — search call/result pairs and [`ToolAvailabilityDeltaPart`][pydantic_ai.messages.ToolAvailabilityDeltaPart]s. If a [history processor](message-history.md#processing-message-history) strips that evidence, the tools revert to hidden on the next request; see [Processing Message History](message-history.md#processing-message-history) for the preservation contract.
 
+    Use [`discovered_tool_names_in_order()`][pydantic_ai.toolsets.discovered_tool_names_in_order] to inspect discovery evidence in a message history, in first-seen order. Pass a history slice to inspect an earlier checkpoint. The helper respects compaction boundaries; its result describes discovery evidence, not the tools currently available to call.
+
 See [`ToolDefinition.defer_loading`][pydantic_ai.tools.ToolDefinition.defer_loading] and [Deferred Loading](toolsets.md#deferred-loading) for more details.
 
 ### Tool search and prompt caching {#tool-search-caching}

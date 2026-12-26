@@ -20,3 +20,4 @@
         - WrapperToolset
         - ToolsetFunc
         - AgentToolset
+        - discovered_tool_names_in_order

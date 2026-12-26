@@ -28,6 +28,19 @@ from .._inline_snapshot import snapshot
 # =============================================================================
 
 
+def test_const_null_infers_type():
+    assert GoogleJsonSchemaTransformer({'const': None}).walk() == {'enum': [None], 'type': 'null'}
+
+
+@pytest.mark.parametrize('prefix', [[], [{'type': 'integer'}], [{'type': 'integer'}, {'type': 'string'}]])
+def test_openapi_closed_tuple(prefix: list[JsonSchema]):
+    schema: JsonSchema = {'type': 'array', 'prefixItems': prefix, 'items': False}
+    result = GoogleOpenAPISchemaTransformer(schema).walk()
+    assert result['minItems'] == result['maxItems'] == len(prefix)
+    expected = {'anyOf': prefix} if len(prefix) > 1 else prefix[0] if prefix else {}
+    assert result['items'] == expected
+
+
 def test_const_string_infers_type():
     """When converting const to enum, type should be inferred for string values."""
     schema = {'const': 'hello'}

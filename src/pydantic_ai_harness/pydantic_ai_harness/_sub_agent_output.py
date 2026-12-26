@@ -80,8 +80,9 @@ class ServingModelRecorder(AbstractCapability[Any]):
         self, ctx: RunContext[Any], request_context: ModelRequestContext
     ) -> ModelRequestContext:
         model = request_context.model
-        if self.model is not None and model.model_id != self.model.model_id:
-            self.answered_by = f'{model.system}:{model.model_name}'
+        if self.model is None or model.model_id != self.model.model_id:
+            # Preserve a resolver's name (e.g. `chain:review`) rather than naming its internal fallback model.
+            self.answered_by = request_context.model_id or model.model_id
         return request_context
 
     async def after_model_request(

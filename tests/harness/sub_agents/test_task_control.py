@@ -5607,7 +5607,8 @@ async def test_unclassified_subagent_exception_leaves_error_summary_unset(exc: E
     assert [e.error_summary for e in observed if e.outcome != 'ok'] == [None]
 
 
-async def test_a_content_filter_after_a_model_switch_names_the_new_model() -> None:
+@pytest.mark.parametrize('switch_step', [1, 2])
+async def test_a_content_filter_after_a_model_switch_names_the_new_model(switch_step: int) -> None:
     """Not a VCR test: local models answer one request on the first model and filter the next on the second."""
 
     def blocked(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -5615,7 +5616,9 @@ async def test_a_content_filter_after_a_model_switch_names_the_new_model() -> No
 
     first = TestModel(model_name='first')
     second = FunctionModel(blocked, model_name='second')
-    child = Agent(first, name='worker', capabilities=[SelectModel(lambda ctx: second if ctx.run_step > 1 else first)])
+    child = Agent(
+        first, name='worker', capabilities=[SelectModel(lambda ctx: second if ctx.run_step >= switch_step else first)]
+    )
     child.tool_plain(name='step')(lambda: 'ok')
     sub_agents = SubAgents[None](agents=[SubAgent(child, on_model_error='return')])
     parent = Agent(delegate_in_parallel('worker', 1), deps_type=type(None), capabilities=[sub_agents])

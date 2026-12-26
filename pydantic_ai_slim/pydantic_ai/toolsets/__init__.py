@@ -2,6 +2,7 @@ from typing import Union
 
 from .._run_context import AgentDepsT
 from ._dynamic import DynamicToolset, ToolsetFunc
+from ._tool_search import discovered_tool_names_in_order
 from .abstract import AbstractToolset, ToolsetTool
 from .approval_required import ApprovalRequiredToolset
 from .combined import CombinedToolset
@@ -37,4 +38,5 @@ __all__ = (
     'ToolsetFunc',
     'ToolsetTool',
     'WrapperToolset',
+    'discovered_tool_names_in_order',
 )

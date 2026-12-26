@@ -367,7 +367,10 @@ async def _committed(workspace: Path, paths: list[str]) -> dict[str, str]:
 def _apply(text: _Content, replacements: list[tuple[str, str]]) -> _Content:
     """`text` with each `(old, new)` replaced in order, as `edit_file` does; `_UNKNOWN` unless each matches once."""
     for old, new in replacements:
-        if not isinstance(text, str) or not old or text.count(old) != 1:
+        if not isinstance(text, str) or not old:
+            return _UNKNOWN
+        start = text.find(old)
+        if start < 0 or text.find(old, start + 1) >= 0:
             return _UNKNOWN
         text = text.replace(old, new, 1)
     return text

@@ -1986,7 +1986,37 @@ def test_google_embedding_usage_presence(provider: str, token_count: int | None)
     usage = google_embeddings._map_usage(response, provider, 'unused', 'unused')  # pyright: ignore[reportPrivateUsage]
 
     assert usage.input_tokens == (token_count or 0)
-    assert usage.unmeasured_requests == int(provider == 'google' and token_count is None)
+    assert usage.unmeasured_requests == int(token_count is None)
+
+
+@pytest.mark.skipif(not google_imports_successful(), reason='Google not installed')
+@pytest.mark.skipif(
+    google_imports_successful() and int(google_genai_version.split('.', 1)[0]) < 3,
+    reason='google-genai 2.x refuses several texts for `gemini-embedding-2` on Google Cloud',
+)
+@pytest.mark.parametrize(
+    'metadata', [None, {}, {'totalTokenCount': 9}, {'promptTokenCount': 0}, {'promptTokenCount': 7}]
+)
+async def test_vertex_embedding_usage_requires_a_token_count(
+    metadata: dict[str, int] | None, allow_model_requests: None
+):
+    """Synthetic SDK responses exercise omitted counts without claiming Vertex sends this shape today."""
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        body: dict[str, object] = {'embeddings': [{'values': [0.1]}, {'values': [0.2]}]}
+        if metadata is not None:
+            body['usageMetadata'] = metadata
+        return httpx2.Response(200, json=body)
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as http_client:
+        provider = GoogleCloudProvider(api_key='test-key', http_client=http_client, base_url='http://localhost')
+        result = await Embedder(GoogleEmbeddingModel('gemini-embedding-2', provider=provider)).embed_documents(
+            ['hello', 'world']
+        )
+    assert result.embeddings == [[0.1], [0.2]]
+    count = (metadata or {}).get('promptTokenCount')
+    assert result.usage.input_tokens == (count or 0)
+    assert result.usage.unmeasured_requests == int(count is None)
 
 
 @pytest.mark.skipif(not google_imports_successful(), reason='Google not installed')

@@ -851,12 +851,15 @@ class GoogleJsonSchemaTransformer(JsonSchemaTransformer):
     def transform(self, schema: JsonSchema) -> JsonSchema:
         # Remove properties not supported by Gemini
         schema.pop('$schema', None)
-        if (const := schema.pop('const', None)) is not None:
+        if 'const' in schema:
+            const = schema.pop('const')
             # Gemini doesn't support const, but it does support enum with a single value
             schema['enum'] = [const]
             # If type is not present, infer it from the const value for Gemini API compatibility
             if 'type' not in schema:
-                if isinstance(const, str):
+                if const is None:
+                    schema['type'] = 'null'
+                elif isinstance(const, str):
                     schema['type'] = 'string'
                 elif isinstance(const, bool):
                     # bool must be checked before int since bool is a subclass of int in Python
@@ -976,16 +979,16 @@ def _widen_tuple(schema: JsonSchema) -> None:
     """Replace a tuple's `prefixItems` with the union of its positions as `items`, and pin its length."""
     prefix_items = schema.pop('prefixItems')
     items = schema.get('items')
-    unique_items = [items] if items is not None else []
+    unique_items = [items] if items is not None and items is not False else []
     for item in prefix_items:
         if item not in unique_items:
             unique_items.append(item)
     if len(unique_items) > 1:
         schema['items'] = {'anyOf': unique_items}
-    elif len(unique_items) == 1:  # pragma: no branch
-        schema['items'] = unique_items[0]
+    else:
+        schema['items'] = unique_items[0] if unique_items else {}
     schema.setdefault('minItems', len(prefix_items))
-    if items is None:  # pragma: no branch
+    if items is None or items is False:
         schema.setdefault('maxItems', len(prefix_items))
 
 
