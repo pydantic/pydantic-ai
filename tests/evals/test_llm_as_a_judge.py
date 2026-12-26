@@ -1,6 +1,7 @@
 from __future__ import annotations as _annotations
 
 import re
+from array import array
 from typing import Any, Literal
 
 import pytest
@@ -851,6 +852,22 @@ async def test_an_undecodable_buffer_reaches_the_judge_as_its_repr(
     # A `memoryview`'s own `repr` is its address, so it renders like the `bytes` it views.
     expected = repr(bytes(buffer) if isinstance(buffer, memoryview) else buffer)
     assert prompts == [f'<Output>\n{expected}\n</Output>\n<Rubric>\nR\n</Rubric>']
+
+
+async def test_a_memoryview_of_wider_items_reaches_the_judge_as_its_elements() -> None:
+    """Its bytes would not show the numbers it holds, so only a view of single bytes is one item.
+
+    Not a VCR test: cassette matchers don't fail on how the prompt renders its content.
+    """
+    view = memoryview(array('i', [1, 2]))
+    model, prompts = _prompt_capture()
+    await judge_output(view, 'R', model=model)
+    await judge_output([view], 'R', model=model)
+
+    assert prompts == [
+        '<Output>\n1\n2\n</Output>\n<Rubric>\nR\n</Rubric>',
+        f'<Output>\n{view!r}\n</Output>\n<Rubric>\nR\n</Rubric>',
+    ]
 
 
 async def test_judge_output_mock(mocker: MockerFixture):
