@@ -2955,12 +2955,14 @@
     "now_utc": {
       "engines": [
         "dbos",
+        "durable_exec",
         "prefect"
       ],
       "kinds": [
         "import"
       ],
       "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_record_ids.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_durability.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_durability.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_external_events.py::<module>"
@@ -2975,6 +2977,17 @@
       ],
       "sites": [
         "pydantic_ai_slim/pydantic_ai/durable_exec/hatchet/_clock.py::<module>"
+      ]
+    },
+    "override_record_ids": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "import"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_record_ids.py::<module>"
       ]
     },
     "replace_no_init": {
