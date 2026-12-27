@@ -20,6 +20,7 @@ Run these queries, at most 8 `gh` calls, each with a timeout of at least 100 s, 
 3. `gh issue list --state open --label <area> --search no:assignee --limit 30 --json number,title,labels,body,closedByPullRequestsReferences`, for at most two `area:` labels.
 4. One GraphQL query for the `CROSS_REFERENCED_EVENT` timeline items of each closing issue.
 5. `gh pr diff <n>` for at most two candidate PRs, read for their hunk headers only.
+6. One GraphQL query for the assignees, comments and cross-referenced PRs of each remaining candidate, and the `mergeQueueEntry` of each candidate PR.
 
 Keep a candidate only when all of these hold:
 
