@@ -31,10 +31,12 @@ session:
 - Report by ending your turn with the report as its last text, unless the manager names another channel.
 - End every turn in one of four states: working, with a background wait on CI or a review; reported a
   blocker or a decision, and waiting for the manager; reported `AT MERGE BAR <head sha>` or
-  `WAITING ON <what> <head sha>`, and stopped; reported the PR merged or closed, and stopped.
+  `WAITING ON <what> <head sha>`, and handed off as "After handback — watch until merge or close" says;
+  reported the PR merged or closed, and stopped.
   A silent idle session on an open PR reads as a stalled one.
 - Report a defect outside the PR's issue to the manager with its repro. The manager decides whether it
   joins the PR. A flake that fails your CI follows step 2 of "After you push — the loop" instead.
+  A `TestModel` gap is the exception: [decisions.md](decisions.md) folds it at Stage 1.
 - Report what blocks you, such as a permission prompt, a rejected push or an ambiguous call. Do not
   work around it.
 - Report a `CI Review` change request, a person's review that still requests changes on the current
