@@ -1653,8 +1653,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
             if _MCP_SDK_V2:
                 await _hold_client(self.client, exit_stack)
             else:
-                # FastMCP 3 only counts entries, so whichever task closes the session can make the exit.
-                await exit_stack.enter_async_context(self.client)
+                await _enter_client_exiting_in_own_task(self.client, exit_stack)
         return keeps_connection, session_run_context
 
     async def __aenter__(self) -> Self:
@@ -1741,7 +1740,16 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
             return None
         # Shielded so an exit inside a cancelled scope still releases its entry and closes the session.
         with anyio.CancelScope(shield=True):
-            async with self._enter_lock:
+            # The shield doesn't stop a native `Task.cancel()`. One that lands here would skip the release and
+            # leave the session open, so wait for the lock anyway and raise it after the release.
+            cancellation: asyncio.CancelledError | None = None
+            while True:
+                try:
+                    await self._enter_lock.acquire()
+                    break
+                except asyncio.CancelledError as e:
+                    cancellation = e
+            try:
                 if self._running_count == 0:
                     raise ValueError(f'`{self.__class__.__name__}.__aexit__` called more times than `__aenter__`')
                 self._running_count -= 1
@@ -1758,6 +1766,13 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
                         self._cached_tools = None
                         self._cached_resources = None
                         self._cached_prompts = None
+            finally:
+                self._enter_lock.release()
+                if cancellation is not None:
+                    try:
+                        raise cancellation
+                    finally:
+                        del cancellation
         return None
 
     async def get_instructions(self, ctx: RunContext[AgentDepsT]) -> messages.InstructionPart | None:
@@ -2340,6 +2355,20 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
 
     def __hash__(self) -> int:
         return hash((self._id, self._id_explicit, id(self.client)))
+
+
+async def _enter_client_exiting_in_own_task(client: FastMCPClient[Any], exit_stack: AsyncExitStack) -> None:
+    """Enter a FastMCP 3 `client` here, and exit it in a task of its own when `exit_stack` closes.
+
+    FastMCP 3's exit awaits before it releases the entry and stops the session. A native `Task.cancel()` of the closing
+    task, which no AnyIO shield stops, would cut it short there and leave the session open.
+    """
+    await client.__aenter__()
+
+    async def close() -> None:
+        await asyncio.shield(asyncio.create_task(client.__aexit__(None, None, None)))  # pyright: ignore[reportUnknownMemberType]
+
+    exit_stack.push_async_callback(close)
 
 
 async def _hold_client(client: FastMCPClient[Any], exit_stack: AsyncExitStack) -> None:

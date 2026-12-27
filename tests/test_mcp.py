@@ -1358,6 +1358,73 @@ class TestMCPToolsetIntegration:
                     scope.cancel()
         assert not mcp_toolset.is_running
 
+    async def test_second_native_cancel_at_any_point_of_exit_closes_session(self):
+        """A second `Task.cancel()` while the first one's teardown runs still closes the session and stops the server."""
+        async with asyncio.timeout(READINESS_WAIT_TIMEOUT):
+            for ticks in itertools.count():  # pragma: no branch
+                entered = asyncio.Event()
+                stopped = asyncio.Event()
+
+                @asynccontextmanager
+                async def lifespan(server: FastMCP[dict[str, object]]) -> AsyncGenerator[dict[str, object]]:
+                    try:
+                        yield {}
+                    finally:
+                        stopped.set()
+
+                toolset = MCPToolset(FastMCP('server', lifespan=lifespan))
+
+                async def run() -> None:
+                    async with toolset:
+                        entered.set()
+                        await asyncio.Event().wait()
+
+                task = asyncio.create_task(run())
+                await entered.wait()
+                task.cancel()
+                # real-wait: each iteration yields one scheduler tick, so the teardown is cancelled at every tick
+                for _ in range(ticks):
+                    await asyncio.sleep(0)
+                if task.done():
+                    break
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+                assert not toolset.is_running
+                await stopped.wait()
+                assert not toolset.client.is_connected()
+
+    @pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio')
+    async def test_second_native_cancel_during_exit_stops_stdio_server(self):
+        tasks_before = asyncio.all_tasks()
+        toolset = MCPToolset(
+            StdioTransport(command='python', args=['-m', 'tests.mcp_server'], keep_alive=False),
+            init_timeout=READINESS_WAIT_TIMEOUT,
+        )
+        entered = asyncio.Event()
+        connection_tasks: set[asyncio.Task[Any]] = set()
+
+        async def run() -> None:
+            async with toolset:
+                # The connection tasks own the server process, and end once it has exited.
+                connection_tasks.update(asyncio.all_tasks() - tasks_before - {task})
+                entered.set()
+                await asyncio.Event().wait()
+
+        async with asyncio.timeout(READINESS_WAIT_TIMEOUT):
+            task = asyncio.create_task(run())
+            await entered.wait()
+            task.cancel()
+            # real-wait: one scheduler tick, so the second cancel lands as the exit starts
+            await asyncio.sleep(0)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert connection_tasks
+            assert not toolset.is_running
+            await asyncio.wait(connection_tasks)
+        assert not toolset.client.is_connected()
+
     @pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio')
     @pytest.mark.parametrize('entered', [True, False], ids=['entered', 'plain'])
     async def test_stdio_server_stops_once_agent_and_toolset_are_dropped(self, entered: bool):
