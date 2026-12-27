@@ -1668,8 +1668,8 @@ async def test_a_primed_segment_is_closed_when_get_raises(resumed: bool) -> None
     See https://github.com/pydantic/pydantic-ai/issues/16709.
     """
     error = ValueError('`get()` failed on an empty stream')
-    opened_in: list[asyncio.Task[Any] | None] = []
-    closed_in: list[asyncio.Task[Any] | None] = []
+    opened_in: list[asyncio.Task[object] | None] = []
+    closed_in: list[asyncio.Task[object] | None] = []
     seen: list[Exception] = []
 
     class _FailsFirstModel(TestModel):
