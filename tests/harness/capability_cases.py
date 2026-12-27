@@ -370,6 +370,10 @@ def _check_spend_limits(merged: SpendLimits[None]) -> None:
     assert tuple(merged.tools) == ('get_spend',)
 
 
+_SPEND_PATCH = 'pydantic_ai_harness.spend_limits.unused_compaction'
+"""The replay patch `SpendLimits` asks at the start of a run, which some engines record."""
+
+
 def _spend_steps(*operations: str, separator: str) -> tuple[str, ...]:
     """The names of `SpendLimits`' durable operations, as an engine that joins them with `separator` records them."""
     return tuple(f'capability__spend_limits{separator}{operation}' for operation in operations)
@@ -776,7 +780,10 @@ CASES: dict[str, CapabilityCase] = {
         # Each request reads the clock and the counter before it's sent, and accrues its response after.
         durable_steps=DurableSteps(
             # Under DBOS, `get_spend` reads the clock and the counter in workflow code too.
-            dbos=_spend_steps(*_SPEND_REQUEST, 'now', 'read', *_SPEND_REQUEST, separator='.'),
+            dbos=(
+                f'DBOS.patch-{_SPEND_PATCH}',
+                *_spend_steps(*_SPEND_REQUEST, 'now', 'read', *_SPEND_REQUEST, separator='.'),
+            ),
             temporal=(
                 *_spend_steps(*_SPEND_REQUEST, separator='__'),
                 'toolset__spend__call_tool',
@@ -788,16 +795,19 @@ CASES: dict[str, CapabilityCase] = {
                 *(f'Capability: spend_limits.{operation}' for operation in _SPEND_REQUEST),
             ),
             aws_lambda=(
+                f'pydantic_ai:patch:{_SPEND_PATCH}',
                 *(f'capability__spend_limits.{operation}' for operation in _SPEND_REQUEST),
                 'function_toolset__spend.call_tool:get_spend',
                 *(f'capability__spend_limits.{operation}' for operation in _SPEND_REQUEST),
             ),
             absurd=(
+                f'pydantic_ai:patch:{_SPEND_PATCH}',
                 *(f'capability__spend_limits.{operation}' for operation in _SPEND_REQUEST),
                 'function_toolset__spend.call_tool:get_spend',
                 *(f'capability__spend_limits.{operation}' for operation in _SPEND_REQUEST),
             ),
             pgtask=(
+                f'pydantic_ai:patch:{_SPEND_PATCH}',
                 *(f'capability__spend_limits.{operation}' for operation in _SPEND_REQUEST),
                 'function_toolset__spend.call_tool:get_spend',
                 *(f'capability__spend_limits.{operation}' for operation in _SPEND_REQUEST),
