@@ -248,7 +248,8 @@ def build_tool_search_replay_block(
     register this turn).
     """
     err = response_part.provider_details or {}
-    # A failed return also holds the error as its `content`, which outlives `provider_details` through AG-UI.
+    # A failed return also holds the error as its `content`, which is what's left after `UIAdapter.load_messages`
+    # reads back AG-UI messages, since those don't carry `provider_details`.
     if response_part.outcome == 'failed' and 'error_code' not in err and _utils.is_str_dict(response_part.content):
         err = response_part.content
     inner: BetaToolSearchToolResultErrorParam | BetaToolSearchToolSearchResultBlockParam
