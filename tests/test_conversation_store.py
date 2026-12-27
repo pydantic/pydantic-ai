@@ -1382,12 +1382,10 @@ async def test_a_rewritten_return_reusing_the_id_of_a_dropped_one_keeps_both() -
     )
 
 
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason='https://github.com/pydantic/pydantic-ai/issues/14932')
 @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
-async def test_a_rewritten_prompt_in_a_request_with_no_timestamp_is_stored_beside_the_original() -> None:
-    """It answers no tool call, so nothing says which request it is a copy of.
-
-    https://github.com/pydantic/pydantic-ai/issues/14932 tracks recording what the run did instead.
-    """
+async def test_a_rewritten_prompt_in_a_request_with_no_timestamp_is_stored_once() -> None:
+    """It answers no tool call, so nothing says which request it is a copy of."""
 
     def redact(messages: list[ModelMessage]) -> list[ModelMessage]:
         return [dataclasses.replace(messages[0], parts=[UserPromptPart('[redacted]')]), *messages[1:]]
@@ -1400,9 +1398,12 @@ async def test_a_rewritten_prompt_in_a_request_with_no_timestamp_is_stored_besid
 
     result = await agent.run('go on', conversation=Conversation(conversation_id='c', messages=history))
 
-    assert conversation_view(result.conversation.messages) == snapshot(
-        ['user-prompt: my secret', 'text: noted', 'user-prompt: [redacted]', 'user-prompt: go on', 'text: done']
-    )
+    assert conversation_view(result.conversation.messages) == [
+        'user-prompt: my secret',
+        'text: noted',
+        'user-prompt: go on',
+        'text: done',
+    ]
 
 
 async def test_an_edit_to_a_run_s_history_after_it_reaches_its_conversation() -> None:
