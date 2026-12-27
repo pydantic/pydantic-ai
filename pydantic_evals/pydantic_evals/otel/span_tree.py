@@ -549,19 +549,22 @@ class SpanTree:
                 self.roots.append(node)
 
     def _order_tree_children(self, tree_children: dict[str, list[SpanNode]]) -> None:
-        """Put this tree's spans in start order under their parents.
+        """Put this tree's spans in start order under their parents, and remove those whose parent changed.
 
-        Needed after an earlier rebuild. Other children keep their positions.
+        Needed after an earlier rebuild. Children that were never added to the tree keep their positions.
         """
         for node_key, node in self.nodes_by_id.items():
             ordered = iter(tree_children.get(node_key, []))
             children: dict[str, SpanNode] = {}
             for child_key, child in node.children_by_id.items():
-                if child_key in self.nodes_by_id and self.nodes_by_id[child_key].parent_node_key == node_key:
+                if child_key not in self.nodes_by_id:
+                    children[child_key] = child
+                elif self.nodes_by_id[child_key].parent_node_key == node_key:
                     next_child = next(ordered)
                     children[next_child.node_key] = next_child
-                else:
-                    children[child_key] = child
+                elif child.parent is node:
+                    # A span that now has another parent in the tree already points to it.
+                    child.parent = None
             node.children_by_id = children
 
     # -------------------------------------------------------------------------
