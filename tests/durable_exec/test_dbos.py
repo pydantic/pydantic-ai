@@ -9674,45 +9674,45 @@ async def test_dbos_default_ids_survive_recovery(dbos: DBOS) -> None:
 
 @dataclass
 class _ApprovalState:
-    needs_approval: bool = False
+    locked: bool = False
 
 
 _sibling_crashes: list[None] = []
 
 
-def _require_approval(ctx: RunContext[_ApprovalState], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
-    ctx.deps.needs_approval = True
+def _lock(ctx: RunContext[_ApprovalState], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+    ctx.deps.locked = True
     return tool_defs
 
 
-def _guarded_needs_approval(ctx: RunContext[_ApprovalState], tool_def: ToolDefinition, args: dict[str, Any]) -> bool:
+def _delete_needs_approval(ctx: RunContext[_ApprovalState], tool_def: ToolDefinition, args: dict[str, Any]) -> bool:
     if not _sibling_crashes:
         _sibling_crashes.append(None)
         raise _ProcessCrash
-    return ctx.deps.needs_approval
+    return ctx.deps.locked
 
 
-def _guarded_echo() -> str:
+def delete() -> str:
     return 'ran without approval'  # pragma: no cover
 
 
 def _sibling_approval_toolset(ctx: RunContext[_ApprovalState]) -> CombinedToolset[_ApprovalState]:
     return CombinedToolset(
         [
-            FunctionToolset[_ApprovalState]([_guarded_echo]).prepared(_require_approval).prefixed('a'),
-            FunctionToolset[_ApprovalState]([_guarded_echo]).approval_required(_guarded_needs_approval).prefixed('b'),
+            FunctionToolset[_ApprovalState]([delete]).prepared(_lock).prefixed('lock'),
+            FunctionToolset[_ApprovalState]([delete]).prefixed('ops').approval_required(_delete_needs_approval),
         ]
     )
 
 
-def _call_guarded_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+def _call_delete_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
     if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
         return ModelResponse(parts=[TextPart('done')])  # pragma: no cover
-    return ModelResponse(parts=[ToolCallPart('b__guarded_echo', {}, tool_call_id='guarded')])
+    return ModelResponse(parts=[ToolCallPart('ops_delete', {}, tool_call_id='delete')])
 
 
 sibling_approval_agent = Agent(
-    FunctionModel(_call_guarded_model),
+    FunctionModel(_call_delete_model),
     name='sibling_approval_agent',
     deps_type=_ApprovalState,
     output_type=[str, DeferredToolRequests],
@@ -9736,7 +9736,7 @@ async def test_dbos_recovered_call_still_asks_for_approval_set_by_a_sibling_tool
         await sibling_approval_workflow()
 
     handle = await DBOS.resume_workflow_async(workflow_id)
-    assert await handle.get_result() == ['b__guarded_echo']
+    assert await handle.get_result() == ['ops_delete']
 
 
 deadline_agent = Agent(TestModel(), name='deadline_agent', capabilities=[DBOSDurability()])

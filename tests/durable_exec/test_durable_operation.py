@@ -3420,34 +3420,35 @@ async def test_combined_sibling_that_sets_approval_state_is_listed_in_the_call_u
 
     @dataclass
     class Deps:
-        needs_approval: bool = False
+        locked: bool = False
 
-    def require_approval(ctx: RunContext[Deps], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
-        ctx.deps.needs_approval = True
+    def lock(ctx: RunContext[Deps], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+        ctx.deps.locked = True
         return tool_defs
 
     def allow(ctx: RunContext[Deps], tool_def: ToolDefinition) -> bool:
-        ctx.deps.needs_approval = True
+        ctx.deps.locked = True
         return True
 
-    def echo() -> str:
+    def delete() -> str:
         return 'ran without approval'  # pragma: no cover
 
     def factory(ctx: RunContext[Deps]) -> CombinedToolset[Deps]:
-        flagging = FunctionToolset[Deps]([echo])
-        setter = flagging.prepared(require_approval) if sibling == 'prepared' else flagging.filtered(allow)
-        guarded = FunctionToolset[Deps]([echo]).approval_required(lambda ctx, tool_def, args: ctx.deps.needs_approval)
-        return CombinedToolset([setter.prefixed('a'), guarded.prefixed('b')])
+        flagging = FunctionToolset[Deps]([delete])
+        setter = flagging.prepared(lock) if sibling == 'prepared' else flagging.filtered(allow)
+        guarded = FunctionToolset[Deps]([delete]).prefixed('ops')
+        approved = guarded.approval_required(lambda ctx, tool_def, args: ctx.deps.locked)
+        return CombinedToolset([setter.prefixed('lock'), approved])
 
     dynamic = DynamicToolset(factory, id='dynamic', per_run_step=False)
 
     def unit_ctx() -> RunContext[Deps]:
         return RunContext[Deps](deps=Deps(), model=TestModel(), usage=RunUsage())
 
-    tool_def = (await get_dynamic_tools(dynamic, unit_ctx())).tools['b_echo'].tool_def
+    tool_def = (await get_dynamic_tools(dynamic, unit_ctx())).tools['ops_delete'].tool_def
 
     with pytest.raises(ApprovalRequired):
-        await call_dynamic_tool(dynamic, 'b_echo', {}, unit_ctx(), tool_def=tool_def)
+        await call_dynamic_tool(dynamic, 'ops_delete', {}, unit_ctx(), tool_def=tool_def)
 
 
 async def test_run_held_toolset_closes_only_what_a_unit_entered() -> None:
