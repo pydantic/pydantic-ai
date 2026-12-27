@@ -910,3 +910,30 @@ async def test_bedrock_image_url_non_image_sent_as_image(
         await Agent(model).run([ImageUrl(url='https://93.184.215.14/a.png')])
 
     converse.assert_not_called()
+
+
+@pytest.mark.skipif(not bedrock_imports_successful(), reason='bedrock not installed')
+@pytest.mark.parametrize(
+    ('content', 'image_format'),
+    [
+        pytest.param(b'II*\x00\x08\x00\x00\x00', 'tiff', id='tiff'),
+        pytest.param(b'\x00\x00\x00\x10ftypheic\x00\x00\x00\x00', 'heic', id='heic'),
+    ],
+)
+async def test_bedrock_image_url_format_bedrock_refuses(
+    allow_model_requests: None,
+    content: bytes,
+    image_format: str,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: MockerFixture,
+):
+    """Mocked, since no recording can pair these bytes with this server header, and the error is raised before any request."""
+    _serve(monkeypatch, content, 'image/png')
+    provider = BedrockProvider(region_name='us-east-1', aws_access_key_id='test', aws_secret_access_key='test')
+    model = BedrockConverseModel('us.amazon.nova-lite-v1:0', provider=provider)
+    converse = mocker.patch.object(model.client, 'converse')
+
+    with pytest.raises(UserError, match=f'Unsupported image format: {image_format}'):
+        await Agent(model).run([ImageUrl(url='https://93.184.215.14/a.png')])
+
+    converse.assert_not_called()

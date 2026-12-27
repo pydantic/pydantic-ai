@@ -4461,6 +4461,20 @@ UNRECOGNIZED_BYTES = b'opaque'
         pytest.param(
             'https://93.184.215.14/photo.jpg', 'image/jpeg', GIF87A_BYTES, 'image/gif', id='gif87a-bytes-behind-jpg-url'
         ),
+        pytest.param(
+            'https://93.184.215.14/logo.png',
+            'image/png',
+            b'II*\x00\x08\x00\x00\x00',
+            'image/tiff',
+            id='tiff-bytes-behind-png-url',
+        ),
+        pytest.param(
+            'https://93.184.215.14/logo.png',
+            'image/png',
+            b'\x00\x00\x00\x10ftypheic\x00\x00\x00\x00',
+            'image/heic',
+            id='heic-bytes-behind-png-url',
+        ),
     ],
 )
 async def test_image_url_force_download_media_type(
