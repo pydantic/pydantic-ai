@@ -153,12 +153,11 @@ def test_temporalize_toolset_func():
     assert 'tools' in prepared
 
 
-class LazyHintSignalingModel(_SignalingModel):
-    async def answer_webrtc_offer(self, sdp_offer: str, **kwargs: Any) -> WebRTCAnswer:
-        return await super().answer_webrtc_offer(sdp_offer, **kwargs)
-
-
 async def test_realtime_model_answer_webrtc_offer_override():
+    class LazyHintSignalingModel(_SignalingModel):
+        async def answer_webrtc_offer(self, sdp_offer: str, **kwargs: Any) -> WebRTCAnswer:
+            return await super().answer_webrtc_offer(sdp_offer, **kwargs)
+
     model = LazyHintSignalingModel()
     history = [ModelRequest.user_text_prompt('Earlier')]
 
