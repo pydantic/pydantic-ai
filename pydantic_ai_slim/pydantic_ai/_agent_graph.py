@@ -3252,7 +3252,6 @@ def _can_force_tool_choice(model: models.Model) -> bool:
 
 
 def _sends_forced_tool_choice(
-    state: GraphAgentState,
     model: models.Model,
     model_settings: ModelSettings | None,
     params: models.ModelRequestParameters,
@@ -3265,8 +3264,13 @@ def _sends_forced_tool_choice(
     """
     if is_explicit_forcing(model_settings) or params._unforced_tool_choice:  # pyright: ignore[reportPrivateUsage]
         return False
-    if (kept_mode := state.default_output_modes.get(model.model_id)) is not None:
-        params = params.with_default_output_mode(kept_mode)
+    if params.output_mode == 'auto':
+        try:
+            with suppress_unsupported_setting_warnings():
+                _, params = model.prepare_request(model_settings, params)
+        except exceptions.UserError:
+            # The attempt raises this again, where `ModelFallback` can act on it.
+            return False
     return not (params.allow_text_output or params.allow_image_output) and _can_force_tool_choice(model)
 
 
@@ -6577,7 +6581,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         ctx.state.last_max_tokens = model_settings.get('max_tokens') if model_settings else None
         ctx.state.last_model_request_parameters = model_request_parameters
         ctx.state.last_model_request_forced_tool_choice = _sends_forced_tool_choice(
-            ctx.state, model, model_settings, model_request_parameters
+            model, model_settings, model_request_parameters
         )
 
         self.last_request_context = request_context

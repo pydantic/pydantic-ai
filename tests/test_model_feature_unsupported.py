@@ -42,6 +42,7 @@ from pydantic_ai.exceptions import (
     ModelFeature,
     ModelFeatureUnsupportedError,
     ModelRequestRejectedError,
+    OutputRetriesExceeded,
     UserError,
 )
 from pydantic_ai.models import Model, ModelRequestParameters
@@ -370,6 +371,58 @@ async def test_a_kept_output_mode_the_model_refuses_resolves_again():
 
     assert result.output == City(city='Paris')
     assert modes == ['native', 'tool']
+
+
+class RefusingOutputToolModel(FunctionModel):
+    """A model that uses Tool Output on the run's first request and only Prompted Output after it."""
+
+    later_requests: bool = False
+
+    def prepare_request(
+        self, model_settings: ModelSettings | None, model_request_parameters: ModelRequestParameters
+    ) -> tuple[ModelSettings | None, ModelRequestParameters]:
+        if self.later_requests:
+            if model_request_parameters.output_mode == 'tool':
+                raise UserError('no output tools')
+            model_request_parameters = model_request_parameters.with_default_output_mode('prompted')
+        return super().prepare_request(model_settings, model_request_parameters)
+
+
+@pytest.mark.moves_cache_prefix(reason='the second request changes output mode')
+@pytest.mark.parametrize(
+    ('model_class', 'advises'),
+    [
+        pytest.param(SwitchingProfileModel, True, id='kept-native-now-tool'),
+        pytest.param(RefusingOutputToolModel, False, id='kept-tool-now-prompted'),
+    ],
+)
+async def test_output_retries_error_follows_the_output_mode_the_request_resolved(
+    model_class: type[SwitchingProfileModel] | type[RefusingOutputToolModel], advises: bool
+):
+    """The forced tool choice advice follows the mode the failing request used, not the one the run kept.
+
+    No provider can be made to change its output mode and write tool calls as text on demand, so this isn't a VCR test.
+    """
+    requests: list[ModelMessage] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        requests.append(messages[-1])
+        if len(requests) == 1:
+            return ModelResponse(parts=[ToolCallPart('switch', {})])
+        return ModelResponse(parts=[TextPart('[{"name": "switch", "parameters": {}}]')])
+
+    model = model_class(respond, model_name='switching')
+    agent = Agent(model, output_type=City, retries={'output': 0})
+
+    @agent.tool_plain
+    def switch() -> str:
+        model.later_requests = True
+        return 'switched'
+
+    with pytest.raises(OutputRetriesExceeded) as exc_info:
+        await agent.run('Where?')
+
+    assert ('request forced a tool call' in str(exc_info.value)) is advises
 
 
 # --- A file the model can't take, which the adapter rejects while mapping the request ---
