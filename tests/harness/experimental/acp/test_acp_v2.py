@@ -306,14 +306,13 @@ class TestV2LifecycleAndStreaming:
         assert (await client.wait_for_idle()).stop_reason == 'cancelled'
 
     async def test_cancel_during_a_replay_does_not_wait_for_the_replay(self) -> None:
-        replaying, release_replay, answering = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        replaying, release_replay = asyncio.Event(), asyncio.Event()
         calls = 0
 
         async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
             nonlocal calls
             calls += 1
             if calls > 1:
-                answering.set()
                 await asyncio.Event().wait()
             yield 'ok'
 
@@ -336,7 +335,7 @@ class TestV2LifecycleAndStreaming:
         )
         await asyncio.wait_for(replaying.wait(), timeout=READINESS_WAIT_TIMEOUT)
         receipt = await adapter.prompt(session_id=sid, prompt=[_v2_text('new')])
-        await asyncio.wait_for(answering.wait(), timeout=READINESS_WAIT_TIMEOUT)
+        await anyio.wait_all_tasks_blocked()
         await asyncio.wait_for(adapter.cancel_session(sid), timeout=READINESS_WAIT_TIMEOUT)
 
         assert (await client.wait_for_idle(count=2)).stop_reason == 'cancelled'
