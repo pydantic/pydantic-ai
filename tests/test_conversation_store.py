@@ -11,6 +11,7 @@ import asyncio
 import copy
 import dataclasses
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from datetime import UTC, datetime
 from typing import Any, Literal
 from unittest.mock import Mock
 
@@ -42,7 +43,14 @@ from pydantic_ai.conversation_store import (
     ConversationStore,
     InMemoryConversationStore,
 )
-from pydantic_ai.exceptions import ApprovalRequired, ModelRetry, RunCancelled, UsageLimitExceeded, UserError
+from pydantic_ai.exceptions import (
+    ApprovalRequired,
+    CallDeferred,
+    ModelRetry,
+    RunCancelled,
+    UsageLimitExceeded,
+    UserError,
+)
 from pydantic_ai.messages import ModelSettingsDeltaPart, SystemPromptPart, ToolReturnPart, repair_messages
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
@@ -3254,3 +3262,93 @@ async def test_a_nested_run_s_cancellation_keeps_its_own_conversation_as_the_cau
     assert isinstance(nested, RunCancelled)
     assert nested.conversation is not None and nested.conversation.conversation_id == 'inner'
     assert nested.conversation.messages == nested.all_messages()
+
+
+@dataclasses.dataclass
+class _ClearsOldResult(AbstractCapability[object]):
+    """Rewrites the result of the `old` call in the history when a later call is about to run."""
+
+    async def before_tool_execute(
+        self, ctx: RunContext[object], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, object]
+    ) -> dict[str, object]:
+        for index, message in enumerate(ctx.messages):
+            if any(isinstance(part, ToolReturnPart) and part.tool_call_id == 'old' for part in message.parts):
+                assert isinstance(message, ModelRequest)
+                cleared = ToolReturnPart('lookup', '[cleared]', tool_call_id='old')
+                ctx.messages[index] = dataclasses.replace(message, parts=[cleared])
+        return args
+
+
+def _old_results(messages: list[ModelMessage]) -> list[object]:
+    return [
+        part.content
+        for message in messages
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_call_id == 'old'
+    ]
+
+
+def _resumed_calls_agent(
+    capabilities: list[AbstractCapability[object]],
+) -> Agent[object, str | DeferredToolRequests]:
+    agent = Agent(
+        FunctionModel(_LookUp()),
+        deps_type=object,
+        output_type=[str, DeferredToolRequests],
+        capabilities=capabilities,
+    )
+
+    @agent.tool_plain
+    def lookup(n: int) -> str:
+        return f'fact {n}'
+
+    @agent.tool_plain
+    def report() -> str:
+        raise CallDeferred
+
+    return agent
+
+
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+@pytest.mark.parametrize('timestamp', [datetime(2026, 1, 1, tzinfo=UTC), None], ids=['timestamp', 'none'])
+@pytest.mark.parametrize('resume', ['response', 'pause', 'results', 'results-and-prompt'])
+async def test_a_rewrite_while_resumed_calls_run_keeps_the_given_message(
+    resume: Literal['response', 'pause', 'results', 'results-and-prompt'], timestamp: datetime | None
+) -> None:
+    calls = [ToolCallPart('lookup', {'n': 2}, tool_call_id='new')]
+    if resume == 'pause':
+        calls.append(ToolCallPart('report', tool_call_id='deferred'))
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('look it up')]),
+        ModelResponse(parts=[ToolCallPart('lookup', {'n': 1}, tool_call_id='old')]),
+        ModelRequest(parts=[ToolReturnPart('lookup', 'fact 1', tool_call_id='old')], timestamp=timestamp),
+        ModelResponse(parts=calls),
+    ]
+    if resume == 'pause':
+        # A run that paused writes the results it has after the response.
+        history = (await _resumed_calls_agent([]).run(message_history=history)).all_messages()
+    store = InMemoryConversationStore()
+    json_store = InMemoryConversationStore()
+    for target in (store, json_store):
+        await target.save(Conversation(conversation_id='c', messages=history))
+    loaded = await store.load('c')
+    json_loaded = await json_store.load('c')
+    assert loaded is not None and json_loaded is not None
+    agent = _resumed_calls_agent([_ClearsOldResult()])
+    results = DeferredToolResults(approvals={'new': True}) if resume.startswith('results') else None
+    prompt = 'and then?' if resume == 'results-and-prompt' else None
+
+    result = await agent.run(prompt, conversation=loaded, deferred_tool_results=results)
+    json_result = await agent.run(prompt, conversation=json_loaded, deferred_tool_results=results)
+
+    assert _old_results(result.all_messages()) == ['[cleared]']
+    assert _old_results(result.conversation.messages) == ['fact 1']
+    await store.save(result)
+    dumped = ConversationTypeAdapter.dump_json(json_result.conversation)
+    await json_store.save(ConversationTypeAdapter.validate_json(dumped))
+    for target in (store, json_store):
+        reloaded = await target.load('c')
+        record = await target.read_record('c')
+        assert reloaded is not None and record is not None
+        assert _old_results(reloaded.messages) == ['fact 1']
+        assert record.branches == []

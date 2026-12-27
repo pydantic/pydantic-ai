@@ -2186,6 +2186,7 @@ class UserPromptNode(AgentNode[DepsT, NodeRunEndT]):
                 assert index is not None  # `_answered_at_pause` found it.
                 await _record_unloads_before_resumed_calls(ctx)
                 response, _ = await self._adopt_resumed_response(ctx, messages, index)
+                ctx.state.appended_messages.start(messages)
                 return CallToolsNode[DepsT, NodeRunEndT](response, _answered_calls=answered_at_pause)
             case _messages.ModelRequest() as request if self.user_prompt is None:
                 return await self._trailing_request_node(ctx, messages, request)
@@ -2263,6 +2264,9 @@ class UserPromptNode(AgentNode[DepsT, NodeRunEndT]):
             # Pending tool calls must be processed before any new ModelRequest, regardless
             # of instructions.  Instructions will be applied by ModelRequestNode.run() on
             # the subsequent request after tool results are collected.
+            # Nothing is appended before these calls run, so start the run's record here, or a tool hook's rewrite
+            # of a given message would be recorded as the message the run was given.
+            ctx.state.appended_messages.start(messages)
             return CallToolsNode[DepsT, NodeRunEndT](response)
         if not await _continues_with_a_request(ctx, run_context):
             # No pending tool calls and no instructions — nothing new to send to the model.
@@ -2373,6 +2377,7 @@ class UserPromptNode(AgentNode[DepsT, NodeRunEndT]):
                 tool_call_results[part.tool_call_id] = 'skip'
 
         await _record_unloads_before_resumed_calls(ctx)
+        ctx.state.appended_messages.start(messages)
 
         # Skip ModelRequestNode and go directly to CallToolsNode
         return CallToolsNode[DepsT, NodeRunEndT](

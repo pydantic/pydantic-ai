@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 
 import pytest
 from pydantic_core import to_jsonable_python
 
-from pydantic_ai import Agent, DeferredToolRequests, DeferredToolResults, RunContext
+from pydantic_ai import Agent, Conversation, DeferredToolRequests, DeferredToolResults, RunContext
 from pydantic_ai.capabilities import (
     AbstractCapability,
     CompactionRequest,
@@ -15,6 +16,8 @@ from pydantic_ai.capabilities import (
     Hooks,
     ValidatedToolArgs,
 )
+from pydantic_ai.conversation import ConversationTypeAdapter
+from pydantic_ai.conversation_store import InMemoryConversationStore
 from pydantic_ai.exceptions import ApprovalRequired, SkipToolExecution
 from pydantic_ai.messages import (
     ModelMessage,
@@ -31,7 +34,8 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai_harness import ClearToolResults, CodeMode, PruneToolResults
-from tests.conftest import try_import
+from tests._inline_snapshot import snapshot
+from tests.conftest import conversation_view, try_import
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 from tests.harness.compaction._compact import compacted
 
@@ -357,3 +361,64 @@ async def test_pruning_a_run_code_result_clears_its_nested_returns() -> None:
     assert pruned.content == '[tool result pruned] nothing useful'
     nested = to_jsonable_python(pruned.metadata['tool_returns'])
     assert [value['content'] for value in nested.values()] == ['[cleared with the enclosing result]']
+
+
+class _ApprovePrune(AbstractCapability[None]):
+    async def before_tool_execute(
+        self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+    ) -> ValidatedToolArgs:
+        if call.tool_name == 'prune_tool_result' and not ctx.tool_call_approved:
+            raise ApprovalRequired
+        return args
+
+
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+@pytest.mark.parametrize('timestamp', [datetime(2026, 1, 1, tzinfo=UTC), None], ids=['timestamp', 'none'])
+async def test_an_approved_prune_keeps_the_given_result_in_the_conversation(timestamp: datetime | None) -> None:
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('find the TODOs')]),
+        GREP,
+        ModelRequest(parts=[ToolReturnPart('grep', JUNK, tool_call_id='g1')], timestamp=timestamp),
+        _prune('g1'),
+    ]
+    store = InMemoryConversationStore()
+    await store.save(Conversation(conversation_id='c', messages=history))
+    loaded = await store.load('c')
+    assert loaded is not None
+    agent = _agent(Script([DONE]), PruneToolResults(), _ApprovePrune())
+
+    result = await agent.run(conversation=loaded, deferred_tool_results=DeferredToolResults(approvals={'p1': True}))
+
+    assert _returns(result.all_messages())['g1'] == PRUNED
+    restored = ConversationTypeAdapter.validate_json(ConversationTypeAdapter.dump_json(result.conversation))
+    await store.save(result)
+    reloaded = await store.load('c')
+    assert reloaded is not None
+    for messages in (result.conversation.messages, restored.messages, reloaded.messages):
+        assert [
+            part.content
+            for message in messages
+            for part in message.parts
+            if isinstance(part, ToolReturnPart) and part.tool_call_id == 'g1'
+        ] == [JUNK]
+
+
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+async def test_a_prune_within_one_run_stores_the_result_as_returned() -> None:
+    """A run with no resumed calls records its history from its first request."""
+    result = await _agent(Script([GREP, _prune('g1'), DONE]), PruneToolResults()).run('find the TODOs')
+    store = InMemoryConversationStore()
+    await store.save(result)
+    reloaded = await store.load(result.conversation.conversation_id)
+
+    assert reloaded is not None
+    assert [line.replace(JUNK, '<grep output>') for line in conversation_view(reloaded.messages)] == snapshot(
+        [
+            'user-prompt: find the TODOs',
+            'call g1',
+            'return g1: <grep output>',
+            'call p1',
+            'return p1: Pruned: the result was replaced with your summary.',
+            'text: done',
+        ]
+    )
