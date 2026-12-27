@@ -533,14 +533,15 @@ async def test_bool_like_scalar_is_recorded_as_a_bool(make_false: Callable[[], o
         {'check': value},
         {'check': EvaluationReason(value=value, reason='why')},  # pyright: ignore[reportArgumentType]
     ]
-    for output in outputs:
+    for output, reason in zip(outputs, [None, 'why', None, 'why']):
         results = await _run_returning(output)
         assert isinstance(results, list)
-        assert [result.value for result in results] == [False]
+        assert [(result.value, result.reason) for result in results] == [(False, reason)]
         # `0.0 == False`, so the equality above does not tell a score from an assertion.
         assert results[0].value is False
 
 
+# The value is outside the declared return type on purpose: recording it as an assertion is what is under test.
 @pytest.mark.parametrize('make_false', BOOL_LIKE_FACTORIES)
 async def test_bool_like_false_fails_the_report(make_false: Callable[[], object]):
     value = make_false()
