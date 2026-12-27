@@ -461,10 +461,10 @@ class JsonSchemaTransformer(ABC):
     def walk(self) -> JsonSchema:
         self._inlined.count = 0
         walked = self._walk_schema()
-        if self.prefer_inlined_defs and any(
-            resolve_json_pointer(walked, ref, as_written=True) is None for ref in definition_refs(walked)
-        ):
-            return self._walk_with_unwalked_refs_written_out(walked)
+        if self.prefer_inlined_defs:
+            if any(resolve_json_pointer(walked, ref, as_written=True) is None for ref in definition_refs(walked)):
+                walked = self._walk_with_unwalked_refs_written_out(walked)
+            self._add_percent_spelled_definitions(walked)
         return walked
 
     def _walk_schema(self) -> JsonSchema:
@@ -497,15 +497,16 @@ class JsonSchemaTransformer(ABC):
             return handled
 
         # If we are preferring inlined defs and there are recursive refs, we _have_ to use a $defs+$ref structure
-        root_ref, root_key = self._root_ref_and_key(defs)
+        root_ref, root_key = self._root_ref_and_key(defs, handled)
         defs[root_key] = handled
         return {'$defs': defs, '$ref': root_ref or f'#/$defs/{root_key}'}
 
-    def _root_ref_and_key(self, defs: Mapping[str, JsonSchema]) -> tuple[str | None, str]:
+    def _root_ref_and_key(self, defs: Mapping[str, JsonSchema], handled: JsonSchema) -> tuple[str | None, str]:
         """The root `$ref` the output keeps, if any, and the `$defs` key the walked root goes under.
 
         We try to use whatever the original root key was, but if it is already in use, we modify it to avoid
-        collisions.
+        collisions. A name is in use too when a percent-encoded `$ref` in `defs` or `handled` spells or reaches it,
+        so that the `$ref` doesn't bind to the root.
         """
         root_ref = self.schema.get('$ref')
         root_key = None if root_ref is None else definition_key(root_ref, self.defs)
@@ -515,7 +516,8 @@ class JsonSchemaTransformer(ABC):
             root_ref = None
         if root_key is None or root_ref is None:
             root_key = self.schema.get('title', 'root') if root_key is None else root_key
-            while root_key in defs:
+            taken = {name for pair in self._percent_spelled_refs([handled, *defs.values()]) for name in pair}
+            while root_key in defs or root_key in taken:
                 # Modify the root key until it is not already in use
                 root_key = f'{root_key}_root'
         return root_ref, root_key
@@ -531,6 +533,7 @@ class JsonSchemaTransformer(ABC):
         """
         schema = self.schema
         recursive_refs, is_strict_compatible = set(self.recursive_refs), self.is_strict_compatible
+        inlined_values = self._inlined.count
         self._unwalked_ref_writer = writer = UnwalkedRefWriter(schema, self.defs, self._inlined)
         self._inlined.count = 0
         try:
@@ -541,10 +544,42 @@ class JsonSchemaTransformer(ABC):
         except (UserError, RecursionError):
             self.recursive_refs, self.is_strict_compatible = recursive_refs, is_strict_compatible
             self.refs_stack.clear()
+            self._inlined.count = inlined_values
             return walked
         finally:
             self.schema, self._unwalked_ref_writer = schema, None
         return rewalked if writer.wrote_out or writer.kept else walked
+
+    def _percent_spelled_refs(self, schemas: Iterable[JsonSchema]) -> Iterator[tuple[str, str]]:
+        """Each `$ref` in `schemas` that names a definition only once percent-decoded, as (spelling, name).
+
+        A `~0` or `~1` escape is left out: providers that match names as written don't decode it, so no name serves it.
+        """
+        for schema in schemas:
+            for ref in definition_refs(schema):
+                spelling = ref.removeprefix('#/$defs/')
+                if '~' not in spelling and '/' not in spelling:
+                    if (name := definition_key(ref, self.defs)) != spelling:
+                        yield spelling, name
+
+    def _add_percent_spelled_definitions(self, walked: JsonSchema) -> None:
+        """Copy each definition in `walked` under every percent-encoded spelling a `$ref` left in it uses.
+
+        Providers match a `$ref` to a name as written, and a `$ref` is sent as written. The copies count toward
+        `MAX_INLINED_SCHEMA_VALUES`; when they would pass it, `walked` stays as it is rather than raising.
+        """
+        defs: dict[str, JsonSchema] = walked.get('$defs', {})
+        missing = {
+            spelling: name
+            for spelling, name in self._percent_spelled_refs([walked])
+            if spelling not in defs and name in defs
+        }
+        try:
+            for name in missing.values():
+                self._inlined.add_copy(defs[name])
+        except InlinedSchemaTooLargeError:
+            return
+        defs.update({spelling: deepcopy(defs[name]) for spelling, name in missing.items()})
 
     def _add_referenced_definitions(
         self, defs: dict[str, JsonSchema], handled: JsonSchema, kept: Mapping[str, JsonSchema]
