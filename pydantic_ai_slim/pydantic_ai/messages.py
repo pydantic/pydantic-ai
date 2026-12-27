@@ -9846,7 +9846,7 @@ def _sanitize_response_parts(
 def _without_provider_part_state(parts: Sequence[ModelResponsePart]) -> list[ModelResponsePart]:
     """Untrusted response `parts` without the native tool parts, provider ids and `provider_details` keys we drop."""
     # A tool search's call and return are kept as a pair, so the tools it revealed stay available on the next run.
-    # A failed search revealed none and its return isn't the typed part, so both of its parts are dropped.
+    # A return recorded with `outcome='failed'` isn't the typed part, so it and its call are dropped.
     search_call_ids = {part.tool_call_id for part in parts if isinstance(part, NativeToolSearchCallPart)}
     search_return_ids = {part.tool_call_id for part in parts if isinstance(part, NativeToolSearchReturnPart)}
     paired = search_call_ids & search_return_ids
