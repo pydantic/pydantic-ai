@@ -818,6 +818,39 @@ def test_json_schema_number_generation():
     assert _JsonSchemaTestData({'type': 'number'}).generate() == 0.0
 
 
+@pytest.mark.parametrize(
+    ('min_length', 'max_length', 'expected'),
+    [
+        pytest.param(3, 3, snapshot(['aaa', '~~~', 'aba', 'bcb', '~}~']), id='fixed'),
+        pytest.param(None, 1, snapshot(['a', '~', 'a', 'b', '~']), id='max-only'),
+        pytest.param(2, 3, snapshot(['aa', '~~', 'ab', 'bc', '~}']), id='range'),
+    ],
+)
+def test_string_length_bounds_at_high_seeds(min_length: int | None, max_length: int, expected: list[str]):
+    """Regression test for #18209: from seed 94 the character a string is built from is itself two characters."""
+
+    class Currency(BaseModel):
+        code: str = Field(min_length=min_length, max_length=max_length)
+
+    outputs = [
+        Agent(TestModel(seed=seed), output_type=Currency).run_sync('currency').output.code
+        for seed in (0, 93, 94, 95, 94 * 94 - 1)
+    ]
+    assert outputs == expected
+
+
+def test_string_length_bounds_keep_seeds_distinct():
+    """Every seed gets its own string, as far as the length allows."""
+    schema = {
+        'type': 'object',
+        'required': ['code'],
+        'properties': {'code': {'type': 'string', 'minLength': 2, 'maxLength': 2}},
+    }
+    codes: list[str] = [_JsonSchemaTestData(schema, seed=seed).generate()['code'] for seed in range(94 * 94)]
+    assert {len(code) for code in codes} == {2}
+    assert len(set(codes)) == 94 * 94
+
+
 def test_chars_wrap():
     class TestModel(BaseModel):
         a: Annotated[set[str], MinLen(4)]

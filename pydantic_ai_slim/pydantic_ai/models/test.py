@@ -958,13 +958,21 @@ class _JsonSchemaTestData:
                 return value
 
         min_len = schema.get('minLength')
-        if min_len is not None:
-            return self._char() * min_len
+        value = self._char() if min_len is None else self._char() * min_len
+        max_len = self._finite_bound(schema, 'maxLength')
+        if max_len is None or len(value) <= max_len or (min_len or 0) > max_len:
+            return value
 
-        if schema.get('maxLength') == 0:
-            return ''
-
-        return self._char()
+        # From seed `len(_chars)` on, `_char()` is several characters, which can overshoot `maxLength`. Instead, write
+        # the seed in base `len(_chars)`, lowest digit first, adding that digit to each of the others: seeds get
+        # distinct strings as far as the length allows, and a seed below the base repeats one character, as above.
+        rest = self.seed
+        first = rest % len(_chars)
+        chars: list[str] = []
+        for index in range(int(max_len) if min_len is None else min_len):
+            rest, digit = divmod(rest, len(_chars))
+            chars.append(_chars[(digit + first) % len(_chars) if index else digit])
+        return ''.join(chars)
 
     def _int_gen(self, schema: dict[str, Any]) -> int:
         """Generate an integer from a JSON Schema integer."""
