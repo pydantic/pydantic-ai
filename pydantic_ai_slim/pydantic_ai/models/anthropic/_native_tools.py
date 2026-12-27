@@ -59,6 +59,7 @@ from anthropic.types.beta.beta_text_editor_code_execution_tool_result_block_para
 from pydantic import TypeAdapter
 
 from ... import _utils
+from ..._tool_search import TOOL_SEARCH_KIND
 from ...exceptions import UserError
 from ...messages import (
     ModelMessage,
@@ -232,13 +233,14 @@ def build_code_execution_tool_result_block(
 
 
 def build_tool_search_replay_block(
-    response_part: NativeToolSearchReturnPart, tool_use_id: str, declared_tool_names: set[str]
-) -> BetaToolSearchToolResultBlockParam:
+    response_part: NativeToolReturnPart, tool_use_id: str, declared_tool_names: set[str]
+) -> BetaToolSearchToolResultBlockParam | None:
     """Reconstruct an Anthropic tool-search result block for history replay.
 
     Reads the cross-provider
     [`ToolSearchReturnContent`][pydantic_ai.messages.ToolSearchReturnContent] off
-    `content` and any error fields the parse-time mapper stashed on `provider_details`.
+    `content`, and a search error off `provider_details`, or off a failed return's `content`.
+    Returns `None` for a failed return without an error code, which leaves its call unpaired.
 
     `declared_tool_names` filters references against the tools currently in
     `function_tools` on the wire — Anthropic rejects `tool_reference` entries for
@@ -246,6 +248,9 @@ def build_tool_search_replay_block(
     register this turn).
     """
     err = response_part.provider_details or {}
+    # A failed return also holds the error as its `content`, which outlives `provider_details` through AG-UI.
+    if response_part.outcome == 'failed' and 'error_code' not in err and _utils.is_str_dict(response_part.content):
+        err = response_part.content
     inner: BetaToolSearchToolResultErrorParam | BetaToolSearchToolSearchResultBlockParam
     if err.get('error_code') is not None:
         # `BetaToolSearchToolResultErrorParam` only carries `error_code` (no
@@ -255,7 +260,7 @@ def build_tool_search_replay_block(
             type='tool_search_tool_result_error',
             error_code=err['error_code'],
         )
-    else:
+    elif isinstance(response_part, NativeToolSearchReturnPart):
         tool_refs = [
             BetaToolReferenceBlockParam(tool_name=match['name'], type='tool_reference')
             for match in response_part.discovered_tools
@@ -265,6 +270,8 @@ def build_tool_search_replay_block(
             type='tool_search_tool_search_result',
             tool_references=tool_refs,
         )
+    else:
+        return None
     return BetaToolSearchToolResultBlockParam(
         tool_use_id=tool_use_id,
         type='tool_search_tool_result',
@@ -509,27 +516,31 @@ def finalize_streamed_tool_search_call_part(part: NativeToolSearchCallPart) -> N
     )
 
 
-def map_tool_search_tool_result_block(
-    item: BetaToolSearchToolResultBlock, provider_name: str
-) -> NativeToolSearchReturnPart:
-    """Map a tool-search result block into a typed [`NativeToolSearchReturnPart`][pydantic_ai.messages.NativeToolSearchReturnPart].
+def map_tool_search_tool_result_block(item: BetaToolSearchToolResultBlock, provider_name: str) -> NativeToolReturnPart:
+    """Map a tool-search result block into a [`NativeToolSearchReturnPart`][pydantic_ai.messages.NativeToolSearchReturnPart].
 
     Writes a cross-provider [`ToolSearchReturnContent`][pydantic_ai.messages.ToolSearchReturnContent] to `content` (no
-    provider-shape smuggling) and stashes the Anthropic-specific error fields on
-    `provider_details` so we can faithfully reconstruct the original block on replay.
+    provider-shape smuggling). A search error instead becomes a failed
+    [`NativeToolReturnPart`][pydantic_ai.messages.NativeToolReturnPart] with the error as `content`. The error
+    fields also go on `provider_details`, which keeps them when a Vercel AI round trip turns `content` into text.
     """
     block = item.content
-    provider_details: dict[str, Any] | None = None
-    matches: list[ToolSearchMatch] = []
-    if block.type == 'tool_search_tool_search_result':
-        matches = [{'name': ref.tool_name} for ref in block.tool_references]
-    else:  # tool_search_tool_result_error
-        provider_details = {'error_code': block.error_code, 'error_message': block.error_message}
+    if block.type == 'tool_search_tool_result_error':
+        error = {'error_code': block.error_code, 'error_message': block.error_message}
+        return NativeToolReturnPart(
+            tool_name=ToolSearchTool.kind,
+            content=error,
+            tool_call_id=item.tool_use_id,
+            tool_kind=TOOL_SEARCH_KIND.id,
+            outcome='failed',
+            provider_name=provider_name,
+            provider_details={**error},
+        )
+    matches: list[ToolSearchMatch] = [{'name': ref.tool_name} for ref in block.tool_references]
     return NativeToolSearchReturnPart(
         provider_name=provider_name,
         content={'discovered_tools': matches},
         tool_call_id=item.tool_use_id,
-        provider_details=provider_details,
     )
 
 

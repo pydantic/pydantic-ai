@@ -11,18 +11,26 @@ from pydantic import JsonValue, TypeAdapter
 
 from pydantic_ai import Agent, ModelHTTPError, ModelMessage, ModelRequest, ModelResponse
 from pydantic_ai.capabilities import ToolSearch
-from pydantic_ai.messages import NativeToolSearchCallPart, NativeToolSearchReturnPart
+from pydantic_ai.messages import (
+    NativeToolReturnPart,
+    NativeToolSearchCallPart,
+    NativeToolSearchReturnPart,
+    TextPart,
+)
 from pydantic_ai.run import AgentRunResultEvent
 
 from ..._inline_snapshot import snapshot
 from ...conftest import RequestCapture, try_import
-from ..conftest import AnthropicModelFactory, content_blocks, json_objects
+from ..conftest import AnthropicModelFactory, content_blocks, json_objects, message_shape
 
 with try_import() as imports_successful:
     from anthropic import AsyncAnthropicBedrock
+    from anthropic.types.beta import BetaTextBlock, BetaUsage
 
     from pydantic_ai.models.anthropic import AnthropicModel, AnthropicModelSettings
     from pydantic_ai.providers.anthropic import AnthropicProvider
+
+    from ..test_anthropic import MockAnthropic, completion_message, get_mock_chat_completion_kwargs
 
 pytestmark = pytest.mark.skipif(not imports_successful(), reason='anthropic not installed')
 
@@ -246,4 +254,41 @@ async def test_anthropic_tool_search_replays_every_input_field(
     )
     assert [block['input'] for block in content_blocks(bodies[-1], 'server_tool_use')] == snapshot(
         [{'query': 'inventory stock count by SKU', 'limit': 2}, {'query': 'send email', 'limit': 2}]
+    )
+
+
+async def test_anthropic_failed_search_without_error_code_is_left_out(allow_model_requests: None):
+    """A failed search with no error code has no error block to send, so its call is left out as unpaired.
+
+    Not a VCR test: Anthropic always reports a code, so only a history built or edited by hand lacks one.
+    """
+    mock_client = MockAnthropic.create_mock(
+        completion_message([BetaTextBlock(text='ok', type='text')], BetaUsage(input_tokens=5, output_tokens=5))
+    )
+    agent = Agent(AnthropicModel('claude-sonnet-4-6', provider=AnthropicProvider(anthropic_client=mock_client)))
+    history: list[ModelMessage] = [
+        ModelRequest.user_text_prompt('find a weather tool'),
+        ModelResponse(
+            parts=[
+                NativeToolSearchCallPart(
+                    args={'queries': ['weather']}, tool_call_id='srv_1', provider_name='anthropic'
+                ),
+                NativeToolReturnPart(
+                    tool_name='tool_search',
+                    content='redacted',
+                    tool_call_id='srv_1',
+                    tool_kind='tool-search',
+                    outcome='failed',
+                    provider_name='anthropic',
+                ),
+                TextPart('The search failed.'),
+            ],
+            provider_name='anthropic',
+        ),
+    ]
+
+    await agent.run('ok', message_history=history)
+
+    assert message_shape(get_mock_chat_completion_kwargs(mock_client)[0]) == snapshot(
+        [('user', ['text']), ('assistant', ['text']), ('user', ['text'])]
     )

@@ -72,6 +72,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models import Model, ModelRequestParameters, infer_model
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.native_tools import SUPPORTED_NATIVE_TOOLS, AbstractNativeTool, WebSearchTool
@@ -89,10 +90,11 @@ from pydantic_ai.toolsets._tool_search import (
     parse_discovered_tools,
 )
 from pydantic_ai.ui.vercel_ai import VercelAIAdapter
+from pydantic_ai.ui.vercel_ai.request_types import ToolOutputErrorPart
 from pydantic_ai.usage import RequestUsage, RunUsage
 
 from .cassette_utils import request_json
-from .conftest import RequestCapture, iter_message_parts, message, message_part, try_import
+from .conftest import IsDatetime, IsStr, RequestCapture, iter_message_parts, message, message_part, try_import
 from .function_model_prefix import TOOLS_CHANGE_MID_RUN
 from .models.conftest import content_blocks
 
@@ -2150,6 +2152,84 @@ async def test_anthropic_native_tool_search_regex_strategy(
     assert vcr.interactions[0].response.status == 200
 
 
+@pytest.mark.vcr
+@pytest.mark.parametrize('stream', [False, True])
+async def test_anthropic_native_tool_search_error(
+    allow_model_requests: None, anthropic_api_key: str, stream: bool, vcr: Cassette
+) -> None:
+    """A search error Anthropic reports, here an invalid regex, is a failed return that replays as the error block."""
+    pytest.importorskip('anthropic')
+    model = AnthropicModel('claude-sonnet-5-5', provider=AnthropicProvider(api_key=anthropic_api_key))
+    agent = Agent(model=model, capabilities=[ToolSearch(strategy='regex')])
+
+    @agent.tool_plain(defer_loading=True)
+    def get_exchange_rate(from_currency: str, to_currency: str) -> str:  # pragma: no cover
+        """Look up the current exchange rate between two currencies."""
+        return f'1 {from_currency} = 0.92 {to_currency}'
+
+    async def consume_events(_ctx: RunContext, events: AsyncIterable[AgentStreamEvent]) -> None:
+        async for _ in events:
+            pass
+
+    result = await agent.run(
+        'Search for tools once using exactly the regex pattern `(`, unmodified. '
+        'Then report what the search returned, without searching again.',
+        event_stream_handler=consume_events if stream else None,
+    )
+
+    [search_return] = list(iter_message_parts(result.all_messages(), ModelResponse, NativeToolReturnPart))
+    assert not isinstance(search_return, NativeToolSearchReturnPart)
+    assert search_return == snapshot(
+        NativeToolReturnPart(
+            tool_name='tool_search',
+            content={
+                'error_code': 'invalid_tool_input',
+                'error_message': 'Invalid regular expression pattern: missing ): (',
+            },
+            tool_call_id=IsStr(),
+            tool_kind='tool-search',
+            timestamp=IsDatetime(),
+            outcome='failed',
+            provider_name='anthropic',
+            provider_details={
+                'error_code': 'invalid_tool_input',
+                'error_message': 'Invalid regular expression pattern: missing ): (',
+            },
+        )
+    )
+
+    otel_results = [
+        otel_part.get('result')
+        for otel_message in InstrumentationSettings().messages_to_otel_messages(result.all_messages())
+        for otel_part in otel_message['parts']
+        if otel_part['type'] == 'tool_call_response'
+    ]
+    assert otel_results == [search_return.content]
+
+    ui_messages = VercelAIAdapter.dump_messages(result.all_messages(), sdk_version=6)
+    assert len([p for m in ui_messages for p in m.parts if isinstance(p, ToolOutputErrorPart)]) == 1
+    reloads = [VercelAIAdapter.load_messages(ui_messages)]
+    if ag_ui_preserves_tool_kind():  # pragma: lax no cover
+        reloads.append(_ag_ui_tool_history_roundtrip(result.all_messages()))
+    for reloaded in reloads:
+        [reloaded_return] = list(iter_message_parts(reloaded, ModelResponse, NativeToolReturnPart))
+        assert not isinstance(reloaded_return, NativeToolSearchReturnPart)
+        assert (reloaded_return.outcome, reloaded_return.tool_kind) == ('failed', 'tool-search')
+        # AG-UI drops `provider_details`, and Vercel AI turns `content` into text: either way the error code is left.
+        block = build_tool_search_replay_block(reloaded_return, reloaded_return.tool_call_id, declared_tool_names=set())
+        assert block is not None
+        assert block['content'] == {'type': 'tool_search_tool_result_error', 'error_code': 'invalid_tool_input'}
+
+    await agent.run('Thanks.', message_history=result.all_messages())
+    assert content_blocks(request_json(vcr.requests[-1]), 'tool_search_tool_result') == [
+        {
+            'tool_use_id': search_return.tool_call_id,
+            'type': 'tool_search_tool_result',
+            'content': {'type': 'tool_search_tool_result_error', 'error_code': 'invalid_tool_input'},
+        }
+    ]
+
+
 async def test_anthropic_regex_strategy_replay_preserves_variant(allow_model_requests: None):
     """History replay must re-emit the exact server-tool variant the provider used —
     downgrading `tool_search_tool_regex` to `tool_search_tool_bm25` on a resend would
@@ -3856,8 +3936,7 @@ async def test_live_fallback_failover_capability_load_and_recovery(
 
 
 def test_anthropic_tool_search_result_error_block_mapping():
-    """An error result block (no `tool_references`) produces a
-    `NativeToolReturnPart` without discovered tools in its metadata."""
+    """An error result block maps to a failed base return that keeps the tool-search kind."""
     pytest.importorskip('anthropic')
 
     error_block = BetaToolSearchToolResultBlock(
@@ -3865,13 +3944,22 @@ def test_anthropic_tool_search_result_error_block_mapping():
         type='tool_search_tool_result',
         content=BetaToolSearchToolResultError(
             error_code='unavailable',
-            error_message='unavailable',
+            error_message='temporary outage',
             type='tool_search_tool_result_error',
         ),
     )
-    part = map_tool_search_tool_result_block(error_block, 'anthropic')
-    assert part.tool_name == 'tool_search'
-    assert part.metadata is None
+    assert map_tool_search_tool_result_block(error_block, 'anthropic') == snapshot(
+        NativeToolReturnPart(
+            tool_name='tool_search',
+            content={'error_code': 'unavailable', 'error_message': 'temporary outage'},
+            tool_call_id='srv_err',
+            tool_kind='tool-search',
+            timestamp=IsDatetime(),
+            outcome='failed',
+            provider_name='anthropic',
+            provider_details={'error_code': 'unavailable', 'error_message': 'temporary outage'},
+        )
+    )
 
 
 def test_anthropic_custom_replay_blocks_malformed_content():
@@ -3888,34 +3976,91 @@ def test_anthropic_custom_replay_blocks_malformed_content():
     assert refs is None and message is None
 
 
-def test_anthropic_build_tool_search_replay_block_error_branch():
-    """Replay reconstruction must round-trip an error result that the parse-time
-    mapper stashed on `provider_details` back into the `tool_search_tool_result_error`
-    inner block — otherwise a transient provider error on turn N would silently
-    flip into a fake successful empty-search on turn N+1's resend.
+_SEARCH_ERROR = {'error_code': 'unavailable', 'error_message': 'temporary outage'}
 
-    The Anthropic SDK's `BetaToolSearchToolResultErrorParam` carries only `error_code`
-    on the wire (no `error_message`), so the message stashed on `provider_details`
-    is observability-only — verified separately in
-    `test_anthropic_tool_search_result_error_block_mapping`.
+
+def _failed_search_return(
+    *, content: Any = _SEARCH_ERROR, provider_details: Any = _SEARCH_ERROR
+) -> NativeToolReturnPart:
+    return NativeToolReturnPart(
+        tool_name=ToolSearchTool.kind,
+        content=content,
+        tool_call_id='srv_err',
+        tool_kind='tool-search',
+        outcome='failed',
+        provider_name='anthropic',
+        provider_details=provider_details,
+    )
+
+
+@pytest.mark.parametrize(
+    'return_part',
+    [
+        pytest.param(_failed_search_return(), id='failed'),
+        pytest.param(_failed_search_return(content='temporary outage'), id='content-as-text'),
+        pytest.param(_failed_search_return(provider_details=None), id='without-provider-details'),
+        pytest.param(
+            NativeToolSearchReturnPart(
+                provider_name='anthropic',
+                tool_call_id='srv_err',
+                content={'discovered_tools': []},
+                provider_details=_SEARCH_ERROR,
+            ),
+            id='legacy',
+        ),
+    ],
+)
+def test_anthropic_build_tool_search_replay_block_error_branch(return_part: NativeToolReturnPart) -> None:
+    """A search error replays as the error block it came from, never as an empty successful search.
+
+    History recorded before failed searches became failed returns holds a successful typed return
+    with the error in `provider_details`, and must replay the same way. The wire block carries only
+    `error_code`.
     """
     pytest.importorskip('anthropic')
 
-    return_part = NativeToolSearchReturnPart(
-        provider_name='anthropic',
-        tool_call_id='srv_err',
-        content={'discovered_tools': []},
-        provider_details={'error_code': 'unavailable', 'error_message': 'temporary outage'},
-    )
-    block = build_tool_search_replay_block(return_part, 'srv_err', declared_tool_names=set())
-    assert block == {
+    assert build_tool_search_replay_block(return_part, 'srv_err', declared_tool_names=set()) == {
         'tool_use_id': 'srv_err',
         'type': 'tool_search_tool_result',
-        'content': {
-            'type': 'tool_search_tool_result_error',
-            'error_code': 'unavailable',
-        },
+        'content': {'type': 'tool_search_tool_result_error', 'error_code': 'unavailable'},
     }
+
+
+def _failed_search_history() -> list[ModelMessage]:
+    return [
+        ModelRequest.user_text_prompt('find a rate tool'),
+        ModelResponse(
+            parts=[
+                NativeToolSearchCallPart(args={'queries': ['(']}, tool_call_id='srv_err', provider_name='anthropic'),
+                _failed_search_return(),
+                TextPart(content='The search failed.'),
+            ],
+            provider_name='anthropic',
+        ),
+        ModelRequest.user_text_prompt('try again'),
+    ]
+
+
+async def test_failed_native_search_translates_to_failed_local_search() -> None:
+    """A model that can't replay the native exchange gets it as a failed local `search_tools` exchange."""
+    prepared: list[ModelMessage] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        prepared.extend(messages)
+        return ModelResponse(parts=[TextPart('ok')])
+
+    await Agent(FunctionModel(respond)).run(message_history=_failed_search_history())
+
+    [call] = list(iter_message_parts(prepared, ModelResponse, ToolCallPart))
+    [search_return] = list(iter_message_parts(prepared, ModelRequest, ToolReturnPart))
+    assert (call.tool_name, call.tool_call_id) == ('search_tools', 'srv_err')
+    assert (search_return.tool_name, search_return.tool_call_id, search_return.outcome, search_return.content) == (
+        'search_tools',
+        'srv_err',
+        'failed',
+        _SEARCH_ERROR,
+    )
+    assert not list(iter_message_parts(prepared, ModelResponse, NativeToolReturnPart))
 
 
 def test_openai_map_tool_search_call_unit():

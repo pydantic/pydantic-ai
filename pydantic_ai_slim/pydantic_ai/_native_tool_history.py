@@ -28,6 +28,7 @@ from typing import Any, Final, TypeAlias
 from typing_extensions import TypeIs
 
 from ._framing import neutralize_lookalike_frames
+from ._tool_search import is_native_tool_search_return
 from ._utils import is_list, is_str_dict
 from .exceptions import UserError
 from .messages import (
@@ -40,7 +41,6 @@ from .messages import (
     NativeToolCallPart,
     NativeToolReturnPart,
     NativeToolSearchCallPart,
-    NativeToolSearchReturnPart,
     ToolCallPart,
     ToolReturnPart,
 )
@@ -279,7 +279,7 @@ def _picked_part(message: ModelResponse, part: ModelResponsePart, converts: Conv
     """Whether `part` of `message` is a native tool call or result, other than tool search, that `converts` picks."""
     return (
         isinstance(part, NativeToolCallPart | NativeToolReturnPart)
-        and not isinstance(part, NativeToolSearchCallPart | NativeToolSearchReturnPart)
+        and not (isinstance(part, NativeToolSearchCallPart) or is_native_tool_search_return(part))
         and converts(message, part)
     )
 
