@@ -35,10 +35,12 @@ from pydantic_ai.concurrency import ConcurrencyLimiter
 from pydantic_ai.exceptions import ModelAPIError, ModelHTTPError, UnexpectedModelBehavior, UsageLimitExceeded
 from pydantic_ai.messages import (
     ModelMessage,
+    ModelRequest,
     ModelResponse,
     ModelResponseStreamEvent,
     PartStartEvent,
     TextPart,
+    UserPromptPart,
 )
 from pydantic_ai.models import Model, ModelRequestContext, ModelRequestParameters, StreamedResponse
 from pydantic_ai.models._continuation import (
@@ -1647,38 +1649,20 @@ async def test_run_stream_ends_with_pending_output_after_streaming_partial_text(
 
 
 @dataclass
-class _RaisingGetStream(StreamedResponse):
-    """A stream that yields `events`, then raises `error` from `get()`."""
+class _RaisingGetStream(_FakeStream):
+    """A stream that replays its events, then raises `error` from `get()`."""
 
     error: Exception
-    events: list[ModelResponseStreamEvent] = field(default_factory=list[ModelResponseStreamEvent])
-
-    @property
-    def model_name(self) -> str:  # pragma: no cover
-        return 'raising-get'
-
-    @property
-    def provider_name(self) -> str:  # pragma: no cover
-        return 'raising-get'
-
-    @property
-    def provider_url(self) -> str | None:  # pragma: no cover
-        return None
-
-    @property
-    def timestamp(self) -> datetime:  # pragma: no cover
-        return _TIMESTAMP
-
-    async def _get_event_iterator(self) -> AsyncIterator[ModelResponseStreamEvent]:
-        for event in self.events:
-            yield event
 
     def get(self) -> ModelResponse:
         raise self.error
 
 
-async def test_a_primed_segment_is_closed_when_get_raises() -> None:
+@pytest.mark.parametrize('resumed', [False, True])
+async def test_a_primed_segment_is_closed_when_get_raises(resumed: bool) -> None:
     """A custom `get()` that raises while a stream is primed closes the segment and reaches the error hook.
+
+    It does so for a new response and for one that resumes a suspended response.
 
     Not a VCR test: built-in providers' `get()` doesn't raise, so no recorded response reaches this.
     See https://github.com/pydantic/pydantic-ai/issues/16709.
@@ -1700,7 +1684,7 @@ async def test_a_primed_segment_is_closed_when_get_raises() -> None:
             opened_in.append(asyncio.current_task())
             try:
                 if len(opened_in) == 1:
-                    yield _RaisingGetStream(model_request_parameters, error)
+                    yield _RaisingGetStream(model_request_parameters, [], ModelResponse(parts=[]), error)
                 else:
                     async with super().request_stream(messages, model_settings, model_request_parameters) as stream:
                         yield stream
@@ -1718,7 +1702,11 @@ async def test_a_primed_segment_is_closed_when_get_raises() -> None:
     model = ConcurrencyLimitedModel(_FailsFirstModel(custom_output_text='second'), limiter=limiter)
     agent = Agent(model, deps_type=NoneType, capabilities=[_Recover()])
 
-    async with agent.run_stream('first') as result:
+    suspended: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('first')]),
+        ModelResponse(parts=[], state='suspended', provider_response_id='job0'),
+    ]
+    async with agent.run_stream(None if resumed else 'first', message_history=suspended if resumed else None) as result:
         assert await result.get_output() == 'recovered'
     assert seen == [error]
     assert len(closed_in) == 1
@@ -1746,10 +1734,53 @@ async def test_closing_an_unread_primed_stream_closes_the_segment_when_get_raise
             model_request_parameters: ModelRequestParameters,
             run_context: object | None = None,
         ) -> AsyncGenerator[StreamedResponse]:
-            yield _RaisingGetStream(model_request_parameters, ValueError('`get()` failed'), _starts((0, 'a')))
+            yield _RaisingGetStream(
+                model_request_parameters, _starts((0, 'a')), ModelResponse(parts=[]), ValueError('`get()` failed')
+            )
             closed.append(True)
 
     stream = _composite(_Model())
     await stream.prime()
     await stream.aclose()
     assert closed == [True]
+
+
+async def test_a_primed_segment_is_closed_when_priming_is_cancelled() -> None:
+    """Cancelling `prime()` while it waits for a continuation closes the segments and frees the slot.
+
+    Not a VCR test: a cassette can't hold a request open for the cancellation to land in.
+    """
+    waiting = anyio.Event()
+    opened: list[int] = []
+    closed: list[int] = []
+
+    class _Model(TestModel):
+        @asynccontextmanager
+        async def request_stream(
+            self,
+            messages: list[ModelMessage],
+            model_settings: ModelSettings | None,
+            model_request_parameters: ModelRequestParameters,
+            run_context: object | None = None,
+        ) -> AsyncGenerator[StreamedResponse]:
+            number = len(opened) + 1
+            opened.append(number)
+            try:
+                if number > 1:
+                    waiting.set()
+                    await anyio.sleep_forever()
+                suspended = ModelResponse(parts=[], state='suspended', provider_response_id='job1')
+                yield _FakeStream(model_request_parameters, [], suspended)
+            finally:
+                closed.append(number)
+
+    limiter = ConcurrencyLimiter(max_running=1)
+    stream = _composite(ConcurrencyLimitedModel(_Model(), limiter=limiter))
+    async with anyio.create_task_group() as task_group:
+        task_group.start_soon(stream.prime)
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await waiting.wait()
+        task_group.cancel_scope.cancel()
+
+    assert sorted(closed) == opened == [1, 2]
+    assert limiter.running_count == 0
