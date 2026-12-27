@@ -814,12 +814,22 @@ def _char_view(data: bytes) -> memoryview[bytes]:
     return memoryview(data).cast('c')
 
 
+def _view_in_list(data: bytes) -> list[memoryview]:
+    return [memoryview(data)]
+
+
 @pytest.mark.parametrize(
     'buffer_type',
-    [bytes, bytearray, memoryview, pytest.param(_char_view, id='memoryview-c')],
+    [
+        bytes,
+        bytearray,
+        memoryview,
+        pytest.param(_char_view, id='memoryview-c'),
+        pytest.param(_view_in_list, id='memoryview-in-list'),
+    ],
 )
 async def test_a_binary_buffer_reaches_the_judge_as_one_item(
-    buffer_type: Callable[[bytes], bytes | bytearray | memoryview],
+    buffer_type: Callable[[bytes], bytes | bytearray | memoryview | list[memoryview]],
 ) -> None:
     """A buffer is a `Sequence`, so iterating it would give the judge one item per byte.
 
