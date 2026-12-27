@@ -119,6 +119,8 @@ These stay out of the record:
 
 `ConversationStoreHistorySource` searches the conversations saved in a [`ConversationStore`](conversation-store.md): the in-memory, SQLite, PostgreSQL and MongoDB stores, or your own. It reads through the store's methods, writes nothing and needs no schema. [Usage](#usage) shows it in use.
 
+Over all conversations, one holding a message that fails its [digest check](conversation-store.md) is left out and a warning is logged; a search of that conversation alone raises `ValueError`.
+
 - **Owner.** `conversation_scope` is required. The source passes it as `scope=` to the store's reads, under `scope='all'` and `scope='conversation'` alike, and the store treats a conversation saved with another scope as one it does not have. Your application chooses the value: derive it from the authenticated user, never from an ID the client sends. Build the source per request to serve several owners. `None` searches every owner's conversations: use it only for a store that holds one principal's history, since conversation-scoped search then trusts the run's `conversation_id`.
 - **Current history only.** The search covers the history `store.load` returns, not the [branches](conversation-store.md) a conversation has left. That includes a history your app rewrote and saved, by compacting it for instance: the messages it replaced stay stored on a left branch that the search does not reach.
 - **Forks.** A message that a fork shares with its source is returned once, under the most recently saved in-scope conversation that holds it. The surrounding messages stay within what that conversation contributes: a fork listed after its source shows only what it added.

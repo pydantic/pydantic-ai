@@ -5,6 +5,8 @@ It reads through the store's public methods, so it works with every backend and 
 
 from __future__ import annotations
 
+import logging
+
 import anyio.to_thread
 
 from pydantic_ai._state_parts import drop_rewritten_state
@@ -23,6 +25,9 @@ from pydantic_ai_harness.conversation_search._toolset import (
     newest_sections,
     rank_windows,
 )
+from pydantic_ai_harness.step_persistence._messages import MessageDigestMismatch
+
+_logger = logging.getLogger(__name__)
 
 _Loaded = list[tuple[str, list[ModelMessage], int]]
 """`(conversation_id, messages, first_index)` of each conversation's own searchable messages, oldest first."""
@@ -106,7 +111,13 @@ class ConversationStoreHistorySource:
         seen: set[str] = set()
         for current_id in conversation_ids:
             # `None` for another owner's conversation, as for one the store doesn't have.
-            entries = await self._store.load_entries(current_id, scope=self._conversation_scope) or []
+            try:
+                entries = await self._store.load_entries(current_id, scope=self._conversation_scope) or []
+            except MessageDigestMismatch as error:
+                if conversation_id is not None:
+                    raise
+                _logger.warning('Leaving conversation %r out of the search: %s', current_id, error)
+                continue
             messages, first_index = _unclaimed_messages(entries, seen, run_id)
             if messages:
                 loaded.append((current_id, messages, first_index))

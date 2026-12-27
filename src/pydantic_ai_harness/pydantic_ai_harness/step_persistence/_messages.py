@@ -111,10 +111,14 @@ def keyed_messages(messages: list[object]) -> list[tuple[str, str]]:
     return keyed
 
 
+class MessageDigestMismatch(ValueError):
+    """A stored message that no longer matches the SHA-256 key it is stored under."""
+
+
 def verify_message(sha256: str, text: str) -> None:
-    """Raise `ValueError` unless `text` is the stored message JSON that `sha256` is the key of."""
+    """Raise `MessageDigestMismatch` unless `text` is the stored message JSON that `sha256` is the key of."""
     if hashlib.sha256(text.encode()).hexdigest() != sha256:
-        raise ValueError(f'stored message digest mismatch for {sha256}')
+        raise MessageDigestMismatch(f'stored message digest mismatch for {sha256}')
 
 
 class MessageRefs(TypedDict):

@@ -5,6 +5,9 @@ Not VCR tests: the behavior is what the source reads from a store and how it ran
 
 from __future__ import annotations
 
+import logging
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -254,3 +257,24 @@ def test_max_scanned_messages_belongs_to_the_source() -> None:
     source = ConversationStoreHistorySource(store, conversation_scope=None)
     with pytest.raises(UserError, match='cannot be set with a `SearchableHistorySource`'):
         ConversationSearch(source, scope='all', max_scanned_messages=5).get_toolset()
+
+
+async def test_an_edited_message_leaves_only_its_conversation_out_of_a_search_over_all(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    database = tmp_path / 'chats.db'
+    store = SqliteConversationStore(database=database)
+    await _save(store, 'damaged', _turn('keep the files', 'ok'))
+    await _save(store, 'intact', _turn('the giraffe is tall', 'ok'))
+    with closing(sqlite3.connect(database, isolation_level=None)) as connection:
+        connection.execute("UPDATE conversation_messages SET message = replace(message, 'keep', 'drop')")
+    source = ConversationStoreHistorySource(store, conversation_scope=None)
+
+    with caplog.at_level(logging.WARNING):
+        matches = await _find(source, 'giraffe')
+
+    assert [match.conversation_id for match in matches] == ['intact']
+    assert "Leaving conversation 'damaged' out of the search: stored message digest mismatch for " in caplog.text
+    assert 'files' not in caplog.text
+    with pytest.raises(ValueError, match='stored message digest mismatch'):
+        await _find(source, 'giraffe', conversation_id='damaged')
