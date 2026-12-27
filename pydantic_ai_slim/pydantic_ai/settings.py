@@ -13,8 +13,8 @@ if TYPE_CHECKING:
     # that passes or reads an `httpx.Timeout`, or make `httpx` a required dependency again.
     from httpx import Timeout
 else:
-    # Legacy HTTPX is optional: without it no `Timeout` instance can reach `ModelSettings`, so the
-    # union member collapses onto the numeric one it already allows.
+    # Without `httpx` installed no `Timeout` instance can reach `ModelSettings`, so the union member
+    # collapses onto the numeric one it already allows.
     Timeout = httpx_module.Timeout if httpx_module is not None else float
 
 ThinkingEffort: TypeAlias = Literal['minimal', 'low', 'medium', 'high', 'xhigh', 'max']

@@ -147,5 +147,6 @@ class GitHubProvider(Provider[AsyncOpenAI]):
             )
 
     def _set_http_client(self, http_client: AsyncHTTPClient) -> None:
+        # Only reached for a client this provider created, which takes `httpx`.
         assert httpx_module is not None and isinstance(http_client, httpx_module.AsyncClient)
         self._client._client = http_client  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]
