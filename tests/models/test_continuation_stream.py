@@ -1731,7 +1731,10 @@ async def test_a_primed_segment_is_closed_when_get_raises() -> None:
 
 
 async def test_closing_an_unread_primed_stream_closes_the_segment_when_get_raises() -> None:
-    """Teardown closes a primed segment nobody iterated, even when its custom `get()` raises."""
+    """Teardown closes a primed segment nobody iterated, even when its custom `get()` raises.
+
+    Not a VCR test: built-in providers' `get()` doesn't raise, so no recorded response reaches this teardown path.
+    """
     closed: list[bool] = []
 
     class _Model(TestModel):
