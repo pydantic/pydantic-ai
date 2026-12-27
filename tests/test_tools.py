@@ -6144,7 +6144,7 @@ def test_return_schema_tool_return_behind_annotated_or_alias(annotation: object,
     assert Tool(my_tool).tool_def.return_schema == Tool(plain_tool).tool_def.return_schema
 
 
-def test_return_schema_bare_tool_return_self():
+def test_return_schema_tool_return_self():
     """`ToolReturn[Self]` is described as the class the method is bound to.
 
     Not a VCR test: the return schema is built from the annotation before any model request.

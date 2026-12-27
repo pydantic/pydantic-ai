@@ -459,7 +459,7 @@ def function_schema(
 
     # Compute return schema eagerly (before Temporal sandbox where TypeAdapter is too slow)
     return_annotation = type_hints.get('return')
-    return_schema_type = _tool_return_schema_type(return_annotation, function)
+    return_schema_type = extract_return_schema_type(_unwrap_nested_tool_returns(return_annotation, function), function)
     try:
         return_schema: ObjectJsonSchema = TypeAdapter(return_schema_type).json_schema(
             schema_generator=schema_generator, mode='serialization'
@@ -1273,21 +1273,15 @@ def _validate_single_arg(
         return {name: handler(value[name])}
 
 
-def _tool_return_schema_type(return_annotation: Any, function: Callable[..., Any]) -> Any:
-    """`extract_return_schema_type` for a tool's return schema, which also looks for `ToolReturn[T]` inside a wrapper and resolves `ToolReturn[Self]`.
-
-    Durable operations type their recorded results with `extract_return_schema_type` itself, where a `ToolReturn`
-    member of a union has to survive to round-trip.
-    """
-    return extract_return_schema_type(_unwrap_nested_tool_returns(return_annotation, function), function)
-
-
 def _unwrap_nested_tool_returns(
     annotation: Any, function: Callable[..., Any], expanding: frozenset[int] = frozenset()
 ) -> Any:
     """Replace each `ToolReturn[T]` with `T`, looking behind `Annotated`, type aliases and unions.
 
     Returns `annotation` itself when there is none, so that Pydantic reads it as written.
+
+    This is for a tool's return schema only: durable operations type their recorded results with
+    `extract_return_schema_type` itself, where a `ToolReturn` member of a union has to survive to round-trip.
     """
     if ToolReturn in (annotation, get_origin(annotation)):
         inner_type = extract_return_schema_type(annotation, function)
