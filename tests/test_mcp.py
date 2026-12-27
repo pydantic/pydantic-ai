@@ -1448,7 +1448,6 @@ class TestMCPToolsetIntegration:
                 entered.set()
                 await asyncio.Event().wait()
 
-        tasks_before = asyncio.all_tasks()
         task = asyncio.create_task(run())
         async with asyncio.timeout(READINESS_WAIT_TIMEOUT):
             await entered.wait()
@@ -1465,7 +1464,7 @@ class TestMCPToolsetIntegration:
             assert not shutdown_over.is_set()
         finally:
             finish_shutdown.set()
-            await asyncio.gather(*(asyncio.all_tasks() - tasks_before), return_exceptions=True)
+            await shutdown_over.wait()
 
     @pytest.mark.parametrize('enter_first', [True, False], ids=['enter-first', 'exit-first'])
     async def test_last_exit_and_new_enter_in_the_same_tick(self, enter_first: bool):
@@ -1535,7 +1534,6 @@ class TestMCPToolsetIntegration:
                 shutdown_over.set()
 
         toolset = MCPToolset(FastMCP('server', lifespan=lifespan))
-        tasks_before = asyncio.all_tasks()
         go = asyncio.Event()
 
         async def first_exit() -> None:
@@ -1568,7 +1566,7 @@ class TestMCPToolsetIntegration:
             assert not shutdown_over.is_set()
         finally:
             finish_shutdown.set()
-            await asyncio.gather(*(asyncio.all_tasks() - tasks_before), return_exceptions=True)
+            await shutdown_over.wait()
 
     @pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio')
     async def test_second_native_cancel_during_exit_stops_stdio_server(self):

@@ -2393,6 +2393,7 @@ async def _enter_client_exiting_in_own_task(client: FastMCPClient[Any], exit_sta
     await client.__aenter__()
 
     async def close(exc_type: type[BaseException] | None, exc: BaseException | None, tb: TracebackType | None) -> None:
+        # FastMCP leaves the parameters of `__aexit__` unannotated.
         exiting = asyncio.create_task(client.__aexit__(exc_type, exc, tb))  # pyright: ignore[reportUnknownMemberType]
         # Unlike awaiting the task, or a shield of it, waiting leaves it running when this task is cancelled.
         await asyncio.wait((exiting,))
