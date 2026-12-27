@@ -1533,6 +1533,31 @@ def test_strip_markdown_fences():
     assert strip_markdown_fences('```json\n{"a": {"b": {"c": 1}}}\n```') == '{"a": {"b": {"c": 1}}}'
 
 
+@pytest.mark.parametrize(
+    'opening',
+    [
+        '```json\n  ',
+        '```json\n\t',
+        '```json\n\n',
+        '```json\r\n\r\n  ',
+        '```c++\n',
+        '```JSON-LD\n',
+        '```application/json\n',
+        '```json title="a"\n',
+    ],
+)
+def test_strip_markdown_fences_indented_json_and_info_strings(opening: str):
+    assert strip_markdown_fences(opening + '{"a": 1}\n```') == '{"a": 1}'
+    assert strip_markdown_fences(opening + '{"a": "b', allow_partial=True) == '{"a": "b'
+
+
+def test_strip_markdown_fences_prefers_plain_opening():
+    """An earlier block with a looser opening doesn't take over from a plain `json` block."""
+    for earlier in ('```c++\n{ return; }\n```', '```\n  {x}\n```'):
+        assert strip_markdown_fences(earlier + '\n```json\n{"a": 1}\n```') == '{"a": 1}'
+        assert strip_markdown_fences(earlier + '\n```json\n{"a": "b', allow_partial=True) == '{"a": "b'
+
+
 class _StepCountingPattern:
     """Stands in for a compiled pattern, adding the steps each `search` or `match` takes to `calls`."""
 
@@ -1553,21 +1578,28 @@ class _StepCountingPattern:
         return match
 
 
+@pytest.mark.parametrize('fragment', ['```\n{', '```c++\n  {', '`', '```a', '```\n\n'])
 @pytest.mark.parametrize('allow_partial', [False, True])
-def test_strip_markdown_fences_is_linear_in_unclosed_fences(monkeypatch: pytest.MonkeyPatch, allow_partial: bool):
-    """Each doubling of the unclosed fences adds fewer than three times the regex steps the previous doubling added.
+def test_strip_markdown_fences_is_linear_in_unclosed_fences(
+    monkeypatch: pytest.MonkeyPatch, allow_partial: bool, fragment: str
+):
+    """Each doubling of the repeated fragment adds fewer than three times the regex steps the previous doubling added.
 
     The steps are counted rather than timed, so the result is the same on any runner.
     """
     calls: list[int] = []
-    for name in ('_MARKDOWN_FENCE_OPENING_PATTERN', '_MARKDOWN_FENCES_PATTERN'):
+    for name in (
+        '_MARKDOWN_PLAIN_FENCE_OPENING_PATTERN',
+        '_MARKDOWN_FENCE_OPENING_PATTERN',
+        '_MARKDOWN_FENCES_PATTERN',
+    ):
         pattern: re.Pattern[str] = getattr(utils_module, name)
         assert isinstance(pattern, re.Pattern)
         monkeypatch.setattr(utils_module, name, _StepCountingPattern(pattern, calls))
 
     steps: list[int] = []
     for n in (32, 64, 128):
-        text = 'x' + '```\n{' * n
+        text = 'x' + fragment * n
         assert strip_markdown_fences(text, allow_partial=allow_partial) == text
         steps.append(sum(calls))
         calls.clear()

@@ -1335,8 +1335,13 @@ def _rename_shared_defs_with_renamed_refs(
                 changed = True
 
 
-_MARKDOWN_FENCES_PATTERN = re.compile(r'```(?:\w+)?\r?\n(\{.*?\})\s*(?:\r?\n?```|\Z)', flags=re.DOTALL)
-_MARKDOWN_FENCE_OPENING_PATTERN = re.compile(r'```(?:\w+)?\r?\n\{')
+# A fence's info string is any text up to the end of the opening line, without backticks (CommonMark), which also
+# keeps matching linear on long backtick runs. The JSON after it may be preceded by whitespace.
+_MARKDOWN_FENCES_PATTERN = re.compile(r'```[^`\r\n]*\r?\n\s*(\{.*?\})\s*(?:\r?\n?```|\Z)', flags=re.DOTALL)
+_MARKDOWN_FENCE_OPENING_PATTERN = re.compile(r'```[^`\r\n]*\r?\n\s*\{')
+# A one-word info string with `{` right on the next line. Such an opening wins over an earlier, looser one, so that
+# e.g. a `c++` block ahead of a `json` block isn't taken for the response.
+_MARKDOWN_PLAIN_FENCE_OPENING_PATTERN = re.compile(r'```(?:\w+)?\r?\n\{')
 
 
 def strip_markdown_fences(text: str, *, allow_partial: bool = False) -> str:
@@ -1344,9 +1349,8 @@ def strip_markdown_fences(text: str, *, allow_partial: bool = False) -> str:
         return text
 
     # A search with the full pattern would scan to the end of the text from every opening that has no closing, which
-    # takes quadratic time. Matching at the first opening alone is linear and finds the same: whether a `}` ends the
-    # JSON doesn't depend on the opening, so any `}` that ends a later opening's JSON ends the first one's too.
-    opening = _MARKDOWN_FENCE_OPENING_PATTERN.search(text)
+    # takes quadratic time, so only match at one opening.
+    opening = _MARKDOWN_PLAIN_FENCE_OPENING_PATTERN.search(text) or _MARKDOWN_FENCE_OPENING_PATTERN.search(text)
     if opening:
         match = _MARKDOWN_FENCES_PATTERN.match(text, opening.start())
         if match:
