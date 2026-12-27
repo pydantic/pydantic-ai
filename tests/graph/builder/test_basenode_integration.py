@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from functools import partial
 from importlib import import_module
 from pathlib import Path
 from typing import Annotated, Any
@@ -11,9 +13,9 @@ from typing import Annotated, Any
 import pytest
 
 from pydantic_graph import BaseNode, End, GraphBuilder, GraphRunContext, StepContext, StepNode
-from pydantic_graph.exceptions import GraphBuildingError, GraphSetupError
+from pydantic_graph.exceptions import GraphBuildingError, GraphSetupError, GraphValidationError
 from pydantic_graph.join import JoinNode, reduce_list_append
-from pydantic_graph.step import NodeStep
+from pydantic_graph.step import NodeStep, Step
 
 from ..._inline_snapshot import snapshot
 
@@ -707,3 +709,64 @@ def test_add_reachable_errors():
 
     with pytest.raises(GraphBuildingError, match='unique node IDs'):
         g.add_reachable(Duplicate, Other)
+
+
+@dataclass
+class CallableStepFinish(BaseNode[None, None, int]):
+    value: int
+
+    async def run(self, ctx: GraphRunContext[None, None]) -> End[int]:
+        return End(self.value)
+
+
+async def create_finish(ctx: object, value: int = 1) -> CallableStepFinish:
+    return CallableStepFinish(value)
+
+
+class CreateFinish:
+    async def __call__(self, ctx: object, value: int = 2) -> CallableStepFinish:
+        return CallableStepFinish(value)
+
+
+CALLABLE_STEPS: dict[str, tuple[Callable[..., Any], int]] = {
+    'instance': (CreateFinish(), 2),
+    'partial': (partial(create_finish, value=3), 3),
+    'partial_instance': (partial(CreateFinish(), value=4), 4),
+    'nested_partial': (partial(partial(create_finish, value=5), value=6), 6),
+}
+
+
+@pytest.mark.parametrize('kind', CALLABLE_STEPS)
+async def test_callable_step_with_explicit_edge(kind: str) -> None:
+    call, expected = CALLABLE_STEPS[kind]
+    g = GraphBuilder(output_type=int)
+    step: Step[None, None, None, Any] = g.step(call, node_id='create')
+    g.add(
+        g.node(CallableStepFinish),
+        g.edge_from(g.start_node).to(step),
+        g.edge_from(step).to(g.decision().branch(g.match_node(CallableStepFinish))),
+    )
+
+    assert await g.build().run() == expected
+
+
+@pytest.mark.parametrize('kind', CALLABLE_STEPS)
+async def test_callable_step_without_edge_is_a_dead_end(kind: str) -> None:
+    call, _ = CALLABLE_STEPS[kind]
+    g = GraphBuilder(output_type=int)
+    step: Step[None, None, None, Any] = g.step(call, node_id='create')
+    g.add(g.node(CallableStepFinish), g.edge_from(g.start_node).to(step))
+
+    with pytest.raises(GraphValidationError, match=r"The following nodes have no outgoing edges: \['create'\]"):
+        g.build()
+
+
+async def test_function_step_annotation_error_raises() -> None:
+    async def broken(ctx: object) -> None:
+        pass  # pragma: no cover
+
+    broken.__annotations__['return'] = 'int | 1'
+
+    g = GraphBuilder(output_type=int)
+    with pytest.raises(TypeError, match='unsupported operand'):
+        g.add(g.edge_from(g.start_node).to(g.step(broken)))

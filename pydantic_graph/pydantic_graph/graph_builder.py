@@ -1391,6 +1391,9 @@ class GraphBuilder(Generic[StateT, DepsT, GraphInputT, GraphOutputT]):
         This method can be used as a decorator or called directly to create
         a step node from an async function.
 
+        A callable instance or `functools.partial` step needs an explicit outgoing edge,
+        because none is inferred from its return hint.
+
         Args:
             call: The step function to wrap
             node_id: Optional ID for the node
@@ -1625,7 +1628,7 @@ class GraphBuilder(Generic[StateT, DepsT, GraphInputT, GraphOutputT]):
                 continue
             if infer_missing and self._edges_by_source.get(destination.id):
                 continue
-            type_hints = get_type_hints(destination.call, localns=parent_namespace, include_extras=True)
+            type_hints = self._step_type_hints(destination.call, parent_namespace)
             try:
                 return_hint = type_hints['return']
             except KeyError:
@@ -1638,6 +1641,17 @@ class GraphBuilder(Generic[StateT, DepsT, GraphInputT, GraphOutputT]):
                         self._add((edge,), parent_namespace, infer_missing=True)
                     else:
                         self.add(edge)
+
+    def _step_type_hints(
+        self, call: StepFunction[StateT, DepsT, Any, Any], parent_namespace: dict[str, object] | None
+    ) -> dict[str, Any]:
+        try:
+            return get_type_hints(call, localns=parent_namespace, include_extras=True)
+        except TypeError:
+            # Before Python 3.14, `get_type_hints` rejects objects without annotations, such as callable instances.
+            if hasattr(call, '__annotations__'):
+                raise
+            return {}
 
     def add_edge(self, source: Source[T], destination: Destination[T], *, label: str | None = None) -> None:
         """Add a simple edge between two nodes.

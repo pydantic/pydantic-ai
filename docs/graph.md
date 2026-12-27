@@ -226,6 +226,9 @@ Registration does not instantiate node classes. Your start step and `run` method
 node instances and supply their constructor arguments. Connect `g.start_node` explicitly, as above.
 Complete discovery before calling `g.build()`.
 
+A step that is a callable instance or a `functools.partial` needs an explicit outgoing edge,
+even when it returns a `BaseNode`, because no edge is inferred from its return hint.
+
 ### Nodes in separate modules
 
 A node's `run` return annotation names its successor classes, so nodes that route to each other
