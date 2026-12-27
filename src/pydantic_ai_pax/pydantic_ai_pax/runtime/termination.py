@@ -57,6 +57,10 @@ class Termination:
         """Why the session ends: a signal ends it as `/exit` does, else `reason`."""
         return reason if self.signum is None else 'exit'
 
+    def reloads(self, requested: bool) -> bool:
+        """Whether `chat` reloads Pax: if `requested`, unless a signal came as the session closed."""
+        return requested and self.signum is None
+
 
 @contextmanager
 def end_on_signals() -> Generator[Termination]:

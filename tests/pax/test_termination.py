@@ -24,7 +24,7 @@ from pydantic_ai import Agent
 from pydantic_ai.messages import ModelMessage
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStore
-from pydantic_ai_pax import chat
+from pydantic_ai_pax import app, chat
 from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import Plugin, SessionEnd
@@ -77,8 +77,12 @@ async def run_chat(
     signum: signal.Signals | None = None,
     idle: bool = False,
     plugins: bool = True,
+    last: str = '/exit',
 ) -> None:
-    """`chat` through one turn, which `signum` interrupts after part of its reply, or if `idle` at the next prompt."""
+    """`chat` through one turn, which `signum` interrupts after part of its reply, or if `idle` at the next prompt.
+
+    With no `signum`, `last` is typed after the turn.
+    """
 
     async def reply(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
         yield 'partial reply'
@@ -96,7 +100,7 @@ async def run_chat(
         await anyio.sleep_forever()
         raise AssertionError('the signal ends the wait')  # pragma: no cover
 
-    inputs(monkeypatch, ['go', '/exit'])
+    inputs(monkeypatch, ['go', last])
     if idle:
         monkeypatch.setattr('pydantic_ai_pax.ui.prompt.terminal.PromptSession.prompt_async', wait_at_the_prompt)
     resumable: list[str] = []
@@ -147,13 +151,18 @@ async def test_a_signal_at_the_prompt_ends_the_session(
     assert 'partial reply' in await saved(tmp_path)
 
 
+@pytest.mark.parametrize('last', ['/exit', '/reload'])
 async def test_a_signal_while_the_session_closes_lets_it_finish(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limits: SimpleQueue[tuple[float, int]]
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limits: SimpleQueue[tuple[float, int]], last: str
 ) -> None:
+    """After `/reload`, Pax ends instead of reloading, which could outlast the time limit."""
+    reloads: list[object] = []
+    monkeypatch.setattr(app, 'reload_pax', reloads.append)
     with pytest.raises(SystemExit) as exited:
-        await run_chat(tmp_path, monkeypatch)
+        await run_chat(tmp_path, monkeypatch, last=last)
     assert exited.value.code == 128 + signal.SIGTERM
     assert ENDED == ['no signal yet', 'exit']
+    assert reloads == []
 
 
 async def test_ignored_and_handled_signals_stay_as_they_are(
