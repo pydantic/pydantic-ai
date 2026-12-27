@@ -6856,7 +6856,7 @@ async def test_messages() -> None:
                         timestamp=IsDatetime(),
                     ),
                 ],
-                metadata={'__pydantic_ai__': {'ui_message_id': 'msg_4'}},
+                metadata={'__pydantic_ai__': {'ui_message_id': 'msg_4', 'ui_message_ids': ['msg_3', 'msg_4']}},
             ),
             ModelResponse(
                 parts=[
@@ -14749,6 +14749,26 @@ async def test_server_message_history_ignores_a_ui_message_id_naming_a_tool_resu
             'text: ok',
         ]
     )
+
+
+async def test_server_message_history_edit_first_of_merged_user_messages():
+    """Editing either message of two consecutive user messages merged into one `ModelRequest` replaces the turn.
+
+    Regression test for https://github.com/pydantic/pydantic-ai/issues/20380.
+    """
+    agent, requests, _ = server_history_agent()
+    q1 = UserMessage(id='u1', content='Q1')
+    q2 = UserMessage(id='u2', content='Q2')
+    stored = await _server_history_turn(agent, create_input(q1, q2), None)
+    assert conversation_view(stored) == ['user-prompt: Q1', 'user-prompt: Q2', 'text: ok']
+
+    edited_q1 = await _server_history_turn(agent, create_input(UserMessage(id='u1', content='Q1 edited')), stored)
+    assert conversation_view(requests[-1]) == ['user-prompt: Q1 edited']
+    assert conversation_view(edited_q1) == ['user-prompt: Q1 edited', 'text: ok']
+
+    edited_q2 = await _server_history_turn(agent, create_input(q1, UserMessage(id='u2', content='Q2 edited')), stored)
+    assert conversation_view(requests[-1]) == ['user-prompt: Q1', 'user-prompt: Q2 edited']
+    assert conversation_view(edited_q2) == ['user-prompt: Q1', 'user-prompt: Q2 edited', 'text: ok']
 
 
 async def test_server_message_history_drops_a_tool_result_for_no_pending_call():

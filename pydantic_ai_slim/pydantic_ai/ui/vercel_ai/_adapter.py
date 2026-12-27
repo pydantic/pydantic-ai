@@ -97,7 +97,7 @@ from .._utils import (
     custom_file_identifier,
     get_ui_message_id,
     load_provider_details,
-    set_ui_message_id,
+    record_ui_message_id,
     without_internal_text_metadata,
 )
 from ._event_stream import VercelAIEventStream
@@ -457,6 +457,7 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
         """Transform Vercel AI messages into Pydantic AI messages."""
         builder = MessagesBuilder()
 
+        user_message_target: ModelRequest | None = None
         for msg in messages:
             checkpoint = builder.checkpoint()
             enqueued: list[ModelMessage] = []
@@ -473,11 +474,15 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
 
             # Apply metadata and the id to the role-corresponding `ModelMessage`: assistant UIMessages
             # may also append a synthetic `ModelRequest` carrying tool-return parts, which we skip
-            # via the type filter so they land on the response, not the tool returns.
+            # via the type filter so they land on the response, not the tool returns. Consecutive
+            # user UIMessages merged into one `ModelRequest` keep all of their ids so editing or
+            # regenerating any of them still matches the stored turn.
             target_type = ModelResponse if msg.role == 'assistant' else ModelRequest
             if (target := _metadata_target(builder, checkpoint, target_type, enqueued)) is not None:
                 apply_message_metadata(target, msg.metadata)
-                set_ui_message_id(target, msg.id)
+                user_message_target = record_ui_message_id(
+                    target, msg.id, is_user_message=msg.role == 'user', user_message_target=user_message_target
+                )
 
         # Parts above are built as base `ToolCallPart`/`ToolReturnPart`/`NativeTool*Part` carrying a
         # `tool_kind` claim; promote them to their typed subclasses in one best-effort pass.

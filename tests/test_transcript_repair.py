@@ -2096,3 +2096,28 @@ async def test_history_processor_output_repaired():
             ),
         ]
     )
+
+
+def test_merge_consecutive_user_requests_preserves_all_ui_message_ids():
+    """Merging consecutive user `ModelRequest`s keeps every UI message id so any merged message can be edited later."""
+    first = ModelRequest(
+        parts=[UserPromptPart('Q1', timestamp=TS)],
+        metadata={'__pydantic_ai__': {'ui_message_id': 'u1'}},
+    )
+    second = ModelRequest(
+        parts=[UserPromptPart('Q2', timestamp=TS)],
+        metadata={'__pydantic_ai__': {'ui_message_id': 'u2'}},
+    )
+    [merged] = _clean_message_history([first, second])
+    assert isinstance(merged, ModelRequest)
+    assert merged.metadata == {'__pydantic_ai__': {'ui_message_id': 'u2', 'ui_message_ids': ['u1', 'u2']}}
+
+    # Merging a non-user request (e.g. a tool return) with a user request keeps only the user request's id.
+    tool_req = ModelRequest(
+        parts=[ToolReturnPart('lookup', 'val', tool_call_id='c1', timestamp=TS)],
+        metadata={'__pydantic_ai__': {'ui_message_id': 't1'}},
+    )
+    response = ModelResponse(parts=[ToolCallPart('lookup', {}, tool_call_id='c1')], timestamp=TS)
+    cleaned = _clean_message_history([first, response, tool_req, second])
+    assert isinstance(cleaned[2], ModelRequest)
+    assert cleaned[2].metadata == {'__pydantic_ai__': {'ui_message_id': 'u2'}}

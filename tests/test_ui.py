@@ -120,9 +120,10 @@ from pydantic_ai.ui import (
 from pydantic_ai.ui._adapter import (
     _ServerHeldTurn,  # pyright: ignore[reportPrivateUsage]
     _take_new_turn,  # pyright: ignore[reportPrivateUsage]
+    _warn_on_repeated_client_messages,  # pyright: ignore[reportPrivateUsage]
     resolve_allow_uploaded_files,
 )
-from pydantic_ai.ui._utils import get_ui_message_id, set_ui_message_id
+from pydantic_ai.ui._utils import add_ui_message_id, get_ui_message_id, get_ui_message_ids, set_ui_message_id
 
 pytestmark = [
     pytest.mark.vcr,
@@ -3370,6 +3371,36 @@ def test_server_message_history_cut_is_part_of_the_result():
 
     assert _take_new_turn([hi, hello, and_now, ok], [edited]) == _ServerHeldTurn([hi, hello], [edited], cut_at=2)
     assert _take_new_turn([hi, hello], [hi, hello, new]) == _ServerHeldTurn([hi, hello], [new], cut_at=None)
+
+
+def test_merged_ui_message_ids_survive_sanitization_and_match_edits():
+    """Merged UI message ids survive `sanitize_messages`, warn on client repeats, and match resubmissions."""
+    merged = ModelRequest(parts=[UserPromptPart('Q1'), UserPromptPart('Q2')])
+    set_ui_message_id(merged, 'u1')
+    add_ui_message_id(merged, 'u2')
+    assert get_ui_message_id(merged) == 'u2'
+    assert get_ui_message_ids(merged) == ('u1', 'u2')
+
+    agent, _ = _recording_agent()
+    adapter = DummyUIAdapter(agent, DummyUIRunInput(messages=[merged]))
+    [sanitized] = adapter.sanitize_messages([merged])
+    assert get_ui_message_id(sanitized) == 'u2'
+    assert get_ui_message_ids(sanitized) == ('u1', 'u2')
+
+    reply = ModelResponse(parts=[TextPart('answer')])
+    edited_first = _with_ui_id(ModelRequest.user_text_prompt('Q1 edited'), 'u1')
+    assert _take_new_turn([merged, reply], [edited_first]) == _ServerHeldTurn([], [edited_first], cut_at=0)
+
+    # Legacy stored history with only single-string `ui_message_id` continues to match.
+    legacy = ModelRequest(
+        parts=[UserPromptPart('Q1')],
+        metadata={'__pydantic_ai__': {'ui_message_id': 'u1'}},
+    )
+    assert _take_new_turn([legacy, reply], [edited_first]) == _ServerHeldTurn([], [edited_first], cut_at=0)
+
+    # Repeated client messages matching an earlier merged id still trigger the client-mode warning.
+    with pytest.warns(UserWarning, match=r'1 client-submitted message\(s\) already appear in `message_history`'):
+        _warn_on_repeated_client_messages([merged, reply], [edited_first])
 
 
 async def test_server_message_history_keeps_a_legacy_tool_retry_for_a_pending_call():

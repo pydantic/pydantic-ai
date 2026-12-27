@@ -38,7 +38,8 @@ from pydantic_ai.messages import (
 
 INTERNAL_METADATA_KEY = _messages._PYDANTIC_AI_METADATA_KEY  # pyright: ignore[reportPrivateUsage]
 """Reserved key in UI message metadata for state the adapters own; never read from client-controlled metadata."""
-_UI_MESSAGE_ID_KEY = 'ui_message_id'
+_UI_MESSAGE_ID_KEY = _messages._UI_MESSAGE_ID_KEY  # pyright: ignore[reportPrivateUsage]
+_UI_MESSAGE_IDS_KEY = _messages._UI_MESSAGE_IDS_KEY  # pyright: ignore[reportPrivateUsage]
 
 MCP_APPS_UI_TYPE: Final = 'mcp-apps'
 """Name of the UI event that carries an MCP Apps record: the AG-UI activity type and the Vercel AI `data-*` suffix.
@@ -77,31 +78,81 @@ def set_ui_message_id(message: ModelMessage, ui_message_id: str) -> None:
     It lives under the reserved `__pydantic_ai__` namespace, which the UI adapters never write to or
     read from client-controlled message metadata.
     """
+    set_ui_message_ids(message, (ui_message_id,))
+
+
+def set_ui_message_ids(message: ModelMessage, ui_message_ids: Sequence[str]) -> None:
+    """Keep one or more UI message ids that `message` was loaded from, in order.
+
+    A single id is stored under `ui_message_id` alone; multiple ids also populate `ui_message_ids`
+    so `get_ui_message_id` still returns the latest id while `get_ui_message_ids` returns all of them.
+    """
+    ids = list(dict.fromkeys(ui_message_ids))
+    if not ids:
+        return
     metadata = message.metadata or {}
-    namespace = metadata.get(INTERNAL_METADATA_KEY)
-    message.metadata = {
-        **metadata,
-        INTERNAL_METADATA_KEY: {**(namespace if is_str_dict(namespace) else {}), _UI_MESSAGE_ID_KEY: ui_message_id},
-    }
+    existing_namespace = metadata.get(INTERNAL_METADATA_KEY)
+    namespace = dict(existing_namespace) if is_str_dict(existing_namespace) else {}
+    namespace[_UI_MESSAGE_ID_KEY] = ids[-1]
+    if len(ids) > 1:
+        namespace[_UI_MESSAGE_IDS_KEY] = ids
+    else:
+        namespace.pop(_UI_MESSAGE_IDS_KEY, None)
+    message.metadata = {**metadata, INTERNAL_METADATA_KEY: namespace}
+
+
+def add_ui_message_id(message: ModelMessage, ui_message_id: str) -> None:
+    """Record an additional UI message id on `message`, keeping earlier merged ids in order."""
+    existing = get_ui_message_ids(message)
+    ids = [uid for uid in existing if uid != ui_message_id]
+    ids.append(ui_message_id)
+    set_ui_message_ids(message, ids)
+
+
+def record_ui_message_id(
+    target: ModelMessage,
+    ui_message_id: str,
+    *,
+    is_user_message: bool,
+    user_message_target: ModelRequest | None,
+) -> ModelRequest | None:
+    """Record `ui_message_id` on `target`, keeping earlier ids when consecutive user messages merge."""
+    if is_user_message and isinstance(target, ModelRequest):
+        if target is user_message_target:
+            add_ui_message_id(target, ui_message_id)
+        else:
+            set_ui_message_id(target, ui_message_id)
+        return target
+    set_ui_message_id(target, ui_message_id)
+    return user_message_target
 
 
 def get_ui_message_id(message: ModelMessage) -> str | None:
-    """Return the UI message id kept by `set_ui_message_id`, if any."""
+    """Return the latest UI message id kept on `message`, if any."""
+    ids = get_ui_message_ids(message)
+    return ids[-1] if ids else None
+
+
+def get_ui_message_ids(message: ModelMessage) -> tuple[str, ...]:
+    """Return all UI message ids kept on `message`, in order."""
     namespace = (message.metadata or {}).get(INTERNAL_METADATA_KEY)
-    ui_message_id = namespace.get(_UI_MESSAGE_ID_KEY) if is_str_dict(namespace) else None
-    return ui_message_id if isinstance(ui_message_id, str) else None
+    return tuple(_messages._extract_ui_message_ids(namespace))  # pyright: ignore[reportPrivateUsage]
 
 
 def without_ui_message_id(message: ModelMessage) -> ModelMessage:
-    """Return a copy of `message` without the UI message id kept by `set_ui_message_id`.
+    """Return a copy of `message` without the UI message id(s) kept by `set_ui_message_id`/`add_ui_message_id`.
 
     Leaves out the reserved namespace, and then `metadata` itself, if nothing else is left in them.
     """
     metadata = message.metadata
     namespace = (metadata or {}).get(INTERNAL_METADATA_KEY)
-    if metadata is None or not is_str_dict(namespace) or _UI_MESSAGE_ID_KEY not in namespace:
+    if (
+        metadata is None
+        or not is_str_dict(namespace)
+        or (_UI_MESSAGE_ID_KEY not in namespace and _UI_MESSAGE_IDS_KEY not in namespace)
+    ):
         return message
-    rest = {key: value for key, value in namespace.items() if key != _UI_MESSAGE_ID_KEY}
+    rest = {key: value for key, value in namespace.items() if key not in (_UI_MESSAGE_ID_KEY, _UI_MESSAGE_IDS_KEY)}
     new_metadata = {key: value for key, value in metadata.items() if key != INTERNAL_METADATA_KEY}
     if rest:
         new_metadata[INTERNAL_METADATA_KEY] = rest

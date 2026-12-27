@@ -8457,11 +8457,32 @@ def _append_request(clean_messages: list[ModelMessage], message: ModelRequest) -
         clean_messages.append(_move_parts_from_between_tool_results(message))
 
 
+_UI_MESSAGE_ID_KEY = 'ui_message_id'
+_UI_MESSAGE_IDS_KEY = 'ui_message_ids'
+
+
+def _extract_ui_message_ids(namespace: object) -> list[str]:
+    """Return the UI message ids stored in a reserved `__pydantic_ai__` namespace, deduplicated in order."""
+    if not _utils.is_str_dict(namespace):
+        return []
+    ids: list[str] = []
+    raw_ids = namespace.get(_UI_MESSAGE_IDS_KEY)
+    if isinstance(raw_ids, list):
+        for item in raw_ids:  # pyright: ignore[reportUnknownVariableType]
+            if isinstance(item, str) and item not in ids:
+                ids.append(item)
+    raw_id = namespace.get(_UI_MESSAGE_ID_KEY)
+    if isinstance(raw_id, str) and raw_id not in ids:
+        ids.append(raw_id)
+    return ids
+
+
 def _merged_reserved_metadata(first: ModelRequest, second: ModelRequest) -> dict[str, Any] | None:
     """The metadata of the request merging `first` and `second`: their combined reserved namespaces.
 
     The merged request records a deferred pause only if both did, so content added after a pause, such as a new
-    user message, still continues the run once merged into it.
+    user message, still continues the run once merged into it. When both requests carry user prompts, their UI
+    message ids are combined in order so a resubmission naming either user message still matches the merged request.
     """
     first_namespace = (first.metadata or {}).get(_PYDANTIC_AI_METADATA_KEY)
     second_namespace = (second.metadata or {}).get(_PYDANTIC_AI_METADATA_KEY)
@@ -8471,6 +8492,24 @@ def _merged_reserved_metadata(first: ModelRequest, second: ModelRequest) -> dict
         **(first_namespace if _utils.is_str_dict(first_namespace) else {}),
         **(second_namespace if _utils.is_str_dict(second_namespace) else {}),
     }
+    first_ids = _extract_ui_message_ids(first_namespace)
+    second_ids = _extract_ui_message_ids(second_namespace)
+    first_has_user = any(isinstance(part, UserPromptPart) for part in first.parts)
+    second_has_user = any(isinstance(part, UserPromptPart) for part in second.parts)
+    if first_has_user and second_has_user:
+        merged_ids = list(dict.fromkeys([*first_ids, *second_ids]))
+    elif first_has_user and first_ids:
+        merged_ids = first_ids
+    elif second_ids:
+        merged_ids = second_ids
+    else:
+        merged_ids = first_ids
+    if merged_ids:
+        namespace[_UI_MESSAGE_ID_KEY] = merged_ids[-1]
+        if len(merged_ids) > 1:
+            namespace[_UI_MESSAGE_IDS_KEY] = merged_ids
+        else:
+            namespace.pop(_UI_MESSAGE_IDS_KEY, None)
     if not (_is_deferred_pause_record(first) and _is_deferred_pause_record(second)):
         namespace.pop(_DEFERRED_PAUSE_KEY, None)
     return {_PYDANTIC_AI_METADATA_KEY: namespace}

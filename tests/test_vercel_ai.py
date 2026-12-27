@@ -16479,6 +16479,66 @@ async def test_server_message_history_ignores_a_ui_message_id_naming_a_tool_resu
     assert len(requests) == request_count
 
 
+@pytest.mark.parametrize('held', ['server message_history', 'conversation_store'])
+async def test_server_message_history_edit_and_regenerate_merged_user_messages(held: str):
+    """Editing or regenerating either message of two merged user messages replaces the turn instead of appending.
+
+    Regression test for https://github.com/pydantic/pydantic-ai/issues/20380.
+    """
+    agent, requests, _ = server_history_agent()
+    q1 = UIMessage(id='u1', role='user', parts=[TextUIPart(text='Q1')])
+    q2 = UIMessage(id='u2', role='user', parts=[TextUIPart(text='Q2')])
+    q1_edited = UIMessage(id='u1', role='user', parts=[TextUIPart(text='Q1 edited')])
+    q2_edited = UIMessage(id='u2', role='user', parts=[TextUIPart(text='Q2 edited')])
+
+    if held == 'conversation_store':
+        store = InMemoryConversationStore()
+
+        async def run_in_store(run_input: SubmitMessage | RegenerateMessage) -> list[ModelMessage]:
+            adapter = VercelAIAdapter(agent, run_input, conversation_store=store)
+            events = [event async for event in adapter.run_stream()]
+            assert not any(isinstance(event, ErrorChunk) for event in events)
+            conversation = await store.load('chat')
+            assert conversation is not None
+            return list(conversation.messages)
+
+        initial = await run_in_store(SubmitMessage(id='chat', messages=[q1, q2]))
+        assert conversation_view(initial) == ['user-prompt: Q1', 'user-prompt: Q2', 'text: ok']
+
+        regenerated = await run_in_store(RegenerateMessage(trigger='regenerate-message', id='chat', messages=[q1]))
+        assert conversation_view(requests[-1]) == ['user-prompt: Q1']
+        assert conversation_view(regenerated) == ['user-prompt: Q1', 'text: ok']
+
+        store = InMemoryConversationStore()
+        await run_in_store(SubmitMessage(id='chat', messages=[q1, q2]))
+        edited = await run_in_store(SubmitMessage(id='chat', messages=[q1_edited]))
+        assert conversation_view(requests[-1]) == ['user-prompt: Q1 edited']
+        assert conversation_view(edited) == ['user-prompt: Q1 edited', 'text: ok']
+
+        store = InMemoryConversationStore()
+        await run_in_store(SubmitMessage(id='chat', messages=[q1, q2]))
+        edited_second = await run_in_store(SubmitMessage(id='chat', messages=[q1, q2_edited]))
+        assert conversation_view(requests[-1]) == ['user-prompt: Q1', 'user-prompt: Q2 edited']
+        assert conversation_view(edited_second) == ['user-prompt: Q1', 'user-prompt: Q2 edited', 'text: ok']
+    else:
+        stored = await _server_history_turn(agent, SubmitMessage(id='chat', messages=[q1, q2]), None)
+        assert conversation_view(stored) == ['user-prompt: Q1', 'user-prompt: Q2', 'text: ok']
+
+        edited_first = await _server_history_turn(agent, SubmitMessage(id='chat', messages=[q1_edited]), stored)
+        assert conversation_view(requests[-1]) == ['user-prompt: Q1 edited']
+        assert conversation_view(edited_first) == ['user-prompt: Q1 edited', 'text: ok']
+
+        edited_second = await _server_history_turn(agent, SubmitMessage(id='chat', messages=[q1, q2_edited]), stored)
+        assert conversation_view(requests[-1]) == ['user-prompt: Q1', 'user-prompt: Q2 edited']
+        assert conversation_view(edited_second) == ['user-prompt: Q1', 'user-prompt: Q2 edited', 'text: ok']
+
+        regenerated = await _server_history_turn(
+            agent, RegenerateMessage(trigger='regenerate-message', id='chat', messages=[q1]), stored
+        )
+        assert conversation_view(requests[-1]) == ['user-prompt: Q1']
+        assert conversation_view(regenerated) == ['user-prompt: Q1', 'text: ok']
+
+
 async def test_server_message_history_frontend_tool_output():
     """The output of a tool the frontend ran rides on the last assistant message, the one the stored history ends with."""
     agent, requests, _ = server_history_agent([ExternalToolset([ToolDefinition(name='get_location')])])

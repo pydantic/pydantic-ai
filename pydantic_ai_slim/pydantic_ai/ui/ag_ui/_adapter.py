@@ -105,7 +105,7 @@ from .._utils import (
     get_ui_message_id,
     load_provider_details,
     mcp_app_ui_payload,
-    set_ui_message_id,
+    record_ui_message_id,
 )
 
 try:
@@ -656,6 +656,7 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
             preserve_file_data=preserve_file_data,
         )
         chat_message_target: ModelMessage | None = None
+        user_message_target: ModelRequest | None = None
         for msg in messages:
             checkpoint = builder.checkpoint()
             match msg:
@@ -700,7 +701,12 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
             )
             if target is None or (isinstance(msg, ActivityMessage) and target is chat_message_target):
                 continue
-            set_ui_message_id(target, msg.id)
+            user_message_target = record_ui_message_id(
+                target,
+                msg.id,
+                is_user_message=isinstance(msg, UserMessage),
+                user_message_target=user_message_target,
+            )
             if not isinstance(msg, ActivityMessage):
                 chat_message_target = target
 

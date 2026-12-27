@@ -101,8 +101,9 @@ from ._event_stream import (
 from ._messages_builder import MessagesBuilder
 from ._utils import (
     get_ui_message_id,
+    get_ui_message_ids,
     record_tool_ui_visibility,
-    set_ui_message_id,
+    set_ui_message_ids,
     tool_ui_visibilities,
     warn_client_held_history_with_hidden_tools,
     without_ui_message_id,
@@ -641,8 +642,10 @@ def _warn_on_repeated_client_messages(
     Only a history that went through an adapter carries UI message ids, so one built any other way,
     such as by hand or from `agent.run()`, never warns: nothing tells its messages apart from the client's.
     """
-    stored_ids = {get_ui_message_id(message) for message in message_history} - {None}
-    if repeated := sum(get_ui_message_id(message) in stored_ids for message in client_messages):
+    stored_ids = {ui_id for message in message_history for ui_id in get_ui_message_ids(message)}
+    if repeated := sum(
+        any(ui_id in stored_ids for ui_id in get_ui_message_ids(message)) for message in client_messages
+    ):
         warnings.warn(
             f'{repeated} client-submitted message(s) already appear in `message_history`, so the model sees '
             f"them twice. If `message_history` holds the whole conversation, set `manage_message_history='server'` "
@@ -792,7 +795,7 @@ def _resubmitted_request_index(history: Sequence[ModelMessage], ui_message_id: s
             i
             for i, m in enumerate(history)
             if isinstance(m, ModelRequest)
-            and get_ui_message_id(m) == ui_message_id
+            and ui_message_id in get_ui_message_ids(m)
             and any(isinstance(part, UserPromptPart) for part in m.parts)
         ),
         None,
@@ -1560,7 +1563,7 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
 
         # The reserved namespace is dropped from client messages, but the UI message id in it is the one
         # `load_messages` wrote itself, so it's set aside here and put back on whatever message survives.
-        ui_message_ids = [get_ui_message_id(message) for message in messages]
+        ui_message_ids = [get_ui_message_ids(message) for message in messages]
         sanitized, sources = _sanitize_messages(
             [without_ui_message_id(message) for message in messages],
             # In `'client'` mode the operator chose to trust the client with the system prompt, so it keeps it.
@@ -1576,8 +1579,8 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
             resolved_tool_call_ids=resolved_tool_call_ids,
         )
         for message, source in zip(sanitized, sources):
-            if (ui_message_id := ui_message_ids[source]) is not None:
-                set_ui_message_id(message, ui_message_id)
+            if message_ids := ui_message_ids[source]:
+                set_ui_message_ids(message, message_ids)
         return sanitized
 
     def _regenerates(self) -> bool:
