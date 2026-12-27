@@ -95,7 +95,7 @@ checkout to return
 Record whether a score used it.
 
 Install the matching `[coder]` extra via `pip_packages` so the agent venv also
-gets ripgrep. Omit `allowed_commands`: current Coder has no command allowlist,
+gets ripgrep where PyPI has a wheel for it; see the [install note](README.md#usage). Omit `allowed_commands`: current Coder has no command allowlist,
 and the older adapter's override path rebuilds the agent with legacy options.
 Do not use that path to configure the current Coder.
 
