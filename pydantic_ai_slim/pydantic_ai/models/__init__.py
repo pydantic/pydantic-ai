@@ -123,7 +123,7 @@ from .._json_schema import (
     JsonSchemaTransformer,
     JsonSchemaTransformerWithOutputOverride,
 )
-from .._media_types import guess_media_type
+from .._media_types import guess_media_type as _guess_media_type
 from .._native_tool_history import (
     HISTORY_TOOL_STUB_DESCRIPTION,
     HistoryToolCallPart,
@@ -5242,7 +5242,7 @@ async def download_item(
     # may not be the caller's and doesn't override the server. The comparison is with the extension table, not the
     # inferred type, so `video/3gpp` passed for a `.3gp` URL still wins. The cost: a `.3gp` `VideoUrl` that saved its
     # inferred `video/3gpp` wins over the server too, while a saved `audio/3gpp` doesn't.
-    if media_type == guess_media_type(item.url):
+    if media_type == _guess_media_type(item.url):
         media_type = None
     if media_type is None:
         content_type = response.headers.get('content-type', '').split(';')[0].strip()
