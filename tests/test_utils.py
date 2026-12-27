@@ -1547,18 +1547,23 @@ def test_strip_markdown_fences():
     ],
 )
 def test_strip_markdown_fences_indented_json_and_info_strings(opening: str):
+    """Not a VCR test: a recording can't make a model pick each of these fence shapes."""
     assert strip_markdown_fences(opening + '{"a": 1}\n```') == '{"a": 1}'
     assert strip_markdown_fences(opening + '{"a": "b', allow_partial=True) == '{"a": "b'
 
 
 def test_strip_markdown_fences_prefers_plain_opening():
-    """An earlier block with a looser opening doesn't take over from a plain `json` block."""
+    """An earlier block with a looser opening doesn't take over from a plain `json` block.
+
+    Not a VCR test: a recording can't make a model answer with these two blocks.
+    """
     for earlier in ('```c++\n{ return; }\n```', '```\n  {x}\n```'):
         assert strip_markdown_fences(earlier + '\n```json\n{"a": 1}\n```') == '{"a": 1}'
         assert strip_markdown_fences(earlier + '\n```json\n{"a": "b', allow_partial=True) == '{"a": "b'
 
 
 def test_strip_markdown_fences_leaves_unfenced_json_with_backticks():
+    """Not a VCR test: a recording can't make a model put leading whitespace and backticks in its JSON."""
     text = '\n{"items": [{"m": "```"},\n{"m": "b"}]}'
     assert strip_markdown_fences(text) == text
     assert strip_markdown_fences(text, allow_partial=True) == text
@@ -1566,8 +1571,17 @@ def test_strip_markdown_fences_leaves_unfenced_json_with_backticks():
 
 @pytest.mark.parametrize('opening', ['```json\n', '```json\n  ', '```JSON-LD\n'])
 def test_strip_markdown_fences_partial_json_with_backticks(opening: str):
+    """Not a VCR test: a recording can't make a model cut its stream right after backticks in a string."""
     partial = '{"a": "x",\n"items": [{"m": "```"},\n{"m": "b'
     assert strip_markdown_fences(opening + partial, allow_partial=True) == partial
+
+
+def test_strip_markdown_fences_prefers_indented_json_block():
+    """Not a VCR test: a recording can't make a model put an indented `json` block after another language's."""
+    earlier = '```c++\n{"a": 0}\n```\n'
+    for opening in ('```json\n  ', '```JSON\n\n'):
+        assert strip_markdown_fences(earlier + opening + '{"a": 1}\n```') == '{"a": 1}'
+        assert strip_markdown_fences(earlier + opening + '{"a": "b', allow_partial=True) == '{"a": "b'
 
 
 class _StepCountingPattern:
@@ -1602,6 +1616,7 @@ def test_strip_markdown_fences_is_linear_in_unclosed_fences(
     calls: list[int] = []
     for name in (
         '_MARKDOWN_PLAIN_FENCE_OPENING_PATTERN',
+        '_MARKDOWN_JSON_FENCE_OPENING_PATTERN',
         '_MARKDOWN_FENCE_OPENING_PATTERN',
         '_MARKDOWN_FENCES_PATTERN',
     ):
