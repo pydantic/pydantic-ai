@@ -164,7 +164,8 @@ def status_error(
     if status_code == 403 and flags_input(metadata):
         # OpenRouter sends a 403 for flagged input too: a rejected request, not a credentials problem.
         category = ModelRequestRejectedError
-    # OpenRouter forwards the upstream provider's rejection behind a generic message, too.
+    # OpenRouter forwards the upstream provider's rejection behind a generic message, too:
+    # https://openrouter.ai/docs/api-reference/errors
     upstream = metadata_raw_error(metadata) if model_id_namespace == 'openrouter' else {}
     if (
         forced_tool_choice
