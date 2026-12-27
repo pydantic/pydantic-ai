@@ -513,6 +513,7 @@ async def run_pathlib_probe(
     *,
     toolsets: Sequence[AbstractToolset[object]] = (),
     snippet: str = PATHLIB_SNIPPET,
+    workspace: AbstractCapability[object] | None = None,
 ) -> tuple[list[object], list[str | None], str]:
     """Run a `pathlib` snippet in code mode and return `(tool_returns, instructions, file_text)`."""
     secret = tmp_path.resolve() / '.env'
@@ -533,7 +534,7 @@ async def run_pathlib_probe(
 
     await Agent(
         streamed(respond),
-        capabilities=[*capabilities, LocalWorkspace(tmp_path)],
+        capabilities=[*capabilities, workspace or LocalWorkspace(tmp_path)],
         toolsets=toolsets,
     ).run('go')
     return returned, instructions, secret.read_text()
@@ -718,29 +719,15 @@ class TestWorkspaceMount:
         assert secret.read_text() == ('original' if kept else 'overwritten')
 
     async def test_read_only_workspace_is_mounted_read_only(self, tmp_path: Path) -> None:
-        secret = tmp_path.resolve() / '.env'
-        secret.write_text('original')
-        calls = iter([ToolCallPart('run_code', {'code': PATHLIB_SNIPPET.format(path=str(secret))})])
-        returned: list[object] = []
-        instructions: list[str] = []
-
-        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            instructions.append(info.instructions or '')
-            returned.extend(
-                part.content
-                for message in messages
-                for part in message.parts
-                if isinstance(part, ToolReturnPart) and part.tool_name == 'run_code'
-            )
-            return ModelResponse(parts=[next(calls, TextPart('done'))])
-
         file_system = FileSystem[object](read_only_patterns=[])
         sandbox = speculative_capabilities(SpeculationCounters(), (file_system,))
-        workspace = LocalWorkspace(tmp_path, read_only=True)
-        await Agent(streamed(respond), capabilities=[file_system, *sandbox, workspace]).run('go')
-        assert returned == ['original PermissionError']
-        assert secret.read_text() == 'original'
-        assert 'mounted read-only at its real absolute path' in instructions[0]
+
+        returned, instructions, text = await run_pathlib_probe(
+            tmp_path, [file_system, *sandbox], workspace=LocalWorkspace(tmp_path, read_only=True)
+        )
+
+        assert (returned, text) == (['original PermissionError'], 'original')
+        assert 'mounted read-only at its real absolute path' in (instructions[0] or '')
 
     async def test_plan_mode_is_described_as_a_read_only_mount(self, tmp_path: Path) -> None:
         file_system = FileSystem[object](read_only_patterns=[])
