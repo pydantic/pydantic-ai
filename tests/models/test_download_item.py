@@ -48,6 +48,11 @@ with try_import() as anthropic_imports_successful:
 
     from .mock_anthropic import MockAnthropic, get_mock_chat_completion_kwargs
 
+with try_import() as openai_mock_imports_successful:
+    from openai.types.chat import ChatCompletionMessage
+
+    from .mock_openai import MockOpenAI, completion_message, get_mock_chat_completion_kwargs as get_openai_kwargs
+
 with try_import() as bedrock_imports_successful:
     from pydantic_ai.models.bedrock import BedrockConverseModel
     from pydantic_ai.providers.bedrock import BedrockProvider
@@ -630,7 +635,7 @@ def _serve(monkeypatch: pytest.MonkeyPatch, content: bytes, content_type: str | 
 async def test_download_item_labels_an_image_from_its_bytes(
     content: bytes, media_type: str, content_type: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Whatever the server calls a recognized image, and whether or not the URL has an extension, the bytes decide.
+    """Whatever the server calls a recognized image, the bytes decide, even when the URL has no extension.
 
     A mock transport serves the bytes, since a recording can't pair each signature with each server header.
     """
@@ -837,6 +842,20 @@ async def test_a_wrong_label_is_corrected_only_to_a_type_the_provider_accepts(
 
     assert label in sent
     assert sent.count('image/') == sent.count(label)
+
+
+@pytest.mark.skipif(not openai_mock_imports_successful(), reason='openai not installed')
+async def test_image_url_type_stands_when_the_server_names_none(
+    allow_model_requests: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Mocked, since no recording can pair these bytes with a generic server header."""
+    _serve(monkeypatch, _AVIF, 'application/octet-stream')
+    client = MockOpenAI.create_mock(completion_message(ChatCompletionMessage(content='ok', role='assistant')))
+    model = OpenAIChatModel('gpt-5.6', provider=OpenAIProvider(openai_client=client))
+
+    await Agent(model).run([ImageUrl(url='https://93.184.215.14/photo.png', force_download=True)])
+
+    assert 'data:image/png;base64,' in str(get_openai_kwargs(client))
 
 
 @pytest.mark.skipif(not bedrock_imports_successful(), reason='bedrock not installed')
