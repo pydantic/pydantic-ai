@@ -335,6 +335,14 @@ async def test_span_tree_add_spans_keeps_position_of_manually_attached_child(att
     assert [node.name for node in root.children] == expected
 
 
+async def test_span_tree_add_spans_places_reparented_span_in_start_order():
+    tree = SpanTree()
+    tree.add_spans([_span('root', 1, None), _span('p', 2, 1), _span('later', 4, 1), _span('moved', 3, 2)])
+    tree.add_spans([_span('moved', 3, 1)])
+
+    assert [node.name for node in tree.roots[0].children] == snapshot(['p', 'moved', 'later'])
+
+
 async def test_span_node_matches(span_tree: SpanTree):
     """Test the matches method of SpanNode."""
     root_node = span_tree.roots[0]
