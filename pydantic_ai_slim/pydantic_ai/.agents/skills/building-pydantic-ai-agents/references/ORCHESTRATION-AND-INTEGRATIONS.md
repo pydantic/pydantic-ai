@@ -29,12 +29,15 @@ Under durable execution, `usage=ctx.usage` reliably charges the delegate's usage
 Text the parent's model writes for the delegate (the `topic` above) is model-authored, not the user's or the
 application's. When the delegate needs the user's own words, add them to the delegate's prompt yourself from
 `ctx.prompt`, labelled as the user's, rather than relying on the parent's paraphrase. `ctx.prompt` is the parent run's
-user prompt: a `str`, a list of content parts, or `None` when the run continues from `message_history`. Word the
+user prompt: a `str`, a list of content parts, or `None` when the run continues from `message_history`. In nested
+delegation (A to B to C), B's prompt may have been written by A, not by the user. Pass the original user request
+explicitly through the delegates, for example via `deps`, rather than treating each delegate's `ctx.prompt` as it. Word the
 parent's guidance as coming from the parent ("The parent agent asks you to research ..."). Label each with a tag
 registered once at module level (`pydantic_ai.framing.register_tag('user_request')` and
 `register_tag('parent_request')`) and render it with `wrap(tag, body)`, not an f-string, so neither can close the
-other's frame or forge `<system>`; when `ctx.prompt` is a list, `wrap` its `str` parts and pass the other parts
-through unchanged. Keep both, like any other run-time text, out of the delegate's `instructions=` and system prompt,
+other's frame or forge `<system>`. For a list prompt, put `open_tag(user_request)` before the whole list and
+`close_tag(user_request)` after it, applying `neutralize_tags` to each `str` part and leaving other parts unchanged.
+This places images and documents inside the same frame as the text. Keep both, like any other run-time text, out of the delegate's `instructions=` and system prompt,
 which are the application's voice: a delegate that treats whatever the parent model wrote as the application's rules
 also inherits anything the parent was talked into.
 
