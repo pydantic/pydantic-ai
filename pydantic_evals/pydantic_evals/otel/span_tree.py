@@ -532,6 +532,9 @@ class SpanTree:
         tree_children: dict[str, list[SpanNode]] = {}
         for node in self.nodes_by_id.values():
             parent_node_key = node.parent_node_key
+            # Drop a link to an earlier parent, which may no longer be in the tree; `add_child` sets the current one.
+            if node.parent is not None and node.parent.node_key != parent_node_key:
+                node.parent = None
             if parent_node_key is not None:
                 parent_node = self.nodes_by_id.get(parent_node_key)
                 if parent_node is not None:
@@ -562,9 +565,6 @@ class SpanTree:
                 elif self.nodes_by_id[child_key].parent_node_key == node_key:
                     next_child = next(ordered)
                     children[next_child.node_key] = next_child
-                elif child.parent is node:
-                    # A span that now has another parent in the tree already points to it.
-                    child.parent = None
             node.children_by_id = children
 
     # -------------------------------------------------------------------------

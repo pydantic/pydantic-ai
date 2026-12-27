@@ -398,6 +398,21 @@ async def test_span_tree_add_spans_child_that_loses_its_parent_becomes_root(new_
     assert [node.name for node in child.descendants] == snapshot(['grandchild'])
 
 
+@pytest.mark.parametrize('new_parent_span_id', [None, 99])
+async def test_span_tree_add_spans_clears_link_to_replaced_parent(new_parent_span_id: int | None):
+    """The parent is added again as a new node in the same call in which its child leaves it."""
+    tree = SpanTree()
+    child = _span('c', 2, 1)
+    tree.add_spans([_span('p', 1, None), child])
+    child.parent_span_id = new_parent_span_id
+    tree.add_spans([_span('p', 1, None), child])
+    p, root_child = tree.roots
+
+    assert p.children == []
+    assert root_child is child
+    assert child.parent is None
+
+
 async def test_span_node_matches(span_tree: SpanTree):
     """Test the matches method of SpanNode."""
     root_node = span_tree.roots[0]
