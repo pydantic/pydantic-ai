@@ -556,7 +556,7 @@ def serialize_any(value: Any) -> str:
             return f'Unable to serialize: {e}'
 
 
-def serialize_tool_args(args: dict[str, Any]) -> dict[str, JsonValue]:
+def serialize_tool_args(args: Mapping[str, object]) -> dict[str, JsonValue]:
     """Encode a tool call's dict arguments for telemetry, the same way on its message and tool spans."""
     return {name: serialize_any(value) for name, value in args.items()}
 
