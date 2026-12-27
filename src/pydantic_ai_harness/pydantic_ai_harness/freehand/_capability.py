@@ -62,7 +62,7 @@ class Freehand(CombinedCapability[AgentDepsT]):
             and a static custom path without `{conversation_id}` must not be shared across conversations or
             concurrent runs. A custom path is not automatically git-ignored or permission-restricted and
             holds full prompts and tool outputs, including any secrets commands print.
-        default_timeout: Default foreground timeout in seconds for `shell` calls.
+        default_timeout: Default foreground timeout in seconds for `shell` calls. Must be positive and at most 270.
         max_output_chars: Characters of tool output above which output spills to the workspace and is
             truncated inline. The model reads spilled files directly with `shell`.
         meter: Append a request-scoped `FreehandMeterPart` before each model request reporting the run's
@@ -89,7 +89,7 @@ class Freehand(CombinedCapability[AgentDepsT]):
         strict: bool | None = False,
     ) -> None:
         validated_path = validate_transcript_path(transcript_path)
-        if not math.isfinite(default_timeout) or default_timeout <= 0:
+        if not 0 < default_timeout < math.inf:
             raise UserError(f'`Freehand.default_timeout` must be a positive finite number, got {default_timeout}.')
         if max_output_chars <= 0:
             raise UserError(f'`Freehand.max_output_chars` must be positive, got {max_output_chars}.')

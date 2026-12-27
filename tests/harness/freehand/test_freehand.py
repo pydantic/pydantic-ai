@@ -202,8 +202,18 @@ class TestFreehandConstruction:
 
     @pytest.mark.parametrize('value', [math.nan, math.inf, -math.inf])
     def test_default_timeout_rejects_non_finite(self, value: float) -> None:
+        # Not a VCR test: construction fails before any model request.
         with pytest.raises(UserError, match='must be a positive finite number'):
             Freehand(default_timeout=value)
+
+    def test_default_timeout_leaves_huge_int_to_shell(self) -> None:
+        # Not a VCR test: `Agent` construction fails before any model request.
+        # An int too large for a float is still finite, so `Freehand` accepts it and the shell tool's range check
+        # rejects it when the `Agent` is built. Comparing with `math.inf` avoids the float conversion that would
+        # raise `OverflowError`.
+        freehand = Freehand(default_timeout=10**400)
+        with pytest.raises(ValueError, match='at most 270 seconds'):
+            Agent(TestModel(), capabilities=[freehand])
 
     def test_from_spec_and_subclass_from_spec(self, tmp_path: Path) -> None:
         instance = Freehand.from_spec(
