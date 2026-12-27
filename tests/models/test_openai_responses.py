@@ -100,6 +100,7 @@ from pydantic_ai.messages import (
     InstructionPart,
     ModelResponsePart,
     ModelResponseStreamEvent,
+    NativeToolSearchCallPart,
     ToolSearchCallPart,
     ToolSearchReturnPart,
     sanitize_messages,
@@ -21827,3 +21828,63 @@ async def test_openai_responses_image_generation_partial_image_output_format_nul
                 pass
 
     assert [part.content.media_type for part in streamed.get().parts if isinstance(part, FilePart)] == ['image/jpeg']
+
+
+async def test_replay_of_failed_tool_search_from_another_provider(allow_model_requests: None):
+    """A failed Anthropic tool search goes out as a paired local `search_tools` call and output.
+
+    Not a VCR test: it pins the request built from a history that holds another provider's failure.
+    """
+    mock_client = MockOpenAIResponses.create_mock(
+        response_message(
+            [
+                ResponseOutputMessage(
+                    id='output-1',
+                    content=cast(list[Content], [ResponseOutputText(text='done', type='output_text', annotations=[])]),
+                    role='assistant',
+                    status='completed',
+                    type='message',
+                )
+            ]
+        )
+    )
+    history: list[ModelMessage] = [
+        ModelRequest.user_text_prompt('find a tool'),
+        ModelResponse(
+            parts=[
+                NativeToolSearchCallPart(
+                    provider_name='anthropic', tool_call_id='srvtoolu_err', args={'queries': ['(']}
+                ),
+                NativeToolReturnPart(
+                    provider_name='anthropic',
+                    tool_name=ToolSearchTool.kind,
+                    tool_call_id='srvtoolu_err',
+                    content={'error_code': 'invalid_tool_input'},
+                    tool_kind='tool-search',
+                    outcome='failed',
+                ),
+                TextPart(content='The search failed.'),
+            ],
+            provider_name='anthropic',
+        ),
+    ]
+
+    agent = Agent(OpenAIResponsesModel('gpt-5.6', provider=OpenAIProvider(openai_client=mock_client)))
+    await agent.run('try again', message_history=history)
+
+    [request_kwargs] = get_mock_responses_kwargs(mock_client)
+    assert [item for item in request_kwargs['input'] if item.get('call_id')] == snapshot(
+        [
+            {
+                'name': 'search_tools',
+                'arguments': '{"queries":["("]}',
+                'call_id': 'srvtoolu_err',
+                'type': 'function_call',
+            },
+            {
+                'type': 'function_call_output',
+                'call_id': 'srvtoolu_err',
+                'output': '{"error":"{\\"error_code\\":\\"invalid_tool_input\\"}"}',
+            },
+        ]
+    )
