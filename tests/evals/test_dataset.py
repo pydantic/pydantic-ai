@@ -31,6 +31,8 @@ if TYPE_CHECKING:
 with try_import() as imports_successful:
     from rich.table import Table
 
+    from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart, UserPromptPart
+    from pydantic_ai.models.function import AgentInfo, FunctionModel
     from pydantic_ai.models.test import TestModel
     from pydantic_evals import Case, Dataset
     from pydantic_evals.dataset import increment_eval_metric, set_eval_attribute
@@ -44,7 +46,9 @@ with try_import() as imports_successful:
         HasMatchingSpan,
         LLMJudge,
         MaxDuration,
+        StructuredJudge,
     )
+    from pydantic_evals.evaluators.common import OutputConfig
     from pydantic_evals.evaluators.context import EvaluatorContext
     from pydantic_evals.generation import generate_dataset
     from pydantic_evals.otel.span_tree import SpanQuery
@@ -1866,6 +1870,160 @@ async def test_failed_evaluator_keeps_its_name_reserved():
     averages = report.averages()
     assert averages is not None
     assert averages.scores == snapshot({'Judge': 0.0, 'Judge_2': 1.0})
+
+
+def _llm_judge(rubric: str, *, score: OutputConfig | Literal[False] = False, assertion: bool = True) -> LLMJudge:
+    """An `LLMJudge` whose judge model raises when the inputs say this rubric fails."""
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        prompt = messages[-1].parts[-1]
+        assert isinstance(prompt, UserPromptPart)
+        if f'{rubric} fails' in str(prompt.content):
+            raise RuntimeError('judge quota exhausted')
+        answer = {'reason': rubric, 'pass': True, 'score': 1.0}
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, answer)])
+
+    return LLMJudge(
+        rubric=rubric,
+        model=FunctionModel(respond),
+        score=score,
+        assertion=OutputConfig() if assertion else False,
+    )
+
+
+async def _result_names(*evaluators: Evaluator[str, str, None]) -> dict[str | None, list[str]]:
+    """Run a case with no failure, one where `first` fails and one where `second` fails; return each case's keys."""
+    dataset = Dataset[str, str, None](
+        name='same_name_failures',
+        cases=[Case(name=inputs, inputs=inputs) for inputs in ('none fails', 'first fails', 'second fails')],
+        evaluators=list(evaluators),
+    )
+
+    async def task(inputs: str) -> str:
+        return inputs
+
+    report = await dataset.evaluate(task)
+    return {case.name: [*case.scores, *case.assertions, *case.labels] for case in report.cases}
+
+
+@pytest.mark.parametrize(
+    'first_score,second_score,expected',
+    [
+        pytest.param(
+            OutputConfig(),
+            False,
+            snapshot(
+                {
+                    'none fails': ['LLMJudge_score', 'LLMJudge_pass', 'LLMJudge'],
+                    'first fails': ['LLMJudge'],
+                    'second fails': ['LLMJudge_score', 'LLMJudge_pass'],
+                }
+            ),
+            id='first-has-two-results',
+        ),
+        pytest.param(
+            OutputConfig(),
+            OutputConfig(),
+            snapshot(
+                {
+                    'none fails': ['LLMJudge_score', 'LLMJudge_score_2', 'LLMJudge_pass', 'LLMJudge_pass_2'],
+                    'first fails': ['LLMJudge_score_2', 'LLMJudge_pass_2'],
+                    'second fails': ['LLMJudge_score', 'LLMJudge_pass'],
+                }
+            ),
+            id='both-have-two-results',
+        ),
+        pytest.param(
+            False,
+            False,
+            snapshot(
+                {
+                    'none fails': ['LLMJudge', 'LLMJudge_2'],
+                    'first fails': ['LLMJudge_2'],
+                    'second fails': ['LLMJudge'],
+                }
+            ),
+            id='both-default',
+        ),
+    ],
+)
+async def test_failed_llm_judge_holds_the_names_it_reports(
+    first_score: OutputConfig | Literal[False],
+    second_score: OutputConfig | Literal[False],
+    expected: object,
+):
+    names = await _result_names(_llm_judge('first', score=first_score), _llm_judge('second', score=second_score))
+
+    assert names == expected
+
+
+async def test_failed_llm_judge_holds_its_evaluation_name():
+    """An `OutputConfig(evaluation_name=...)` is the name held, not the class name."""
+    first = _llm_judge('first', score=OutputConfig(evaluation_name='LLMJudge'), assertion=False)
+    named = _llm_judge('first', score=OutputConfig(evaluation_name='quality'), assertion=False)
+    second = _llm_judge('second', score=OutputConfig(evaluation_name='quality'), assertion=False)
+
+    both = _llm_judge('first', score=OutputConfig(evaluation_name='quality'))
+    both.assertion = OutputConfig(evaluation_name='quality')
+    assert await _result_names(both, second) == snapshot(
+        {'none fails': ['quality_2', 'quality'], 'first fails': ['quality_2'], 'second fails': ['quality']}
+    )
+    assert await _result_names(named, second) == snapshot(
+        {
+            'none fails': ['quality', 'quality_2'],
+            'first fails': ['quality_2'],
+            'second fails': ['quality'],
+        }
+    )
+    assert await _result_names(first, _llm_judge('second')) == snapshot(
+        {
+            'none fails': ['LLMJudge', 'LLMJudge_2'],
+            'first fails': ['LLMJudge_2'],
+            'second fails': ['LLMJudge'],
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    'questions,expected',
+    [
+        pytest.param(
+            'Is it polite?',
+            snapshot(
+                {
+                    'none fails': ['StructuredJudge', 'StructuredJudge_2'],
+                    'first fails': ['StructuredJudge_2'],
+                    'second fails': ['StructuredJudge'],
+                }
+            ),
+            id='question',
+        ),
+        pytest.param(
+            {'polite': 'It is polite.', 'brief': 'It is brief.'},
+            snapshot(
+                {
+                    'none fails': ['polite', 'brief', 'polite_2', 'brief_2'],
+                    'first fails': ['polite_2', 'brief_2'],
+                    'second fails': ['polite', 'brief'],
+                }
+            ),
+            id='rubrics',
+        ),
+    ],
+)
+async def test_failed_structured_judge_holds_the_names_it_reports(questions: str | dict[str, str], expected: object):
+    def judge(rubric: str) -> StructuredJudge:
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            prompt = messages[-1].parts[-1]
+            assert isinstance(prompt, UserPromptPart)
+            if f'{rubric} fails' in str(prompt.content):
+                raise RuntimeError('judge quota exhausted')
+            answer = {'response': True} if isinstance(questions, str) else dict.fromkeys(questions, True)
+            return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, answer)])
+
+        return StructuredJudge(questions, model=FunctionModel(respond), include_input=False)
+
+    assert await _result_names(judge('first'), judge('second')) == expected
 
 
 async def test_unnamed_cases():
