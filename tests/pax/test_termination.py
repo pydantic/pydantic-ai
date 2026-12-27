@@ -11,6 +11,7 @@ import threading
 from collections.abc import AsyncIterator
 from io import StringIO
 from pathlib import Path
+from queue import SimpleQueue
 from types import FrameType
 
 import anyio
@@ -35,8 +36,6 @@ from tests.pax.test_app_edges import inputs
 if sys.platform == 'win32':  # pragma: no cover
     pytest.skip('Pax handles neither signal on Windows', allow_module_level=True)
 
-import termios
-
 ENDED: list[str] = []
 """What `Ends` saw, since the loader builds the plugin itself."""
 
@@ -56,13 +55,13 @@ class Ends(Plugin):
 
 
 @pytest.fixture
-def limits(monkeypatch: pytest.MonkeyPatch) -> list[tuple[float, int]]:
-    """The time limits set, which would otherwise end the test process."""
+def limits(monkeypatch: pytest.MonkeyPatch) -> SimpleQueue[tuple[float, int]]:
+    """The time limits set, each from a thread of its own, which would otherwise end the test process."""
     ENDED.clear()
-    limits: list[tuple[float, int]] = []
+    limits: SimpleQueue[tuple[float, int]] = SimpleQueue()
 
     def record(seconds: float, status: int) -> None:
-        limits.append((seconds, status))
+        limits.put((seconds, status))
 
     monkeypatch.setattr(termination, '_exit_after', record)
     return limits
@@ -103,7 +102,7 @@ async def saved(folder: Path) -> str:
 
 @pytest.mark.parametrize('signum', [signal.SIGTERM, signal.SIGHUP])
 async def test_a_signal_during_a_turn_saves_the_reply_and_ends_the_session(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limits: list[tuple[float, int]], signum: signal.Signals
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limits: SimpleQueue[tuple[float, int]], signum: signal.Signals
 ) -> None:
     """The `SIGHUP` that comes as the plugin ends neither kills the process nor gives it more time."""
     with pytest.raises(SystemExit) as exited:
@@ -111,12 +110,14 @@ async def test_a_signal_during_a_turn_saves_the_reply_and_ends_the_session(
     assert exited.value.code == 128 + signum
     assert ENDED == ['a second SIGTERM kills', 'exit']
     assert 'partial reply' in await saved(tmp_path)
-    assert limits == [(SHUTDOWN_LIMIT, 128 + signum)]
+    limit = await anyio.to_thread.run_sync(limits.get, True, READINESS_WAIT_TIMEOUT)
+    assert limit == (SHUTDOWN_LIMIT, 128 + signum)
+    assert limits.empty()
     assert signal.getsignal(signal.SIGTERM) is signal.getsignal(signal.SIGHUP) is signal.SIG_DFL
 
 
 async def test_a_signal_while_the_session_closes_lets_it_finish(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limits: list[tuple[float, int]]
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limits: SimpleQueue[tuple[float, int]]
 ) -> None:
     with pytest.raises(SystemExit) as exited:
         await run_chat(tmp_path, monkeypatch)
@@ -125,7 +126,7 @@ async def test_a_signal_while_the_session_closes_lets_it_finish(
 
 
 async def test_ignored_and_handled_signals_stay_as_they_are(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limits: list[tuple[float, int]]
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limits: SimpleQueue[tuple[float, int]]
 ) -> None:
     """`nohup` ignores `SIGHUP`, and an application that embeds `chat` may handle `SIGTERM` itself."""
     handled: list[int] = []
@@ -138,7 +139,8 @@ async def test_ignored_and_handled_signals_stay_as_they_are(
         with end_on_signals():
             signal.raise_signal(signal.SIGHUP)
             signal.raise_signal(signal.SIGTERM)
-        assert (handled, limits) == ([signal.SIGTERM], [])
+        assert handled == [signal.SIGTERM]
+        assert limits.empty()
         await run_chat(tmp_path, monkeypatch, plugins=False)
         assert (signal.getsignal(signal.SIGHUP), signal.getsignal(signal.SIGTERM)) == (signal.SIG_IGN, handle)
     finally:
@@ -146,7 +148,7 @@ async def test_ignored_and_handled_signals_stay_as_they_are(
         signal.signal(signal.SIGTERM, before[1])
 
 
-async def test_a_handled_sigterm_stays_handled_after_a_sighup(limits: list[tuple[float, int]]) -> None:
+async def test_a_handled_sigterm_stays_handled_after_a_sighup(limits: SimpleQueue[tuple[float, int]]) -> None:
     def handle(signum: int, frame: FrameType | None) -> None:
         raise AssertionError('no SIGTERM comes')  # pragma: no cover
 
@@ -159,7 +161,7 @@ async def test_a_handled_sigterm_stays_handled_after_a_sighup(limits: list[tuple
         signal.signal(signal.SIGTERM, before)
 
 
-async def test_a_signal_before_the_session_starts_cancels_its_start(limits: list[tuple[float, int]]) -> None:
+async def test_a_signal_before_the_session_starts_cancels_its_start(limits: SimpleQueue[tuple[float, int]]) -> None:
     with pytest.raises(SystemExit), end_on_signals() as ending:
         signal.raise_signal(signal.SIGTERM)
         await anyio.lowlevel.checkpoint()
@@ -169,7 +171,7 @@ async def test_a_signal_before_the_session_starts_cancels_its_start(limits: list
 
 
 @pytest.mark.parametrize(('signalled', 'code'), [(True, 128 + signal.SIGTERM), (False, 0)])
-async def test_a_signal_overrides_a_restart(limits: list[tuple[float, int]], signalled: bool, code: int) -> None:
+async def test_a_signal_overrides_a_restart(limits: SimpleQueue[tuple[float, int]], signalled: bool, code: int) -> None:
     """`/update` ends `chat` with a `SystemExit` that restarts Pax."""
     with pytest.raises(SystemExit) as exited, end_on_signals():
         if signalled:
@@ -191,7 +193,7 @@ def test_outside_the_main_thread_the_signals_are_left_alone() -> None:
     assert seen == [True]
 
 
-async def test_output_goes_nowhere_only_once_its_terminal_is_gone(limits: list[tuple[float, int]]) -> None:
+async def test_output_goes_nowhere_only_once_its_terminal_is_gone(limits: SimpleQueue[tuple[float, int]]) -> None:
     leader, follower = os.openpty()
     stderr = os.dup(2)
     try:
@@ -210,17 +212,29 @@ async def test_output_goes_nowhere_only_once_its_terminal_is_gone(limits: list[t
         os.close(follower)
 
 
-def test_the_time_limit_ends_the_process(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_the_time_limit_ends_the_process(monkeypatch: pytest.MonkeyPatch) -> None:
     exits: list[int] = []
-    monkeypatch.setattr(os, '_exit', exits.append)
-    termination._exit_after(0, 143)  # pyright: ignore[reportPrivateUsage]
-    assert exits == [143]
+    exited = threading.Event()
+
+    def end(status: int) -> None:
+        exits.append(status)
+        exited.set()
+
+    monkeypatch.setattr(os, '_exit', end)
+    monkeypatch.setattr(termination, 'SHUTDOWN_LIMIT', 0)
+    with pytest.raises(SystemExit), end_on_signals():
+        signal.raise_signal(signal.SIGTERM)
+        # The body still runs when the limit ends the process.
+        assert await anyio.to_thread.run_sync(exited.wait, READINESS_WAIT_TIMEOUT)
+    assert exits == [128 + signal.SIGTERM]
 
 
 @pytest.mark.subprocess(reason='only a process with a controlling terminal gets `SIGHUP` as that terminal closes')
 @pytest.mark.slow(reason='starts a real session in a fresh interpreter and waits for it to shut down')
 async def test_closing_the_terminal_during_a_turn_saves_the_reply_and_the_finished_line(tmp_path: Path) -> None:
     """The kernel sends the signal, and every later write to the terminal fails with `EIO`."""
+    import termios
+
     leader, follower = os.openpty()
     termios.tcsetwinsize(follower, (40, 120))
     with (tmp_path / 'stderr').open('w+') as stderr:
