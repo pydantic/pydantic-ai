@@ -574,6 +574,9 @@ class TestEnv:
 
 def clear_platform_headers() -> None:
     """Forget the OpenAI platform headers this process has built, as in a new process."""
+    # Imported here: the benchmarks load this conftest and must not load the OpenAI model modules.
+    from pydantic_ai.models.openai import _platform_headers as openai_headers_loader
+
     openai_platform_headers.cache_clear()  # pyright: ignore[reportFunctionMemberAccess]
     openai_headers_loader._built = False  # pyright: ignore[reportPrivateUsage]
 
@@ -1139,8 +1142,6 @@ with try_import():
 
 with try_import():
     from openai._base_client import platform_headers as openai_platform_headers
-
-    from pydantic_ai.models.openai import _platform_headers as openai_headers_loader
 
 Instrumented: TypeAlias = 'Callable[[bool], tuple[Instrumentation, InMemorySpanExporter]]'
 """The `instrumented` fixture: builds an `Instrumentation` and the exporter its spans go to, by `include_content`."""
