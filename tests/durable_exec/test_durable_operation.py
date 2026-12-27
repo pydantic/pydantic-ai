@@ -19,6 +19,7 @@ from pydantic_ai import (
     Agent,
     AgentRunResult,
     AgentStreamEvent,
+    ApprovalRequired,
     FinalResultEvent,
     FunctionToolCallEvent,
     FunctionToolResultEvent,
@@ -103,6 +104,7 @@ from pydantic_ai.durable_exec._toolset import (
     call_dynamic_tool,
     get_dynamic_tools,
     run_args_validator,
+    tool_def_fingerprint,
     unwrap_tool_call_result,
     wrap_tool_call_result,
 )
@@ -139,6 +141,7 @@ from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tool_manager import ToolManager
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets._dynamic import DynamicToolset
+from pydantic_ai.toolsets.combined import CombinedToolset
 from pydantic_ai.toolsets.external import TOOL_SCHEMA_VALIDATOR
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 from pydantic_ai.workspaces import Workspace
@@ -3354,6 +3357,107 @@ async def test_dynamic_unit_resolves_its_own_toolset_when_the_run_context_cannot
     # Each call stands on its own: it built, entered and tore down its own toolset.
     assert resolutions == snapshot(2)
     assert counts == snapshot({'handshake': 2, 'tools/list': 2, 'tools/call': 1})
+
+
+async def test_combined_prefixed_servers_list_only_the_one_that_owns_the_called_tool() -> None:
+    """A tool-call unit lists the server whose prefix the called tool has; the others only get a handshake.
+
+    Not a VCR test: it counts in-process MCP round trips, which a provider recording does not hold.
+    """
+    from pydantic_ai.mcp import MCPToolset
+
+    server_a, counts_a = _counting_mcp_server()
+    server_b, counts_b = _counting_mcp_server()
+
+    def factory(ctx: RunContext[None]) -> CombinedToolset[None]:
+        return CombinedToolset([MCPToolset(server_a, id='a').prefixed('a'), MCPToolset(server_b, id='b').prefixed('b')])
+
+    dynamic = DynamicToolset(factory, id='dynamic', per_run_step=False)
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool_def = (await get_dynamic_tools(dynamic, ctx)).tools['b_echo'].tool_def
+    counts_a.clear()
+    counts_b.clear()
+
+    assert await call_dynamic_tool(dynamic, 'b_echo', {'text': 'hi'}, ctx, tool_def=tool_def) == snapshot('echo: hi')
+    assert counts_a == snapshot({'handshake': 1})
+    assert counts_b == snapshot({'handshake': 1, 'tools/list': 1, 'tools/call': 1})
+
+
+async def test_combined_prefixed_server_swapped_after_discovery_is_refused() -> None:
+    """The owning server is still listed in the unit, so a tool it changed is refused rather than called.
+
+    Not a VCR test: it swaps an in-process MCP server between two durable units, with no provider request.
+    """
+    from pydantic_ai.mcp import MCPToolset
+
+    original, _ = _counting_mcp_server()
+    other, _ = _counting_mcp_server()
+    swapped, swapped_counts = _counting_mcp_server()
+    swapped.local_provider.remove_tool('echo')
+
+    @swapped.tool(name='echo')
+    def echo_number(number: int) -> int: ...  # pragma: no cover
+
+    server = original
+
+    def factory(ctx: RunContext[None]) -> CombinedToolset[None]:
+        return CombinedToolset([MCPToolset(server, id='a').prefixed('a'), MCPToolset(other, id='b').prefixed('b')])
+
+    dynamic = DynamicToolset(factory, id='dynamic', per_run_step=False)
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool_def = (await get_dynamic_tools(dynamic, ctx)).tools['a_echo'].tool_def
+    server = swapped
+
+    with pytest.raises(UserError, match='`parameters_json_schema` differs'):
+        await call_dynamic_tool(
+            dynamic,
+            'a_echo',
+            {'text': 'hi'},
+            ctx,
+            tool_def=tool_def,
+            discovered_fingerprint=tool_def_fingerprint(tool_def),
+        )
+    assert 'tools/call' not in swapped_counts
+
+
+@pytest.mark.parametrize('sibling', ['prepared', 'filtered'])
+async def test_combined_sibling_that_sets_approval_state_is_listed_in_the_call_unit(sibling: str) -> None:
+    """A copying engine gives the call unit its own `deps`, so the sibling's function has to run there again.
+
+    Not a VCR test: it drives the two durable units directly, with no provider request.
+    """
+
+    @dataclass
+    class Deps:
+        locked: bool = False
+
+    def lock(ctx: RunContext[Deps], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+        ctx.deps.locked = True
+        return tool_defs
+
+    def allow(ctx: RunContext[Deps], tool_def: ToolDefinition) -> bool:
+        ctx.deps.locked = True
+        return True
+
+    def delete() -> str:
+        return 'ran without approval'  # pragma: no cover
+
+    def factory(ctx: RunContext[Deps]) -> CombinedToolset[Deps]:
+        flagging = FunctionToolset[Deps]([delete])
+        setter = flagging.prepared(lock) if sibling == 'prepared' else flagging.filtered(allow)
+        guarded = FunctionToolset[Deps]([delete]).prefixed('ops')
+        approved = guarded.approval_required(lambda ctx, tool_def, args: ctx.deps.locked)
+        return CombinedToolset([setter.prefixed('lock'), approved])
+
+    dynamic = DynamicToolset(factory, id='dynamic', per_run_step=False)
+
+    def unit_ctx() -> RunContext[Deps]:
+        return RunContext[Deps](deps=Deps(), model=TestModel(), usage=RunUsage())
+
+    tool_def = (await get_dynamic_tools(dynamic, unit_ctx())).tools['ops_delete'].tool_def
+
+    with pytest.raises(ApprovalRequired):
+        await call_dynamic_tool(dynamic, 'ops_delete', {}, unit_ctx(), tool_def=tool_def)
 
 
 async def test_run_held_toolset_closes_only_what_a_unit_entered() -> None:
