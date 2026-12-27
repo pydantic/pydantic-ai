@@ -1244,19 +1244,14 @@ async def _run_task_and_evaluators(
             case_span.set_attribute('attributes', scoring_context.attributes)
 
             evaluators = case.evaluators + dataset_evaluators
-            evaluator_outputs: list[EvaluationResult] = []
-            evaluator_failures: list[EvaluatorFailure] = []
+            evaluator_outputs_by_task: Sequence[list[EvaluationResult] | EvaluatorFailure] = []
             if evaluators:
                 evaluator_outputs_by_task = await task_group_gather(
                     [lambda ev=ev: run_evaluator(ev, scoring_context, retry_evaluators) for ev in evaluators]
                 )
-                for outputs in evaluator_outputs_by_task:
-                    if isinstance(outputs, EvaluatorFailure):
-                        evaluator_failures.append(outputs)
-                        continue
-                    evaluator_outputs.extend(outputs)
+            evaluator_failures = [o for o in evaluator_outputs_by_task if isinstance(o, EvaluatorFailure)]
 
-            assertions, scores, labels = _group_evaluator_outputs_by_type(evaluator_outputs)
+            assertions, scores, labels = _group_evaluator_outputs_by_type(evaluator_outputs_by_task)
             case_span.set_attribute('assertions', _evaluation_results_adapter.dump_python(assertions))
             case_span.set_attribute('scores', _evaluation_results_adapter.dump_python(scores))
             case_span.set_attribute('labels', _evaluation_results_adapter.dump_python(labels))
@@ -1317,7 +1312,7 @@ _evaluation_results_adapter = TypeAdapter(Mapping[str, EvaluationResult])
 
 
 def _group_evaluator_outputs_by_type(
-    evaluation_results: Sequence[EvaluationResult],
+    evaluator_outputs: Sequence[list[EvaluationResult] | EvaluatorFailure],
 ) -> tuple[
     dict[str, EvaluationResult[bool]],
     dict[str, EvaluationResult[int | float]],
@@ -1326,7 +1321,8 @@ def _group_evaluator_outputs_by_type(
     """Group evaluator outputs by their result type.
 
     Args:
-        evaluation_results: Sequence of evaluation results to group.
+        evaluator_outputs: The results or failure of each evaluator, in evaluator order. A failure reserves
+            its name, so that a later result with the same name gets the same suffix as when nothing fails.
 
     Returns:
         A tuple of dictionaries mapping evaluator names to their results, grouped by result type:
@@ -1336,7 +1332,7 @@ def _group_evaluator_outputs_by_type(
     scores: dict[str, EvaluationResult[int | float]] = {}
     labels: dict[str, EvaluationResult[str]] = {}
     seen_names = set[str]()
-    for er in evaluation_results:
+    for er in (item for o in evaluator_outputs for item in (o if isinstance(o, list) else [o])):
         name = er.name
         # Dedupe repeated names by adding a numeric suffix
         if name in seen_names:
@@ -1345,6 +1341,8 @@ def _group_evaluator_outputs_by_type(
                 suffix += 1
             name = f'{name}_{suffix}'
         seen_names.add(name)
+        if isinstance(er, EvaluatorFailure):
+            continue
         if assertion := er.downcast(bool):
             assertions[name] = assertion
         elif score := er.downcast(int, float):

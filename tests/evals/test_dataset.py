@@ -1827,6 +1827,47 @@ async def test_dataset_evaluate_with_multiple_evaluators(example_dataset: Datase
     assert len(report.cases[0].scores) == 2
 
 
+async def test_failed_evaluator_keeps_its_name_reserved():
+    """A same-named evaluator keeps its suffix when an earlier one fails on a case."""
+
+    @dataclass
+    class Judge(Evaluator[str, str, None]):
+        rubric: str
+
+        def evaluate(self, ctx: EvaluatorContext[str, str, None]) -> float:
+            if ctx.inputs == f'{self.rubric} fails':
+                raise RuntimeError('judge quota exhausted')
+            return 0.0 if self.rubric == 'strict' else 1.0
+
+    dataset = Dataset[str, str, None](
+        name='same_name_failures',
+        cases=[Case(name=inputs, inputs=inputs) for inputs in ('none fails', 'strict fails', 'lenient fails')],
+        evaluators=[Judge(rubric='strict'), Judge(rubric='lenient')],
+    )
+
+    async def task(inputs: str) -> str:
+        return inputs
+
+    report = await dataset.evaluate(task)
+
+    assert {
+        case.name: {
+            'scores': {name: result.value for name, result in case.scores.items()},
+            'failures': [failure.name for failure in case.evaluator_failures],
+        }
+        for case in report.cases
+    } == snapshot(
+        {
+            'none fails': {'scores': {'Judge': 0.0, 'Judge_2': 1.0}, 'failures': []},
+            'strict fails': {'scores': {'Judge_2': 1.0}, 'failures': ['Judge']},
+            'lenient fails': {'scores': {'Judge': 0.0}, 'failures': ['Judge']},
+        }
+    )
+    averages = report.averages()
+    assert averages is not None
+    assert averages.scores == snapshot({'Judge': 0.0, 'Judge_2': 1.0})
+
+
 async def test_unnamed_cases():
     dataset = Dataset[TaskInput, TaskOutput, TaskMetadata](
         name='unnamed_cases',
