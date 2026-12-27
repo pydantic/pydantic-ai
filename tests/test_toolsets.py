@@ -3400,6 +3400,14 @@ async def test_combined_toolset_get_tool_for_tool_def_skips_only_prefixed_mcp_se
     class Subclassed(MCPToolset[None]):
         pass
 
+    class SubclassedRename(RenamedToolset[None]):
+        pass
+
+    class RecordingFunctions(FunctionToolset[None]):
+        async def get_tools(self, ctx: RunContext[None]) -> dict[str, ToolsetTool[None]]:
+            listed.append('function')
+            return await super().get_tools(ctx)
+
     def recording(toolset: MCPToolset[None], label: str) -> MCPToolset[None]:
         list_tools = toolset.list_tools
 
@@ -3420,6 +3428,20 @@ async def test_combined_toolset_get_tool_for_tool_def_skips_only_prefixed_mcp_se
             ),
             PrefixedToolset(recording(Subclassed(server('echo')), 'subclass'), 'd'),
             PrefixedToolset(recording(MCPToolset(server('echo')), 'filtered').filtered(lambda ctx, td: True), 'e'),
+            PrefixedToolset(
+                WrapperToolset(
+                    recording(MCPToolset(server('echo')), 'wrapped-filtered').filtered(lambda ctx, td: True)
+                ),
+                'f',
+            ),
+            PrefixedToolset(
+                RenamedToolset(
+                    recording(MCPToolset(server('echo')), 'renamed-filtered').filtered(lambda ctx, td: True), {}
+                ),
+                'g',
+            ),
+            PrefixedToolset(SubclassedRename(recording(MCPToolset(server('echo')), 'renamed-subclass'), {}), 'h'),
+            PrefixedToolset(RecordingFunctions(), 'i'),
         ]
     )
     async with combined:
@@ -3427,13 +3449,28 @@ async def test_combined_toolset_get_tool_for_tool_def_skips_only_prefixed_mcp_se
 
         listed.clear()
         tool = await combined.get_tool_for_tool_def(tool_def, ctx)
-        assert sorted(listed) == ['filtered', 'owner', 'subclass']
+        assert sorted(listed) == [
+            'filtered',
+            'function',
+            'owner',
+            'renamed-filtered',
+            'renamed-subclass',
+            'subclass',
+            'wrapped-filtered',
+        ]
         assert tool.tool_def == tool_def
 
         listed.clear()
         with pytest.raises(KeyError):
             await combined.get_tool_for_tool_def(ToolDefinition(name='missing'), ctx)
-        assert sorted(listed) == ['filtered', 'subclass']
+        assert sorted(listed) == [
+            'filtered',
+            'function',
+            'renamed-filtered',
+            'renamed-subclass',
+            'subclass',
+            'wrapped-filtered',
+        ]
 
 
 async def test_combined_toolset_get_tool_for_tool_def_keeps_subclasses_in_charge():
