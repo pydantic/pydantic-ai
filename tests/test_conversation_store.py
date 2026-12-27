@@ -3352,3 +3352,38 @@ async def test_a_rewrite_while_resumed_calls_run_keeps_the_given_message(
         assert reloaded is not None and record is not None
         assert _old_results(reloaded.messages) == ['fact 1']
         assert record.branches == []
+
+
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+@pytest.mark.parametrize('entry_point', ['run_stream', 'iter'])
+async def test_streamed_and_iterated_resumed_calls_keep_the_given_message(
+    entry_point: Literal['run_stream', 'iter'],
+) -> None:
+    async def answer(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'done'
+
+    agent = Agent(FunctionModel(_LookUp(), stream_function=answer), deps_type=object, capabilities=[_ClearsOldResult()])
+
+    @agent.tool_plain
+    def lookup(n: int) -> str:
+        return f'fact {n}'
+
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('look it up')]),
+        ModelResponse(parts=[ToolCallPart('lookup', {'n': 1}, tool_call_id='old')]),
+        ModelRequest(parts=[ToolReturnPart('lookup', 'fact 1', tool_call_id='old')]),
+        ModelResponse(parts=[ToolCallPart('lookup', {'n': 2}, tool_call_id='new')]),
+    ]
+    if entry_point == 'run_stream':
+        async with agent.run_stream(message_history=history) as stream:
+            await stream.get_output()
+        messages, conversation = stream.all_messages(), stream.result.conversation
+    else:
+        async with agent.iter(message_history=history) as run:
+            async for _ in run:
+                pass
+        assert run.result is not None
+        messages, conversation = run.result.all_messages(), run.result.conversation
+
+    assert _old_results(messages) == ['[cleared]']
+    assert _old_results(conversation.messages) == ['fact 1']
