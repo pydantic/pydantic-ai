@@ -5,7 +5,6 @@ A mock transport stands in for a cassette: only the request body is under test.
 
 from __future__ import annotations
 
-import json
 from typing import Any
 
 import pytest
@@ -17,11 +16,10 @@ from pydantic_ai.output import OutputObjectDefinition
 from pydantic_ai.tools import ToolDefinition
 
 from .._inline_snapshot import snapshot
-from ..conftest import try_import
+from ..conftest import RequestCapture, try_import
 
 with try_import() as imports_successful:
     import httpx2
-    from openai import AsyncOpenAI
 
     from pydantic_ai.models.openrouter import OpenRouterModel
     from pydantic_ai.providers.openrouter import OpenRouterProvider
@@ -64,11 +62,10 @@ _BOOLEAN_DEFINITIONS_SCHEMA: dict[str, Any] = {
 }
 
 
-async def _openrouter_request_body(model_name: str, model_request_parameters: ModelRequestParameters) -> dict[str, Any]:
-    bodies: list[dict[str, Any]] = []
-
+async def _openrouter_request_body(
+    request_capture: RequestCapture, model_name: str, model_request_parameters: ModelRequestParameters
+) -> dict[str, Any]:
     def handler(request: httpx2.Request) -> httpx2.Response:
-        bodies.append(json.loads(request.content))
         return httpx2.Response(
             200,
             json={
@@ -88,16 +85,15 @@ async def _openrouter_request_body(model_name: str, model_request_parameters: Mo
             },
         )
 
-    async with AsyncOpenAI(
-        api_key='test',
-        base_url='https://openrouter.example/api/v1',
-        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
-    ) as client:
-        model = OpenRouterModel(model_name, provider=OpenRouterProvider(openai_client=client))
-        await model_request(
-            model, [ModelRequest.user_text_prompt('hello')], model_request_parameters=model_request_parameters
-        )
-    return bodies[0]
+    provider = OpenRouterProvider(
+        api_key='test', http_client=request_capture.http_client(transport=httpx2.MockTransport(handler))
+    )
+    await model_request(
+        OpenRouterModel(model_name, provider=provider),
+        [ModelRequest.user_text_prompt('hello')],
+        model_request_parameters=model_request_parameters,
+    )
+    return request_capture.body('/chat/completions')
 
 
 @pytest.mark.parametrize(
@@ -105,10 +101,11 @@ async def _openrouter_request_body(model_name: str, model_request_parameters: Mo
     ['amazon/ergo-1.0', 'qwen/qwen3.8-flash', 'z-ai/glm-5.3', 'meta-llama/llama-4-maverick'],
 )
 async def test_openrouter_inlined_schema_is_strict_only_when_compatible(
-    allow_model_requests: None, model_name: str
+    allow_model_requests: None, request_capture: RequestCapture, model_name: str
 ) -> None:
     """With `strict=None`, a tool is marked strict only if its inlined schema passes OpenAI's strict check."""
     body = await _openrouter_request_body(
+        request_capture,
         model_name,
         ModelRequestParameters(
             function_tools=[
@@ -191,10 +188,11 @@ async def test_openrouter_inlined_schema_is_strict_only_when_compatible(
 )
 @pytest.mark.parametrize('strict', [True, False])
 async def test_openrouter_inlined_schema_keeps_explicit_strict(
-    allow_model_requests: None, strict: bool, schema: dict[str, Any]
+    allow_model_requests: None, request_capture: RequestCapture, strict: bool, schema: dict[str, Any]
 ) -> None:
     """An explicit `strict` is sent as given, with the schema only inlined, never rewritten."""
     body = await _openrouter_request_body(
+        request_capture,
         'amazon/ergo-1.0',
         ModelRequestParameters(function_tools=[ToolDefinition(name='f', parameters_json_schema=schema, strict=strict)]),
     )
@@ -219,10 +217,11 @@ async def test_openrouter_inlined_schema_keeps_explicit_strict(
     'schema', [_OPTIONAL_PROPERTY_SCHEMA, _STRICT_COMPATIBLE_SCHEMA], ids=['incompatible', 'compatible']
 )
 async def test_openrouter_inlined_output_schema_is_strict_only_when_compatible(
-    allow_model_requests: None, schema: dict[str, Any]
+    allow_model_requests: None, request_capture: RequestCapture, schema: dict[str, Any]
 ) -> None:
     """Native output gets the same strict check as tools."""
     body = await _openrouter_request_body(
+        request_capture,
         'qwen/qwen3.5-35b-a3b',
         ModelRequestParameters(
             output_mode='native', output_object=OutputObjectDefinition(json_schema=schema, name='weather')
