@@ -244,7 +244,10 @@ async def test_test_embedding_model_counts_blank_input_as_zero_tokens():
 
 
 async def test_test_embedding_model_returns_a_separate_vector_per_input():
-    """Editing one returned vector must not change the others in the batch."""
+    """Editing one returned vector must not change the others in the batch.
+
+    Not a VCR test: `TestEmbeddingModel` is in-memory, so there is no provider exchange to record.
+    """
     embedder = Embedder(TestEmbeddingModel(dimensions=3))
 
     result = await embedder.embed_documents(['first document', 'second document'])
