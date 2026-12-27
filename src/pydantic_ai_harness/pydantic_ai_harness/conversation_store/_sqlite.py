@@ -21,6 +21,7 @@ from pydantic_ai_harness.conversation_store._codec import (
     detail_columns,
     dump_metadata,
     dump_record,
+    history_check,
     keyed_entry_messages,
     load_message,
     load_record,
@@ -348,21 +349,22 @@ class SqliteConversationStore(DigestCheckedStore):
         """
         if head_id is None or limit == 0:
             return []
-        rows = await anyio.to_thread.run_sync(self._sync_read_history, head_id, -1 if limit is None else limit)
-        if not rows or (rows[0][1] is not None and (limit is None or len(rows) < limit)):
-            raise missing_entries_error(head_id)
-        entries: list[ConversationEntry] = []
-        for entry_id, parent_id, sha256, message in rows:
-            if message is None:
+        with history_check() as check:
+            rows = await anyio.to_thread.run_sync(self._sync_read_history, head_id, -1 if limit is None else limit)
+            if not rows or (rows[0][1] is not None and (limit is None or len(rows) < limit)):
                 raise missing_entries_error(head_id)
-            entries.append(
-                ConversationEntry(
-                    id=entry_id,
-                    parent_id=parent_id,
-                    message=await load_message(message, sha256=sha256, media_store=self._media_store),
+            entries: list[ConversationEntry] = []
+            for entry_id, parent_id, sha256, message in rows:
+                if message is None:
+                    raise missing_entries_error(head_id)
+                entries.append(
+                    ConversationEntry(
+                        id=entry_id,
+                        parent_id=parent_id,
+                        message=await load_message(message, sha256=sha256, media_store=self._media_store, check=check),
+                    )
                 )
-            )
-        return entries
+            return entries
 
     def _sync_read_history(self, head_id: str, limit: int) -> list[tuple[str, str | None, str, str | None]]:
         with self._connected() as conn:

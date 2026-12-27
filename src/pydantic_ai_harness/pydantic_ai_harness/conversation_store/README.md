@@ -93,10 +93,11 @@ whole history first, so you can't fork from before that message either. Three wa
 row; `delete` the conversation; or `load(limit=n)` with a window that doesn't reach back to the
 message, then save it to continue the conversation (a full load still raises). `list_conversations`
 still works. `save` doesn't check the rows it reads to compare, so a finished run's new messages are
-still saved, and it doesn't repair the row. A `conversation_search` leaves the conversation out and
-logs a warning. Externalized media is not part of this check, and the step stores do not check their
-messages. A row whose key was changed along with it is not detected
-([#9208](https://github.com/pydantic/pydantic-ai/issues/9208)).
+still saved, and it doesn't repair the row. A store of your own that wraps one of these does check
+them, so its `save` can raise when it has to compare against that message. A `conversation_search`
+leaves the conversation out and logs a warning. Externalized media is not part of this check, and
+the step stores do not check their messages. A row whose key was changed along with it is not
+detected ([#9208](https://github.com/pydantic/pydantic-ai/issues/9208)).
 
 Each message's JSON is stored once, keyed by its SHA-256, however many conversations hold it. Binary and text parts
 at or above `media_threshold_bytes` (64 KiB by default) are externalized like step snapshots' (see

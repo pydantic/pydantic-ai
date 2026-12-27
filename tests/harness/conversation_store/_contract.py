@@ -56,6 +56,10 @@ class Backend:
     """Whether a record write that conflicts leaves none of its entries behind."""
 
 
+def _answer(text: str) -> ModelResponse:
+    return ModelResponse(parts=[TextPart(text)])
+
+
 def _prompt(text: str) -> ModelRequest:
     return ModelRequest(parts=[UserPromptPart(text)])
 
@@ -208,6 +212,27 @@ class ConversationStoreContract:
         await backend.store.save(again)
         with pytest.raises(ValueError, match='stored message digest mismatch'):
             await backend.store.load(again.conversation_id)
+
+    async def test_a_save_that_reads_further_back_compares_without_checking(self, backend: Backend) -> None:
+        request, follow_up = _prompt('keep the files'), _prompt('and the logs')
+        stored = Conversation(messages=[request, follow_up, _answer('done')])
+        await backend.store.save(stored)
+        # A space changes the stored text and leaves the message it loads as, so the comparison still matches.
+        await backend.edit_messages('"content":"keep the files"', '"content": "keep the files"')
+
+        # A run merges the two adjacent requests, so comparing its history reads back past the last two entries,
+        # which is a second read, to the edited one. This pins the override of core's private method: a save that
+        # no longer goes through it raises here.
+        merged = ModelRequest(parts=[*request.parts, *follow_up.parts])
+        sent = Conversation(
+            messages=[merged, stored.messages[2], _prompt('once more')],
+            conversation_id=stored.conversation_id,
+            revision=stored.revision,
+            new_message_index=2,
+        )
+        assert len(await backend.store.save(sent)) == 1
+        with pytest.raises(ValueError, match='stored message digest mismatch'):
+            await backend.store.load(stored.conversation_id)
 
     async def test_a_conversation_round_trips_and_continuing_stores_only_new_messages(self, backend: Backend) -> None:
         store = backend.store

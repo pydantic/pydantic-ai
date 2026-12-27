@@ -9,7 +9,7 @@ caller-owned one; what only a real server shows is covered by
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Sequence
 from contextlib import AbstractAsyncContextManager, closing
 from pathlib import Path
 
@@ -19,7 +19,7 @@ import pytest
 from pydantic_ai import BinaryImage, Conversation, ModelRequest, UserPromptPart
 from pydantic_ai.conversation_store import ConversationConflict, ConversationEntry, ConversationRecord
 from pydantic_ai_harness.conversation_store import PostgresConversationStore, SqliteConversationStore
-from pydantic_ai_harness.media import PostgresConnection
+from pydantic_ai_harness.media import MediaContext, PostgresConnection, SqliteMediaStore
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.harness._postgres_sqlite import SqliteConnection, SqlitePool
 from tests.harness.conversation_store._contract import Backend, ConversationStoreContract
@@ -542,3 +542,117 @@ async def test_postgres_on_a_caller_connection_looks_for_its_tables_on_every_cal
     await second.read_record('unknown')
     assert sum('to_regclass' in statement for statement in pool.statements) == 2
     pool.close()
+
+
+class _CallingMediaStore(SqliteMediaStore):
+    """A media store that runs `on_put` or `on_get` once, as user code a save reaches."""
+
+    on_put: Callable[[], Awaitable[None]] | None = None
+    on_get: Callable[[], Awaitable[None]] | None = None
+
+    async def put(self, data: bytes, *, context: MediaContext = MediaContext()) -> str:
+        call, self.on_put = self.on_put, None
+        if call is not None:
+            await call()
+        return await super().put(data, context=context)
+
+    async def get(self, uri: str, *, context: MediaContext = MediaContext()) -> bytes:
+        call, self.on_get = self.on_get, None
+        if call is not None:
+            await call()
+        return await super().get(uri, context=context)
+
+
+def _large(text: str) -> ModelRequest:
+    """A request big enough to be externalized."""
+    return ModelRequest(parts=[UserPromptPart(text * 70_000)])
+
+
+async def _store_with_an_edited_row(database: Path) -> tuple[SqliteConversationStore, _CallingMediaStore]:
+    media = _CallingMediaStore(database=database)
+    store = SqliteConversationStore(database=database, media_store=media)
+    await store.save(Conversation(messages=[ModelRequest(parts=[UserPromptPart('keep')])], conversation_id='edited'))
+    with closing(sqlite3.connect(database, isolation_level=None)) as connection:
+        connection.execute("UPDATE conversation_messages SET message = replace(message, 'keep', 'drop')")
+    return store, media
+
+
+async def test_a_load_from_media_put_during_a_save_is_checked(tmp_path: Path) -> None:
+    store, media = await _store_with_an_edited_row(tmp_path / 'conversations.db')
+    started = anyio.Event()
+    outcomes: list[str] = []
+
+    async def load() -> None:
+        with pytest.raises(ValueError, match='stored message digest mismatch'):
+            await store.load('edited')
+        outcomes.append('checked')
+
+    async def copy() -> None:
+        loaded = await store.load('edited')
+        assert loaded is not None
+        await store.save(Conversation(messages=loaded.messages, conversation_id='copy'))
+
+    async with anyio.create_task_group() as tasks:
+
+        async def on_put() -> None:
+            await load()
+
+            async def later() -> None:
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await started.wait()
+                await load()
+
+            tasks.start_soon(later)
+            await copy()
+
+        media.on_put = on_put
+        with pytest.raises(ValueError, match='stored message digest mismatch'):
+            await store.save(Conversation(messages=[_large('a')], conversation_id='new'))
+        media.on_put = load
+        await store.save(Conversation(messages=[_large('b')], conversation_id='new'))
+        started.set()
+
+    assert await store.read_record('copy') is None
+
+
+async def test_a_load_from_media_get_during_a_comparison_is_checked(tmp_path: Path) -> None:
+    store, media = await _store_with_an_edited_row(tmp_path / 'conversations.db')
+    stored = Conversation(messages=[_large('a')], conversation_id='big')
+    await store.save(stored)
+    checked: list[bool] = []
+
+    async def on_get() -> None:
+        with pytest.raises(ValueError, match='stored message digest mismatch'):
+            await store.load('edited')
+        checked.append(True)
+
+    media.on_get = on_get
+    # A conversation with no stored boundary, so the save reads the stored message, and its media, to compare.
+    await store.save(Conversation(messages=stored.messages, conversation_id='big', revision=stored.revision))
+
+    assert checked == [True]
+
+
+async def test_a_reread_in_write_record_during_a_save_is_checked(tmp_path: Path) -> None:
+    class Rereading(SqliteConversationStore):
+        async def write_record(
+            self,
+            record: ConversationRecord,
+            *,
+            new_entries: Sequence[ConversationEntry] = (),
+            expected_revision: str | None,
+        ) -> None:
+            await super().write_record(record, new_entries=new_entries, expected_revision=expected_revision)
+            await self.read_history(record.head_id)
+
+    database = tmp_path / 'conversations.db'
+    store = Rereading(database=database)
+    stored = Conversation(messages=[ModelRequest(parts=[UserPromptPart('keep')])])
+    await store.save(stored)
+    with closing(sqlite3.connect(database, isolation_level=None)) as connection:
+        connection.execute("UPDATE conversation_messages SET message = replace(message, 'keep', 'drop')")
+
+    with pytest.raises(ValueError, match='stored message digest mismatch'):
+        await store.save(
+            Conversation(messages=stored.messages, conversation_id=stored.conversation_id, revision=stored.revision)
+        )
