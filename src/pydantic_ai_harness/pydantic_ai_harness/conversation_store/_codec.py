@@ -76,7 +76,11 @@ _comparing: ContextVar[bool] = ContextVar('pydantic_ai_harness_conversation_save
 
 
 class DigestCheckedStore(ConversationStore):
-    """Checks each stored message a read returns against its key, but not the reads `save` compares with."""
+    """The digest check on stored messages.
+
+    Checks each stored message a read returns against its key, but not the reads `save` compares with, or a
+    subclass's own reads during them.
+    """
 
     # Overrides a private method of core's `ConversationStore`: `save` makes all its comparison reads inside it.
     async def _unsaved_after_history(
