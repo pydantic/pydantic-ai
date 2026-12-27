@@ -69,7 +69,8 @@ _OPEN_WEIGHT_PROFILES: Final[tuple[tuple[re.Pattern[str], OpenAIModelProfile], .
     (
         # The encoder names no default between its chat and thinking modes, so the server picks it and, unlike on
         # `DeepSeekProvider`, `thinking_enabled_by_default` stays unset.
-        # The encoder has the named efforts `low`, `high` and `max`, and a system token for later system messages. On oMLX,
+        # The encoder has the named efforts `low`, `high` and `max`, servers map `none` to its chat mode, and it has a
+        # system token for later system messages. On oMLX,
         # the model followed a later system message in 40 of 40 runs natively, as a `<system>` block and as a sealed one.
         # https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/blob/1589ebaad349c28fa53ee02584ff0b48c1728522/encoding/README.md
         re.compile(r'deepseek-v4[.p-]1-flash-1214(?:-|$)'),

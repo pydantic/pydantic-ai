@@ -254,7 +254,8 @@ class OpenAICompatibleProvider(_OpenAISDKProvider):
         profile = _vendor_prefixed_model_profile(model_name)
         if '/' in model_name:
             # A gateway may remap efforts or content parts, so it may not take what the model's own chat template does.
-            # A template-rendering server that names a model by its repo id, such as vLLM, isn't covered yet.
+            # A template-rendering server that names a model by its repo id, such as vLLM, isn't covered yet. A hosted
+            # service that uses bare names and lists one of these releases is assumed to follow its template too.
             return profile
         return merge_profile(profile, open_weight_model_profile(model_name))
 

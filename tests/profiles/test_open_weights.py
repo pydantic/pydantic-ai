@@ -69,6 +69,7 @@ async def sent_request(
         (QWEN4, 'medium', 'high'),
         (MUSE, False, 'low'),
         (MUSE, 'high', 'high'),
+        (DEEPSEEK, False, 'none'),
         (DEEPSEEK, 'medium', 'high'),
         (DEEPSEEK, 'max', 'max'),
         # The release's own name, with no suffix.
