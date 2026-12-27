@@ -1558,6 +1558,17 @@ def test_strip_markdown_fences_prefers_plain_opening():
         assert strip_markdown_fences(earlier + '\n```json\n{"a": "b', allow_partial=True) == '{"a": "b'
 
 
+def test_strip_markdown_fences_leaves_unfenced_json_with_backticks():
+    text = '\n{"items": [{"m": "```"},\n{"m": "b"}]}'
+    assert strip_markdown_fences(text) == text
+    assert strip_markdown_fences(text, allow_partial=True) == text
+
+
+def test_strip_markdown_fences_partial_json_with_backticks():
+    partial = '{"a": "x",\n"items": [{"m": "```"},\n{"m": "b'
+    assert strip_markdown_fences('```json\n' + partial, allow_partial=True) == partial
+
+
 class _StepCountingPattern:
     """Stands in for a compiled pattern, adding the steps each `search` or `match` takes to `calls`."""
 
