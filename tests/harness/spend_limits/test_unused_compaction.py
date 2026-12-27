@@ -672,6 +672,12 @@ async def test_a_request_without_the_private_lists(
     assert await _spent(guard) == expected
 
 
+def test_spend_limits_declares_its_replay_patch_for_the_run_to_ask_as_it_starts() -> None:
+    assert SpendLimits[None]().durable_traits().replay_patches == (
+        'pydantic_ai_harness.spend_limits.unused_compaction',
+    )
+
+
 def test_an_execution_recorded_before_the_patch_leaves_the_record_uncharged(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
