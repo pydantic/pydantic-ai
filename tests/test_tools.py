@@ -531,6 +531,7 @@ def sphinx_style_docstring_closing_on_last_line(foo: int) -> str:  # pragma: no 
 
 
 def test_docstring_sphinx_auto_closing_on_last_line():
+    """Not a VCR test: style inference runs locally, and a replayed recording would not catch a lost description."""
     agent = Agent(FunctionModel(get_json_schema))
     agent.tool_plain(require_parameter_descriptions=True)(sphinx_style_docstring_closing_on_last_line)
 
@@ -555,6 +556,7 @@ def sphinx_returns_closing_on_last_line() -> str:  # pragma: no cover
 
 
 def test_docstring_sphinx_auto_returns_closing_on_last_line():
+    """Not a VCR test: the claim is the tool description built locally, before any provider request."""
     assert Tool(sphinx_returns_closing_on_last_line).description == snapshot("""\
 <summary>Sphinx style docstring.</summary>
 <returns>
@@ -606,6 +608,7 @@ def docstring_with_field_on_first_line(q: str) -> str:  # pragma: no cover
     ],
 )
 def test_docstring_auto_field_line_keeps_other_styles(tool: Callable[..., str], style: DocstringFormat):
+    """Not a VCR test: the claim is which local parser runs, which no provider response can show."""
     assert Tool(tool).tool_def == Tool(tool, docstring_format=style).tool_def
     assert Tool(tool).tool_def != Tool(tool, docstring_format='sphinx').tool_def
 
