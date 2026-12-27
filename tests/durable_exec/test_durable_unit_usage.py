@@ -143,7 +143,7 @@ async def test_replay_counts_a_call_made_through_the_tool_manager():
     'operation, requests, input_tokens', [('delegate', 5, 401), ('hand', 4, 22)], ids=['delegate', 'hand']
 )
 async def test_results_recorded_without_usage_replay_as_they_did(operation: str, requests: int, input_tokens: int):
-    """`JournalDurability` records results as they were before units recorded their usage."""
+    """A `JournalDurability` result carries no `usage_unit`, so it replays from `usage_delta` alone."""
     _, replay = await _twice({'operation': operation}, engines=(JournalDurability, UsageJournalDurability))
 
     assert (replay.requests, replay.input_tokens) == (requests, input_tokens)
