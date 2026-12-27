@@ -98,16 +98,19 @@ def _is_pass_through_image(data: bytes) -> bool:
     )
 
 
-def verified_image_media_type(data: bytes, label: str, *, url: str, server_type: str | None) -> str:
+def verified_image_media_type(data: bytes, label: str, *, identifier: str, server_type: str | None) -> str:
     """The media type to send the downloaded `data` of an `ImageUrl` as, instead of `label`.
 
-    Raises a `UserError` if `label` names a type we recognize and the bytes are not an image.
+    Raises a `UserError` if `label` names a type we recognize and the bytes are not an image. It names the file by
+    `identifier`.
     """
     if media_type := image_media_type_from_bytes(data):
         return media_type
     if label.lower() in _SNIFFABLE_LABELS and not _is_pass_through_image(data):
         given = f'media type {server_type!r}' if server_type else 'no media type'
-        raise UserError(f'`ImageUrl` {url!r} returned content that is not an image; the server gave {given}.')
+        raise UserError(
+            f'`ImageUrl` with identifier {identifier!r} returned content that is not an image; the server gave {given}.'
+        )
     return label
 
 

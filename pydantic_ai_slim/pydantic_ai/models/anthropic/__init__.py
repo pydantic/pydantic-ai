@@ -4485,7 +4485,7 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
                 media_type = verified_image_media_type(
                     data,
                     image_media_type_from_bytes(data) or item.media_type,
-                    url=item.url,
+                    identifier=item.identifier,
                     server_type=downloaded['data_type'],
                 )
                 if media_type not in _CLAUDE_IMAGE_MEDIA_TYPES:

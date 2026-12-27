@@ -5314,7 +5314,7 @@ async def _download_with_media_type(item: FileUrl) -> tuple[bytes, str, str | No
     media_type = verified_image_media_type(
         response.content,
         declared or image_media_type_from_bytes(response.content) or item.media_type,
-        url=item.url,
+        identifier=item.identifier,
         server_type=content_type or None,
     )
     return response.content, media_type, declared

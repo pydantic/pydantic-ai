@@ -2406,7 +2406,7 @@ class BedrockConverseModel(Model[BaseClient]):
                 media_type = verified_image_media_type(
                     data,
                     image_media_type_from_bytes(data) or file.media_type,
-                    url=file.url,
+                    identifier=file.identifier,
                     server_type=downloaded['data_type'],
                 )
 

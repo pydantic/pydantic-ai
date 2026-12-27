@@ -7,6 +7,7 @@ import anyio
 import httpx2
 import pytest
 from inline_snapshot import snapshot
+from pytest_mock import MockerFixture
 
 import pydantic_ai.models
 from pydantic_ai import Agent, AudioUrl, DocumentUrl, ImageUrl, ModelResponse, TextPart, VideoUrl
@@ -44,6 +45,10 @@ with try_import() as openai_imports_successful:
 with try_import() as anthropic_imports_successful:
     from pydantic_ai.models.anthropic import AnthropicModel
     from pydantic_ai.providers.anthropic import AnthropicProvider
+
+with try_import() as bedrock_imports_successful:
+    from pydantic_ai.models.bedrock import BedrockConverseModel
+    from pydantic_ai.providers.bedrock import BedrockProvider
 
 with try_import() as adapters_available:
     from pydantic_ai.images import cloudflare as cloudflare_images
@@ -657,10 +662,24 @@ async def test_download_item_refuses_a_non_image_labelled_as_one(
     """Mocked because no recording can pair each of these bytes with each server header."""
     _serve(monkeypatch, content, content_type)
 
-    with pytest.raises(
-        UserError, match=re.escape("`ImageUrl` 'https://93.184.215.14/a.png' returned content that is not")
-    ):
-        await download_item(ImageUrl(url='https://93.184.215.14/a.png'), data_format='bytes')
+    item = ImageUrl(url='https://93.184.215.14/a.png')
+
+    with pytest.raises(UserError, match=f"`ImageUrl` with identifier '{item.identifier}' returned content that is not"):
+        await download_item(item, data_format='bytes')
+
+
+async def test_the_refusal_names_the_image_by_its_identifier(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Mocked because the URL is made up."""
+    _serve(monkeypatch, b'hello', 'image/png')
+    item = ImageUrl(url='https://93.184.215.14/a.png?size=2')
+
+    with pytest.raises(UserError) as exc_info:
+        await download_item(item, data_format='bytes')
+
+    assert str(exc_info.value) == (
+        f"`ImageUrl` with identifier '{item.identifier}' returned content that is not an image; "
+        "the server gave media type 'image/png'."
+    )
 
 
 @pytest.mark.parametrize(
@@ -810,3 +829,84 @@ async def test_a_wrong_label_is_corrected_only_to_a_type_the_provider_accepts(
 
     assert label in sent
     assert sent.count('image/') == sent.count(label)
+
+
+@pytest.mark.skipif(not bedrock_imports_successful(), reason='bedrock not installed')
+@pytest.mark.parametrize(
+    ('item', 'content', 'content_type', 'image_format'),
+    [
+        pytest.param(
+            ImageUrl('https://93.184.215.14/a.png'), b'\xff\xd8\xff\xe0', 'image/png', 'jpeg', id='bytes-decide'
+        ),
+        pytest.param(ImageUrl('https://93.184.215.14/render'), b'GIF89a', 'text/html', 'gif', id='no-extension'),
+        pytest.param(
+            ImageUrl('https://93.184.215.14/a.png'), b'\x00\x00\x01\x00', 'text/html', 'png', id='pass-through'
+        ),
+        pytest.param(
+            ImageUrl('https://93.184.215.14/a.png'),
+            b'BM' + bytes(12) + (40).to_bytes(4, 'little'),
+            'image/png',
+            'png',
+            id='type-outside-bedrock-formats',
+        ),
+        pytest.param(
+            ImageUrl('https://93.184.215.14/a.png', media_type='image/gif'),
+            b'\xff\xd8\xff\xe0',
+            'image/jpeg',
+            'gif',
+            id='explicit-media-type',
+        ),
+    ],
+)
+async def test_bedrock_image_url_format_from_bytes(
+    allow_model_requests: None,
+    item: ImageUrl,
+    content: bytes,
+    content_type: str,
+    image_format: str,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: MockerFixture,
+):
+    """Mocked, since the request has to carry bytes a recording can't pair with a server header and URL."""
+    mock_downloads(
+        monkeypatch,
+        lambda request: httpx2.Response(200, content=content, headers={'content-type': content_type}, request=request),
+    )
+    provider = BedrockProvider(region_name='us-east-1', aws_access_key_id='test', aws_secret_access_key='test')
+    model = BedrockConverseModel('us.amazon.nova-lite-v1:0', provider=provider)
+    converse = mocker.patch.object(model.client, 'converse')
+    converse.return_value = {
+        'output': {'message': {'role': 'assistant', 'content': [{'text': 'ok'}]}},
+        'usage': {'inputTokens': 1, 'outputTokens': 1, 'totalTokens': 2},
+        'stopReason': 'end_turn',
+    }
+
+    await Agent(model).run([item])
+
+    assert converse.call_args.kwargs['messages'][0]['content'] == [
+        {'image': {'format': image_format, 'source': {'bytes': content}}}
+    ]
+
+
+@pytest.mark.skipif(not bedrock_imports_successful(), reason='bedrock not installed')
+async def test_bedrock_image_url_non_image_sent_as_image(
+    allow_model_requests: None, monkeypatch: pytest.MonkeyPatch, mocker: MockerFixture
+):
+    """Bedrock is sent the format the URL implies, so that label is checked even when the server gave another type.
+
+    Mocked, since no recording can pair these bytes with this server header, and the error is raised before any request.
+    """
+    mock_downloads(
+        monkeypatch,
+        lambda request: httpx2.Response(
+            200, content=b'<html></html>', headers={'content-type': 'text/html'}, request=request
+        ),
+    )
+    provider = BedrockProvider(region_name='us-east-1', aws_access_key_id='test', aws_secret_access_key='test')
+    model = BedrockConverseModel('us.amazon.nova-lite-v1:0', provider=provider)
+    converse = mocker.patch.object(model.client, 'converse')
+
+    with pytest.raises(UserError, match="not an image; the server gave media type 'text/html'"):
+        await Agent(model).run([ImageUrl(url='https://93.184.215.14/a.png')])
+
+    converse.assert_not_called()
