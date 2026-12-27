@@ -1765,6 +1765,32 @@ def test_evaluate_sync_wrapped_partial_task_name():
     assert report.name == 'add'
 
 
+@pytest.mark.parametrize('wrapper', ['partial', 'nested partial', 'wraps'])
+def test_evaluate_sync_wrapped_callable_instance_task_name(wrapper: str):
+    class Task:
+        def __call__(self, value: int) -> int:
+            return value + 2
+
+    @wraps(Task())
+    def decorated(value: int) -> int:
+        return value + 2
+
+    tasks: dict[str, Callable[[int], int]] = {
+        'partial': partial(Task()),
+        'nested partial': partial(partial(Task())),
+        'wraps': decorated,
+    }
+    dataset = Dataset(name='example', cases=[Case(name='case', inputs=3)])
+    report = dataset.evaluate_sync(tasks[wrapper], progress=False)
+    assert report.cases[0].output == 5
+    assert report.name == 'test_evaluate_sync_wrapped_callable_instance_task_name.<locals>.Task.__call__'
+
+    # A given `task_name` still leaves the task to be named for the spans.
+    report = dataset.evaluate_sync(tasks[wrapper], task_name='given', progress=False)
+    assert report.name == 'given'
+    assert report.cases[0].output == 5
+
+
 async def test_dataset_evaluate_with_no_expected_output(example_dataset: Dataset[TaskInput, TaskOutput, TaskMetadata]):
     """Test evaluating a dataset with no expected output."""
     case = Case(
@@ -2123,6 +2149,19 @@ async def test_unnamed_cases():
     result = await dataset.evaluate(task)
     assert [case.name for case in dataset.cases] == [None, 'My Case', None]
     assert [case.name for case in result.cases] == ['Case 1', 'My Case', 'Case 3']
+
+
+def test_add_case_unnamed():
+    """`add_case` makes no model request, so there is nothing to record."""
+    dataset = Dataset[TaskInput, TaskOutput, TaskMetadata](
+        name='unnamed_cases',
+        cases=[Case(inputs=TaskInput(query='What is 1+1?'))],
+    )
+
+    dataset.add_case(inputs=TaskInput(query='What is 2+2?'))
+    dataset.add_case(inputs=TaskInput(query='What is 1+2?'))
+
+    assert [case.name for case in dataset.cases] == [None, None, None]
 
 
 async def test_duplicate_case_names():

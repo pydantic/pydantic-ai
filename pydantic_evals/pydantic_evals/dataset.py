@@ -36,7 +36,7 @@ from pydantic_evals._utils import run_until_complete
 
 from . import _task_run
 from ._ci_provenance import ci_provenance_attributes
-from ._utils import get_function_serialization_name, get_unwrapped_function_name, logfire_span, task_group_gather
+from ._utils import get_function_serialization_name, get_unwrapped_task_name, logfire_span, task_group_gather
 from .evaluators import EvaluationResult, Evaluator
 from .evaluators._base import BaseEvaluator
 from .evaluators._run_evaluator import as_evaluator, run_evaluator
@@ -330,7 +330,7 @@ class Dataset(BaseModel, Generic[InputsT, OutputT, MetadataT], extra='forbid', a
         """
         _check_evaluate_arguments(repeat, max_concurrency, task_timeout)
 
-        task_name = task_name or get_unwrapped_function_name(task)
+        task_name = task_name or get_unwrapped_task_name(task)
         name = name or task_name
 
         tasks_to_run = self._build_tasks_to_run(repeat)
@@ -506,7 +506,7 @@ class Dataset(BaseModel, Generic[InputsT, OutputT, MetadataT], extra='forbid', a
             evaluators: Evaluators specific to this case, in addition to dataset-level evaluators. Plain functions
                 are wrapped in a [`FunctionEvaluator`][pydantic_evals.evaluators.FunctionEvaluator].
         """
-        if name in {case.name for case in self.cases}:
+        if name is not None and name in {case.name for case in self.cases}:
             raise ValueError(f'Duplicate case name: {name!r}')
 
         case = Case[InputsT, OutputT, MetadataT](
@@ -1041,7 +1041,7 @@ async def _run_task(
         token = _task_run.CURRENT_TASK_RUN.set(task_run_)
         try:
             with (
-                logfire_span('execute {task}', task=get_unwrapped_function_name(task)) as task_span,
+                logfire_span('execute {task}', task=get_unwrapped_task_name(task)) as task_span,
                 context_subtree() as span_tree_,
             ):
                 t0 = time.perf_counter()
@@ -1208,7 +1208,7 @@ async def _run_task_and_evaluators(
     span_id: str | None = None
     with logfire_span(
         'case: {case_name}',
-        task_name=get_unwrapped_function_name(task),
+        task_name=get_unwrapped_task_name(task),
         case_name=report_case_name,
         inputs=case.inputs,
         metadata=case.metadata,
