@@ -838,6 +838,10 @@ async def test_run_stream_deferred_tool_results_answer_the_waiting_call_that_sha
         assert await resumed.get_output() == 'All done.'
 
     assert runs == ['get_data', 'create_file']
+    assert [
+        (part.tool_name, part.content)
+        for part in iter_message_parts(resumed.all_messages(), ModelRequest, ToolReturnPart)
+    ] == [('get_data', 'data'), ('create_file', 'created')]
 
 
 async def test_empty_deferred_tool_results_do_not_drop_a_call_that_shares_an_id_with_a_failed_output_call():

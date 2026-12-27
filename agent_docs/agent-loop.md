@@ -62,7 +62,7 @@ Each rule names its source. A PR that changes one of these changes documented be
 ### Deferred tools and pauses
 
 - A deferred call needn't pause the run. Deferred tool handlers get a chance to answer first. An in-run wait emits wait events and can continue without waiting for work marked `'drain'`. (#15582, #15578, #17854)
-- If the calls remain unresolved, a run pauses with `DeferredToolRequests` for external, unapproved, `CallDeferred` and `ApprovalRequired` calls, collected and resolved as one batch at the end of the step. Resuming needs a result (or `'skip'`) for every eligible call; duplicate tool call ids fail closed. (`_ToolCallProcessor._resumed_results_to_run`)
+- If the calls remain unresolved, a run pauses with `DeferredToolRequests` for external, unapproved, `CallDeferred` and `ApprovalRequired` calls, collected and resolved as one batch at the end of the step. Resuming needs a result (or `'skip'`) for every eligible call; duplicate tool call ids fail closed. (`_ToolCallProcessor._resumed_results_to_run`) One ID shared by a finished call and a waiting call of another tool is not ambiguous: the finished call is matched by tool name and ID, so the supplied result goes to the waiting call. (`UserPromptNode._handle_deferred_tool_results`, #18822)
 - Resuming a pause with no prompt and no `deferred_tool_results` pauses again without a model request, including a mixed pause where other tools ran. (#13051)
 - Content enqueued at a `DeferredToolRequests` or `PendingModelResponse` pause keeps the pause. (#13054, #11752)
 
@@ -98,7 +98,7 @@ Past bugs cluster in these classes. A PR in the area should say which ones it co
 - `ModelFallback` attempts: `tests/test_capability_model_fallback.py::test_instructions_and_settings_resolve_for_the_model_fallen_back_to`.
 - `run_stream()` parity: `tests/test_streaming.py::test_run_stream_usage_includes_tools_run_after_final_result`, `::test_run_stream_keeps_calls_deferred_while_running_next_to_approval_tool`, `tests/test_capabilities.py::TestHooksCapability::test_on_run_error_recovery_run_stream`.
 - Stream settlement: `tests/test_streaming.py::test_get_output_after_cancel_is_refused`, `tests/test_run_result_serialization.py`.
-- Deferred pauses: `tests/test_transcript_repair.py::test_resuming_a_mixed_deferred_pause_pauses_again`, `tests/test_capability_pending_messages.py::test_enqueue_at_deferred_tool_pause_keeps_the_pause`.
+- Deferred pauses: `tests/test_transcript_repair.py::test_resuming_a_mixed_deferred_pause_pauses_again`, `::test_deferred_tool_results_answer_the_waiting_call_that_shares_an_id_with_a_finished_call`, `::test_run_stream_deferred_tool_results_answer_the_waiting_call_that_shares_an_id`, `tests/test_capability_pending_messages.py::test_enqueue_at_deferred_tool_pause_keeps_the_pause`.
 - Cancellation: `tests/test_run_cancellation.py` (including `::test_sibling_exception_keeps_completed_tool_result` and `::test_run_capabilities_cannot_recover_cancellation`), `tests/test_run_timeout.py`, `tests/test_agent.py::test_run_cancelled_at_any_point_leaves_no_task_behind`.
 - `deps` lifetime: `tests/test_run_reference_cycles.py`.
 - History shape the loop produces: `tests/test_history_invariants.py`, `tests/test_history_properties.py`.
