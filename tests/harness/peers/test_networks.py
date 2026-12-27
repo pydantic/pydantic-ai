@@ -927,6 +927,54 @@ class TestPeerNetworkConformance:
         assert await net.list_pending('bob') == []
 
 
+async def test_sqlite_refuses_parent_directory_owned_by_another_user(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    parent = tmp_path / 'theirs'
+    parent.mkdir(mode=0o755)
+    euid = os.geteuid()
+    monkeypatch.setattr(os, 'geteuid', lambda: euid + 1)
+    with pytest.raises(UserError, match='directory not owned by current user or root'):
+        await SqlitePeerNetwork(parent / 'peers.sqlite').register('alice')
+    assert not (parent / 'peers.sqlite').exists()
+
+
+@pytest.mark.parametrize('initialized', [False, True])
+async def test_sqlite_refuses_database_replaced_while_opening(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, initialized: bool
+) -> None:
+    db_path = tmp_path / 'priv' / 'peers.sqlite'
+    net = SqlitePeerNetwork(db_path)
+    if initialized:
+        await net.register('alice')
+    other = tmp_path / 'other.sqlite'
+    other.touch(mode=0o600)
+    real_connect = sqlite3.connect
+    opened: list[sqlite3.Connection] = []
+
+    def swap_then_connect(database: str, *, timeout: float, isolation_level: None) -> sqlite3.Connection:
+        other.replace(db_path)
+        opened.append(real_connect(database, timeout=timeout, isolation_level=isolation_level, check_same_thread=False))
+        return opened[-1]
+
+    monkeypatch.setattr(sqlite3, 'connect', swap_then_connect)
+    with pytest.raises(UserError, match='replaced while it was being opened'):
+        await net.register('bob')
+    assert db_path.stat().st_size == 0
+    with pytest.raises(sqlite3.ProgrammingError, match='closed database'):
+        opened[0].execute('SELECT 1')
+
+
+async def test_sqlite_refuses_database_that_is_not_a_regular_file(tmp_path: Path) -> None:
+    db_path = tmp_path / 'priv' / 'peers.sqlite'
+    net = SqlitePeerNetwork(db_path)
+    await net.register('alice')
+    db_path.unlink()
+    db_path.mkdir(mode=0o700)
+    with pytest.raises(UserError, match='not a regular file'):
+        await net.list_pending('alice')
+
+
 async def test_sqlite_permissions_symlinks_scrubbing_and_validation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1011,8 +1059,18 @@ async def test_sqlite_permissions_symlinks_scrubbing_and_validation(
     monkeypatch.setattr(os, 'geteuid', lambda: orig_geteuid() + 1)
     with pytest.raises(UserError, match='not owned by current user'):
         await net.list_pending('alice')
-    with pytest.raises(UserError, match='not owned by current user'):
+    # A root-owned parent directory passes, so the database file's own owner check is what refuses here.
+    real_path_lstat = Path.lstat
+
+    def root_owned_parent(path: Path) -> os.stat_result:
+        result = real_path_lstat(path)
+        owner = 0 if path == db_path.parent else result.st_uid
+        return os.stat_result((*result[:4], owner, *result[5:10]))
+
+    monkeypatch.setattr(Path, 'lstat', root_owned_parent)
+    with pytest.raises(UserError, match='database not owned by current user'):
         await SqlitePeerNetwork(tmp_path / 'priv' / 'foreign.sqlite').register('bob')
+    monkeypatch.setattr(Path, 'lstat', real_path_lstat)
     monkeypatch.setattr(os, 'geteuid', orig_geteuid)
 
     # Reopening also refuses if the database path was replaced with a symlink after init

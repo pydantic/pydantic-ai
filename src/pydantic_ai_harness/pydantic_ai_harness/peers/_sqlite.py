@@ -108,11 +108,14 @@ def _check_parent_dir(parent: Path) -> None:
     if not parent.exists():
         parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         os.chmod(parent, 0o700)
-        return
     geteuid = getattr(os, 'geteuid', None)
     if geteuid is None:  # pragma: no cover
         return
     st = parent.lstat()
+    # A directory's owner can rename or replace the files in it. Root can do that in any directory, so a root-owned
+    # one is accepted, as OpenSSH's `StrictModes` does.
+    if st.st_uid not in (geteuid(), 0):
+        raise UserError(f'Refusing directory not owned by current user or root for SqlitePeerNetwork: {parent}')
     # A sticky bit doesn't make a shared directory private: other users can still create files in it.
     if stat.S_IMODE(st.st_mode) & 0o022:
         raise UserError(f'Refusing group- or world-writable directory for SqlitePeerNetwork: {parent}')
@@ -142,18 +145,21 @@ def _ensure_private_file(path: Path) -> None:
         os.close(fd)
 
 
-def _verify_private_file(path: Path) -> None:
-    """Re-verify a symlink path or parent, ownership, and no group or other access before reopening the database."""
+def _verify_private_file(path: Path) -> os.stat_result:
+    """Refuse a symlink path or parent, a non-regular file, a file another user owns, and group or other access."""
     if path.is_symlink() or path.parent.is_symlink():
         raise UserError(f'Refusing symlink path for SqlitePeerNetwork: {path}')
+    st = path.lstat()
+    if not stat.S_ISREG(st.st_mode):
+        raise UserError(f'Refusing SqlitePeerNetwork database that is not a regular file: {path}')
     geteuid = getattr(os, 'geteuid', None)
     if geteuid is None:  # pragma: no cover
-        return
-    st = path.lstat()
+        return st
     if st.st_uid != geteuid():
         raise UserError(f'Refusing SqlitePeerNetwork database not owned by current user: {path}')
     if stat.S_IMODE(st.st_mode) & 0o077:
         raise UserError(f'Refusing SqlitePeerNetwork database accessible to other users: {path}')
+    return st
 
 
 def _chmod_sidecars(path: Path) -> None:
@@ -170,7 +176,15 @@ def _chmod_sidecars(path: Path) -> None:
 
 
 def _connect(path: Path, *, init_wal: bool = False) -> sqlite3.Connection:
+    checked = _verify_private_file(path)
     conn = sqlite3.connect(str(path), timeout=30.0, isolation_level=None)
+    # SQLite opens the path itself and follows symlinks, so check it again before running any statement.
+    try:
+        if not os.path.samestat(checked, _verify_private_file(path)):
+            raise UserError(f'SqlitePeerNetwork database was replaced while it was being opened: {path}')
+    except BaseException:
+        conn.close()
+        raise
     conn.row_factory = sqlite3.Row
     conn.execute('PRAGMA busy_timeout=5000')
     if init_wal:
@@ -237,8 +251,9 @@ class SqlitePeerNetwork:
     """Multi-process local `PeerNetwork` backed by a SQLite WAL database.
 
     Safe for concurrent processes on one machine (such as separate Pax CLI sessions). Creates a
-    `0700` parent directory and `0600` database file (refusing a symlink path or parent directory and writable shared
-    directories), uses atomic `BEGIN IMMEDIATE` transactions, keyed take batches for crash
+    `0700` parent directory and `0600` database file (refusing a symlink path or parent directory, writable shared
+    directories, a directory owned by a user other than the current one or root, and a file another user owns, and
+    checking after each open that the path still names the same file), uses atomic `BEGIN IMMEDIATE` transactions, keyed take batches for crash
     recovery, monotonic epoch fencing on `acknowledge` and `release`, automatic `claim_ttl_seconds`
     claim reaping for crashed workers, and scrubs acknowledged message bodies while keeping a
     bounded dedup window (`max_pending * 4` recent IDs per recipient). Once an unregistered address
@@ -302,7 +317,6 @@ class SqlitePeerNetwork:
     @contextmanager
     def _open_conn(self) -> Generator[sqlite3.Connection]:
         self._ensure_initialized()
-        _verify_private_file(self._path)
         conn = _connect(self._path, init_wal=False)
         try:
             yield conn
