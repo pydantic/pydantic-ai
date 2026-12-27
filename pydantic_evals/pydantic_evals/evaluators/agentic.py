@@ -396,6 +396,8 @@ ArgumentMatchMode = Literal['exact', 'subset']
 
 - `'exact'`: actual must deep-equal expected.
 - `'subset'`: every key/value in expected must be present (and equal) in actual.
+
+In both modes, a boolean never matches a number, at any depth in dicts and lists.
 """
 
 ArgumentOccurrence = Literal['first', 'last']
