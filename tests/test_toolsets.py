@@ -65,6 +65,8 @@ if TYPE_CHECKING or has_mcp:  # pragma: lax no cover
     # Imported at collection, outside the event loop: first imported inside an async test, BlockBuster blocks the
     # `importlib.metadata` scans this import runs, and `importlib.metadata` caches the empty result for the process.
     from fastmcp.client.transports import FastMCPTransport
+    from fastmcp.server import FastMCP
+    from mcp import types as mcp_types
 
     from pydantic_ai.mcp import MCPToolset
 
@@ -755,6 +757,13 @@ async def test_comprehensive_toolset_composition():
             ),
         ]
     )
+
+
+def server_with_tool(tool_name: str) -> FastMCP:
+    """An in-process MCP server with one tool, `tool_name`."""
+    mcp_server = FastMCP()
+    mcp_server.tool(name=tool_name)(lambda: tool_name)
+    return mcp_server
 
 
 def in_process_mcp_toolset(transport: FastMCPTransport | None = None) -> MCPToolset:
@@ -3378,24 +3387,13 @@ def test_apply_walks_combined_and_wrapper_toolsets():
     assert inner2 in visited
 
 
+@pytest.mark.skipif(not has_mcp, reason='mcp is not installed')
 async def test_combined_toolset_get_tool_for_tool_def_skips_only_prefixed_mcp_servers_without_the_name():
     """A child is skipped when its prefix rules the name out and listing it would run no user function.
 
     Not a VCR test: it counts in-process MCP listings, which no provider recording shows.
     """
-    pytest.importorskip('mcp')
-    pytest.importorskip('fastmcp')
-    from fastmcp.server import FastMCP
-    from mcp import types as mcp_types
-
-    from pydantic_ai.mcp import MCPToolset
-
     listed: list[str] = []
-
-    def server(tool_name: str) -> FastMCP:
-        mcp_server = FastMCP()
-        mcp_server.tool(name=tool_name)(lambda: tool_name)
-        return mcp_server
 
     class Subclassed(MCPToolset[None]):
         pass
@@ -3421,26 +3419,34 @@ async def test_combined_toolset_get_tool_for_tool_def_skips_only_prefixed_mcp_se
     ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
     combined = CombinedToolset(
         [
-            PrefixedToolset(recording(MCPToolset(server('echo')), 'owner'), 'a'),
-            PrefixedToolset(recording(MCPToolset(server('echo')), 'plain'), 'b'),
-            PrefixedToolset(
-                WrapperToolset(RenamedToolset(recording(MCPToolset(server('echo')), 'renamed'), {'say': 'echo'})), 'c'
-            ),
-            PrefixedToolset(recording(Subclassed(server('echo')), 'subclass'), 'd'),
-            PrefixedToolset(recording(MCPToolset(server('echo')), 'filtered').filtered(lambda ctx, td: True), 'e'),
+            PrefixedToolset(recording(MCPToolset(server_with_tool('echo')), 'owner'), 'a'),
+            PrefixedToolset(recording(MCPToolset(server_with_tool('echo')), 'plain'), 'b'),
             PrefixedToolset(
                 WrapperToolset(
-                    recording(MCPToolset(server('echo')), 'wrapped-filtered').filtered(lambda ctx, td: True)
+                    RenamedToolset(recording(MCPToolset(server_with_tool('echo')), 'renamed'), {'say': 'echo'})
+                ),
+                'c',
+            ),
+            PrefixedToolset(recording(Subclassed(server_with_tool('echo')), 'subclass'), 'd'),
+            PrefixedToolset(
+                recording(MCPToolset(server_with_tool('echo')), 'filtered').filtered(lambda ctx, td: True), 'e'
+            ),
+            PrefixedToolset(
+                WrapperToolset(
+                    recording(MCPToolset(server_with_tool('echo')), 'wrapped-filtered').filtered(lambda ctx, td: True)
                 ),
                 'f',
             ),
             PrefixedToolset(
                 RenamedToolset(
-                    recording(MCPToolset(server('echo')), 'renamed-filtered').filtered(lambda ctx, td: True), {}
+                    recording(MCPToolset(server_with_tool('echo')), 'renamed-filtered').filtered(lambda ctx, td: True),
+                    {},
                 ),
                 'g',
             ),
-            PrefixedToolset(SubclassedRename(recording(MCPToolset(server('echo')), 'renamed-subclass'), {}), 'h'),
+            PrefixedToolset(
+                SubclassedRename(recording(MCPToolset(server_with_tool('echo')), 'renamed-subclass'), {}), 'h'
+            ),
             PrefixedToolset(RecordingFunctions(), 'i'),
         ]
     )
@@ -3473,21 +3479,12 @@ async def test_combined_toolset_get_tool_for_tool_def_skips_only_prefixed_mcp_se
         ]
 
 
+@pytest.mark.skipif(not has_mcp, reason='mcp is not installed')
 async def test_combined_toolset_get_tool_for_tool_def_keeps_subclasses_in_charge():
     """A subclass that overrides `get_tools` may name its tools another way, or decide what there is to call.
 
     Not a VCR test: it pins how a single tool is rebuilt in-process, which no provider recording shows.
     """
-    pytest.importorskip('mcp')
-    pytest.importorskip('fastmcp')
-    from fastmcp.server import FastMCP
-
-    from pydantic_ai.mcp import MCPToolset
-
-    def server(tool_name: str) -> FastMCP:
-        mcp_server = FastMCP()
-        mcp_server.tool(name=tool_name)(lambda: tool_name)
-        return mcp_server
 
     class Unprefixing(PrefixedToolset[None]):
         async def get_tools(self, ctx: RunContext[None]) -> dict[str, ToolsetTool[None]]:
@@ -3499,8 +3496,8 @@ async def test_combined_toolset_get_tool_for_tool_def_keeps_subclasses_in_charge
 
     ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
     children = [
-        PrefixedToolset(MCPToolset(server('ping')), 'a'),
-        Unprefixing(MCPToolset(server('echo')), 'b'),
+        PrefixedToolset(MCPToolset(server_with_tool('ping')), 'a'),
+        Unprefixing(MCPToolset(server_with_tool('echo')), 'b'),
     ]
     tool = await CombinedToolset(children).get_tool_for_tool_def(ToolDefinition(name='echo'), ctx)
     assert tool.tool_def.name == 'echo'
