@@ -612,6 +612,28 @@ The [API key documentation](https://docs.oracle.com/en-us/iaas/Content/generativ
 !!! note "Allow API keys in an IAM policy"
     An API key works only once an IAM policy lets API keys use Generative AI. To authorize every key in a compartment, create the policy before the key. To limit the policy to one key, create the key first and use its OCID. See [Adding Key Permissions](https://docs.oracle.com/en-us/iaas/Content/generative-ai/add-api-permission.htm) for the policy statements.
 
+### PopNow {#popnow}
+
+[PopNow](https://popnow.ai) serves text models from multiple vendors through an [OpenAI-compatible API](https://popnow.ai/docs/chat) at `https://api.popnow.ai/v1`. Pass your [PopNow API key](https://popnow.ai/api/console/keys) (`POPNOW_API_KEY` in the PopNow documentation) as `api_key`:
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
+
+provider = OpenAICompatibleProvider(
+    'popnow',
+    base_url='https://api.popnow.ai/v1',
+    api_key='your-popnow-api-key',
+    profile=lambda model_name: OpenAICompatibleProvider.model_profile(model_name.removesuffix('/chat')),
+)
+model = OpenAIChatModel('anthropic/claude-haiku-5.5/chat', provider=provider)
+agent = Agent(model)
+...
+```
+
+PopNow names chat models `<vendor>/<model>/chat`, such as `anthropic/claude-haiku-5.5/chat`, `google/gemini-3.8-flash/chat`, or `openai/gpt-5.4-mini/chat`. Stripping the `/chat` suffix in `profile=` lets each model inherit its family profile cleanly, as [Gateways that serve several model families](#custom-openai-compatible-provider) explains. PopNow also implements the OpenAI Responses API at `/v1/responses`, which [`OpenAIResponsesModel`][pydantic_ai.models.openai.OpenAIResponsesModel] uses. `GET https://api.popnow.ai/v1/models` (with your API key) and the [PopNow chat models documentation](https://popnow.ai/docs/chat) list the current model IDs.
+
 ### Rapid-MLX {#rapid-mlx}
 
 [Rapid-MLX](https://rapidmlx.com) runs open models locally on Apple Silicon Macs and serves an [OpenAI-compatible Chat Completions API](https://rapidmlx.com/docs/openai-compatible-server) at `http://127.0.0.1:8000/v1`. Install it, start a model by its [alias](https://rapidmlx.com/models/), and pass the alias as the model name:
