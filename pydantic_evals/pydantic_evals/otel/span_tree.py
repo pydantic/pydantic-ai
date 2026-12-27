@@ -124,7 +124,10 @@ class SpanNode:
 
     @property
     def descendants(self) -> list[SpanNode]:
-        """Return all descendants of this node, depth-first, visiting siblings in start order."""
+        """Return all descendants of this node, depth-first, visiting each node's children in order.
+
+        Spans added with `add_spans` are in start order.
+        """
         return self.find_descendants(lambda _: True)
 
     @property
@@ -198,13 +201,19 @@ class SpanNode:
     def find_descendants(
         self, predicate: SpanQuery | SpanPredicate, stop_recursing_when: SpanQuery | SpanPredicate | None = None
     ) -> list[SpanNode]:
-        """Return all descendant nodes that satisfy the given predicate, depth-first, visiting siblings in start order."""
+        """Return all descendant nodes that satisfy the given predicate, depth-first, visiting each node's children in order.
+
+        Spans added with `add_spans` are in start order.
+        """
         return list(self._filter_descendants(predicate, stop_recursing_when))
 
     def first_descendant(
         self, predicate: SpanQuery | SpanPredicate, stop_recursing_when: SpanQuery | SpanPredicate | None = None
     ) -> SpanNode | None:
-        """Return the first descendant (depth-first, visiting siblings in start order) that satisfies the given predicate, or `None` if none match."""
+        """Return the first descendant that satisfies the given predicate, or `None` if none match.
+
+        The search is depth-first, visiting each node's children in order. Spans added with `add_spans` are in start order.
+        """
         return next(self._filter_descendants(predicate, stop_recursing_when), None)
 
     def any_descendant(
