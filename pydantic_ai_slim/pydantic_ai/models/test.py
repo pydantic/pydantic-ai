@@ -614,8 +614,8 @@ class _JsonSchemaTestData:
             return self._gen_any(self._merge_all_of(schema, all_of))
         elif ref := schema.get('$ref'):
             return self._ref_gen(ref)
-        elif any_of := schema.get('anyOf'):
-            return self._any_of_gen(any_of)
+        elif schema.get('anyOf'):
+            return self._any_of_gen(schema)
         elif schema.get('oneOf') and 'type' not in schema:
             # a `oneOf` beside a `type` narrows that type, so the `type` drives generation
             return self._one_of_gen(schema)
@@ -624,10 +624,9 @@ class _JsonSchemaTestData:
             case None:
                 # if there's no type or ref, we can't generate anything but a string, which still has to fit the length
                 # bounds, as `Any = Field(max_length=1)` produces
-                bounds: dict[str, Any] = {'maxLength': schema.get('maxLength')}
-                if isinstance(min_length := schema.get('minLength'), int) and min_length > 0:
-                    bounds['minLength'] = min_length
-                return self._str_gen(bounds)
+                # a `minLength` of 0 is left out, as it would generate an empty string
+                lengths = {'maxLength': schema.get('maxLength'), 'minLength': schema.get('minLength') or None}
+                return self._str_gen(lengths)
             case [_, *_] as types:
                 # a JSON Schema type list: the seed picks one member, as an `anyOf` does
                 return self._gen_any({**schema, 'type': types[self.seed % len(types)]})
@@ -673,8 +672,11 @@ class _JsonSchemaTestData:
         finally:
             self._active_refs.remove(ref)
 
-    def _any_of_gen(self, any_of: list[dict[str, Any] | bool]) -> Any:
+    def _any_of_gen(self, schema: dict[str, Any]) -> Any:
         """Generate the seeded `anyOf` member, trying other members if it is recursive."""
+        # pydantic puts the length bounds of a `str | int` field beside the `anyOf`, not in its string member
+        lengths = {key: schema[key] for key in ('minLength', 'maxLength') if key in schema}
+        any_of = [{**lengths, **m} if _utils.is_str_dict(m) else m for m in schema['anyOf']]
         selected = self.seed % len(any_of)
         for offset in range(len(any_of)):
             if offset > 0:
@@ -961,7 +963,7 @@ class _JsonSchemaTestData:
             if (min_length or 0) <= len(value) <= (len(value) if max_length is None else max_length):
                 return value
 
-        min_len = schema.get('minLength')
+        min_len = None if (bound := self._finite_bound(schema, 'minLength')) is None else math.ceil(bound)
         value = self._char() if min_len is None else self._char() * min_len
         max_len = self._finite_bound(schema, 'maxLength')
         if max_len is None or len(value) <= max_len or (min_len or 0) > max_len:

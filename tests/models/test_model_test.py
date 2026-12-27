@@ -19,7 +19,18 @@ from annotated_types import Ge, Gt, Le, Lt, MaxLen, MinLen
 from anyio import Event
 from jsonschema import FormatChecker
 from jsonschema.validators import validator_for
-from pydantic import AnyUrl, BaseModel, Discriminator, EmailStr, Field, SecretStr, Tag, TypeAdapter, ValidationError
+from pydantic import (
+    AnyUrl,
+    BaseModel,
+    Discriminator,
+    EmailStr,
+    Field,
+    SecretStr,
+    Tag,
+    TypeAdapter,
+    ValidationError,
+    create_model,
+)
 from typing_extensions import TypeForm
 
 from pydantic_ai import (
@@ -856,23 +867,29 @@ def test_string_length_bounds_keep_seeds_distinct(min_length: int | None, max_le
     code: dict[str, object] = {'type': 'string', 'maxLength': max_length}
     if min_length is not None:
         code['minLength'] = min_length
-    schema = {'type': 'object', 'required': ['code'], 'properties': {'code': code}}
+    schema: dict[str, object] = {'type': 'object', 'required': ['code'], 'properties': {'code': code}}
     codes: list[str] = [_JsonSchemaTestData(schema, seed=seed).generate()['code'] for seed in range(len(_chars) ** 2)]
     assert {len(value) for value in codes} == {length}
     assert len(set(codes[: len(_chars) ** length])) == len(_chars) ** length
 
 
 def test_string_length_bounds_that_contradict_each_other():
-    """No string satisfies `minLength` above `maxLength`, so `minLength` wins.
+    """No string satisfies `minLength` above `maxLength`, so `minLength` wins."""
+    calls: list[str] = []
 
-    A unit test, as `Field` cannot declare such a schema.
-    """
-    schema = {
+    def set_code(code: str) -> str:
+        calls.append(code)
+        return 'ok'
+
+    schema: dict[str, object] = {
         'type': 'object',
         'required': ['code'],
         'properties': {'code': {'type': 'string', 'minLength': 3, 'maxLength': 2}},
     }
-    assert _JsonSchemaTestData(schema, seed=94).generate() == snapshot({'code': 'aaaaaa'})
+    tool = Tool.from_schema(set_code, name='set_code', description=None, json_schema=schema)
+    Agent(TestModel(seed=94), tools=[tool]).run_sync('currency')
+
+    assert calls == snapshot(['aaaaaa'])
 
 
 @pytest.mark.parametrize(
@@ -881,18 +898,42 @@ def test_string_length_bounds_that_contradict_each_other():
         pytest.param(None, 1, len(_chars), 'a', id='max-length-high-seed'),
         pytest.param(None, 0, 0, '', id='max-length-zero'),
         pytest.param(3, None, 0, 'aaa', id='min-length'),
+        pytest.param(0, None, 0, 'a', id='min-length-zero'),
+        pytest.param(2.0, None, 0, 'aa', id='min-length-float'),
     ],
 )
 def test_untyped_argument_keeps_to_length_bounds(
-    min_length: int | None, max_length: int | None, seed: int, expected: str
+    min_length: float | None, max_length: int | None, seed: int, expected: str
 ):
     """A schema without a `type`, as an `Any` field produces, is filled with a string that fits."""
 
     class Currency(BaseModel):
-        code: Any = Field(min_length=min_length, max_length=max_length)
+        # `Field` types `min_length` as `int`, but passes a float on to the schema
+        code: Any = Field(min_length=min_length, max_length=max_length)  # pyright: ignore[reportArgumentType]
 
     result = Agent(TestModel(seed=seed), output_type=Currency).run_sync('currency')
     assert result.output.code == expected
+
+
+@pytest.mark.parametrize(
+    ('annotation', 'seed', 'expected'),
+    [
+        pytest.param(Annotated[str | int, Field(max_length=1)], len(_chars), snapshot('a'), id='union-max-length'),
+        pytest.param(Annotated[str | int, Field(min_length=3)], 0, snapshot('aaa'), id='union-min-length'),
+        pytest.param(Annotated[str, Field(max_length=0)], 0, snapshot(''), id='max-length-zero'),
+        pytest.param(
+            Annotated[str, Field(max_length=1, json_schema_extra={'format': 'email'})],
+            len(_chars),
+            snapshot('a'),
+            id='format-longer-than-max-length',
+        ),
+    ],
+)
+def test_string_length_bounds_reach_every_string(annotation: Any, seed: int, expected: str):
+    currency = create_model('Currency', code=(annotation, ...))
+
+    output = Agent(TestModel(seed=seed), output_type=currency).run_sync('currency').output
+    assert output.model_dump() == {'code': expected}
 
 
 def test_chars_wrap():
