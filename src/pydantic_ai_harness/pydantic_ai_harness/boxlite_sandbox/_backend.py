@@ -2,9 +2,9 @@
 
 SDK behavior verified 2026-10-20 against boxlite 0.10.7 on macOS (Apple silicon), see
 https://github.com/boxlite-ai/boxlite/tree/main/sdks/python. The points below are what 0.10.7 did, except where one
-names a later version. The versions the `boxlite` extra allows have not been run against a real box: in their
-source, at 0.12.0 and 0.15.0, only what `Box.exec` reports for a command it can't start was checked. Re-check
-these before changing acquisition, command, or error handling:
+names a later version. The `boxlite_live` tests passed on Linux against 0.12.0 and 0.15.0, the ends of the range the
+`boxlite` extra allows, on 2026-12-27; the points they don't cover have not been re-checked there. Re-check these
+before changing acquisition, command, or error handling:
 
 - A process opens one runtime per BoxLite home directory (`~/.boxlite`, or `BOXLITE_HOME`). A second
   process opening the same one fails with a Rust panic, which Python sees as a `BaseException`.
@@ -28,7 +28,9 @@ these before changing acquisition, command, or error handling:
   `InternalError`.
 - `Boxlite.create`, `Box.exec` and `Boxlite.remove` finish after their caller is cancelled: a box being
   created appears after a deletion of it found nothing, and a command being started runs. A cancelled
-  `start()` stops the boot, leaving the box created but not running.
+  `start()` stops the boot, leaving the box created but not running. From 0.14.0 on, `remove` refuses with
+  `InvalidStateError` while another operation on the box is in progress, which a cancelled `start()` still is for a
+  moment (verified against 0.14.0 and 0.15.0 on Linux).
 - Removing a box mid-command ends the command with `-15` rather than an error, and later calls on its
   handle raise `UpstreamUnavailableError`. `Box.stop()` invalidates every handle to the box: later calls
   on one raise `StoppedError`, and a new handle from `get` boots it again.
@@ -159,6 +161,9 @@ _SDK_TIMEOUT = 60.0
 BoxLite finishes those calls after their caller is cancelled, so a cancelled caller waits for them rather
 than leave them running with no owner. Past this, the backend gives up and logs that the call may still finish.
 """
+
+_REMOVE_RETRY_TIMEOUT = 5.0
+"""Seconds a deletion is retried while BoxLite refuses it because another operation on the box is in progress."""
 
 # The local backend's cap and E2B's preview: the output is held in memory until the command ends.
 _MAX_OUTPUT_BYTES = 10 * 1024 * 1024
@@ -328,8 +333,19 @@ async def delete(name: str) -> None:
 
 
 async def _remove(boxes: _Runtime, name: str) -> None:
+    async def remove() -> None:
+        deadline = anyio.current_time() + _REMOVE_RETRY_TIMEOUT
+        while True:
+            try:
+                return await boxes.remove(name, force=True)
+            except boxlite.InvalidStateError:
+                # Another operation on the box is in progress, such as a cancelled boot winding down.
+                if anyio.current_time() >= deadline:
+                    raise
+            await anyio.sleep(0.05)
+
     with suppress(boxlite.NotFoundError):
-        await _finish(boxes.remove(name, force=True), f'deleting box {name!r}')
+        await _finish(remove(), f'deleting box {name!r}')
 
 
 class _StaleHandleError(Exception):
