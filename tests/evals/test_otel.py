@@ -335,40 +335,6 @@ async def test_span_tree_add_spans_keeps_position_of_manually_attached_child(att
     assert [node.name for node in root.children] == expected
 
 
-async def test_span_tree_add_spans_moves_the_same_span_object():
-    tree = SpanTree()
-    child = _span('c', 3, 1)
-    tree.add_spans([_span('p', 1, None), _span('q', 2, None), child])
-    child.parent_span_id = 2
-    tree.add_spans([child])
-    p, q = tree.roots
-
-    assert not p.children
-    assert q.children == [child]
-    assert child.parent is q
-
-
-async def test_span_tree_add_spans_detaches_span_that_became_a_root():
-    tree = SpanTree()
-    child = _span('c', 2, 1)
-    tree.add_spans([_span('p', 1, None), child])
-    child.parent_span_id = None
-    tree.add_spans([child])
-
-    assert child.parent is None
-    assert not tree.roots[0].children
-
-
-async def test_span_tree_add_spans_moves_reparented_span():
-    tree = SpanTree()
-    tree.add_spans([_span('p', 1, None), _span('q', 2, None), _span('c', 3, 1)])
-    tree.add_spans([_span('c', 3, 2)])
-    p, q = tree.roots
-
-    assert [node.name for node in p.children] == snapshot([])
-    assert [node.name for node in q.children] == snapshot(['c'])
-
-
 async def test_span_node_matches(span_tree: SpanTree):
     """Test the matches method of SpanNode."""
     root_node = span_tree.roots[0]

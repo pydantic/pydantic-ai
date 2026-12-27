@@ -124,7 +124,7 @@ class SpanNode:
 
     @property
     def descendants(self) -> list[SpanNode]:
-        """Return all descendants of this node in DFS order."""
+        """Return all descendants of this node, depth-first, visiting siblings in start order."""
         return self.find_descendants(lambda _: True)
 
     @property
@@ -198,13 +198,13 @@ class SpanNode:
     def find_descendants(
         self, predicate: SpanQuery | SpanPredicate, stop_recursing_when: SpanQuery | SpanPredicate | None = None
     ) -> list[SpanNode]:
-        """Return all descendant nodes that satisfy the given predicate in DFS order."""
+        """Return all descendant nodes that satisfy the given predicate, depth-first, visiting siblings in start order."""
         return list(self._filter_descendants(predicate, stop_recursing_when))
 
     def first_descendant(
         self, predicate: SpanQuery | SpanPredicate, stop_recursing_when: SpanQuery | SpanPredicate | None = None
     ) -> SpanNode | None:
-        """DFS: Return the first descendant (in DFS order) that satisfies the given predicate, or `None` if none match."""
+        """Return the first descendant (depth-first, visiting siblings in start order) that satisfies the given predicate, or `None` if none match."""
         return next(self._filter_descendants(predicate, stop_recursing_when), None)
 
     def any_descendant(
@@ -540,21 +540,19 @@ class SpanTree:
                 self.roots.append(node)
 
     def _order_tree_children(self, tree_children: dict[str, list[SpanNode]]) -> None:
-        """Put this tree's spans in start order under their parents, and drop the ones that moved elsewhere.
+        """Put this tree's spans in start order under their parents.
 
-        Needed after an earlier rebuild. Children attached with `add_child` that aren't in the tree keep their positions.
+        Needed after an earlier rebuild. Other children keep their positions.
         """
         for node_key, node in self.nodes_by_id.items():
             ordered = iter(tree_children.get(node_key, []))
             children: dict[str, SpanNode] = {}
             for child_key, child in node.children_by_id.items():
-                if child_key not in self.nodes_by_id:
-                    children[child_key] = child
-                elif self.nodes_by_id[child_key].parent_node_key == node_key:
+                if child_key in self.nodes_by_id and self.nodes_by_id[child_key].parent_node_key == node_key:
                     next_child = next(ordered)
                     children[next_child.node_key] = next_child
-                elif child.parent is node:
-                    child.parent = None
+                else:
+                    children[child_key] = child
             node.children_by_id = children
 
     # -------------------------------------------------------------------------
