@@ -2031,7 +2031,7 @@ async def test_google_cloud_embedding_reported_usage(
 ):
     """Usage is measured when Google Cloud's response carries a token count, under either provider name.
 
-    Mocked at the wire: no recording omits the count or reports zero.
+    Mocked at the wire: no Google Cloud recording omits the count, and no recording reports zero.
     """
     usage_metadata: dict[str, object] = {'trafficType': 'ON_DEMAND'}
     if token_count is not None:
