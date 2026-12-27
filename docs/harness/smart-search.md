@@ -65,7 +65,7 @@ print(result.output)
 ```
 
 The workspace must be able to run commands and have [ripgrep](https://github.com/BurntSushi/ripgrep) (`rg`)
-on its `PATH`, which lists the files to search. The `coder` extra installs `rg` for a local workspace [where PyPI has a wheel](coder.md#usage); a
+on its `PATH`, which lists the files to search. The `coder` extra installs `rg` for a local workspace; a
 sandbox image needs it installed. The tool is not offered on a workspace that cannot run commands, and a run
 without a workspace fails at its start.
 

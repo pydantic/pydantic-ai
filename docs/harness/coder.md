@@ -36,13 +36,13 @@ flowchart LR
 
 ## Usage
 
-Install the Coder extra. It includes `json-repair`, which `RepairToolArguments` needs, ripgrep (`rg`, where PyPI has a wheel), which backs the `list_files` and `grep` tools, and Pillow, which downscales large images `read_file` returns. Without the extra, importing `Coder` raises an `ImportError` naming it, and without Pillow, constructing `Coder` does, unless you pass `max_image_side=None`:
+Install the Coder extra. It includes `json-repair`, which `RepairToolArguments` needs, ripgrep (`rg`), which backs the `list_files` and `grep` tools, and Pillow, which downscales large images `read_file` returns. Without the extra, importing `Coder` raises an `ImportError` naming it, and without Pillow, constructing `Coder` does, unless you pass `max_image_side=None`:
 
 ```bash
 pip/uv-add "pydantic-ai-harness[coder]"
 ```
 
-The extra installs `ripgrep==14.1.0` where PyPI has a wheel for it: Linux, macOS and Windows, on the CPU architectures PyPI ships wheels for. The exception is musl Linux, such as Alpine, on `ppc64le` or `s390x`: PyPI has wheels for glibc only, a dependency marker cannot tell the two apart, and the install builds `ripgrep` from source. On other platforms, such as the BSDs, Android and Windows on ARM64, `Coder` uses the `rg` on `PATH`, or a slower POSIX command without one, which rejects some regex syntax that needs `rg`.
+The extra installs `ripgrep==14.1.0` except on Android and OpenBSD, where `rg` must be supplied separately on `PATH`.
 Add a provider extra such as `[coder,anthropic]` when needed.
 `Coder` works in the run's [workspace](https://pydantic.dev/docs/ai/core-concepts/workspace/). Here that is the current directory on your machine:
 
@@ -90,7 +90,7 @@ For a coding agent rather than this export, plain `uvx pydantic-ai-pax` builds i
 
 ### Search in a sandbox
 
-The Coder extra installs `rg`, where PyPI has a wheel, on the agent host, not in a sandbox image, so install `rg` and `git` in the image for fast search. Prefer the file tools (`grep`, `list_files`, `read_file`) to sending whole files through shell `cat`.
+The Coder extra installs `rg` on the agent host, not in a sandbox image, so install `rg` and `git` in the image for fast search. Prefer the file tools (`grep`, `list_files`, `read_file`) to sending whole files through shell `cat`.
 
 In a workspace without `rg`, `grep` and `list_files` fall back to `git`, `grep`, and `find` where the workspace can run commands, and to a bounded file walk on filesystem-only workspaces. The fallback applies `.gitignore` only when `git` is available, and doesn't support rg-specific regex features. Searches report when output was capped rather than presenting partial results as complete.
 

@@ -60,7 +60,7 @@ class SmartSearch(AbstractCapability[AgentDepsT]):
 
     Files are listed and read through `ctx.workspace`, so attach a workspace
     that can run commands and has `rg` on its `PATH` (the `coder` extra
-    installs it for a local workspace where PyPI has a wheel); the tool is not offered on one that
+    installs it for a local workspace); the tool is not offered on one that
     cannot run commands, and a run without a workspace fails at its start.
     """
 

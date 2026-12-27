@@ -165,7 +165,7 @@ class FileSystem(AbstractCapability[AgentDepsT]):
     The default is every tool that needs only the workspace's filesystem. Name
     `list_files` and `grep` to add the ripgrep-backed listing and search tools,
     which run the `rg` executable inside the workspace (the `coder` extra
-    installs it for a local workspace where PyPI has a wheel) and respect `.gitignore`.
+    installs it for a local workspace) and respect `.gitignore`.
     `read_only` further narrows the selection to `READ_ONLY_TOOL_NAMES`.
     """
 

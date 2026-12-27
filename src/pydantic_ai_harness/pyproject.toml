@@ -146,10 +146,8 @@ prompt-injection-defender-ml = [
 ]
 github = ["pydantic-ai-slim[mcp]=={{ major }}.{{ minor }}.{{ patch }}{% if distance %}.dev{{ distance }}+{{ commit }}{% endif %}"]
 slack = ["pydantic-ai-slim[mcp]=={{ major }}.{{ minor }}.{{ patch }}{% if distance %}.dev{{ distance }}+{{ commit }}{% endif %}"]
-# Without a wheel, ripgrep builds from its sdist with Rust, and a failed build aborts the install, so require it
-# only where 14.1.0 has a wheel. Elsewhere the search tools use an `rg` on `PATH`, or a POSIX command without one.
-# Markers cannot see libc, so musl Linux on ppc64le and s390x, which has no wheel, still gets the requirement.
-coder = ["json-repair>=0.58.0", "pillow>=12.3.0", "ripgrep==14.1.0 ; (sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64' or platform_machine == 'armv7l' or platform_machine == 'i686' or platform_machine == 'ppc64le' or platform_machine == 's390x')) or (sys_platform == 'darwin' and (platform_machine == 'x86_64' or platform_machine == 'arm64')) or (sys_platform == 'win32' and (platform_machine == 'AMD64' or platform_machine == 'x86'))"]
+# OpenBSD has no ripgrep wheel, and building the sdist there fails, which aborts the whole install.
+coder = ["json-repair>=0.58.0", "pillow>=12.3.0", "ripgrep==14.1.0 ; sys_platform != 'android' and platform_system != 'OpenBSD'"]
 convert-files = ["pillow>=12.3.0", "pillow-heif>=1.8.1"]
 repair-tool-arguments = ["json-repair>=0.58.0"]
 logfire-mcp = ["pydantic-ai-slim[mcp]=={{ major }}.{{ minor }}.{{ patch }}{% if distance %}.dev{{ distance }}+{{ commit }}{% endif %}"]

@@ -60,7 +60,7 @@ a key); TypeSafe's Jev is `'typesafe:jev-latest'`. Each judged snippet counts as
 128-snippet searches.
 
 The workspace must be able to run commands and have [ripgrep](https://github.com/BurntSushi/ripgrep) (`rg`) on its
-`PATH`; the `coder` extra installs it for a local workspace where PyPI has a wheel. The tool is not offered on a workspace that cannot run
+`PATH`; the `coder` extra installs it for a local workspace. The tool is not offered on a workspace that cannot run
 commands, and a run without a workspace fails at its start.
 
 A search sends the query, the shortlisted snippets and their paths to the judge model's provider, and only searches
