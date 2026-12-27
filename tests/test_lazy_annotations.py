@@ -103,7 +103,7 @@ def test_deferred_tool_token_handler():
 
 def test_callable_choice_value_requiring_arguments():
     def one(value: int) -> Decimal:
-        return value  # pyright: ignore[reportReturnType]
+        raise NotImplementedError
 
     with pytest.raises(UserError, match='requires some'):
         Choice(value=one)
@@ -125,7 +125,7 @@ def test_choice_value_whose_hint_raises_type_error_is_accepted():
         pass
 
     def pick(value: str | 'Later') -> object:  # pyright: ignore[reportGeneralTypeIssues]
-        return value
+        raise NotImplementedError
 
     Choice(value=pick)
 
