@@ -588,9 +588,6 @@ async def test_a_load_from_media_put_during_a_save_is_checked(tmp_path: Path) ->
             await store.load('edited')
         outcomes.append('checked')
 
-    async def copy() -> None:
-        await store.fork('edited', new_conversation_id='copy')
-
     async with anyio.create_task_group() as tasks:
 
         async def on_put() -> None:
@@ -602,7 +599,7 @@ async def test_a_load_from_media_put_during_a_save_is_checked(tmp_path: Path) ->
                 await load()
 
             tasks.start_soon(later)
-            await copy()
+            await store.fork('edited', new_conversation_id='copy')
 
         media.on_put = on_put
         with pytest.raises(ValueError, match='stored message digest mismatch'):
