@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from contextlib import suppress
 from contextvars import ContextVar
-from typing import Any
+from typing import Any, TypeVar
 
 from pydantic import TypeAdapter
 from pydantic_core import PydanticSerializationError, SchemaSerializer, to_json
@@ -19,11 +19,20 @@ from temporalio.exceptions import ApplicationError
 
 from pydantic_ai._event_registry import event_registry_version
 
-activity_result: ContextVar[object] = ContextVar('pydantic_ai_temporal_activity_result', default=None)
+_activity_result: ContextVar[object] = ContextVar('pydantic_ai_temporal_activity_result', default=None)
 """What the running activity's handler returned, which Temporal encodes after the handler is done.
 
 Each activity runs in its own task, so it sees only its own.
 """
+
+_ResultT = TypeVar('_ResultT')
+
+
+def record_activity_result(result: _ResultT) -> _ResultT:
+    """Return `result`, what an activity is about to return, noting it for `PydanticAIPayloadConverter`."""
+    _activity_result.set(result)
+    return result
+
 
 _UNKNOWN_TYPE_ERROR = 'Unable to serialize unknown type: '
 
@@ -111,7 +120,7 @@ class PydanticAIPayloadConverter(PydanticPayloadConverter):
         except PydanticSerializationError as error:
             # Only the activity's own result: code in an activity that encodes a value of its own, like an
             # interceptor, gets the error it expects.
-            result = activity_result.get()
+            result = _activity_result.get()
             if not any(value is result for value in values):
                 raise
             # Every other serialization failure is retried, as a later attempt can succeed: a serializer or

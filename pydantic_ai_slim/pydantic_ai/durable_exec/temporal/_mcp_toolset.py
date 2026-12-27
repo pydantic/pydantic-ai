@@ -21,6 +21,7 @@ from pydantic_ai.messages import InstructionPart
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
 
 from ._activity_execution import execute_activity
+from ._payload_converter import record_activity_result
 from ._run_context import TemporalRunContext, activity_run_context
 from ._toolset import (
     CallToolParams,
@@ -54,7 +55,9 @@ def temporalize_mcp_toolset(
     async def get_tools_activity(params: GetToolsParams, deps: AgentDepsT) -> dict[str, ToolDefinition]:
         async with heartbeating():
             with activity_run_context(run_context_type, params.serialized_run_context, deps=deps, agent=agent) as ctx:
-                return {name: tool.tool_def for name, tool in (await toolset.get_tools(ctx)).items()}
+                return record_activity_result(
+                    {name: tool.tool_def for name, tool in (await toolset.get_tools(ctx)).items()}
+                )
 
     async def get_instructions_activity(
         params: GetToolsParams, deps: AgentDepsT
@@ -62,17 +65,18 @@ def temporalize_mcp_toolset(
         async with heartbeating():
             with activity_run_context(run_context_type, params.serialized_run_context, deps=deps, agent=agent) as ctx:
                 async with toolset:
-                    return await toolset.get_instructions(ctx)
+                    return record_activity_result(await toolset.get_instructions(ctx))
 
     async def call_tool_activity(params: CallToolParams, deps: AgentDepsT) -> CallToolResult:
         async with heartbeating():
             with activity_run_context(run_context_type, params.serialized_run_context, deps=deps, agent=agent) as ctx:
                 assert isinstance(params.tool_def, ToolDefinition)
-                return await wrap_tool_call_result(
+                result = await wrap_tool_call_result(
                     toolset.call_tool(
                         params.name, params.tool_args, ctx, toolset.tool_for_tool_def(params.tool_def, ctx=ctx)
                     )
                 )
+                return record_activity_result(result)
 
     for activity_func in (get_tools_activity, get_instructions_activity, call_tool_activity):
         activity_func.__annotations__['deps'] = deps_type

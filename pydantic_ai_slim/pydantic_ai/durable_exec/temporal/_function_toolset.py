@@ -23,6 +23,7 @@ from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets.function import FunctionToolsetTool
 
 from ._activity_execution import execute_activity
+from ._payload_converter import record_activity_result
 from ._run_context import TemporalRunContext, activity_run_context
 from ._toolset import (
     CallToolParams,
@@ -80,7 +81,9 @@ def temporalize_function_toolset(
                         f'Tool {params.name!r} not found in toolset {toolset.id!r}. '
                         'Removing or renaming tools during an agent run is not supported with Temporal.'
                     ) from exc
-                return await call_tool_in_activity(toolset, params.name, params.tool_args, ctx, tool)
+                return record_activity_result(
+                    await call_tool_in_activity(toolset, params.name, params.tool_args, ctx, tool)
+                )
 
     call_tool_activity.__annotations__['deps'] = deps_type
     registered_activity = activity.defn(name=f'{activity_name_prefix}__toolset__{toolset.id}__call_tool')(

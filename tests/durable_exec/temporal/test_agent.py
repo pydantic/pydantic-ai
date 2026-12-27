@@ -201,7 +201,9 @@ except ImportError:  # pragma: lax no cover
     pytest.skip('logfire not installed', allow_module_level=True)
 
 try:
-    from pydantic_ai.mcp import MCPToolset  # noqa: F401  # pyright: ignore[reportUnusedImport]
+    from fastmcp import FastMCP
+
+    from pydantic_ai.mcp import CallToolFunc, MCPToolset
 except ImportError:  # pragma: lax no cover
     pytest.skip('mcp not installed', allow_module_level=True)
 
@@ -6171,3 +6173,128 @@ async def test_instruction_updates_use_recorded_values_on_temporal_replay(client
         data_converter=pydantic_data_converter,
     ).replay_workflow(history)
     assert _instruction_reads == ['A', 'B', 'B', 'A', None, 'C']
+
+
+class _Unserializable:
+    pass
+
+
+_unserializable_attempts: list[str] = []
+
+# A short backoff and an attempt limit, so a result that is retried still ends the workflow quickly.
+_QUICK_RETRY_CONFIG = ActivityConfig(
+    start_to_close_timeout=timedelta(seconds=60),
+    retry_policy=RetryPolicy(initial_interval=timedelta(milliseconds=1), maximum_attempts=3),
+)
+
+
+async def _unserializable_tool() -> Any:
+    _unserializable_attempts.append('tool')
+    return _Unserializable()
+
+
+def _unserializable_response(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    _unserializable_attempts.append('model')
+    return ModelResponse(parts=[TextPart('hello')], provider_details={'raw': _Unserializable()})
+
+
+_unserializable_tool_temporal_agent = TemporalAgent(  # pyright: ignore[reportDeprecated]
+    Agent(TestModel(), name='unserializable_tool_result', tools=[_unserializable_tool]),
+    activity_config=_QUICK_RETRY_CONFIG,
+)
+_unserializable_model_temporal_agent = TemporalAgent(  # pyright: ignore[reportDeprecated]
+    Agent(FunctionModel(_unserializable_response), name='unserializable_model_response'),
+    activity_config=_QUICK_RETRY_CONFIG,
+)
+
+
+def _dynamic_unserializable_tools(ctx: RunContext[None]) -> FunctionToolset[None]:
+    return FunctionToolset(tools=[_unserializable_tool])
+
+
+async def _unserializable_mcp_result(
+    ctx: RunContext[Any], call_tool: CallToolFunc, name: str, tool_args: dict[str, Any]
+) -> Any:
+    return await _unserializable_tool()
+
+
+_unserializable_mcp_server = FastMCP('unserializable')
+
+
+@_unserializable_mcp_server.tool
+def lookup() -> str:
+    return 'found'  # pragma: no cover
+
+
+_unserializable_dynamic_temporal_agent = TemporalAgent(  # pyright: ignore[reportDeprecated]
+    Agent(
+        TestModel(),
+        name='unserializable_dynamic_tool_result',
+        deps_type=type(None),
+        toolsets=[DynamicToolset[None](_dynamic_unserializable_tools, id='dynamic')],
+    ),
+    activity_config=_QUICK_RETRY_CONFIG,
+)
+_unserializable_mcp_temporal_agent = TemporalAgent(  # pyright: ignore[reportDeprecated]
+    Agent(
+        TestModel(),
+        name='unserializable_mcp_tool_result',
+        toolsets=[MCPToolset(_unserializable_mcp_server, id='mcp', process_tool_call=_unserializable_mcp_result)],
+    ),
+    activity_config=_QUICK_RETRY_CONFIG,
+)
+
+
+@workflow.defn
+class UnserializableDynamicToolResultAgentWorkflow:
+    @workflow.run
+    async def run(self) -> str:
+        return (await _unserializable_dynamic_temporal_agent.run('go', deps=None)).output
+
+
+@workflow.defn
+class UnserializableMCPToolResultAgentWorkflow:
+    @workflow.run
+    async def run(self) -> str:
+        return (await _unserializable_mcp_temporal_agent.run('go')).output
+
+
+@workflow.defn
+class UnserializableToolResultAgentWorkflow:
+    @workflow.run
+    async def run(self) -> str:
+        return (await _unserializable_tool_temporal_agent.run('go')).output
+
+
+@workflow.defn
+class UnserializableModelResponseAgentWorkflow:
+    @workflow.run
+    async def run(self) -> str:
+        return (await _unserializable_model_temporal_agent.run('go')).output
+
+
+@pytest.mark.parametrize(
+    'case,agent,workflow_type',
+    [
+        ('tool', _unserializable_tool_temporal_agent, UnserializableToolResultAgentWorkflow),
+        ('model', _unserializable_model_temporal_agent, UnserializableModelResponseAgentWorkflow),
+        ('tool', _unserializable_dynamic_temporal_agent, UnserializableDynamicToolResultAgentWorkflow),
+        ('tool', _unserializable_mcp_temporal_agent, UnserializableMCPToolResultAgentWorkflow),
+    ],
+)
+async def test_temporal_agent_unserializable_activity_result_is_not_retried(
+    client: Client,
+    case: str,
+    agent: TemporalAgent[None, str],  # pyright: ignore[reportDeprecated]
+    workflow_type: type,
+):
+    """`TemporalAgent`'s own activities fail for good on a result the payload converter can't serialize.
+
+    Not a VCR test: no provider request is involved.
+    """
+    _unserializable_attempts.clear()
+    async with Worker(client, task_queue=TASK_QUEUE, workflows=[workflow_type], plugins=[AgentPlugin(agent)]):
+        with pytest.raises(WorkflowFailureError):
+            await client.execute_workflow(workflow_type.__name__, id=workflow_type.__name__, task_queue=TASK_QUEUE)
+
+    assert _unserializable_attempts == [case]

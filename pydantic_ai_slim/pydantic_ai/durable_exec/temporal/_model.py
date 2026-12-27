@@ -43,6 +43,7 @@ from ._durability import (
     IMAGE_OUTPUT_UNSUPPORTED_MESSAGE,
     _RequestParams,  # pyright: ignore[reportPrivateUsage]
 )
+from ._payload_converter import record_activity_result
 from ._run_context import TemporalRunContext, activity_run_context, deserialize_run_context
 from ._toolset import model_response_payload_errors
 from ._transports import restore_telemetry_mcp_url_ids
@@ -143,7 +144,7 @@ class TemporalModel(WrapperModel):
                             params.model_request_parameters,
                         )
                         mark_context_window(response, active_model.model_name, active_model.context_window)
-                        return response
+                        return record_activity_result(response)
 
         # Set type hint explicitly so that Temporal can take care of serialization and deserialization
         # Union with None for backward compatibility with activity payloads created before deps was added
@@ -183,7 +184,7 @@ class TemporalModel(WrapperModel):
                                 pass
                         response = streamed_response.get()
                         mark_context_window(response, active_model.model_name, active_model.context_window)
-                return response
+                return record_activity_result(response)
 
         # Set type hint explicitly so that Temporal can take care of serialization and deserialization
         # Union with None for backward compatibility with activity payloads created before deps was added

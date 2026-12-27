@@ -49,7 +49,7 @@ from ._model_errors import (
     retry_requests_as_application_errors,
 )
 from ._operation_names import TemporalOperationNamer
-from ._payload_converter import activity_result
+from ._payload_converter import record_activity_result
 from ._toolset import (
     ChildWorkflowOperationConfig,
     failed_unit_side_effects_as_details,
@@ -339,8 +339,7 @@ class TemporalOperationBackend(RegisteredOperationBackend[TemporalOperationConfi
                             result = await operation.handler(semantic_params)
                     else:
                         result = await operation.handler(semantic_params)
-            activity_result.set(result)
-            return result
+            return record_activity_result(result)
 
         # Existing operation transports retain their shipped wire dataclasses and activity
         # signatures. New operation ids ride this generic registration path and only need a
