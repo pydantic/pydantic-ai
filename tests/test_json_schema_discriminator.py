@@ -6,7 +6,7 @@ Not VCR tests: a cassette matches on method and URI, so only the schema itself o
 from __future__ import annotations as _annotations
 
 from copy import deepcopy
-from typing import Annotated, Any, Literal
+from typing import Annotated, Literal
 
 import pytest
 from dirty_equals import IsPartialDict
@@ -117,7 +117,7 @@ def _node(name: str) -> JsonSchema:
     return {'type': 'object', 'properties': {'child': {'$ref': f'#/$defs/{name}'}}}
 
 
-def _union(mapping: Any) -> JsonSchema:
+def _union(mapping: object) -> JsonSchema:
     return {'discriminator': {'propertyName': 'kind', 'mapping': mapping}}
 
 
@@ -134,7 +134,7 @@ def _walk(schema: JsonSchema) -> JsonSchema:
     return walked
 
 
-def _mapping_of_u(walked: JsonSchema) -> Any:
+def _mapping_of_u(walked: JsonSchema) -> object:
     root = walked['$defs'][walked['$ref'].removeprefix('#/$defs/')] if '$ref' in walked else walked
     return root['properties']['u']['discriminator'].get('mapping')
 
@@ -189,7 +189,7 @@ def _mapping_of_u(walked: JsonSchema) -> Any:
         pytest.param({}, {}, {}, id='empty-mapping'),
     ],
 )
-def test_mapping_entries(defs: dict[str, JsonSchema], mapping: Any, expected: Any) -> None:
+def test_mapping_entries(defs: dict[str, JsonSchema], mapping: object, expected: object) -> None:
     # A `$ref` to each recursive definition, which is what gets it kept.
     refs = {
         f'r{index}': definition['properties']['child']
@@ -224,7 +224,7 @@ def test_mapping_entry_kept_when_the_root_is_a_recursive_definition() -> None:
 
 
 @pytest.mark.parametrize('discriminator', ['kind', None, ['kind'], {'propertyName': 'kind'}])
-def test_odd_discriminator_unchanged(discriminator: Any) -> None:
+def test_odd_discriminator_unchanged(discriminator: object) -> None:
     schema: JsonSchema = _object(u={'discriminator': discriminator})
 
     assert _walk(schema) == schema
