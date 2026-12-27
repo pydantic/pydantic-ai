@@ -19,6 +19,7 @@ from pydantic_ai.workspaces.workspace import (
     _SHELL_EXIT_IS_DIRECTORY,  # pyright: ignore[reportPrivateUsage]
     _SHELL_EXIT_NOT_REGULAR,  # pyright: ignore[reportPrivateUsage]
     _SHELL_EXIT_PERMISSION,  # pyright: ignore[reportPrivateUsage]
+    _shell_check_size,  # pyright: ignore[reportPrivateUsage]
     _ShellFilesystem,  # pyright: ignore[reportPrivateUsage]
 )
 
@@ -70,7 +71,8 @@ class Agent37Files(_ShellFilesystem):
             # `*` lists only the pieces, in the order of their zero-padded names.
             await self._run(
                 f'{check_target}cd {staging} && if test -f {target}; then cp {target} .joined; fi && '
-                f'cat ./* > .joined && mv -f .joined {target}; status=$?; cd / && rm -rf {staging}; exit $status',
+                # `cat` joins whichever pieces are there, so a lost one shows only in the size.
+                f'cat ./* > .joined && {_shell_check_size(".joined", len(data))} && mv -f .joined {target}; status=$?; cd / && rm -rf {staging}; exit $status',
                 path,
             )
         except BaseException:
