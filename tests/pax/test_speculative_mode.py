@@ -1080,6 +1080,26 @@ class TestWorkspaceMount:
         assert returned == ['notes']
         assert (tmp_path / 'notes.txt').read_text() == 'overwritten'
         assert guidance('read-write', windows=True).strip() in (instructions[0] or '')
+        assert 'mounted read-write at `/workspace`' in (instructions[0] or '')
+        assert '`/workspace` is the working directory, and only `pathlib` knows that name' in (instructions[0] or '')
+
+    async def test_windows_sandbox_workspace_is_not_told_about_a_mount(self, tmp_path: Path) -> None:
+        """A Windows workspace elsewhere is not mounted, so nothing names `/workspace`.
+
+        A function model reads the guidance: it is local instructions, which no provider response changes.
+        """
+        instructions: list[str | None] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            instructions.append(info.instructions)
+            return ModelResponse(parts=[TextPart('done')])
+
+        file_system = FileSystem(read_only_patterns=[])
+        sandbox = speculative_capabilities(SpeculationCounters(), (file_system,))
+        capabilities: list[AbstractCapability[object]] = [WindowsSandboxPlugin(tmp_path), file_system, *sandbox]
+        await Agent(streamed(respond), capabilities=capabilities).run('go')
+        assert guidance('remote').strip() in (instructions[0] or '')
+        assert '/workspace' not in (instructions[0] or '')
 
     @pytest.mark.parametrize(
         ('rule', 'expected'),
@@ -1323,6 +1343,24 @@ class SandboxPlugin(AbstractCapability[object]):
 
     def get_workspace(self, ctx: RunContext[object], *, ref: WorkspaceRef | None) -> WorkspaceBackend:
         return Sandbox(self.root)
+
+
+class WindowsSandboxElsewhere(Sandbox):
+    """A sandbox on another machine that takes Windows paths."""
+
+    @property
+    def workspace_platform(self) -> WorkspacePlatform:
+        return 'windows'
+
+
+class WindowsSandboxPlugin(AbstractCapability[object]):
+    """A plugin that supplies a Windows sandbox workspace."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+
+    def get_workspace(self, ctx: RunContext[object], *, ref: WorkspaceRef | None) -> WorkspaceBackend:
+        return WindowsSandboxElsewhere(self.root)
 
 
 class WindowsHere(LocalWorkspaceBackend):
