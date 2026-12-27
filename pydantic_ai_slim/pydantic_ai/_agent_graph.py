@@ -2362,14 +2362,28 @@ class UserPromptNode(AgentNode[DepsT, NodeRunEndT]):
         tool_call_results: dict[str, DeferredToolResult | Literal['skip']] = {}
         tool_call_results.update(deferred_tool_results.to_tool_call_results())
         # A resumed pause can leave several requests after the response, such as ones with different instructions.
-        for request in reversed(messages[response_index + 1 :]):
-            for part in request.parts:
-                if not _is_tool_result_part(part):
-                    continue
-                if part.tool_call_id in tool_call_results:
-                    raise exceptions.UserError(
-                        f'Tool call {part.tool_call_id!r} was already executed and its result cannot be overridden.'
-                    )
+        result_parts = [
+            part
+            for request in reversed(messages[response_index + 1 :])
+            for part in request.parts
+            if _is_tool_result_part(part)
+        ]
+        # A supplied result is keyed by ID alone, so where a finished call and a waiting call of another tool share
+        # one, the finished call is told apart by name and ID, as a resume without results does, and the result
+        # goes to the waiting call.
+        calls = Counter((call.tool_name, call.tool_call_id) for call in last_model_response.tool_calls)
+        waiting = calls - Counter((part.tool_name or '', part.tool_call_id) for part in result_parts)
+        waiting_ids = {tool_call_id for _, tool_call_id in waiting}
+        answered_calls: list[_ToolCallKey] = []
+        for part in result_parts:
+            key = (part.tool_name or '', part.tool_call_id)
+            if calls[key] and not waiting[key] and part.tool_call_id in waiting_ids:
+                answered_calls.append(key)
+            elif part.tool_call_id in tool_call_results:
+                raise exceptions.UserError(
+                    f'Tool call {part.tool_call_id!r} was already executed and its result cannot be overridden.'
+                )
+            else:
                 tool_call_results[part.tool_call_id] = 'skip'
 
         await _record_unloads_before_resumed_calls(ctx)
@@ -2381,6 +2395,7 @@ class UserPromptNode(AgentNode[DepsT, NodeRunEndT]):
             tool_call_metadata=deferred_tool_results.metadata or None,
             tool_call_answered_by=deferred_tool_results.answered_by or None,
             user_prompt=self.user_prompt,
+            _answered_calls=tuple(answered_calls),
         )
 
     async def _reevaluate_dynamic_prompts(
