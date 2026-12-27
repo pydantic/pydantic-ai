@@ -68,17 +68,34 @@ def limits(monkeypatch: pytest.MonkeyPatch) -> SimpleQueue[tuple[float, int]]:
 
 
 async def run_chat(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, signum: signal.Signals | None = None, plugins: bool = True
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    signum: signal.Signals | None = None,
+    idle: bool = False,
+    plugins: bool = True,
 ) -> None:
-    """`chat` through one turn, which `signum` interrupts after part of its reply."""
+    """`chat` through one turn, which `signum` interrupts after part of its reply, or if `idle` at the next prompt."""
 
     async def reply(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
         yield 'partial reply'
-        if signum is not None:
+        if signum is not None and not idle:
             signal.raise_signal(signum)
             await anyio.sleep_forever()
 
+    lines = ['go']
+
+    async def wait_at_the_prompt(prompt: object, label: str, **kwargs: object) -> str:
+        if lines:
+            return lines.pop()
+        assert signum is not None
+        signal.raise_signal(signum)
+        await anyio.sleep_forever()
+        raise AssertionError('the signal ends the wait')  # pragma: no cover
+
     inputs(monkeypatch, ['go', '/exit'])
+    if idle:
+        monkeypatch.setattr('pydantic_ai_pax.ui.prompt.terminal.PromptSession.prompt_async', wait_at_the_prompt)
     resumable: list[str] = []
     try:
         await chat(
@@ -114,6 +131,17 @@ async def test_a_signal_during_a_turn_saves_the_reply_and_ends_the_session(
     assert limit == (SHUTDOWN_LIMIT, 128 + signum)
     assert limits.empty()
     assert signal.getsignal(signal.SIGTERM) is signal.getsignal(signal.SIGHUP) is signal.SIG_DFL
+
+
+@pytest.mark.parametrize('signum', [signal.SIGTERM, signal.SIGHUP])
+async def test_a_signal_at_the_prompt_ends_the_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limits: SimpleQueue[tuple[float, int]], signum: signal.Signals
+) -> None:
+    with pytest.raises(SystemExit) as exited:
+        await run_chat(tmp_path, monkeypatch, signum=signum, idle=True)
+    assert exited.value.code == 128 + signum
+    assert ENDED == ['a second SIGTERM kills', 'exit']
+    assert 'partial reply' in await saved(tmp_path)
 
 
 async def test_a_signal_while_the_session_closes_lets_it_finish(
