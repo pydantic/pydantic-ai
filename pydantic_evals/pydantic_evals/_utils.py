@@ -87,8 +87,9 @@ def get_unwrapped_function_name(func: Callable[..., Any]) -> str:
             return _unwrap(f.func)
         return f
 
-    unwrapped = _unwrap(func)
+    unwrapped = func
     try:
+        unwrapped = _unwrap(func)
         return unwrapped.__name__
     except AttributeError as e:
         # Handle instances of types with `__call__` as a method. `func` comes first, so that a class-based decorator

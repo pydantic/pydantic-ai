@@ -184,6 +184,30 @@ def test_get_unwrapped_function_name_wrapped_callable_instance():
     )
 
 
+def test_get_unwrapped_function_name_unwrap_attribute_error():
+    """An `AttributeError` raised while unwrapping still falls back to the argument's `__call__`.
+
+    Not a VCR test: naming a task makes no model request.
+    """
+
+    class UnwrapsOnce:
+        reads = 0
+
+        @property
+        def __wrapped__(self) -> Callable[[], None]:
+            self.reads += 1
+            if self.reads > 1:
+                raise AttributeError('__wrapped__')
+            return lambda: None
+
+        def __call__(self):
+            pass
+
+    assert get_unwrapped_function_name(UnwrapsOnce()) == (
+        'test_get_unwrapped_function_name_unwrap_attribute_error.<locals>.UnwrapsOnce.__call__'
+    )
+
+
 def test_get_unwrapped_function_name_method():
     """Test get_unwrapped_function_name with method."""
 
