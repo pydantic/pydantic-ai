@@ -10,7 +10,7 @@ from __future__ import annotations as _annotations
 
 import json
 from collections.abc import AsyncGenerator, AsyncIterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import httpx2
@@ -37,6 +37,7 @@ with try_import() as imports_successful:
     from openai import AsyncOpenAI
 
     from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings
+    from pydantic_ai.profiles.openai import OpenAIModelProfile
     from pydantic_ai.providers.openai import OpenAIProvider
 
 pytestmark = [
@@ -962,3 +963,94 @@ async def test_openai_previous_response_id_auto_continues_from_a_response_whose_
         {'type': 'function_call_output', 'call_id': 'call_1', 'output': 'known value'},
         {'role': 'user', 'content': 'Continue'},
     ]
+
+
+@pytest.mark.vcr(ignore_hosts=['api.openai.com'])
+async def test_openai_conversation_id_answers_no_lost_calls_where_unpaired_calls_are_accepted(
+    allow_model_requests: None,
+):
+    """With the profile's `rejects_unpaired_tool_calls` off, the cut-off response isn't retrieved, and the request
+    holds only what the history does.
+
+    A mock transport stands in for a cassette: no real provider drops a stream on demand.
+    """
+    transport = _ConversationTransport(
+        turns=[
+            httpx2.Response(
+                200,
+                stream=_DroppedStream(_lookup_call_events('resp_001', 'call_1', completed=False)),
+                headers={'content-type': 'text/event-stream'},
+            ),
+            httpx2.Response(200, json=_FINAL_MESSAGE_JSON),
+        ],
+        conversation_items=_COMMITTED_LOOKUP_CALL,
+    )
+    async with transport.openai_client() as openai_client:
+        model = OpenAIResponsesModel(
+            'gpt-5',
+            provider=OpenAIProvider(openai_client=openai_client),
+            profile=OpenAIModelProfile(rejects_unpaired_tool_calls=False),
+        )
+        agent = Agent(model, model_settings=OpenAIResponsesModelSettings(openai_conversation_id='conv_1'))
+
+        @agent.tool_plain
+        def lookup() -> str:
+            return 'known value'  # pragma: no cover
+
+        with capture_run_messages() as history, pytest.raises(ModelAPIError):
+            async with agent.run_stream('Look up a value') as result:
+                await result.get_output()  # pragma: no cover
+
+        await agent.run('Continue', message_history=history)
+
+    assert transport.retrievals == []
+    assert transport.bodies[1]['input'] == [
+        {
+            'type': 'function_call_output',
+            'call_id': 'call_1',
+            'output': 'The tool call was interrupted before a result was produced.',
+        },
+        {'role': 'user', 'content': 'Continue'},
+    ]
+
+
+@pytest.mark.vcr(ignore_hosts=['api.openai.com'])
+@pytest.mark.parametrize(
+    'created_with', [{'background': True}, {'transport': 'websocket', 'store': True}], ids=['background', 'websocket']
+)
+async def test_openai_previous_response_id_auto_continues_from_cut_off_websocket_and_background_responses(
+    allow_model_requests: None, created_with: dict[str, Any]
+):
+    """A cut-off response created over a WebSocket or in the background is continued from.
+
+    The history of a dropped HTTP stream is marked as created that way.
+    """
+    transport = _ConversationTransport(
+        turns=[
+            httpx2.Response(
+                200,
+                stream=_DroppedStream(_lookup_call_events('resp_001', 'call_1', completed=False)),
+                headers={'content-type': 'text/event-stream'},
+            ),
+            httpx2.Response(200, json=_FINAL_MESSAGE_JSON),
+        ],
+        conversation_items=[],
+    )
+    async with transport.openai_client() as openai_client:
+        model = OpenAIResponsesModel('gpt-5', provider=OpenAIProvider(openai_client=openai_client))
+        agent = Agent(model, model_settings=OpenAIResponsesModelSettings(openai_previous_response_id='auto'))
+
+        @agent.tool_plain
+        def lookup() -> str:
+            return 'known value'  # pragma: no cover
+
+        with capture_run_messages() as history, pytest.raises(ModelAPIError):
+            async with agent.run_stream('Look up a value') as result:
+                await result.get_output()  # pragma: no cover
+
+        cut_off = message(history, ModelResponse, index=-1)
+        assert cut_off.state == 'interrupted'
+        marked = replace(cut_off, provider_details={**(cut_off.provider_details or {}), **created_with})
+        await agent.run('Continue', message_history=[*history[:-1], marked])
+
+    assert transport.bodies[1]['previous_response_id'] == 'resp_001'

@@ -2869,9 +2869,17 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
 
         OpenAI may never have stored such a response, or have finished it with tool calls the history lacks. One whose
         stream just ended early is still continued from: the run acts on it, and the server may well hold it. That
-        makes this narrower than `_stream_cut_off`, which a conversation is checked with.
+        makes this narrower than `_stream_cut_off`, which a conversation is checked with. So is leaving a WebSocket or
+        background response continued from: a WebSocket cut-off drains rather than disconnects, so OpenAI likely stores
+        the response, and neither is verified.
         """
-        return response.state == 'interrupted' and response.finish_reason is None
+        details = response.provider_details or {}
+        return (
+            response.state == 'interrupted'
+            and response.finish_reason is None
+            and not details.get('background')
+            and details.get('transport') != 'websocket'
+        )
 
     def _chain_break(
         self,
@@ -3108,9 +3116,10 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         """The `call_id`s of the function calls OpenAI made in `response` that the history neither has nor answers.
 
         OpenAI can finish a response after its stream was cut off, and it rejects the next request until each of
-        its calls has an output. If the response can't be retrieved, none are reported.
+        its calls has an output. None are reported when the response can't be retrieved, or the profile's
+        `rejects_unpaired_tool_calls` is off.
         """
-        if response.provider_response_id is None:
+        if not self.profile.get('rejects_unpaired_tool_calls', False) or response.provider_response_id is None:
             return []
         extra_headers, timeout = self._build_request_options(model_settings)
         try:

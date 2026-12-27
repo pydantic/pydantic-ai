@@ -706,8 +706,10 @@ class ModelProfile(TypedDict, total=False):
 
     When set, `Model.prepare_messages` pairs the history it translates from another provider's native tool search: a
     translated `search_tools` result whose ID names no call takes the ID of the oldest call in its response still
-    waiting for one, and a translated call that has no result gets a synthesized interrupted result. It doesn't touch
-    other unanswered tool calls, which the repair every agent run makes already handles. Set by
+    waiting for one, and a translated call that has no result gets a synthesized interrupted result. Other unanswered
+    tool calls in the history are handled by the repair every agent run makes. The one exception is
+    [`OpenAIResponsesModel`][pydantic_ai.models.openai.OpenAIResponsesModel] with `openai_conversation_id`: after a
+    cut-off stream, it also answers the function calls the conversation holds and the history lacks. Set by
     [`OpenAIProvider`][pydantic_ai.providers.openai.OpenAIProvider], and by
     [`AnthropicModel`][pydantic_ai.models.anthropic.AnthropicModel] for the `AsyncAnthropic` client. See
     [Configuring `ToolSearch`](../tools-advanced.md#configuring-toolsearch).
