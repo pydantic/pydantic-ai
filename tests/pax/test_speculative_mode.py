@@ -61,6 +61,7 @@ from pydantic_ai_harness.compaction import ResetNoticePart
 from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.guardrails import GuardrailResult, ToolGuardrail
 from pydantic_ai_harness.permissions import PermissionMode, PermissionRule, Permissions
+from pydantic_ai_harness.plan_mode import PlanMode
 from pydantic_ai_harness.repo_context import RepoContext
 from pydantic_ai_harness.shell import Shell
 from pydantic_ai_harness.timers import Timers
@@ -721,8 +722,10 @@ class TestWorkspaceMount:
         secret.write_text('original')
         calls = iter([ToolCallPart('run_code', {'code': PATHLIB_SNIPPET.format(path=str(secret))})])
         returned: list[object] = []
+        instructions: list[str] = []
 
         def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            instructions.append(info.instructions or '')
             returned.extend(
                 part.content
                 for message in messages
@@ -737,6 +740,16 @@ class TestWorkspaceMount:
         await Agent(streamed(respond), capabilities=[file_system, *sandbox, workspace]).run('go')
         assert returned == ['original PermissionError']
         assert secret.read_text() == 'original'
+        assert 'mounted read-only at its real absolute path' in instructions[0]
+
+    async def test_plan_mode_is_described_as_a_read_only_mount(self, tmp_path: Path) -> None:
+        file_system = FileSystem[object](read_only_patterns=[])
+        sandbox = speculative_capabilities(SpeculationCounters(), (file_system,))
+
+        returned, instructions, text = await run_pathlib_probe(tmp_path, [file_system, PlanMode[object](), *sandbox])
+
+        assert (returned, text) == (['original PermissionError'], 'original')
+        assert 'mounted read-only at its real absolute path' in (instructions[0] or '')
 
     @pytest.mark.parametrize(('mode', 'seen'), [('read-only', 'original PermissionError'), ('auto', 'original')])
     async def test_read_only_permissions_mount_read_only(self, tmp_path: Path, mode: PermissionMode, seen: str) -> None:
