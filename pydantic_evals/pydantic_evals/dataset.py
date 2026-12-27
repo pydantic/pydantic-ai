@@ -1332,7 +1332,8 @@ def _group_evaluator_outputs_by_type(
     scores: dict[str, EvaluationResult[int | float]] = {}
     labels: dict[str, EvaluationResult[str]] = {}
     seen_names = set[str]()
-    for er in (item for o in evaluator_outputs for item in (o if isinstance(o, list) else [o])):
+    items = [item for o in evaluator_outputs for item in (o if isinstance(o, list) else [o])]
+    for er in items:
         name = er.name
         # Dedupe repeated names by adding a numeric suffix
         if name in seen_names:
