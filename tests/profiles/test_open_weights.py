@@ -174,8 +174,19 @@ async def test_returned_file_is_sent_only_where_the_template_takes_it(
         return file
 
     await agent.run('Hi')
-    (tool_message,) = [m for m in get_mock_chat_completion_kwargs(client)[1]['messages'] if m['role'] == 'tool']
-    assert ('was not sent' not in str(tool_message['content'])) is sent
+    messages = get_mock_chat_completion_kwargs(client)[1]['messages']
+    (tool_message,) = [m for m in messages if m['role'] == 'tool']
+    # A file the model takes moves to a user message after the tool result, as a content part of its own.
+    file_parts = [
+        part['type']
+        for m in messages
+        if isinstance(m['content'], list)
+        for part in m['content']
+        if part['type'] in ('file', 'input_audio')
+    ]
+    assert (file_parts, 'was not sent' in str(tool_message['content'])) == (
+        ([('file' if file is PDF else 'input_audio')], False) if sent else ([], True)
+    )
 
 
 @pytest.mark.parametrize('name', ['qwen4-35b-a3bx', 'muse-glimmer-1.0-30b', 'muse-spark-1', 'qwen3.8-27b'])
