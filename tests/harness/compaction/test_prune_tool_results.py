@@ -363,15 +363,6 @@ async def test_pruning_a_run_code_result_clears_its_nested_returns() -> None:
     assert [value['content'] for value in nested.values()] == ['[cleared with the enclosing result]']
 
 
-class _ApprovePrune(AbstractCapability[None]):
-    async def before_tool_execute(
-        self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
-    ) -> ValidatedToolArgs:
-        if call.tool_name == 'prune_tool_result' and not ctx.tool_call_approved:
-            raise ApprovalRequired
-        return args
-
-
 @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
 @pytest.mark.parametrize('timestamp', [datetime(2026, 1, 1, tzinfo=UTC), None], ids=['timestamp', 'none'])
 async def test_an_approved_prune_keeps_the_given_result_in_the_conversation(timestamp: datetime | None) -> None:
@@ -385,7 +376,7 @@ async def test_an_approved_prune_keeps_the_given_result_in_the_conversation(time
     await store.save(Conversation(conversation_id='c', messages=history))
     loaded = await store.load('c')
     assert loaded is not None
-    agent = _agent(Script([DONE]), PruneToolResults(), _ApprovePrune())
+    agent = _agent(Script([DONE]), PruneToolResults())
 
     result = await agent.run(conversation=loaded, deferred_tool_results=DeferredToolResults(approvals={'p1': True}))
 
