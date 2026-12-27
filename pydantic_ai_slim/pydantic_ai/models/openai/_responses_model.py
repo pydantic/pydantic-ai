@@ -2868,7 +2868,8 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         """Whether the run was cut off from `response`, which a request then sends as input instead of continuing from.
 
         OpenAI may never have stored such a response, or have finished it with tool calls the history lacks. One whose
-        stream just ended early is still continued from: the run acts on it, and the server may well hold it.
+        stream just ended early is still continued from: the run acts on it, and the server may well hold it. That
+        makes this narrower than `_stream_cut_off`, which a conversation is checked with.
         """
         return response.state == 'interrupted' and response.finish_reason is None
 

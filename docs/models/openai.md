@@ -470,7 +470,7 @@ print(result2.output)
 
 Pass the whole conversation, as [`all_messages()`][pydantic_ai.agent.AgentRunResult.all_messages] does, even though only the messages after the latest response are sent. A history missing its earlier messages, such as [`new_messages()`][pydantic_ai.agent.AgentRunResult.new_messages] from a later turn, looks the same as one that compaction or a history processor trimmed. So it counts as changed and is sent as it is, without `previous_response_id`: the model doesn't see what was left out, and nothing raises an error.
 
-A response the run was cut off from, such as by a cancelled or dropped stream, isn't continued from. The next request continues from the response before it, if there is one, and sends the cut-off turn as input.
+A response whose stream was cancelled or raised an error before OpenAI reported that it finished isn't continued from. The next request continues from the latest response before it that it can, if there is one, and sends what came after as input. A stream that ends early without an error is still continued from.
 
 As an alternative to passing `message_history`, you can pass a concrete `provider_response_id` from an earlier run as the seed. Pydantic AI uses the seed for the first request in the new run, then automatically chains to the response returned for that request on any subsequent in-run calls — so the chain still extends correctly if the run includes tool-call continuations or retries.
 
