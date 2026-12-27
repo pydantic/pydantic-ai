@@ -4,6 +4,7 @@ import asyncio
 import contextvars
 import datetime
 import gc
+import inspect
 import json
 import re
 import sys
@@ -33,6 +34,7 @@ from pydantic_ai import (
     DeferredToolRequests,
     DeferredToolRequestsEvent,
     DeferredToolResultsEvent,
+    EndStrategy,
     ExternalToolset,
     FinalResultEvent,
     FunctionToolCallEvent,
@@ -68,6 +70,8 @@ from pydantic_ai import (
     UserError,
     UserPromptPart,
     _run_context,
+    _special_tokens,
+    _tool_execution,
     _utils,
     capture_run_messages,
     models,
@@ -91,13 +95,21 @@ from pydantic_ai.capabilities import (
     HandleDeferredToolCalls,
     Hooks,
     WrapModelRequestHandler,
+    WrapperCapability,
 )
 from pydantic_ai.direct import model_request_stream
 from pydantic_ai.exceptions import ApprovalRequired, CallDeferred, ModelRetry
-from pydantic_ai.models import CompletedStreamedResponse
+from pydantic_ai.models import (
+    CompletedStreamedResponse,
+    _continuation,
+    _request_timeout,  # pyright: ignore[reportPrivateUsage]
+    test as test_model_module,
+)
+from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel, TestStreamedResponse as ModelTestStreamedResponse
-from pydantic_ai.output import NativeOutput, PromptedOutput, TextOutput, ToolOutput
+from pydantic_ai.output import NativeOutput, OutputSpec, PromptedOutput, TextOutput, ToolOutput
+from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.result import AgentStream, FinalResult, RunUsage, StreamedRunResult, StreamedRunResultSync
 from pydantic_ai.tool_manager import ToolManager
 from pydantic_ai.tools import DeferredToolResults, ToolApproved, ToolDefinition, ToolDenied
@@ -116,6 +128,7 @@ from .conftest import (
     legacy_retry_prompt_part,
     message_part,
 )
+from .durable_exec.streamed_deferred_call import approve_all, deferred_call_then_text
 from .realtime.simulation._loop import SimulatedLoop
 
 
@@ -2819,18 +2832,21 @@ class TestMultipleToolCalls:
                             content='Tool not executed - a final result was already processed.',
                             timestamp=IsNow(tz=datetime.UTC),
                             tool_call_id=IsStr(),
+                            outcome='skipped',
                         ),
                         ToolReturnPart(
                             tool_name='another_tool',
                             content='Tool not executed - a final result was already processed.',
                             timestamp=IsNow(tz=datetime.UTC),
                             tool_call_id=IsStr(),
+                            outcome='skipped',
                         ),
                         ToolReturnPart(
                             tool_name='deferred_tool',
                             content='Tool not executed - a final result was already processed.',
                             timestamp=IsNow(tz=datetime.UTC),
                             tool_call_id=IsStr(),
+                            outcome='skipped',
                         ),
                     ],
                     timestamp=IsNow(tz=datetime.UTC),
@@ -2853,6 +2869,7 @@ class TestMultipleToolCalls:
                 1: DeltaToolCall('regular_tool', '{"x": 1}', tool_call_id='call-regular'),
                 2: DeltaToolCall('deferred_tool', '{"x": 2}', tool_call_id='call-deferred'),
                 3: DeltaToolCall('final_result', '{"value": "other"}', tool_call_id='call-output-2'),
+                4: DeltaToolCall('deferred_tool', '{"x": 3}', tool_call_id='call-deferred-2'),
             }
 
         agent = Agent(
@@ -2897,7 +2914,59 @@ class TestMultipleToolCalls:
                     'call-deferred',
                     'Tool not executed - a final result was already processed.',
                 ),
+                ('FunctionToolCallEvent', 'call-deferred-2', None),
+                (
+                    'FunctionToolResultEvent',
+                    'call-deferred-2',
+                    'Tool not executed - a final result was already processed.',
+                ),
             ]
+        )
+        # Each skipped deferred call also gets its stub return in the history, so no call is left unanswered.
+        assert event_stream.all_messages()[-1] == snapshot(
+            ModelRequest(
+                parts=[
+                    ToolReturnPart(
+                        tool_name='final_result',
+                        content='Final result processed.',
+                        tool_call_id='call-output',
+                        tool_kind='output',
+                        timestamp=IsNow(tz=datetime.UTC),
+                    ),
+                    ToolReturnPart(
+                        tool_name='final_result',
+                        content='Output tool not used - a final result was already processed.',
+                        tool_call_id='call-output-2',
+                        tool_kind='output',
+                        timestamp=IsNow(tz=datetime.UTC),
+                        outcome='skipped',
+                    ),
+                    ToolReturnPart(
+                        tool_name='regular_tool',
+                        content='Tool not executed - a final result was already processed.',
+                        tool_call_id='call-regular',
+                        timestamp=IsNow(tz=datetime.UTC),
+                        outcome='skipped',
+                    ),
+                    ToolReturnPart(
+                        tool_name='deferred_tool',
+                        content='Tool not executed - a final result was already processed.',
+                        tool_call_id='call-deferred',
+                        timestamp=IsNow(tz=datetime.UTC),
+                        outcome='skipped',
+                    ),
+                    ToolReturnPart(
+                        tool_name='deferred_tool',
+                        content='Tool not executed - a final result was already processed.',
+                        tool_call_id='call-deferred-2',
+                        timestamp=IsNow(tz=datetime.UTC),
+                        outcome='skipped',
+                    ),
+                ],
+                timestamp=IsNow(tz=datetime.UTC),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            )
         )
 
     @pytest.mark.parametrize('output_mode', ['native', 'prompted'])
@@ -3037,6 +3106,7 @@ class TestMultipleToolCalls:
                             tool_call_id=IsStr(),
                             tool_kind='output',
                             timestamp=IsNow(tz=datetime.UTC),
+                            outcome='skipped',
                         ),
                     ],
                     timestamp=IsNow(tz=datetime.UTC),
@@ -3107,6 +3177,7 @@ class TestMultipleToolCalls:
                             timestamp=IsNow(tz=datetime.UTC),
                             tool_kind='output',
                             tool_call_id=IsStr(),
+                            outcome='skipped',
                         ),
                     ],
                     timestamp=IsNow(tz=datetime.UTC),
@@ -3221,24 +3292,28 @@ class TestMultipleToolCalls:
                             content='Tool not executed - a final result was already processed.',
                             tool_call_id=IsStr(),
                             timestamp=IsNow(tz=datetime.UTC),
+                            outcome='skipped',
                         ),
                         ToolReturnPart(
                             tool_name='another_tool',
                             content='Tool not executed - a final result was already processed.',
                             tool_call_id=IsStr(),
                             timestamp=IsNow(tz=datetime.UTC),
+                            outcome='skipped',
                         ),
                         ToolReturnPart(
                             content='Tool not executed - a final result was already processed.',
                             tool_name='unknown_tool',
                             tool_call_id=IsStr(),
                             timestamp=IsNow(tz=datetime.UTC),
+                            outcome='skipped',
                         ),
                         ToolReturnPart(
                             tool_name='deferred_tool',
                             content='Tool not executed - a final result was already processed.',
                             tool_call_id=IsStr(),
                             timestamp=IsNow(tz=datetime.UTC),
+                            outcome='skipped',
                         ),
                     ],
                     timestamp=IsNow(tz=datetime.UTC),
@@ -3348,12 +3423,14 @@ class TestMultipleToolCalls:
                             tool_call_id=IsStr(),
                             tool_kind='output',
                             timestamp=IsNow(tz=datetime.UTC),
+                            outcome='skipped',
                         ),
                         ToolReturnPart(
                             tool_name='regular_tool',
                             content='Tool not executed - a final result was already processed.',
                             tool_call_id=IsStr(),
                             timestamp=IsNow(tz=datetime.UTC),
+                            outcome='skipped',
                         ),
                     ],
                     timestamp=IsNow(tz=datetime.UTC),
@@ -3710,6 +3787,7 @@ class TestMultipleToolCalls:
                             tool_call_id=IsStr(),
                             tool_kind='output',
                             timestamp=IsNow(tz=datetime.UTC),
+                            outcome='skipped',
                         ),
                     ],
                     timestamp=IsNow(tz=datetime.UTC),
@@ -3780,6 +3858,7 @@ class TestMultipleToolCalls:
                             timestamp=IsNow(tz=datetime.UTC),
                             tool_kind='output',
                             tool_call_id=IsStr(),
+                            outcome='skipped',
                         ),
                     ],
                     timestamp=IsNow(tz=datetime.UTC),
@@ -3915,6 +3994,7 @@ class TestMultipleToolCalls:
                             content='Tool not executed - a final result was already processed.',
                             tool_call_id=IsStr(),
                             timestamp=IsNow(tz=datetime.UTC),
+                            outcome='skipped',
                         ),
                     ],
                     timestamp=IsNow(tz=datetime.UTC),
@@ -4045,6 +4125,7 @@ class TestMultipleToolCalls:
                             content='Tool not executed - a final result was already processed.',
                             tool_call_id=IsStr(),
                             timestamp=IsNow(tz=datetime.UTC),
+                            outcome='skipped',
                         ),
                     ],
                     timestamp=IsNow(tz=datetime.UTC),
@@ -4775,6 +4856,31 @@ class TestMultipleToolCalls:
         # The streamed output is committed and not suppressed, so the run ends in a single round.
         assert output.value == 'committed'
         assert rounds == 1
+        # The history records the output as processed, not as set aside for the retry.
+        assert result.all_messages()[-1] == snapshot(
+            ModelRequest(
+                parts=[
+                    ToolReturnPart(
+                        tool_name='flaky_tool',
+                        content='not yet',
+                        tool_call_id=IsStr(),
+                        timestamp=IsNow(tz=datetime.UTC),
+                        outcome='retried',
+                        retry=RetryInfo(cause='model_retry', attempt=1, max_retries=1),
+                    ),
+                    ToolReturnPart(
+                        tool_name='final_result',
+                        content='Final result processed.',
+                        tool_call_id=IsStr(),
+                        tool_kind='output',
+                        timestamp=IsNow(tz=datetime.UTC),
+                    ),
+                ],
+                timestamp=IsNow(tz=datetime.UTC),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            )
+        )
 
     async def test_exhaustive_function_tool_retry_does_not_suppress_committed_output(self):
         """Retry-wins is also exempt under `exhaustive` streaming: the committed output stands."""
@@ -4797,6 +4903,30 @@ class TestMultipleToolCalls:
             output = await result.get_output()
         assert output.value == 'committed'
         assert rounds == 1
+        assert result.all_messages()[-1] == snapshot(
+            ModelRequest(
+                parts=[
+                    ToolReturnPart(
+                        tool_name='flaky_tool',
+                        content='not yet',
+                        tool_call_id=IsStr(),
+                        timestamp=IsNow(tz=datetime.UTC),
+                        outcome='retried',
+                        retry=RetryInfo(cause='model_retry', attempt=1, max_retries=1),
+                    ),
+                    ToolReturnPart(
+                        tool_name='final_result',
+                        content='Final result processed.',
+                        tool_call_id=IsStr(),
+                        tool_kind='output',
+                        timestamp=IsNow(tz=datetime.UTC),
+                    ),
+                ],
+                timestamp=IsNow(tz=datetime.UTC),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            )
+        )
 
     # NOTE: When changing tests in this class:
     # 1. Follow the existing order
@@ -5369,6 +5499,126 @@ async def test_stream_structured_output():
         assert result.is_complete
 
 
+async def test_stream_output_fenced_partial_prompted_output():
+    class CityLocation(BaseModel):
+        city: str
+        country: str | None = None
+
+    model = TestModel(custom_output_text='```json\n{"city": "Mexico City", "country": "Mexico"}\n```')
+    agent = Agent(model, output_type=PromptedOutput(CityLocation))
+
+    async with agent.run_stream('') as result:
+        outputs = [output async for output in result.stream_output(debounce_by=None)]
+        assert outputs == snapshot(
+            [
+                CityLocation(city='Mexico '),
+                CityLocation(city='Mexico City'),
+                CityLocation(city='Mexico City'),
+                CityLocation(city='Mexico City', country='Mexico'),
+                CityLocation(city='Mexico City', country='Mexico'),
+            ]
+        )
+        assert result.is_complete
+
+
+async def test_stream_output_fenced_partial_native_output():
+    class CityLocation(BaseModel):
+        city: str
+        country: str | None = None
+
+    model = TestModel(
+        # NativeOutput requires a profile that supports JSON schema output; `FunctionModel` ships
+        # one by default (`models/function.py`), and this gives `TestModel` the same.
+        profile=ModelProfile(supports_json_schema_output=True),
+        custom_output_text='```json\n{"city": "Mexico City", "country": "Mexico"}\n```',
+    )
+    agent = Agent(model, output_type=NativeOutput(CityLocation))
+
+    async with agent.run_stream('') as result:
+        outputs = [output async for output in result.stream_output(debounce_by=None)]
+        assert outputs == snapshot(
+            [
+                CityLocation(city='Mexico '),
+                CityLocation(city='Mexico City'),
+                CityLocation(city='Mexico City'),
+                CityLocation(city='Mexico City', country='Mexico'),
+                CityLocation(city='Mexico City', country='Mexico'),
+            ]
+        )
+        assert result.is_complete
+
+
+async def test_stream_output_fenced_partial_arrives_before_closing_fence():
+    """The model withholds the rest of the fenced response until the consumer has received a partial output."""
+
+    class CityLocation(BaseModel):
+        city: str
+        country: str | None = None
+
+    partial_received = anyio.Event()
+
+    async def stream_function(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield '```json\n{"city": "Mexico'
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await partial_received.wait()
+        yield ' City"}\n```'
+
+    agent = Agent(FunctionModel(stream_function=stream_function), output_type=PromptedOutput(CityLocation))
+
+    async with agent.run_stream('') as result:
+        outputs: list[CityLocation] = []
+        async for output in result.stream_output(debounce_by=None):
+            outputs.append(output)
+            partial_received.set()
+
+    assert outputs == snapshot(
+        [CityLocation(city='Mexico'), CityLocation(city='Mexico City'), CityLocation(city='Mexico City')]
+    )
+
+
+async def test_stream_output_fenced_partial_union_prompted_output():
+    """A union under `PromptedOutput` validates its fenced `result` envelope partially too."""
+
+    class City(BaseModel):
+        city: str
+
+    class Country(BaseModel):
+        country: str
+
+    partial_received = anyio.Event()
+
+    async def stream_function(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield '```json\n{"result": {"kind": "City", "data": {"city": "Mexico'
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await partial_received.wait()
+        yield ' City"}}}\n```'
+
+    agent = Agent(FunctionModel(stream_function=stream_function), output_type=PromptedOutput([City, Country]))
+
+    async with agent.run_stream('') as result:
+        outputs: list[City | Country] = []
+        async for output in result.stream_output(debounce_by=None):
+            outputs.append(output)
+            partial_received.set()
+
+    assert outputs == snapshot([City(city='Mexico'), City(city='Mexico City'), City(city='Mexico City')])
+
+
+async def test_run_truncated_fenced_output_is_validated_unstripped():
+    """Only streaming partial validation strips an open fence; a finished truncated response is validated as is."""
+
+    class CityLocation(BaseModel):
+        city: str
+
+    agent = Agent(
+        TestModel(custom_output_text='```json\n{"city": "Mexico'), output_type=PromptedOutput(CityLocation), retries=1
+    )
+    with capture_run_messages() as messages, pytest.raises(UnexpectedModelBehavior):
+        await agent.run('')
+
+    assert 'expected value at line 1 column 1' in repr(messages)
+
+
 async def test_iter_stream_structured_output():
     class CityLocation(BaseModel):
         city: str
@@ -5801,6 +6051,137 @@ async def test_deferred_tool_requests_and_results_events():
     results_event = next(e for e in events if e.event_kind == 'deferred_tool_results')
     assert isinstance(results_event, DeferredToolResultsEvent)
     assert len(results_event.results.approvals) == 1
+
+
+def approve_all_hook(ctx: RunContext, *, requests: DeferredToolRequests) -> DeferredToolResults:
+    return requests.build_results(approve_all=True)
+
+
+@pytest.mark.parametrize('output_type', [str, [str, DeferredToolRequests]], ids=['str', 'str-or-deferred'])
+@pytest.mark.parametrize(
+    'capability',
+    [
+        pytest.param(HandleDeferredToolCalls(handler=approve_all), id='handler'),
+        pytest.param(Hooks(deferred_tool_calls=approve_all_hook), id='hooks'),
+        pytest.param(WrapperCapability(HandleDeferredToolCalls(handler=approve_all)), id='wrapped-handler'),
+    ],
+)
+async def test_run_stream_deferred_tool_call_goes_to_handlers_first(
+    output_type: OutputSpec[str | DeferredToolRequests], capability: AbstractCapability[None]
+):
+    """`run_stream()` gives a deferred tool call to the deferred tool call handlers first, as `run()` does.
+
+    Not a VCR test: where the agent ends a streamed run is framework behavior no provider affects.
+    https://github.com/pydantic/pydantic-ai/issues/12686
+    """
+    agent = Agent(
+        FunctionModel(stream_function=deferred_call_then_text),
+        deps_type=type(None),
+        output_type=output_type,
+        capabilities=[capability],
+    )
+
+    @agent.tool_plain(requires_approval=True)
+    def delete_file(path: str) -> str:
+        return f'deleted {path}'
+
+    async with agent.run_stream('rm a.txt') as result:
+        assert await result.get_output() == 'done'
+    tool_returns = [
+        part for message in result.all_messages() for part in message.parts if isinstance(part, ToolReturnPart)
+    ]
+    assert [part.content for part in tool_returns] == ['deleted a.txt']
+
+
+async def test_run_stream_deferred_tool_call_ends_the_run_when_no_handler_resolves_it():
+    """When every handler declines, `run_stream()` ends the run on the `DeferredToolRequests`, as `run()` does."""
+    seen: list[DeferredToolRequests] = []
+
+    def decline(ctx: RunContext, requests: DeferredToolRequests) -> None:
+        seen.append(requests)
+
+    agent = Agent(
+        FunctionModel(stream_function=deferred_call_then_text),
+        output_type=[str, DeferredToolRequests],
+        capabilities=[HandleDeferredToolCalls(handler=decline)],
+    )
+
+    @agent.tool_plain(requires_approval=True)
+    def delete_file(path: str) -> str:
+        raise NotImplementedError
+
+    async with agent.run_stream('rm a.txt') as result:
+        output = await result.get_output()
+    expected = DeferredToolRequests(
+        approvals=[ToolCallPart(tool_name='delete_file', args='{"path": "a.txt"}', tool_call_id='c1')],
+        validated_args={'c1': {'path': 'a.txt'}},
+    )
+    assert seen == [expected]
+    assert output == expected
+
+
+async def test_run_stream_deferred_tool_call_ends_the_run_when_its_handler_is_not_loaded():
+    """A handler on a capability the model hasn't loaded can't resolve the call, so `run_stream()` still ends the run on it as it streams."""
+
+    def handle(ctx: RunContext, requests: DeferredToolRequests) -> None:
+        raise NotImplementedError
+
+    agent = Agent(
+        FunctionModel(stream_function=deferred_call_then_text),
+        output_type=[str, DeferredToolRequests],
+        capabilities=[
+            HandleDeferredToolCalls(handler=handle, id='approver', description='Approves calls.', defer_loading=True)
+        ],
+    )
+
+    @agent.tool_plain(requires_approval=True)
+    def delete_file(path: str) -> str:
+        raise NotImplementedError
+
+    event_kinds: list[str] = []
+
+    async def record_events(ctx: RunContext, stream: AsyncIterable[AgentStreamEvent]) -> None:
+        async for event in stream:
+            event_kinds.append(event.event_kind)
+
+    async with agent.run_stream('rm a.txt', event_stream_handler=record_events) as result:
+        output = await result.get_output()
+    assert isinstance(output, DeferredToolRequests)
+    assert [call.tool_call_id for call in output.approvals] == ['c1']
+    assert event_kinds == ['part_start', 'final_result']
+
+
+async def test_run_stream_deferred_tool_call_after_streamed_text_ends_the_run_without_its_handler():
+    """A deferred tool call streamed after text never reaches the handler: `run_stream()` ends the run on it unresolved.
+
+    This pins the documented limit. Flip this test if a deferred call after streamed text is made to reach the handlers.
+    """
+
+    def handle(ctx: RunContext, requests: DeferredToolRequests) -> None:
+        raise NotImplementedError  # the handler never runs
+
+    async def text_then_deferred_call(
+        messages: list[ModelMessage], info: AgentInfo
+    ) -> AsyncIterator[str | DeltaToolCalls]:
+        yield 'Deleting a.txt.'
+        yield {0: DeltaToolCall(name='delete_file', json_args='{"path": "a.txt"}', tool_call_id='c1')}
+
+    agent = Agent(
+        FunctionModel(stream_function=text_then_deferred_call),
+        output_type=[str, DeferredToolRequests],
+        capabilities=[HandleDeferredToolCalls(handler=handle)],
+    )
+
+    @agent.tool_plain(requires_approval=True)
+    def delete_file(path: str) -> str:
+        raise NotImplementedError
+
+    async with agent.run_stream('rm a.txt') as result:
+        output = await result.get_output()
+    assert output == DeferredToolRequests(
+        approvals=[ToolCallPart(tool_name='delete_file', args='{"path": "a.txt"}', tool_call_id='c1')]
+    )
+    assert len(result.all_messages()) == 2
 
 
 async def test_tool_raises_call_deferred_approval_required_iter():
@@ -8034,32 +8415,204 @@ async def test_node_stream_early_exit_closes_event_stream(usage_limits: UsageLim
             yield piece
 
     agent = Agent(FunctionModel(stream_function=stream_function))
-    event_stream_modules = {result_module.__file__, _run_context.__file__}
-    layers: list[AsyncGeneratorType[Any, Any]] = []
     # The consumer's own iterator is the consumer's to close.
     consumers: list[AsyncIterator[AgentStreamEvent]] = []
-    firstiter, finalizer = sys.get_asyncgen_hooks()
-
-    def track(agen: AsyncGenerator[Any]) -> None:
-        if isinstance(agen, AsyncGeneratorType) and agen.ag_code.co_filename in event_stream_modules:
-            layers.append(agen)
-        if firstiter is not None:  # pragma: no branch
-            firstiter(agen)
 
     async with agent.iter('Hello', usage_limits=usage_limits) as run:
         async for node in run:  # pragma: no branch
             if agent.is_model_request_node(node):
-                sys.set_asyncgen_hooks(track, finalizer)
-                try:
+                with _tracked_async_generators(result_module.__file__, _run_context.__file__) as started:
                     async with node.stream(run.ctx) as stream:
                         consumers.append(aiter(stream))
                         await anext(consumers[0])
-                finally:
-                    sys.set_asyncgen_hooks(firstiter, finalizer)
-                layers = [agen for agen in layers if agen not in consumers]
+                layers = [agen for agen in started if agen not in consumers]
                 assert sorted(agen.ag_code.co_qualname for agen in layers) == expected_layers
                 assert [agen.ag_code.co_qualname for agen in layers if agen.ag_frame is not None] == []
                 break
+
+
+@contextmanager
+def _tracked_async_generators(*modules: str) -> Generator[list[AsyncGeneratorType[Any, Any]]]:
+    """Hold every async generator started in `modules` while the block runs.
+
+    Held, so the garbage collector can't close one its consumer left suspended: a generator its consumer closed has no
+    frame left, and one it abandoned still has one.
+    """
+    started: list[AsyncGeneratorType[Any, Any]] = []
+    firstiter, finalizer = sys.get_asyncgen_hooks()
+
+    def track(agen: AsyncGenerator[Any]) -> None:
+        if isinstance(agen, AsyncGeneratorType) and agen.ag_code.co_filename in modules:
+            started.append(agen)
+        if firstiter is not None:  # pragma: no branch
+            firstiter(agen)
+
+    sys.set_asyncgen_hooks(track, finalizer)
+    try:
+        yield started
+    finally:
+        sys.set_asyncgen_hooks(firstiter, finalizer)
+
+
+@pytest.mark.parametrize('end_strategy', ['early', 'graceful', 'exhaustive'])
+async def test_a_tool_error_closes_the_tool_call_event_stream(end_strategy: EndStrategy) -> None:
+    """A tool error ending the run closes the generator that yields the parallel calls' events, rather than the GC.
+
+    Not a VCR test: what it checks is whether an in-process generator still has a frame, which no recorded provider
+    exchange shows.
+    """
+
+    def call_tools(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(
+            parts=[ToolCallPart('fine', {}, tool_call_id='a'), ToolCallPart('broken', {}, tool_call_id='b')]
+        )
+
+    agent = Agent(FunctionModel(call_tools), end_strategy=end_strategy)
+
+    @agent.tool_plain
+    def fine() -> str:
+        return 'ok'
+
+    @agent.tool_plain
+    def broken() -> str:
+        raise RuntimeError('the tool broke')
+
+    with _tracked_async_generators(_tool_execution.__file__) as started:
+        with pytest.raises(RuntimeError, match='the tool broke'):
+            await agent.run('go')
+    pulls = [agen for agen in started if agen.ag_code.co_qualname == '_iter_completed_or_buffered']
+    assert pulls
+    assert [agen for agen in pulls if agen.ag_frame is not None] == []
+
+
+@pytest.mark.parametrize('method', ['stream_text', 'stream_output', 'stream_response'])
+async def test_closing_a_run_stream_iterator_closes_what_it_reads(
+    method: Literal['stream_text', 'stream_output', 'stream_response'],
+) -> None:
+    """Closing one of `StreamedRunResult`'s iterators early closes the generators beneath it.
+
+    That includes the event pull `run_stream()` read up to the final result and cut there. The first item each
+    iterator yields comes from what that pull already read, so
+    `test_closing_an_agent_stream_iterator_closes_its_event_pull` covers a pull an iterator opens itself. Not a VCR
+    test: what it checks is whether in-process generators still have a frame, which no recorded provider exchange
+    shows.
+    """
+
+    async def stream_function(_messages: list[ModelMessage], _: AgentInfo) -> AsyncIterator[str]:
+        for piece in ('aa', 'bb', 'cc'):  # pragma: no branch
+            yield piece
+
+    agent = Agent(FunctionModel(stream_function=stream_function))
+    with _tracked_async_generators(result_module.__file__) as started:
+        async with agent.run_stream('Hello') as result:
+            items = getattr(result, method)(debounce_by=None)
+            await anext(items)
+            await items.aclose()
+    assert {'AgentStream._pull_shared', f'AgentStream.{method}', f'StreamedRunResult.{method}'} <= {
+        agen.ag_code.co_qualname for agen in started
+    }
+    assert [agen.ag_code.co_qualname for agen in started if agen.ag_frame is not None] == []
+
+
+@pytest.mark.parametrize(
+    ('method', 'reader'),
+    [
+        ('stream_text', 'AgentStream._stream_text_deltas_ungrouped'),
+        ('stream_response', 'AgentStream._model_response_events'),
+    ],
+)
+async def test_closing_an_agent_stream_iterator_closes_its_event_pull(
+    method: Literal['stream_text', 'stream_response'], reader: str
+) -> None:
+    """Closing an `AgentStream` iterator mid-stream closes the event pull its reader opened.
+
+    Not a VCR test: what it checks is whether in-process generators still have a frame, which no recorded provider
+    exchange shows.
+    """
+
+    async def stream_function(_messages: list[ModelMessage], _: AgentInfo) -> AsyncIterator[str]:
+        for piece in ('aa', 'bb', 'cc'):  # pragma: no branch
+            yield piece
+
+    agent = Agent(FunctionModel(stream_function=stream_function))
+    async with agent.iter('Hello') as run:
+        async for node in run:  # pragma: no branch
+            if agent.is_model_request_node(node):
+                with _tracked_async_generators(result_module.__file__) as started:
+                    async with node.stream(run.ctx) as stream:
+                        items = getattr(stream, method)(debounce_by=None)
+                        await anext(items)
+                        await items.aclose()
+                assert {reader, 'AgentStream._pull_shared'} <= {agen.ag_code.co_qualname for agen in started}
+                assert [agen.ag_code.co_qualname for agen in started if agen.ag_frame is not None] == []
+                break
+
+
+@pytest.mark.parametrize('layer', [None, 'request_timeout', 'fallback_request_timeout', 'special_tokens'])
+@pytest.mark.parametrize('read', [0, 1])
+async def test_leaving_run_stream_early_closes_the_model_stream(
+    read: int, layer: Literal['request_timeout', 'fallback_request_timeout', 'special_tokens'] | None
+) -> None:
+    """Leaving `run_stream()` before the model's stream ends closes every generator the model stream stacks.
+
+    That is the continuation wrapper every model call goes through, the segment it reads, the timing layer and the
+    model's own event iterator, rather than leaving them for the garbage collector to close on whatever event loop
+    runs next (#20143). A request deadline and special-token restoring each add a layer that has to close what it
+    reads too; behind a `FallbackModel`, the deadline wraps the segment's own stream rather than the continuation.
+    Not a VCR test: what it checks is whether in-process generators still have a frame, which no recorded
+    provider exchange shows.
+    """
+    profile = ModelProfile(may_tokenize_special_tokens_in_content=True) if layer == 'special_tokens' else None
+    model = TestModel(custom_output_text='one two three', profile=profile)
+    agent = Agent(FallbackModel(model) if layer == 'fallback_request_timeout' else model)
+    deadline = layer in ('request_timeout', 'fallback_request_timeout')
+    settings: models.ModelSettings = {'request_timeout': 60.0} if deadline else {}
+    modules = (
+        models.__file__,
+        _continuation.__file__,
+        _request_timeout.__file__,
+        _special_tokens.__file__,
+        test_model_module.__file__,
+    )
+    with _tracked_async_generators(*modules) as started:
+        async with agent.run_stream('Hello', model_settings=settings) as result:
+            items = result.stream_text(delta=True, debounce_by=None)
+            for _ in range(read):
+                await anext(items)
+            await _utils.aclose_if_supported(items)
+    names = {agen.ag_code.co_qualname for agen in started}
+    assert {
+        'StreamedResponse._timed_provider_events',
+        '_ContinuationStreamedResponse._get_event_iterator',
+        'TestStreamedResponse._get_event_iterator',
+    } <= names
+    assert ('RequestDeadline.iterate' in names) == deadline
+    assert ('_restored_events' in names) == (layer == 'special_tokens')
+    assert [agen.ag_code.co_qualname for agen in started if agen.ag_frame is not None] == []
+
+
+@pytest.mark.parametrize('request_timeout', [None, 60.0])
+async def test_leaving_model_request_stream_early_closes_the_model_stream(request_timeout: float | None) -> None:
+    """Breaking out of `model_request_stream()` closes every generator of the model's stream when the block is left.
+
+    An `async for` the consumer broke out of doesn't close them, so they'd otherwise be left for the garbage collector
+    to close on whatever event loop runs next (#20150). Not a VCR test: what it checks is whether in-process generators
+    still have a frame, which no recorded provider exchange shows.
+    """
+    settings: models.ModelSettings = {'request_timeout': request_timeout} if request_timeout else {}
+    modules = (models.__file__, _request_timeout.__file__, test_model_module.__file__)
+    with _tracked_async_generators(*modules) as started:
+        async with model_request_stream(
+            TestModel(custom_output_text='one two three'),
+            [ModelRequest.user_text_prompt('Hello')],
+            model_settings=settings,
+        ) as stream:
+            async for _ in stream:  # pragma: no branch
+                break
+    names = {agen.ag_code.co_qualname for agen in started}
+    assert {'StreamedResponse._timed_provider_events', 'TestStreamedResponse._get_event_iterator'} <= names
+    assert ('RequestDeadline.iterate' in names) == (request_timeout is not None)
+    assert [agen.ag_code.co_qualname for agen in started if agen.ag_frame is not None] == []
 
 
 async def test_run_stream_events_break_cleanup():
@@ -8401,6 +8954,35 @@ async def test_stream_rejection_under_eager_task_factory():
     assert run.result is not None
     assert run.result.output == 'hello back'
     assert [(event.response.text, event.run_step) for event in rejected] == [('hello back', 1)]
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason='`asyncio.eager_task_factory` needs Python 3.12')
+async def test_stream_replaced_by_wrap_model_request_driving_its_handler_under_eager_task_factory():
+    """A `wrap_model_request` that stops its handler mid-stream and answers itself does so under an eager task factory too.
+
+    The hook resumes its handler without the event loop, so the handler stops while the task running the hook is still
+    being created. Not a VCR test: the task factory, not the response, decides when the handler runs.
+    """
+
+    class DrivesHandlerByHand(AbstractCapability[None]):
+        async def wrap_model_request(
+            self, ctx: RunContext[None], *, request_context: ModelRequestContext, handler: WrapModelRequestHandler
+        ) -> ModelResponse:
+            handling = handler(request_context)
+            assert inspect.iscoroutine(handling)
+            # Runs the handler to its first suspension, stops it there without the event loop, then drops it.
+            handling.send(None)
+            handling.throw(RuntimeError('stop'))
+            handling.close()
+            return ModelResponse(parts=[TextPart('replacement')])
+
+    agent = Agent(TestModel(custom_output_text='hello back'), deps_type=NoneType, capabilities=[DrivesHandlerByHand()])
+
+    with _eager_task_factory():
+        async with agent.run_stream('hello') as result:
+            output = await result.get_output()
+
+    assert output == 'replacement'
 
 
 # endregion

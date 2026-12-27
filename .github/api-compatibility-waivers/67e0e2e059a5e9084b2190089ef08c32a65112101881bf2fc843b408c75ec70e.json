@@ -1,0 +1,5 @@
+{
+  "against": "v2.79.0",
+  "reason": "The deprecated `SubAgents(tool_retries=)` and `ExaAgent(timeout_ms=)` aliases default to a not-passed sentinel, so every use warns, and `ShellToolset.run_command` takes `timeout_seconds` as a validation alias of `timeout` instead of a parameter, so tool-call hooks see one field (#12986). Model tool calls with `timeout_seconds` still validate.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/16797"
+}

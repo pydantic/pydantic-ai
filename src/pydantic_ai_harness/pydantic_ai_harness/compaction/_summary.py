@@ -2,14 +2,24 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Generic, TypeGuard
 
 from typing_extensions import TypeIs
 
-from pydantic_ai.messages import CompactionPart, ModelMessage, ModelRequest, ModelRequestPart, ModelResponsePart
+from pydantic_ai.capabilities.abstract import _held_to_ceiling  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai.messages import (
+    CompactionPart,
+    ModelMessage,
+    ModelRequest,
+    ModelRequestPart,
+    ModelResponsePart,
+    SystemPromptPart,
+)
+from pydantic_ai.tools import AgentDepsT, RunContext
+from pydantic_ai.usage import RequestUsage
+from pydantic_ai_harness._provenance import harness_origin
 
 SUMMARY_METADATA_KEY = 'pydantic-ai-harness.compaction.summary.v1'
 """`CompactionPart.metadata` key marking a summary `SummarizingCompaction` wrote.
@@ -36,6 +46,8 @@ class WrittenSummary:
     created_at: datetime
     summary_calls: int = 1
     """The number of requests the summary was written in; a result recorded before it was kept wrote it in one."""
+    usage: RequestUsage | None = None
+    """The tokens and cost of writing it; a result recorded before it was kept counted them in the run's usage."""
 
 
 def summary_request(summary: str, created_at: datetime | None = None) -> ModelRequest:
@@ -83,14 +95,79 @@ def is_summary_part(part: ModelRequestPart | ModelResponsePart) -> TypeIs[Compac
     )
 
 
-def without_summaries(messages: Sequence[ModelMessage]) -> list[ModelMessage]:
-    """*messages* without the summaries `SummarizingCompaction` wrote, dropping a request left with nothing else."""
-    out: list[ModelMessage] = []
+SUMMARY_PREFIX = 'Summary of previous conversation:\n\n'
+"""The text opening the summary `SystemPromptPart` that earlier releases wrote; summaries are now a `CompactionPart`."""
+
+
+def is_legacy_summary(part: ModelRequestPart | ModelResponsePart) -> TypeGuard[SystemPromptPart]:
+    """Whether *part* is a summary written by a release that stored it as a system prompt.
+
+    Recognized by its text, since those releases set no metadata on it, so a user system prompt that opens with the
+    same sentence counts too. A system prompt a harness capability marked with its `origin`, such as a lasting
+    `SystemReminders` reminder, is that capability's and never a summary.
+    """
+    return (
+        isinstance(part, SystemPromptPart)
+        and part.content.startswith(SUMMARY_PREFIX)
+        and harness_origin(part.metadata) is None
+    )
+
+
+def migrate_legacy_summaries(messages: list[ModelMessage]) -> list[ModelMessage]:
+    """*messages* with the summary an earlier release stored as a system prompt rewritten as today's summary.
+
+    A model wrote that summary, but as a `SystemPromptPart` it's sent as the application's own words. It becomes the
+    `CompactionPart` `SummarizingCompaction` writes today, which is sent as data from the summarization model, in the
+    request it was in, after that request's leading system prompts. Each pass of those releases put its summary ahead
+    of the older ones and folded them into it, so the first is the newest, and the older ones are left out. A
+    request-scoped prompt, such as a `SystemReminders` reminder, is never a summary, whatever its text. Returns
+    *messages* itself when there's none.
+    """
+    if not any(isinstance(message, ModelRequest) and any(map(_migrates, message.parts)) for message in messages):
+        return messages
+    migrated: list[ModelMessage] = []
+    newest_found = False
     for message in messages:
-        if isinstance(message, ModelRequest) and any(is_summary_part(part) for part in message.parts):
-            parts = [part for part in message.parts if not is_summary_part(part)]
-            if not parts:
-                continue
-            message = replace(message, parts=parts)
-        out.append(message)
-    return out
+        if not (isinstance(message, ModelRequest) and any(map(_migrates, message.parts))):
+            migrated.append(message)
+            continue
+        parts = _migrated_parts(message, keep_newest=not newest_found)
+        newest_found = True
+        if parts:
+            migrated.append(replace(message, parts=parts))
+    return migrated
+
+
+def _migrated_parts(message: ModelRequest, *, keep_newest: bool) -> list[ModelRequestPart]:
+    """*message*'s parts without its legacy summaries, plus, when *keep_newest*, the first as today's summary."""
+    parts = [part for part in message.parts if not _migrates(part)]
+    if keep_newest:
+        newest = next(part for part in message.parts if _migrates(part))
+        [summary] = summary_request(newest.content[len(SUMMARY_PREFIX) :], newest.timestamp).parts
+        leading = next(
+            (index for index, part in enumerate(parts) if not isinstance(part, SystemPromptPart)), len(parts)
+        )
+        parts.insert(leading, summary)
+    return parts
+
+
+def _migrates(part: ModelRequestPart) -> TypeGuard[SystemPromptPart]:
+    # A dynamic prompt is the application's own, written again by its function: earlier releases' summaries had
+    # neither a `dynamic_ref` nor a `context_id`.
+    return is_legacy_summary(part) and part.scope != 'request' and part.dynamic_ref is None and part.context_id is None
+
+
+class MigratesLegacySummaries(Generic[AgentDepsT]):
+    """Rewrites the summaries earlier releases stored as system prompts, in the run's history, before each request.
+
+    Mixed into every compaction strategy, so an agent compacting with any of them stops sending a model-written summary
+    as the application's own words. See `migrate_legacy_summaries`. A strategy lowered below `'operator'` leaves the
+    history as it is: what its `process_history` returns is held to its authority, which refuses a `CompactionPart`
+    that isn't a compaction's result, so it can't rewrite the summary.
+    """
+
+    async def process_history(self, ctx: RunContext[AgentDepsT], messages: list[ModelMessage]) -> list[ModelMessage]:
+        # The same test core uses to hold what `process_history` returns, so the two can't drift apart.
+        if _held_to_ceiling(ctx, 'process_history') is not None:
+            return messages
+        return migrate_legacy_summaries(messages)

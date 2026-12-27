@@ -28,7 +28,6 @@ from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
 from pydantic_ai_pax.ui.prompt.prompt_transcript import TranscriptBuffer
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.rendering import (
-    LinkOutput,
     PartWriter,
     color_system,
     render_markdown,
@@ -228,7 +227,7 @@ async def test_part_end_writes_queued_text_at_once(
 
     # A tick an hour apart: only the first can run before the part ends, so the count does not depend on the clock.
     def make_writer(self: StreamRenderer, output: IO[str]) -> PartWriter:
-        return PartWriter(LinkOutput(output=output), tick_interval=3600, catch_up_seconds=0.5, min_chars_per_tick=1)
+        return PartWriter(output, tick_interval=3600, catch_up_seconds=0.5, min_chars_per_tick=1)
 
     monkeypatch.setattr(StreamRenderer, '_make_writer', make_writer)
 

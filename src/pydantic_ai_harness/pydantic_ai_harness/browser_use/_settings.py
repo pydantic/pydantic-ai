@@ -137,7 +137,10 @@ class BrowserAgentSettings:
     """Include the contents of files the agent wrote in its final message."""
 
     save_conversation_path: str | Path | None = None
-    """Write the full sub-agent conversation to this path for debugging."""
+    """Write the full sub-agent conversation to this path for debugging.
+
+    The path is on the machine running the agent, not in the workspace.
+    """
 
     save_conversation_path_encoding: str | None = 'utf-8'
     """Encoding for the saved conversation file."""

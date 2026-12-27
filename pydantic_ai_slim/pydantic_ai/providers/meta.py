@@ -1,9 +1,11 @@
 from __future__ import annotations as _annotations
 
-import os
 from typing import Literal, overload
 
+from pydantic import SecretStr
+
 from pydantic_ai import ModelProfile
+from pydantic_ai._utils import secret_value
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.profiles import merge_profile
 from pydantic_ai.profiles.meta import muse_model_profile
@@ -23,6 +25,7 @@ else:
     )
 
 MetaModelName = Literal[
+    'muse-ember-1.1',
     'muse-spark-1.3',
     'muse-spark-1.3-contributor',
     'muse-wonder-1.0',
@@ -35,6 +38,8 @@ See <https://dev.meta.ai/docs/models> for an up to date list of models.
 
 class MetaProvider(_OpenAISDKProvider):
     """Provider for Meta's Model API (Muse models)."""
+
+    credential_env_vars = ('META_API_KEY',)
 
     @property
     def name(self) -> str:
@@ -61,10 +66,12 @@ class MetaProvider(_OpenAISDKProvider):
     def __init__(self, *, base_url: str | None = None) -> None: ...
 
     @overload
-    def __init__(self, *, api_key: str, base_url: str | None = None) -> None: ...
+    def __init__(self, *, api_key: str | SecretStr, base_url: str | None = None) -> None: ...
 
     @overload
-    def __init__(self, *, api_key: str, base_url: str | None = None, http_client: _OpenAIHTTPClient) -> None: ...
+    def __init__(
+        self, *, api_key: str | SecretStr, base_url: str | None = None, http_client: _OpenAIHTTPClient
+    ) -> None: ...
 
     @overload
     def __init__(self, *, openai_client: AsyncOpenAI | None = None) -> None: ...
@@ -72,7 +79,7 @@ class MetaProvider(_OpenAISDKProvider):
     def __init__(
         self,
         *,
-        api_key: str | None = None,
+        api_key: str | SecretStr | None = None,
         base_url: str | None = None,
         openai_client: AsyncOpenAI | None = None,
         http_client: _OpenAIHTTPClient | None = None,
@@ -86,7 +93,8 @@ class MetaProvider(_OpenAISDKProvider):
             openai_client: An existing `AsyncOpenAI` client to use. If provided, `api_key`, `base_url` and `http_client` must be `None`.
             http_client: An existing `httpx2.AsyncClient` or legacy `httpx.AsyncClient` to use for making HTTP requests.
         """
-        api_key = api_key or os.getenv('META_API_KEY')
+        api_key = secret_value(api_key)
+        api_key = api_key or self.credential_from_env()
         if not api_key and openai_client is None:
             raise UserError(
                 'Set the `META_API_KEY` environment variable or pass it via '

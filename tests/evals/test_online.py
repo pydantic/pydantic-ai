@@ -17,12 +17,20 @@ from typing import TYPE_CHECKING, Any
 import anyio
 import pytest
 
+from .._inline_snapshot import snapshot
 from ..conftest import try_import
 
 with try_import() as imports_successful:
+    from pydantic_ai import Agent
+    from pydantic_ai.models.instrumented import InstrumentationSettings
     from pydantic_evals import _online
     from pydantic_evals.dataset import increment_eval_metric, set_eval_attribute
-    from pydantic_evals.evaluators import EvaluationResult, Evaluator, EvaluatorContext, EvaluatorFailure
+    from pydantic_evals.evaluators import (
+        EvaluationResult,
+        Evaluator,
+        EvaluatorContext,
+        EvaluatorFailure,
+    )
     from pydantic_evals.evaluators.evaluator import EvaluatorOutput
     from pydantic_evals.online import (
         DEFAULT_CONFIG,
@@ -40,6 +48,8 @@ with try_import() as imports_successful:
         wait_for_evaluations,
     )
     from pydantic_evals.otel.span_tree import SpanTree
+
+    from .utils import QuoteInReason, RaiseQuoting
 
 with try_import() as logfire_import_successful:
     from logfire.testing import CaptureLogfire
@@ -689,6 +699,46 @@ async def test_scoring_run_id_shared_within_one_call(capfire: CaptureLogfire):
     assert len({str(r['logfire.scorer.run_id']) for r in first_call}) == 1
     assert len({str(r['logfire.scorer.run_id']) for r in second_call}) == 1
     assert first_call[0]['logfire.scorer.run_id'] != second_call[0]['logfire.scorer.run_id']
+
+
+@needs_logfire
+async def test_evaluate_keeps_content_under_instrument_all_without_content(capfire: CaptureLogfire):
+    """A function evaluated with `@evaluate` has no `include_content` to follow, even when `instrument_all` sets one.
+
+    Not a VCR test: it checks the telemetry this process emits, and no provider request is made for a cassette to record.
+    """
+    Agent.instrument_all(InstrumentationSettings(include_content=False))
+
+    @evaluate(QuoteInReason(), RaiseQuoting())
+    async def answer(prompt: str) -> str:
+        return 'output-sentinel'
+
+    await answer('prompt-sentinel')
+    await wait_for_evaluations()
+
+    events = {
+        str(attributes['gen_ai.evaluation.name']): (
+            record.log_record.body,
+            attributes.get('gen_ai.evaluation.explanation'),
+        )
+        for record in capfire.log_exporter.get_finished_logs()
+        for attributes in [dict(record.log_record.attributes or {})]
+    }
+    assert events == snapshot(
+        {
+            'QuoteInReason': ('evaluation: QuoteInReason=False', "{'prompt': 'prompt-sentinel'} gave output-sentinel"),
+            'RaiseQuoting': (
+                "evaluation: RaiseQuoting failed: ValueError: could not judge {'prompt': 'prompt-sentinel'}",
+                "ValueError: could not judge {'prompt': 'prompt-sentinel'}",
+            ),
+        }
+    )
+    assert [
+        (event.attributes or {}).get('exception.message')
+        for span in capfire.exporter.exported_spans
+        for event in span.events
+        if event.name == 'exception'
+    ] == snapshot(["could not judge {'prompt': 'prompt-sentinel'}"])
 
 
 @needs_logfire

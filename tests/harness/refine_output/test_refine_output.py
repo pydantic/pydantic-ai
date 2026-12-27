@@ -8,7 +8,7 @@ import pytest
 from pydantic import BaseModel
 
 from pydantic_ai import Agent, AgentRunResult, DeferredToolRequests, PendingModelResponse, RunContext
-from pydantic_ai.capabilities import AbstractCapability, Hooks
+from pydantic_ai.capabilities import AbstractCapability, CompactionThreshold, Hooks
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     AgentStreamEvent,
@@ -96,8 +96,11 @@ class TestRefineOutput:
         def summarize(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             return ModelResponse(parts=[TextPart('The agent looked.')])
 
-        compaction = SummarizingCompaction(model=FunctionModel(summarize), max_messages=6, keep_messages=4)
-        agent = Agent(FunctionModel(model), capabilities=[RefineOutput(instructions='Review.'), compaction])
+        compaction = SummarizingCompaction(model=FunctionModel(summarize), keep_messages=4)
+        agent = Agent(
+            FunctionModel(model),
+            capabilities=[RefineOutput(instructions='Review.'), CompactionThreshold(tokens=1), compaction],
+        )
 
         @agent.tool_plain
         def look() -> str:

@@ -3,7 +3,6 @@ from __future__ import annotations as _annotations
 from dataclasses import dataclass, field
 from typing import Annotated, ClassVar, Literal, NotRequired, assert_never
 
-import httpx2
 from pydantic import Field, JsonValue, TypeAdapter, ValidationError
 from typing_extensions import TypedDict
 
@@ -32,11 +31,12 @@ from .decision import (
 )
 
 try:
-    from google.genai import Client, errors
+    from google.genai import Client
     from google.genai.types import HttpOptionsDict, PartMediaResolution, PartMediaResolutionLevel
 
     from ..providers.google import GoogleProvider
     from .google import (
+        _MAPPED_API_ERRORS,  # pyright: ignore[reportPrivateUsage]
         _map_api_error,  # pyright: ignore[reportPrivateUsage]
         _request_http_options,  # pyright: ignore[reportPrivateUsage]
     )
@@ -52,8 +52,8 @@ __all__ = (
     'GoogleDecisionsModelSettings',
 )
 
-GoogleDecisionsModelName = str | Literal['gemini-decision-1']
-"""The ID of the Gemini decision model to ask, such as `gemini-decision-1`."""
+GoogleDecisionsModelName = str | Literal['gemini-decision-1', 'gemini-decision-2']
+"""The ID of the Gemini decision model to ask, such as `gemini-decision-2`."""
 
 
 class GoogleDecisionsModelSettings(DecisionModelSettings, total=False):
@@ -84,7 +84,7 @@ class GoogleDecisionsModel(DecisionModel[Client]):
         irreversible: bool = Field(description='Would running this destroy data or leak secrets?')
 
 
-    agent = Agent('google-decisions:gemini-decision-1', output_type=Handling)
+    agent = Agent('google-decisions:gemini-decision-2', output_type=Handling)
     ...
     ```
 
@@ -134,7 +134,7 @@ class GoogleDecisionsModel(DecisionModel[Client]):
         """Initialize a Google Decisions model.
 
         Args:
-            model_name: The name of the Gemini decision model to use, such as `gemini-decision-1`.
+            model_name: The name of the Gemini decision model to use, such as `gemini-decision-2`.
             provider: The provider to use for the API's URL and key: a
                 [`GoogleProvider`][pydantic_ai.providers.google.GoogleProvider], as for
                 [`GoogleModel`][pydantic_ai.models.google.GoogleModel], or `'google'` (the default) or `'google-decisions'`,
@@ -191,13 +191,13 @@ class GoogleDecisionsModel(DecisionModel[Client]):
             'questions': {key: _question(request.questions[name]) for key, name in names.items()},
         }
         try:
-            # google-genai's method for this endpoint needs 3.2, above the `google` extra's `<3` cap
-            # (https://github.com/pydantic/pydantic-ai/issues/12732), so the request goes through the client's own API
-            # client, with the provider's credentials, URL, API version, headers and retries.
+            # google-genai's method for this endpoint needs 3.2, above the `google` extra's floor of 2.34, so the
+            # request goes through the client's own API client, with the provider's credentials, URL, API version,
+            # headers and retries.
             response = await self.client._api_client.async_request(  # pyright: ignore[reportPrivateUsage]
                 'post', 'decisions', body, http_options
             )
-        except (errors.APIError, httpx2.TransportError, httpx2.HTTPStatusError) as e:
+        except _MAPPED_API_ERRORS as e:
             raise _map_api_error(e, self._model_name, self.system) from e
 
         try:

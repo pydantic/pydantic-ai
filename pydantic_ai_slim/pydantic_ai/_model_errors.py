@@ -2,12 +2,14 @@
 
 from __future__ import annotations as _annotations
 
-from collections.abc import Iterator, Mapping
-from typing import Protocol, cast
+import re
+import sys
+from collections.abc import Iterator, Mapping, Set as AbstractSet
+from typing import TYPE_CHECKING, Protocol, cast
 
 import pydantic_core
 
-from ._utils import is_str_dict
+from ._utils import TOOL_NAME_SANITIZER, is_str_dict
 from .exceptions import (
     ModelAPIError,
     ModelAuthenticationError,
@@ -24,6 +26,9 @@ from .exceptions import (
     ModelUnavailableError,
     TransportPhase,
 )
+
+if TYPE_CHECKING:
+    from .tools import ToolDefinition
 
 HTTPErrorCategory = type[
     ModelRateLimitError
@@ -123,6 +128,29 @@ def openai_compatible_status(code: str | None, error_type: str | None) -> int | 
         # Gateways like OpenRouter send the HTTP status itself as the `code`.
         return int(code)
     return None
+
+
+def rejects_forced_tool_choice(status_code: int | None, message: object, param: object = None) -> bool:
+    """Whether an OpenAI-compatible 400 says it rejects the request's `tool_choice`, e.g. one that only accepts `"auto"`.
+
+    That's an error whose `param` is `tool_choice`, or whose message names `tool_choice` as something it only
+    supports, or doesn't support, so a rejection that merely quotes the request isn't taken for one. The caller must
+    know the request sent a forced `tool_choice`, or the rejection could be of anything else about it.
+    """
+    if status_code != 400:
+        return False
+    if param == 'tool_choice':
+        return True
+    return (
+        isinstance(message, str) and 'tool_choice' in message.lower() and _SUPPORTED_OR_ONLY.search(message) is not None
+    )
+
+
+_SUPPORTED_OR_ONLY = re.compile(r'\bsupport|\bonly\b', re.IGNORECASE)
+"""What a message naming `tool_choice` also says to reject it, like Meta's `only "auto" is supported for tool_choice`.
+
+Meta's is the only real provider message this has been checked against. A provider that rejects a forced `tool_choice`
+in other words, without a `param`, isn't recognized; add its wording here, with a test, once it's seen."""
 
 
 def openai_compatible_category(
@@ -436,6 +464,74 @@ def bedrock_code_category(code: str | None, message: object) -> HTTPErrorCategor
             return None
 
 
+_TOOL_DEFINITION_NAME_FIELD = re.compile(r'\btools[\[.]\d+\]?(?:\.(?:function|custom|member|toolSpec))*\.name\b')
+"""A provider message field path that names a tool definition's `name`.
+
+OpenAI Chat sends `tools[0].function.name`, OpenAI Responses `tools[0].name`, Anthropic `tools.0.custom.name`, and
+Bedrock Converse `toolConfig.tools.1.member.toolSpec.name`, each pinned by a recorded 400 in the provider tests.
+Only those recorded wrapper segments are allowed between the tool index and `name`, so a name in message history
+(`messages[1].tool_calls[0].function.name`), a tool schema property (`tools[0].function.parameters.properties.name`,
+Anthropic's `tools.0.input_schema.properties.name`), or a `tool_choice` never matches.
+"""
+
+
+def invalid_tool_name_hint(
+    status_code: int,
+    message: object,
+    tool_defs: Mapping[str, ToolDefinition] | None,
+    url_derived_toolset_ids: AbstractSet[str] | None = None,
+) -> str | None:
+    """A hint naming a request's tools whose names a provider rejected as outside `[a-zA-Z0-9_-]`, if it did.
+
+    `message` is the provider's error message and `tool_defs` the request's tool definitions. The hint names each
+    offending tool, its `toolset_id` when set, and how to rename it. It's `None` unless the status is 400, the
+    message points at a tool definition's name field, and a tool in the request has such a name. Toolset ids
+    derived from an MCP server's URL are never named: they identify a private endpoint, like everywhere else the
+    library masks them.
+    """
+    if status_code != 400 or not isinstance(message, str) or not _TOOL_DEFINITION_NAME_FIELD.search(message):
+        return None
+    url_derived_ids = url_derived_toolset_ids or frozenset()
+    invalid = [tool_def for tool_def in (tool_defs or {}).values() if TOOL_NAME_SANITIZER.search(tool_def.name)]
+    if not invalid:
+        return None
+    # A `toolset_id` is user-chosen, except the framework's own role ids (`<agent>`, `<output>`), which name no
+    # toolset the user registered, and ids derived from an MCP server's URL, which name a private endpoint.
+    shown = ', '.join(
+        f'{tool_def.name!r}'
+        + (
+            f' (toolset {toolset_id!r})'
+            if (toolset_id := tool_def.toolset_id)
+            and not toolset_id.startswith('<')
+            and toolset_id not in url_derived_ids
+            else ''
+        )
+        for tool_def in invalid[:5]
+    )
+    more = f' and {len(invalid) - 5} more' if len(invalid) > 5 else ''
+    return (
+        f'This API only accepts letters, digits, `_` and `-` in a tool name, which rules out {shown}{more}. '
+        'Rename a tool with `name=` where it is defined or with `.renamed()` on its toolset, or change the prefix '
+        'that adds the characters'
+    )
+
+
+BEDROCK_STREAM_EXCEPTION_STATUS_CODES: dict[str, int] = {
+    'throttlingexception': 429,
+    'serviceunavailableexception': 503,
+    'internalserverexception': 500,
+    'validationexception': 400,
+    'modelstreamerrorexception': 424,
+    'modeltimeoutexception': 408,
+}
+"""The HTTP status Bedrock documents for each exception event in a response stream, by its lowercased code.
+
+See https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_ConverseStreamOutput.html and
+https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_ResponseStream.html. A
+`modelStreamErrorException` also has an `originalStatusCode`, but botocore leaves it out of the error it raises.
+"""
+
+
 def stream_error(model_name: str, message: str, body: object) -> ModelAPIError:
     """Map an error object sent inside a 200 stream by an OpenAI-compatible API, classified by its `code` or `type`.
 
@@ -526,6 +622,41 @@ def bedrock_credential_error(model_name: str, error: Exception) -> ModelConnecti
     """
     message = f'Failed to retrieve AWS credentials (`{type(error).__name__}`)'
     return connection_error(model_name, message, error, timeout=False)
+
+
+def google_credential_error(model_name: str, error: Exception, *, permanent: bool) -> ModelAPIError:
+    """The `ModelAPIError` for a google-auth `error` refreshing Google credentials, with a fixed message.
+
+    google-auth refreshes credentials while `google.genai` builds a request. Its message can hold the token
+    endpoint's response data or a credential executable's output, so it's only on `__cause__`.
+
+    The caller classifies with `isinstance` against google-auth's types, which this module needn't import:
+    a transport failure, a `RefreshError` google-auth marks `retryable` (its token-endpoint client sets
+    that from the status and body), or a `RefreshError` caused by a transport failure (Compute Engine
+    credentials wrap a metadata-server outage that way, without marking it retryable), is a
+    `ModelConnectionError`, which waiting may fix. Any other `RefreshError` — a revoked refresh token, a
+    missing token file, an unflagged IAM impersonation failure — is a `ModelAuthenticationError`, which
+    `FallbackModel` still falls back on but transient-error retries do not retry.
+    """
+    message = f'Failed to retrieve Google credentials (`{type(error).__name__}`)'
+    if permanent:
+        return ModelAuthenticationError(model_name=model_name, message=message)
+    return connection_error(model_name, message, error, timeout=False)
+
+
+def aws_credential_retrieval_errors() -> tuple[type[Exception], ...]:
+    """The botocore errors that `bedrock_credential_error` maps, or none while botocore isn't imported.
+
+    `TokenRetrievalError` isn't one: botocore does not tell a dead SSO login from a transient sso-oidc failure.
+
+    This runs in `except` clauses on the event loop, so it never imports botocore for the first time: that reads from
+    disk. Nothing is lost, as no botocore error can exist before `botocore.exceptions` is imported.
+    """
+    if sys.modules.get('botocore.exceptions') is None:
+        return ()
+    from botocore.exceptions import CredentialRetrievalError, MetadataRetrievalError
+
+    return (CredentialRetrievalError, MetadataRetrievalError)
 
 
 class HTTPStatusResponse(Protocol):

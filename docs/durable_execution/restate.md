@@ -66,7 +66,7 @@ pip/uv-add pydantic-ai "restate_sdk[serde]" hypercorn
 
 Here is a complete example of a durable Pydantic AI agent with Restate:
 
-```python {title="restate_agent.py" test="skip" lint="skip"}
+```python {title="restate_agent.py" test="skip - needs the Restate SDK, which the docs tests do not install" lint="skip"}
 import restate
 from pydantic_ai import Agent, RunContext
 from restate.ext.pydantic import RestateAgent, restate_context

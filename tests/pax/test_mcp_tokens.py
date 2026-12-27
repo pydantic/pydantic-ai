@@ -2,7 +2,11 @@
 
 import importlib.metadata
 import json
+import sqlite3
+import threading
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from pathlib import Path
 
 import anyio
@@ -17,10 +21,11 @@ from pydantic import AnyUrl, HttpUrl
 from termflow.tui.menu import MenuResult
 
 from pydantic_ai import RunContext
+from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.mcp import MCPToolset
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RunUsage
-from pydantic_ai_pax.config.credential_store import load_codex_credentials
+from pydantic_ai_pax.config.credential_store import credential_lock, load_credentials
 from pydantic_ai_pax.mcp import (
     HTTPServer,
     MCPCommand,
@@ -36,6 +41,7 @@ from pydantic_ai_pax.mcp.runtime import (
     sign_in as sign_in_for,
 )
 from pydantic_ai_pax.plugins.sign_in import SignInRequiredError
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.conftest import stored_accounts
 from tests.pax.menu_script import UNTIL_CLOSED, Script, pick, typed
 
@@ -69,7 +75,7 @@ async def test_tokens_survive_a_restart_in_the_keyring(vault: Vault) -> None:
     client = OAuthClientInformationFull(client_id='cid', redirect_uris=[AnyUrl('http://127.0.0.1/cb')])
     await first.set_client_info(client)
     assert stored_accounts() == {'mcp-logfire'}
-    assert 'refresh' in (load_codex_credentials(account='mcp-logfire') or '')
+    assert 'refresh' in (load_credentials(account='mcp-logfire') or '')
 
     restarted = TokenStorageAdapter(TokenStore('logfire'), server_url=URL)
     assert await restarted.get_tokens() == token()
@@ -104,6 +110,38 @@ async def test_unreadable_bundle_means_signing_in_again(vault: Vault) -> None:
     assert await TokenStore('x').get('a') is None
     vault['pydantic-clai2', 'mcp-x'] = 'clai-chunks-v1:broken'
     assert not TokenStore('x').signed_in()
+
+
+@pytest.mark.parametrize('change', ['put', 'forget'])
+def test_writes_wait_for_another_process(vault: Vault, monkeypatch: pytest.MonkeyPatch, change: str) -> None:
+    """A write or sign-out waits on another Pax process's lock rather than clobbering its update.
+
+    Not a VCR test: the lock and the credential are local state; no provider request is made.
+    """
+    store = TokenStore('x')
+
+    def put(key: str) -> None:
+        anyio.run(partial(store.put, key, {'v': 1}))
+
+    write = partial(put, 'b') if change == 'put' else store.forget
+    original = sqlite3.connect
+    locking = threading.Event()
+
+    def connect(path: Path, *, timeout: float) -> sqlite3.Connection:
+        locking.set()
+        return original(path, timeout=timeout)
+
+    # SQLite connections are independent lock participants, just as in separate processes.
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pool.submit(put, 'a').result(timeout=READINESS_WAIT_TIMEOUT)
+        with credential_lock(account='mcp-x', busy='busy'):
+            monkeypatch.setattr(sqlite3, 'connect', connect)
+            writing = pool.submit(write)
+            writing.add_done_callback(lambda _: locking.set())  # Not waiting fails at once, not at the timeout.
+            assert locking.wait(timeout=READINESS_WAIT_TIMEOUT)
+            assert not writing.done()
+        writing.result(timeout=READINESS_WAIT_TIMEOUT)
+    assert stored_accounts() == ({'mcp-x'} if change == 'put' else set())
 
 
 def test_oauth_uses_the_keyring_store() -> None:
@@ -249,3 +287,27 @@ async def test_locked_keyring_does_not_break_status(tmp_path: Path, monkeypatch:
     store.put('docs', HTTPServer(type='http', url=HttpUrl(URL), auth='oauth'))
     assert TokenStore('docs').signed_in() is None
     assert 'oauth    unknown; the keyring could not be read' in await command(['status', 'docs'])
+
+
+class _DummyCapability(AbstractCapability[None]):
+    def __init__(self, client: object) -> None:
+        self.client = client
+
+
+async def test_oauth_sign_in_for_run(vault: Vault, monkeypatch: pytest.MonkeyPatch) -> None:
+    sign_in = OAuthSignIn(name='plugin_demo', service='Demo', setup='/demo login', url=URL)
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    per_run = sign_in.for_run(_DummyCapability)
+
+    assert await per_run(ctx) is None
+
+    await TokenStorageAdapter(TokenStore('plugin_demo'), server_url=URL).set_tokens(token())
+    built = await per_run(ctx)
+    assert isinstance(built, _DummyCapability)
+
+    # Unreadable keyring (`signed_in() -> None`) yields `None`.
+    def unreadable(_self: OAuthSignIn) -> None:
+        return None
+
+    monkeypatch.setattr(OAuthSignIn, 'signed_in', unreadable)
+    assert await per_run(ctx) is None

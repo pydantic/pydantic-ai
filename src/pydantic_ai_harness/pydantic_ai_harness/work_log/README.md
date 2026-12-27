@@ -17,10 +17,6 @@ from pydantic_ai_harness.work_log import FileWorkLogStore
 agent = Agent('openai:gpt-5', capabilities=[WorkLog(FileWorkLogStore('work-logs'))])
 ```
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does,
-> deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade.
-> See the [version policy](https://pydantic.dev/docs/ai/harness/#version-policy).
-
 ```mermaid
 flowchart TB
     accTitle: Work Log: keep every tool result where the model can read it again
@@ -203,16 +199,18 @@ outside the store's directory, and no two IDs share a log, even on a file system
 - **File.** The directory is created on the first write, readable by its owner only (`0700`), and
   each file `0600`; an existing directory is made owner-only, and one that is a symlink or that
   another user owns is refused. The process reads a log's file once, the first time it touches that
-  log, to learn which entries it already holds, then keeps those keys in memory: a long-lived server
-  should call `forget(conversation_id)` when a conversation ends, which drops them and leaves the
-  file. A reset notice names the file's absolute path.
+  log, to learn which entries it already holds, then keeps those keys in memory for the 256 most
+  recently used logs: a log beyond them has its file read again on its next append.
+  `forget(conversation_id)` drops a log's keys sooner, such as when its conversation ends, and
+  leaves the file. A reset notice names the file's absolute path.
 - **Workspace.** The working directory's `.pydantic-ai-harness/` holds a `.gitignore`, so the
   entries stay out of version control, and the agent's own file and shell tools can open them. The
   `Workspace` protocol has no append, so each entry is its own file, named by its `seq` and its
-  key's digest. A search tool that ignores `.gitignore` also finds the copies of files the agent
-  read that the entries hold, as they were when read. The store keeps only file names and keys in memory, until
-  `forget(conversation_id)` drops them: each search reads every entry file, which in a remote sandbox is one round trip per entry. A symlinked log directory or entry
-  file raises `WorkspaceError`. A run with no workspace fails at its start; pass `workspace=` a backend, such as `LocalWorkspaceBackend('/var/work-logs')`, to keep logs in a workspace of their own instead. The agent's file and shell tools can't reach a workspace passed as `workspace=`, so a reset notice then names no handle, as for the in-memory store. `FileSystem`'s default read-only patterns cover `.pydantic-ai-harness/`, but the agent's shell can still write there, so an entry read back from this store can hold what the agent wrote rather than what the tool returned.
+  key's digest. An entry file a crash left empty or cut short counts as not written: reads skip it,
+  and the next append of its key writes it again, so the first append of a key already on disk reads
+  its entry once. A search tool that ignores `.gitignore` also finds the copies of files the agent
+  read that the entries hold, as they were when read. The store keeps only file names and keys in memory, for the 256 most recently used logs per workspace or until `forget(conversation_id)` drops them: each search reads every entry file, which in a remote sandbox is one round trip per entry. A symlinked log directory or entry
+  file raises `WorkspaceError`. A run with no workspace fails at its start; pass `workspace=` a backend, such as `LocalWorkspaceBackend('/var/work-logs')`, to keep logs in a workspace of their own instead. The agent's file and shell tools can't reach a workspace passed as `workspace=`, so a reset notice then names no handle, as for the in-memory store. With a `LocalWorkspace`, or a `LocalWorkspaceBackend` passed as `workspace=`, `.pydantic-ai-harness/` is made owner-only (`0700`) and each entry file the store creates is `0600`, and a directory that another user owns is refused, with `PermissionError`, or with `WorkspaceError` when the store cannot create `work-log/` or `.gitignore` in it. The store also refuses it when reading. `FileSystem`'s default read-only patterns cover `.pydantic-ai-harness/`, but the agent's shell can still write there, so an entry read back from this store can hold what the agent wrote rather than what the tool returned.
 
 Each store numbers entries in memory, one append at a time per log, so it supports one writer process per log. Nothing prunes the file and workspace logs; delete them when you no longer need them.
 

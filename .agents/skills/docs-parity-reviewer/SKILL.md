@@ -45,7 +45,7 @@ problem as a finding (blocking / warning / nit) with a concrete fix.
    test for its control flow. Every block has all imports and capability wiring.
    Class names, params, and defaults match the source. Model ids are unchanged
    -- a changed model id is blocking. Illustrative signature pseudo-code uses
-   `{test="skip"}`.
+   `{test="skip - <reason>"}`.
 3. **README <-> unified doc consistency.** The two agree on install extras,
    option names, defaults, and safety caveats. They need not be identical prose,
    but they must not contradict each other or the code.

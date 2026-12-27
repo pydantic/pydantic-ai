@@ -6,6 +6,7 @@ from typing import assert_never
 
 from . import exceptions, messages
 from ._mcp_compat import mcp_field, mcp_field_value, mcp_optional_field
+from ._system_voice import system_voice
 from .models import (
     _sendable_request_parts,  # pyright: ignore[reportPrivateUsage]
     _unprepared_part_error,  # pyright: ignore[reportPrivateUsage]
@@ -28,7 +29,14 @@ def map_from_mcp_params(params: mcp_types.CreateMessageRequestParams) -> list[me
     pai_messages: list[messages.ModelMessage] = []
     request_parts: list[messages.ModelRequestPart] = []
     if system_prompt := mcp_optional_field(params, 'system_prompt', str):
-        request_parts.append(messages.SystemPromptPart(content=system_prompt))
+        # The server's text. It speaks for the application only when the capability connecting the server is at
+        # operator authority: `mcp._held_system_prompts` holds it to that capability's authority otherwise, when
+        # the run the request is attributed to has one to hold it to. `mcp._sampling_request` refuses the request
+        # instead when a capability below `'operator'` has connected to the server but the request couldn't be
+        # attributed to the run that sent it: outside any run, in a durable unit with no `tool_manager`, or on a
+        # kept-alive connection where the fallback picked the run that opened the session amid several callers
+        # (#18914, #18896).
+        request_parts.append(system_voice(messages.OperatorText(system_prompt)))
     response_parts: list[messages.ModelResponsePart] = []
     tool_names: dict[str, str] = {}
     for msg in params.messages:
@@ -203,10 +211,16 @@ def _map_user_prompt(part: messages.UserPromptPart) -> Iterator[mcp_types.TextCo
     for chunk in chunks:
         if isinstance(chunk, str):
             yield mcp_types.TextContent(type='text', text=chunk)
+        elif isinstance(chunk, messages.TextContent):
+            # A framed part's body, such as a compaction summary, is a list of text items.
+            yield mcp_types.TextContent(type='text', text=chunk.content)
         elif isinstance(chunk, messages.BinaryContent) and chunk.is_image:
             yield mcp_types.ImageContent.model_validate(
                 {'type': 'image', 'data': chunk.base64, 'mimeType': chunk.media_type}
             )
+        elif isinstance(chunk, messages.CachePoint):
+            # MCP sampling has no cache markers, so `CachePoint` is dropped.
+            pass
         # TODO(Marcelo): Add support for audio content.
         else:
             raise NotImplementedError(f'Unsupported content type: {type(chunk)}')

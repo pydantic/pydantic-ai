@@ -304,7 +304,7 @@ Each of `assertions`, `scores`, and `labels` maps a result name to an [`Evaluati
 {"accuracy": {"name": "accuracy", "value": 0.87, "reason": null, "source": {"name": "MyEvaluator", "arguments": null}, "evaluator_version": "v2"}}
 ```
 
-`source` is the evaluator's [`EvaluatorSpec`][pydantic_evals.evaluators.evaluator.EvaluatorSpec], and `evaluator_version` comes from [`get_evaluator_version`][pydantic_evals.evaluators.Evaluator.get_evaluator_version]. When two results in a case share a name, the later ones get the keys `name_2`, `name_3`, and so on, while the `name` field keeps the original name.
+`source` is the evaluator's [`EvaluatorSpec`][pydantic_evals.evaluators.evaluator.EvaluatorSpec], and `evaluator_version` comes from [`get_evaluator_version`][pydantic_evals.evaluators.Evaluator.get_evaluator_version]. When two results in a case share a name, the later ones get the keys `name_2`, `name_3`, and so on, while the `name` field keeps the original name. A failed evaluator still takes its turn in this numbering, so a later same-named result keeps its suffix. [`LLMJudge`][pydantic_evals.evaluators.LLMJudge] and [`StructuredJudge`][pydantic_evals.evaluators.StructuredJudge] hold the names of their results; a failed `StructuredJudge` holds every field it declares, including optional ones that a successful answer of `None` would leave out. Any other evaluator holds its [default evaluation name][pydantic_evals.evaluators.Evaluator.get_default_evaluation_name]. A custom evaluator that returns a mapping without that name can therefore change a later result's suffix when it fails; to avoid this, override [`get_default_evaluation_name`][pydantic_evals.evaluators.Evaluator.get_default_evaluation_name] so that no other evaluator reports that name, and return keys that no other evaluator uses.
 
 If the task raises, the exception is recorded on its `execute {task}` span and on the case span, and the attributes set after the task are absent. With `retry_task`, each failed attempt's `execute {task}` span records that attempt's exception. An exception from a case lifecycle hook is also recorded on the case span.
 
@@ -326,7 +326,7 @@ Check:
 
 1. **Token is set**: `echo $LOGFIRE_TOKEN`
 2. **Configuration is correct**:
-   ```python {test="skip"}
+   ```python {test="skip - needs Logfire credentials"}
    import logfire
 
    logfire.configure(send_to_logfire=True)  # Force sending

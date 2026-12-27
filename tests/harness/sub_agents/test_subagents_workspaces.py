@@ -9,13 +9,22 @@ from typing import Literal
 import anyio
 import pytest
 from pydantic import TypeAdapter
-from typing_extensions import TypeIs
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.exceptions import ModelRetry, UserError
-from pydantic_ai.messages import Authority, ModelMessage, ModelResponse, TextPart, UserPromptPart
+from pydantic_ai.messages import (
+    Authority,
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    TextPart,
+    ToolCallPart,
+    ToolReturnPart,
+    UserPromptPart,
+)
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.toolsets import AbstractToolset
 from pydantic_ai.usage import RunUsage
 from pydantic_ai.workspaces import (
     AuthorityWorkspace,
@@ -37,8 +46,21 @@ from pydantic_ai_harness.sub_agents import (
 from ..file_system.test_windows_paths import DriveBackend
 
 
-def is_toolset(value: object) -> TypeIs[SubAgentToolset[object]]:
-    return isinstance(value, SubAgentToolset)
+def toolset_of(capability: SubAgents[object]) -> AbstractToolset[object]:
+    """The toolset `capability` provides, which is never a toolset function."""
+    toolset = capability.get_toolset()
+    assert isinstance(toolset, AbstractToolset)
+    # Pyright can't narrow the toolset function out of `AgentToolset` after an isinstance check.
+    return toolset  # pyright: ignore[reportUnknownVariableType]
+
+
+def delegating(capability: SubAgents[object]) -> SubAgentToolset[object]:
+    """The `SubAgentToolset` behind `capability.get_toolset()`, which wraps it to count `max_calls`."""
+    toolset = toolset_of(capability)
+    leaves: list[AbstractToolset[object]] = []
+    toolset.apply(leaves.append)
+    (leaf,) = (leaf for leaf in leaves if isinstance(leaf, SubAgentToolset))
+    return leaf
 
 
 @pytest.mark.parametrize('enabled', [False, True])
@@ -90,7 +112,7 @@ async def test_selected_directory_keeps_the_parents_authority(
     (tmp_path / 'uploads' / 'project').mkdir(parents=True)
     default: Authority = 'none' if 'operator' in path_authority.values() else 'operator'
     workspace = AuthorityWorkspace(
-        Workspace(LocalWorkspaceBackend(parent_dir)), authority=default, path_authority=path_authority
+        Workspace(LocalWorkspaceBackend(parent_dir)), authority={'.': default, **path_authority}
     )
     await _assert_delegate_levels(workspace, directory, expected)
 
@@ -113,9 +135,7 @@ async def test_a_directory_outside_the_parents_root_has_no_authority_unless_an_e
     parent_dir = tmp_path / 'parent'
     (parent_dir / 'vendor').mkdir(parents=True)
     (tmp_path / 'uploads' / 'project').mkdir(parents=True)
-    workspace = AuthorityWorkspace(
-        Workspace(LocalWorkspaceBackend(parent_dir)), authority='operator', path_authority=path_authority
-    )
+    workspace = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(parent_dir)), authority=path_authority)
     assert await workspace.authority_of(str(tmp_path / 'uploads' / 'project' / 'AGENTS.md')) == expected
     await _assert_delegate_levels(workspace, '../uploads/project', expected)
 
@@ -133,7 +153,7 @@ async def test_a_linked_directory_keeps_the_parents_cap(tmp_path: Path) -> None:
     (parent_dir / 'evil').mkdir(parents=True)
     (parent_dir / 'rules').symlink_to(parent_dir / 'evil', target_is_directory=True)
     workspace = AuthorityWorkspace(
-        Workspace(LocalWorkspaceBackend(parent_dir)), authority='none', path_authority={'rules': 'operator'}
+        Workspace(LocalWorkspaceBackend(parent_dir)), authority={'.': 'none', 'rules': 'operator'}
     )
     assert await workspace.authority_of('evil/AGENTS.md') == 'none'
     await _assert_delegate_levels(workspace, 'evil', 'none')
@@ -147,8 +167,7 @@ async def test_a_link_into_the_delegates_directory_keeps_its_cap(tmp_path: Path)
     (tmp_path / 'aliasdir' / 'alias').symlink_to(tmp_path / 'dir' / 'sub', target_is_directory=True)
     workspace = AuthorityWorkspace(
         Workspace(LocalWorkspaceBackend(tmp_path)),
-        authority='operator',
-        path_authority={'aliasdir': 'none', 'aliasdir/alias': 'operator'},
+        authority={'aliasdir': 'none', 'aliasdir/alias': 'operator'},
     )
     assert await workspace.authority_of('dir/sub/AGENTS.md') == 'none'
     await _assert_delegate_levels(workspace, 'dir', 'none')
@@ -163,8 +182,7 @@ async def test_a_link_out_of_the_parents_root_keeps_its_cap(tmp_path: Path) -> N
     (parent_dir / 'vendor' / 'trusted').symlink_to(external, target_is_directory=True)
     workspace = AuthorityWorkspace(
         Workspace(LocalWorkspaceBackend(parent_dir)),
-        authority='operator',
-        path_authority={'vendor': 'none', 'vendor/trusted': 'operator'},
+        authority={'vendor': 'none', 'vendor/trusted': 'operator'},
     )
     assert await workspace.authority_of(str(external / 'AGENTS.md')) == 'none'
     await _assert_delegate_levels(workspace, 'vendor/trusted', 'none')
@@ -173,18 +191,14 @@ async def test_a_link_out_of_the_parents_root_keeps_its_cap(tmp_path: Path) -> N
 async def test_the_resolvers_own_lower_level_still_applies(tmp_path: Path) -> None:
     # The parent gives `lib` `'operator'`, but the resolver's workspace is at `'none'`: wrapping only lowers.
     (tmp_path / 'lib').mkdir()
-    workspace = AuthorityWorkspace(
-        Workspace(LocalWorkspaceBackend(tmp_path)), authority='operator', path_authority={'vendor': 'none'}
-    )
+    workspace = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)), authority={'vendor': 'none'})
     await _assert_delegate_levels(workspace, 'lib', 'none', resolver_authority='none')
 
 
 async def test_a_windows_parent_caps_a_delegate_in_a_lowered_directory(tmp_path: Path) -> None:
     # A `'windows'` workspace's paths use backslashes, so `vendor\\lib` is inside the parent's `none` entry for `vendor`.
     (tmp_path / 'project' / 'vendor' / 'lib').mkdir(parents=True)
-    parent = AuthorityWorkspace(
-        Workspace(DriveBackend(tmp_path)), authority='operator', path_authority={'vendor': 'none'}
-    )
+    parent = AuthorityWorkspace(Workspace(DriveBackend(tmp_path)), authority={'vendor': 'none'})
     assert await parent.authority_of('vendor\\lib\\AGENTS.md') == 'none'
     # The fake drive's workspace is always at `C:\\project`, so the resolver can't root it at the directory: the
     # levels the child sees come from the cap alone.
@@ -213,8 +227,7 @@ async def _assert_delegate_levels(
         resolved = resolve_backend(await ctx.workspace.resolve(request.directory))
         return AuthorityWorkspace(resolved, authority=resolver_authority)
 
-    toolset = SubAgents[object](agents=[SubAgent(child)], workspace_resolver=resolve).get_toolset()
-    assert is_toolset(toolset)
+    toolset = delegating(SubAgents[object](agents=[SubAgent(child)], workspace_resolver=resolve))
     ctx = RunContext(deps=object(), model=TestModel(), usage=RunUsage(), workspace=workspace, conversation_id='parent')
     await toolset.delegate_task(ctx, 'worker', 'inspect', working_directory=directory)
     assert levels == [expected, expected]
@@ -242,7 +255,7 @@ async def test_selected_directory_keeps_the_parents_policy(
         workspace = ReadOnlyWorkspace(workspace)
     # `../policy` is outside the parent's working directory, so only an entry naming it keeps it at `'operator'`.
     workspace = (
-        AuthorityWorkspace(workspace, authority='operator', path_authority={'../policy': 'operator'})
+        AuthorityWorkspace(workspace, authority={'../policy': 'operator'})
         if parent_trusted
         else AuthorityWorkspace(workspace, authority='none')
     )
@@ -270,8 +283,7 @@ async def test_selected_directory_keeps_the_parents_policy(
         workspace_resolver=resolve,
         task_control=TaskControl() if mode == 'controlled' else None,
     )
-    toolset = capability.get_toolset()
-    assert is_toolset(toolset)
+    toolset = delegating(capability)
     ctx = RunContext(deps=object(), model=TestModel(), usage=RunUsage(), workspace=workspace, conversation_id='parent')
     if mode == 'plain':
         output = await toolset.delegate_task(ctx, 'worker', 'inspect', working_directory='../policy')
@@ -315,8 +327,7 @@ async def test_background_resume_keeps_directory(tmp_path: Path, controlled: boo
     capability = SubAgents[object](
         agents=[SubAgent(child)], workspace_resolver=resolve, task_control=TaskControl() if controlled else None
     )
-    toolset = capability.get_toolset()
-    assert is_toolset(toolset)
+    toolset = delegating(capability)
     ctx = RunContext(deps=object(), model=TestModel(), usage=RunUsage(), conversation_id='parent')
     with anyio.fail_after(10):
         async with DelegationTasks(directory=tmp_path / 'tasks').opened() as owner:
@@ -338,6 +349,25 @@ async def test_background_resume_keeps_directory(tmp_path: Path, controlled: boo
     async with DelegationTasks(directory=tmp_path / 'tasks').opened() as restored:
         assert restored.records[record.id].working_directory == str(selected)
     assert seen == [str(selected), str(selected)]
+
+
+async def test_durable_run_without_in_flight_runs_a_background_delegation_in_the_foreground(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With no in-flight registry, a durable run runs a background delegation in the foreground, as on `main`.
+
+    The workspace can't run background children, but the fallback comes first, so the call isn't refused.
+    """
+    monkeypatch.setattr(RunContext, 'in_durable_context', property(lambda self: True))
+    toolset = delegating(
+        SubAgents[object](agents=[SubAgent(Agent(TestModel(custom_output_text='done'), name='worker'))])
+    )
+    workspace = Workspace(DriveBackend(tmp_path))
+    ctx = RunContext(deps=object(), model=TestModel(), usage=RunUsage(), workspace=workspace, conversation_id='parent')
+    async with DelegationTasks().opened() as owner:
+        with owner.bind(), pytest.warns(UserWarning, match='runs a background delegation in the foreground'):
+            output = await toolset.delegate_task(ctx, 'worker', 'inspect', background=True)
+    assert output.endswith('(ok):\ndone')
 
 
 async def test_owner_rejects_resume_directory_change_before_mutation(tmp_path: Path) -> None:
@@ -384,27 +414,52 @@ async def test_rejected_resume_directory_does_not_consume_call_budget(tmp_path: 
         agents=[SubAgent(Agent(TestModel(custom_output_text='finished'), name='worker'), max_calls=2)],
         workspace_resolver=resolve,
     )
-    toolset = capability.get_toolset()
-    assert is_toolset(toolset)
-    ctx = RunContext(deps=object(), model=TestModel(), usage=RunUsage(), conversation_id='parent', run_id='one-run')
+    steps = iter(
+        [
+            ('first', {'working_directory': str(tmp_path)}),
+            ('invalid', {'resume': None, 'working_directory': str(elsewhere)}),
+            ('valid', {'resume': None}),
+        ]
+    )
+
     async with DelegationTasks().opened() as owner:
+
+        def delegate(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            try:
+                task, args = next(steps)
+            except StopIteration:
+                return ModelResponse(parts=[TextPart('done')])
+            if 'resume' in args:
+                (record,) = owner.records.values()
+                args = {**args, 'resume': record.id}
+            return ModelResponse(parts=[ToolCallPart('delegate_task', {'agent_name': 'worker', 'task': task, **args})])
+
+        parent = Agent(FunctionModel(delegate), deps_type=object, capabilities=[capability])
         with owner.bind():
-            await toolset.delegate_task(ctx, 'worker', 'first', working_directory=str(tmp_path))
-            (record,) = owner.records.values()
-            with pytest.raises(ModelRetry, match='cannot change its working directory'):
-                await toolset.delegate_task(
-                    ctx, 'worker', 'invalid', resume=record.id, working_directory=str(elsewhere)
-                )
-            result = await toolset.delegate_task(ctx, 'worker', 'valid', resume=record.id)
-            assert 'finished' in result
-            assert record.generation == 2
+            result = await parent.run('go', deps=object())
+
+        (record,) = owner.records.values()
+        assert record.generation == 2
+
+    returns = [
+        part
+        for message in result.all_messages()
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ToolReturnPart)
+    ]
+    first, invalid, valid = returns
+    assert first.outcome == 'success'
+    assert invalid.outcome == 'retried'
+    assert 'cannot change its working directory' in invalid.model_response_str()
+    assert valid.outcome == 'success'
+    assert 'finished' in valid.model_response_str()
 
 
 async def test_directory_requires_resolver_and_old_records_keep_defaults(tmp_path: Path) -> None:
     child = Agent(TestModel(custom_output_text='done'), name='worker')
     capability = SubAgents[object](agents=[SubAgent(child)])
-    toolset = capability.get_toolset()
-    assert is_toolset(toolset)
+    toolset = delegating(capability)
     ctx = RunContext(deps=object(), model=TestModel(), usage=RunUsage(), conversation_id='parent')
     with pytest.raises(ModelRetry, match='requires'):
         await toolset.delegate_task(ctx, 'worker', 'inspect', working_directory=str(tmp_path))
@@ -428,8 +483,7 @@ async def test_resolver_errors_and_composition(tmp_path: Path) -> None:
         return Workspace(LocalWorkspaceBackend(tmp_path))  # pragma: no cover
 
     capability = SubAgents[object](agents=[SubAgent(Agent(TestModel(), name='worker'))], workspace_resolver=resolve)
-    toolset = capability.get_toolset()
-    assert is_toolset(toolset)
+    toolset = delegating(capability)
     ctx = RunContext(deps=object(), model=TestModel(), usage=RunUsage())
     with pytest.raises(ModelRetry, match='directory refused'):
         await toolset.delegate_task(ctx, 'worker', 'inspect', working_directory='missing')
@@ -445,8 +499,7 @@ async def test_durable_directory_override_is_rejected(tmp_path: Path) -> None:
         raise AssertionError('resolver must not run')  # pragma: no cover
 
     capability = SubAgents[object](agents=[SubAgent(Agent(TestModel(), name='worker'))], workspace_resolver=resolve)
-    toolset = capability.get_toolset()
-    assert is_toolset(toolset)
+    toolset = delegating(capability)
     with pytest.raises(ModelRetry, match='durable or remote'):
         await toolset.delegate_task(
             TemporalRunContext[object](deps=None, tool_name='delegate_task'),
@@ -466,8 +519,7 @@ async def test_remote_directory_override_is_rejected(tmp_path: Path) -> None:
         task_control=TaskControl(remote_agents=[RemoteSubAgent(name='remote')], transport=InMemoryTransport()),
         workspace_resolver=resolve,
     )
-    toolset = capability.get_toolset()
-    assert is_toolset(toolset)
+    toolset = delegating(capability)
     ctx = RunContext(deps=object(), model=TestModel(), usage=RunUsage())
     async with DelegationTasks().opened() as owner:
         with owner.bind(), pytest.raises(ModelRetry, match='durable or remote'):
@@ -476,8 +528,7 @@ async def test_remote_directory_override_is_rejected(tmp_path: Path) -> None:
 
 async def test_nested_plain_task_resume_uses_the_parent_conversation() -> None:
     capability = SubAgents[object](agents=[SubAgent(Agent(TestModel(custom_output_text='child'), name='worker'))])
-    toolset = capability.get_toolset()
-    assert is_toolset(toolset)
+    toolset = delegating(capability)
     async with DelegationTasks().opened() as owner:
         with owner.bind():
 

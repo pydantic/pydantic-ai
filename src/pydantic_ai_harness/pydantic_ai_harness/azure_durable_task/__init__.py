@@ -7,8 +7,11 @@ except ImportError as _import_error:
 
 from ._bridge import run_durable
 from ._capability import AzureDurableTaskDurability
+from ._external_events import fail_external_event, resolve_external_event
 
 __all__ = (
     'AzureDurableTaskDurability',
+    'fail_external_event',
+    'resolve_external_event',
     'run_durable',
 )

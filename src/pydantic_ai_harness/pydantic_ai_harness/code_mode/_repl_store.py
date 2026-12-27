@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import Generic, Protocol
 
 import anyio
+from pydantic import TypeAdapter, ValidationError
 from pydantic_monty import MontyError, ResourceLimits
 
 from pydantic_ai import RunContext
@@ -16,8 +17,17 @@ from pydantic_ai_harness._monty_exec import MontyRunState, call_monty
 
 _logger = logging.getLogger(__name__)
 
-_STATE_HEADER = b'pydantic-ai-harness code-mode REPL v1\n'
-"""Starts every saved state, ahead of the JSON `resource_limits` line and the Monty dump."""
+_STATE_HEADER = b'pydantic-ai-harness code-mode REPL v2\n'
+"""Starts every saved state, ahead of the JSON `resource_limits` line, the JSON file record line and the Monty dump."""
+
+_V1_STATE_HEADER = b'pydantic-ai-harness code-mode REPL v1\n'
+"""Starts a state saved before the file record was kept: the JSON `resource_limits` line and the Monty dump.
+
+It restores with an empty record, so a file it holds reaches the model as the data it is.
+"""
+
+_FILE_RECORD = TypeAdapter(list[str])
+"""The file record line of a saved state: the digests of the files tool results handed the REPL."""
 
 SAVE_TIMEOUT_SECONDS = 10.0
 """How long the end of a run waits for the REPL dump and `CodeModeReplStore.save`.
@@ -36,7 +46,8 @@ class CodeModeReplStore(Protocol[AgentDepsT]):
     conversation, usually `ctx.conversation_id`.
 
     The state is opaque: Monty's dump of the REPL, behind a header recording the `resource_limits`
-    it was saved under, since a restored REPL keeps the limits of the session it came from. A state
+    it was saved under, since a restored REPL keeps the limits of the session it came from, and the
+    files tool results handed it, which a snippet in a later run can still return as files. A state
     saved under other limits is dropped and the run starts fresh. Its size grows with the values the
     REPL holds; a store that limits it can drop an oversized state and forget the old one.
 
@@ -92,7 +103,7 @@ class PersistentRepl(Generic[AgentDepsT]):
             return
         self.ctx = ctx
 
-    async def restore(self, run_state: MontyRunState, *, limits: ResourceLimits, in_temporal_workflow: bool) -> bool:
+    async def restore(self, run_state: MontyRunState, *, limits: ResourceLimits, use_portal: bool) -> bool:
         """Load the pending state into the run's first session; return whether it was restored.
 
         A state saved under other resource limits, or one Monty cannot load, such as a truncated dump
@@ -101,8 +112,8 @@ class PersistentRepl(Generic[AgentDepsT]):
         """
         if self.pending is None:
             return False
-        dump = self._decode(self.pending)
-        if dump is None:
+        decoded = self._decode(self.pending)
+        if decoded is None:
             self.pending = None
             _logger.warning(
                 'CodeMode is not restoring the saved REPL state, which was saved in another format or under '
@@ -110,9 +121,10 @@ class PersistentRepl(Generic[AgentDepsT]):
             )
             return False
         session = await run_state.get_session(
-            type_check=False, type_check_stubs=None, limits=limits, in_temporal_workflow=in_temporal_workflow
+            type_check=False, type_check_stubs=None, limits=limits, use_portal=use_portal
         )
         self.pending = None
+        dump, file_digests = decoded
         try:
             await call_monty(run_state.portal, session.load_session, dump)
         except MontyError as error:
@@ -121,6 +133,8 @@ class PersistentRepl(Generic[AgentDepsT]):
             await run_state.reset()
             return False
         run_state.has_executed_feed = True
+        # The files tool results handed the saved session, so one it kept is still rebuilt when a snippet returns it.
+        run_state.file_digests = file_digests
         return True
 
     def restart(self, ctx: RunContext[AgentDepsT]) -> None:
@@ -162,12 +176,25 @@ class PersistentRepl(Generic[AgentDepsT]):
                 await self.store.save(ctx, None)
             return
         dump = await call_monty(run_state.portal, session.dump)
-        await self.store.save(ctx, _STATE_HEADER + self._limits_line() + dump)
+        record = json.dumps(sorted(run_state.file_digests)).encode() + b'\n'
+        await self.store.save(ctx, _STATE_HEADER + self._limits_line() + record + dump)
 
     def _limits_line(self) -> bytes:
         return json.dumps(self.limits, sort_keys=True).encode() + b'\n'
 
-    def _decode(self, state: bytes) -> bytes | None:
-        """The Monty dump in `state`, or `None` when it was saved in another format or under other limits."""
+    def _decode(self, state: bytes) -> tuple[bytes, set[str]] | None:
+        """The Monty dump and file record in `state`, or `None` when it was saved in another format or under other limits."""
+        v1_prefix = _V1_STATE_HEADER + self._limits_line()
+        if state.startswith(v1_prefix):
+            return state[len(v1_prefix) :], set()
         prefix = _STATE_HEADER + self._limits_line()
-        return state[len(prefix) :] if state.startswith(prefix) else None
+        if not state.startswith(prefix):
+            return None
+        record, newline, dump = state[len(prefix) :].partition(b'\n')
+        if not newline:
+            return None
+        try:
+            digests = _FILE_RECORD.validate_json(record)
+        except ValidationError:
+            return None
+        return dump, set(digests)

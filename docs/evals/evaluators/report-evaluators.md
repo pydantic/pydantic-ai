@@ -552,6 +552,124 @@ class ClassificationSummary(ReportEvaluator):
         return [accuracy, table]
 ```
 
+### Breaking Results Down by Metadata
+
+To compare groups of cases, such as one per language, group them by a [`Case.metadata`][pydantic_evals.dataset.Case.metadata] key.
+Cases whose task raised an error are in `ctx.report.failures` rather than `ctx.report.cases`, so read both.
+
+In this example, a case passes only if it has assertions, all of them are true, and no evaluator failed.
+A crashed case counts against the pass rate of its group, but has no scores to average.
+The headline pools every case instead of averaging the group rates, and cases without the key are grouped as `unknown`.
+In this example, the crashed case makes the headline lower than the report's `Averages` row, which covers successful cases only.
+
+```python
+from collections import Counter
+from dataclasses import dataclass
+from statistics import mean
+
+from pydantic_evals import Case, Dataset
+from pydantic_evals.evaluators import (
+    EqualsExpected,
+    Evaluator,
+    EvaluatorContext,
+    ReportEvaluator,
+    ReportEvaluatorContext,
+)
+from pydantic_evals.reporting.analyses import ReportAnalysis, ScalarResult, TableResult
+
+
+@dataclass
+class BreakdownByMetadata(ReportEvaluator[str, str, dict[str, str]]):
+    key: str
+
+    def group(self, metadata: dict[str, str] | None) -> str:
+        return (metadata or {}).get(self.key, 'unknown')
+
+    def evaluate(
+        self, ctx: ReportEvaluatorContext[str, str, dict[str, str]]
+    ) -> list[ReportAnalysis]:
+        cases, failures = ctx.report.cases, ctx.report.failures
+        crashed = Counter(self.group(f.metadata) for f in failures)
+        total = Counter(self.group(c.metadata) for c in cases) + crashed
+        passed = Counter(
+            self.group(c.metadata)
+            for c in cases
+            if c.assertions
+            and all(a.value for a in c.assertions.values())
+            and not c.evaluator_failures
+        )
+        score_names = sorted({name for c in cases for name in c.scores})
+
+        rows: list[list[str | int | float | bool | None]] = []
+        for group, count in sorted(total.items()):
+            row: list[str | int | float | bool | None] = [
+                group,
+                count,
+                crashed[group],
+                round(passed[group] / count * 100, 1),
+            ]
+            for name in score_names:
+                values = [
+                    c.scores[name].value
+                    for c in cases
+                    if self.group(c.metadata) == group and name in c.scores
+                ]
+                row.append(round(mean(values), 2) if values else None)
+            rows.append(row)
+
+        overall = passed.total() / total.total() * 100 if total else 0.0
+        return [
+            ScalarResult(title='Pass rate', value=round(overall, 1), unit='%'),
+            TableResult(
+                title=f'Results by {self.key}',
+                columns=[self.key, 'Cases', 'Crashed', 'Pass rate (%)', *score_names],
+                rows=rows,
+            ),
+        ]
+
+
+@dataclass
+class LengthRatio(Evaluator[str, str]):
+    def evaluate(self, ctx: EvaluatorContext[str, str]) -> float:
+        expected = ctx.expected_output or ''
+        longest = max(len(ctx.output), len(expected))
+        return min(len(ctx.output), len(expected)) / longest if longest else 1.0
+
+
+def translate(text: str) -> str:
+    translations = {'hello': 'hola', 'goodbye': 'adios', 'thanks': 'merci'}
+    return translations[text]
+
+
+dataset = Dataset(
+    name='translations',
+    cases=[
+        Case(inputs='hello', expected_output='hola', metadata={'language': 'es'}),
+        Case(inputs='goodbye', expected_output='hasta luego', metadata={'language': 'es'}),
+        Case(inputs='please', expected_output='por favor', metadata={'language': 'es'}),
+        Case(inputs='thanks', expected_output='merci', metadata={'language': 'fr'}),
+        Case(inputs='hello', expected_output='hola'),
+    ],
+    evaluators=[EqualsExpected(), LengthRatio()],
+    report_evaluators=[BreakdownByMetadata(key='language')],
+)
+
+report = dataset.evaluate_sync(translate)
+
+for analysis in report.analyses:
+    if isinstance(analysis, ScalarResult):
+        print(f'{analysis.title}: {analysis.value}{analysis.unit}')
+        #> Pass rate: 60.0%
+    elif isinstance(analysis, TableResult):
+        print(analysis.columns)
+        #> ['language', 'Cases', 'Crashed', 'Pass rate (%)', 'LengthRatio']
+        for row in analysis.rows:
+            print(row)
+            #> ['es', 3, 1, 33.3, 0.73]
+            #> ['fr', 1, 0, 100.0, 1.0]
+            #> ['unknown', 1, 0, 100.0, 1.0]
+```
+
 ### Async Report Evaluators
 
 Report evaluators support async `evaluate` methods, handled automatically via `evaluate_async`, which also awaits any other awaitable a sync `evaluate` returns, such as an `asyncio.Future` or `asyncio.Task`:
@@ -604,7 +722,7 @@ report_evaluators:
 Native report evaluators (`ConfusionMatrixEvaluator`, `PrecisionRecallEvaluator`,
 `ROCAUCEvaluator`, `KolmogorovSmirnovEvaluator`) are recognized automatically. For custom report evaluators, pass them via `custom_report_evaluator_types`:
 
-```python {test="skip" lint="skip"}
+```python {test="skip - fragment: MyCustomReportEvaluator is your own evaluator" lint="skip"}
 from pydantic_evals import Dataset
 
 dataset = Dataset[str, str, None].from_file(
@@ -616,7 +734,7 @@ dataset = Dataset[str, str, None].from_file(
 Similarly, when saving a dataset with custom report evaluators, pass them to `to_file` so the
 JSON schema includes them:
 
-```python {test="skip" lint="skip"}
+```python {test="skip - fragment: dataset comes from your own code" lint="skip"}
 dataset.to_file(
     'test_cases.yaml',
     custom_report_evaluator_types=[MyCustomReportEvaluator],

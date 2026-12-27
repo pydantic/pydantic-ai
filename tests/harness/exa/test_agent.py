@@ -409,15 +409,17 @@ class TestExaAgent:
         assert runs.cancelled == ['run_1']
 
     @pytest.mark.parametrize(
-        ('poll_interval', 'timeout_ms', 'message'),
+        ('poll_interval', 'timeout', 'message'),
         [
-            (0, 1000, 'poll_interval must be positive, got 0'),
-            (1000, -1, 'timeout_ms must be positive, got -1'),
+            (0, 1, 'poll_interval must be positive, got 0'),
+            (1000, -1, 'timeout must be positive, got -1'),
+            (1000, float('inf'), 'timeout must be positive, got inf'),
+            (1000, float('nan'), 'timeout must be positive, got nan'),
         ],
     )
-    def test_polling_bounds_validated(self, poll_interval: int, timeout_ms: int, message: str) -> None:
+    def test_polling_bounds_validated(self, poll_interval: int, timeout: float, message: str) -> None:
         with pytest.raises(ValueError, match=message):
-            ExaAgent[None](poll_interval=poll_interval, timeout_ms=timeout_ms)
+            ExaAgent[None](poll_interval=poll_interval, timeout=timeout)
 
     @pytest.mark.parametrize('cancel_error', [None, httpx.ConnectError('connection refused')])
     async def test_cancelled_inline_polling_cancels_the_exa_run(self, cancel_error: Exception | None) -> None:
@@ -531,7 +533,7 @@ class TestExaAgent:
             created=_run('queued', run_id='run_7'),
             finished=_run(text='Findings.', run_id='run_7', citations=[('https://a.dev', 'A')]),
         )
-        agent = Agent(TestModel(), capabilities=[ExaAgent(runs=runs, poll_interval=5, timeout_ms=60_000)])
+        agent = Agent(TestModel(), capabilities=[ExaAgent(runs=runs, poll_interval=5, timeout=60)])
 
         result = await agent.run('Research something.')
 
@@ -656,7 +658,7 @@ class TestExaAgent:
         )
         agent = Agent(
             FunctionModel(_call_tool_then_answer),
-            capabilities=[ExaAgent(runs=runs, timeout_ms=60_000)],
+            capabilities=[ExaAgent(runs=runs, timeout=60)],
         )
 
         result = await agent.run('Research something.')
@@ -769,7 +771,7 @@ class TestAgentSpec:
             output_schema=schema,
             system_prompt='Be brief.',
             poll_interval=500,
-            timeout_ms=120_000,
+            timeout=120,
             guidance='Delegate.',
         )
         assert capability.effort == 'low'
@@ -777,7 +779,7 @@ class TestAgentSpec:
         assert capability.output_schema == schema
         assert capability.system_prompt == 'Be brief.'
         assert capability.poll_interval == 500
-        assert capability.timeout_ms == 120_000
+        assert capability.timeout == 120
         assert capability.guidance == 'Delegate.'
         assert capability.runs is None
 

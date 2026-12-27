@@ -1,9 +1,9 @@
 import react from '@vitejs/plugin-react'
 import { defineConfig } from 'vite'
 
-// `npm run dev` proxies to a running `/web` server: set CLAI_WEB to its address, such as
+// `npm run dev` proxies to a running `/web` server: set PAX_WEB (or CLAI_WEB) to its address, such as
 // http://127.0.0.1:8765, and open the dev server with the same `?token=` the plugin printed.
-const target = process.env.CLAI_WEB ?? 'http://127.0.0.1:8765'
+const target = process.env.PAX_WEB ?? process.env.CLAI_WEB ?? 'http://127.0.0.1:8765'
 
 export default defineConfig({
   plugins: [react()],

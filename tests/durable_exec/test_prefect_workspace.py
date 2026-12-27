@@ -305,3 +305,37 @@ async def test_prefect_tool_workspace_timeout_is_not_retried_by_task_engine(tmp_
     with pytest.raises(WorkspaceTimeoutError):
         await run_agent()
     assert starts == 1
+
+
+# --- The replay-stable workspace create token ---------------------------------------------------
+
+named_provider = InMemoryProvider('named', in_unit=lambda: TaskRunContext.get() is not None, named_creates=True)
+token_agent = Agent(TestModel(), name='prefect_token', capabilities=[named_provider.capability(), PrefectDurability()])
+
+
+async def test_prefect_flow_retry_after_a_crash_in_ensure_finds_the_environment_it_created() -> None:
+    """The token is a cached task, so the retried flow's `ensure` names its environment as the failed one did."""
+    named_provider.reset()
+    named_provider.crash_after_create = RuntimeError('worker lost')
+
+    @flow(retries=1)
+    async def run() -> str | None:
+        ref = (await token_agent.run('go', run_id='run-1')).workspace.ref
+        return ref.id if ref else None
+
+    created = await run()
+    assert named_provider.log == [f'create:{created}', f'found:{created}']
+    assert _workspace_tasks() == ['ensure', 'ensure']
+
+
+async def test_prefect_flows_given_the_same_run_id_create_their_own_environments() -> None:
+    named_provider.reset()
+
+    @flow
+    async def run() -> str | None:
+        ref = (await token_agent.run('go', run_id='chosen')).workspace.ref
+        return ref.id if ref else None
+
+    first, second = await run(), await run()
+    assert first != second
+    assert len(named_provider.environments) == 2

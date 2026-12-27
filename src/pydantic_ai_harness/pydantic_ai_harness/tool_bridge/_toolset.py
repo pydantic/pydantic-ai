@@ -25,7 +25,7 @@ from pydantic_ai.tool_manager import ToolManager
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolSelector, matches_tool_selector
 from pydantic_ai.toolsets import WrapperToolset
 from pydantic_ai.toolsets.abstract import SchemaValidatorProt, ToolsetTool
-from pydantic_ai_harness._code_tools import is_code_execution_tool, reserve_nested_call
+from pydantic_ai_harness._code_tools import is_code_execution_tool, reserve_nested_call, strictest_ui_visibility
 
 SEARCH_TOOL_NAME = 'tool_search'
 DESCRIBE_TOOL_NAME = 'tool_describe'
@@ -131,6 +131,7 @@ class ToolBridgeToolset(WrapperToolset[AgentDepsT]):
                 native[name] = tool
         # `sequential` only decides how calls are scheduled, so changing it leaves the provider's tool list as it was.
         sequential = any(tool.tool_def.sequential for tool in bridged.values())
+        visibility = strictest_ui_visibility(tool.tool_def for tool in bridged.values())
         for name, (description, schema, validator) in _DISPATCHERS.items():
             native[name] = _DispatcherTool(
                 toolset=self,
@@ -140,6 +141,7 @@ class ToolBridgeToolset(WrapperToolset[AgentDepsT]):
                     parameters_json_schema=schema,
                     sequential=sequential and name == CALL_TOOL_NAME,
                     tool_kind=TOOL_CALL_KIND if name == CALL_TOOL_NAME else None,
+                    ui_visibility=visibility if name == CALL_TOOL_NAME else None,
                 ),
                 max_retries=self.max_retries if self.max_retries is not None else ctx.max_retries,
                 args_validator=validator,
@@ -156,11 +158,14 @@ class ToolBridgeToolset(WrapperToolset[AgentDepsT]):
           `read_file`), and tools that step aside for one (`unless_tool_kind`), so the run's filter sees both;
         - local fallbacks for native tools, and tools that need approval or run outside the agent;
         - code-execution tools, whose program would otherwise travel JSON-escaped in `args_json`;
+        - tools whose definition was written below `'operator'` authority, whose text the listing would carry: the
+          agent's gate tool offers them, and states their catalog as data;
         - deferred tools a capability owns, so core's tool search and capability loading reveal them without
           changing the tool definitions already sent.
         """
         return (
             tool_def.kind == 'function'
+            and tool_def.description_authority == 'operator'
             and tool_def.tool_kind is None
             and tool_def.unless_tool_kind is None
             and not tool_def.unless_native

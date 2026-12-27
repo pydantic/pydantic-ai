@@ -46,26 +46,8 @@ Output (debug):
 
 ### Choosing a Model
 
-This example requires using a model that understands DuckDB SQL. You can check with `clai`:
+This example requires using a model that understands DuckDB SQL. You can check with [Pax](../harness/pax.md):
 
 ```sh
-> clai -m bedrock:us.anthropic.claude-sonnet-4-5-20250929-v1:0
-clai - Pydantic AI CLI v0.0.1.dev920+41dd069 with bedrock:us.anthropic.claude-sonnet-4-5-20250929-v1:0
-clai ➤ do you understand duckdb sql?
-# DuckDB SQL
-
-Yes, I understand DuckDB SQL. DuckDB is an in-process analytical SQL database
-that uses syntax similar to PostgreSQL. It specializes in analytical queries
-and is designed for high-performance analysis of structured data.
-
-Some key features of DuckDB SQL include:
-
- • OLAP (Online Analytical Processing) optimized
- • Columnar-vectorized query execution
- • Standard SQL support with PostgreSQL compatibility
- • Support for complex analytical queries
- • Efficient handling of CSV/Parquet/JSON files
-
-I can help you with DuckDB SQL queries, schema design, optimization, or other
-DuckDB-related questions.
+pax -m bedrock:us.anthropic.claude-sonnet-4-5-20250929-v1:0 -p 'Do you understand DuckDB SQL?'
 ```

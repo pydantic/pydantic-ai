@@ -89,6 +89,7 @@ def test_model_request_parameters_are_serializable():
                     'sequential': False,
                     'kind': 'function',
                     'metadata': None,
+                    'annotations': None,
                     'timeout': None,
                     'durable': None,
                     'ui_visibility': None,
@@ -181,6 +182,7 @@ def test_model_request_parameters_are_serializable():
                     'sequential': False,
                     'kind': 'function',
                     'metadata': None,
+                    'annotations': None,
                     'timeout': None,
                     'durable': None,
                     'ui_visibility': None,
@@ -330,6 +332,11 @@ def test_with_default_output_mode_noop_when_not_auto():
     params = ModelRequestParameters(output_mode='tool', allow_text_output=False)
     resolved = params.with_default_output_mode('native')
     assert resolved is params
+
+    params = ModelRequestParameters(output_mode='tool', allow_text_output=True)
+    resolved = params.with_default_output_mode('native')
+    assert resolved is params
+    assert resolved.allow_text_output is True
 
 
 def test_with_default_output_mode_overrides_allow_text():

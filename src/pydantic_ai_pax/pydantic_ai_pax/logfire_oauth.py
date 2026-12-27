@@ -10,21 +10,17 @@ when they expire. A run never starts a sign-in: `DeviceAuth` raises `SignInRequi
 `LogfireSignIn` signs in when the user asks, from `/logfire login` or the settings menu.
 """
 
-import base64
-import hashlib
-import secrets
-import threading
 import time
-import webbrowser
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
-from typing import Annotated, Literal, TypeVar
+from typing import Annotated, Literal
 from urllib.parse import urlsplit
 
 import anyio
 import httpx
 import httpx2
-from anyio import to_thread
+from anyio import from_thread, to_thread
 from keyring.errors import KeyringError
 from pydantic import (
     AfterValidator,
@@ -38,7 +34,14 @@ from pydantic import (
 )
 
 from pydantic_ai.exceptions import UserError
-from pydantic_ai_pax.config.credential_store import delete_credentials, load_codex_credentials, save_codex_credentials
+from pydantic_ai_pax.browser_login import pkce_pair
+from pydantic_ai_pax.config.credential_store import (
+    credential_lock,
+    delete_credentials,
+    load_credentials,
+    save_credentials,
+)
+from pydantic_ai_pax.mcp.client import EitherAuth, RequestT
 from pydantic_ai_pax.plugins.sign_in import SignInRequiredError
 from pydantic_ai_pax.ui.browser import open_browser
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
@@ -55,7 +58,6 @@ _REFRESH_MARGIN = 60.0
 
 Announce = Callable[[str], None]
 Sleep = Callable[[float], Awaitable[None]]
-_RequestT = TypeVar('_RequestT', httpx.Request, httpx2.Request)
 
 
 class SignInError(Exception):
@@ -89,17 +91,23 @@ class Tokens(BaseModel):
 
 _STORE: TypeAdapter[dict[str, Tokens]] = TypeAdapter(dict[str, Tokens])
 _ENTRIES: TypeAdapter[dict[str, JsonValue]] = TypeAdapter(dict[str, JsonValue])
-_WRITES = threading.Lock()
 _UNSAVED: dict[str, Tokens] = {}
+"""Sign-ins the keyring or file refused, kept in memory so they last this session; written under `_lock()`."""
 _logouts: int = 0
+"""Bumped by `forget()`, so a sign-in that started earlier knows not to save."""
 _MIN_INTERVAL = 1.0
-"""Bumped by `forget()`, so a sign-in or refresh that started earlier knows not to save."""
-"""Sign-ins the keyring or file refused, kept in memory so they last this session; guarded by `_WRITES`."""
+_REFRESH_LIMIT = 10.0
+"""Seconds a refresh may hold `_lock()`, well inside the 20 s other holders wait for it."""
+
+
+def _lock() -> AbstractContextManager[None]:
+    """Serialize updates to the sign-ins across Pax processes, so a rotated refresh token is never lost."""
+    return credential_lock(account=ACCOUNT, busy='Another Pax process is updating the Logfire sign-in. Try again.')
 
 
 def _load_all() -> dict[str, Tokens]:
     try:
-        raw = load_codex_credentials(account=ACCOUNT)
+        raw = load_credentials(account=ACCOUNT)
         entries = _ENTRIES.validate_json(raw) if raw else {}
     except (UserError, ValidationError, UnicodeDecodeError, KeyringError, OSError):
         return {}  # An unreadable (or concurrently deleted) store means signing in again, not a failed connection.
@@ -113,33 +121,38 @@ def _load_all() -> dict[str, Tokens]:
 
 
 def load(resource: str) -> Tokens | None:
-    """The sign-in for one MCP URL, if any, even when it has expired."""
+    """The sign-in for one MCP URL, if any, even when it has expired; no lock, as saves replace the file whole."""
     return _UNSAVED.get(resource) or _load_all().get(resource)
 
 
-def _save(resource: str, tokens: Tokens, logouts: int) -> str | None:
-    """Store `tokens` unless a logout came after `logouts`; the reason when the keyring or file refused them."""
-    with _WRITES:
+def _save(resource: str, tokens: Tokens) -> str | None:
+    """Store `tokens` under `_lock()`; the reason when the keyring or file refused them."""
+    try:
+        store = _load_all()
+        store[resource] = tokens
+        save_credentials(value=_STORE.dump_json(store).decode(), account=ACCOUNT)
+    except (UserError, KeyringError, OSError) as exc:
+        _UNSAVED[resource] = tokens
+        return type(exc).__name__
+    _UNSAVED.pop(resource, None)
+    return None
+
+
+def _save_sign_in(resource: str, tokens: Tokens, logouts: int) -> str | None:
+    """`_save`, unless a logout came after `logouts`."""
+    with _lock():
         if logouts != _logouts:
             raise SignInError('Signed out of Logfire while signing in, so this sign-in was discarded.')
-        try:
-            store = _load_all()
-            store[resource] = tokens
-            save_codex_credentials(value=_STORE.dump_json(store).decode(), account=ACCOUNT)
-        except (UserError, KeyringError, OSError) as exc:
-            _UNSAVED[resource] = tokens
-            return type(exc).__name__
-        _UNSAVED.pop(resource, None)
-        return None
+        return _save(resource, tokens)
 
 
 def forget() -> bool:
     """Sign out everywhere, including sign-ins in progress; `False` when there was nothing to forget."""
     global _logouts
-    with _WRITES:
+    with _lock():
         _logouts += 1
         try:
-            stored = bool(load_codex_credentials(account=ACCOUNT))
+            stored = bool(load_credentials(account=ACCOUNT))
         except (UserError, UnicodeDecodeError, KeyringError, OSError):
             stored = True  # Unreadable now is not gone: delete it so it cannot come back.
         unsaved = bool(_UNSAVED)
@@ -267,19 +280,6 @@ async def _register(http: httpx.AsyncClient, server: _Server, scope: str) -> str
     return _Registered.model_validate_json(response.content).client_id
 
 
-def _pkce() -> tuple[str, str]:
-    verifier = secrets.token_urlsafe(64)
-    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b'=').decode()
-    return verifier, challenge
-
-
-def _open(url: str) -> bool:
-    try:
-        return open_browser(url)
-    except webbrowser.Error:
-        return False
-
-
 async def sign_in(
     *, resource: str, read_only: bool, announce: Announce, http: httpx.AsyncClient, sleep: Sleep = anyio.sleep
 ) -> Tokens:
@@ -294,7 +294,7 @@ async def sign_in(
         # A client registered for read-only sign-in may not be allowed the write scopes.
         reusable = previous is not None and previous.token_endpoint == server.token_endpoint and not writable
         client_id = previous.client_id if previous is not None and reusable else await _register(http, server, scope)
-        verifier, challenge = _pkce()
+        verifier, challenge = pkce_pair()
         # RFC 8707: the token is issued for this MCP URL only, so no other server can reuse it.
         form = {'scope': scope, 'resource': resource, 'code_challenge': challenge, 'code_challenge_method': 'S256'}
         response = await http.post(server.device_authorization_endpoint, data={**form, 'client_id': client_id})
@@ -309,7 +309,7 @@ async def sign_in(
         announce(f'Sign in to Logfire (new users can sign up there): open {link}')
         announce(f'Enter code: {device.user_code}')
         announce('Approve only the code shown here. You can open the link on another device.')
-        if not await to_thread.run_sync(_open, link):
+        if not await to_thread.run_sync(open_browser, link):
             announce('No browser opened; open the link above yourself.')
         granted = await _poll(
             http, server=server, resource=resource, client_id=client_id, device=device, verifier=verifier, sleep=sleep
@@ -329,7 +329,7 @@ async def sign_in(
         expires_at=time.time() + granted.expires_in,
         writable=writable,
     )
-    problem = await to_thread.run_sync(_save, resource, tokens, logouts)
+    problem = await to_thread.run_sync(_save_sign_in, resource, tokens, logouts)
     # The approval is spent either way, so an unsaved sign-in still serves this session.
     announce(
         'Signed in to Logfire.'
@@ -383,34 +383,31 @@ async def _poll(
 async def _refresh(http: httpx.AsyncClient, *, resource: str, tokens: Tokens) -> Tokens | None:
     if tokens.refresh_token is None:
         return None
-    logouts = _logouts
     try:
-        response = await http.post(
-            tokens.token_endpoint,
-            data={
-                'grant_type': 'refresh_token',
-                'refresh_token': tokens.refresh_token,
-                'client_id': tokens.client_id,
-                'resource': resource,
-            },
-        )
+        with anyio.fail_after(_REFRESH_LIMIT):
+            response = await http.post(
+                tokens.token_endpoint,
+                data={
+                    'grant_type': 'refresh_token',
+                    'refresh_token': tokens.refresh_token,
+                    'client_id': tokens.client_id,
+                    'resource': resource,
+                },
+            )
         if response.is_error:
             return None
         granted = _Granted.model_validate_json(response.content)
-    except (httpx.HTTPError, ValidationError):
+    except (httpx.HTTPError, ValidationError, TimeoutError):
         return None
     if not granted.covers(READ_SCOPE):
         return None  # Unusable for MCP; signing in again beats replacing a working token with it.
-    refreshed = tokens.model_copy(
+    return tokens.model_copy(
         update={
             'access_token': granted.access_token,
             'refresh_token': granted.refresh_token or tokens.refresh_token,
             'expires_at': time.time() + granted.expires_in,
         }
     )
-    # Unsaved, it lasts this session; a logout since the refresh began discards it instead.
-    await to_thread.run_sync(_save, resource, refreshed, logouts)
-    return refreshed
 
 
 def _http() -> httpx.AsyncClient:
@@ -418,10 +415,7 @@ def _http() -> httpx.AsyncClient:
     return httpx.AsyncClient(timeout=httpx.Timeout(30, read=300))
 
 
-# The MCP connection's client is legacy `httpx` under FastMCP 3 and `httpx2` under FastMCP 4, and each
-# rejects another family's `Auth` as an invalid `auth`. The flows below serve either, so be both; the
-# unused `auth_flow` the two declare for their own `Request` is what Pyright objects to.
-class DeviceAuth(httpx.Auth, httpx2.Auth):  # pyright: ignore[reportIncompatibleMethodOverride]
+class DeviceAuth(EitherAuth):
     """Bearer tokens from a stored sign-in, refreshed when they expire; `SignInRequiredError` when there is none."""
 
     def __init__(self, *, resource: str, read_only: bool, http: Callable[[], httpx.AsyncClient] = _http) -> None:
@@ -431,11 +425,11 @@ class DeviceAuth(httpx.Auth, httpx2.Auth):  # pyright: ignore[reportIncompatible
         self._http = http
         self._lock = anyio.Lock()
 
-    def sync_auth_flow(self, request: _RequestT) -> Generator[_RequestT, object, None]:
+    def sync_auth_flow(self, request: RequestT) -> Generator[RequestT, object, None]:
         """Unsupported: signing in waits on the network, and MCP clients are async."""
         raise RuntimeError('Logfire sign-in needs an async client.')
 
-    async def async_auth_flow(self, request: _RequestT) -> AsyncGenerator[_RequestT, httpx.Response | httpx2.Response]:
+    async def async_auth_flow(self, request: RequestT) -> AsyncGenerator[RequestT, httpx.Response | httpx2.Response]:
         """Send the token; on a 401, refresh or sign in again and retry once."""
         tokens = await self._tokens(rejected=None)
         request.headers['Authorization'] = f'Bearer {tokens.access_token}'
@@ -448,16 +442,25 @@ class DeviceAuth(httpx.Auth, httpx2.Auth):  # pyright: ignore[reportIncompatible
     async def _tokens(self, *, rejected: Tokens | None) -> Tokens:
         # One refresh at a time: an MCP connection sends several requests at once.
         async with self._lock:
-            tokens = await to_thread.run_sync(load, self._resource)
+            return await to_thread.run_sync(self._tokens_locked, rejected)
+
+    def _tokens_locked(self, rejected: Tokens | None) -> Tokens:
+        # The refresh runs on the event loop while this thread holds the lock: refresh tokens rotate.
+        with _lock():
+            tokens = load(self._resource)
             if tokens is None or not tokens.serves(read_only=self._read_only):
                 raise SignInRequiredError(NOT_SIGNED_IN)
             if tokens != rejected and tokens.fresh():
                 return tokens  # Another request, or another Pax process, may have refreshed it already.
-            async with self._http() as http:
-                refreshed = await _refresh(http, resource=self._resource, tokens=tokens)
+            refreshed = from_thread.run(self._refresh, tokens)
             if refreshed is None:
                 raise SignInRequiredError(NOT_SIGNED_IN)
+            _save(self._resource, refreshed)  # Unsaved, it lasts this session.
             return refreshed
+
+    async def _refresh(self, tokens: Tokens) -> Tokens | None:
+        async with self._http() as http:
+            return await _refresh(http, resource=self._resource, tokens=tokens)
 
 
 NOT_SIGNED_IN = f'Not signed in to {SERVICE}. Run {SETUP} to sign in.'

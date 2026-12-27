@@ -7,7 +7,19 @@ import importlib.util
 # `websockets` comes with the `cdp-browser` extra, so an install without it can't import these modules. Ignore them
 # at collection. A conditional expression rather than an `if` statement: branch coverage traces statement arcs, and
 # no single environment can take both arms of an install-dependent branch.
-collect_ignore = ['test_cdp_browser.py', '_fake_chrome.py'] if importlib.util.find_spec('websockets') is None else []
+collect_ignore = (
+    [
+        'test_cdp_browser.py',
+        'test_driver.py',
+        'test_driver_decision_model.py',
+        'test_driver_failures.py',
+        'test_overlay.py',
+        '_driver_helpers.py',
+        '_fake_chrome.py',
+    ]
+    if importlib.util.find_spec('websockets') is None
+    else []
+)
 
 if not collect_ignore:  # pragma: no branch
     import os
@@ -17,7 +29,7 @@ if not collect_ignore:  # pragma: no branch
     from websockets.asyncio.server import serve
 
     from pydantic_ai_harness import _browser_egress as egress_module
-    from pydantic_ai_harness.cdp_browser import _client as client_module
+    from pydantic_ai_harness.cdp_browser import _client as client_module, _overlay as overlay_module
 
     from ._fake_chrome import FakeChrome
 
@@ -34,6 +46,11 @@ if not collect_ignore:  # pragma: no branch
             return ('93.184.216.34',)
 
         monkeypatch.setattr(egress_module, 'getaddrinfo', public_address)
+
+    @pytest.fixture(autouse=True)
+    def no_overlay_pacing(monkeypatch: pytest.MonkeyPatch) -> None:
+        """Show overlay interactions without pausing on them, so no test waits on the clock for a person watching."""
+        monkeypatch.setattr(overlay_module, 'OVERLAY_DELAY', 0)
 
     @pytest.fixture
     async def chrome(monkeypatch: pytest.MonkeyPatch) -> AsyncGenerator[FakeChrome]:

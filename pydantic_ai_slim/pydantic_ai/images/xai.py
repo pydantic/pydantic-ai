@@ -11,7 +11,7 @@ from pydantic_ai.exceptions import (
     UserError,
 )
 from pydantic_ai.messages import BinaryImage, ImageUrl, UploadedFile
-from pydantic_ai.models import check_allow_model_requests, download_item
+from pydantic_ai.models import _download_item, check_allow_model_requests  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai.providers import Provider, infer_provider
 from pydantic_ai.usage import RequestUsage
 
@@ -238,7 +238,7 @@ class XaiImageGenerationModel(ImageGenerationModel):
                     seen_reference = True
                 case ImageUrl():
                     if image.force_download:
-                        downloaded_image = await download_item(image, data_format='base64_uri')
+                        downloaded_image = await _download_item(image, data_format='base64_uri')
                         image_references.append(downloaded_image['data'])
                     else:
                         image_references.append(image.url)

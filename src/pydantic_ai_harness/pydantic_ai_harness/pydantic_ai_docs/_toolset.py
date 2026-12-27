@@ -10,9 +10,11 @@ import httpx2
 from pydantic import TypeAdapter
 
 import pydantic_ai
+from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import FunctionToolset
-from pydantic_ai_harness._workspace import workspace_path
+from pydantic_ai.workspaces import WorkspaceError, WorkspaceUnavailableError
+from pydantic_ai_harness._workspace import resolve_contained, resolves_symlinks, workspace_path
 
 _REMOTE_BASE = 'https://raw.githubusercontent.com/pydantic/pydantic-ai/{ref}/docs'
 """Raw-markdown base for the remote fallback at a git ref; each topic maps to
@@ -35,6 +37,13 @@ _MODEL_ALIAS_RE = re.compile(r'\{\{ ([a-z0-9-]+:[a-z]+)(\.name)? \}\}')
 _MODEL_ALIASES_FILE = 'model_aliases/aliases.json'
 """The file, relative to the docs directory, that maps each model alias to the model it stands for."""
 
+CONFINED_READS_PATCH = 'pydantic_ai_harness.pydantic_ai_docs.confined_reads'
+"""The replay patch for refusing a page that links out of the local docs directory.
+
+That looks up real paths before each read, in durable units a run recorded before doesn't have: such a run replays reading
+the page as it did.
+"""
+
 _MODEL_ALIASES_ADAPTER = TypeAdapter(dict[str, str])
 
 
@@ -48,8 +57,8 @@ def _installed_docs_ref() -> str:
 class PydanticAIDocsTopic(str, Enum):  # noqa: UP042
     """A Pydantic AI documentation page that `read_pyai_docs` can return.
 
-    The value is the topic name the model passes. `_PAGES` maps it to the page's
-    path relative to the pydantic-ai `docs/` directory, used for both a local
+    The value is the topic name the model passes; `page` is the page's path
+    relative to the pydantic-ai `docs/` directory, used for both a local
     checkout file and a raw-markdown URL.
     """
 
@@ -59,6 +68,11 @@ class PydanticAIDocsTopic(str, Enum):  # noqa: UP042
     tools_advanced = 'tools-advanced'
     toolsets = 'toolsets'
     agent = 'agent'
+
+    @property
+    def page(self) -> str:
+        """This topic's page, relative to pydantic-ai's `docs/` directory, such as `capabilities/overview.md`."""
+        return _PAGES[self]
 
 
 _PAGES: dict[PydanticAIDocsTopic, str] = {
@@ -89,6 +103,7 @@ class PydanticAIDocsToolset(FunctionToolset[AgentDepsT]):
         local_docs_path: Path | None,
         cache: dict[PydanticAIDocsTopic, str] | None,
         remote_ref: str | None = None,
+        id: str | None = None,
     ) -> None:
         """Build the toolset.
 
@@ -97,11 +112,13 @@ class PydanticAIDocsToolset(FunctionToolset[AgentDepsT]):
             cache: Dict to memoize pages in, or `None` to disable caching.
             remote_ref: Git ref of `pydantic/pydantic-ai` to fetch from. `None` uses the
                 installed `pydantic_ai` release's tag, or `main` for a build without one.
+            id: An optional unique ID for the toolset, which durable execution
+                needs to identify it.
         """
-        super().__init__()
+        super().__init__(id=id)
         self._local_docs_path = local_docs_path
         self._remote_ref = remote_ref
-        # Shared with the run-scoped capability; `None` disables caching entirely.
+        # `None` disables caching entirely.
         self._cache = cache
         self.add_function(self.read_pyai_docs, name='read_pyai_docs')
 
@@ -116,8 +133,9 @@ class PydanticAIDocsToolset(FunctionToolset[AgentDepsT]):
             topic: Which documentation page to return. One of `capabilities`,
                 `hooks`, `tools`, `tools-advanced`, `toolsets`, `agent`.
         """
-        if self._cache is not None and topic in self._cache:
-            return self._cache[topic]
+        cache = self._run_cache(ctx)
+        if cache is not None and topic in cache:
+            return cache[topic]
 
         markdown = await self._read(ctx, _PAGES[topic])
         # Only pages that use aliases need the alias file, so checkouts from before it existed keep working.
@@ -136,9 +154,17 @@ class PydanticAIDocsToolset(FunctionToolset[AgentDepsT]):
 
             markdown = _MODEL_ALIAS_RE.sub(resolve, markdown)
 
-        if self._cache is not None:
-            self._cache[topic] = markdown
+        if cache is not None:
+            cache[topic] = markdown
         return markdown
+
+    def _run_cache(self, ctx: RunContext[AgentDepsT]) -> dict[PydanticAIDocsTopic, str] | None:
+        """The dict this run memoizes pages in, or `None` to not memoize them."""
+        return self._cache
+
+    def _run_local_docs_path(self) -> Path | None:
+        """The docs checkout to read from, or `None` to always fetch."""
+        return self._local_docs_path
 
     async def _read(self, ctx: RunContext[AgentDepsT], file: str) -> str:
         """Return `file`, relative to the docs directory, from the local checkout, else from the remote source."""
@@ -148,13 +174,25 @@ class PydanticAIDocsToolset(FunctionToolset[AgentDepsT]):
         return text
 
     async def _read_local(self, ctx: RunContext[AgentDepsT], file: str) -> str | None:
-        """Return the local checkout's `file`, or `None` to fall back to remote."""
-        if self._local_docs_path is None:
+        """Return the local checkout's `file`, or `None` to fall back to remote when it's missing or links out of it."""
+        local_docs_path = self._run_local_docs_path()
+        if local_docs_path is None:
             return None
-        local_path = self._local_docs_path / file
-        path = await ctx.workspace.resolve(workspace_path(local_path))
+        workspace = ctx.workspace
+        docs = await workspace.resolve(workspace_path(local_docs_path))
+        path: str | None = workspace.paths.join(docs, file)
+        if await replay_patched(ctx, CONFINED_READS_PATCH):
+            try:
+                path = await resolve_contained(workspace, docs, file) if resolves_symlinks(workspace) else None
+            except WorkspaceUnavailableError:
+                raise
+            except WorkspaceError:
+                # A link that can't be read, as in a shell without `readlink`, can't be shown to stay inside.
+                return None
+        if path is None:
+            return None
         try:
-            return await ctx.workspace.read_text(path)
+            return await workspace.read_text(path)
         except (FileNotFoundError, IsADirectoryError, NotADirectoryError):
             return None
 
@@ -166,7 +204,8 @@ class PydanticAIDocsToolset(FunctionToolset[AgentDepsT]):
                 response = await client.get(url)
                 response.raise_for_status()
         except httpx2.HTTPError as exc:
-            local = 'no local checkout configured' if self._local_docs_path is None else str(self._local_docs_path)
+            local_docs_path = self._run_local_docs_path()
+            local = 'no local checkout configured' if local_docs_path is None else str(local_docs_path)
             raise RuntimeError(
                 f'Could not locate {file!r} in the Pydantic AI docs. Local source: {local}. '
                 f'Remote fetch from {url} failed: {exc}'

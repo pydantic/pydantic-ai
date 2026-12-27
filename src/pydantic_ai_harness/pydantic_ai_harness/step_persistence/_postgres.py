@@ -22,8 +22,9 @@ lifecycle.
   holds `{"message_refs": [sha256, ...]}`; rows written before messages were
   stored once hold the history's JSON list, and still read.
 - `{table}_messages` -- each message's JSON once, keyed by its SHA-256. Like
-  externalized media, a message stays when the snapshots referencing it are
-  pruned.
+  externalized media, rows stay when the snapshots referencing them are pruned.
+- `{table}_instructions` -- each distinct long `ModelRequest.instructions`
+  string once, keyed by its SHA-256. Rows stay after pruning alongside messages.
 - `{table}_snapshot_keys` -- `(run_id, idempotency_key)` primary key; replay
   suppression retained after pruning.
 - `{table}_tool_effects` -- upsert per `(run_id, tool_call_id)`.
@@ -42,9 +43,9 @@ from collections.abc import Sequence
 from datetime import datetime
 
 import anyio
+import anyio.lowlevel
 
 from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter
-from pydantic_ai_harness._history import STORED_HISTORY_CONTEXT
 from pydantic_ai_harness.media import (
     MediaStore,
     PostgresConnection,
@@ -54,10 +55,13 @@ from pydantic_ai_harness.media import (
     restore_media,
 )
 from pydantic_ai_harness.step_persistence._messages import (
-    MessageRefs,
+    collect_snapshot_refs,
+    dump_message_refs,
+    extract_instructions,
     keyed_messages,
-    message_refs,
     referenced_history_json,
+    restore_instructions,
+    snapshot_refs,
 )
 from pydantic_ai_harness.step_persistence._store import (
     _DEFAULT_MEDIA_THRESHOLD_BYTES,  # pyright: ignore[reportPrivateUsage]
@@ -65,7 +69,6 @@ from pydantic_ai_harness.step_persistence._store import (
     _AutoMedia,  # pyright: ignore[reportPrivateUsage]
     _event_from_row,  # pyright: ignore[reportPrivateUsage]
     _opt_str,  # pyright: ignore[reportPrivateUsage]
-    _retained_seqs,  # pyright: ignore[reportPrivateUsage]
     _run_from_row,  # pyright: ignore[reportPrivateUsage]
     _snapshot_state,  # pyright: ignore[reportPrivateUsage]
     _tool_effect_from_row,  # pyright: ignore[reportPrivateUsage]
@@ -74,7 +77,6 @@ from pydantic_ai_harness.step_persistence._store import (
 from pydantic_ai_harness.step_persistence._types import (
     ContinuableSnapshot,
     RunRecord,
-    SnapshotState,
     StepEvent,
     ToolEffectRecord,
 )
@@ -151,6 +153,7 @@ class PostgresStepStore:
         self._snapshot_keys_table = f'{table}_snapshot_keys'
         self._tool_effects_table = f'{table}_tool_effects'
         self._messages_table = f'{table}_messages'
+        self._instructions_table = f'{table}_instructions'
         resolved: MediaStore | None
         if media_store == 'auto':
             resolved = PostgresMediaStore(pool, table=f'{table}_media')
@@ -173,6 +176,7 @@ class PostgresStepStore:
                 self._events_table,
                 self._snapshots_table,
                 self._messages_table,
+                self._instructions_table,
                 self._snapshot_keys_table,
                 self._tool_effects_table,
             )
@@ -245,6 +249,10 @@ class PostgresStepStore:
                     f'CREATE TABLE IF NOT EXISTS {self._messages_table} (sha256 TEXT PRIMARY KEY, message TEXT NOT NULL)'
                 )
                 await connection.execute(
+                    f'CREATE TABLE IF NOT EXISTS {self._instructions_table} '
+                    '(sha256 TEXT PRIMARY KEY, instructions TEXT NOT NULL)'
+                )
+                await connection.execute(
                     f'CREATE TABLE IF NOT EXISTS {self._snapshot_keys_table} ('
                     'run_id TEXT NOT NULL, '
                     'idempotency_key TEXT NOT NULL, '
@@ -313,12 +321,13 @@ class PostgresStepStore:
         sql = f'SELECT {_RUN_COLUMNS} FROM {self._runs_table}'
         if clauses:
             sql += ' WHERE ' + ' AND '.join(clauses)
+        # Ordered by the instant, not the stored ISO string: a lexicographic order would misorder mixed-offset
+        # timestamps, and the `StepStore` contract (matching the in-memory/sqlite/file stores) is instant order.
+        # The column stays `TEXT`, so databases created by earlier releases need no migration.
+        sql += ' ORDER BY started_at::timestamptz'
         async with self._pool.acquire() as connection:
             rows = await connection.fetch(sql, *params)
-        # Sort by the parsed instant, not the stored ISO string: a lexicographic
-        # sort would misorder mixed-offset timestamps, and the `StepStore`
-        # contract (matching the in-memory/sqlite/file stores) is instant order.
-        return sorted((_run_from_row(tuple(row)) for row in rows), key=lambda r: r.started_at)
+        return [_run_from_row(tuple(row)) for row in rows]
 
     async def append_event(self, event: StepEvent) -> None:
         await self._ensure_schema()
@@ -351,7 +360,7 @@ class PostgresStepStore:
 
     async def save_snapshot(self, snapshot: ContinuableSnapshot) -> None:
         await self._ensure_schema()
-        messages_json: object = json.loads(ModelMessagesTypeAdapter.dump_json(snapshot.messages).decode('utf-8'))
+        messages_json: object = ModelMessagesTypeAdapter.dump_python(snapshot.messages, mode='json')
         # Externalize before opening the transaction: the default media store
         # acquires its own connection from the same pool, so doing it inside
         # would hold two connections per save and can exhaust a small pool.
@@ -374,8 +383,11 @@ class PostgresStepStore:
                 )
                 if claimed is None:
                     return
-            keyed = keyed_messages(_OBJECT_LIST_ADAPTER.validate_python(messages_json))
-            await self._store_messages(connection, dict(keyed))
+            extracted, instructions = extract_instructions(_OBJECT_LIST_ADAPTER.validate_python(messages_json))
+            keyed = keyed_messages(extracted)
+            await self._store_rows(connection, self._messages_table, 'message', dict(keyed))
+            if instructions:
+                await self._store_rows(connection, self._instructions_table, 'instructions', instructions)
             await connection.execute(
                 f'INSERT INTO {self._snapshots_table} ({_SNAPSHOT_COLUMNS}) '
                 'VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)',
@@ -386,40 +398,56 @@ class PostgresStepStore:
                 snapshot.agent_name,
                 snapshot.timestamp.isoformat(),
                 snapshot.state,
-                json.dumps(MessageRefs(message_refs=[sha256 for sha256, _ in keyed])),
+                dump_message_refs([sha256 for sha256, _ in keyed], instructions),
                 snapshot.idempotency_key,
             )
             await self._prune_snapshots(connection, snapshot.run_id)
 
-    async def _store_messages(self, connection: PostgresConnection, messages: dict[str, str]) -> None:
-        """Insert the messages `{table}_messages` lacks.
+    async def _store_rows(
+        self, connection: PostgresConnection, table: str, column: str, values_by_key: dict[str, str]
+    ) -> None:
+        """Insert the rows `table` lacks, keyed by SHA-256.
 
-        In key order, so two saves sharing messages wait on each other's rows
-        in the same order instead of deadlocking.
+        Only rows the table doesn't hold yet are sent: a run's next snapshot repeats its whole history, so sending
+        every row again would resend the history on every save. A row another save inserts after the lookup is still
+        skipped by `ON CONFLICT`. In key order, so two saves sharing rows wait on each other's rows in the same order
+        instead of deadlocking.
         """
-        rows = sorted(messages.items())
+        if not values_by_key:
+            return
+        stored = await connection.fetch(
+            f'SELECT sha256 FROM {table} WHERE sha256 = ANY($1::text[])', sorted(values_by_key)
+        )
+        held = {str(sha256) for (sha256,) in stored}
+        rows = sorted((key, value) for key, value in values_by_key.items() if key not in held)
         for start in range(0, len(rows), _MESSAGES_PER_INSERT):
             chunk = rows[start : start + _MESSAGES_PER_INSERT]
             values = ', '.join(f'(${2 * i + 1}, ${2 * i + 2})' for i in range(len(chunk)))
             await connection.execute(
-                f'INSERT INTO {self._messages_table} (sha256, message) VALUES {values} ON CONFLICT DO NOTHING',
+                f'INSERT INTO {table} (sha256, {column}) VALUES {values} ON CONFLICT DO NOTHING',
                 *(value for row in chunk for value in row),
             )
 
-    async def _load_messages(self, connection: PostgresConnection, rows: Sequence[Sequence[object]]) -> dict[str, str]:
-        """The stored messages the snapshot rows reference, by key."""
-        refs = {
-            ref
-            for row in rows
-            if isinstance(messages_text := row[_MESSAGES_COLUMN], str)
-            for ref in (message_refs(messages_text) or ())
-        }
-        if not refs:
-            return {}
-        found = await connection.fetch(
-            f'SELECT sha256, message FROM {self._messages_table} WHERE sha256 = ANY($1::text[])', sorted(refs)
-        )
-        return {str(sha256): str(message) for sha256, message in found}
+    async def _load_messages(
+        self, connection: PostgresConnection, rows: Sequence[Sequence[object]]
+    ) -> tuple[dict[str, str], dict[str, str]]:
+        """The stored messages and instructions the snapshot rows reference, each by SHA-256."""
+        message_refs, instruction_refs = collect_snapshot_refs(row[_MESSAGES_COLUMN] for row in rows)
+        stored_messages: dict[str, str] = {}
+        if message_refs:
+            found = await connection.fetch(
+                f'SELECT sha256, message FROM {self._messages_table} WHERE sha256 = ANY($1::text[])',
+                sorted(message_refs),
+            )
+            stored_messages = {str(sha256): str(message) for sha256, message in found}
+        stored_instructions: dict[str, str] = {}
+        if instruction_refs:
+            found = await connection.fetch(
+                f'SELECT sha256, instructions FROM {self._instructions_table} WHERE sha256 = ANY($1::text[])',
+                sorted(instruction_refs),
+            )
+            stored_instructions = {str(sha256): str(instructions) for sha256, instructions in found}
+        return stored_messages, stored_instructions
 
     async def _prune_snapshots(self, connection: PostgresConnection, run_id: str) -> None:
         """Delete this run's snapshot rows outside the retain set when bounded.
@@ -429,49 +457,43 @@ class PostgresStepStore:
         deleted snapshot row never removes a media row -- orphaned-blob GC is
         a separate concern (see the capability README non-goals).
 
-        The retain set comes from `_retained_seqs`, so the newest overall and
-        the newest `complete` survive even when the newest `keep` rows are
-        all `interrupted`. It is bound as one array parameter, so its size
-        does not grow the statement.
+        The retain set is `_retained_seqs`'s: the newest `max_snapshots_per_run` rows by `seq`, which include the newest
+        overall, plus the newest `complete` one, so both read modes stay served even when the newest rows are all
+        `interrupted`. A row stored without a state reads as `complete`, as `_snapshot_state` reads it.
 
-        The `DELETE` is also limited to the rows this prune enumerated. Under
-        `READ COMMITTED` each statement takes its own snapshot, so a save that
-        commits between the `SELECT` and the `DELETE` would otherwise have its
-        row deleted without the retain rule having seen it. Concurrent saves
-        can leave a run above the bound until the next save prunes it.
+        One statement, so it reads the run's rows from one snapshot: under `READ COMMITTED` a save that commits while
+        it runs is neither ranked nor deleted. Concurrent saves can leave a run above the bound until the next save
+        prunes it.
         """
         if self._max_snapshots_per_run is None:
             return
-        rows = await connection.fetch(f'SELECT seq, state FROM {self._snapshots_table} WHERE run_id = $1', run_id)
-        entries: list[tuple[int, SnapshotState]] = []
-        for row in rows:
-            seq = row[0]
-            assert isinstance(seq, int)
-            entries.append((seq, _snapshot_state(row[1])))
-        retained = _retained_seqs(entries, self._max_snapshots_per_run)
         await connection.execute(
-            f'DELETE FROM {self._snapshots_table} '
-            'WHERE run_id = $1 AND NOT (seq = ANY($2::bigint[])) AND seq = ANY($3::bigint[])',
+            f'DELETE FROM {self._snapshots_table} WHERE run_id = $1 AND seq IN ('
+            'SELECT seq FROM (SELECT seq, row_number() OVER (ORDER BY seq DESC) AS newest '
+            f'FROM {self._snapshots_table} WHERE run_id = $1) ranked WHERE newest > $2) '
+            f'AND seq IS DISTINCT FROM (SELECT MAX(seq) FROM {self._snapshots_table} '
+            "WHERE run_id = $1 AND (state IS NULL OR state = 'complete'))",
             run_id,
-            sorted(retained),
-            sorted(seq for seq, _ in entries),
+            self._max_snapshots_per_run,
         )
 
     async def _snapshot_from_row(
-        self, run_id: str, row: Sequence[object], stored: dict[str, str]
+        self,
+        run_id: str,
+        row: Sequence[object],
+        stored_messages: dict[str, str],
+        stored_instructions: dict[str, str],
     ) -> ContinuableSnapshot:
         step_index, conv_id, parent_id, agent_name, timestamp_iso, state_raw, messages_text, key = row
         if not (isinstance(step_index, int) and isinstance(timestamp_iso, str) and isinstance(messages_text, str)):
             raise ValueError('snapshot row has wrong types')
-        refs = message_refs(messages_text)
-        if refs is not None:
-            messages_text = referenced_history_json(refs, stored)
-        messages_json: object = json.loads(messages_text)
+        parsed = snapshot_refs(messages_text)
+        if parsed is not None:
+            messages_text = referenced_history_json(parsed['message_refs'], stored_messages)
+        messages_json: object = restore_instructions(json.loads(messages_text), stored_instructions)
         if self._media_store is not None:
             messages_json = await restore_media(messages_json, media_store=self._media_store)
-        messages: list[ModelMessage] = ModelMessagesTypeAdapter.validate_python(
-            messages_json, context=STORED_HISTORY_CONTEXT
-        )
+        messages: list[ModelMessage] = ModelMessagesTypeAdapter.validate_python(messages_json)
         return ContinuableSnapshot(
             run_id=run_id,
             step_index=step_index,
@@ -500,10 +522,10 @@ class PostgresStepStore:
             row = await connection.fetchrow(sql, run_id)
             if row is None:
                 return None
-            stored = await self._load_messages(connection, [row])
+            stored_messages, stored_instructions = await self._load_messages(connection, [row])
         # The connection is released before media is restored, for the same
         # reason `save_snapshot` externalizes before its transaction.
-        return await self._snapshot_from_row(run_id, row, stored)
+        return await self._snapshot_from_row(run_id, row, stored_messages, stored_instructions)
 
     async def list_snapshots(self, *, run_id: str, include_interrupted: bool = False) -> list[ContinuableSnapshot]:
         """Return retained snapshots for `run_id` in write order.
@@ -518,11 +540,13 @@ class PostgresStepStore:
         sql = self._select_snapshots_sql(include_interrupted) + ' ORDER BY seq ASC'
         async with self._pool.acquire() as connection:
             rows = await connection.fetch(sql, run_id)
-            stored = await self._load_messages(connection, rows)
+            stored_messages, stored_instructions = await self._load_messages(connection, rows)
         snapshots: list[ContinuableSnapshot] = []
         for row in rows:
+            # Decoding a large run takes a while: let a deadline, such as a search's, end it between snapshots.
+            await anyio.lowlevel.checkpoint()
             try:
-                snapshots.append(await self._snapshot_from_row(run_id, row, stored))
+                snapshots.append(await self._snapshot_from_row(run_id, row, stored_messages, stored_instructions))
             except Exception:
                 _logger.warning('Skipping unparsable snapshot row for run %s', run_id, exc_info=True)
         return snapshots

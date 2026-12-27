@@ -11,6 +11,7 @@ The edges only a real server shows are covered by
 
 from __future__ import annotations
 
+import json
 import logging
 from collections.abc import Iterator
 from contextlib import AbstractAsyncContextManager
@@ -49,7 +50,14 @@ from pydantic_ai_harness.step_persistence import (
     ToolEffectStatus,
 )
 from tests.harness._postgres_sqlite import SqlitePool
-from tests.harness.step_persistence._histories import growing_histories, history_with_unordered_keys
+from tests.harness.step_persistence._checkpoints import counting_checkpoints
+from tests.harness.step_persistence._histories import (
+    assert_record_less_tool_files_loaded,
+    growing_histories,
+    history_with_unordered_keys,
+    record_less_json,
+    tool_files_history,
+)
 
 
 class _UnusedPool:
@@ -271,6 +279,19 @@ class TestPostgresStepStoreSnapshots:
         assert await store.latest_snapshot(run_id='r1') == snapshot
         assert await store.latest_snapshot(run_id='nope') is None
 
+    async def test_list_snapshots_checkpoints_between_snapshots(
+        self, pool: SqlitePool, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Decoding yields to the event loop for each snapshot, so a deadline, such as a search's, can end it early."""
+        store = PostgresStepStore(pool, media_store=None)
+        for step_index in range(3):
+            await store.save_snapshot(ContinuableSnapshot(run_id='r1', step_index=step_index, messages=[]))
+        checkpoints = counting_checkpoints(monkeypatch)
+
+        assert len(await store.list_snapshots(run_id='r1')) == 3
+        # At least one per snapshot: the test pool's read takes a checkpoint of its own too.
+        assert checkpoints() >= 3
+
     async def test_interrupted_snapshots_are_read_only_on_request(self, pool: SqlitePool) -> None:
         """Snapshots list in write order, with `interrupted` ones only when asked for."""
         store = PostgresStepStore(pool, media_store=None)
@@ -373,6 +394,21 @@ class TestPostgresStepStoreRetention:
         assert [s.step_index for s in retained] == [0, 2, 3]
         resumable = await store.latest_snapshot(run_id='r1')
         assert resumable is not None and resumable.step_index == 0
+
+    async def test_pruning_is_one_statement(self, pool: SqlitePool) -> None:
+        """The prune ranks and deletes in one statement, so a save committing meanwhile isn't deleted.
+
+        Not a VCR test: this is the store's SQL, which no provider exchange involves.
+        """
+        store = PostgresStepStore(pool, media_store=None, max_snapshots_per_run=2)
+        for step in range(2):
+            await store.save_snapshot(ContinuableSnapshot(run_id='r1', step_index=step, messages=_user_messages()))
+        pool.statements.clear()
+
+        await store.save_snapshot(ContinuableSnapshot(run_id='r1', step_index=2, messages=_user_messages()))
+        touching = [s for s in pool.statements if 'step_persistence_snapshots' in s and not s.startswith('INSERT')]
+        assert len(touching) == 1 and touching[0].startswith('DELETE FROM step_persistence_snapshots')
+        assert [s.step_index for s in await store.list_snapshots(run_id='r1')] == [1, 2]
 
     async def test_keyed_writes_are_idempotent_after_pruning(self, pool: SqlitePool) -> None:
         """The key ledger outlives the snapshot row, so a late replay cannot resurrect it."""
@@ -552,6 +588,27 @@ class TestPostgresStepStoreStoresEachMessageOnce:
             assert snap.messages == history
             assert [s.messages for s in await store.list_snapshots(run_id=run_id)] == [history]
 
+    async def test_row_saved_before_file_records_loads_tool_files_by_the_default_rules(self, pool: SqlitePool) -> None:
+        store = PostgresStepStore(pool, table='steps', media_store=None)
+        # The first read creates the tables.
+        assert await store.latest_snapshot(run_id='r1') is None
+        async with pool.acquire() as connection:
+            # A row a version before v2.66.0 wrote: its history inline, without the tool results' file records.
+            await connection.execute(
+                'INSERT INTO steps_snapshots (run_id, step_index, timestamp, state, messages) VALUES ($1, $2, $3, $4, $5)',
+                'r1',
+                0,
+                '2026-01-01T00:00:00+00:00',
+                'complete',
+                record_less_json(tool_files_history()),
+            )
+
+        snap = await store.latest_snapshot(run_id='r1')
+        assert snap is not None
+        assert_record_less_tool_files_loaded(snap.messages)
+        [listed] = await store.list_snapshots(run_id='r1')
+        assert_record_less_tool_files_loaded(listed.messages)
+
     async def test_missing_message_raises_on_latest_and_is_skipped_by_list(
         self, pool: SqlitePool, caplog: pytest.LogCaptureFixture
     ) -> None:
@@ -597,3 +654,88 @@ class TestPostgresStepStoreStoresEachMessageOnce:
         snap = await store.latest_snapshot(run_id='r1')
         assert snap is not None
         assert snap.messages == history
+
+    async def test_a_later_snapshot_sends_only_the_messages_not_stored_yet(self, pool: SqlitePool) -> None:
+        """A run's next snapshot repeats its history: only its new messages are sent, not the whole history again.
+
+        Not a VCR test: this is the store's SQL, which no provider exchange involves.
+        """
+        store = PostgresStepStore(pool, table='steps', media_store=None)
+        history: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart(content=f'm{i}')]) for i in range(1001)]
+        await store.save_snapshot(ContinuableSnapshot(run_id='r1', step_index=0, messages=history))
+        pool.statements.clear()
+
+        longer = [*history, ModelResponse(parts=[TextPart(content='done')])]
+        await store.save_snapshot(ContinuableSnapshot(run_id='r1', step_index=1, messages=longer))
+        assert [s for s in pool.statements if s.startswith('INSERT INTO steps_messages')] == [
+            'INSERT INTO steps_messages (sha256, message) VALUES ($1, $2) ON CONFLICT DO NOTHING'
+        ]
+        pool.statements.clear()
+
+        await store.save_snapshot(ContinuableSnapshot(run_id='r1', step_index=2, messages=longer))
+        assert not [s for s in pool.statements if s.startswith('INSERT INTO steps_messages')]
+        assert await pool.count_rows('steps_messages') == 1002
+        assert [s.messages for s in await store.list_snapshots(run_id='r1')] == [history, longer, longer]
+
+    async def test_repeated_instructions_are_stored_once_outside_media_and_verified(
+        self, pool: SqlitePool, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        store = PostgresStepStore(pool, table='steps')
+        instructions = 'Follow the rules. ' * 500
+        history: list[ModelMessage] = []
+        for turn in range(20):
+            history += [
+                ModelRequest(parts=[UserPromptPart(content=f'question {turn}')], instructions=instructions),
+                ModelResponse(parts=[TextPart(content=f'answer {turn}')]),
+            ]
+        history.append(ModelRequest(parts=[UserPromptPart(content='short')], instructions='Be brief.'))
+        await store.save_snapshot(ContinuableSnapshot(run_id='r1', step_index=0, messages=history))
+
+        # Messages and instructions live in separate tables; nothing written to `steps_media`.
+        assert await pool.count_rows('steps_messages') == len(history)
+        assert await pool.count_rows('steps_instructions') == 1
+        async with pool.acquire() as connection:
+            assert await connection.fetchval('SELECT to_regclass($1)', 'steps_media') is None
+        snap = await store.latest_snapshot(run_id='r1')
+        assert snap is not None
+        assert snap.messages == history
+        assert [s.messages for s in await store.list_snapshots(run_id='r1')] == [history]
+
+        # Tampering with the stored instructions row fails the SHA-256 digest check.
+        async with pool.acquire() as connection:
+            await connection.execute(
+                'UPDATE steps_instructions SET instructions = $1',
+                json.dumps('Tampered instructions.'),
+            )
+        with pytest.raises(ValueError, match='digest mismatch'):
+            await store.latest_snapshot(run_id='r1')
+        with caplog.at_level(logging.WARNING):
+            assert await store.list_snapshots(run_id='r1') == []
+        assert any('unparsable' in record.message for record in caplog.records)
+
+        # Deleting the stored instructions row surfaces as missing on latest and is skipped by list.
+        async with pool.acquire() as connection:
+            await connection.execute('DELETE FROM steps_instructions')
+        with pytest.raises(ValueError, match='missing stored instructions'):
+            await store.latest_snapshot(run_id='r1')
+        assert await store.list_snapshots(run_id='r1') == []
+
+    async def test_corrupt_refs_row_skips_only_that_snapshot_in_list(
+        self, pool: SqlitePool, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        store = PostgresStepStore(pool, table='steps', media_store=None)
+        good = growing_histories(1)[0]
+        await store.save_snapshot(ContinuableSnapshot(run_id='r1', step_index=0, messages=good))
+        await store.save_snapshot(ContinuableSnapshot(run_id='r1', step_index=1, messages=good))
+        async with pool.acquire() as connection:
+            await connection.execute(
+                'UPDATE steps_snapshots SET messages = $1 WHERE run_id = $2 AND step_index = 0',
+                '{corrupt',
+                'r1',
+            )
+
+        with caplog.at_level(logging.WARNING):
+            listed = await store.list_snapshots(run_id='r1')
+        assert [s.step_index for s in listed] == [1]
+        assert [s.messages for s in listed] == [good]
+        assert any('unparsable' in record.message for record in caplog.records)

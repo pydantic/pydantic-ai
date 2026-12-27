@@ -309,6 +309,7 @@ class CacheHealthDetector:
         # Keyed on the response: `FallbackModel` resolves the model inside `request()`, so only the
         # response says which provider, endpoint, and model actually served this request. A switch
         # therefore starts a fresh mark (never a collapse), and switching back is judged against the old one.
+        # Endpoints whose URLs differ only in user info are one here, as it isn't recorded.
         key = (response.provider_name, response.provider_url, response.model_name)
         mark = self.marks.get(key)
         established = mark.established_tokens if mark else 0

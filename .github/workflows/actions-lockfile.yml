@@ -1,0 +1,58 @@
+name: Actions Lockfile
+
+# Read-only check that `.github/workflows/actions.lock` covers every workflow and every action it
+# runs, as `gh actions-lock --verify` judges it. It runs no code from the pull request: the
+# extension reads the workflow files and asks the GitHub API about the actions they use. `.github/workflows/AGENTS.md` says how to keep the lockfile.
+#
+# Not a required check, so a pull request that touches nothing under `.github/` needs no run.
+
+on:
+  pull_request:
+    paths:
+      - '.github/**'
+  # A merge group has no `paths:` filter, so the job compares the group's commit with its base.
+  merge_group:
+    types: [checks_requested]
+
+permissions: {}
+
+concurrency:
+  group: actions-lockfile-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  verify:
+    name: actions lockfile
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Skip a merge group that changes nothing under `.github/`
+        id: scope
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.merge_group.base_sha }}
+        run: |
+          if [ "$EVENT_NAME" = merge_group ]; then
+            git fetch --no-tags --depth=1 origin "$BASE_SHA"
+            if git diff --quiet "$BASE_SHA" HEAD -- .github; then
+              echo 'verify=false' >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          echo 'verify=true' >> "$GITHUB_OUTPUT"
+      - name: Install gh-actions-lock
+        if: steps.scope.outputs.verify == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        # gh pins a precompiled extension only by release tag, and v0.5.1 is an immutable release: its tag and binaries cannot change.
+        run: gh extension install github/gh-actions-lock --pin v0.5.1
+      - name: Verify the lockfile
+        if: steps.scope.outputs.verify == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh actions-lock --verify

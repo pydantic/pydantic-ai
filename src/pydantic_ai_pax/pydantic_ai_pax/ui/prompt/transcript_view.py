@@ -2,13 +2,11 @@
 
 from termflow.live import Region, Widget
 
-from pydantic_ai_pax.ui.prompt.prompt_transcript import TranscriptBuffer
+from pydantic_ai_pax.ui.prompt.code_pan import CodeRow
+from pydantic_ai_pax.ui.prompt.prompt_transcript import TranscriptBuffer, encode
 
 _Position = tuple[int, int]
 """A row: the item's id and the row within it."""
-
-SCROLLED_HINT = ' ↓ more below · PgDn '
-"""Shown in a rule under the transcript while scrolled back, so it covers no transcript text."""
 
 
 class TranscriptView(Widget):
@@ -29,6 +27,18 @@ class TranscriptView(Widget):
         self._memo: dict[int, tuple[str, ...]] = {}
         self._shown: list[_Position] = []
         """The rows the last `window` returned, top to bottom."""
+        self.code_rows: dict[int, CodeRow] = {}
+        """The panned code and scrollbars among the rows the last `window` returned, by their place in it."""
+
+    @property
+    def width(self) -> int:
+        """The width the last `window` wrapped to."""
+        return self._width
+
+    @property
+    def shown(self) -> list[_Position]:
+        """The `(item, row)` behind each row the last `window` returned, top to bottom."""
+        return self._shown
 
     def follow(self) -> None:
         """Show the newest rows again."""
@@ -74,6 +84,10 @@ class TranscriptView(Widget):
 
     def scroll(self, rows: int) -> None:
         """Move back (positive) or forward (negative) by `rows`; reaching the end follows again."""
+        with self.transcript.painting():
+            self._scroll(rows)
+
+    def _scroll(self, rows: int) -> None:
         self._memo = {}
         position: _Position | None = self._bottom()
         step = self._before if rows > 0 else self._after
@@ -95,9 +109,14 @@ class TranscriptView(Widget):
 
     def window(self, *, width: int, height: int) -> list[str]:
         """The rows to show, top-aligned when the transcript is shorter than `height`."""
+        with self.transcript.painting():
+            return self._window(width=width, height=height)
+
+    def _window(self, *, width: int, height: int) -> list[str]:
         if (width, height) != (self._width, self._height):
             self._width, self._height = width, height
         self._memo = {}
+        self.code_rows = {}
         if height <= 0:
             return []
         position: _Position | None = self._bottom()
@@ -107,7 +126,13 @@ class TranscriptView(Widget):
             position = self._before(position)
         shown.reverse()
         self._shown = shown
-        return [self._rows(item)[row] for item, row in shown]
+        rows: list[str] = []
+        for index, (item, row) in enumerate(shown):
+            code = self.transcript.code_row(item, row, width=width)
+            if code is not None:
+                self.code_rows[index] = code
+            rows.append(self._rows(item)[row] if code is None else code.paint(encode=encode))
+        return rows
 
     def joins(self) -> tuple[bool, ...]:
         """For each row the last `window` returned, whether it wraps on from the row above it.
@@ -115,6 +140,10 @@ class TranscriptView(Widget):
         One more entry follows: whether the row after the last one, off screen, wraps on from it.
         The first entry says whether the top row wraps on from a row scrolled out above.
         """
+        with self.transcript.painting():
+            return self._joins()
+
+    def _joins(self) -> tuple[bool, ...]:
         if not self._shown:
             return (False,)
         after = self._after(self._shown[-1])
@@ -130,6 +159,6 @@ class TranscriptView(Widget):
         )
 
     def draw(self, region: Region, focused: bool) -> None:
-        """Paint into `region`; `PromptSurface` shows `SCROLLED_HINT` while scrolled away from the newest output."""
+        """Paint into `region`; `PromptSurface` shows the scroll hint while scrolled away from the newest output."""
         for y, row in enumerate(self.window(width=max(1, region.width), height=region.height)):
             region.ansi(0, y, row)

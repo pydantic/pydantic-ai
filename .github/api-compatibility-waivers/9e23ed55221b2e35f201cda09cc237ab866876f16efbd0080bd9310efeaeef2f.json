@@ -1,0 +1,5 @@
+{
+  "against": "v2.83.0",
+  "reason": "Pax 1.0 removes the module `__getattr__` that served the `make_spinner` alias, deprecated since 2026-10-27 with a warning naming `build_spinner`.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/19633"
+}

@@ -1,0 +1,5 @@
+{
+  "against": "v2.78.0",
+  "reason": "Pax 0.x: adds `ConversationDeleted` to the `HostEvent` union for the new `Plugin.on_conversation_deleted` lifecycle moment. Plugins inherit a no-op default and existing event handlers are unaffected.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/15037"
+}

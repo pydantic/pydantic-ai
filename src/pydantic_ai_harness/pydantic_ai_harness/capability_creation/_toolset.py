@@ -10,11 +10,17 @@ import anyio.to_thread
 from pydantic_ai.exceptions import ModelRetry
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.toolsets import FunctionToolset
+from pydantic_ai_harness._code_tools import NATIVE_IN_CODE_MODE
 from pydantic_ai_harness._durable import RetryRequest, raise_retry
 from pydantic_ai_harness.capability_creation._store import AuthoredCapability, CapabilityStore, rejected_module_file
 
 AUTHORING_TOOL_METADATA_KEY = 'capability_creation_tool'
 """Marks this toolset's tools, under whatever name a wrapper gives them, for `CapabilityCreation` to check."""
+
+AUTHOR_CAPABILITY_TOOL_NAME = 'author_capability'
+DISABLE_AUTHORED_CAPABILITY_TOOL_NAME = 'disable_authored_capability'
+WRITING_AUTHORING_TOOL_NAMES = (AUTHOR_CAPABILITY_TOOL_NAME, DISABLE_AUTHORED_CAPABILITY_TOOL_NAME)
+"""The authoring tools that write to the capability directory: `list_authored_capabilities` only reads it."""
 
 
 @dataclass(frozen=True)
@@ -50,8 +56,13 @@ class CapabilityCreationToolset(FunctionToolset[AgentDepsT]):
         self._operations = operations
         self.add_function(
             self.author_capability,
-            name='author_capability',
-            metadata={'code_arg_name': 'code', 'code_arg_language': 'python', AUTHORING_TOOL_METADATA_KEY: True},
+            name=AUTHOR_CAPABILITY_TOOL_NAME,
+            metadata={
+                'code_arg_name': 'code',
+                'code_arg_language': 'python',
+                AUTHORING_TOOL_METADATA_KEY: True,
+                NATIVE_IN_CODE_MODE: True,
+            },
         )
         self.add_function(
             self.list_authored_capabilities,
@@ -60,7 +71,7 @@ class CapabilityCreationToolset(FunctionToolset[AgentDepsT]):
         )
         self.add_function(
             self.disable_authored_capability,
-            name='disable_authored_capability',
+            name=DISABLE_AUTHORED_CAPABILITY_TOOL_NAME,
             metadata={AUTHORING_TOOL_METADATA_KEY: True},
         )
 

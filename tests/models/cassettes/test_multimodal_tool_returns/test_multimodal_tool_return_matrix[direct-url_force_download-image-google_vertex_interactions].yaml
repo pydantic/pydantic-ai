@@ -51,7 +51,7 @@ interactions:
 - request:
     method: POST
     uri: >-
-      https://aiplatform.googleapis.com/v1beta1/projects/gen-lang-client-0498264908/locations/global/interactions
+      https://aiplatform.googleapis.com/v1beta1/projects/pydantic-ai/locations/global/interactions
     headers:
       accept:
       - application/json
@@ -134,7 +134,7 @@ interactions:
 - request:
     method: POST
     uri: >-
-      https://aiplatform.googleapis.com/v1beta1/projects/gen-lang-client-0498264908/locations/global/interactions
+      https://aiplatform.googleapis.com/v1beta1/projects/pydantic-ai/locations/global/interactions
     headers:
       accept:
       - application/json

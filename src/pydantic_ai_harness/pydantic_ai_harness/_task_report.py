@@ -6,8 +6,9 @@ Kept outside `subagents` so that `guardrails` can recognize a report without imp
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TypeGuard
+from typing import ClassVar, TypeGuard
 
+from pydantic_ai.framing import register_tag
 from pydantic_ai.messages import DataCapabilityPart, ModelRequestPart, ModelSource, UserPromptPart
 from pydantic_ai_harness._provenance import tagged_text
 
@@ -16,6 +17,10 @@ _TASK_REPORT_ORIGIN = 'pydantic-ai-harness.subagents.report.v1'
 
 _TASK_QUESTION_ORIGIN = 'pydantic-ai-harness.subagents.question.v1'
 """The `origin` in the metadata of the `TextContent` an earlier version carried a task's question to its parent in."""
+
+
+PARTIAL_OUTPUT_TAG = register_tag('partial_output')
+"""The frame `SubAgent(keep_partial_output=True)` puts a stopped child's last text in."""
 
 
 @dataclass(kw_only=True)
@@ -28,9 +33,9 @@ class TaskOutputPart(
 ):
     """A settled background task's report: the child's output, as its parent receives it.
 
-    Data on the user channel in a `<task_output>` tag naming the task, as the child's model wrote it, with a note that
-    the sub-agent wrote it, not the user or the application. Find reports in history by this type, or with
-    [`is_task_report`][pydantic_ai_harness.sub_agents.is_task_report].
+    Data on the user channel in a `<pyai:data kind="subagents.task_output">` frame naming the task, as the child's model
+    wrote it, with a note that the sub-agent wrote it, not the user or the application. Find reports in history by this
+    type, or with [`is_task_report`][pydantic_ai_harness.sub_agents.is_task_report].
     """
 
     task_id: str
@@ -40,10 +45,16 @@ class TaskOutputPart(
     """The name of the sub-agent that ran the task."""
 
     outcome: str | None = None
-    """How the task settled, when it didn't succeed: like a background tool's `<tool_result>`, the frame only says so then."""
+    """How the task settled, when it didn't succeed: like a background tool's result, the frame only says so then."""
 
     generation: int = 0
     """Which run of the task this reports on. Never sent to the model."""
+
+    _writes_tags: ClassVar[frozenset[str]] = frozenset({PARTIAL_OUTPUT_TAG})
+    """The `<partial_output>` frame `SubAgent(keep_partial_output=True)` puts a stopped child's last text in.
+
+    It's the harness's own, so core doesn't note the report for it, as it does every other registered tag the child
+    wrote."""
 
 
 @dataclass(kw_only=True)

@@ -3,7 +3,10 @@ from __future__ import annotations as _annotations
 import os
 from typing import Literal, assert_never, overload
 
+from pydantic import SecretStr
+
 from pydantic_ai import ModelProfile
+from pydantic_ai._utils import secret_value
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.native_tools import ComputerTool
 from pydantic_ai.profiles import merge_profile
@@ -80,12 +83,19 @@ def bedrock_mantle_model_profile(model_name: str) -> ModelProfile:
         if interface == 'openai-responses' and is_openai_computer_use_model(base_model_name)
         else frozenset(),
     )
+    openai_profile = openai_model_profile(base_model_name)
+    if interface == 'openai-responses' and openai_profile.get('supports_inline_system_prompts') is not False:
+        # GPT-5.x on `/openai/v1` accepts a `system` message after a tool result, keeps it in place (the prompt-cache
+        # hit reaches past it) and follows it, on Responses and Chat Completions (checked live with `gpt-5.6-luna`,
+        # 2026-11-24). GPT-OSS on `/v1/responses` stays off: `gpt-oss-120b` answers as if the message weren't there.
+        # A model whose own profile turns the role off for `<system>` blocks, such as GPT-6.1 Sol, keeps that.
+        mantle_profile['supports_inline_system_prompts'] = True
     if interface == 'responses':
         # Mantle's `/v1/responses` endpoint rejects `tool_choice='required'` for GPT-OSS ("Supported options:
         # ["auto"]", verified live on gpt-oss-120b), while the Chat Completions endpoint accepts it for GPT-OSS
         # Safeguard. So `ToolOutput`, which forces a tool call by default, falls back to `'auto'` here.
         mantle_profile['supports_forced_tool_choice'] = False
-    return merge_profile(openai_model_profile(base_model_name), mantle_profile)
+    return merge_profile(openai_profile, mantle_profile)
 
 
 def _mantle_origin(base_url: str) -> str:
@@ -149,10 +159,10 @@ class BedrockMantleProvider(_OpenAISDKProvider):
         *,
         region_name: str | None = None,
         base_url: str | None = None,
-        api_key: str | None = None,
+        api_key: str | SecretStr | None = None,
         aws_access_key_id: str | None = None,
-        aws_secret_access_key: str | None = None,
-        aws_session_token: str | None = None,
+        aws_secret_access_key: str | SecretStr | None = None,
+        aws_session_token: str | SecretStr | None = None,
         profile_name: str | None = None,
         http_client: _OpenAIHTTPClient | None = None,
     ) -> None: ...
@@ -162,10 +172,10 @@ class BedrockMantleProvider(_OpenAISDKProvider):
         *,
         region_name: str | None = None,
         base_url: str | None = None,
-        api_key: str | None = None,
+        api_key: str | SecretStr | None = None,
         aws_access_key_id: str | None = None,
-        aws_secret_access_key: str | None = None,
-        aws_session_token: str | None = None,
+        aws_secret_access_key: str | SecretStr | None = None,
+        aws_session_token: str | SecretStr | None = None,
         profile_name: str | None = None,
         openai_client: AsyncOpenAI | None = None,
         http_client: _OpenAIHTTPClient | None = None,
@@ -188,6 +198,9 @@ class BedrockMantleProvider(_OpenAISDKProvider):
                 auth and transport) so every interface routes correctly.
             http_client: An existing `httpx2.AsyncClient` or legacy `httpx.AsyncClient` used to make requests.
         """
+        api_key = secret_value(api_key)
+        aws_secret_access_key = secret_value(aws_secret_access_key)
+        aws_session_token = secret_value(aws_session_token)
         if openai_client is not None:
             assert region_name is None, 'Cannot provide both `openai_client` and `region_name`'
             assert base_url is None, 'Cannot provide both `openai_client` and `base_url`'

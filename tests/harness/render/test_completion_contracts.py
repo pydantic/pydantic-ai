@@ -219,6 +219,31 @@ async def test_delegation_to_self_runs_the_child_requests_in_the_workflow() -> N
     assert calls == ['lead', 'child', 'lead']
 
 
+async def test_delegation_to_self_alongside_other_agents() -> None:
+    """With `include_self=True` next to other delegates, `worker` runs in the `delegate` task and `self` in the workflow."""
+    runtime = RenderWorkflows[None](RecordingWorkflows(), deps_type=type(None))
+    calls: list[str] = []
+    lead = Agent[None, str](
+        _delegation.delegate_each(('worker', 'self'), calls),
+        name='render-mixed-lead',
+        deps_type=type(None),
+        capabilities=[
+            SubAgents(agents=[SubAgent(_delegation.worker(calls))], include_self=True, agent_folders=None),
+            runtime,
+        ],
+    )
+    context = NestedTaskContext()
+    assert await run_agent_in_task(lead, runtime, context) == 'lead got: from the worker, from the child'
+    assert context.calls == [
+        ('render-mixed-lead__model.request', 1),
+        ('render-mixed-lead__capability__sub_agents.delegate', 1),
+        ('render-mixed-lead__model.request', 1),
+        ('render-mixed-lead__model.request', 1),
+        ('render-mixed-lead__model.request', 1),
+    ]
+    assert calls == ['lead', 'worker', 'lead', 'child', 'lead']
+
+
 def returned_tool_names(messages: list[ModelMessage]) -> set[str]:
     """Return tool names with results in serialized model history."""
     return {part.tool_name for message in messages for part in message.parts if isinstance(part, ToolReturnPart)}

@@ -11,6 +11,8 @@ from __future__ import annotations
 import copy
 import json
 import warnings
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from typing import Any, cast
 
@@ -18,8 +20,12 @@ import pytest
 
 from pydantic_ai._unsupported_settings import suppress_warnings
 from pydantic_ai._utils import is_str_dict
-from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import ModelMessage
+from pydantic_ai.exceptions import PydanticAIDeprecationWarning, UserError
+from pydantic_ai.messages import (
+    ModelMessage,
+    RetryPromptPart,  # pyright: ignore[reportDeprecated]
+    ToolAvailabilityDeltaPart,
+)
 from pydantic_ai.models import Model, ModelRequestParameters, override_allow_model_requests
 from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.models.test import TestModel
@@ -33,6 +39,7 @@ from .cassette_utils import (
     classify_prefix_pair,
     moves_cache_prefix,
 )
+from .harness._replay_model import ReplayModel
 
 _ANTHROPIC_MESSAGES_URL = 'https://api.anthropic.com/v1/messages'
 
@@ -48,6 +55,10 @@ COMPACTION_REWRITES_HISTORY = 'compaction or tool-result clearing rewrites earli
 REQUEST_SCOPED_PROMPT_DROPPED = (
     'a request-scoped prompt is sent with its own request only, so the next request drops it by design'
 )
+AUTHORITY_LOWERED = (
+    "a capability's authority is lowered, so the request opens a new instruction window without the text it had in "
+    "the operator's voice, by design"
+)
 HOOK_REWRITES_REQUEST = (
     'a hook or history processor removes or rewrites parts of an earlier request, which the test exercises'
 )
@@ -62,11 +73,15 @@ class RecordedRequest:
     messages: list[ModelMessage]
     model_settings: ModelSettings | None
     model_request_parameters: ModelRequestParameters
+    authored_messages: list[ModelMessage] | None = None
+    """The history before the test model prepared it, which a test model renders a tool reveal out of."""
 
 
 @dataclass
 class RequestRecorder:
     requests: list[RecordedRequest] = field(default_factory=list[RecordedRequest])
+    authored: dict[int, list[ModelMessage]] = field(default_factory=dict[int, list[ModelMessage]])
+    """The history each test model last prepared, keyed by the model's `id()`: the request that follows is made from it."""
 
     def record(
         self,
@@ -83,11 +98,26 @@ class RequestRecorder:
             # ignored settings then.
             with suppress_warnings():
                 _, prepared = model.prepare_request(model_settings, model_request_parameters)
+            authored = self.authored.get(id(model))
+            if authored is not None and any(
+                isinstance(part, RetryPromptPart)  # pyright: ignore[reportDeprecated]
+                for message in authored
+                for part in message.parts
+            ):
+                # Copying a deprecated part constructs it again, which warns. Changing the warning filters resets
+                # Python's once-per-location registry, which would make a once-only warning show again, so the
+                # filters are only changed when there's such a part to copy.
+                with warnings.catch_warnings():
+                    warnings.simplefilter('ignore', PydanticAIDeprecationWarning)
+                    authored = copy.deepcopy(authored)
+            else:
+                authored = copy.deepcopy(authored)
             recorded = RecordedRequest(
                 model,
                 copy.deepcopy(messages),
                 copy.deepcopy(merge_model_settings(model.settings, model_settings)),
                 copy.deepcopy(replace(model_request_parameters, output_mode=prepared.output_mode)),
+                authored,
             )
         except UserError:
             # A request the test model rejects (a native tool it lacks, say) fails the run, and isn't checked.
@@ -95,35 +125,100 @@ class RequestRecorder:
         self.requests.append(recorded)
 
 
+_active_recorder: RequestRecorder | None = None
+_session_recorder_installed: bool = False
+_RECORDED_MODEL_CLASSES: tuple[type[Model], ...] = (FunctionModel, TestModel, ReplayModel)
+
+
+def _wrap_model_methods(
+    model_class: type[Model],
+    get_recorder: Callable[[], RequestRecorder | None],
+) -> tuple[tuple[str, Any, Any], ...]:
+    """Build wrapped `prepare_messages`, `request`, and `request_stream` methods for `model_class`."""
+    original_request = model_class.request
+    original_request_stream = model_class.request_stream
+    original_prepare_messages = model_class.prepare_messages
+
+    async def request(
+        self: Any,
+        messages: list[ModelMessage],
+        model_settings: ModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+        _original: Any = original_request,
+    ) -> Any:
+        if (recorder := get_recorder()) is not None:
+            recorder.record(self, messages, model_settings, model_request_parameters)
+        return await _original(self, messages, model_settings, model_request_parameters)
+
+    def request_stream(
+        self: Any,
+        messages: list[ModelMessage],
+        model_settings: ModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+        run_context: Any = None,
+        _original: Any = original_request_stream,
+    ) -> Any:
+        if (recorder := get_recorder()) is not None:
+            recorder.record(self, messages, model_settings, model_request_parameters)
+        return _original(self, messages, model_settings, model_request_parameters, run_context)
+
+    def prepare_messages(
+        self: Any,
+        messages: list[ModelMessage],
+        model_request_parameters: ModelRequestParameters | None = None,
+        _original: Any = original_prepare_messages,
+    ) -> list[ModelMessage]:
+        prepared = _original(self, messages, model_request_parameters)
+        if (recorder := get_recorder()) is not None:
+            recorder.authored[id(self)] = list(messages)
+        return prepared
+
+    return (
+        ('prepare_messages', prepare_messages, original_prepare_messages),
+        ('request', request, original_request),
+        ('request_stream', request_stream, original_request_stream),
+    )
+
+
+@contextmanager
+def install_session_recorder() -> Generator[None, None, None]:
+    """Patch `FunctionModel`, `TestModel`, and `ReplayModel` once per session for O(1) per-test recording."""
+    global _session_recorder_installed
+    if _session_recorder_installed:
+        yield
+        return
+    originals: list[tuple[type[Model], str, Any]] = []
+    for model_class in _RECORDED_MODEL_CLASSES:
+        for attr, wrapper, original in _wrap_model_methods(model_class, lambda: _active_recorder):
+            setattr(model_class, attr, wrapper)
+            originals.append((model_class, attr, original))
+    _session_recorder_installed = True
+    try:
+        yield
+    finally:
+        for model_class, attr, original in originals:
+            setattr(model_class, attr, original)
+        _session_recorder_installed = False
+
+
+@contextmanager
+def record_requests() -> Generator[RequestRecorder, None, None]:
+    """Activate a fresh `RequestRecorder` for the current test."""
+    global _active_recorder
+    recorder = RequestRecorder()
+    previous = _active_recorder
+    _active_recorder = recorder
+    try:
+        yield recorder
+    finally:
+        _active_recorder = previous
+
+
 def patch_models(monkeypatch: pytest.MonkeyPatch, recorder: RequestRecorder) -> None:
-    """Record every request `FunctionModel` and `TestModel` receive, before they run it."""
-    for model_class in (FunctionModel, TestModel):
-        original_request = model_class.request
-        original_request_stream = model_class.request_stream
-
-        async def request(
-            self: Any,
-            messages: list[ModelMessage],
-            model_settings: ModelSettings | None,
-            model_request_parameters: ModelRequestParameters,
-            _original: Any = original_request,
-        ) -> Any:
-            recorder.record(self, messages, model_settings, model_request_parameters)
-            return await _original(self, messages, model_settings, model_request_parameters)
-
-        def request_stream(
-            self: Any,
-            messages: list[ModelMessage],
-            model_settings: ModelSettings | None,
-            model_request_parameters: ModelRequestParameters,
-            run_context: Any = None,
-            _original: Any = original_request_stream,
-        ) -> Any:
-            recorder.record(self, messages, model_settings, model_request_parameters)
-            return _original(self, messages, model_settings, model_request_parameters, run_context)
-
-        monkeypatch.setattr(model_class, 'request', request)
-        monkeypatch.setattr(model_class, 'request_stream', request_stream)
+    """Record every request `FunctionModel`, `TestModel`, and `ReplayModel` receive, before they run it."""
+    for model_class in _RECORDED_MODEL_CLASSES:
+        for attr, wrapper, _original in _wrap_model_methods(model_class, lambda: recorder):
+            monkeypatch.setattr(model_class, attr, wrapper)
 
 
 class _Captured(Exception):
@@ -183,21 +278,37 @@ def render_anthropic_bodies(requests: list[RecordedRequest]) -> list[dict[str, A
         'claude-opus-5-5',
         provider=AnthropicProvider(anthropic_client=cast(AsyncAnthropic, _CapturingAnthropicClient())),
     )
+    # A test model renders a reveal as text, which hides the order the reveals came in; Anthropic reads it from the
+    # delta, so it prepares the history itself. It does so for every request once any holds a reveal: a test model
+    # prepares the rest of the history for its own profile too, so switching only from the request the first reveal
+    # lands in would render the same earlier messages two ways and report a prefix move no real request makes.
+    reprepare = any(
+        isinstance(part, ToolAvailabilityDeltaPart)
+        for recorded in requests
+        for message in recorded.authored_messages or ()
+        for part in message.parts
+    )
     bodies: list[dict[str, Any] | None] = []
     for recorded in requests:
         with warnings.catch_warnings(), override_allow_model_requests(True):
             warnings.simplefilter('ignore')
-            bodies.append(_render_anthropic_body(model, recorded))
+            bodies.append(_render_anthropic_body(model, recorded, reprepare=reprepare))
     return bodies
 
 
-def _render_anthropic_body(model: Model, recorded: RecordedRequest) -> dict[str, Any] | None:
+def _render_anthropic_body(model: Model, recorded: RecordedRequest, *, reprepare: bool) -> dict[str, Any] | None:
     """Build the request body by stepping `model.request` until the stand-in client raises it.
+
+    With `reprepare`, the body is built from the history the test model was given, prepared by `model` itself, rather
+    than from the test model's prepared history.
 
     The coroutine is driven by hand rather than on an event loop: building the body awaits nothing, and a loop of
     our own would shut down whatever default executor the test's code gave it (DBOS gives it its own pool).
     """
-    coroutine = model.request(recorded.messages, recorded.model_settings, recorded.model_request_parameters)
+    messages = recorded.messages
+    if reprepare and recorded.authored_messages is not None:
+        messages = model.prepare_messages(copy.deepcopy(recorded.authored_messages), recorded.model_request_parameters)
+    coroutine = model.request(messages, recorded.model_settings, recorded.model_request_parameters)
     try:
         coroutine.send(None)
     except _Captured as captured:

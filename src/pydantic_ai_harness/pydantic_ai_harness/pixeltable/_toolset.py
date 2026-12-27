@@ -273,7 +273,7 @@ class PixeltableToolset(FunctionToolset[AgentDepsT]):
         self.add_function(self.list_tables, name='list_tables')
         self.add_function(self.describe_table, name='describe_table')
         self.add_function(self.query_table, name='query_table')
-        self.add_function(self.similarity_search, name='similarity_search')
+        self.add_function(self._similarity_search, name='similarity_search')
 
     def list_tables(self) -> TableNames:
         """List the allowed Pixeltable table and view paths."""
@@ -346,7 +346,7 @@ class PixeltableToolset(FunctionToolset[AgentDepsT]):
         column: str,
         columns: list[str] | None = None,
         limit: int = 5,
-        idx: str | None = None,
+        index_name: str | None = None,
     ) -> RowsResult:
         """Nearest-neighbor search on a column that has an embedding index.
 
@@ -358,7 +358,7 @@ class PixeltableToolset(FunctionToolset[AgentDepsT]):
                 default columns; indexed media is never returned. Explicit media, array, binary,
                 and unstored computed or iterator columns are rejected.
             limit: Maximum rows to return, capped by the capability.
-            idx: Embedding index name. Required when the column has more than one index.
+            index_name: Embedding index name. Required when the column has more than one index.
 
         Returns:
             Rows ordered by similarity, each with a `score` field. If the table has a column by
@@ -381,12 +381,39 @@ class PixeltableToolset(FunctionToolset[AgentDepsT]):
         while score_name in column_md:
             score_name = f'similarity_{score_name}'
         try:
-            search = t[column].similarity(string=query, idx=idx)  # pyright: ignore[reportUnknownMemberType]
+            search = t[column].similarity(string=query, idx=index_name)  # pyright: ignore[reportUnknownMemberType]
             query_obj = self._project(t, selected, metadata, **{score_name: search}).order_by(search, asc=False)
             assert isinstance(query_obj, pxt.Query)
             return self._collect(table, query_obj, limit)
         except pxt.Error as exc:
             _retry_or_raise(exc)
+
+    def _similarity_search(
+        self,
+        table: str,
+        query: str,
+        column: str,
+        columns: list[str] | None = None,
+        limit: int = 5,
+        index_name: str | None = None,
+    ) -> RowsResult:
+        """Nearest-neighbor search on a column that has an embedding index.
+
+        Args:
+            table: Pixeltable table path.
+            query: Text to embed and search for.
+            column: Column with an embedding index.
+            columns: Extra columns to return with the match and score. Omit to return the
+                default columns; indexed media is never returned. Explicit media, array, binary,
+                and unstored computed or iterator columns are rejected.
+            limit: Maximum rows to return, capped by the capability.
+            index_name: Embedding index name. Required when the column has more than one index.
+
+        Returns:
+            Rows ordered by similarity, each with a `score` field. If the table has a column by
+            that name, the field takes `similarity_` prefixes until it is free.
+        """
+        return self.similarity_search(table, query, column, columns, limit, index_name)
 
     def _metadata(self, t: pxt.Table) -> pxt.TableMetadata:
         try:

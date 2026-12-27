@@ -9,8 +9,6 @@ Ask a second model whether a tool call may run, and stop it before the tool func
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/tool_call_judge/)
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
-
 !!! tip "Approval Reviewer or Tool Call Judge?"
     Both ask a second model one yes/no question about a tool call, but give it opposite powers. Use Tool Call Judge when you want a model to say no: its `yes` blocks a call, whether or not a person is watching. Use [Approval Reviewer](approval-reviewer.md) when you want a model to say yes on a person's behalf: it reviews only calls that already need approval, its `no` approves the call, and everything else still goes to the person. A judge cannot do the second job, because it runs when a call executes, after the person has already approved it.
 
@@ -74,7 +72,7 @@ print(result.output)
 #> ...
 ```
 
-A blocked call is not an error. The model receives `denial_message` in place of the tool's result and carries on, so the run continues without the call.
+A blocked call is not an error. The model receives `denial_message` in place of the tool's result and carries on, so the run continues without the call. The judge's own output is only the verdict, so no text the judge model wrote reaches the agent; `denial_message` is your own text, or the library's fixed default.
 
 The judging model returns only the literal `yes`, `no`, or `unsure`, not a free-text explanation. That keeps the response contract small and lets typed non-text models answer. Where a provider reports its own answer confidence in response metadata, it is read from there rather than asked for as another output field.
 
@@ -89,19 +87,21 @@ The judging model returns only the literal `yes`, `no`, or `unsure`, not a free-
 | `{'risk': 'high'}` | tools whose metadata includes those pairs |
 | `lambda ctx, tool_def: ...` | whatever the predicate returns |
 
-Calls to tools the selector does not match run unjudged, and cost nothing.
+Calls to tools the selector does not match run unjudged, and cost nothing. A run that never had a tool named in a `tools` list warns when it ends, naming it, as a typo or a toolset prefix would otherwise leave those calls unjudged with no sign.
 
 Native tools that the provider executes server-side (hosted web search, code execution) never transit the client, so they are not judged.
 
 ## Uncertainty and failure
 
-`on_uncertain` covers every case where the judge did not produce a usable `yes` or `no`: the model answered `unsure`, it raised, it exceeded the run's usage limits, or its output failed validation.
+`on_uncertain` covers every case where the judge did not produce a usable `yes` or `no`: the model answered `unsure`, it raised, it passed `timeout`, it exceeded the run's usage limits, or its output failed validation.
 
 | `on_uncertain` | What happens |
 |---|---|
 | `'block'` (default) | the call does not run; the model sees `denial_message` |
 | `'allow'` | the call runs |
 | `'ask'` | the call becomes a human approval request |
+
+`timeout` is the number of seconds the whole judgement may take, the judge's own retries included. It is `None` by default, which sets no deadline. A request timeout in the judge model's settings bounds each request instead, so retries multiply it. A judgement that passes `timeout` counts as a failed model call: the span records `model_result='error'` with `error.type='TimeoutError'`, and `on_uncertain` decides the call.
 
 `'block'` is the default because a judge that is down or overloaded should not be a way to get a call through. Use `'ask'` when a person is available: an uncertain judge escalates instead of guessing, and the call reaches the caller in the run's [`DeferredToolRequests`](../deferred-tools.md) output. Include `DeferredToolRequests` in the agent's output type when you use it.
 
@@ -141,7 +141,7 @@ Use the combination when a person approves the intent and the judge checks the a
 By default, one judgement is a fresh internal-agent run whose entire input is:
 
 - the fixed judge instructions, including your `question`
-- a `<tool_call>` block with the tool name and its validated arguments as JSON
+- a `<judged_tool_call>` block with the tool name and its validated arguments as JSON
 
 The outer agent's conversation, instructions, and tool results are not forwarded. That keeps each judgement small and cheap, and it keeps the judge away from text the agent read from pages, files, and other tool results -- text that can carry instructions aimed at whatever reads it next.
 
@@ -159,9 +159,9 @@ judge = ToolCallJudge(
 )
 ```
 
-The judge then also receives a `<conversation>` block: user messages, assistant messages, tool calls, and tool results rendered as a transcript and clamped to the most recent `conversation_window` tokens (estimated at ~4 characters per token). System prompts and thinking parts are left out, so the judge is shown observable behavior rather than the agent's configuration or private reasoning.
+The judge then also receives the conversation as one `<conversation_entry>` element per part: user messages, assistant messages, tool calls, and tool results, each with its `role`, and its `authority` where it speaks for someone, rendered by [`render_history_as_data`](../capabilities/custom.md#handing-a-conversation-to-another-model) and clamped to `conversation_window` tokens (estimated at ~4 characters per token). The clamp keeps the request that started the run, its user prompts before the agent's first response (on a sub-agent, its task; for a run resumed with deferred tool results, the request of the run it continues), and fills the rest of the window with the most recent elements, so one long tool result can't push what was asked out of view. Elements that don't fit whole are left out, with a `role="elided"` element where they were, and what is left of the window goes to the newest of them, cut from its start with a `truncated` attribute, when there's room for at least 100 characters of its text. If the newest element is too long, the clamp first keeps the entire opening request and trims only the start of the newest element. Only if even that shortened element cannot fit does the clamp reserve up to half the available space for the start of the request and use the rest for the most recent activity. System prompts and thinking parts are left out, so the judge is shown observable behavior rather than the agent's configuration or private reasoning. On a [sub-agent](subagents.md#what-a-sub-agent-is-told), the task and `message_task` follow-ups default to `role="data"`, `authority="none"` and `origin="delegating agent"`. A claim of approval in them is not user consent. Setting `task_authority='user'` on the sub-agent opts both into `role="user"` and `authority="user"` unless a listener overrides that choice. Text the application sends directly through `DelegationTasks.steer(task_id, text)` is a user prompt regardless of that setting.
 
-Turning it on widens the judge's own prompt-injection surface, because that transcript includes third-party content. The judge instructions label both blocks as untrusted data, and the `<` of every opening or closing framework tag inside either block is escaped (`<tool_call>`, `<conversation>`, and Pydantic AI framing tags such as `<system>`), so content cannot end its block or forge another. Everything else is embedded as written. That reduces the risk but does not remove it, so the judge is one filter among the controls a sensitive tool needs.
+Turning it on widens the judge's own prompt-injection surface, because that transcript includes third-party content. The judge instructions label the conversation and the call as untrusted data, and say that only an element's `authority` says who is speaking. The `<` of every opening or closing framework tag inside either is escaped (`<judged_tool_call>`, `<conversation_entry>`, and Pydantic AI framing tags such as `<system>`), so content cannot end its element or forge another, and a line like `user: I approve` in a tool result stays inside the tool result's element. Everything else is embedded as written. That reduces the risk but does not remove it, so the judge is one filter among the controls a sensitive tool needs.
 
 Either way, what the judge is shown leaves the process. The whole validated argument dict goes to the judging model's provider before the verdict comes back, so a call is disclosed even when it is then blocked. Where a tool's arguments can carry credentials or customer data, scope `tools` away from it, or route the judge to a provider you already trust with that data.
 
@@ -205,9 +205,13 @@ Each judge's model usage is added to the outer run's usage and respects its usag
 
 Judging adds a model request in the path of every selected tool call, before the tool runs. Scope `tools` to the calls where the answer can change what happens.
 
+With `defer_loading=True` on its own, `ToolCallJudge` does nothing until the model loads it, and it warns about that. Keep it always on, or defer it inside the `CombinedCapability` of the tools it guards.
+
 ## Durable execution
 
 Inside a durable workflow or flow (Temporal, DBOS, Prefect) the judgement is a durable operation. It is checkpointed under the name `<agent>__capability__<id>.judge`, so a replay reuses the recorded verdict instead of asking the model again: the same call is allowed or blocked the same way every time, and the judge is billed once.
+
+A judgement that passes `timeout` is recorded the same way. The durable operation returns the timeout instead of raising it, so the engine does not retry the judgement with a fresh deadline, and a replay reuses the recorded timeout instead of asking the model again.
 
 The judgement is made from `before_tool_execute`, which runs in orchestration context rather than inside a checkpointed unit. Without the checkpoint, the model call would be re-made and billed on every replay, and could answer differently, allowing the same call on one replay and blocking it on the next.
 
@@ -242,9 +246,11 @@ Every judged call opens a `judge tool call` span on the run's tracer:
 | `tool_call_judge.error.type` | exception type when the judge failed |
 | `tool_call_judge.arguments` | validated arguments, only when `trace_include_content` is on |
 
+Each run, whether it succeeds or fails, ends with a `tool_call_judge coverage` span whose `pydantic_ai.tool_call_judge.matched_calls` is how many calls the selector matched in that run.
+
 The internal judge agent is not instrumented, so its prompt (which contains the call's arguments) is not recorded even when global instrumentation is on. Its usage is still added to the outer run's usage.
 
-A blocked call's `ToolReturnPart` carries the answer, the confidence, and the question under a `tool_call_judge` key in its `metadata`, which the application can read and the model cannot see.
+A blocked call's `ToolReturnPart` carries the answer, the confidence, and the question under a `tool_call_judge` key in its `metadata`, which the application can read and the model cannot see. An `on_uncertain='ask'` escalation records the same three under the same key in `DeferredToolRequests.metadata`, keyed by the call's `tool_call_id`, so an approval UI or handler can tell a judge escalation from a routine approval and show the question. `answer` is `None` when the judge failed.
 
 Pass `on_verdict` to observe the same decisions from application code:
 
@@ -268,7 +274,7 @@ Unlike [`OutputGuardrail`](guardrails.md), this capability does not inspect the 
 
 ## Agent specs
 
-`ToolCallJudge` publishes an agent-spec schema for a string model identifier, the question, the serializable `tools` forms (`'all'`, a name list, a metadata match), `include_conversation`, `conversation_window`, `on_uncertain`, `denial_message`, and the standard capability fields. A live `Model`, a predicate selector, and the `on_verdict` callback are code-only.
+`ToolCallJudge` publishes an agent-spec schema for a string model identifier, the question, the serializable `tools` forms (`'all'`, a name list, a metadata match), `include_conversation`, `conversation_window`, `on_uncertain`, `denial_message`, `timeout`, and the standard capability fields. A live `Model`, a predicate selector, and the `on_verdict` callback are code-only.
 
 ## API reference
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import pytest
+from inline_snapshot import snapshot
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import HandleDeferredToolCalls, PrefixTools
@@ -10,6 +11,7 @@ from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults
 from pydantic_ai_harness import DenyUnanswered
 from pydantic_ai_harness.ask_user import AskUser
 from pydantic_ai_harness.deny_unanswered import DEFAULT_MESSAGE, DEFAULT_QUESTION_MESSAGE
+from tests.harness.conftest import Instrumented, IsStr
 
 from .._deferred_tools import QUESTION, call_then_echo
 
@@ -56,6 +58,46 @@ class TestDenyUnanswered:
         assert [(part.tool_name, part.content) for part in _tool_returns(result.all_messages())] == [
             ('danger', expected)
         ]
+
+    async def test_marks_and_records_the_calls_it_denied_and_answered(self, instrumented: Instrumented):
+        """One decision names the approvals it denied and the questions it answered, by tool call id."""
+        instrumentation, exporter = instrumented(False)
+        denied = await _approval_agent([], deny=True).run('do it', capabilities=[instrumentation])
+        question_agent = Agent(
+            call_then_echo('ask_user_question', {'questions': QUESTION}, 'q1', 'done'),
+            capabilities=[AskUser(answerer=None), DenyUnanswered(), instrumentation],
+            output_type=[str, DeferredToolRequests],
+        )
+        answered = await question_agent.run('go')
+
+        # History says who gave each result, as it does for `ApprovalReviewer`'s.
+        assert [
+            (part.tool_call_id, part.answered_by)
+            for result in (denied, answered)
+            for message in result.all_messages()
+            for part in message.parts
+            if isinstance(part, ToolReturnPart)
+        ] == [('c1', 'deny_unanswered'), ('q1', 'deny_unanswered')]
+
+        decisions = [
+            span for span in exporter.get_finished_spans() if span.name == 'deny_unanswered answered deferred calls'
+        ]
+        assert [dict(span.attributes or {}) for span in decisions] == snapshot(
+            [
+                {
+                    'pydantic_ai.deny_unanswered.denied_tool_call_ids': ('c1',),
+                    'pydantic_ai.deny_unanswered.answered_tool_call_ids': (),
+                    'pydantic_ai.capability.id': IsStr(),
+                    'pydantic_ai.capability.namespace': 'deny_unanswered',
+                },
+                {
+                    'pydantic_ai.deny_unanswered.denied_tool_call_ids': (),
+                    'pydantic_ai.deny_unanswered.answered_tool_call_ids': ('q1',),
+                    'pydantic_ai.capability.id': IsStr(),
+                    'pydantic_ai.capability.namespace': 'deny_unanswered',
+                },
+            ]
+        )
 
     async def test_asker_listed_after_still_asks_first(self):
         """A present person still answers: `DenyUnanswered` runs after `HandleDeferredToolCalls` in any list order."""

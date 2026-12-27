@@ -179,7 +179,7 @@ async def search_code(
     workspace = ctx.workspace
     root = await searchable_root(workspace, directory)
     found = await indexes.shortlist(workspace, root, glob, query, candidates)
-    span.set_attribute('smart_search.indexed_files', found.indexed)
+    span.set_attribute('pydantic_ai.smart_search.indexed_files', found.indexed)
     selected = await read_snippets(workspace, root, directory, found.hits)
     # The shortlist is ranked, so a search over its share of the request budget judges the best-ranked snippets.
     to_judge = selected[:allowance]

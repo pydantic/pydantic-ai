@@ -2,7 +2,9 @@
 
 import base64
 import io
+import os
 import subprocess
+import sys
 from array import array
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -33,6 +35,7 @@ from pydantic_ai_pax.ui.prompt.image_input import (
     pasted_paths,
     read_image,
     read_images,
+    windows_powershell,
 )
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.conftest import IsStr, no_leaked_tasks
@@ -301,6 +304,85 @@ async def test_headless_clipboard_shim_keeps_pillow_argv(image_path: Path, monke
     assert await anyio.to_thread.run_sync(clipboard_images) == [read_image(image_path)]
 
 
+def headless_wsl(monkeypatch: pytest.MonkeyPatch, *, powershell: str | None) -> None:
+    """Linux with no display or `wl-paste`/`xclip`, as WSL under Windows Terminal typically is."""
+    monkeypatch.setattr(image_input.sys, 'platform', 'linux')
+    monkeypatch.delenv('DISPLAY', raising=False)
+    monkeypatch.delenv('WAYLAND_DISPLAY', raising=False)
+
+    def which(name: str) -> None:
+        return None
+
+    monkeypatch.setattr(image_input.shutil, 'which', which)
+    monkeypatch.setattr(image_input, 'windows_powershell', lambda: powershell)
+
+
+@pytest.mark.parametrize('outcome', ['image', 'empty', 'failed', 'timeout'])
+def test_wsl_reads_the_windows_clipboard(image_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str) -> None:
+    headless_wsl(monkeypatch, powershell='/mnt/c/powershell.exe')
+
+    def run(
+        args: list[str], *, capture_output: bool, timeout: float, check: bool
+    ) -> subprocess.CompletedProcess[bytes]:
+        assert args[:4] == ['/mnt/c/powershell.exe', '-NoProfile', '-NonInteractive', '-STA']
+        assert 'Clipboard]::GetImage()' in args[-1]
+        if outcome == 'timeout':
+            raise subprocess.TimeoutExpired(args, timeout)
+        stdout = base64.b64encode(image_path.read_bytes()) if outcome == 'image' else b'\r\n'
+        return subprocess.CompletedProcess(args, int(outcome == 'failed'), stdout=stdout, stderr=b'interop off\r\n')
+
+    monkeypatch.setattr(subprocess, 'run', run)
+    if outcome == 'image':
+        assert clipboard_images() == [read_image(image_path)]
+        return
+    expected = {
+        'empty': _NO_CLIPBOARD_IMAGE,
+        'failed': 'powershell.exe error: interop off',
+        'timeout': 'powershell.exe timed out reading the Windows clipboard',
+    }[outcome]
+    with pytest.raises((ValueError, ChildProcessError)) as raised:
+        clipboard_images()
+    assert str(raised.value) == expected
+
+
+def test_linux_without_powershell_keeps_linux_guidance(monkeypatch: pytest.MonkeyPatch) -> None:
+    headless_wsl(monkeypatch, powershell=None)
+    with pytest.raises(NotImplementedError) as raised:
+        clipboard_images()
+    assert str(raised.value) == _CLIPBOARD_BACKEND_ERROR + _CLIPBOARD_TRANSPORT_GUIDANCE
+
+
+@pytest.mark.parametrize('found', ['path', 'mount', 'none'])
+def test_windows_powershell_lookup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, found: str) -> None:
+    mounted = tmp_path / 'powershell.exe'
+    if found == 'mount':
+        mounted.touch()
+    monkeypatch.setattr(image_input, 'WSL_POWERSHELL', str(mounted))
+
+    def which(name: str) -> str | None:
+        return '/bin/powershell.exe' if found == 'path' and name == 'powershell.exe' else None
+
+    monkeypatch.setattr(image_input, 'absolute_program', which)
+    assert windows_powershell() == {'path': '/bin/powershell.exe', 'mount': str(mounted), 'none': None}[found]
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='WSL interop runs on Linux')
+def test_windows_powershell_skips_a_relative_path_entry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A `PATH` entry such as `.` would pick up a `powershell.exe` the working directory planted (#19766)."""
+    planted, trusted = tmp_path / 'repo', tmp_path / 'bin'
+    for directory in (planted, trusted):
+        directory.mkdir()
+        program = directory / 'powershell.exe'
+        program.write_text('')
+        program.chmod(0o755)
+    monkeypatch.chdir(planted)
+    monkeypatch.setenv('PATH', os.pathsep.join(['.', '']))
+    monkeypatch.setattr(image_input, 'WSL_POWERSHELL', str(tmp_path / 'missing.exe'))
+    assert windows_powershell() is None
+    monkeypatch.setenv('PATH', os.pathsep.join(['.', str(trusted)]))
+    assert windows_powershell() == str(trusted / 'powershell.exe')
+
+
 @pytest.mark.parametrize('system', ['darwin', 'win32'])
 def test_native_clipboard_errors_get_no_linux_advice(system: str, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(image_input.sys, 'platform', system)
@@ -371,7 +453,7 @@ def test_attachment_lifetime_and_limits(image_path: Path, monkeypatch: pytest.Mo
     assert images.resolve('text only') == ('text only', [])
 
 
-@pytest.mark.parametrize('key', ['\x16', '\x1bv', 'path', 'text', 'error', 'invalid'])
+@pytest.mark.parametrize('key', ['\x16', '\x1bv', 'path', 'text', 'error', 'invalid', 'empty', 'empty-none'])
 async def test_editor_bindings(image_path: Path, monkeypatch: pytest.MonkeyPatch, key: str) -> None:
     images = ImageInput()
     image = read_image(image_path)
@@ -379,6 +461,8 @@ async def test_editor_bindings(image_path: Path, monkeypatch: pytest.MonkeyPatch
     def grab() -> list[BinaryContent]:
         if key == 'error':
             raise OSError('clipboard unavailable')
+        if key == 'empty-none':
+            raise ValueError('No image in the clipboard')
         return [image]
 
     monkeypatch.setattr(image_input, 'clipboard_images', grab)
@@ -389,13 +473,16 @@ async def test_editor_bindings(image_path: Path, monkeypatch: pytest.MonkeyPatch
     elif key == 'invalid':
         image_path.write_text('invalid PNG', encoding='utf-8')
         typed = f'\x1b[200~{image_path}\x1b[201~'
+    elif key.startswith('empty'):
+        # Windows Terminal sends an empty bracketed paste when its clipboard holds only an image.
+        typed = '\x1b[200~\x1b[201~'
     else:
         typed = '\x16' if key == 'error' else key
     with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()), anyio.fail_after(10):
         prompt = PromptSession[str](key_bindings=images.bindings())
         pipe.send_text(typed + 'caption\n')
         result = await prompt.prompt_async('> ')
-    if key in ('error', 'invalid'):
+    if key in ('error', 'invalid', 'empty-none'):
         assert 'Image paste failed' in images.notice
         assert result == 'caption'
         assert not images.pending

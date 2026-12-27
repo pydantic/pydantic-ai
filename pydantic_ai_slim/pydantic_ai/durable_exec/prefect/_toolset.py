@@ -4,40 +4,19 @@ import inspect
 from collections.abc import Mapping
 from typing import Any, Literal, cast
 
-from pydantic.errors import PydanticUserError
-
 from pydantic_ai import AbstractToolset, FunctionToolset, ToolsetTool
+from pydantic_ai.durable_exec._non_retryable import is_non_retryable
 from pydantic_ai.durable_exec._toolset import guard_run_context
-from pydantic_ai.exceptions import SuspendedResponseExpired, UnexpectedModelBehavior, UsageLimitExceeded, UserError
+from pydantic_ai.exceptions import UserError
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets._dynamic import DynamicToolset
-from pydantic_ai.workspaces import (
-    WorkspaceOutputLimitError,
-    WorkspaceReadOnlyError,
-    WorkspaceTimeoutError,
-    WorkspaceUnavailableError,
-)
 
 from ._types import TaskConfig
 
 
 def guard_task_enqueue(ctx: RunContext[AgentDepsT]) -> RunContext[AgentDepsT]:
-    """Make `ctx.enqueue()` raise inside a Prefect task-wrapped tool call."""
+    """Guard `ctx.enqueue()` inside a Prefect task-wrapped tool call: recorded where the task's result carries it, refused elsewhere."""
     return guard_run_context(ctx, unit_noun='task', container_noun='flow')
-
-
-_NON_RETRYABLE_ERRORS = (
-    UserError,
-    PydanticUserError,
-    UnexpectedModelBehavior,
-    UsageLimitExceeded,
-    SuspendedResponseExpired,
-    # As on Temporal: a retry cannot fix these, and restarting a command could repeat its completed side effects.
-    WorkspaceTimeoutError,
-    WorkspaceOutputLimitError,
-    WorkspaceReadOnlyError,
-    WorkspaceUnavailableError,
-)
 
 
 def with_non_retryable_errors(config: TaskConfig) -> TaskConfig:
@@ -49,7 +28,7 @@ def with_non_retryable_errors(config: TaskConfig) -> TaskConfig:
         result = state.result(raise_on_failure=False)
         if inspect.isawaitable(result):
             result = await result
-        if isinstance(result, _NON_RETRYABLE_ERRORS):
+        if isinstance(result, BaseException) and is_non_retryable(result):
             return False
         if configured_condition is None:
             return True

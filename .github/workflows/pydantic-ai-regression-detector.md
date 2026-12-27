@@ -5,11 +5,6 @@ description: "Detect behavioral regressions between the two most recent releases
 on:
   schedule: weekly on wednesday
   workflow_dispatch:
-    inputs:
-      recovery_issue:
-        type: string
-        required: false
-        description: 'Open workflow incident to verify with this run'
 permissions:
   contents: read
   issues: read
@@ -49,9 +44,8 @@ env:
   # never reaches the agent container, hence this duplicate; `agentic_workflow_guard.py`
   # fails the build if the two ever diverge.
   PYDANTIC_AI_JOB_TIMEOUT_MINUTES: "30"
-if: ${{ needs.provider_health.outputs.ready == 'true' }}
 engine:
-  model: anthropic/${{ vars.GH_AW_ZAI_MODEL }}
+  model: openai/${{ vars.GH_AW_REFUSELESS_MODEL || 'deepseek-v4.1-flash-fast' }}
 # Keep in this file, not an import: see `daily-aic-guardrail` in `.github/workflows/AGENTS.md`.
 max-daily-ai-credits: -1
 imports:
@@ -62,8 +56,7 @@ imports:
   - shared/rigor.md
   - shared/adversarial-review.md
   - shared/checkout.md
-  - shared/engine-zai.md
-  - shared/provider-health.md
+  - shared/engine-refuseless.md
   - shared/pre-agent-steps.md
   - shared/issue-filing-context.md
   - shared/security-findings.md
@@ -94,7 +87,4 @@ jobs:
           logfire-read-key: ${{ secrets.LOGFIRE_READ_EXTERNAL_VARIABLES }}
           logfire-base-url: ${{ secrets.LOGFIRE_URL || vars.LOGFIRE_URL || 'https://logfire-api.pydantic.dev' }}
 ---
-<!-- provider_health must run before activation: ${{ needs.provider_health.outputs.ready }} -->
-
-
 ${{ needs.fetch_dynamic_prompt.outputs.dynamic_prompt }}

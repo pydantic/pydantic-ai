@@ -10,13 +10,11 @@ import anyio
 from pydantic import BaseModel, Field
 
 from pydantic_ai import Agent
-from pydantic_ai._framing import second_model_prompt
 from pydantic_ai.exceptions import UsageLimitExceeded
-from pydantic_ai.framing import register_tag, wrap
+from pydantic_ai.framing import register_tag, second_model_prompt, wrap
 from pydantic_ai.models import KnownModelName, Model
 from pydantic_ai.tools import AgentDepsT, RunContext
-from pydantic_ai_harness._durable import in_durable_context
-from pydantic_ai_harness._usage import reserved_usage_limits
+from pydantic_ai_harness._usage import run_with_count_tokens_fallback
 
 __all__ = ['LoopDetector', 'LoopJudge', 'Repetition', 'RepetitionDetector', 'StreamChannel', 'StreamSample']
 
@@ -274,18 +272,22 @@ class LoopJudge(LoopDetector[AgentDepsT]):
         suspected = await self.heuristic.detect(ctx, sample)
         every = self.every
         due = every is not None and sample.total_chars // every > (sample.total_chars - sample.new_chars) // every
-        if not (suspected or due) or in_durable_context(ctx):
+        if not (suspected or due) or ctx.durability.active:
             return suspected
         text = sample.text[-self.max_chars :]
         prompt = wrap(_SAMPLE_TAG, text, channel=sample.channel, tool_name=sample.tool_name)
         try:
             with anyio.fail_after(self.timeout), second_model_prompt():
-                result = await self._judge.run(
-                    prompt,
-                    output_type=_Verdict,
-                    instructions=_JUDGE_INSTRUCTIONS,
-                    usage=ctx.usage,
-                    usage_limits=reserved_usage_limits(ctx.usage_limits),
+                result = await run_with_count_tokens_fallback(
+                    lambda limits: self._judge.run(
+                        prompt,
+                        output_type=_Verdict,
+                        instructions=_JUDGE_INSTRUCTIONS,
+                        usage=ctx.usage,
+                        usage_limits=limits,
+                    ),
+                    ctx.usage_limits,
+                    ctx.usage,
                 )
             verdict = result.output
         except UsageLimitExceeded:
@@ -293,7 +295,10 @@ class LoopJudge(LoopDetector[AgentDepsT]):
             raise
         # Any other failure, a timeout included, falls back to the heuristic: the judge is optional, the run isn't.
         except Exception as error:
-            ctx.tracer.start_span('loop judge failed', attributes={'error.type': type(error).__qualname__}).end()
+            # The run goes on, so the span's status stays unset and the failure is not its `error.type`.
+            ctx.instrumentation.record_decision(
+                'loop judge failed', attributes={'pydantic_ai.detect_loops.judge_error': type(error).__qualname__}
+            )
             return suspected
         if not verdict.looping:
             return None

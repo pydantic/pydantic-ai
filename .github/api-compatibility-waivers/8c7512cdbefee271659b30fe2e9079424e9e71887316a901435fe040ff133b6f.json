@@ -1,0 +1,5 @@
+{
+  "against": "v2.80.0",
+  "reason": "`BackgroundTools` no longer overrides `wrap_run`: its background calls run on the run's `ctx.in_flight` registry, which owns their lifetime. `BackgroundTools.wrap_run` still exists, inherited from `AbstractCapability` with the same signature, so no caller breaks.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/16517"
+}

@@ -13,16 +13,17 @@ from pydantic_ai.native_tools import AbstractNativeTool
 from pydantic_ai.tools import AgentDepsT, Tool
 from pydantic_ai_harness._combine import one_per_id
 from pydantic_ai_harness._durable import RetryRequest, retry_as_result
-from pydantic_ai_harness._warn import warn_argument_renamed
 from pydantic_ai_harness._web_search import native_web_search
 from pydantic_ai_harness.exa._toolset import (
     EXA_DEFAULT_MAX_RESULTS,
+    EXA_DEFAULT_TOOLS,
     EXA_MAX_NUM_RESULTS,
     EXA_MAX_PAGE_TEXT_CHARS,
     ExaClient,
     ExaSearchOperations,
     ExaSearchToolset,
     default_client,
+    exa_tools,
 )
 
 if TYPE_CHECKING:
@@ -48,8 +49,8 @@ class ExaSearch(AbstractCapability[AgentDepsT]):
     Adds two tools: `web_search`, which returns search results with their most
     relevant excerpts, and `get_page`, which retrieves the full text of a
     specific URL. Set `text_summary` to have `web_search` also return a
-    synthesized text summary with the results. Set `include_deep_search=True`
-    to also expose `deep_search`, which runs Exa's multi-step deep search and
+    synthesized text summary with the results. Name `deep_search` in `tools`
+    to also expose it: it runs Exa's multi-step deep search and
     returns a synthesized, cited answer in one tool call.
 
     ```python
@@ -67,6 +68,7 @@ class ExaSearch(AbstractCapability[AgentDepsT]):
     request again.
     """
 
+    _: KW_ONLY
     max_results: int = EXA_DEFAULT_MAX_RESULTS
     """Number of results `web_search` returns per query (1 to 100, the Exa API range)."""
 
@@ -89,8 +91,8 @@ class ExaSearch(AbstractCapability[AgentDepsT]):
     the summary is prepended as a `Summary:` line when Exa returns one.
     """
 
-    include_deep_search: bool = False
-    """Also expose the `deep_search` tool.
+    tools: Sequence[str] = EXA_DEFAULT_TOOLS
+    """The tools to register: `'web_search'` and `'get_page'`, and optionally `'deep_search'`.
 
     Deep search (Exa search `type='deep'`) runs a multi-step agentic search
     and synthesizes a cited answer in one call. Each call invests more time
@@ -98,6 +100,9 @@ class ExaSearch(AbstractCapability[AgentDepsT]):
     model decides when to invoke tools, so that investment is opt-in rather
     than the default.
     """
+
+    include_deep_search: bool | None = None
+    """Deprecated: name `'deep_search'` in `tools` instead."""
 
     include_domains: Sequence[str] = field(default_factory=list[str])
     """If non-empty, search results only come from these domains (allowlist).
@@ -117,7 +122,7 @@ class ExaSearch(AbstractCapability[AgentDepsT]):
     """Custom research guidance for the system prompt.
 
     Leave as `None` for the default guidance (which adapts to
-    `include_deep_search`), or set `''` to contribute no instructions at all.
+    `deep_search` being in `tools`), or set `''` to contribute no instructions at all.
     """
 
     client: ExaClient | None = None
@@ -142,20 +147,13 @@ class ExaSearch(AbstractCapability[AgentDepsT]):
     options and no `get_page`, pass `WebSearch(local=ExaSearch().web_search_tool())`.
     """
 
-    _: KW_ONLY
     id: str | None = 'exa_search'
     """Stable identity for durable execution, which records each Exa request under it."""
 
-    num_results: int | None = None
-    """Deprecated: renamed to `max_results`."""
-
     def __post_init__(self) -> None:
         """Validate configuration against the Exa API's documented bounds."""
-        if self.num_results is not None:
-            if self.max_results != EXA_DEFAULT_MAX_RESULTS:
-                raise TypeError('Pass `max_results` only: `num_results` is its deprecated name.')
-            warn_argument_renamed('ExaSearch', 'num_results', 'max_results', stacklevel=4)
-            self.max_results, self.num_results = self.num_results, None
+        self.tools = exa_tools('ExaSearch', self.include_deep_search, self.tools, stacklevel=4)
+        self.include_deep_search = None
         if not 1 <= self.max_results <= EXA_MAX_NUM_RESULTS:
             raise ValueError(f'max_results must be between 1 and {EXA_MAX_NUM_RESULTS}, got {self.max_results}')
         if not 1 <= self.max_text_chars <= EXA_MAX_PAGE_TEXT_CHARS:
@@ -168,14 +166,14 @@ class ExaSearch(AbstractCapability[AgentDepsT]):
     def get_instructions(self) -> AgentInstructions[AgentDepsT] | None:
         """Static research guidance: search wide, read the promising pages in full, cite URLs.
 
-        When `include_deep_search` is set, the default guidance also covers
+        When `tools` names `deep_search`, the default guidance also covers
         when to escalate to `deep_search`. A non-`None` `guidance` replaces the
         default; `''` disables instructions entirely.
         """
         if self.guidance is not None:
             return self.guidance or None
         instructions = _INSTRUCTIONS
-        if self.include_deep_search:
+        if 'deep_search' in self.tools:
             instructions += _DEEP_INSTRUCTIONS_SUFFIX
         return instructions
 
@@ -221,7 +219,7 @@ class ExaSearch(AbstractCapability[AgentDepsT]):
             client=self._client,
             max_results=self.max_results,
             max_text_chars=self.max_text_chars,
-            include_deep_search=self.include_deep_search,
+            tools=self.tools,
             include_domains=self.include_domains,
             exclude_domains=self.exclude_domains,
             text_summary=self.text_summary,
@@ -238,6 +236,10 @@ class ExaSearch(AbstractCapability[AgentDepsT]):
         """Exa's `web_search` on its own, configured from this capability, to pass as `WebSearch(local=...)`."""
         return Tool[AgentDepsT](self.get_toolset().web_search, name='web_search')
 
+    def web_fetch_tool(self) -> Tool[AgentDepsT]:
+        """Exa's `get_page` as a `web_fetch` tool, configured from this capability, to pass as `WebFetch(local=...)`."""
+        return Tool[AgentDepsT](self.get_toolset().get_page, name='web_fetch')
+
     @classmethod
     def from_spec(
         cls,
@@ -245,7 +247,7 @@ class ExaSearch(AbstractCapability[AgentDepsT]):
         max_results: int = EXA_DEFAULT_MAX_RESULTS,
         max_text_chars: int = 10_000,
         text_summary: bool | str = False,
-        include_deep_search: bool = False,
+        tools: Sequence[str] = EXA_DEFAULT_TOOLS,
         include_domains: Sequence[str] = (),
         exclude_domains: Sequence[str] = (),
         guidance: str | None = None,
@@ -253,7 +255,7 @@ class ExaSearch(AbstractCapability[AgentDepsT]):
         id: str | None = 'exa_search',
         description: str | None = None,
         defer_loading: bool = False,
-        num_results: int | None = None,
+        include_deep_search: bool | None = None,
     ) -> ExaSearch[AgentDepsT]:
         """Construct the capability from serializable spec options.
 
@@ -264,7 +266,7 @@ class ExaSearch(AbstractCapability[AgentDepsT]):
             max_results=max_results,
             max_text_chars=max_text_chars,
             text_summary=text_summary,
-            include_deep_search=include_deep_search,
+            tools=tools,
             include_domains=list(include_domains),
             exclude_domains=list(exclude_domains),
             guidance=guidance,
@@ -272,5 +274,5 @@ class ExaSearch(AbstractCapability[AgentDepsT]):
             id=id,
             description=description,
             defer_loading=defer_loading,
-            num_results=num_results,
+            include_deep_search=include_deep_search,
         )

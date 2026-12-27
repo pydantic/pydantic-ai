@@ -16,19 +16,26 @@ It drives the public `CDPBrowser` surface through scripted agent runs against lo
   `block_private_addresses=False` control that reaches the server for the plain-address pre-check and the `fetch`,
 - the private-name block: a hostname resolving to loopback through a public wildcard DNS service (skipped when
   that name does not resolve),
+- the connection proxy: with the private-address block on, `http://example.com/` and `https://example.com/` load
+  through it (skipped without internet access), and a name whose lookup answers a public address for the request
+  guard and loopback when Chrome connects, the window a rebinding record exploits, never reaches the local server,
+  with a `block_private_addresses=False` control that reaches it,
 - the request guard in targets of their own: a cross-site iframe, a dedicated worker, a shared worker and a popup
   each fail to reach a host the policy refuses, and the iframe and workers reach it when nothing refuses it,
 - service worker registration is blocked,
 - dialogs are dismissed, so `alert` and `confirm` do not block the page,
 - a screenshot comes back as image content,
 - a command that never answers times out, and the tab answers the next one,
-- a WebSocket to a host the policy refuses never reaches it, and one to an allowed host connects and echoes.
+- a WebSocket to a host the policy refuses never reaches it, and one to an allowed host connects and echoes,
+- WebRTC and WebTransport, from a page, its frames, a popup and workers, send nothing to a host the policy refuses,
+- a `mailto:` link opens no desktop app (Linux only, with stand-ins for the `xdg-*` launchers).
 """
 
 from __future__ import annotations
 
 import asyncio
 import os
+import sys
 import tempfile
 from pathlib import Path
 
@@ -44,7 +51,8 @@ from pydantic_ai.messages import (
     ToolReturnPart,
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
-from pydantic_ai_harness.cdp_browser import CDPBrowser, EgressPolicy
+from pydantic_ai_harness import _browser_egress as egress_module, _browser_proxy as proxy_module
+from pydantic_ai_harness.cdp_browser import CDPBrowser, EgressPolicy, _toolset as toolset_module
 
 _SECRET = 'cdp-browser-smoke-secret'
 _PROFILE_PREFIX = 'pydantic-ai-chrome-'
@@ -242,6 +250,68 @@ async def _check_private_name_block() -> None:
     print('private-name navigation blocked ok (control reached the server)')
 
 
+async def _check_public_pages_through_the_proxy() -> None:
+    """With the address block on, Chrome's `http` and `https` connections go through the proxy and still load."""
+    try:
+        await asyncio.get_running_loop().getaddrinfo('example.com', None)
+    except OSError:
+        print('public pages through the proxy SKIPPED (example.com did not resolve)')
+        return
+    for url in ('http://example.com/', 'https://example.com/'):
+        results = await _run_tools(
+            CDPBrowser[object](chrome_sandbox=_SANDBOX), [_navigate(url), _evaluate('document.title')]
+        )
+        assert "'value': 'Example Domain'" in results[-1], (url, results)
+    print('http and https pages load through the connection proxy ok')
+
+
+async def _check_rebinding_name() -> None:
+    """A name that answers a public address for the guard and loopback when Chrome connects reaches nothing.
+
+    The guard's lookups are answered with a public address, and the proxy's lookup goes to the real resolver, which
+    answers `127.0.0.1.nip.io` with loopback. Chrome itself would get loopback too, so a direct connection would
+    reach the server.
+    """
+    try:
+        await asyncio.get_running_loop().getaddrinfo('127.0.0.1.nip.io', None)
+    except OSError:
+        print('rebinding name SKIPPED (127.0.0.1.nip.io did not resolve)')
+        return
+    real_getaddrinfo = egress_module.getaddrinfo
+
+    async def public_for_the_guard(host: str) -> tuple[str, ...]:
+        return ('93.184.216.34',)
+
+    connect_answers: list[tuple[str, ...]] = []
+
+    async def real_answer_at_connect(host: str) -> tuple[str, ...] | None:
+        try:
+            answer = await real_getaddrinfo(host)
+        except OSError:
+            return None
+        connect_answers.append(answer)
+        return answer
+
+    async with await _serve('127.0.0.1', _SECRET_ROUTES) as secret:
+        url = f'http://127.0.0.1.nip.io:{secret.port}/'
+        # An earlier check's real answer would otherwise reach the guard from the cache.
+        egress_module.resolution_cache.clear()
+        egress_module.getaddrinfo = public_for_the_guard
+        proxy_module.resolve_host = real_answer_at_connect  # pyright: ignore[reportPrivateImportUsage]
+        try:
+            (navigated,) = await _run_tools(CDPBrowser[object](chrome_sandbox=_SANDBOX), [_navigate(url)])
+        finally:
+            egress_module.getaddrinfo = real_getaddrinfo
+            proxy_module.resolve_host = egress_module.resolve_host  # pyright: ignore[reportPrivateImportUsage]
+            egress_module.resolution_cache.clear()
+        assert 'net::ERR_SOCKS_CONNECTION_FAILED' in navigated, navigated
+        assert ('127.0.0.1',) in connect_answers, connect_answers
+        assert not secret.hits, (secret.hits, navigated)
+        await _run_tools(CDPBrowser[object](chrome_sandbox=_SANDBOX, block_private_addresses=False), [_navigate(url)])
+        assert secret.hits, 'control failed, server unreachable'
+    print(f'rebinding name never reached the server ok ({navigated}; control reached it)')
+
+
 def _targets_page(secret_url: str, child_url: str) -> bytes:
     worker = f"fetch('{secret_url}').then(r => r.text(), e => 'refused: ' + e.message).then(t => postMessage(t));"
     shared = (
@@ -350,13 +420,126 @@ async def _check_websocket_guard() -> None:
         print('WebSocket to a refused host blocked ok (control connected and echoed)')
 
 
+class _Datagrams(asyncio.DatagramProtocol):
+    """Counts the UDP packets it gets, by the protocol that sent them."""
+
+    def __init__(self) -> None:
+        self.seen: set[str] = set()
+
+    def datagram_received(self, data: bytes, addr: tuple[str | int, int]) -> None:
+        self.seen.add('WebRTC' if data[4:8] == b'\x21\x12\xa4\x42' else 'WebTransport')
+
+
+async def _check_udp_apis() -> None:
+    """WebRTC's STUN packets and WebTransport's QUIC ones reach a refused host only when nothing refuses it."""
+    transport, datagrams = await asyncio.get_running_loop().create_datagram_endpoint(
+        _Datagrams, local_addr=('127.0.0.1', 0)
+    )
+    port = transport.get_extra_info('sockname')[1]
+    rtc = (
+        f"self.p = new RTCPeerConnection({{iceServers: [{{urls: 'stun:127.0.0.1:{port}'}}]}});"
+        "p.createDataChannel('x'); p.createOffer().then(o => p.setLocalDescription(o));"
+    )
+    web_transport = f"self.t = new WebTransport('https://127.0.0.1:{port}/');"
+    worker = f'new Worker(URL.createObjectURL(new Blob([{web_transport!r}])))'
+    routes: dict[str, Route] = {
+        '/': ('text/html', b'<title>udp</title>'),
+        '/rtc': ('text/html', f'<script>{rtc}</script>'.encode()),
+        '/transport': ('text/html', f'<script>{web_transport}</script>'.encode()),
+        '/worker.js': ('text/javascript', web_transport.encode()),
+        '/nested.js': ('text/javascript', b"new Worker('/worker.js')"),
+    }
+    frame = "document.body.append(Object.assign(document.createElement('iframe'), {{src: '{}', sandbox: '{}'}}))"
+    scripts = {
+        'WebRTC': [
+            rtc,
+            frame.format('/rtc', 'allow-scripts allow-same-origin'),
+            frame.format('/rtc', 'allow-scripts'),
+            "open('/rtc')",
+        ],
+        'WebTransport': [
+            web_transport,
+            frame.format('/transport', 'allow-scripts allow-same-origin'),
+            frame.format('/transport', 'allow-scripts'),
+            "open('/transport')",
+            worker,
+            "new Worker('/worker.js')",
+            "new Worker('/nested.js')",
+            "new SharedWorker('/worker.js')",
+        ],
+    }
+    refuses = EgressPolicy(allowed_domains=['localhost'], block_private_addresses=False)
+    async with await _serve('127.0.0.1', routes) as server:
+        for api, sources in scripts.items():
+            for script in sources:
+                for policy, expected in ((refuses, set[str]()), (EgressPolicy(block_private_addresses=False), {api})):
+                    datagrams.seen.clear()
+                    # Chrome blocks a popup no click asked for, so the script runs as if one had.
+                    params: dict[str, object] = {'expression': script, 'userGesture': True}
+                    run: tuple[str, dict[str, object]] = (
+                        'browser_cdp',
+                        {'method': 'Runtime.evaluate', 'params': params},
+                    )
+                    wait = _evaluate('new Promise(r => setTimeout(r, 1000))')
+                    server.hits.clear()
+                    results = await _run_tools(
+                        CDPBrowser[object](chrome_sandbox=_SANDBOX, policy=policy),
+                        [_navigate(f'http://localhost:{server.port}/'), run, wait],
+                    )
+                    assert datagrams.seen == expected, (script, policy, datagrams.seen)
+                    # The page loaded, and so did the frame, popup or worker script it asked for.
+                    assert len(results) == 3 and '/' in server.hits, results
+                    assert all(path in server.hits for path in routes if f"'{path}'" in script), (script, server.hits)
+    transport.close()
+    print('WebRTC and WebTransport to a refused host sent nothing ok (controls reached it)')
+
+
+async def _check_desktop_app_links() -> None:
+    """A `mailto:` link reaches the desktop's launcher only without the profile preferences that block it."""
+    if sys.platform != 'linux':
+        print('desktop app links SKIPPED (Chrome finds the launcher on `PATH` only on Linux)')
+        return
+    path, preferences = os.environ['PATH'], toolset_module.GUARD_PREFERENCES
+    with tempfile.TemporaryDirectory() as directory:
+        opened = Path(directory) / 'opened'
+        for name in ('xdg-email', 'xdg-open', 'xdg-settings', 'xdg-mime'):
+            launcher = Path(directory) / name
+            launcher.write_text(f'#!/bin/sh\ncase "$1" in mailto:*) echo "$1" >> {opened};; esac\n')
+            launcher.chmod(0o755)
+        os.environ['PATH'] = f'{directory}{os.pathsep}{path}'
+        try:
+            async with await _serve('127.0.0.1', {'/': ('text/html', b'<title>mail</title>')}) as server:
+                for blocks in (True, False):
+                    if not blocks:
+                        toolset_module.GUARD_PREFERENCES = {}
+                    results = await _run_tools(
+                        CDPBrowser[object](chrome_sandbox=_SANDBOX, block_private_addresses=False),
+                        [
+                            _navigate(f'http://127.0.0.1:{server.port}/'),
+                            _evaluate("location.href = 'mailto:a@b.test'; 0"),
+                            _evaluate('new Promise(r => setTimeout(r, 1500))'),
+                            _evaluate('location.href'),
+                        ],
+                    )
+                    assert opened.exists() != blocks, (blocks, results)
+                    assert ('chrome-error://' in results[-1]) == blocks, (blocks, results)
+        finally:
+            os.environ['PATH'] = path
+            toolset_module.GUARD_PREFERENCES = preferences
+    print('mailto: link opened no desktop app ok (control opened it)')
+
+
 async def _main() -> None:
     await _check_navigate_and_teardown()
     await _check_private_address_block()
     await _check_private_name_block()
+    await _check_public_pages_through_the_proxy()
+    await _check_rebinding_name()
     await _check_other_targets()
     await _check_page_behavior()
     await _check_websocket_guard()
+    await _check_udp_apis()
+    await _check_desktop_app_links()
     print('all checks passed')
 
 

@@ -1,0 +1,5 @@
+{
+  "against": "v2.83.0",
+  "reason": "The override existed only to map the removed `network` alias; `BubblewrappedWorkspace` still has `__post_init__`, inherited from `WrapperCapability`.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/19653"
+}

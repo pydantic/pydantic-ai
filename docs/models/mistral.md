@@ -4,6 +4,8 @@ description: "Use Mistral models with Pydantic AI: install the mistral optional 
 
 # Mistral
 
+To choose between Mistral's models, compare their prices and benchmark scores in the [Pydantic AI Model Registry](https://pydantic.dev/models/list/?family=mistral). See [Choosing a model](overview.md#choosing-a-model) for why not to let your coding agent choose.
+
 ## Install
 
 To use `MistralModel`, you need to either install `pydantic-ai`, or install `pydantic-ai-slim` with the `mistral` optional group:

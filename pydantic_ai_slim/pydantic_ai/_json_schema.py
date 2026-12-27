@@ -2,10 +2,11 @@ from __future__ import annotations as _annotations
 
 import inspect
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Container, Iterable, Iterator, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Any, ClassVar, Literal, NoReturn, TypeAlias, assert_never, cast
+from urllib.parse import unquote
 
 from pydantic import JsonValue
 
@@ -178,35 +179,90 @@ def _check_schema_container(key: str, container: type[dict[str, Any]] | type[lis
         _check_schema_shape(member, f'{path}.{name}')
 
 
+def _unescape_json_pointer_token(token: str) -> str:
+    """A reference token of a local JSON-pointer `$ref` (RFC 6901) with its `~1` and `~0` escapes decoded."""
+    return token.replace('~1', '/').replace('~0', '~')
+
+
+def percent_decode_json_pointer_token(token: str) -> str:
+    """A reference token of a local JSON-pointer `$ref` (RFC 6901), percent-decoded and then unescaped.
+
+    A `$ref` is a URI, so RFC 6901 section 6 percent-encodes its token. Providers match a `$ref` to a name as written,
+    so callers try the token as written first and use this only when no name matches it: a `$ref` that spells a
+    name's `%XX` literally keeps resolving. The pointer is split on `/` before its tokens are decoded, so that `%2F`
+    stays part of a member name, as it does in a `$defs` name `definition_key()` decodes whole.
+    """
+    try:
+        return _unescape_json_pointer_token(unquote(token, errors='strict'))
+    except UnicodeDecodeError:
+        # `%XX` bytes that are not UTF-8 name no member: the token is read as written.
+        return _unescape_json_pointer_token(token)
+
+
+def _array_index(token: str, length: int) -> int | None:
+    """The index `token` names in an array of `length`, if it is a canonical RFC 6901 array index.
+
+    Canonical means ASCII digits with no leading zero, as `str(index)` writes it. Testing membership in
+    `map(str, range(length))` instead would build or scan a string per element; a `$ref` into a large array
+    resolves in time independent of the array. The length check runs before `int()` so a token of thousands
+    of digits names nothing instead of hitting `int()`'s conversion limit.
+    """
+    if not token.isascii() or not token.isdigit() or len(token) > len(str(length)):
+        return None
+    index = int(token)
+    return index if index < length and str(index) == token else None
+
+
 def _json_pointer_path(ref: str) -> str:
     """The dotted path an error names for a local JSON pointer, with its `~1` and `~0` escapes decoded."""
-    return '.'.join(token.replace('~1', '/').replace('~0', '~') for token in ref.split('/')[1:])
+    return '.'.join(_unescape_json_pointer_token(token) for token in ref.split('/')[1:])
 
 
-def resolve_json_pointer(schema: JsonSchema, ref: str) -> JsonSchema | None:
-    """The schema object a local JSON-pointer `$ref` (RFC 6901) like `#/properties/from` points at, if any.
+def resolve_json_pointer(schema: JsonSchema, ref: str, *, as_written: bool = False) -> _JsonSchemaNode | None:
+    """The schema a local JSON-pointer `$ref` (RFC 6901) like `#/properties/from` points at, if any.
 
     Not every producer collects shared subschemas into `$defs`: `zod-to-json-schema`, which the MCP
     TypeScript SDK uses, points a reused subschema at its first occurrence instead.
+
+    A token that names no member as written is retried with its `%XX` escapes decoded. `as_written` turns that retry
+    off, for checking a `$ref` that a provider will match to a name exactly as spelled.
     """
     if ref != '#' and not ref.startswith('#/'):
         return None
     node: JsonValue = schema
-    for token in ref.split('/')[1:]:
-        token = token.replace('~1', '/').replace('~0', '~')
+    for raw_token in ref.split('/')[1:]:
+        token = _unescape_json_pointer_token(raw_token)
         if isinstance(node, dict):
+            if token not in node and not as_written:
+                token = percent_decode_json_pointer_token(raw_token)
             node = node.get(token)
-        elif isinstance(node, list) and token in map(str, range(len(node))):
-            # An RFC 6901 array index is written in canonical decimal: ASCII digits, no leading zero.
-            node = node[int(token)]
+        elif isinstance(node, list) and (
+            (index := _array_index(token, len(node))) is not None
+            or (
+                not as_written
+                and (index := _array_index(percent_decode_json_pointer_token(raw_token), len(node))) is not None
+            )
+        ):
+            node = node[index]
         else:
             node = None
-    return node if isinstance(node, dict) else None
+    return node if isinstance(node, dict | bool) else None
 
 
-def definition_name(ref: str) -> str:
-    """The `$defs` name a `$ref` like `#/$defs/Model` points at, with its `~1` and `~0` escapes decoded."""
-    return ref.removeprefix('#/$defs/').replace('~1', '/').replace('~0', '~')
+def definition_key(ref: str, names: Container[str]) -> str:
+    """The name in `names` that a `$ref` like `#/$defs/Model` points at.
+
+    The name as written (its `~1` and `~0` escapes decoded), if `names` has it. Otherwise the name with its `%XX`
+    escapes decoded, if `names` has that. Otherwise the name as written, which names the `$ref` in the error for a
+    dangling one.
+    """
+    token = ref.removeprefix('#/$defs/')
+    name = _unescape_json_pointer_token(token)
+    if name in names or token == ref or '/' in token:
+        # As written: a name that exists, a `$ref` that is not into `$defs`, or a pointer past the name.
+        return name
+    decoded = percent_decode_json_pointer_token(token)
+    return decoded if decoded in names else name
 
 
 def definition_refs(schema: Subschema) -> Iterator[str]:
@@ -288,7 +344,7 @@ class UnwalkedRefWriter:
         ref = node.get('$ref')
         if not isinstance(ref, str) or not ref.startswith('#/$defs/'):
             return None
-        name = definition_name(ref)
+        name = definition_key(ref, self.defs)
         if name in self.defs:
             key, target = name, self.defs[name]
         elif (pointed := resolve_json_pointer(self.schema, ref)) is not None:
@@ -333,6 +389,25 @@ class UseEnumMemberDocstrings:
         super().__init_subclass__(**kwargs)
         # The cell a notebook class was defined in can only be found while the `class` statement is running.
         capture_class_source(cls, inspect.currentframe())
+
+
+class UseAsRubric(UseEnumMemberDocstrings):
+    """Mix into an `IntEnum` of whole-number levels to say they are a rubric: ordered levels on one scale, each described by the docstring written under it.
+
+    A [decision model](../models/decision.md) scores a rubric along its levels, where it picks one of a set of
+    options that have no order. Whole numbers are options by default, so a rubric is spelled out: this does it for
+    an enum written in source, and [`Rubric()`][pydantic_ai.output.Rubric] for levels built at run time.
+    It implies [`UseEnumMemberDocstrings`][pydantic_ai.UseEnumMemberDocstrings], so one base is enough:
+    `class Impact(UseAsRubric, IntEnum)`.
+
+    The levels are the members' values, which are whole numbers with no gaps between the lowest and the
+    highest, so a scale that starts at 1 keeps its numbers. The schema says it as plain JSON Schema: the enum's
+    lowest and highest values are also its `minimum` and `maximum`.
+
+    Members that are not whole numbers, a gap, a single level, or a member without a docstring are a
+    [`UserError`][pydantic_ai.exceptions.UserError] when the schema is built, for any model. A decision model also
+    refuses a rubric with more levels than it scores, or one made optional, rather than asking it as a pick-one.
+    """
 
 
 @dataclass(init=False)
@@ -386,10 +461,10 @@ class JsonSchemaTransformer(ABC):
     def walk(self) -> JsonSchema:
         self._inlined.count = 0
         walked = self._walk_schema()
-        if self.prefer_inlined_defs and any(
-            resolve_json_pointer(walked, ref) is None for ref in definition_refs(walked)
-        ):
-            return self._walk_with_unwalked_refs_written_out(walked)
+        if self.prefer_inlined_defs:
+            if any(resolve_json_pointer(walked, ref, as_written=True) is None for ref in definition_refs(walked)):
+                walked = self._walk_with_unwalked_refs_written_out(walked)
+            self._add_percent_spelled_definitions(walked)
         return walked
 
     def _walk_schema(self) -> JsonSchema:
@@ -422,25 +497,27 @@ class JsonSchemaTransformer(ABC):
             return handled
 
         # If we are preferring inlined defs and there are recursive refs, we _have_ to use a $defs+$ref structure
-        root_ref, root_key = self._root_ref_and_key(defs)
+        root_ref, root_key = self._root_ref_and_key(defs, handled)
         defs[root_key] = handled
         return {'$defs': defs, '$ref': root_ref or f'#/$defs/{root_key}'}
 
-    def _root_ref_and_key(self, defs: Mapping[str, JsonSchema]) -> tuple[str | None, str]:
+    def _root_ref_and_key(self, defs: Mapping[str, JsonSchema], handled: JsonSchema) -> tuple[str | None, str]:
         """The root `$ref` the output keeps, if any, and the `$defs` key the walked root goes under.
 
         We try to use whatever the original root key was, but if it is already in use, we modify it to avoid
-        collisions.
+        collisions. A name is in use too when a percent-encoded `$ref` in `defs` or `handled` spells or reaches it,
+        so that the `$ref` doesn't bind to the root.
         """
         root_ref = self.schema.get('$ref')
-        root_key = None if root_ref is None else definition_name(root_ref)
+        root_key = None if root_ref is None else definition_key(root_ref, self.defs)
         if root_key is not None and root_key in defs and root_key not in self.recursive_refs:
             # The root `$ref`s a definition kept as written, which a `$ref` under a keyword the walk doesn't enter
             # points at, so the walked root goes under a name of its own.
             root_ref = None
         if root_key is None or root_ref is None:
             root_key = self.schema.get('title', 'root') if root_key is None else root_key
-            while root_key in defs:
+            taken = {name for pair in self._percent_spelled_refs([handled, *defs.values()]) for name in pair}
+            while root_key in defs or root_key in taken:
                 # Modify the root key until it is not already in use
                 root_key = f'{root_key}_root'
         return root_ref, root_key
@@ -456,6 +533,7 @@ class JsonSchemaTransformer(ABC):
         """
         schema = self.schema
         recursive_refs, is_strict_compatible = set(self.recursive_refs), self.is_strict_compatible
+        inlined_values = self._inlined.count
         self._unwalked_ref_writer = writer = UnwalkedRefWriter(schema, self.defs, self._inlined)
         self._inlined.count = 0
         try:
@@ -466,10 +544,42 @@ class JsonSchemaTransformer(ABC):
         except (UserError, RecursionError):
             self.recursive_refs, self.is_strict_compatible = recursive_refs, is_strict_compatible
             self.refs_stack.clear()
+            self._inlined.count = inlined_values
             return walked
         finally:
             self.schema, self._unwalked_ref_writer = schema, None
         return rewalked if writer.wrote_out or writer.kept else walked
+
+    def _percent_spelled_refs(self, schemas: Iterable[JsonSchema]) -> Iterator[tuple[str, str]]:
+        """Each `$ref` in `schemas` that names a definition only once percent-decoded, as (spelling, name).
+
+        A `~0` or `~1` escape is left out: providers that match names as written don't decode it, so no name serves it.
+        """
+        for schema in schemas:
+            for ref in definition_refs(schema):
+                spelling = ref.removeprefix('#/$defs/')
+                if '~' not in spelling and '/' not in spelling:
+                    if (name := definition_key(ref, self.defs)) != spelling:
+                        yield spelling, name
+
+    def _add_percent_spelled_definitions(self, walked: JsonSchema) -> None:
+        """Copy each definition in `walked` under every percent-encoded spelling a `$ref` left in it uses.
+
+        Providers match a `$ref` to a name as written, and a `$ref` is sent as written. The copies count toward
+        `MAX_INLINED_SCHEMA_VALUES`; when they would pass it, `walked` stays as it is rather than raising.
+        """
+        defs: dict[str, JsonSchema] = walked.get('$defs', {})
+        missing = {
+            spelling: name
+            for spelling, name in self._percent_spelled_refs([walked])
+            if spelling not in defs and name in defs
+        }
+        try:
+            for name in missing.values():
+                self._inlined.add_copy(defs[name])
+        except InlinedSchemaTooLargeError:
+            return
+        defs.update({spelling: deepcopy(defs[name]) for spelling, name in missing.items()})
 
     def _add_referenced_definitions(
         self, defs: dict[str, JsonSchema], handled: JsonSchema, kept: Mapping[str, JsonSchema]
@@ -478,7 +588,7 @@ class JsonSchemaTransformer(ABC):
         pending: list[JsonSchema] = [handled, *defs.values()]
         while pending:
             for ref in definition_refs(pending.pop()):
-                if (name := definition_name(ref)) in kept and name not in defs:
+                if (name := definition_key(ref, self.defs)) in kept and name not in defs:
                     defs[name] = kept[name]
                     pending.append(kept[name])
 
@@ -523,8 +633,8 @@ class JsonSchemaTransformer(ABC):
 
         `None` when the `$ref` stays, as a recursive one does.
         """
-        # Decode only a definition name; other pointers are decoded by `resolve_json_pointer()`.
-        key = definition_name(ref) if ref.startswith('#/$defs/') else ref
+        # Only a definition name is looked up here; other pointers are resolved by `resolve_json_pointer()`.
+        key = definition_key(ref, self.defs) if ref.startswith('#/$defs/') else ref
         if key in self.refs_stack:
             if key not in self.defs:
                 # Only a `$defs` name can stay a `$ref` once the schema around it is inlined.
@@ -751,3 +861,20 @@ def inline_objects(schema: object, depth: int = 1) -> Iterator[tuple[JsonSchema,
         child_depth = depth + 1
     for child in children:
         yield from inline_objects(child, child_depth)
+
+
+def require_rubric_scale(numbers: list[int], rubric: str, *, pick_one: str) -> None:
+    """Refuse rubric levels, sorted, that are not a scale: two or more whole numbers with none missing in between.
+
+    `Rubric()` and `UseAsRubric` both refuse them where the rubric is written, so the bounds that mark a rubric in
+    its schema only ever mark a scale, and a bounded set with a gap or one level is still a pick-one to a decision
+    model, as a hand-written tool parameter of that shape always was. `pick_one` is what to use for that instead.
+    """
+    if len(numbers) < 2:
+        raise UserError(f'{rubric} requires at least two levels, as a scale needs a low end and a high end.')
+    # Checked from the endpoints, so a wide gap is refused without building the levels in between.
+    if numbers[-1] - numbers[0] + 1 != len(numbers):
+        raise UserError(
+            f'{rubric} levels are numbered without gaps, but got {numbers!r}. '
+            f'For options that are not on one scale, use {pick_one}.'
+        )

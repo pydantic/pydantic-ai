@@ -44,6 +44,7 @@ from pydantic_ai.ui.vercel_ai.request_types import (
     ToolOutputDeniedPart,
     ToolOutputErrorPart,
     UIMessage,
+    UIMessagePart,
 )
 from pydantic_ai.ui.vercel_ai.response_types import (
     BaseChunk,
@@ -406,6 +407,29 @@ _APPROVAL_RESPONDED_TYPES = (
 )
 
 
+TOOL_OUTPUT_PART_TYPES = (
+    ToolOutputAvailablePart,
+    ToolOutputErrorPart,
+    ToolOutputDeniedPart,
+    DynamicToolOutputAvailablePart,
+    DynamicToolOutputErrorPart,
+    DynamicToolOutputDeniedPart,
+)
+
+
+def without_superseded_approvals(parts: list[UIMessagePart]) -> list[UIMessagePart]:
+    """The parts of an assistant message, less each `approval-responded` part whose call also has an output part in it.
+
+    `useChat` replaces a tool part in place as its call moves on, so a message holds one part per call. A conversation
+    restored from a snapshot taken while an approved call ran can hold both parts for the same `toolCallId`: the output
+    part is the call's current state, and the approval it answered is spent.
+    """
+    has_output = {part.tool_call_id for part in parts if isinstance(part, TOOL_OUTPUT_PART_TYPES)}
+    return [
+        part for part in parts if not (isinstance(part, _APPROVAL_RESPONDED_TYPES) and part.tool_call_id in has_output)
+    ]
+
+
 def iter_tool_approval_responses(
     messages: list[UIMessage],
 ) -> Iterator[tuple[str, ToolApprovalResponded]]:
@@ -413,10 +437,11 @@ def iter_tool_approval_responses(
 
     Only `approval-responded` parts are matched. `output-denied` parts have
     already been materialized into the message history by `load_messages()` and
-    must not be re-processed as deferred results.
+    must not be re-processed as deferred results, and neither is an
+    `approval-responded` part beside its call's output (see `without_superseded_approvals`).
     """
     for msg in messages:
         if msg.role == 'assistant':
-            for part in msg.parts:
+            for part in without_superseded_approvals(msg.parts):
                 if isinstance(part, _APPROVAL_RESPONDED_TYPES) and isinstance(part.approval, ToolApprovalResponded):
                     yield part.tool_call_id, part.approval

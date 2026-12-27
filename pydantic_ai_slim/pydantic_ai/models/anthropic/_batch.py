@@ -172,7 +172,9 @@ async def batch_cancel(model: AnthropicModel, batch: Batch) -> Batch:
 def batch_decode(model: AnthropicModel, result: BatchResult, request: BatchRequest) -> ModelResponse:
     if result.status == 'succeeded':
         assert result.body is not None
-        message = BetaMessageBatchSucceededResult.model_validate_json(result.body).message
+        # Read without validation, as the SDK reads Messages responses: the API sends stop reasons its literal doesn't
+        # list yet, such as `schema_enforcement_failed`. `construct` is the SDK's override, which builds nested models.
+        message = BetaMessageBatchSucceededResult.construct(**json.loads(result.body)).message
         prepared_settings, model_request_parameters = prepare_decode(model, request)
         response = model._process_response(  # pyright: ignore[reportPrivateUsage]
             message,
@@ -215,10 +217,15 @@ def _to_batch(model: AnthropicModel, batch: BetaMessageBatch, group: str) -> Bat
 
 
 def _batch_group(model: AnthropicModel, betas: Iterable[str]) -> str:
+    client = _batch_client(model)
     group: _Group = {
-        'endpoint': hashlib.sha256(str(_batch_client(model).base_url).encode()).hexdigest(),
-        # The client's `default_headers` already put its custom headers after its API key's, as it sends them.
-        'credential': credential_hash([_batch_client(model).default_headers], _batch_client(model).default_query),
+        'endpoint': hashlib.sha256(str(client.base_url).encode()).hexdigest(),
+        # The client's `default_headers` already put its custom headers after its API key's, as it sends them, and
+        # all of them over its HTTP client's headers.
+        'credential': credential_hash(
+            [client._client.headers, client.default_headers],  # pyright: ignore[reportPrivateUsage]
+            client.default_query,
+        ),
         'betas': sorted(betas),
     }
     return json.dumps(group, sort_keys=True)

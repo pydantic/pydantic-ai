@@ -1,0 +1,94 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: https://api.anthropic.com/v1/messages?beta=true
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "247"
+      content-type:
+      - application/json
+      host:
+      - api.anthropic.com
+    body:
+      type: json
+      content:
+        max_tokens: 3000
+        messages:
+        - role: user
+          content:
+          - text: What is 17 * 23? Answer with just the number.
+            type: text
+        model: claude-haiku-4-5
+        stream: false
+        thinking:
+          type: enabled
+          budget_tokens: 1024
+          display: summarized
+  response:
+    status: 200
+    headers:
+      accept-encoding:
+      - gzip, identity
+      connection:
+      - keep-alive
+      content-security-policy:
+      - default-src 'none'; frame-ancestors 'none'
+      content-type:
+      - application/json
+      server-timing:
+      - x-originResponse;dur=863
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+      traceresponse:
+      - 00-bef7ee445c4728aaf5aa4f0b4505b2b8-635217872bda39ae-01
+      transfer-encoding:
+      - chunked
+      vary:
+      - Accept-Encoding
+    body:
+      type: json
+      content:
+        model: claude-haiku-4-5-20251001
+        id: msg_011Chrzjz2JCAvQ66SCGDwkp
+        type: message
+        role: assistant
+        content:
+        - type: thinking
+          thinking: |-
+            17 * 23
+
+            I can calculate this:
+            17 * 23 = 17 * (20 + 3)
+            = 17 * 20 + 17 * 3
+            = 340 + 51
+            = 391
+          signature: >-
+            EvUCCrgBCBQYAipAi+Smz5S48zlcQWfbJUI7Jk/IgNN2qYz4GVFVB6IEPqNC5Mo6ifK1y8gV1uwBLdQxYelrr0RssvvM9UI5Wh45nzIZY2xhdWRlLWhhaWt1LTQtNS0yMDI1MTAwMTgAQgh0aGlua2luZ1okZjAyMjQ4ZjgtY2ViYS00ZTZjLWJlNzAtMjBmZDcyOWVjOGExmgEbChljbGF1ZGUtaGFpa3UtNC01LTIwMjUxMDAxqAHwv+fYBhIMeRw4UT7xJB3Ce35CGgxscCwMPvxicIPp1+YiMAy0RqGoRRiY79IZ0y5NUnLkhhQsqeYLDe5wmlkCspGeZugC0YIIQ57q6gpCJCAR7ipq42934P9n7Z84TXu1XeEM284PIJkkjoMf5P3kj7NP6VTxDFkGnDldeEsp/NcNg4TSaNZ1gxqas+t6heIh4D5ky29Hj1qH/5WOPIrKKZxYwtx4YgQlauOkKxZ3yh6v1d3soYfGWjZNIQ8cNhgB
+        - type: text
+          text: "391"
+        container: null
+        stop_reason: end_turn
+        stop_sequence: null
+        stop_details: null
+        usage:
+          input_tokens: 51
+          cache_creation_input_tokens: 0
+          cache_read_input_tokens: 0
+          cache_creation:
+            ephemeral_5m_input_tokens: 0
+            ephemeral_1h_input_tokens: 0
+          output_tokens: 70
+          output_tokens_details:
+            thinking_tokens: 64
+          service_tier: standard
+          inference_geo: not_available
+          speed: standard
+        diagnostics: null
+  recorded_at: 2026-12-09T23:10:40.274213+00:00

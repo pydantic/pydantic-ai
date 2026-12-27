@@ -161,6 +161,10 @@ class CapabilitySpec(NamedSpec):
     """
 
 
+class ProviderSpec(NamedSpec):
+    """The provider of a model spec: a provider class's class-style name or a provider name, with its arguments."""
+
+
 def build_registry(
     *,
     custom_types: Sequence[type[T]],
@@ -207,7 +211,7 @@ def load_from_registry(
     spec: NamedSpec,
     *,
     label: str,
-    custom_types_param: str,
+    custom_types_param: str | tuple[str, ...],
     context: str | None = None,
     instantiate: Callable[[type[T], tuple[Any, ...], dict[str, Any]], T] | None = None,
 ) -> T:
@@ -217,7 +221,8 @@ def load_from_registry(
         registry: Mapping from names to classes.
         spec: Specification of the object to load.
         label: Human-readable label for error messages.
-        custom_types_param: Name of the parameter for custom types, used in error messages.
+        custom_types_param: Name of the parameter for custom types, or the names of several parameters
+            that can each provide them, used in error messages.
         context: Optional context for error messages.
         instantiate: Optional callback to instantiate the class. Default: `cls(*args, **kwargs)`.
 
@@ -227,9 +232,11 @@ def load_from_registry(
     name = spec.name
     cls = registry.get(name)
     if cls is None:
+        params = (custom_types_param,) if isinstance(custom_types_param, str) else custom_types_param
+        param_names = ' or '.join(f'`{param}`' for param in params)
         raise ValueError(
-            f'{label.capitalize()} {name!r} is not in the provided `{custom_types_param}`. Valid choices: {list(registry.keys())}.'
-            f' If you are trying to use a custom {label}, you must include it in the `{custom_types_param}` argument.'
+            f'{label.capitalize()} {name!r} is not in the provided {param_names}. Valid choices: {list(registry.keys())}.'
+            f' If you are trying to use a custom {label}, you must include it in the {param_names} argument.'
         )
     try:
         if instantiate is not None:
@@ -430,7 +437,7 @@ def _spec_annotation_hints(
     """
     parameters = inspect.signature(target).parameters
     if any(p.kind in (p.VAR_POSITIONAL, p.VAR_KEYWORD) for p in parameters.values()):
-        hints = get_function_type_hints(target)
+        hints = get_function_type_hints(target, include_keys=_non_classvar_names(target))
         return {name: hint for name, hint in hints.items() if not is_classvar_annotation(hint)}, False
     try:
         return get_function_type_hints(target, include_keys=set(parameters)), False
@@ -439,6 +446,16 @@ def _spec_annotation_hints(
         if not ((target is cls or target is cls.__init__) and has_generated_dataclass_init(cls)):
             raise
     return _resolve_hints_one_at_a_time(target, cls, [name for name in parameters if name != receiver]), True
+
+
+def _non_classvar_names(target: Callable[..., object]) -> set[str] | None:
+    """The names of a class `target`'s annotations that aren't a `ClassVar`, or `None` for any other target.
+
+    Evaluating a `ClassVar` annotation raises on pydantic < 2.14, so it has to be left out before evaluating.
+    """
+    if not isinstance(target, type):
+        return None
+    return {name for name, annotation in own_annotations(target).items() if not is_classvar_annotation(annotation)}
 
 
 def _resolve_hints_one_at_a_time(target: Callable[..., object], cls: type[Any], names: list[str]) -> dict[str, Any]:
