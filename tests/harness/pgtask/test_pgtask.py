@@ -1,8 +1,8 @@
 """`PGTaskDurability` against a real pgtask schema on PostgreSQL.
 
-Each test runs its agent inside a task worked by a real pgtask `Worker` (`_task.run_in_task`); a
-replay is pgtask's own retry after a simulated crash, so step naming, occurrence numbering and
-checkpoint storage are pgtask's.
+Each test runs its agent inside a task worked by a real pgtask `Worker`, so step naming, occurrence
+numbering and checkpoint storage are pgtask's. With `_task.run_in_task`, a replay is pgtask's own retry
+after a simulated crash; with `_task.run_until_finished`, the task suspends and fails as the run does.
 """
 
 from __future__ import annotations
