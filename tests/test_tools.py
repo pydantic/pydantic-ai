@@ -99,6 +99,7 @@ from pydantic_ai.tools import (
     DeferredToolCallResult,
     DeferredToolRequests,
     DeferredToolResults,
+    DocstringFormat,
     GenerateToolJsonSchema,
     ToolAnnotations,
     ToolApproved,
@@ -520,6 +521,93 @@ def test_docstring_sphinx(docstring_format: Literal['sphinx', 'auto']):
             'description_authority': 'operator',
         }
     )
+
+
+def sphinx_style_docstring_closing_on_last_line(foo: int) -> str:  # pragma: no cover
+    """Sphinx style docstring.
+
+    :param foo: The foo thing."""
+    return str(foo)
+
+
+def test_docstring_sphinx_auto_closing_on_last_line():
+    agent = Agent(FunctionModel(get_json_schema))
+    agent.tool_plain(require_parameter_descriptions=True)(sphinx_style_docstring_closing_on_last_line)
+
+    result = agent.run_sync('Hello')
+    json_schema = json.loads(result.output)
+    assert json_schema['description'] == 'Sphinx style docstring.'
+    assert json_schema['parameters_json_schema'] == snapshot(
+        {
+            'additionalProperties': False,
+            'properties': {'foo': {'description': 'The foo thing.', 'type': 'integer'}},
+            'required': ['foo'],
+            'type': 'object',
+        }
+    )
+
+
+def sphinx_returns_closing_on_last_line() -> str:  # pragma: no cover
+    """Sphinx style docstring.
+
+    :returns: The foo thing."""
+    return 'foo'
+
+
+def test_docstring_sphinx_auto_returns_closing_on_last_line():
+    assert Tool(sphinx_returns_closing_on_last_line).description == snapshot("""\
+<summary>Sphinx style docstring.</summary>
+<returns>
+<description>The foo thing.</description>
+</returns>\
+""")
+
+
+def google_docstring_ending_in_field(q: str) -> str:  # pragma: no cover
+    """Search.
+
+    Args:
+        q: A query, written like
+            :param name: description"""
+    return q
+
+
+def google_example_ending_in_field(q: str) -> str:  # pragma: no cover
+    """Search.
+
+    Examples:
+        :param name: description"""
+    return q
+
+
+def numpy_docstring_ending_in_field(q: str) -> str:  # pragma: no cover
+    """Search.
+
+    Parameters
+    ----------
+    q : str
+        A query, written like
+        :param name: description"""
+    return q
+
+
+def docstring_with_field_on_first_line(q: str) -> str:  # pragma: no cover
+    """:param q: The query."""
+    return q
+
+
+@pytest.mark.parametrize(
+    'tool,style',
+    [
+        (google_docstring_ending_in_field, 'google'),
+        (google_example_ending_in_field, 'google'),
+        (numpy_docstring_ending_in_field, 'numpy'),
+        (docstring_with_field_on_first_line, 'google'),
+    ],
+)
+def test_docstring_auto_field_line_keeps_other_styles(tool: Callable[..., str], style: DocstringFormat):
+    assert Tool(tool).tool_def == Tool(tool, docstring_format=style).tool_def
+    assert Tool(tool).tool_def != Tool(tool, docstring_format='sphinx').tool_def
 
 
 def numpy_style_docstring(*, foo: int, bar: str) -> str:  # pragma: no cover
