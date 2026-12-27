@@ -754,9 +754,9 @@ class Instrumentation(AbstractCapability[Any]):
             try:
                 arguments = call.args_as_json_str()
             except PydanticSerializationError:
-                # A lone surrogate, or `bytes` that aren't UTF-8 (which a call made from code, such as `CodeMode`'s,
-                # can carry). Encoded as message spans encode dict arguments. Only the span falls back:
-                # `args_as_json_str` also builds model requests.
+                # A lone surrogate, `bytes` that aren't UTF-8 (which a call made from code, such as `CodeMode`'s, can
+                # carry), or a type with no JSON form, which is recorded as its `str()`. Encoded as message spans
+                # encode dict arguments. Only the span falls back: `args_as_json_str` also builds model requests.
                 arguments = safe_to_json(serialize_tool_args(call.args_as_dict())).decode()
         return {
             'gen_ai.operation.name': 'execute_tool',

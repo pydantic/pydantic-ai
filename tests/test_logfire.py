@@ -2068,6 +2068,11 @@ def test_include_tool_args_span_attributes(
             )
 
 
+class _NoJsonForm:
+    def __str__(self) -> str:
+        return 'no JSON form'
+
+
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
 @pytest.mark.parametrize(
     'data,recorded',
@@ -2076,16 +2081,17 @@ def test_include_tool_args_span_attributes(
         (b'\x89PNG\xff', snapshot('{"data":"iVBOR_8="}')),
         ('\udc80', snapshot('{"data":"\\udc80"}')),
         ([b'\xff', '\udc80'], snapshot('{"data":["_w==","\\udc80"]}')),
+        (_NoJsonForm(), snapshot('{"data":"no JSON form"}')),
     ],
-    ids=['utf8', 'non-utf8', 'lone-surrogate', 'both'],
+    ids=['utf8', 'non-utf8', 'lone-surrogate', 'both', 'no-json-form'],
 )
 def test_unencodable_tool_args_span_attributes(
     get_logfire_summary: Callable[[], LogfireSummary], data: object, recorded: str
 ) -> None:
-    """Arguments that aren't UTF-8 are recorded as base64 (`bytes`) or escaped (lone surrogates), not raised."""
+    """Arguments that can't be written as JSON are recorded as base64, escapes or their `str()`, not raised."""
 
     def model_function(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        # Explicit usage: estimating it fails on the non-UTF-8 and lone-surrogate arguments (#20418).
+        # Explicit usage: estimating it fails on every one of these arguments but the UTF-8 one (#20418).
         usage = RequestUsage(input_tokens=1, output_tokens=1)
         if len(messages) == 1:
             return ModelResponse(parts=[ToolCallPart('decode_data', {'data': data})], usage=usage)
