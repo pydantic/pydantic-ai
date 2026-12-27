@@ -1663,7 +1663,8 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
             # its own copy instead, so entering this one (e.g. via `async with agent:`) is a no-op.
             return self
         async with self._enter_lock:
-            if self._running_count == 0 and self._kept_tools is None:
+            # Keyed on the session, not the count: a last exit releases its entry before it takes this lock.
+            if self._exit_stack is None and self._kept_tools is None:
                 await self._open_session()
             self._running_count += 1
         return self
@@ -1739,35 +1740,18 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
     async def __aexit__(self, *args: Any) -> bool | None:
         if self._resolves_per_run:
             return None
-        # Shielded so an exit inside a cancelled scope still releases its entry and closes the session.
+        if self._running_count == 0:
+            raise ValueError(f'`{self.__class__.__name__}.__aexit__` called more times than `__aenter__`')
+        # The entry is released before any await, so no cancellation can skip it, and an exit that leaves other
+        # users behind never waits on `_enter_lock`, which a connect that is slow or never finishes can hold.
+        self._running_count -= 1
+        if self._running_count > 0 or self._exit_stack is None:
+            return None
+        # Shielded so an exit inside a cancelled scope still closes the session.
         with anyio.CancelScope(shield=True):
-            # The shield doesn't stop a native `Task.cancel()`. One that lands here would skip the release and
-            # leave the session open, so wait for the lock anyway and raise it after the release. One that lands
-            # later, in `aclose()`, is up to each exit on the stack to survive.
-            cancellation: asyncio.CancelledError | None = None
-            while True:
-                try:
-                    await self._enter_lock.acquire()
-                    break
-                except asyncio.CancelledError as e:
-                    cancellation = e
+            cancellation = await self._lock_to_close()
             try:
-                if self._running_count == 0:
-                    raise ValueError(f'`{self.__class__.__name__}.__aexit__` called more times than `__aenter__`')
-                self._running_count -= 1
-                if self._running_count == 0 and self._exit_stack is not None:
-                    try:
-                        await self._exit_stack.aclose()
-                    finally:
-                        self._exit_stack = None
-                        self._server_info = None
-                        self._server_capabilities = None
-                        self._instructions = None
-                        self._session_run_context = None
-                        self._calling_run_contexts = None
-                        self._cached_tools = None
-                        self._cached_resources = None
-                        self._cached_prompts = None
+                await self._close_session()
             finally:
                 self._enter_lock.release()
                 if cancellation is not None:
@@ -1776,6 +1760,47 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
                     finally:
                         del cancellation
         return None
+
+    async def _lock_to_close(self) -> asyncio.CancelledError | None:
+        """Take `_enter_lock` for a last exit, returning a native `Task.cancel()` held back to raise after the close.
+
+        The shield in `__aexit__` doesn't stop a native cancel. Taking a free lock without a checkpoint leaves it
+        nowhere to land before `aclose()`, where each exit on the stack survives it. While the session is still there
+        to close, the lock is only busy for the ticks an entering task takes to find it open, so waiting out a cancel
+        that lands meanwhile is bounded.
+        """
+        cancellation: asyncio.CancelledError | None = None
+        try:
+            self._enter_lock.acquire_nowait()
+        except anyio.WouldBlock:
+            while True:
+                try:
+                    await self._enter_lock.acquire()
+                    break
+                except asyncio.CancelledError as e:
+                    if self._exit_stack is None:
+                        # Another exit took the session to close it, so there is nothing left to wait for.
+                        raise
+                    cancellation = e
+        return cancellation
+
+    async def _close_session(self) -> None:
+        """Close the session unless a task entered since the last exit released its entry; the caller holds `_enter_lock`."""
+        if self._running_count > 0 or self._exit_stack is None:
+            return
+        # Taken before the first await, so an exit waiting behind this one can tell.
+        exit_stack, self._exit_stack = self._exit_stack, None
+        try:
+            await exit_stack.aclose()
+        finally:
+            self._server_info = None
+            self._server_capabilities = None
+            self._instructions = None
+            self._session_run_context = None
+            self._calling_run_contexts = None
+            self._cached_tools = None
+            self._cached_resources = None
+            self._cached_prompts = None
 
     async def get_instructions(self, ctx: RunContext[AgentDepsT]) -> messages.InstructionPart | None:
         """Return the server's instructions if `include_instructions` is enabled."""

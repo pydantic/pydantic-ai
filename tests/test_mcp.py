@@ -1385,8 +1385,8 @@ class TestMCPToolsetIntegration:
                 # real-wait: each iteration yields one scheduler tick, so the teardown is cancelled at every tick
                 for _ in range(ticks):
                     await asyncio.sleep(0)
-                if task.done():
-                    break
+                # Once the teardown outruns the ticks there's no second cancel left to send.
+                torn_down = task.done()
                 task.cancel()
                 with pytest.raises(asyncio.CancelledError):
                     await task
@@ -1395,6 +1395,180 @@ class TestMCPToolsetIntegration:
                 assert not toolset.client.is_connected()
                 async with toolset:
                     assert toolset.client.is_connected()
+                if torn_down:
+                    break
+
+    async def test_exit_leaving_other_users_does_not_wait_for_their_connect(self):
+        """An exit that isn't the last one returns, cancelled or not, while another user's connect never finishes."""
+        connecting = asyncio.Event()
+
+        @asynccontextmanager
+        async def lifespan(server: FastMCP[dict[str, object]]) -> AsyncGenerator[dict[str, object]]:
+            connecting.set()
+            await asyncio.Event().wait()
+            yield {}  # pragma: no cover
+
+        toolset = MCPToolset(
+            FastMCP('server', lifespan=lifespan),
+            id='hung',
+            tools=[mcp_types.Tool.model_validate({'name': 'ping', 'inputSchema': {'type': 'object'}})],
+            init_timeout=None,
+        )
+        async with asyncio.timeout(READINESS_WAIT_TIMEOUT):
+            await toolset.__aenter__()
+            user = asyncio.create_task(toolset.direct_call_tool('ping', {}))
+            await connecting.wait()
+        exiting = asyncio.create_task(toolset.__aexit__(None, None, None))
+        try:
+            done, _ = await asyncio.wait((exiting,), timeout=READINESS_WAIT_TIMEOUT)
+            assert done
+        finally:
+            user.cancel()
+            await asyncio.wait((user, exiting))
+        assert not toolset.is_running
+
+    async def test_second_native_cancel_returns_when_shutdown_hangs(self):
+        """The second cancel reaches a shutdown that hangs, so the caller isn't stuck behind it."""
+        finish_shutdown = asyncio.Event()
+        shutdown_over = asyncio.Event()
+
+        @asynccontextmanager
+        async def lifespan(server: FastMCP[dict[str, object]]) -> AsyncGenerator[dict[str, object]]:
+            yield {}
+            try:
+                await finish_shutdown.wait()
+            finally:
+                shutdown_over.set()
+
+        toolset = MCPToolset(FastMCP('server', lifespan=lifespan))
+        entered = asyncio.Event()
+
+        async def run() -> None:
+            async with toolset:
+                entered.set()
+                await asyncio.Event().wait()
+
+        tasks_before = asyncio.all_tasks()
+        task = asyncio.create_task(run())
+        async with asyncio.timeout(READINESS_WAIT_TIMEOUT):
+            await entered.wait()
+        try:
+            task.cancel()
+            # real-wait: one scheduler tick, so the second cancel lands as the exit starts
+            await asyncio.sleep(0)
+            task.cancel()
+            done, _ = await asyncio.wait((task,), timeout=READINESS_WAIT_TIMEOUT)
+            assert done
+            assert task.cancelled()
+            assert not toolset.is_running
+            # FastMCP gives up on a hung shutdown after a few seconds; the caller must not have waited for that.
+            assert not shutdown_over.is_set()
+        finally:
+            finish_shutdown.set()
+            await asyncio.gather(*(asyncio.all_tasks() - tasks_before), return_exceptions=True)
+
+    @pytest.mark.parametrize('enter_first', [True, False], ids=['enter-first', 'exit-first'])
+    async def test_last_exit_and_new_enter_in_the_same_tick(self, enter_first: bool):
+        """However a last exit and a new entry interleave, cancelled or not, one session is left and then closed."""
+        async with asyncio.timeout(READINESS_WAIT_TIMEOUT):
+            for gap, cancel_after in itertools.product(range(4), [None, 0, 1, 2]):
+                sessions: list[str] = []
+                all_closed = asyncio.Event()
+
+                @asynccontextmanager
+                async def lifespan(server: FastMCP[dict[str, object]]) -> AsyncGenerator[dict[str, object]]:
+                    sessions.append('open')
+                    all_closed.clear()
+                    try:
+                        yield {}
+                    finally:
+                        sessions.remove('open')
+                        if not sessions:
+                            all_closed.set()
+
+                toolset = MCPToolset(FastMCP('server', lifespan=lifespan))
+                await toolset.__aenter__()
+                exit_started = asyncio.Event()
+
+                async def leave() -> None:
+                    exit_started.set()
+                    await toolset.__aexit__(None, None, None)
+
+                starts = [toolset.__aenter__, leave] if enter_first else [leave, toolset.__aenter__]
+                first = asyncio.create_task(starts[0]())
+                # real-wait: each iteration yields one scheduler tick, to try each interleaving
+                for _ in range(gap):
+                    await asyncio.sleep(0)
+                second = asyncio.create_task(starts[1]())
+                entering, leaving = (first, second) if enter_first else (second, first)
+                if cancel_after is not None:
+                    # real-wait: each iteration yields one scheduler tick, to cancel the exit at each one
+                    for _ in range(cancel_after):
+                        await asyncio.sleep(0)
+                    leaving.cancel()
+                await asyncio.wait((entering, leaving))
+                if not exit_started.is_set():
+                    # Cancelled before its first step, so the exit never ran.
+                    await toolset.__aexit__(None, None, None)
+
+                await entering
+                assert toolset.is_running
+                assert await toolset.list_tools() == []
+                await toolset.__aexit__(None, None, None)
+                assert not toolset.is_running
+                assert not toolset.client.is_connected()
+                # The server's side of the session ends a moment after the client's.
+                await all_closed.wait()
+
+    @pytest.mark.parametrize('ticks', range(8))
+    async def test_second_last_exit_returns_behind_a_hung_close(self, ticks: int):
+        """A cancelled exit queued behind another one's close that hangs returns instead of waiting for it."""
+        finish_shutdown = asyncio.Event()
+        shutdown_over = asyncio.Event()
+
+        @asynccontextmanager
+        async def lifespan(server: FastMCP[dict[str, object]]) -> AsyncGenerator[dict[str, object]]:
+            yield {}
+            try:
+                await finish_shutdown.wait()
+            finally:
+                shutdown_over.set()
+
+        toolset = MCPToolset(FastMCP('server', lifespan=lifespan))
+        tasks_before = asyncio.all_tasks()
+        go = asyncio.Event()
+
+        async def first_exit() -> None:
+            await go.wait()
+            await toolset.__aexit__(None, None, None)
+
+        async def enter_and_exit() -> None:
+            async with toolset:
+                pass
+
+        async with asyncio.timeout(READINESS_WAIT_TIMEOUT):
+            await toolset.__aenter__()
+        first = asyncio.create_task(first_exit())
+        # real-wait: one scheduler tick, so the first exit is waiting for `go`
+        await asyncio.sleep(0)
+        second = asyncio.create_task(enter_and_exit())
+        go.set()
+        try:
+            # real-wait: each iteration yields one scheduler tick, so the second exit is cancelled at each one
+            for _ in range(ticks):
+                await asyncio.sleep(0)
+            second.cancel()
+            done, _ = await asyncio.wait((second,), timeout=READINESS_WAIT_TIMEOUT)
+            assert done
+            first.cancel()
+            done, _ = await asyncio.wait((first,), timeout=READINESS_WAIT_TIMEOUT)
+            assert done
+            assert not toolset.is_running
+            # Neither exit waited for FastMCP to give up on the hung shutdown.
+            assert not shutdown_over.is_set()
+        finally:
+            finish_shutdown.set()
+            await asyncio.gather(*(asyncio.all_tasks() - tasks_before), return_exceptions=True)
 
     @pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio')
     async def test_second_native_cancel_during_exit_stops_stdio_server(self):
