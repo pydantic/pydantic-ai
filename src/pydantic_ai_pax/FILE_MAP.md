@@ -160,6 +160,7 @@ what exists once on the first and what each session has on the second (see "Per 
 | `ui/prompt/terminal.py` | `Terminal`, the terminal driver: console, `LivePrompt`, line prompt, transcript, input history, and pasted images, attached to the one live session shown (`attach`, `show`); `drive` runs the session Pax started with until the session shown ends; `session_console` for sessions opened beside it |
 | `ui/prompt/prompt_surface.py` | scroll-region ownership, serialized transcript writes, the compact inline start, and changed-row painting once full screen |
 | `ui/prompt/prompt_transcript.py` | bounded styled transcript tail for viewport replay |
+| `ui/prompt/code_pan.py` | fenced code wider than the panel: `CodeText` clips a line by cells with `…` at the edges, `CodeRun` holds a block's offset and scrollbar geometry, `CodeRow` gives the text a selection of clipped cells stands for |
 | `ui/prompt/prompt_resize.py` | scoped resize notifications, without terminal IO in signal handlers |
 | `ui/prompt/image_input.py` | the editor's image attachments: clipboard and pasted-path reading, `ImageInput`'s `[image:...]` markers, pending bytes, paste key bindings, Linux clipboard guidance, WSL's Windows clipboard through `powershell.exe`, and the 30-second paste-error lifetime |
 | `ui/prompt/prompt_buffer.py` | pure draft editing, hidden leading-prefix support (`floor`/`skip`), undo/redo steps (word- and run-grouped, capped, reset on submit), history navigation, search and cell-width wrapping |

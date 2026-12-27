@@ -1988,6 +1988,10 @@ wrapped counts as one, and its copy has no line break where it wrapped. Dragging
 double- or triple-click extends the selection by words or lines. Releasing the button
 copies the selection to the clipboard and the footer says so. A click on a URL opens it,
 and a double-click on one selects instead of opening it again.
+A code block in an answer that is wider than the panel keeps its lines whole and gets a scrollbar under it.
+Pan it with a sideways wheel or trackpad swipe, or Shift and the wheel, over the block, or click the
+scrollbar's arrows or track or drag its thumb. `…` at an edge marks hidden code. A drag or triple-click that reaches an edge
+of the block copies the code hidden past it too; a double-click copies the rest of the word the edge cuts. Before the session moves to this panel, code wraps.
 Locally Pax copies with `pbcopy` on macOS, PowerShell on Windows, and `wl-copy`,
 `xclip`, or `xsel` on Linux. Over SSH, or without one of those, it asks the
 terminal to copy with OSC 52, which some terminals need enabling first (iTerm2:
@@ -4876,7 +4880,7 @@ included, can read it, and it goes when the sandbox does. A `kubernetes` sandbox
 your [agent-sandbox](https://agent-sandbox.sigs.k8s.io) warm pool, on the cluster `kubectl`'s current
 context names, and reaches through `kubectl port-forward`. Its pod runs commands but takes no file
 uploads, so the token travels base64-encoded inside a command to the pod. An `agent37` instance's backend likewise
-has no file API, so its token travels base64-encoded inside the exec request's body to Agent37's API, never in a
+writes files through commands, so its token travels base64-encoded inside the exec request's body to Agent37's API, never in a
 URL; anyone who can read those requests can read it too.
 On Windows, `/workspace` does not start or reopen a `kubernetes` sandbox while the folder Pax runs in holds a
 `kubectl.exe`: move it out, or start Pax from another folder.

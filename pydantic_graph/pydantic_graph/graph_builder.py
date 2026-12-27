@@ -12,7 +12,9 @@ from __future__ import annotations as _annotations
 
 import inspect
 import itertools
-from collections import Counter, defaultdict, deque
+import json
+import re
+from collections import defaultdict, deque
 from collections.abc import (
     AsyncGenerator,
     AsyncIterable,
@@ -377,7 +379,9 @@ class Graph(Generic[StateT, DepsT, InputT, OutputT]):
         """Render the graph as a Mermaid diagram string.
 
         Args:
-            title: Optional title for the diagram
+            title: Optional title for the diagram. A title that YAML would not read back as the same string,
+                such as `'Import: Phase 1'` or `'true'`, is quoted. A title already written as a quoted YAML scalar,
+                such as `'"My Graph"'`, is emitted as is, so the quotes are not displayed.
             direction: Optional direction for the diagram layout
 
         Returns:
@@ -794,16 +798,16 @@ class _GraphIterator(Generic[StateT, DepsT, OutputT]):
             await self._reduce_join_item(maybe_overridden_result)
         else:
             assert not isinstance(maybe_overridden_result, ErrorMarker)
-            for new_task in maybe_overridden_result:
-                self.active_tasks[new_task.task_id] = new_task
+
+        # Finish the source before dispatching: a caller can send the same task back to retry it, and the retry is
+        # registered under the same ID, which finishing afterwards would remove.
+        if task_result.source_is_finished:
+            await self._finish_task(task_result.source.task_id)
 
         if isinstance(maybe_overridden_result, Sequence):
             if isinstance(task_result.result, Sequence):
                 await self._finish_dropped_tasks(task_result.result, maybe_overridden_result)
             self._handle_execution_request(maybe_overridden_result)
-
-        if task_result.source_is_finished:
-            await self._finish_task(task_result.source.task_id)
 
         return 'continue'
 
@@ -2163,7 +2167,9 @@ def _normalize_forks(
         if len(edges_from_source) == 1:
             new_edges[source_id] = edges_from_source
             continue
-        new_fork = Fork[Any, Any](id=ForkID(NodeID(f'{node.id}_broadcast_fork')), is_map=False, downstream_join_id=None)
+        new_fork = Fork[Any, Any](
+            id=ForkID(_unused_node_id(f'{node.id}_broadcast_fork', new_nodes)), is_map=False, downstream_join_id=None
+        )
         new_nodes[new_fork.id] = new_fork
         new_edges[source_id] = [Path(items=[DestinationMarker(new_fork.id)])]
         new_edges[new_fork.id] = edges_from_source
@@ -2303,18 +2309,31 @@ def _replace_placeholder_node_ids(nodes: dict[NodeID, AnyNode], edges_by_source:
 def _build_placeholder_node_id_remapping(nodes: dict[NodeID, AnyNode]) -> dict[NodeID, NodeID]:
     """The determinism of the generated remapping here is dependent on the determinism of the ordering of the `nodes` dict.
 
+    A generated ID never takes one that another node already uses, so no node silently replaces another.
+
     Note: If we want to generate more interesting names, we could try to make use of information about the edges
     into/out of the relevant nodes. I'm not sure if there's a good use case for that though so I didn't bother for now.
     """
-    counter = Counter[str]()
     remapping: dict[NodeID, NodeID] = {}
+    occupied = {node_id for node_id in nodes if replace_placeholder_id(node_id) == node_id}
     for node_id in nodes.keys():
         replaced_node_id = replace_placeholder_id(node_id)
         if replaced_node_id == node_id:
             continue
-        counter[replaced_node_id] = count = counter[replaced_node_id] + 1
-        remapping[node_id] = NodeID(f'{replaced_node_id}_{count}' if count > 1 else replaced_node_id)
+        new_node_id = _unused_node_id(replaced_node_id, occupied)
+        occupied.add(new_node_id)
+        remapping[node_id] = new_node_id
     return remapping
+
+
+def _unused_node_id(label: str, used: Container[NodeID]) -> NodeID:
+    """Return `label`, or else the first of `label_2`, `label_3`, ... that is not in `used`."""
+    node_id = NodeID(label)
+    count = 1
+    while node_id in used:
+        count += 1
+        node_id = NodeID(f'{label}_{count}')
+    return node_id
 
 
 def _update_node_with_id_remapping(node: AnyNode, node_id_remapping: dict[NodeID, NodeID]) -> AnyNode:
@@ -2370,6 +2389,42 @@ StateDiagramDirection = Literal['TB', 'LR', 'RL', 'BT']
 - `'RL'`: Right to left
 - `'BT'`: Bottom to top
 """
+
+_YAML_UNSAFE_TITLE = re.compile(
+    r"""
+    # not allowed in a plain scalar, or changed when read back
+    ^[ ] | [ ]$ | :(?:[ ]|$) | [ ]\# | ^[-?:](?:[ ]|$) | ^[,\[\]{}\#&*!|>'"%@`]
+    | [^\x20-\x7e\xa0-\u2027\u202a-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]
+    # read back as a boolean, null, merge or value key
+    | ^(?:yes|Yes|YES|no|No|NO|true|True|TRUE|false|False|FALSE|on|On|ON|off|Off|OFF|~|null|Null|NULL|<<|=)$
+    # read back as a number
+    | ^[-+]?(?:0b[01_]+|0x[0-9a-fA-F_]+|0[0-7_]+|0|[1-9][0-9_]*(?::[0-5]?[0-9])*)$
+    | ^(?:[-+]?[0-9][0-9_]*\.[0-9_]*(?:[eE][-+][0-9]+)?|\.[0-9][0-9_]*(?:[eE][-+][0-9]+)?)$
+    | ^[-+]?(?:[0-9][0-9_]*(?::[0-5]?[0-9])+\.[0-9_]*|\.(?:inf|Inf|INF))$
+    | ^\.(?:nan|NaN|NAN)$
+    # numbers to Mermaid's YAML 1.2 readers only, such as `08`, `0o7`, `+.5` and `1e5`
+    | ^[-+]?(?:0o[0-7]+|(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][-+]?[0-9]+)?)$
+    # with `_` separators, which Mermaid 11 skips, such as `09_30`
+    | ^(?:[-+]?(?:0o[0-7_]+|[0-9][0-9_]*(?:\.[0-9_]*)?(?:[eE][-+]?[0-9]+)?)|\.[0-9_]+(?:[eE][-+]?[0-9]+)?)(?<!_)$
+    # read back as a date or timestamp
+    | ^[0-9]{4}-[0-9][0-9]-[0-9][0-9]$
+    | ^[0-9]{4}-[0-9][0-9]?-[0-9][0-9]?(?:[Tt]|[ ]+)[0-9][0-9]?:[0-9][0-9]:[0-9][0-9](?:\.[0-9]*)?(?:[ ]*(?:Z|[-+][0-9][0-9]?(?::[0-9][0-9])?))?$
+    """,
+    re.VERBOSE,
+)
+"""Matches a title that PyYAML (YAML 1.1) or Mermaid (YAML 1.2) would not read back unchanged if written unquoted."""
+
+_YAML_QUOTED_TITLE = re.compile(
+    r"""[ ]*(?:
+    "(?:[^"\\]|\\(?:[0abtnvfre "/\\N_LP\t\n]|x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}))*"
+    | '(?:[^']|'')*'
+    )[ ]*""",
+    re.VERBOSE,
+)
+"""Matches a title that is already a quoted YAML scalar, written as it is so that its quotes aren't displayed."""
+
+_YAML_RAW_FORBIDDEN_CHARS = re.compile(r'[\x7f-\x9f\u2028\u2029\ud800-\udfff\ufffe\uffff]')
+"""Matches the characters a JSON string may hold raw but a double-quoted YAML scalar may not."""
 
 NodeKind = Literal['broadcast', 'map', 'join', 'start', 'end', 'step', 'decision']
 
@@ -2460,6 +2515,12 @@ class MermaidGraph:
     ):
         lines: list[str] = []
         if title:
+            if not _YAML_QUOTED_TITLE.fullmatch(title) and _YAML_UNSAFE_TITLE.search(title):
+                # A JSON string is a double-quoted YAML scalar, except for characters YAML doesn't allow raw.
+                title = _YAML_RAW_FORBIDDEN_CHARS.sub(
+                    lambda match: f'\\u{ord(match[0]):04x}',
+                    json.dumps(title, ensure_ascii=False),
+                )
             lines = ['---', f'title: {title}', '---']
         lines.append('stateDiagram-v2')
         if direction is not None:

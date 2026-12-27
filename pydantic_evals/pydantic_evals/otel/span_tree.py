@@ -124,7 +124,10 @@ class SpanNode:
 
     @property
     def descendants(self) -> list[SpanNode]:
-        """Return all descendants of this node in DFS order."""
+        """Return all descendants of this node, depth-first, visiting each node's children in order.
+
+        Spans added with `add_spans` are in start order.
+        """
         return self.find_descendants(lambda _: True)
 
     @property
@@ -198,13 +201,19 @@ class SpanNode:
     def find_descendants(
         self, predicate: SpanQuery | SpanPredicate, stop_recursing_when: SpanQuery | SpanPredicate | None = None
     ) -> list[SpanNode]:
-        """Return all descendant nodes that satisfy the given predicate in DFS order."""
+        """Return all descendant nodes that satisfy the given predicate, depth-first, visiting each node's children in order.
+
+        Spans added with `add_spans` are in start order.
+        """
         return list(self._filter_descendants(predicate, stop_recursing_when))
 
     def first_descendant(
         self, predicate: SpanQuery | SpanPredicate, stop_recursing_when: SpanQuery | SpanPredicate | None = None
     ) -> SpanNode | None:
-        """DFS: Return the first descendant (in DFS order) that satisfies the given predicate, or `None` if none match."""
+        """Return the first descendant that satisfies the given predicate, or `None` if none match.
+
+        The search is depth-first, visiting each node's children in order. Spans added with `add_spans` are in start order.
+        """
         return next(self._filter_descendants(predicate, stop_recursing_when), None)
 
     def any_descendant(
@@ -216,14 +225,15 @@ class SpanNode:
     def _filter_descendants(
         self, predicate: SpanQuery | SpanPredicate, stop_recursing_when: SpanQuery | SpanPredicate | None
     ) -> Iterator[SpanNode]:
-        stack = list(self.children)
+        # `pop()` takes from the end, so push in reverse to visit siblings in start order.
+        stack = self.children[::-1]
         while stack:
             node = stack.pop()
             if node.matches(predicate):
                 yield node
             if stop_recursing_when is not None and node.matches(stop_recursing_when):
                 continue
-            stack.extend(node.children)
+            stack.extend(reversed(node.children))
 
     # -------------------------------------------------------------------------
     # Ancestor queries (DFS "up" the chain)
@@ -491,7 +501,7 @@ SpanPredicate = Callable[[SpanNode], bool]
 class SpanTree:
     """A container that builds a hierarchy of SpanNode objects from a list of finished spans.
 
-    You can then search or iterate the tree to make your assertions (using DFS for traversal).
+    You can then search or iterate the tree to make your assertions. Iterating the tree visits spans in start order.
     """
 
     roots: list[SpanNode] = field(default_factory=list[SpanNode])
@@ -519,12 +529,16 @@ class SpanTree:
         self.nodes_by_id = {node.node_key: node for node in nodes}
 
         # Build the parent/child relationships
+        tree_children: dict[str, list[SpanNode]] = {}
         for node in self.nodes_by_id.values():
             parent_node_key = node.parent_node_key
             if parent_node_key is not None:
                 parent_node = self.nodes_by_id.get(parent_node_key)
                 if parent_node is not None:
                     parent_node.add_child(node)
+                    tree_children.setdefault(parent_node_key, []).append(node)
+
+        self._order_tree_children(tree_children)
 
         # Determine the roots
         # A node is a "root" if its parent is None or if its parent's span_id is not in the current set of spans.
@@ -534,15 +548,31 @@ class SpanTree:
             if parent_node_key is None or parent_node_key not in self.nodes_by_id:
                 self.roots.append(node)
 
+    def _order_tree_children(self, tree_children: dict[str, list[SpanNode]]) -> None:
+        """Put this tree's spans in start order under their parents.
+
+        Needed after an earlier rebuild. Other children keep their positions.
+        """
+        for node_key, node in self.nodes_by_id.items():
+            ordered = iter(tree_children.get(node_key, []))
+            children: dict[str, SpanNode] = {}
+            for child_key, child in node.children_by_id.items():
+                if child_key in self.nodes_by_id and self.nodes_by_id[child_key].parent_node_key == node_key:
+                    next_child = next(ordered)
+                    children[next_child.node_key] = next_child
+                else:
+                    children[child_key] = child
+            node.children_by_id = children
+
     # -------------------------------------------------------------------------
     # Node filtering and iteration
     # -------------------------------------------------------------------------
     def find(self, predicate: SpanQuery | SpanPredicate) -> list[SpanNode]:
-        """Find all nodes in the entire tree that match the predicate, scanning from each root in DFS order."""
+        """Find all nodes in the entire tree that match the predicate, in start order."""
         return list(self._filter(predicate))
 
     def first(self, predicate: SpanQuery | SpanPredicate) -> SpanNode | None:
-        """Find the first node that matches a predicate, scanning from each root in DFS order. Returns `None` if not found."""
+        """Find the first node, in start order, that matches a predicate. Returns `None` if not found."""
         return next(self._filter(predicate), None)
 
     def any(self, predicate: SpanQuery | SpanPredicate) -> bool:
