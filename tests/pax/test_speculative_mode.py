@@ -50,7 +50,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import ToolDefinition, ToolSelector
 from pydantic_ai.toolsets import AbstractToolset, DynamicToolset, ExternalToolset, FunctionToolset
 from pydantic_ai.usage import RunUsage
-from pydantic_ai.workspaces import LocalWorkspaceBackend, Workspace, WorkspaceBackend, WorkspaceRef
+from pydantic_ai.workspaces import LocalWorkspaceBackend, Workspace, WorkspaceBackend, WorkspacePlatform, WorkspaceRef
 from pydantic_ai_harness.code_mode import (
     SpeculativeCallClaimedEvent,
     SpeculativeCallEvictedEvent,
@@ -1056,21 +1056,30 @@ class TestWorkspaceMount:
         assert guidance('remote').strip() in (instructions[0] or '')
 
     async def test_windows_workspace_is_mounted(self, tmp_path: Path) -> None:
-        """A `'windows'` workspace is this machine too, so the guidance describes its mount, not a remote one.
+        """A `'windows'` workspace is this machine too, mounted at `/workspace`, as the guidance says.
 
         A function model reads the guidance: it is local instructions, which no provider response changes.
+        `test_windows_speculative_mode.py` runs the same mount on a real Windows path.
         """
+        (tmp_path / 'notes.txt').write_text('notes')
+        calls = iter([ToolCallPart('run_code', {'code': PATHLIB_SNIPPET.format(path='/workspace/notes.txt')})])
         instructions: list[str | None] = []
+        returned: list[object] = []
 
         def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             instructions.append(info.instructions)
-            return ModelResponse(parts=[TextPart('done')])
+            returned.extend(
+                part.content for message in messages for part in message.parts if isinstance(part, ToolReturnPart)
+            )
+            return ModelResponse(parts=[next(calls, TextPart('done'))])
 
         file_system = FileSystem(read_only_patterns=[])
         sandbox = speculative_capabilities(SpeculationCounters(), (file_system,))
         capabilities: list[AbstractCapability[object]] = [WindowsPlugin(tmp_path), file_system, *sandbox]
         await Agent(streamed(respond), capabilities=capabilities).run('go')
-        assert guidance('read-write').strip() in (instructions[0] or '')
+        assert returned == ['notes']
+        assert (tmp_path / 'notes.txt').read_text() == 'overwritten'
+        assert guidance('read-write', windows=True).strip() in (instructions[0] or '')
 
     @pytest.mark.parametrize(
         ('rule', 'expected'),
@@ -1322,6 +1331,10 @@ class WindowsHere(LocalWorkspaceBackend):
     @property
     def ref(self) -> WorkspaceRef:
         return WorkspaceRef(provider='windows', id='C:\\project')
+
+    @property
+    def workspace_platform(self) -> WorkspacePlatform:
+        return 'windows'
 
 
 class WindowsPlugin(AbstractCapability[object]):

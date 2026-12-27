@@ -3040,7 +3040,8 @@ empty sandbox. A state Monty cannot load starts a fresh sandbox, and a state ove
 
 The sandbox's `pathlib` only reaches what the file tools may reach. `pathlib`
 calls on a mount skip the `FileSystem` checks, so Pax mounts the workspace's
-working directory at its real path only when a mount can enforce the same limits.
+working directory only when a mount can enforce the same limits. The mount is at the directory's real
+path, or at `/workspace` on Windows, where the file and shell tools still take Windows paths.
 A plugin that supplies a sandbox workspace gets no mount: the host directory is
 not the filesystem the file tools act on there.
 
