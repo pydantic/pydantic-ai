@@ -243,6 +243,16 @@ async def test_test_embedding_model_counts_blank_input_as_zero_tokens():
     assert result.usage.input_tokens == snapshot(2)
 
 
+async def test_test_embedding_model_returns_a_separate_vector_per_input():
+    """Editing one returned vector must not change the others in the batch."""
+    embedder = Embedder(TestEmbeddingModel(dimensions=3))
+
+    result = await embedder.embed_documents(['first document', 'second document'])
+
+    assert result.embeddings == snapshot([[1.0, 1.0, 1.0], [1.0, 1.0, 1.0]])
+    assert result.embeddings[0] is not result.embeddings[1]
+
+
 STSB_BERT_TINY_MODEL = 'sentence-transformers-testing/stsb-bert-tiny-safetensors'
 # Pinned so a warm HF cache is served without revalidating files against the Hub.
 # Keep in sync with the HF cache keys and warmup commands in .github/workflows/ci.yml;
