@@ -320,7 +320,8 @@ class InContextCompaction(MigratesLegacySummaries[AgentDepsT], AbstractCapabilit
         if not (is_manual(request.reason) or is_smaller(ctx, self.strategy_id, messages, result, None)):
             _count_unused(ctx, request, response)
             return None
-        request._record_notes.append((response, deepcopy(response.usage)))  # pyright: ignore[reportPrivateUsage]
+        notes: list[tuple[RequestUsage, RequestUsage]] = getattr(request, '_record_notes', [])
+        notes.append((response.usage, deepcopy(response.usage)))
         record_span_attributes(
             {
                 'compaction.input_tokens': response.usage.input_tokens,
@@ -480,7 +481,8 @@ def _count_unused(ctx: RunContext[AgentDepsT], request: CompactionRequest, respo
             usage.cost = response.cost().total_price
     ctx.usage.incr(usage)
     # Ahead of the limit checks: the call is billed even when it takes the run over a limit.
-    request._billed_unused.append(usage)  # pyright: ignore[reportPrivateUsage]
+    unused: list[tuple[RequestUsage, RequestUsage]] = getattr(request, '_billed_unused', [])
+    unused.append((usage, usage))
     # An agent run always has usage limits.
     if ctx.usage_limits is not None:  # pragma: no branch
         ctx.usage_limits.check_tokens(ctx.usage)

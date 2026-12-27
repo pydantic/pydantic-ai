@@ -97,7 +97,12 @@ from pydantic_ai.capabilities.combined import (
     CombinedCapability,
     native_tool_capability_id,
 )
-from pydantic_ai.capabilities.compaction import CompactionModelRequest, CompactionRequest, CompactionResult
+from pydantic_ai.capabilities.compaction import (
+    CompactionModelRequest,
+    CompactionRequest,
+    CompactionResult,
+    _take_back_record,  # pyright: ignore[reportPrivateUsage]
+)
 from pydantic_ai.capabilities.wrapper import WrapperCapability
 from pydantic_ai.models import (
     CompletedStreamedResponse,
@@ -6641,6 +6646,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         # Counted before the hooks run: holding a hook's in-place edit to the standing system prompt changes the history
         # it was given too, which would then no longer open with that prompt either.
         standing = _standing_prompt_count(view.messages)
+        result = None
         try:
             result = await root._compact_history_for(run_context, request)  # pyright: ignore[reportPrivateUsage]
         except exceptions.ModelAPIError as error:
@@ -6648,7 +6654,11 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             compaction.error = error
             return
         finally:
-            request_context._usage_response_ledger.compaction_unused.extend(request._billed_unused)  # pyright: ignore[reportPrivateUsage]
+            _take_back_record(request, result)
+            request_context._usage_response_ledger.compaction_unused.extend(  # pyright: ignore[reportPrivateUsage]
+                charge
+                for _, charge in request._billed_unused  # pyright: ignore[reportPrivateUsage]
+            )
         if result is None:
             return
         kept_from = _check_compaction_result(result, view.messages, standing)

@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from pydantic_ai.messages import CompactionPart, CompactionReason, ModelMessage, ModelResponse
+from pydantic_ai.messages import CompactionPart, CompactionReason, ModelMessage
 from pydantic_ai.usage import RequestUsage
 
 if TYPE_CHECKING:
@@ -87,18 +87,22 @@ class CompactionRequest:
     """Whether the other capabilities may compact once [`capabilities`][pydantic_ai.capabilities.CompactionRequest.capabilities] declined."""
 
     # Both lists are private to Pydantic AI and the Harness. They're init fields so that a copy made with
-    # `dataclasses.replace`, such as the one `TieredCompaction` gives its next tier, shares them.
-    _billed_unused: list[RequestUsage] = field(default_factory=list[RequestUsage], repr=False, compare=False)
-    """The usage of each billed model call of a handler whose response isn't used, already counted in the run's usage.
-
-    Core records them on the model request's context, for `SpendLimits` to accrue.
-    """
-    _record_notes: list[tuple[ModelResponse, RequestUsage]] = field(
-        default_factory=list[tuple[ModelResponse, RequestUsage]], repr=False, compare=False
+    # `dataclasses.replace`, such as the one `TieredCompaction` gives its next tier, shares them. A request built without
+    # them, such as by a subclass with its own `__init__`, is read with `getattr`.
+    _billed_unused: list[tuple[RequestUsage, RequestUsage]] = field(
+        default_factory=list[tuple[RequestUsage, RequestUsage]], repr=False, compare=False
     )
-    """Each compaction record a handler returned, with a copy of its usage as returned.
+    """Each billed model call of a handler whose response isn't used, already counted in the run's usage.
 
-    `TieredCompaction` moves one to `_billed_unused` when a later tier raises, so the record is never used.
+    A handler's usage object and the usage to charge for it. Core records the latter on the model request's context, for
+    `SpendLimits` to accrue.
+    """
+    _record_notes: list[tuple[RequestUsage, RequestUsage]] = field(
+        default_factory=list[tuple[RequestUsage, RequestUsage]], repr=False, compare=False
+    )
+    """The usage object of each compaction record a handler returned, with a copy of it as returned.
+
+    `TieredCompaction` moves one to `_billed_unused` when a later tier raises, so the record isn't used.
     """
 
 
@@ -158,3 +162,18 @@ class CompactionResult:
     For example what a later request needs to know about the compaction, like the provider-side state it relies on.
     It's serialized with the run result, so keep it to JSON-compatible values.
     """
+
+
+def _take_back_record(request: CompactionRequest, result: CompactionResult | None) -> None:  # pyright: ignore[reportUnusedFunction]
+    """Note as used again the record `result` returns, if it was noted as unused.
+
+    A capability can keep a result that a later `TieredCompaction` tier discarded and return it after all.
+    """
+    unused: list[tuple[RequestUsage, RequestUsage]] = getattr(request, '_billed_unused', [])
+    for index, (usage, charge) in enumerate(unused):
+        if result is not None and usage is result.usage:
+            # A pending note means this result is another call's, answered with the same cached response.
+            if not any(noted is usage for noted, _ in request._record_notes):  # pyright: ignore[reportPrivateUsage]
+                del unused[index]
+                request._record_notes.append((usage, charge))  # pyright: ignore[reportPrivateUsage]
+            return

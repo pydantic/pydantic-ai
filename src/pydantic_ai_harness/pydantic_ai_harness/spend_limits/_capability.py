@@ -324,8 +324,8 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
         make another attempt, as the `ModelFallback` capability does, is accrued as a failed attempt too.
 
         An `InContextCompaction` record that was billed but isn't used has no response of its own to accrue, so its
-        tokens, cost and request are added to the step's first billed response's first accrual, when its recorded
-        cost is complete, finite and non-negative. `price` isn't called for it.
+        tokens, cost and request are added to the step's first billed response's first accrual, when its token
+        counts are non-negative integers and its recorded cost is complete, finite and non-negative. `price` isn't called for it.
 
         The segments of a continuation chain are observed too, so the merged response they
         produce can be accrued boundary by boundary: see `_accrue_response`.
@@ -384,12 +384,15 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
     async def _chargeable_unused(
         self, ctx: RunContext[AgentDepsT], usages: Sequence[RequestUsage]
     ) -> list[tuple[int, Decimal]]:
-        """The tokens and cost of each of `usages` to accrue: those whose own cost is complete and valid."""
+        """The tokens and cost of each of `usages` to accrue: those with valid token counts and a complete, valid cost."""
         charged = [
             (usage.total_tokens, cost)
             for usage in usages
-            # `isinstance`, as a model can report a cost of another type, which is left uncharged.
-            if isinstance(cost := usage.cost, Decimal)
+            # `isinstance`, as a model can report a token count or cost of another type, which is left uncharged.
+            if isinstance(usage.input_tokens, int)
+            and isinstance(usage.output_tokens, int)
+            and min(usage.input_tokens, usage.output_tokens) >= 0
+            and isinstance(cost := usage.cost, Decimal)
             and cost.is_finite()
             and cost >= 0
             and not usage.unmeasured_requests

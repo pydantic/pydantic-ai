@@ -6,6 +6,7 @@ import asyncio
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field, replace
 from decimal import Decimal, InvalidOperation, localcontext
+from types import SimpleNamespace
 
 import pytest
 
@@ -518,6 +519,157 @@ async def test_a_record_a_tier_uses_is_charged_once() -> None:
 
     # The compaction's own billed response and the answer, both priced by `price`.
     assert await _spent(guard) == (2, 1065, 2 * PRICE)
+
+
+@pytest.mark.parametrize(
+    ('input_tokens', 'output_tokens'),
+    [(900, None), (900, '60'), (900, 60.5), (float('nan'), 60), (-5000, 60), (900, -1)],
+    ids=['none', 'str', 'float', 'nan', 'negative-input', 'negative-output'],
+)
+@pytest.mark.parametrize('discarded', [False, True], ids=['standalone', 'discarded-tier'])
+async def test_a_record_with_malformed_token_counts_stays_uncharged(
+    input_tokens: object, output_tokens: object, discarded: bool
+) -> None:
+    def usage() -> RequestUsage:
+        malformed = RequestUsage(cost=Decimal('0.002'))
+        malformed.input_tokens = input_tokens  # pyright: ignore[reportAttributeAccessIssue]
+        malformed.output_tokens = output_tokens  # pyright: ignore[reportAttributeAccessIssue]
+        return malformed
+
+    guard = _guard(Price())
+    compaction = _discarded(InContextCompaction()) if discarded else InContextCompaction[None]()
+    agent = Agent(
+        _model(SUMMARY if discarded else 'nothing', record_usage=usage),
+        deps_type=type(None),
+        capabilities=[guard, CompactionThreshold(tokens=1), compaction],
+    )
+
+    await agent.run('next', message_history=_history())
+
+    requests = 2 if discarded else 1
+    assert await _spent(guard) == (requests, 105, requests * PRICE)
+
+
+@dataclass
+class Remembers(WrapperCapability[None]):
+    """Keep the wrapped capability's last result."""
+
+    results: list[CompactionResult | None] = field(default_factory=list[CompactionResult | None])
+
+    async def compact_history(self, ctx: RunContext[None], request: CompactionRequest) -> CompactionResult | None:
+        self.results.append(await self.wrapped.compact_history(ctx, request))
+        return self.results[-1]
+
+
+@dataclass
+class Restores(WrapperCapability[None]):
+    """Fall back to the result `remembered` kept, when the wrapped capability raises."""
+
+    remembered: Remembers
+
+    async def compact_history(self, ctx: RunContext[None], request: CompactionRequest) -> CompactionResult | None:
+        try:
+            return await self.wrapped.compact_history(ctx, request)
+        except ModelAPIError:
+            return self.remembered.results[-1]
+
+
+@pytest.mark.parametrize('nested', [False, True], ids=['returned', 'returned-as-a-tier'])
+async def test_a_discarded_record_that_is_returned_after_all_is_charged_once(nested: bool) -> None:
+    remembered = Remembers(wrapped=InContextCompaction())
+    chain: AbstractCapability[None] = Restores(
+        wrapped=TieredCompaction(tiers=[remembered, Raises()], target_tokens=1), remembered=remembered
+    )
+    if nested:
+        chain = TieredCompaction(tiers=[chain], target_tokens=1)
+    guard = _guard(Price())
+
+    await _run_tiers(chain, guard)
+
+    assert await _spent(guard) == (2, 1065, 2 * PRICE)
+
+
+@dataclass
+class Skips(WrapperCapability[None]):
+    async def compact_history(self, ctx: RunContext[None], request: CompactionRequest) -> CompactionResult | None:
+        try:
+            return await self.wrapped.compact_history(ctx, request)
+        except ModelAPIError:
+            return None
+
+
+async def test_a_cached_record_response_used_once_and_discarded_once_is_charged_for_both() -> None:
+    record = ModelResponse(
+        parts=[TextPart(SUMMARY)],
+        usage=RequestUsage(input_tokens=900, output_tokens=60, cost=Decimal('0.002')),
+        model_name='gpt-4o',
+    )
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if _is_record_request(messages):
+            return record
+        return ModelResponse(parts=[TextPart('done')], usage=_answer_usage(), model_name='gpt-4o')
+
+    guard = _guard(Price())
+    inner = TieredCompaction[None](tiers=[InContextCompaction(id='second'), Raises()], target_tokens=1)
+    agent = Agent(
+        FunctionModel(respond, model_name='gpt-4o'),
+        deps_type=type(None),
+        capabilities=[
+            guard,
+            TieredCompaction(tiers=[InContextCompaction(), Skips(wrapped=inner)], target_tokens=1),
+        ],
+    )
+
+    await agent.run('next', message_history=_history(), compact={'reason': 'manual'})
+
+    assert await _spent(guard) == (3, 2025, 2 * PRICE + Decimal('0.002'))
+
+
+class OwnInitRequest(CompactionRequest):
+    """A subclass whose `__init__` sets only the public fields."""
+
+    def __init__(self, request: CompactionRequest) -> None:
+        self.reason = request.reason
+        self.messages = request.messages
+        self.conversation_request = request.conversation_request
+        self.focus = request.focus
+        self.capabilities = request.capabilities
+        self.fallback = request.fallback
+
+
+def _duck_request(request: CompactionRequest) -> CompactionRequest:
+    public = {name: value for name, value in vars(request).items() if not name.startswith('_')}
+    return SimpleNamespace(**public)  # pyright: ignore[reportReturnType]
+
+
+@dataclass
+class Substitutes(WrapperCapability[None]):
+    substitute: Callable[[CompactionRequest], CompactionRequest]
+
+    async def compact_history(self, ctx: RunContext[None], request: CompactionRequest) -> CompactionResult | None:
+        return await self.wrapped.compact_history(ctx, self.substitute(request))
+
+
+@pytest.mark.parametrize('substitute', [OwnInitRequest, _duck_request], ids=['own-init', 'duck'])
+@pytest.mark.parametrize(
+    ('record', 'expected'),
+    [('nothing', (1, 105, PRICE)), (SUMMARY, (2, 1065, 2 * PRICE))],
+    ids=['unused', 'used'],
+)
+async def test_a_request_without_the_private_lists(
+    substitute: Callable[[CompactionRequest], CompactionRequest], record: str, expected: tuple[int, int, Decimal]
+) -> None:
+    guard = _guard(Price())
+    agent = Agent(
+        _model(record, cost=Decimal('0.002')),
+        deps_type=type(None),
+        capabilities=[guard, Substitutes(wrapped=InContextCompaction(), substitute=substitute)],
+    )
+
+    await _run(agent)
+
+    assert await _spent(guard) == expected
 
 
 def test_an_execution_recorded_before_the_patch_leaves_the_record_uncharged(

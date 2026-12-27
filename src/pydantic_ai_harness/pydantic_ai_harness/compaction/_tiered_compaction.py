@@ -8,6 +8,7 @@ from contextvars import ContextVar
 from dataclasses import KW_ONLY, dataclass, field, replace
 
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult
+from pydantic_ai.capabilities.compaction import _take_back_record  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.usage import RequestUsage
 from pydantic_ai_harness.compaction._context_window import DEFAULT_CONTEXT_WINDOW, target_window
@@ -236,11 +237,13 @@ async def _run_tier(
     """
     with spent_earlier(spent):
         try:
-            return await tier.compact_history(ctx, request)
+            result = await tier.compact_history(ctx, request)
         except Exception:
             ctx.usage.incr(sum_usage(spent))
             _discard_records(request, spent)
             raise
+    _take_back_record(request, result)
+    return result
 
 
 def _discard_records(request: CompactionRequest, spent: Sequence[RequestUsage]) -> None:
@@ -249,9 +252,11 @@ def _discard_records(request: CompactionRequest, spent: Sequence[RequestUsage]) 
     A record is one only while a tier's result carries its own usage, unchanged: usage summed with another call's
     could hold a cost for only part of it.
     """
-    notes = request._record_notes  # pyright: ignore[reportPrivateUsage]
-    for note in list(notes):
-        response, returned = note
-        if any(usage is response.usage for usage in spent) and response.usage == returned:
-            request._billed_unused.append(returned)  # pyright: ignore[reportPrivateUsage]
-            notes.remove(note)
+    notes: list[tuple[RequestUsage, RequestUsage]] = getattr(request, '_record_notes', [])
+    for usage in spent:
+        # One note for each result: a cached response can answer two record requests, only one of them discarded.
+        for index, (noted, returned) in enumerate(notes):
+            if usage is noted and usage == returned:
+                request._billed_unused.append((noted, returned))  # pyright: ignore[reportPrivateUsage]
+                del notes[index]
+                break

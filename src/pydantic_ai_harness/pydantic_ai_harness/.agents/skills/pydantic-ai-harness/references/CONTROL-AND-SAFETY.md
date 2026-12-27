@@ -659,7 +659,7 @@ Gotchas:
 - `SpendLimits` counts every billed response, including one a nested hook rejects, whatever the
   capability order; cached and `SkipModelRequest` responses aren't charged.
 - An `InContextCompaction` record that is billed but not used is charged with the step's first billed
-  response, only when its recorded cost is complete; summaries and judge calls that go unused aren't.
+  response, only when its token counts and recorded cost are valid; summaries and judge calls that go unused aren't.
 - A local `SubAgents` or `DynamicWorkflow` delegate is charged to the delegating run: it gets each of that
   run's `SpendLimits`, keyed by the delegating run and conversation, alongside any `SpendLimits` of its own.
   Not for `id=None`, remote or durable delegates, or delegates started inside a durable workflow.
