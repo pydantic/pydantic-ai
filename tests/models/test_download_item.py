@@ -76,6 +76,10 @@ with try_import() as adapters_available:
     from pydantic_ai.realtime._utils import _seed_image_url  # pyright: ignore[reportPrivateUsage]
 
 
+with try_import() as realtime_available:
+    from pydantic_ai.realtime import _openai_protocol, google as google_realtime
+
+
 @pytest.mark.parametrize(
     ('url', 'protocol'),
     (
@@ -987,3 +991,41 @@ async def test_anthropic_image_url_non_image_sent_as_image(
         await Agent(m).run([ImageUrl(url='https://93.184.215.14/photo.jpg', force_download=True)])
 
     assert get_mock_chat_completion_kwargs(mock_client) == []
+
+
+async def _openai_realtime_message(item: ImageUrl) -> object:
+    return await _openai_protocol.user_message_item([item], provider_name='openai', supports_images=True)
+
+
+async def _google_realtime_parts(item: ImageUrl) -> object:
+    with _open_request_download_budget():
+        return await google_realtime._seed_request_parts(  # pyright: ignore[reportPrivateUsage]
+            [UserPromptPart([item])],
+            provider_name='google',
+            supports_images=True,
+            function_parts=True,
+            supports_audio=True,
+        )
+
+
+@pytest.mark.skipif(not realtime_available(), reason='realtime dependencies not installed')
+@pytest.mark.parametrize(
+    'seed',
+    (
+        pytest.param(_openai_realtime_message, id='openai-protocol'),
+        pytest.param(_google_realtime_parts, id='google'),
+    ),
+)
+async def test_realtime_seeded_image_keeps_its_label_for_a_type_outside_the_list(
+    seed: Callable[[ImageUrl], Awaitable[object]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A GIF served as PNG is seeded as PNG.
+
+    Mocked, since no recording can pair these bytes with a PNG header.
+    """
+    _serve(monkeypatch, _GIF, 'image/png')
+
+    sent = str(await seed(ImageUrl(url='https://93.184.215.14/a.png')))
+
+    assert 'image/png' in sent
+    assert 'image/gif' not in sent
