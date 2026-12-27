@@ -317,3 +317,18 @@ def test_an_inherited_from_spec_is_what_arguments_are_checked_against() -> None:
 def test_unresolved_hints_pass_arguments_on_as_given() -> None:
     """When the hints don't resolve, the schema lists the capability by name only, so nothing is validated."""
     assert _load(_Unresolved, {'value': 'false'}).received == 'false'
+
+
+def test_a_from_spec_with_an_unreadable_signature_is_refused() -> None:
+    """Only hints that don't resolve pass arguments on as given: a broken `__signature__` still raises."""
+
+    @dataclass
+    class _BadSignature(AbstractCapability[Any]):
+        @classmethod
+        def from_spec(cls, flag: bool) -> AbstractCapability[Any]:
+            return cls()
+
+    _BadSignature.from_spec.__func__.__signature__ = 'not a signature'
+
+    with pytest.raises(ValueError, match='unexpected object'):
+        Agent.from_spec({'capabilities': [{'_BadSignature': True}]}, custom_capability_types=[_BadSignature])

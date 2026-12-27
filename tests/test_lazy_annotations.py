@@ -7,7 +7,7 @@ No cassettes: the parameters are counted in process, so a recorded provider exch
 """
 
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from importlib.util import find_spec
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -144,6 +144,25 @@ def test_capability_from_spec():
     Agent.from_spec({'capabilities': [{'FromSpec': '1.5'}]}, model=TestModel(), custom_capability_types=[FromSpec])
 
     assert values == ['1.5']
+
+
+@pytest.mark.skipif(find_spec('pydantic_evals') is None, reason='pydantic-evals not installed')
+def test_evaluator_as_spec():
+    from pydantic_evals.evaluators import Evaluator, EvaluatorContext
+
+    @dataclass
+    class Limit(Evaluator):
+        limit: Decimal = field(init=False)
+
+        def __init__(self, limit: Decimal):
+            self.limit = limit
+
+        def evaluate(self, ctx: EvaluatorContext) -> bool:
+            raise NotImplementedError
+
+    spec = Limit(1).as_spec()  # pyright: ignore[reportArgumentType]
+
+    assert spec.arguments == (1,)
 
 
 @pytest.mark.skipif(find_spec('temporalio') is None, reason='temporal not installed')
