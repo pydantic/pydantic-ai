@@ -1,6 +1,6 @@
 import re
 from copy import deepcopy
-from typing import Literal
+from typing import Any, Literal
 
 import pytest
 from pytest_mock import MockerFixture
@@ -350,6 +350,20 @@ def test_openrouter_model_profile_requires_provider_prefix() -> None:
     provider = OpenRouterProvider(api_key='api-key')
     with pytest.raises(UserError, match=re.escape("e.g. 'openai/gpt-4o', not 'gpt-4o'")):
         provider.model_profile('gpt-4o')
+
+
+@pytest.mark.parametrize(
+    ('schema', 'expected'),
+    [
+        ({'const': None}, {'type': 'null'}),
+        ({'const': None, 'type': 'null'}, {'type': 'null'}),
+        ({'const': None, 'type': ['string', 'null']}, {'type': 'null'}),
+        ({'const': None, 'type': 'string'}, {'type': 'string'}),
+        ({'anyOf': [{'type': 'string'}, {'const': None}]}, {'type': 'string', 'nullable': True}),
+    ],
+)
+def test_openrouter_google_const_null(schema: dict[str, Any], expected: dict[str, Any]):
+    assert _OpenRouterGoogleJsonSchemaTransformer(schema).walk() == expected
 
 
 def test_openrouter_google_json_schema_transformer():

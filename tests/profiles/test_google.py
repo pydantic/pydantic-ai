@@ -82,6 +82,62 @@ def test_const_preserves_existing_type():
     assert transformed == snapshot({'enum': ['hello'], 'type': 'string'})
 
 
+@pytest.mark.parametrize(
+    ('schema', 'expected'),
+    [
+        ({'const': None}, {'type': 'null'}),
+        ({'const': None, 'type': 'null'}, {'type': 'null'}),
+        ({'const': None, 'type': ['string', 'null']}, {'type': 'null'}),
+        # Contradictory: no value satisfies it, and the declared type is left alone.
+        ({'const': None, 'type': 'string'}, {'type': 'string'}),
+    ],
+)
+def test_const_null(schema: JsonSchema, expected: JsonSchema):
+    assert GoogleJsonSchemaTransformer(schema).walk() == expected
+
+
+def test_const_null_makes_an_openapi_union_nullable():
+    schema: JsonSchema = {'anyOf': [{'type': 'string'}, {'const': None}]}
+    assert GoogleOpenAPISchemaTransformer(schema).walk() == {'type': 'string', 'nullable': True}
+
+
+_POSITIONS: list[JsonSchema] = [{'type': 'integer'}, {'type': 'string'}]
+_EITHER: JsonSchema = {'anyOf': _POSITIONS}
+
+
+@pytest.mark.parametrize(
+    ('schema', 'expected'),
+    [
+        ({'prefixItems': _POSITIONS, 'items': False}, {'items': _EITHER, 'minItems': 2, 'maxItems': 2}),
+        ({'prefixItems': _POSITIONS[:1], 'items': False}, {'items': _POSITIONS[0], 'minItems': 1, 'maxItems': 1}),
+        ({'prefixItems': [], 'items': False}, {'items': {}, 'minItems': 0, 'maxItems': 0}),
+        ({'items': False}, {'items': {}, 'minItems': 0, 'maxItems': 0}),
+        ({'items': False, 'maxItems': 3}, {'items': {}, 'minItems': 0, 'maxItems': 0}),
+        (
+            {'prefixItems': _POSITIONS, 'items': False, 'maxItems': 5},
+            {'items': _EITHER, 'minItems': 2, 'maxItems': 2},
+        ),
+        (
+            {'prefixItems': _POSITIONS, 'items': False, 'minItems': 1, 'maxItems': 1},
+            {'items': _EITHER, 'minItems': 1, 'maxItems': 1},
+        ),
+        (
+            {'prefixItems': _POSITIONS, 'items': False, 'maxItems': None},
+            {'items': _EITHER, 'minItems': 2, 'maxItems': 2},
+        ),
+        # Open tuples stay as they were.
+        ({'prefixItems': _POSITIONS}, {'items': _EITHER, 'minItems': 2, 'maxItems': 2}),
+        (
+            {'prefixItems': _POSITIONS, 'items': {'type': 'boolean'}, 'maxItems': 5},
+            {'items': {'anyOf': [{'type': 'boolean'}, *_POSITIONS]}, 'minItems': 2, 'maxItems': 5},
+        ),
+        ({'prefixItems': []}, {'minItems': 0, 'maxItems': 0}),
+    ],
+)
+def test_openapi_tuple_length(schema: JsonSchema, expected: JsonSchema):
+    assert GoogleOpenAPISchemaTransformer({'type': 'array', **schema}).walk() == {'type': 'array', **expected}
+
+
 def test_const_array_does_not_infer_type():
     """When const is an array, type cannot be inferred and should not be added."""
     schema = {'const': [1, 2, 3]}

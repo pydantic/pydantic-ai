@@ -7,7 +7,7 @@ from typing import Literal, overload
 from pydantic import SecretStr
 
 from pydantic_ai import ModelProfile
-from pydantic_ai._json_schema import JsonSchema, JsonSchemaTransformer
+from pydantic_ai._json_schema import JsonSchema, JsonSchemaTransformer, replace_null_const
 from pydantic_ai._utils import secret_value
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.native_tools import SUPPORTED_NATIVE_TOOLS
@@ -111,6 +111,7 @@ class _OpenRouterGoogleJsonSchemaTransformer(JsonSchemaTransformer):
         schema.pop('exclusiveMaximum', None)
         schema.pop('exclusiveMinimum', None)
 
+        replace_null_const(schema)
         if (const := schema.pop('const', None)) is not None:
             schema['enum'] = [const]
 

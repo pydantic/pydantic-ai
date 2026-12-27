@@ -5,7 +5,7 @@ from itertools import chain
 from typing import TYPE_CHECKING, Any, Literal, TypeAlias, cast
 
 from .._file_input import KNOWN_DOCUMENT_MEDIA_TYPES, KNOWN_IMAGE_MEDIA_TYPES
-from .._json_schema import JsonSchema, JsonSchemaTransformer
+from .._json_schema import JsonSchema, JsonSchemaTransformer, replace_null_const
 from ..exceptions import UserError
 from ..native_tools import WebSearchTool
 from . import ModelProfile, merge_profile
@@ -851,6 +851,7 @@ class GoogleJsonSchemaTransformer(JsonSchemaTransformer):
     def transform(self, schema: JsonSchema) -> JsonSchema:
         # Remove properties not supported by Gemini
         schema.pop('$schema', None)
+        replace_null_const(schema)
         if (const := schema.pop('const', None)) is not None:
             # Gemini doesn't support const, but it does support enum with a single value
             schema['enum'] = [const]
@@ -946,7 +947,7 @@ class GoogleOpenAPISchemaTransformer(GoogleJsonSchemaTransformer):
             # schema, which the OpenAPI subset cannot express at all.
             raise UserError(f'Recursive `$ref`s in JSON Schema are not supported by Gemini: {schema["$ref"]}')
 
-        if 'prefixItems' in schema:
+        if 'prefixItems' in schema or schema.get('items') is False:
             # A tuple. The subset has no positional item types, so the element type widens to the union
             # of the positions, and the length is pinned instead.
             _widen_tuple(schema)
@@ -973,19 +974,29 @@ def _fit_enum_to_strings(schema: JsonSchema, enum: list[object]) -> None:
 
 
 def _widen_tuple(schema: JsonSchema) -> None:
-    """Replace a tuple's `prefixItems` with the union of its positions as `items`, and pin its length."""
-    prefix_items = schema.pop('prefixItems')
+    """Replace a tuple's `prefixItems` with the union of its positions as `items`, and pin its length.
+
+    `items: false` closes the tuple: it allows nothing past the positions, and there may be none.
+    """
+    prefix_items = schema.pop('prefixItems', [])
     items = schema.get('items')
-    unique_items = [items] if items is not None else []
+    closed = items is False
+    unique_items = [] if items is None or closed else [items]
     for item in prefix_items:
         if item not in unique_items:
             unique_items.append(item)
     if len(unique_items) > 1:
         schema['items'] = {'anyOf': unique_items}
-    elif len(unique_items) == 1:  # pragma: no branch
+    elif unique_items:
         schema['items'] = unique_items[0]
+    elif closed:
+        # Gemini rejects an array `Schema` that has a `maxItems` of 0 and no `items`.
+        schema['items'] = {}
     schema.setdefault('minItems', len(prefix_items))
-    if items is None:  # pragma: no branch
+    if closed:
+        max_items = schema.get('maxItems')
+        schema['maxItems'] = len(prefix_items) if max_items is None else min(int(max_items), len(prefix_items))
+    elif items is None:
         schema.setdefault('maxItems', len(prefix_items))
 
 

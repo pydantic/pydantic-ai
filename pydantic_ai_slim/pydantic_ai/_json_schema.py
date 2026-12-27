@@ -793,6 +793,17 @@ class InlineDefsJsonSchemaTransformer(JsonSchemaTransformer):
         return schema
 
 
+def replace_null_const(schema: JsonSchema) -> None:
+    """Replace `const: null` with `type: 'null'`, for a provider that has no `const`.
+
+    A `type` that rules null out is left alone: no value satisfies such a schema.
+    """
+    if 'const' in schema and schema['const'] is None:
+        del schema['const']
+        if 'null' in schema.get('type', 'null'):
+            schema['type'] = 'null'
+
+
 DEFINITION_KEYS = ('$defs', 'definitions')
 """The keys a schema keeps its definitions under: `$defs`, and draft-07 `definitions`."""
 
