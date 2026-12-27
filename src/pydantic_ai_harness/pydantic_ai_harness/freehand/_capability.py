@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -88,8 +89,8 @@ class Freehand(CombinedCapability[AgentDepsT]):
         strict: bool | None = False,
     ) -> None:
         validated_path = validate_transcript_path(transcript_path)
-        if default_timeout <= 0:
-            raise UserError(f'`Freehand.default_timeout` must be positive, got {default_timeout}.')
+        if not math.isfinite(default_timeout) or default_timeout <= 0:
+            raise UserError(f'`Freehand.default_timeout` must be a positive finite number, got {default_timeout}.')
         if max_output_chars <= 0:
             raise UserError(f'`Freehand.max_output_chars` must be positive, got {max_output_chars}.')
         if context_window is not None and context_window <= 0:

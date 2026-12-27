@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
 import stat
@@ -198,6 +199,17 @@ class TestFreehandConstruction:
             Freehand(max_output_chars=0)
         with pytest.raises(UserError, match='context_window'):
             Freehand(context_window=0)
+
+    @pytest.mark.parametrize('value', [math.nan, math.inf, -math.inf])
+    def test_default_timeout_rejects_non_finite(self, value: float) -> None:
+        with pytest.raises(UserError, match='must be a positive finite number'):
+            Freehand(default_timeout=value)
+        assert isinstance(Freehand(default_timeout=15.0), Freehand)
+
+    @pytest.mark.parametrize('value', [math.nan, math.inf])
+    def test_non_finite_default_timeout_raises_user_error_at_agent_construction(self, value: float) -> None:
+        with pytest.raises(UserError, match='must be a positive finite number'):
+            Agent(TestModel(call_tools=[]), capabilities=[Freehand(default_timeout=value)])
 
     def test_from_spec_and_subclass_from_spec(self, tmp_path: Path) -> None:
         instance = Freehand.from_spec(
