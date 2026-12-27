@@ -127,12 +127,13 @@ _EITHER: JsonSchema = {'anyOf': _POSITIONS}
         ),
         ({'prefixItems': _POSITIONS, 'items': False, 'maxItems': 1}, {'items': _EITHER, 'minItems': 1, 'maxItems': 1}),
         ({'prefixItems': _POSITIONS, 'items': False, 'maxItems': 0}, {'items': _EITHER, 'minItems': 0, 'maxItems': 0}),
-        # Open tuples stay as they were.
+        # Open tuples: explicit bounds are kept, and defaults pin the length to the positions.
         ({'prefixItems': _POSITIONS}, {'items': _EITHER, 'minItems': 2, 'maxItems': 2}),
         (
             {'prefixItems': _POSITIONS, 'items': {'type': 'boolean'}, 'maxItems': 5},
             {'items': {'anyOf': [{'type': 'boolean'}, *_POSITIONS]}, 'minItems': 2, 'maxItems': 5},
         ),
+        # With no positions that pin allows only an empty array, and has none of the `items` Gemini asks for.
         ({'prefixItems': []}, {'minItems': 0, 'maxItems': 0}),
     ],
 )

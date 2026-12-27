@@ -851,6 +851,7 @@ class GoogleJsonSchemaTransformer(JsonSchemaTransformer):
     def transform(self, schema: JsonSchema) -> JsonSchema:
         # Remove properties not supported by Gemini
         schema.pop('$schema', None)
+        # Gemini has a `null` type: https://ai.google.dev/api/caching#Type
         replace_null_const(schema)
         if (const := schema.pop('const', None)) is not None:
             # Gemini doesn't support const, but it does support enum with a single value
@@ -990,7 +991,8 @@ def _widen_tuple(schema: JsonSchema) -> None:
     elif unique_items:
         schema['items'] = unique_items[0]
     elif closed:
-        # Gemini rejects an array `Schema` that has a `maxItems` of 0 and no `items`.
+        # Gemini answers 400 `items: missing field` to an array `Schema` with a `maxItems` of 0 and no `items`
+        # (verified live 2026-12-27).
         schema['items'] = {}
     length = len(prefix_items)
     if closed:

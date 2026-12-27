@@ -496,7 +496,7 @@ def test_schema_handles_boolean_property_schemas() -> None:
 
 def test_schema_keeps_a_null_const_and_a_closed_tuple() -> None:
     # Not a recording: this pins the declaration, which `Schema` validates before a session opens.
-    # An `items: false` with no positions used to fail that validation.
+    # `Schema.items` takes a schema, so `items: false` with no positions becomes an empty one.
     schema = rt_google._schema_from_json_schema(  # pyright: ignore[reportPrivateUsage]
         {
             'type': 'object',

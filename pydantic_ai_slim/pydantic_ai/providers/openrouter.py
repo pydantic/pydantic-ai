@@ -111,6 +111,7 @@ class _OpenRouterGoogleJsonSchemaTransformer(JsonSchemaTransformer):
         schema.pop('exclusiveMaximum', None)
         schema.pop('exclusiveMinimum', None)
 
+        # OpenRouter's Google route takes `type: 'null'` (verified live 2026-12-27).
         replace_null_const(schema)
         if (const := schema.pop('const', None)) is not None:
             schema['enum'] = [const]
