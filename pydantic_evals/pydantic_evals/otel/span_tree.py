@@ -12,7 +12,9 @@ from typing import TYPE_CHECKING, Any, Literal, TypeAlias
 from pydantic import TypeAdapter
 from typing_extensions import TypeAliasType, TypedDict
 
-from .._utils import decode_duration
+from pydantic_ai._utils import is_list, is_str_dict
+
+from .._utils import decode_duration, pairs_bool_with_number
 
 if TYPE_CHECKING:  # pragma: no cover
     # Since opentelemetry isn't a required dependency, don't actually import these at runtime
@@ -56,9 +58,9 @@ class SpanQuery(TypedDict, total=False):
 
     ## Attribute conditions
     has_attributes: dict[str, Any]
-    """Attribute values are compared with equality; a dict or list value also matches an attribute stored as its
-    JSON serialization, as used by instrumentation libraries like Logfire. A list value also matches an attribute
-    stored as a tuple."""
+    """Attribute values are compared with equality, except that a boolean never matches a number, at any depth in
+    dicts, lists and tuples. A dict or list value also matches an attribute stored as its JSON serialization, as used
+    by instrumentation libraries like Logfire. A list value also matches an attribute stored as a tuple."""
     has_attribute_keys: list[str]
 
     ## Status conditions
@@ -270,18 +272,17 @@ class SpanNode:
     def _attribute_matches(self, key: str, expected: Any) -> bool:
         """Check if a span attribute matches an expected value, handling JSON-serialized dicts and lists."""
         stored = self.attributes.get(key)
-        if stored == expected:
-            return True
         # Instrumentation libraries like Logfire may store structured values as JSON strings.
-        if isinstance(expected, dict | list) and isinstance(stored, str):
+        if (is_str_dict(expected) or is_list(expected)) and isinstance(stored, str):
             try:
-                return json.loads(stored) == expected
+                decoded = json.loads(stored)
+                return decoded == expected and not pairs_bool_with_number(decoded, expected)
             except (ValueError, RecursionError):  # also integers past the digit limit, and deeply nested JSON
                 return False
         # The OTel SDK stores sequence attribute values as tuples
-        if isinstance(expected, list) and isinstance(stored, tuple):
-            return list(stored) == expected
-        return False
+        if is_list(expected) and isinstance(stored, tuple):
+            stored = list(stored)
+        return stored == expected and not pairs_bool_with_number(stored, expected)
 
     def _matches_query(self, query: SpanQuery) -> bool:
         """Check if the span matches the query conditions."""

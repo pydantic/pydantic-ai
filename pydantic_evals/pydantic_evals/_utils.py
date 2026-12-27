@@ -7,13 +7,16 @@ from collections.abc import Awaitable, Callable, Generator, Sequence
 from contextlib import contextmanager, suppress
 from datetime import timedelta
 from functools import partial
+from numbers import Number
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any, TypeGuard, TypeVar
 
 import anyio
 import logfire_api
 from pydantic import TypeAdapter
 from typing_extensions import ParamSpec, TypeIs
+
+from pydantic_ai._utils import is_str_dict
 
 # Optional, not a dependency: it used to arrive only transitively, and AnyIO dropped it in 4.12.
 try:
@@ -247,3 +250,24 @@ def check_min_assertion_pass_rate(min_assertion_pass_rate: float | None) -> None
     """Raise a `ValueError` unless the minimum assertion pass rate is `None` or between 0 and 1."""
     if min_assertion_pass_rate is not None and not 0 <= min_assertion_pass_rate <= 1:
         raise ValueError('`min_assertion_pass_rate` must be between 0 and 1.')
+
+
+def is_list_or_tuple(obj: object) -> TypeGuard[list[object] | tuple[object, ...]]:
+    """Check if `obj` is a list or a tuple, narrowing its items to `object`."""
+    return isinstance(obj, list | tuple)
+
+
+def pairs_bool_with_number(actual: object, expected: object) -> bool:
+    """Whether two values that compare equal pair a boolean with a number anywhere, as `True == 1` does."""
+    # An explicit stack, so that walking deeply nested JSON can't raise `RecursionError`.
+    pairs = [(actual, expected)]
+    while pairs:
+        left, right = pairs.pop()
+        if isinstance(left, bool) != isinstance(right, bool):
+            if isinstance(left, Number) and isinstance(right, Number):
+                return True
+        elif is_str_dict(left) and is_str_dict(right):
+            pairs.extend((value, right[key]) for key, value in left.items())
+        elif is_list_or_tuple(left) and is_list_or_tuple(right):
+            pairs.extend(zip(left, right))
+    return False

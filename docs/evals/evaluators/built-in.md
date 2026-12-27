@@ -47,7 +47,7 @@ dataset = Dataset(
 - Because of that skip, a case whose expected output *is* `None` records no assertion at
   all, so it passes whatever the task returns. To assert that the output is `None`, use
   [`Equals(value=None)`](#equals), which takes the value explicitly.
-- Uses Python's `==` operator, so works with any comparable types
+- Uses Python's `==` operator, so works with any comparable types, and `True` still matches `1` (unlike [`has_attributes`](span-based.md#attribute-conditions) span queries)
 - For structured data, considers nested equality
 
 ---
@@ -67,7 +67,7 @@ Equals(value='expected_result')
 - `value` (Any): The value to compare against
 - `evaluation_name` (str | None): Custom name for this evaluation in reports
 
-**Returns:** `bool` - `True` if `ctx.output == value`
+**Returns:** `bool` - `True` if `ctx.output == value`. This is Python's `==`, so `True` still matches `1`.
 
 **Example:**
 
@@ -117,6 +117,8 @@ Contains(
 **Returns:** [`EvaluationReason`][pydantic_evals.evaluators.EvaluationReason] - Pass/fail with explanation
 
 **Behavior:**
+
+Values are compared with Python's `==`, so `True` still matches `1`.
 
 For **strings**: checks substring containment
 
