@@ -5238,8 +5238,9 @@ async def download_item(
     # A media type the caller passed explicitly is the only way to correct a wrong server type, so it wins.
     media_type = item._media_type or None  # pyright: ignore[reportPrivateUsage]
     # A serialized history loads the inferred type back as an explicit one, so one that matches the URL's extension
-    # may not be the caller's and doesn't override the server. This compares against the extension table, which
-    # keeps `video/3gpp` on a `.3gp` URL as the caller's, and `audio/3gpp` from a serialized history as inferred.
+    # may not be the caller's and doesn't override the server. The comparison is with the extension table, not the
+    # inferred type, so `video/3gpp` passed for a `.3gp` URL still wins. The cost: a `.3gp` `VideoUrl` that saved its
+    # inferred `video/3gpp` wins over the server too, while a saved `audio/3gpp` doesn't.
     if media_type == guess_media_type(item.url):
         media_type = None
     if media_type is None:
