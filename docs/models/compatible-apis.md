@@ -541,6 +541,10 @@ agent = Agent(model)
 
 GMI Cloud names models `<vendor>/<model>`, so each model gets the profile of its family, as [Other endpoints](#other-endpoints) explains. `GET https://api.gmi-serving.com/v1/models` lists the current model IDs and needs your API key; GMI Cloud also publishes a [list of its language models](https://docs.gmicloud.ai/model-quickstarts/text/overview).
 
+### GreenPT {#greenpt}
+
+For [GreenPT Chat Completions](https://docs.greenpt.ai/get-started), pass `'greenpt'` to [`OpenAICompatibleProvider`][pydantic_ai.providers.openai_compatible.OpenAICompatibleProvider], set `base_url='https://api.greenpt.ai/v1'` and pass the value of `GREENPT_API_KEY` as `api_key`. Use the model ID from that endpoint, such as `'glm-5.3'`, with [`OpenAIChatModel`][pydantic_ai.models.openai.OpenAIChatModel]. The default endpoint runs in the EU. For US inference, use `https://api.us.greenpt.ai/v1` and check [model availability by region](https://docs.greenpt.ai/regions).
+
 ### Helmcode {#helmcode}
 
 [Helmcode](https://helmcode.com/) serves open-weight models through an [OpenAI-compatible Chat Completions API](https://helmcode.com/docs/models) at `https://api.helmcode.com/v1`. Pass your Helmcode API key (`HELMCODE_API_KEY` in their documentation) as `api_key`:
