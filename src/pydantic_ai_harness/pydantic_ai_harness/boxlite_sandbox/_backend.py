@@ -30,7 +30,7 @@ before changing acquisition, command, or error handling:
   created appears after a deletion of it found nothing, and a command being started runs. A cancelled
   `start()` stops the boot, leaving the box created but not running. From 0.14.0 on, `remove` refuses with
   `InvalidStateError` while another operation on the box is in progress, which a cancelled `start()` still is for a
-  moment (verified against 0.14.0 and 0.15.0 on Linux).
+  moment (seen on 0.14.0 and 0.15.0 on Linux; 0.14.1 has the same check in its source).
 - Removing a box mid-command ends the command with `-15` rather than an error, and later calls on its
   handle raise `UpstreamUnavailableError`. `Box.stop()` invalidates every handle to the box: later calls
   on one raise `StoppedError`, and a new handle from `get` boots it again.
@@ -164,6 +164,9 @@ than leave them running with no owner. Past this, the backend gives up and logs 
 
 _REMOVE_RETRY_TIMEOUT = 5.0
 """Seconds a deletion is retried while BoxLite refuses it because another operation on the box is in progress."""
+
+_REMOVE_RETRY_INTERVAL = 0.05
+"""Seconds between those retries."""
 
 # The local backend's cap and E2B's preview: the output is held in memory until the command ends.
 _MAX_OUTPUT_BYTES = 10 * 1024 * 1024
@@ -333,6 +336,8 @@ async def delete(name: str) -> None:
 
 
 async def _remove(boxes: _Runtime, name: str) -> None:
+    # Passed to `_finish` as one call, so a cancelled caller, which is the usual reason for a refusal, doesn't end the
+    # retries.
     async def remove() -> None:
         deadline = anyio.current_time() + _REMOVE_RETRY_TIMEOUT
         while True:
@@ -342,7 +347,7 @@ async def _remove(boxes: _Runtime, name: str) -> None:
                 # Another operation on the box is in progress, such as a cancelled boot winding down.
                 if anyio.current_time() >= deadline:
                     raise
-            await anyio.sleep(0.05)
+            await anyio.sleep(_REMOVE_RETRY_INTERVAL)
 
     with suppress(boxlite.NotFoundError):
         await _finish(remove(), f'deleting box {name!r}')

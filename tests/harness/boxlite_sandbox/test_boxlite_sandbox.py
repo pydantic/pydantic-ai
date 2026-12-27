@@ -316,8 +316,9 @@ async def test_a_creation_cancelled_mid_boot_deletes_the_box(fake_boxlite: FakeB
 
 
 async def test_a_creation_cancelled_mid_boot_retries_a_refused_deletion(
-    fake_boxlite: FakeBoxLite, working_dir: str
+    fake_boxlite: FakeBoxLite, working_dir: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr('pydantic_ai_harness.boxlite_sandbox._backend._REMOVE_RETRY_INTERVAL', 0)
     # From 0.14.0 on, BoxLite refuses to delete a box while its cancelled boot is still winding down.
     fake_boxlite.start_gate = asyncio.Event()
     fake_boxlite.remove_refusals = 2
