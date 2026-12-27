@@ -368,6 +368,7 @@ class RaisedGuardError:
 
 def _encoded_fields(record: RecordedVerdict | GuardrailResult | RaisedGuardError) -> dict[str, object]:
     """A record's fields as its JSON schema has them: without an unset `replacement` or the `live` exception."""
+    # Mirrors the `exclude_if` on `GuardrailResult.replacement` and the `exclude` on `RaisedGuardError.live`.
     encoded: dict[str, object] = {}
     for spec in fields(record):
         value: object = getattr(record, spec.name)
@@ -392,6 +393,7 @@ class RecordedVerdict:
     )
     """What `pydantic_core.to_json` uses when it is given no type, as by Temporal's payload converter.
 
+    Given no type, `pydantic-core` looks this attribute up on the value it serializes.
     Without it, `to_json` reaches the unset `replacement` and the `live` exception, and fails on them.
     Serializing through the declared type, as the other engines do, doesn't use it.
     """

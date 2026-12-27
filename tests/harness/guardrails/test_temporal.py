@@ -1,4 +1,4 @@
-"""Guardrails under `TemporalDurability`: every outcome of a guard crosses the activity boundary.
+"""Guardrails under `TemporalDurability`: a guard's verdict, or what it raises, crosses the activity boundary.
 
 These tests start Temporal's time-skipping test server via `WorkflowEnvironment.start_time_skipping()`.
 The worker uses `UnsandboxedWorkflowRunner`, so this module doesn't need `skip_temporal_sandbox_on_314`.
@@ -70,7 +70,7 @@ def _verdict(call: ToolCallInfo, stage: str) -> GuardrailResult:
         case 'raise':
             raise ToolBlocked(call.name, 'not today')
         case 'ask':
-            raise ApprovalRequired
+            raise ApprovalRequired(metadata={'reason': 'refund'})
         case _:
             return GuardrailResult.allow()
 
@@ -173,7 +173,10 @@ class ToolGuardrailWorkflow:
             return f'{blocked.tool_name} raised: {blocked.reason}'
         except UserError:
             return 'verdict refused'
-        return output if isinstance(output, str) else f'approval needed: {output.approvals[0].tool_name}'
+        if isinstance(output, str):
+            return output
+        metadata = ''.join(f' ({value["reason"]})' for value in output.metadata.values())
+        return f'approval needed: {output.approvals[0].tool_name}{metadata}'
 
 
 @workflow.defn
@@ -223,7 +226,7 @@ async def worker(temporal_env: WorkflowEnvironment) -> AsyncIterator[None]:
         ('args:approve', 'approval needed: lookup'),
         ('args:replace', 'value of replaced'),
         ('args:raise', 'lookup raised: not today'),
-        ('args:ask', 'approval needed: lookup'),
+        ('args:ask', 'approval needed: lookup (refund)'),
         ('result:allow', 'value of result:allow'),
         ('result:block', 'blocked by the guard'),
         ('result:retry', '{"error":"try another key"}'),
