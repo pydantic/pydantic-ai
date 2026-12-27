@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import sys
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from functools import partial, update_wrapper
 from importlib import import_module
@@ -728,7 +728,7 @@ class CreateFinish:
         return CallableStepFinish(value)
 
 
-CALLABLE_STEPS: dict[str, tuple[Callable[..., Any], int]] = {
+CALLABLE_STEPS: dict[str, tuple[Callable[..., Awaitable[CallableStepFinish]], int]] = {
     'instance': (CreateFinish(), 2),
     'partial': (partial(create_finish, value=3), 3),
     'partial_instance': (partial(CreateFinish(), value=4), 4),
@@ -740,7 +740,7 @@ CALLABLE_STEPS: dict[str, tuple[Callable[..., Any], int]] = {
 async def test_callable_step_with_explicit_edge(kind: str) -> None:
     call, expected = CALLABLE_STEPS[kind]
     g = GraphBuilder(output_type=int)
-    step: Step[None, None, None, Any] = g.step(call, node_id='create')
+    step: Step[None, None, None, CallableStepFinish] = g.step(call, node_id='create')
     g.add(
         g.node(CallableStepFinish),
         g.edge_from(g.start_node).to(step),
@@ -754,7 +754,7 @@ async def test_callable_step_with_explicit_edge(kind: str) -> None:
 async def test_callable_step_without_edge_is_a_dead_end(kind: str) -> None:
     call, _ = CALLABLE_STEPS[kind]
     g = GraphBuilder(output_type=int)
-    step: Step[None, None, None, Any] = g.step(call, node_id='create')
+    step: Step[None, None, None, CallableStepFinish] = g.step(call, node_id='create')
     g.add(g.node(CallableStepFinish), g.edge_from(g.start_node).to(step))
 
     with pytest.raises(GraphValidationError, match=r"The following nodes have no outgoing edges: \['create'\]"):
@@ -773,7 +773,7 @@ async def test_function_step_annotation_error_raises() -> None:
 
 
 class Decorated:
-    def __init__(self, func: Callable[[object], Any]) -> None:
+    def __init__(self, func: Callable[[object], Awaitable[object]]) -> None:
         update_wrapper(self, func)
         self.func = func
 
@@ -786,6 +786,6 @@ async def test_decorated_callable_step_annotation_error_raises() -> None:
         return CallableStepFinish(1)  # pragma: no cover
 
     g = GraphBuilder(output_type=int)
-    step: Step[None, None, None, Any] = g.step(Decorated(create), node_id='create')  # pyright: ignore[reportUnknownArgumentType]
+    step: Step[None, None, None, object] = g.step(Decorated(create), node_id='create')  # pyright: ignore[reportUnknownArgumentType]
     with pytest.raises(TypeError, match='unsupported operand'):
         g.add(g.edge_from(g.start_node).to(step))
