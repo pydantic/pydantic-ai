@@ -539,7 +539,7 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
         """Accrue each boundary's growth and then `response`'s, returning the totals after the last accrual.
 
         `_accrue_response` describes how the growth is computed and when a boundary is skipped. The first accrual
-        also carries `unused`, the tokens and cost of each unused compaction record.
+        also carries `unused`, the tokens, cost and request of each unused compaction record.
         """
         applied_usd, applied_tokens = Decimal(0), 0
         accrued: Mapping[str, Spent] | None = None
