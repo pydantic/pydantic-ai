@@ -493,7 +493,8 @@ async def test_download_item_media_type_precedence(
     expected_media_type: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """An explicit `media_type` wins over the `content-type` header, which wins over URL inference unless it's generic.
+    """For a file that's never relabelled, an explicit `media_type` wins over the `content-type` header, which wins
+    over URL inference unless it's generic.
 
     A mock transport serves each header, since a recording can't pair every server header with every URL.
     """
@@ -511,6 +512,24 @@ async def test_download_item_media_type_precedence(
         'data': f'data:{expected_media_type};base64,{base64.b64encode(content).decode()}',
         'data_type': expected_media_type,
     }
+
+
+async def test_download_item_explicit_media_type_wins_over_the_bytes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Mocked because no recording can pair these bytes with a chosen server header."""
+    content = b'\xff\xd8\xff\xe0'
+    _serve(monkeypatch, content, 'image/jpeg')
+
+    item = ImageUrl(url='https://93.184.215.14/a.jpg', media_type='image/png')
+
+    assert await download_item(item, data_format='bytes') == {'data': content, 'data_type': 'image/png'}
+
+
+async def test_download_item_refuses_a_non_image_behind_a_generic_server_type(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Mocked because no recording can pair these bytes with a generic server header."""
+    _serve(monkeypatch, b'hello', 'application/octet-stream')
+
+    with pytest.raises(UserError, match="not an image; the server gave media type 'application/octet-stream'"):
+        await download_item(ImageUrl(url='https://93.184.215.14/photo.jpg'), data_format='bytes')
 
 
 @pytest.mark.vcr()
@@ -694,9 +713,8 @@ async def _openai_chat(item: ImageUrl) -> object:
 
 
 async def _openai_responses(item: ImageUrl) -> object:
-    return await OpenAIResponsesModel._map_file_to_response_content(  # pyright: ignore[reportPrivateUsage]
-        item, 'user prompts', model_name='gpt-5.6'
-    )
+    model = OpenAIResponsesModel('gpt-5.6', provider=OpenAIProvider(api_key='test'))
+    return await model._map_user_prompt(UserPromptPart(content=[item]))  # pyright: ignore[reportPrivateUsage]
 
 
 async def _groq(item: ImageUrl) -> object:

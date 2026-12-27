@@ -1625,7 +1625,7 @@ async def test_send_tool_result_media_goes_in_function_response_parts(monkeypatc
     """
 
     async def download_image(item: ImageUrl, data_format: str, sends: tuple[str, ...]) -> Any:
-        assert (item.url, 'image/webp' in sends) == ('https://example.com/chart.webp', True)
+        assert (item.url, data_format, 'image/webp' in sends) == ('https://example.com/chart.webp', 'bytes', True)
         return {'data': b'webp', 'data_type': 'image/webp'}
 
     monkeypatch.setattr(rt_google, '_download_item', download_image)
