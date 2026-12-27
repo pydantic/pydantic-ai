@@ -526,6 +526,7 @@ BOOL_LIKE_FACTORIES = [
 # A bool-like value is outside `EvaluationReason`'s declared type, and converting it is what is under test.
 @pytest.mark.parametrize('make_false', BOOL_LIKE_FACTORIES)
 async def test_bool_like_scalar_is_recorded_as_a_bool(make_false: Callable[[], object]):
+    """Not a VCR test: evaluator output validation makes no provider request for a cassette to record."""
     value = make_false()
     outputs: list[object] = [
         value,
@@ -544,6 +545,7 @@ async def test_bool_like_scalar_is_recorded_as_a_bool(make_false: Callable[[], o
 # The value is outside the declared return type on purpose: recording it as an assertion is what is under test.
 @pytest.mark.parametrize('make_false', BOOL_LIKE_FACTORIES)
 async def test_bool_like_false_fails_the_report(make_false: Callable[[], object]):
+    """Not a VCR test: evaluator output validation makes no provider request for a cassette to record."""
     value = make_false()
 
     @dataclass
@@ -564,6 +566,7 @@ async def test_bool_like_false_fails_the_report(make_false: Callable[[], object]
 
 
 async def test_numpy_integer_scalar_stays_a_score():
+    """Not a VCR test: evaluator output validation makes no provider request for a cassette to record."""
     np = pytest.importorskip('numpy')
     results = await _run_returning(np.int64(3))
     assert isinstance(results, list)
@@ -579,6 +582,7 @@ async def test_numpy_integer_scalar_stays_a_score():
     ],
 )
 async def test_other_array_likes_are_not_converted(make_value: Callable[[], object]):
+    """Not a VCR test: evaluator output validation makes no provider request for a cassette to record."""
     failure = await _run_returning(make_value())
     assert isinstance(failure, EvaluatorFailure)
     assert failure.error_type == 'ValueError'
