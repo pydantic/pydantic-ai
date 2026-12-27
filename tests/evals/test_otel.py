@@ -265,7 +265,7 @@ async def test_span_node_descendants_order(span_tree: SpanTree):
 
 
 def _span(name: str, span_id: int, parent_span_id: int | None) -> SpanNode:
-    """Build a span that starts at `span_id` seconds."""
+    """Build a span that starts at `span_id` seconds, for in-memory tree tests, which have no provider request to record with VCR."""
     return SpanNode(
         name=name,
         trace_id=1,
