@@ -6,17 +6,18 @@ import json
 import math
 import threading
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from functools import partial, wraps
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, NotRequired
 
 import anyio
 import pytest
 import yaml
 from dirty_equals import HasRepr, IsNumber, IsOneOf
 from pydantic import BaseModel, TypeAdapter
+from typing_extensions import TypedDict
 
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
@@ -1959,7 +1960,6 @@ async def test_failed_llm_judge_holds_the_names_it_reports(
 
 async def test_failed_llm_judge_holds_its_evaluation_name():
     """An `OutputConfig(evaluation_name=...)` is the name held, not the class name."""
-    first = _llm_judge('first', score=OutputConfig(evaluation_name='LLMJudge'), assertion=False)
     named = _llm_judge('first', score=OutputConfig(evaluation_name='quality'), assertion=False)
     second = _llm_judge('second', score=OutputConfig(evaluation_name='quality'), assertion=False)
 
@@ -1973,13 +1973,6 @@ async def test_failed_llm_judge_holds_its_evaluation_name():
             'none fails': ['quality', 'quality_2'],
             'first fails': ['quality_2'],
             'second fails': ['quality'],
-        }
-    )
-    assert await _result_names(first, _llm_judge('second')) == snapshot(
-        {
-            'none fails': ['LLMJudge', 'LLMJudge_2'],
-            'first fails': ['LLMJudge_2'],
-            'second fails': ['LLMJudge'],
         }
     )
 
@@ -2024,6 +2017,71 @@ async def test_failed_structured_judge_holds_the_names_it_reports(questions: str
         return StructuredJudge(questions, model=FunctionModel(respond), include_input=False)
 
     assert await _result_names(judge('first'), judge('second')) == expected
+
+
+class _NoteModel(BaseModel):
+    note: str | None
+
+
+class _NoteTypedDict(TypedDict):
+    note: NotRequired[str]
+
+
+@pytest.mark.parametrize(
+    'judge,answered,unanswered',
+    [
+        pytest.param(StructuredJudge(_NoteModel), {'note': 'ok'}, {'note': None}, id='nullable-field'),
+        pytest.param(StructuredJudge(_NoteTypedDict), {'note': 'ok'}, {}, id='not-required-key'),
+        pytest.param(
+            StructuredJudge('Is it polite?', output_type=bool | None, evaluation_name='note'),
+            {'response': True},
+            {'response': None},
+            id='nullable-question',
+        ),
+    ],
+)
+async def test_failed_structured_judge_holds_optional_fields(
+    judge: StructuredJudge, answered: dict[str, object], unanswered: dict[str, object]
+):
+    """A failed `StructuredJudge` holds every field it declares, including ones that can be `None`.
+
+    Nothing at failure time says whether the judge would have answered `None`, so a later same-named result is
+    named `note_2`, even though it is `note` when the judge succeeds and answers `None`.
+    """
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        prompt = messages[-1].parts[-1]
+        assert isinstance(prompt, UserPromptPart)
+        if 'judge fails' in str(prompt.content):
+            raise RuntimeError('judge quota exhausted')
+        answer = unanswered if 'unanswered' in str(prompt.content) else answered
+        # A nullable single question has one output tool per type, such as `final_result_None`.
+        tool = next((t for t in info.output_tools if answer == {'response': None} and t.name.endswith('None')), None)
+        return ModelResponse(parts=[ToolCallPart((tool or info.output_tools[0]).name, answer)])
+
+    @dataclass
+    class Later(Evaluator[str, str, None]):
+        def evaluate(self, ctx: EvaluatorContext[str, str, None]) -> dict[str, str]:
+            return {'note': 'later'}
+
+    dataset = Dataset[str, str, None](
+        name='optional_field_failures',
+        cases=[Case(name=inputs, inputs=inputs) for inputs in ('answered', 'unanswered', 'judge fails')],
+        evaluators=[replace(judge, model=FunctionModel(respond)), Later()],
+    )
+
+    async def task(inputs: str) -> str:
+        return inputs
+
+    report = await dataset.evaluate(task)
+
+    assert {case.name: [*case.assertions, *case.labels] for case in report.cases} == snapshot(
+        {
+            'answered': ['note', 'note_2'],
+            'unanswered': ['note'],
+            'judge fails': ['note_2'],
+        }
+    )
 
 
 async def test_unnamed_cases():

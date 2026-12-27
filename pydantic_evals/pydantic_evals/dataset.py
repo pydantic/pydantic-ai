@@ -1329,7 +1329,8 @@ def _group_evaluator_outputs_by_type(
         evaluator_outputs: One entry per evaluator, in evaluator order: its results, or for a failed evaluator
             the names it holds. Held names are numbered like results, so that a later result with the same name
             gets the suffix it would have if the failed evaluator had reported them. A custom evaluator holds only
-            its default evaluation name, even if it would have returned a mapping with other names.
+            its default evaluation name, even if it would have returned a mapping with other names. A failed
+            `StructuredJudge` holds every field it declares, including optional ones.
 
     Returns:
         A tuple of dictionaries mapping evaluator names to their results, grouped by result type:
