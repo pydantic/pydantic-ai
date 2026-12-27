@@ -12,7 +12,7 @@ import re
 import sys
 import threading
 import warnings
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from importlib.metadata import distributions
@@ -1579,7 +1579,15 @@ def test_strip_markdown_fences_partial_json_with_backticks(opening: str):
 def test_strip_markdown_fences_prefers_indented_json_block():
     """Not a VCR test: a recording can't make a model put an indented `json` block after another language's."""
     earlier = '```c++\n{"a": 0}\n```\n'
-    for opening in ('```json\n  ', '```JSON\n\n'):
+    for opening in (
+        '```json\n  ',
+        '```JSON\n\n',
+        '```application/json\n',
+        '```JSON-LD\n',
+        '```jsonc\n',
+        '```json title="a"\n',
+        '```json \n',
+    ):
         assert strip_markdown_fences(earlier + opening + '{"a": 1}\n```') == '{"a": 1}'
         assert strip_markdown_fences(earlier + opening + '{"a": "b', allow_partial=True) == '{"a": "b'
 
@@ -1597,6 +1605,12 @@ class _StepCountingPattern:
 
     def match(self, text: str, pos: int = 0) -> re.Match[str] | None:
         return self._count(self._counter.match(text, 1_000_000, pos), self._pattern.match(text, pos))
+
+    def finditer(self, text: str) -> Iterator[re.Match[str]]:
+        match = self.search(text)
+        while match:
+            yield match
+            match = self.search(text, match.end())
 
     def _count(self, scan: Scan, match: re.Match[str] | None) -> re.Match[str] | None:
         assert scan.spans == ([match.span()] if match else [])
@@ -1616,7 +1630,6 @@ def test_strip_markdown_fences_is_linear_in_unclosed_fences(
     calls: list[int] = []
     for name in (
         '_MARKDOWN_PLAIN_FENCE_OPENING_PATTERN',
-        '_MARKDOWN_JSON_FENCE_OPENING_PATTERN',
         '_MARKDOWN_FENCE_OPENING_PATTERN',
         '_MARKDOWN_FENCES_PATTERN',
     ):

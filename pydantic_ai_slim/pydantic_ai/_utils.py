@@ -1338,14 +1338,10 @@ def _rename_shared_defs_with_renamed_refs(
 # A fence's info string is any text up to the end of the opening line, without backticks (CommonMark), which also
 # keeps matching linear on long backtick runs. The JSON after it may be preceded by whitespace.
 _MARKDOWN_FENCES_PATTERN = re.compile(r'```[^`\r\n]*\r?\n\s*(\{.*?\})\s*(?:\r?\n?```|\Z)', flags=re.DOTALL)
-_MARKDOWN_FENCE_OPENING_PATTERN = re.compile(r'```[^`\r\n]*\r?\n\s*\{')
+_MARKDOWN_FENCE_OPENING_PATTERN = re.compile(r'```(?P<info>[^`\r\n]*)\r?\n\s*\{')
 # A one-word info string with `{` right on the next line. Such an opening wins over an earlier, looser one, so that
 # e.g. a `c++` block ahead of a `json` block isn't taken for the response.
 _MARKDOWN_PLAIN_FENCE_OPENING_PATTERN = re.compile(r'```(?:\w+)?\r?\n\{')
-
-
-# A `json` block whose JSON is indented or follows a blank line wins over an earlier block in another language.
-_MARKDOWN_JSON_FENCE_OPENING_PATTERN = re.compile(r'```(?i:json)\r?\n\s*\{')
 
 
 def strip_markdown_fences(text: str, *, allow_partial: bool = False) -> str:
@@ -1358,7 +1354,9 @@ def strip_markdown_fences(text: str, *, allow_partial: bool = False) -> str:
     # Unfenced JSON after leading whitespace can hold backticks at the end of a string, which only the looser opening
     # would take for a fence.
     if not opening and not text.lstrip().startswith('{'):
-        opening = _MARKDOWN_JSON_FENCE_OPENING_PATTERN.search(text) or _MARKDOWN_FENCE_OPENING_PATTERN.search(text)
+        # A block tagged as some kind of JSON wins over an earlier block in another language.
+        openings = list(_MARKDOWN_FENCE_OPENING_PATTERN.finditer(text))
+        opening = next((o for o in openings if 'json' in o['info'].lower()), openings[0] if openings else None)
     if opening:
         match = _MARKDOWN_FENCES_PATTERN.match(text, opening.start())
         if match:
