@@ -86,6 +86,7 @@ from pydantic_ai_harness.absurd._operation_backend import (
 )
 from pydantic_ai_harness.guardrails import GuardrailResult, InputGuardrail
 from tests.harness._rate_limited_model import rate_limited_once, streaming_then_failing_once
+from tests.harness._unavailable_model import AppUnavailableError, unavailable_model
 from tests.rejected_response_utils import ANNOUNCEMENT, ANSWER, always_announce, answer, is_announcement
 
 from .._background_job import BackgroundJobModel
@@ -1427,18 +1428,6 @@ class TestCodeMode:
         assert multiplied == [11]
 
 
-def _unavailable(calls: list[int], failures: int) -> FunctionModel:
-    """Fails its first `failures` requests with a transient error, then answers with the request's number."""
-
-    def fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        calls.append(len(calls) + 1)
-        if len(calls) <= failures:
-            raise ModelUnavailableError('fn', 'unavailable')
-        return ModelResponse(parts=[TextPart(content=f'answer {len(calls)}')])
-
-    return FunctionModel(fn, model_name='fn')
-
-
 async def _run_through_waits(
     absurd: AsyncAbsurd, monkeypatch: pytest.MonkeyPatch, body: Callable[[], Awaitable[None]]
 ) -> str:
@@ -1459,10 +1448,6 @@ async def _run_through_waits(
     raise AssertionError('the task never stopped suspending')  # pragma: no cover
 
 
-class _AppUnavailable(ModelUnavailableError):
-    """An application's own model error, which can't be saved: only Pydantic AI's own classes are rebuilt."""
-
-
 class TestRetryOnModelErrors:
     """`RetryOnModelErrors` has one budget for the task: a failed request is saved, so no replay sends it again."""
 
@@ -1471,7 +1456,7 @@ class TestRetryOnModelErrors:
     ) -> None:
         calls: list[int] = []
         agent = Agent(
-            _unavailable(calls, failures=100),
+            unavailable_model(calls, failures=100),
             name='budget',
             capabilities=[AbsurdDurability(), RetryOnModelErrors(max_attempts=3, initial_delay=30)],
         )
@@ -1492,7 +1477,7 @@ class TestRetryOnModelErrors:
         calls: list[int] = []
         outputs: list[str] = []
         agent = Agent(
-            _unavailable(calls, failures=2),
+            unavailable_model(calls, failures=2),
             name='answered',
             capabilities=[AbsurdDurability(), RetryOnModelErrors(max_attempts=3, initial_delay=30)],
         )
@@ -1560,7 +1545,7 @@ class TestRetryOnModelErrors:
 
     async def test_without_the_capability_a_task_retry_sends_the_request_again(self, absurd: AsyncAbsurd) -> None:
         calls: list[int] = []
-        agent = Agent(_unavailable(calls, failures=1), name='plain', capabilities=[AbsurdDurability()])
+        agent = Agent(unavailable_model(calls, failures=1), name='plain', capabilities=[AbsurdDurability()])
 
         async with running_task_context(absurd) as ctx:
             with pytest.raises(ModelUnavailableError):
@@ -1572,7 +1557,7 @@ class TestRetryOnModelErrors:
 
     async def test_a_capability_added_for_the_run_shares_the_budget(self, absurd: AsyncAbsurd) -> None:
         calls: list[int] = []
-        agent = Agent(_unavailable(calls, failures=100), name='per_run', capabilities=[AbsurdDurability()])
+        agent = Agent(unavailable_model(calls, failures=100), name='per_run', capabilities=[AbsurdDurability()])
 
         async def run() -> None:
             with pytest.raises(ModelUnavailableError):
@@ -1591,7 +1576,7 @@ class TestRetryOnModelErrors:
         def fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             calls.append(len(calls) + 1)
             if len(calls) == 1:
-                raise _AppUnavailable('fn', 'unavailable')
+                raise AppUnavailableError('fn', 'unavailable')
             return ModelResponse(parts=[TextPart(content='answered')])
 
         agent = Agent(
@@ -1601,7 +1586,7 @@ class TestRetryOnModelErrors:
         )
 
         async with running_task_context(absurd) as ctx:
-            with pytest.raises(_AppUnavailable):
+            with pytest.raises(AppUnavailableError):
                 await agent.run('hi')
         async with reenter_running_task(absurd, ctx.task_id):
             assert (await agent.run('hi')).output == 'answered'
@@ -1640,7 +1625,7 @@ class TestRetryOnModelErrors:
         """A task saved before failed requests were holds a wait record, which the run reads as it did."""
         calls: list[int] = []
         agent = Agent(
-            _unavailable(calls, failures=0), name='old', capabilities=[AbsurdDurability(), RetryOnModelErrors()]
+            unavailable_model(calls, failures=0), name='old', capabilities=[AbsurdDurability(), RetryOnModelErrors()]
         )
 
         async def waited() -> JsonValue:

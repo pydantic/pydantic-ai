@@ -16,7 +16,7 @@ import pytest
 
 pytest.importorskip('pgtask')
 
-from pgtask import Client, JSONValue, Task, TaskRegistry, Worker
+from pgtask import Client, JSONValue, Task, TaskHandle, TaskRegistry, TaskResult, Worker
 from psycopg import AsyncConnection
 from psycopg.types.json import Jsonb
 
@@ -51,6 +51,23 @@ async def _seed(db: PGTaskDatabase, task_id: str, seed: Mapping[StepKey, JSONVal
             )
 
 
+async def _work_until_finished(
+    db: PGTaskDatabase, registry: TaskRegistry, handle: TaskHandle[JSONValue], *, timeout: float
+) -> TaskResult[JSONValue]:
+    """Work the registry's queue until the task behind `handle` finishes for good, and return how it did."""
+    result = None
+    worker = Worker(db.dsn, registry, concurrency=1, poll_interval=0.01, max_query_connections=4)
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(worker.run)
+        try:
+            result = await handle.result(timeout=timeout)
+        finally:
+            worker.shutdown()
+
+    assert result is not None
+    return result
+
+
 async def run_in_task(
     db: PGTaskDatabase,
     body: Callable[[int], Awaitable[object]],
@@ -74,19 +91,10 @@ async def run_in_task(
             raise _SimulatedCrash
         return None
 
-    result = None
     handle = await db.client.enqueue(run.request(None, max_attempts=attempts))
     await _seed(db, handle.id, seed)
+    result = await _work_until_finished(db, registry, handle, timeout=30)
 
-    worker = Worker(db.dsn, registry, concurrency=1, poll_interval=0.01, max_query_connections=4)
-    async with anyio.create_task_group() as tg:
-        tg.start_soon(worker.run)
-        try:
-            result = await handle.result(timeout=30)
-        finally:
-            worker.shutdown()
-
-    assert result is not None
     assert result.state == 'succeeded', result.error
     assert runs == attempts
     return handle.id
@@ -110,18 +118,10 @@ async def run_until_finished(
         await body()
         return None
 
-    result = None
     handle = await db.client.enqueue(run.request(None, max_attempts=max_attempts))
     await _seed(db, handle.id, seed)
-    worker = Worker(db.dsn, registry, concurrency=1, poll_interval=0.01, max_query_connections=4)
-    async with anyio.create_task_group() as tg:
-        tg.start_soon(worker.run)
-        try:
-            result = await handle.result(timeout=READINESS_WAIT_TIMEOUT)
-        finally:
-            worker.shutdown()
+    result = await _work_until_finished(db, registry, handle, timeout=READINESS_WAIT_TIMEOUT)
 
-    assert result is not None
     return handle.id, result.state
 
 

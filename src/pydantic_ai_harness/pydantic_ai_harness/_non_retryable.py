@@ -187,22 +187,16 @@ async def step_recording_non_retryable(
     if raised:
         raise raised[0]
     raise_recorded_failure(result)
-    _raise_recorded_model_error(name, result)
+    if is_str_dict(result) and _MODEL_ERROR_KEY in result:
+        try:
+            error = rebuild_model_error(result[_MODEL_ERROR_KEY])
+        except ValidationError:
+            # Its text holds the input, which is model output: it must not become the error's text or context.
+            error = None
+        if error is None:
+            raise UserError(
+                f"The model error saved by step {name!r} can't be rebuilt by this worker, likely because another "
+                'version of Pydantic AI saved it. Deploy the same version to all workers.'
+            )
+        raise error
     return result
-
-
-def _raise_recorded_model_error(name: str, value: object) -> None:
-    """Raise the model error the journaled result of the step `name` recorded, if it recorded one."""
-    if not (is_str_dict(value) and _MODEL_ERROR_KEY in value):
-        return
-    try:
-        error = rebuild_model_error(value[_MODEL_ERROR_KEY])
-    except ValidationError:
-        # Its text holds the input, which is model output: it must not become the error's text or context.
-        error = None
-    if error is None:
-        raise UserError(
-            f"The model error saved by step {name!r} can't be rebuilt by this worker, likely because another version of "
-            'Pydantic AI saved it. Deploy the same version to all workers.'
-        )
-    raise error

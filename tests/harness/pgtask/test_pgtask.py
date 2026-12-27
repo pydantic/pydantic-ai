@@ -58,6 +58,7 @@ from pydantic_ai_harness.pgtask import CheckpointDecodeError, PGTaskDurability, 
 from pydantic_ai_harness.pgtask._context import _occurrences  # pyright: ignore[reportPrivateUsage]
 from tests.durable_exec.counting_mcp import counting_mcp_server
 from tests.harness._rate_limited_model import rate_limited_once, streaming_then_failing_once
+from tests.harness._unavailable_model import AppUnavailableError, unavailable_model
 from tests.harness.dynamic_workflow._concurrent_sub_agents import EXPECTED, build_orchestrator, summarize_model
 
 from ...conftest import try_import
@@ -1488,22 +1489,6 @@ class TestRetryAfter:
         assert await checkpoints(pgtask_db, task_id) == {}
 
 
-def _unavailable(calls: list[int], failures: int) -> FunctionModel:
-    """Fails its first `failures` requests with a transient error, then answers with the request's number."""
-
-    def fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        calls.append(len(calls) + 1)
-        if len(calls) <= failures:
-            raise ModelUnavailableError('fn', 'unavailable')
-        return ModelResponse(parts=[TextPart(content=f'answer {len(calls)}')])
-
-    return FunctionModel(fn, model_name='fn')
-
-
-class _AppUnavailable(ModelUnavailableError):
-    """An application's own model error, which can't be saved: only Pydantic AI's own classes are rebuilt."""
-
-
 class TestRetryOnModelErrors:
     """`RetryOnModelErrors` has one budget for the task: a failed request is saved, so no replay sends it again."""
 
@@ -1514,7 +1499,7 @@ class TestRetryOnModelErrors:
         calls: list[int] = []
         errors: list[type[Exception]] = []
         agent = Agent(
-            _unavailable(calls, failures=100),
+            unavailable_model(calls, failures=100),
             name='budget',
             capabilities=[PGTaskDurability(), RetryOnModelErrors(max_attempts=3, initial_delay=0)],
         )
@@ -1536,7 +1521,7 @@ class TestRetryOnModelErrors:
         calls: list[int] = []
         outputs: list[str] = []
         agent = Agent(
-            _unavailable(calls, failures=2),
+            unavailable_model(calls, failures=2),
             name='answered',
             capabilities=[PGTaskDurability(), RetryOnModelErrors(max_attempts=3, initial_delay=0)],
         )
@@ -1599,7 +1584,7 @@ class TestRetryOnModelErrors:
 
     async def test_without_the_capability_a_task_retry_sends_the_request_again(self, pgtask_db: PGTaskDatabase) -> None:
         calls: list[int] = []
-        agent = Agent(_unavailable(calls, failures=1), name='plain', capabilities=[PGTaskDurability()])
+        agent = Agent(unavailable_model(calls, failures=1), name='plain', capabilities=[PGTaskDurability()])
 
         async def body() -> None:
             await agent.run('hi')
@@ -1615,7 +1600,7 @@ class TestRetryOnModelErrors:
         def fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             calls.append(len(calls) + 1)
             if len(calls) == 1:
-                raise _AppUnavailable('fn', 'unavailable')
+                raise AppUnavailableError('fn', 'unavailable')
             return ModelResponse(parts=[TextPart(content='answered')])
 
         agent = Agent(
@@ -1634,7 +1619,7 @@ class TestRetryOnModelErrors:
 
     async def test_a_capability_added_for_the_run_shares_the_budget(self, pgtask_db: PGTaskDatabase) -> None:
         calls: list[int] = []
-        agent = Agent(_unavailable(calls, failures=100), name='per_run', capabilities=[PGTaskDurability()])
+        agent = Agent(unavailable_model(calls, failures=100), name='per_run', capabilities=[PGTaskDurability()])
 
         async def body() -> None:
             await agent.run('hi', capabilities=[RetryOnModelErrors(max_attempts=2, initial_delay=0)])
@@ -1677,7 +1662,7 @@ class TestRetryOnModelErrors:
         """A task saved before failed requests were holds a wait record, which the run reads as it did."""
         calls: list[int] = []
         agent = Agent(
-            _unavailable(calls, failures=0),
+            unavailable_model(calls, failures=0),
             name='old',
             capabilities=[PGTaskDurability(), RetryOnModelErrors()],
         )
@@ -1716,7 +1701,7 @@ class TestRetryOnModelErrors:
     ) -> None:
         calls: list[int] = []
         errors: list[UserError] = []
-        agent = Agent(_unavailable(calls, failures=0), name='gone', capabilities=[PGTaskDurability()])
+        agent = Agent(unavailable_model(calls, failures=0), name='gone', capabilities=[PGTaskDurability()])
 
         async def body() -> None:
             try:
