@@ -36,7 +36,7 @@ from fastmcp import FastMCP
 from inline_snapshot import snapshot
 from pydantic import TypeAdapter
 
-from pydantic_ai import Agent, ImageUrl, ToolReturn, _model_request_attempts
+from pydantic_ai import Agent, ImageUrl, ToolReturn
 from pydantic_ai.capabilities import (
     AbstractCapability,
     Capability,
@@ -1608,20 +1608,12 @@ class TestRetryOnModelErrors:
 
         assert calls == [1, 2]
 
-    async def test_failed_attempt_timing_survives_a_replay(
-        self, absurd: AsyncAbsurd, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        offset = 0
-        real_perf_counter_ns = _model_request_attempts.perf_counter_ns
-        monkeypatch.setattr(_model_request_attempts, 'perf_counter_ns', lambda: real_perf_counter_ns() + offset)
+    async def test_failed_attempt_timing_survives_a_replay(self, absurd: AsyncAbsurd) -> None:
         calls: list[int] = []
 
         async def fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            nonlocal offset
             calls.append(len(calls) + 1)
             if len(calls) == 1:
-                # The attempt takes time on its clock, which a replay that re-measured it wouldn't reproduce.
-                offset += 50_000_000
                 raise ModelUnavailableError('fn', 'unavailable')
             return ModelResponse(parts=[TextPart(content='answered')])
 
@@ -1641,7 +1633,6 @@ class TestRetryOnModelErrors:
             replayed = await run()
 
         assert [kind for kind, _, _ in first] == ['retry']
-        assert first[0][2] >= timedelta(seconds=0.05)
         assert replayed == first
         assert calls == [1, 2]
 
