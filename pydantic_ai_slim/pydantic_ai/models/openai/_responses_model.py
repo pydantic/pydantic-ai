@@ -2099,9 +2099,8 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         create_params, model_settings = await self._prepare_responses_create(
             messages, model_settings, model_request_parameters
         )
-        _, timeout = self._build_request_options(model_settings)
-
         if (websocket_stream := self._websocket_stream) is not None:
+            _, timeout = self._build_request_options(model_settings)
             return await self._create_on_websocket(
                 websocket_stream,
                 create_params,
@@ -2118,9 +2117,8 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         try:
             return await self._create_over_http(create_params, stream, model_settings, model_request_parameters)
         except ModelHTTPError as error:
-            # Only a 400 has been observed for a response the API won't continue from; a 404 is how it reports other
-            # IDs it can't find.
-            if error.status_code not in (400, 404) or not self._continued_from_cut_off_response(
+            # A 400 is the only status observed for a response the API won't continue from.
+            if error.status_code != 400 or not self._continued_from_cut_off_response(
                 messages, given_settings, create_params
             ):
                 raise

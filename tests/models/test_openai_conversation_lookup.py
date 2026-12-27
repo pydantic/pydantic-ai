@@ -835,7 +835,6 @@ _REFUSALS: dict[str, tuple[int, dict[str, Any]]] = {
             'param': 'input',
         },
     ),
-    'not-found': (404, {'message': 'Not found.', 'type': 'invalid_request_error'}),
 }
 
 
@@ -911,7 +910,7 @@ async def _continue_after_cut_off(
 
 
 @pytest.mark.vcr(ignore_hosts=['api.openai.com'])
-@pytest.mark.parametrize('refusal', ['not-stored', 'more-calls', 'not-found'])
+@pytest.mark.parametrize('refusal', ['not-stored', 'more-calls'])
 @pytest.mark.parametrize('cut_off', ['reasoning-summary', 'text', 'first-function-call'])
 @pytest.mark.parametrize('after_completed_turn', [False, True], ids=['first-response', 'after-completed-turn'])
 async def test_openai_previous_response_id_auto_resends_when_the_cut_off_response_is_refused(
@@ -1049,7 +1048,7 @@ async def test_openai_previous_response_id_set_by_the_caller_is_not_resent(
 
 @pytest.mark.vcr(ignore_hosts=['api.openai.com'])
 async def test_openai_previous_response_id_auto_does_not_resend_other_failures(allow_model_requests: None):
-    """Only a 400 or 404 is a refusal."""
+    """Only a 400 is a refusal."""
     transport = _ConversationTransport(
         turns=[_cut_off_turn('text'), httpx2.Response(422, json={'error': {'message': 'Invalid.'}})],
         conversation_items=[],
@@ -1059,17 +1058,6 @@ async def test_openai_previous_response_id_auto_does_not_resend_other_failures(a
         await _continue_after_cut_off(transport)
 
     assert len(transport.bodies) == 2
-
-
-def _function_call_json(call_id: str) -> dict[str, Any]:
-    return {
-        'type': 'function_call',
-        'id': f'fc_{call_id}',
-        'call_id': call_id,
-        'name': 'lookup',
-        'arguments': '{}',
-        'status': 'completed',
-    }
 
 
 @pytest.mark.vcr(ignore_hosts=['api.openai.com'])
