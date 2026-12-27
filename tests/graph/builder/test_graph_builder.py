@@ -389,6 +389,16 @@ async def test_multiple_destinations_creates_broadcast_fork():
     # Verify a broadcast fork was created
     broadcast_forks = [node for node in graph.nodes.values() if isinstance(node, Fork) and not node.is_map]
     assert len(broadcast_forks) > 0, 'Expected a broadcast fork to be created'
+    # Without a collision, generated IDs take no suffix
+    assert set(graph.nodes) == {
+        '__start__',
+        '__end__',
+        'source',
+        'dest_a',
+        'dest_b',
+        'broadcast',
+        'reduce_list_append',
+    }
 
     result = await graph.run(state=SimpleState())
     assert sorted(result) == [20, 30]
