@@ -431,17 +431,17 @@ class PostgresConversationStore(ConversationStore):
         await self._ensure_schema()
         async with self._pool.acquire() as connection:
             row = await connection.fetchrow(
-                f'SELECT e.parent_id, m.message FROM {self._entries} e '
+                f'SELECT e.parent_id, e.sha256, m.message FROM {self._entries} e '
                 f'JOIN {self._messages} m ON m.sha256 = e.sha256 WHERE e.id = $1',
                 entry_id,
             )
         if row is None:
             raise KeyError(entry_id)
-        parent_id, message = row
+        parent_id, sha256, message = row
         return ConversationEntry(
             id=entry_id,
             parent_id=None if parent_id is None else str(parent_id),
-            message=await load_message(str(message), media_store=self._media_store),
+            message=await load_message(str(message), sha256=str(sha256), media_store=self._media_store),
         )
 
     async def read_history(self, head_id: str | None, *, limit: int | None = None) -> list[ConversationEntry]:
@@ -460,7 +460,7 @@ class PostgresConversationStore(ConversationStore):
                 'SELECT e.id, e.parent_id, e.sha256, chain.depth + 1 '
                 f'FROM {self._entries} e JOIN chain ON e.id = chain.parent_id '
                 'WHERE $2 < 0 OR chain.depth + 1 < $2) '
-                'SELECT chain.id, chain.parent_id, m.message '
+                'SELECT chain.id, chain.parent_id, chain.sha256, m.message '
                 f'FROM chain LEFT JOIN {self._messages} m ON m.sha256 = chain.sha256 '
                 'ORDER BY chain.depth DESC',
                 head_id,
@@ -469,14 +469,14 @@ class PostgresConversationStore(ConversationStore):
         if not rows or (rows[0][1] is not None and (limit is None or len(rows) < limit)):
             raise missing_entries_error(head_id)
         entries: list[ConversationEntry] = []
-        for entry_id, parent_id, message in rows:
+        for entry_id, parent_id, sha256, message in rows:
             if message is None:
                 raise missing_entries_error(head_id)
             entries.append(
                 ConversationEntry(
                     id=str(entry_id),
                     parent_id=None if parent_id is None else str(parent_id),
-                    message=await load_message(str(message), media_store=self._media_store),
+                    message=await load_message(str(message), sha256=str(sha256), media_store=self._media_store),
                 )
             )
         return entries

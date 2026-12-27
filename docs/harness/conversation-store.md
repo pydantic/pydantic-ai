@@ -94,6 +94,12 @@ at or above `media_threshold_bytes` (64 KiB by default) are externalized like st
 [Persisting media](step-persistence.md#persisting-media)). The constructors take the same connection arguments as the matching
 [step store](step-persistence.md#backends), except that `PostgresConversationStore` also accepts a `connection=`:
 
+Reads check each stored message against its SHA-256 key. After a message row is edited by hand, or corrupted,
+`load`, `load_entries`, `read_entry` and `read_history` raise `ValueError` (`stored message digest mismatch for
+<sha256>`) for every conversation that shares the row, as does a save that has to read it. Saving the same message
+again keeps the stored row, so it does not repair it. `delete` and `list_conversations` still work. Externalized
+media is not part of this check.
+
 - `SqliteConversationStore(database= or connection=)`: tables `conversation_records`, `conversation_entries`,
   `conversation_messages`, and `conversation_branches`. A save writes its new entries and the record in one
   transaction. Deleting a conversation also deletes the entries and messages no other conversation's history or

@@ -207,7 +207,9 @@ class MongoConversationStore(ConversationStore):
         return ConversationEntry(
             id=entry_id,
             parent_id=None if parent_id is None else str(parent_id),
-            message=await load_message(str(message['message']), media_store=self._media_store),
+            message=await load_message(
+                str(message['message']), sha256=str(doc['sha256']), media_store=self._media_store
+            ),
         )
 
     async def read_history(self, head_id: str | None, *, limit: int | None = None) -> list[ConversationEntry]:
@@ -251,7 +253,7 @@ class MongoConversationStore(ConversationStore):
                 ConversationEntry(
                     id=doc['_id'],
                     parent_id=doc['parent_id'],
-                    message=await load_message(text, media_store=self._media_store),
+                    message=await load_message(text, sha256=doc['sha256'], media_store=self._media_store),
                 )
             )
         return entries

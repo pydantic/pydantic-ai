@@ -55,6 +55,11 @@ class TestMongoConversationStore(ConversationStoreContract):
         async def delete_messages() -> None:
             await db['conversation_messages'].delete_many({})
 
+        async def edit_messages(old: str, new: str) -> None:
+            async for doc in db['conversation_messages'].find():
+                message = str(doc['message']).replace(old, new)
+                await db['conversation_messages'].update_one({'_id': doc['_id']}, {'$set': {'message': message}})
+
         async def stored_message_bytes() -> int:
             return sum([len(str(doc['message'])) async for doc in db['conversation_messages'].find()])
 
@@ -64,6 +69,7 @@ class TestMongoConversationStore(ConversationStoreContract):
             count_messages,
             delete_entry,
             delete_messages,
+            edit_messages,
             stored_message_bytes,
             collects_garbage=False,
             atomic=False,

@@ -48,10 +48,15 @@ def _sqlite_backend(store: SqliteConversationStore, db: Callable[[], sqlite3.Con
     async def delete_messages() -> None:
         query('DELETE FROM conversation_messages')
 
+    async def edit_messages(old: str, new: str) -> None:
+        query('UPDATE conversation_messages SET message = replace(message, ?, ?)', old, new)
+
     async def stored_message_bytes() -> int:
         return query('SELECT sum(length(message)) FROM conversation_messages')
 
-    return Backend(store, count_entries, count_messages, delete_entry, delete_messages, stored_message_bytes)
+    return Backend(
+        store, count_entries, count_messages, delete_entry, delete_messages, edit_messages, stored_message_bytes
+    )
 
 
 class TestSqliteConversationStoreOnAFile(ConversationStoreContract):
@@ -113,10 +118,16 @@ def _postgres_backend(store: PostgresConversationStore, pool: SqlitePool) -> Bac
         async with pool.acquire() as connection:
             await connection.execute('DELETE FROM app_conv_messages')
 
+    async def edit_messages(old: str, new: str) -> None:
+        async with pool.acquire() as connection:
+            await connection.execute('UPDATE app_conv_messages SET message = replace(message, $1, $2)', old, new)
+
     async def stored_message_bytes() -> int:
         return await count('SELECT sum(length(message)) FROM app_conv_messages')
 
-    return Backend(store, count_entries, count_messages, delete_entry, delete_messages, stored_message_bytes)
+    return Backend(
+        store, count_entries, count_messages, delete_entry, delete_messages, edit_messages, stored_message_bytes
+    )
 
 
 class TestPostgresConversationStore(ConversationStoreContract):

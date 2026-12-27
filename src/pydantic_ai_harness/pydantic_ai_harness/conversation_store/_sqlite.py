@@ -78,7 +78,7 @@ WITH RECURSIVE chain (id, parent_id, kind, sha256, depth) AS (
     FROM conversation_entries e JOIN chain ON e.id = chain.parent_id
     WHERE ? < 0 OR chain.depth + 1 < ?
 )
-SELECT chain.id, chain.parent_id, m.message
+SELECT chain.id, chain.parent_id, chain.sha256, m.message
 FROM chain LEFT JOIN conversation_messages m ON m.sha256 = chain.sha256
 ORDER BY chain.depth DESC
 """
@@ -326,15 +326,17 @@ class SqliteConversationStore(ConversationStore):
         row = await anyio.to_thread.run_sync(self._sync_read_entry, entry_id)
         if row is None:
             raise KeyError(entry_id)
-        parent_id, message = row
+        parent_id, sha256, message = row
         return ConversationEntry(
-            id=entry_id, parent_id=parent_id, message=await load_message(message, media_store=self._media_store)
+            id=entry_id,
+            parent_id=parent_id,
+            message=await load_message(message, sha256=sha256, media_store=self._media_store),
         )
 
-    def _sync_read_entry(self, entry_id: str) -> tuple[str | None, str] | None:
+    def _sync_read_entry(self, entry_id: str) -> tuple[str | None, str, str] | None:
         with self._connected() as conn:
             return conn.execute(
-                'SELECT e.parent_id, m.message FROM conversation_entries e '
+                'SELECT e.parent_id, e.sha256, m.message FROM conversation_entries e '
                 'JOIN conversation_messages m ON m.sha256 = e.sha256 WHERE e.id = ?',
                 (entry_id,),
             ).fetchone()
@@ -350,17 +352,19 @@ class SqliteConversationStore(ConversationStore):
         if not rows or (rows[0][1] is not None and (limit is None or len(rows) < limit)):
             raise missing_entries_error(head_id)
         entries: list[ConversationEntry] = []
-        for entry_id, parent_id, message in rows:
+        for entry_id, parent_id, sha256, message in rows:
             if message is None:
                 raise missing_entries_error(head_id)
             entries.append(
                 ConversationEntry(
-                    id=entry_id, parent_id=parent_id, message=await load_message(message, media_store=self._media_store)
+                    id=entry_id,
+                    parent_id=parent_id,
+                    message=await load_message(message, sha256=sha256, media_store=self._media_store),
                 )
             )
         return entries
 
-    def _sync_read_history(self, head_id: str, limit: int) -> list[tuple[str, str | None, str | None]]:
+    def _sync_read_history(self, head_id: str, limit: int) -> list[tuple[str, str | None, str, str | None]]:
         with self._connected() as conn:
             return conn.execute(_HISTORY_SQL, (head_id, limit, limit)).fetchall()
 

@@ -47,6 +47,8 @@ class Backend:
     count_messages: Callable[[], Awaitable[int]]
     delete_entry: Callable[[str], Awaitable[None]]
     delete_messages: Callable[[], Awaitable[None]]
+    edit_messages: Callable[[str, str], Awaitable[None]]
+    """Replace text inside the stored messages, leaving their keys, as a hand edit would."""
     stored_message_bytes: Callable[[], Awaitable[int]]
     collects_garbage: bool = True
     """Whether deleting a conversation deletes the entries and messages nothing else uses."""
@@ -165,6 +167,24 @@ class ConversationStoreContract:
     @pytest.fixture
     def backend(self) -> Backend:
         raise NotImplementedError
+
+    async def test_an_edited_message_fails_its_digest(self, backend: Backend) -> None:
+        conversation = Conversation(messages=[_prompt('keep the files')])
+        await backend.store.save(conversation)
+        record = await backend.store.read_record(conversation.conversation_id)
+        assert record is not None and record.head_id is not None
+        await backend.edit_messages('keep the files', 'delete the files')
+
+        with pytest.raises(ValueError, match='stored message digest mismatch'):
+            await backend.store.load(conversation.conversation_id)
+        with pytest.raises(ValueError, match='stored message digest mismatch'):
+            await backend.store.read_entry(record.head_id)
+
+        # Saving the same message again keeps the stored row.
+        again = Conversation(messages=conversation.messages)
+        await backend.store.save(again)
+        with pytest.raises(ValueError, match='stored message digest mismatch'):
+            await backend.store.load(again.conversation_id)
 
     async def test_a_conversation_round_trips_and_continuing_stores_only_new_messages(self, backend: Backend) -> None:
         store = backend.store

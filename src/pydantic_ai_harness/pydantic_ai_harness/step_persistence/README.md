@@ -607,6 +607,16 @@ cannot race on a shared file, and removed with the run directory).
 `PostgresStepStore` and `MongoStepStore` keep them in `{table}_instructions`
 and `snapshot_instructions`.
 
+`SqliteStepStore`, `PostgresStepStore` and `MongoStepStore` also check each
+message stored once against its SHA-256 key on read. After a message row is
+edited by hand, or corrupted, `latest_snapshot` raises `ValueError` (`stored
+message digest mismatch for <sha256>`) for a snapshot that holds it, without
+falling back to an older one, and `list_snapshots` skips and logs each such
+snapshot. Saving the same message again keeps the stored row, so it does not
+repair it. `compact_inline_snapshots()` logs a mismatching row and leaves it
+as it is. History held inline in a snapshot row, and externalized media, are
+not part of this check.
+
 Databases from earlier releases keep working: their rows hold history and
 instructions inline and still read, and new snapshots store messages and long
 instructions once. For `PostgresStepStore`, upgrading an existing database adds
