@@ -494,26 +494,15 @@ class BoolScalar:
         return self.value
 
 
-async def _run_returning(output: object) -> list[EvaluationResult] | EvaluatorFailure:
-    """Run an evaluator that returns `output`, which may be outside the declared return type, as NumPy values are."""
+def _returning(output: object) -> Evaluator:
+    """Build an evaluator that returns `output`, which may be outside the declared return type, as NumPy values are."""
 
     @dataclass
     class Returning(Evaluator):
         def evaluate(self, ctx: EvaluatorContext) -> EvaluatorOutput:
             return output  # pyright: ignore[reportReturnType]
 
-    ctx = EvaluatorContext(
-        name='test',
-        inputs=None,
-        metadata=None,
-        expected_output=None,
-        output=None,
-        duration=0.0,
-        _span_tree=SpanTreeRecordingError('did not record spans'),
-        attributes={},
-        metrics={},
-    )
-    return await run_evaluator(Returning(), ctx)
+    return Returning()
 
 
 BOOL_LIKE_FACTORIES = [
@@ -525,50 +514,37 @@ BOOL_LIKE_FACTORIES = [
 
 # A bool-like value is outside `EvaluationReason`'s declared type, and converting it is what is under test.
 @pytest.mark.parametrize('make_false', BOOL_LIKE_FACTORIES)
-async def test_bool_like_scalar_is_recorded_as_a_bool(make_false: Callable[[], object]):
-    """Not a VCR test: evaluator output validation makes no provider request for a cassette to record."""
-    value = make_false()
-    outputs: list[object] = [
-        value,
-        EvaluationReason(value=value, reason='why'),  # pyright: ignore[reportArgumentType]
-        {'check': value},
-        {'check': EvaluationReason(value=value, reason='why')},  # pyright: ignore[reportArgumentType]
-    ]
-    for output, reason in zip(outputs, [None, 'why', None, 'why']):
-        results = await _run_returning(output)
-        assert isinstance(results, list)
-        assert [(result.value, result.reason) for result in results] == [(False, reason)]
-        # `0.0 == False`, so the equality above does not tell a score from an assertion.
-        assert results[0].value is False
-
-
-# The value is outside the declared return type on purpose: recording it as an assertion is what is under test.
-@pytest.mark.parametrize('make_false', BOOL_LIKE_FACTORIES)
 async def test_bool_like_false_fails_the_report(make_false: Callable[[], object]):
     """Not a VCR test: evaluator output validation makes no provider request for a cassette to record."""
     value = make_false()
-
-    @dataclass
-    class Check(Evaluator):
-        def evaluate(self, ctx: EvaluatorContext) -> EvaluatorOutput:
-            return value  # pyright: ignore[reportReturnType]
+    shapes: list[tuple[object, str, str | None]] = [
+        (value, 'Returning', None),
+        (EvaluationReason(value=value, reason='why'), 'Returning', 'why'),  # pyright: ignore[reportArgumentType]
+        ({'check': value}, 'check', None),
+        ({'check': EvaluationReason(value=value, reason='why')}, 'check', 'why'),  # pyright: ignore[reportArgumentType]
+    ]
 
     async def task(inputs: str) -> str:
         return inputs
 
-    dataset = Dataset(name='bool-like', cases=[Case(name='case', inputs='x')], evaluators=[Check()])
-    report = await dataset.evaluate(task, progress=False)
-    case = report.cases[0]
-    assert case.assertions['Check'].value is False
-    assert case.scores == {}
-    with pytest.raises(AssertionError):
-        report.assert_passed()
+    for output, name, reason in shapes:
+        dataset = Dataset(name='bool-like', cases=[Case(name='case', inputs='x')], evaluators=[_returning(output)])
+        report = await dataset.evaluate(task, progress=False)
+        case = report.cases[0]
+        assert [(key, result.value, result.reason) for key, result in case.assertions.items()] == [
+            (name, False, reason)
+        ]
+        # `0.0 == False`, so the equality above does not tell a score from an assertion.
+        assert case.assertions[name].value is False
+        assert case.scores == {}
+        with pytest.raises(AssertionError):
+            report.assert_passed()
 
 
 async def test_numpy_integer_scalar_stays_a_score():
     """Not a VCR test: evaluator output validation makes no provider request for a cassette to record."""
     np = pytest.importorskip('numpy')
-    results = await _run_returning(np.int64(3))
+    results = await run_evaluator(_returning(np.int64(3)), _make_context())
     assert isinstance(results, list)
     assert [(result.value, type(result.value)) for result in results] == [(3.0, float)]
 
@@ -583,6 +559,6 @@ async def test_numpy_integer_scalar_stays_a_score():
 )
 async def test_other_array_likes_are_not_converted(make_value: Callable[[], object]):
     """Not a VCR test: evaluator output validation makes no provider request for a cassette to record."""
-    failure = await _run_returning(make_value())
+    failure = await run_evaluator(_returning(make_value()), _make_context())
     assert isinstance(failure, EvaluatorFailure)
     assert failure.error_type == 'ValueError'

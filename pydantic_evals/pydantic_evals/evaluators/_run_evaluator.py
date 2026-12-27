@@ -101,8 +101,15 @@ async def run_evaluator(
             try:
                 raw_results = await evaluate(ctx)
 
+                # NumPy and pandas checks return `numpy.bool_`, which validation would record as a float score.
+                converted_results = (
+                    {name: _convert_bool_like(result) for name, result in raw_results.items()}
+                    if isinstance(raw_results, Mapping)
+                    else _convert_bool_like(raw_results)
+                )
+
                 try:
-                    results = _EVALUATOR_OUTPUT_ADAPTER.validate_python(_convert_bool_like_results(raw_results))
+                    results = _EVALUATOR_OUTPUT_ADAPTER.validate_python(converted_results)
                 except ValidationError as e:
                     raise ValueError(
                         f'{evaluator!r}.evaluate returned a value of an invalid type: {raw_results!r}.'
@@ -181,16 +188,6 @@ def _convert_bool_like(value: _ValueT) -> _ValueT | bool:
         if isinstance(item, bool):
             return item
     return value
-
-
-def _convert_bool_like_results(output: EvaluatorOutput) -> EvaluatorOutput:
-    """Convert each boolean scalar in an evaluator output to `bool`, before validation turns it into a float.
-
-    NumPy and pandas checks return `numpy.bool_`, which validation would record as a score instead of an assertion.
-    """
-    if isinstance(output, Mapping):
-        return {name: _convert_bool_like(result) for name, result in output.items()}
-    return _convert_bool_like(output)
 
 
 def _convert_to_mapping(
