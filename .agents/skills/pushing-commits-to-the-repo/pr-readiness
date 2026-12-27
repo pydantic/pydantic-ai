@@ -14,7 +14,7 @@ Run `main`'s copy, not one from a PR's checkout:
     (git fetch -q upstream main || git fetch -q origin main) &&
         git show FETCH_HEAD:.agents/skills/pushing-commits-to-the-repo/pr-readiness | python3 -I - <pr>
 
-The verdict follows the merge bar in `SKILL.md`, and this is the one list of what it checks:
+The verdict follows the merge bar in `merge-bar.md`, and this is the one list of what it checks:
 - the PR is not a draft, has no merge conflict (and GitHub has finished computing that), and targets the default branch;
 - every status check the base branch's ruleset requires passes on the head, published by the app it is pinned to;
 - `Gate: review findings dispositioned` passes, published by the review-gates app;
@@ -23,7 +23,7 @@ The verdict follows the merge bar in `SKILL.md`, and this is the one list of wha
 - exactly one size label, no `needs-*` label, no unresolved thread;
 - no reviewer whose latest decision is CHANGES_REQUESTED: a human's blocks until their later approval, a bot's
   until it is dismissed or the same reviewer approves later (who may dismiss a douwebot review:
-  `SKILL.md` step 4). douwebot, `CI Review` and `PR Review Checks` all post as `github-actions`, so
+  `after-you-push.md` step 4). douwebot, `CI Review` and `PR Review Checks` all post as `github-actions`, so
   each counts as its own reviewer;
 - every review body and top-level comment with content has been read and acknowledged with `ack`, except those
   by the account running it: an agent that posts as a maintainer never sees that maintainer's own comments
