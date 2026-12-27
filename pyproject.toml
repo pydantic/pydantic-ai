@@ -186,6 +186,7 @@ constraint-dependencies = [
     "oauthlib>=4.0.0",
     "soupsieve>=4.0.0",
     "certifi>=2026.10.19",
+    "docutils>=0.23.1",
 ]
 # `gradio` (an examples dependency) caps `pillow<13`, even in its latest release, so without
 # this override the `pillow>=13.0.0` security floor above leaves `uv lock` unsatisfiable.
