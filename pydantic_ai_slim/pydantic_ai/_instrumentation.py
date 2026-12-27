@@ -784,13 +784,21 @@ class ToolsetRecord(_ComponentRecord, total=False):
     """A toolset in the `pydantic_ai.toolsets` agent run span attribute, listed under its class."""
 
 
-class CapabilityRecord(_ComponentRecord, total=False):
+class _CapabilityTelemetryRecord(TypedDict, total=False):
+    """Extra metadata fields a capability adds to its `pydantic_ai.capabilities` span record.
+
+    Internal, in-tree only.
+    """
+
+    content_hash: str
+    line_count: int
+
+
+class CapabilityRecord(_ComponentRecord, _CapabilityTelemetryRecord, total=False):
     """A capability in the `pydantic_ai.capabilities` agent run span attribute, listed under its class."""
 
     defer_loading: bool
     active: bool
-    content_hash: str
-    line_count: int
     members: dict[str, list[CapabilityRecord]]
     """For a bundle of capabilities, like Harness `Coder`: the capabilities it's made of, by class."""
 
@@ -977,7 +985,7 @@ class _CapabilityRecorder:
         capability = self.capabilities[capability_id]
         recorded = _may_record_id(capability, capability_id, self.url_ids, include_content=self.include_content)
         record = _component_record(cls, capability_id if recorded else None, include_content=self.include_content)
-        extra = capability._telemetry_record()  # pyright: ignore[reportPrivateUsage]
+        extra = capability._telemetry_record(include_content=self.include_content)  # pyright: ignore[reportPrivateUsage]
         return {
             **record,
             'defer_loading': capability.defer_loading is True,

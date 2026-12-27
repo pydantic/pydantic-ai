@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import inspect
 import json
 import os
@@ -20,8 +21,9 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 from typing_extensions import TypeIs
 
 from pydantic_ai import Agent, RunContext
+from pydantic_ai._instrumentation import _CapabilityTelemetryRecord  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai.agent.spec import AgentSpec
-from pydantic_ai.capabilities import DurableTraits, LocalWorkspace
+from pydantic_ai.capabilities import AbstractCapability, DurableTraits, LocalWorkspace, WrapperCapability
 from pydantic_ai.durable_exec import WorkspaceCall
 from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import (
@@ -395,11 +397,18 @@ class TestSkills:
     async def test_agent_run_span_records_each_skill_and_whether_it_was_loaded(
         self, tmp_path: Path, include_content: bool
     ) -> None:
-        """A skill's name comes from a workspace directory, so it is recorded only with content."""
-        _write_skill(tmp_path / 'skills', 'review', body='First line.\nSecond line.\nThird line.')
+        """A skill's name and content digest come from workspace content, so they are recorded only with content."""
+        _write_skill(
+            tmp_path / 'skills',
+            'review',
+            frontmatter='description: Review changes.\nwhen_to_use: Use before merging.',
+            body='First line.\nSecond line.\nThird line.',
+        )
         _write_skill(tmp_path / 'skills', 'deploy')
-        catalog = await Skills('skills').load(LocalWorkspaceBackend(tmp_path))
-        by_name = {skill.name: skill for skill in catalog.skills}
+        expected_review_hash = hashlib.sha256(
+            b'Review changes. Use before merging.\n\nFirst line.\nSecond line.\nThird line.'
+        ).hexdigest()[:16]
+        expected_deploy_hash = hashlib.sha256(b'Help with the task.\n\nFollow these directions.').hexdigest()[:16]
         exporter = InMemorySpanExporter()
         provider = TracerProvider()
         provider.add_span_processor(SimpleSpanProcessor(exporter))
@@ -408,10 +417,6 @@ class TestSkills:
 
         await agent.run('go', workspace=LocalWorkspaceBackend(tmp_path))
 
-        assert by_name['review'].content_hash != by_name['deploy'].content_hash
-        assert len(by_name['review'].content_hash) == 16
-        assert by_name['review'].line_count == 3
-        assert by_name['deploy'].line_count == 1
         (run_span,) = [span for span in exporter.get_finished_spans() if span.name.startswith('invoke_agent')]
         records = json.loads(str((run_span.attributes or {})['pydantic_ai.capabilities']))
         assert records['pydantic_ai_harness.skills.Skills'] == [
@@ -422,17 +427,15 @@ class TestSkills:
                 'members': {
                     'pydantic_ai.capabilities.AbstractCapability': [
                         {
-                            **({'id': 'deploy'} if include_content else {}),
+                            **({'id': 'deploy', 'content_hash': expected_deploy_hash} if include_content else {}),
                             'defer_loading': True,
                             'active': False,
-                            'content_hash': by_name['deploy'].content_hash,
                             'line_count': 1,
                         },
                         {
-                            **({'id': 'review'} if include_content else {}),
+                            **({'id': 'review', 'content_hash': expected_review_hash} if include_content else {}),
                             'defer_loading': True,
                             'active': True,
-                            'content_hash': by_name['review'].content_hash,
                             'line_count': 3,
                         },
                     ]
@@ -446,23 +449,56 @@ class TestSkills:
             if span.name.startswith('chat ') and span.attributes
         ] == [('instrumentation', 'tool_search'), ('instrumentation', 'tool_search', *loaded)]
 
-    async def test_load_skill_span_records_content_hash_and_line_count(self, tmp_path: Path) -> None:
-        _write_skill(tmp_path / 'skills', 'review', body='Line one.\nLine two.')
-        catalog = await Skills('skills').load(LocalWorkspaceBackend(tmp_path))
-        (skill,) = catalog.skills
+    @pytest.mark.parametrize('include_content', [False, True])
+    async def test_load_skill_span_records_content_hash_and_line_count(
+        self, tmp_path: Path, include_content: bool
+    ) -> None:
+        _write_skill(tmp_path / 'skills', 'review', description='Review PRs.', body='Line one.\nLine two.')
+        expected_hash = hashlib.sha256(b'Review PRs.\n\nLine one.\nLine two.').hexdigest()[:16]
         exporter = InMemorySpanExporter()
         provider = TracerProvider()
         provider.add_span_processor(SimpleSpanProcessor(exporter))
         model, _, _ = _calling(ToolCallPart('list_skills', {}), ToolCallPart('load_skill', {'name': 'review'}))
         agent: Agent[None, str] = Agent(model, capabilities=[Skills('skills')])
-        agent.instrument = InstrumentationSettings(tracer_provider=provider, include_content=False)
+        agent.instrument = InstrumentationSettings(tracer_provider=provider, include_content=include_content)
 
         await agent.run('go', workspace=untrusted(tmp_path))
 
         (tool_span,) = [span for span in exporter.get_finished_spans() if span.name == 'execute_tool load_skill']
         attrs = dict(tool_span.attributes or {})
-        assert attrs['pydantic_ai.skills.content_hash'] == skill.content_hash
         assert attrs['pydantic_ai.skills.line_count'] == 2
+        if include_content:
+            assert attrs['pydantic_ai.skills.content_hash'] == expected_hash
+        else:
+            assert 'pydantic_ai.skills.content_hash' not in attrs
+
+    @pytest.mark.parametrize('include_content', [False, True])
+    async def test_wrapper_capability_forwards_telemetry_record(self, include_content: bool) -> None:
+        class _TelemetryLeaf(AbstractCapability[object]):
+            id = 'leaf'
+
+            def _telemetry_record(self, *, include_content: bool) -> _CapabilityTelemetryRecord:
+                record: _CapabilityTelemetryRecord = {'line_count': 12}
+                if include_content:
+                    record['content_hash'] = '0123456789abcdef'
+                return record
+
+        exporter = InMemorySpanExporter()
+        provider = TracerProvider()
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+        agent = Agent(TestModel(), capabilities=[WrapperCapability(_TelemetryLeaf())])
+        agent.instrument = InstrumentationSettings(tracer_provider=provider, include_content=include_content)
+
+        await agent.run('go')
+
+        (run_span,) = [span for span in exporter.get_finished_spans() if span.name.startswith('invoke_agent')]
+        records = json.loads(str((run_span.attributes or {})['pydantic_ai.capabilities']))
+        (entry,) = records['pydantic_ai.capabilities.WrapperCapability']
+        assert entry['line_count'] == 12
+        if include_content:
+            assert entry['content_hash'] == '0123456789abcdef'
+        else:
+            assert 'content_hash' not in entry
 
     @pytest.mark.parametrize(
         ('suffix', 'spec_text'),

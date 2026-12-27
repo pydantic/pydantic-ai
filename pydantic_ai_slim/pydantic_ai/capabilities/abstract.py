@@ -26,6 +26,7 @@ from pydantic_ai._instructions import (
     normalize_instructions,
     sourced_instruction,
 )
+from pydantic_ai._instrumentation import _CapabilityTelemetryRecord  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai._telemetry import RESERVED_NAMESPACE_ROOTS
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.exceptions import ModelRetry, UserError
@@ -527,13 +528,6 @@ class _CapabilityAuthority:
     """
 
 
-class CapabilityTelemetryRecord(TypedDict, total=False):
-    """Non-content metadata fields a capability adds to its `pydantic_ai.capabilities` span record."""
-
-    content_hash: str
-    line_count: int
-
-
 @dataclass(init=False)
 class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
     """Abstract base class for agent capabilities.
@@ -756,8 +750,11 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         """
         return False
 
-    def _telemetry_record(self) -> CapabilityTelemetryRecord:
-        """Non-content metadata fields to merge into this capability's `pydantic_ai.capabilities` span record."""
+    def _telemetry_record(self, *, include_content: bool) -> _CapabilityTelemetryRecord:
+        """Extra metadata fields to merge into this capability's `pydantic_ai.capabilities` span record.
+
+        Internal, in-tree only.
+        """
         return {}
 
     def _derived_id_source(self) -> str | None:

@@ -10,9 +10,9 @@ from typing import Annotated, Any, ClassVar, Self, get_args, overload
 
 from pydantic import Field
 
+from pydantic_ai._instrumentation import _CapabilityTelemetryRecord  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai._utils import replace_no_init
 from pydantic_ai.capabilities import AbstractCapability, CapabilityState, CombinedCapability, DurableTraits, Toolset
-from pydantic_ai.capabilities.abstract import CapabilityTelemetryRecord
 from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.exceptions import ModelRetry, ToolFailed, UserError
 from pydantic_ai.messages import WorkspaceSource
@@ -112,8 +112,7 @@ class _Skill(AbstractCapability[AgentDepsT]):
         self.description = catalog_description(skill).replace('\n', '\n  ')
         self.defer_loading = True
         self.instructions = skill.render()
-        self._content_hash = skill.content_hash
-        self._line_count = skill.line_count
+        self._skill = skill
 
     def get_instructions(self) -> str:
         return self.instructions
@@ -121,8 +120,11 @@ class _Skill(AbstractCapability[AgentDepsT]):
     def _id_is_content(self) -> bool:
         return True
 
-    def _telemetry_record(self) -> CapabilityTelemetryRecord:
-        return {'content_hash': self._content_hash, 'line_count': self._line_count}
+    def _telemetry_record(self, *, include_content: bool) -> _CapabilityTelemetryRecord:
+        record: _CapabilityTelemetryRecord = {'line_count': self._skill.line_count}
+        if include_content:
+            record['content_hash'] = self._skill.content_hash
+        return record
 
 
 @dataclass(init=False, repr=False)

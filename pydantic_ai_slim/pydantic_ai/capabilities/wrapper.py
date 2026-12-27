@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, Self
 from pydantic import ValidationError
 
 from pydantic_ai._instructions import AgentInstructions, SourcedInstruction, normalize_instructions
+from pydantic_ai._instrumentation import _CapabilityTelemetryRecord  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai._utils import aclose_all, await_maybe, replace_no_init
 from pydantic_ai.exceptions import ModelRetry
 from pydantic_ai.messages import (
@@ -134,6 +135,9 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
     def _id_is_content(self) -> bool:
         # Likewise, an adopted `id` is content when the wrapped capability's is.
         return self._adopted_wrapped_id and self.wrapped._id_is_content()
+
+    def _telemetry_record(self, *, include_content: bool) -> _CapabilityTelemetryRecord:
+        return self.wrapped._telemetry_record(include_content=include_content)
 
     def apply(self, visitor: Callable[[AbstractCapability[AgentDepsT]], None]) -> None:
         visitor(self)
