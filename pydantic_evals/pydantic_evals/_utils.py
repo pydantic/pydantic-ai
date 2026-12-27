@@ -87,17 +87,32 @@ def get_unwrapped_function_name(func: Callable[..., Any]) -> str:
             return _unwrap(f.func)
         return f
 
-    unwrapped = func
     try:
-        unwrapped = _unwrap(func)
-        return unwrapped.__name__
+        return _unwrap(func).__name__
     except AttributeError as e:
-        # Handle instances of types with `__call__` as a method. `func` comes first, so that a class-based decorator
-        # around such an instance is named after the decorator; a partial or function wrapper only matches unwrapped.
-        for f in (func, unwrapped):
-            if inspect.ismethod(getattr(f, '__call__', None)):
-                return f'{type(f).__qualname__}.__call__'
-        raise e
+        # Handle instances of types with `__call__` as a method
+        if inspect.ismethod(getattr(func, '__call__', None)):
+            return f'{type(func).__qualname__}.__call__'
+        else:
+            raise e
+
+
+def get_unwrapped_task_name(task: Callable[..., Any]) -> str:
+    """Get the name of a task, like `get_unwrapped_function_name`, also naming a wrapper around a callable instance.
+
+    A wrapper that `get_unwrapped_function_name` can't name, like a `functools.partial` around an instance of a type
+    with `__call__`, is named after the callable it wraps.
+
+    Raises:
+        AttributeError: If neither the task nor any callable it wraps has a name.
+    """
+    try:
+        return get_unwrapped_function_name(task)
+    except AttributeError:
+        wrapped = task.func if isinstance(task, partial) else getattr(task, '__wrapped__', None)
+        if wrapped is None:
+            raise
+        return get_unwrapped_task_name(wrapped)
 
 
 def get_function_serialization_name(func: Callable[..., Any]) -> str | None:

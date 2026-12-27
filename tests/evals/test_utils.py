@@ -6,6 +6,7 @@ import sys
 import warnings
 from collections.abc import Callable
 from functools import partial
+from operator import attrgetter
 from typing import Any
 
 import anyio.from_thread
@@ -22,6 +23,7 @@ with try_import() as imports_successful:
         Unset,
         get_event_loop,
         get_unwrapped_function_name,
+        get_unwrapped_task_name,
         is_set,
         run_until_complete,
         running_on_asyncio,
@@ -154,7 +156,7 @@ def test_get_unwrapped_function_name_callable_class():
     )
 
 
-def test_get_unwrapped_function_name_wrapped_callable_instance():
+def test_get_unwrapped_task_name():
     """Partials and decorators around a callable instance are named after it, while a class-based decorator keeps its own name.
 
     Not a VCR test: naming a task makes no model request.
@@ -175,37 +177,15 @@ def test_get_unwrapped_function_name_wrapped_callable_instance():
     def decorated():
         pass
 
-    expected = 'test_get_unwrapped_function_name_wrapped_callable_instance.<locals>.CallableClass.__call__'
-    assert get_unwrapped_function_name(partial(CallableClass())) == expected
-    assert get_unwrapped_function_name(partial(partial(CallableClass()))) == expected
-    assert get_unwrapped_function_name(decorated) == expected
-    assert get_unwrapped_function_name(ClassDecorator(CallableClass())) == (
-        'test_get_unwrapped_function_name_wrapped_callable_instance.<locals>.ClassDecorator.__call__'
+    expected = 'test_get_unwrapped_task_name.<locals>.CallableClass.__call__'
+    assert get_unwrapped_task_name(partial(CallableClass())) == expected
+    assert get_unwrapped_task_name(partial(partial(CallableClass()))) == expected
+    assert get_unwrapped_task_name(decorated) == expected
+    assert get_unwrapped_task_name(partial(ClassDecorator(CallableClass()))) == (
+        'test_get_unwrapped_task_name.<locals>.ClassDecorator.__call__'
     )
-
-
-def test_get_unwrapped_function_name_unwrap_attribute_error():
-    """An `AttributeError` raised while unwrapping still falls back to the argument's `__call__`.
-
-    Not a VCR test: naming a task makes no model request.
-    """
-
-    class UnwrapsOnce:
-        reads = 0
-
-        @property
-        def __wrapped__(self) -> Callable[[], None]:
-            self.reads += 1
-            if self.reads > 1:
-                raise AttributeError('__wrapped__')
-            return lambda: None
-
-        def __call__(self):
-            pass
-
-    assert get_unwrapped_function_name(UnwrapsOnce()) == (
-        'test_get_unwrapped_function_name_unwrap_attribute_error.<locals>.UnwrapsOnce.__call__'
-    )
+    with pytest.raises(AttributeError):
+        get_unwrapped_task_name(partial(attrgetter('name')))
 
 
 def test_get_unwrapped_function_name_method():
