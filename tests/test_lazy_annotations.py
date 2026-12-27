@@ -7,6 +7,7 @@ No cassettes: the parameters are counted in process, so a recorded provider exch
 """
 
 import sys
+from dataclasses import dataclass
 from importlib.util import find_spec
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -14,7 +15,7 @@ import pytest
 
 from pydantic_ai import Agent, Choice, Choices, FunctionToolset
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
-from pydantic_ai.capabilities import HandleDeferredToolCalls
+from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelRequest, StatePart, SystemPromptPart
 from pydantic_ai.models.test import TestModel
@@ -128,6 +129,21 @@ def test_choice_value_whose_hint_raises_type_error_is_accepted():
         raise NotImplementedError
 
     Choice(value=pick)
+
+
+def test_capability_from_spec():
+    values: list[object] = []
+
+    @dataclass
+    class FromSpec(AbstractCapability[object]):
+        @classmethod
+        def from_spec(cls, value: Decimal) -> AbstractCapability[object]:
+            values.append(value)
+            return cls()
+
+    Agent.from_spec({'capabilities': [{'FromSpec': '1.5'}]}, model=TestModel(), custom_capability_types=[FromSpec])
+
+    assert values == ['1.5']
 
 
 @pytest.mark.skipif(find_spec('temporalio') is None, reason='temporal not installed')

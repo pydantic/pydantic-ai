@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import builtins
 import inspect
+import sys
 import textwrap
 from collections.abc import Mapping, Sequence
 from types import ModuleType
@@ -196,6 +197,26 @@ def test_eval_mark_supports_direct_task_methods(pytester: pytest.Pytester) -> No
 
     result.assert_outcomes(passed=1)
     result.stdout.fnmatch_lines(['*Evaluation Summary: test_uppercase*'])
+
+
+@pytest.mark.skipif(sys.version_info < (3, 14), reason='an unquoted `TYPE_CHECKING`-only hint needs PEP 649')
+def test_eval_mark_direct_task_with_type_checking_only_hint(pytester: pytest.Pytester) -> None:
+    pytester.makepyfile(
+        _with_dataset("""
+        from typing import TYPE_CHECKING
+
+        if TYPE_CHECKING:
+            from decimal import Decimal
+
+        @pytest.mark.eval(dataset)
+        def test_uppercase(text: str, scale: Decimal = 1) -> str:
+            return text.upper()
+        """)
+    )
+
+    result = _run(pytester)
+
+    result.assert_outcomes(passed=1)
 
 
 def test_eval_mark_direct_task_parameters_with_defaults(pytester: pytest.Pytester) -> None:

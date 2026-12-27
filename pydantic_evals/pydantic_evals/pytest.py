@@ -16,6 +16,8 @@ from typing import TYPE_CHECKING, Any, TypeAlias
 import pytest
 from typing_extensions import TypedDict
 
+from pydantic_ai._utils import signature_parameters
+
 from ._utils import check_min_assertion_pass_rate, run_until_complete
 from .dataset import Dataset
 from .reporting import EvaluationReport
@@ -262,7 +264,7 @@ def _stand_in(function: FunctionType, *, inputs_parameter: str | None) -> Functi
     """A function with `function`'s name and marks, and its parameters but a direct task's inputs."""
     stand_in = FunctionType(_never_called.__code__, function.__globals__)
     functools.update_wrapper(stand_in, function)
-    parameters = inspect.signature(function).parameters.values()
+    parameters = signature_parameters(function).values()
     stand_in.__signature__ = inspect.Signature([p for p in parameters if p.name != inputs_parameter])
     return stand_in
 
@@ -367,7 +369,7 @@ def _direct_task_inputs_parameter(function: Callable[..., Any]) -> str | None:
 
     That's its first positional parameter after `self`, when it can be called with only that argument.
     """
-    parameters = list(inspect.signature(function).parameters.values())
+    parameters = list(signature_parameters(function).values())
     if parameters and parameters[0].name in {'self', 'cls'}:
         parameters = parameters[1:]
     if not parameters:
