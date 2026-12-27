@@ -9,6 +9,7 @@ import os
 import sys
 from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
+from types import SimpleNamespace
 
 import anyio
 import httpx2
@@ -78,6 +79,15 @@ async def workspace(instance: Instance) -> AsyncIterator[Workspace]:
 @pytest.fixture
 def small_pieces(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr('pydantic_ai_harness.agent37_sandbox._files._PIECE_SIZE', PIECE_SIZE)
+
+
+def replace_sleep(monkeypatch: pytest.MonkeyPatch, sleep: Callable[[float], Awaitable[None]]) -> None:
+    """Replace `anyio.sleep` for the large writes only.
+
+    With anyio before 4.15, `run_locally` polls with the real one, so a fake that never waits would hang it.
+    """
+    fake = SimpleNamespace(**{**vars(anyio), 'sleep': sleep})
+    monkeypatch.setattr('pydantic_ai_harness.agent37_sandbox._files.anyio', fake)
 
 
 async def test_requests_stay_under_the_body_limit(instance: Instance, workspace: Workspace) -> None:
@@ -200,7 +210,7 @@ async def test_refused_piece_is_sent_again(
             return httpx2.Response(status, json={'error': 'try_again'})
         return await instance.run(command)
 
-    monkeypatch.setattr('pydantic_ai_harness.agent37_sandbox._files.anyio.sleep', sleep)
+    replace_sleep(monkeypatch, sleep)
     instance.on_piece = refuse_first_piece
     if refusals == 7:
         await workspace.write_bytes('large.bin', DATA)
@@ -242,7 +252,7 @@ async def test_refused_set_up_join_and_cleanup_are_sent_again(
     async def failing_piece(command: str) -> httpx2.Response:
         return httpx2.Response(500)
 
-    monkeypatch.setattr('pydantic_ai_harness.agent37_sandbox._files.anyio.sleep', no_wait)
+    replace_sleep(monkeypatch, no_wait)
     if fail:
         instance.on_piece = failing_piece
     staging_commands = 0
@@ -285,14 +295,13 @@ async def test_refused_cleanup_stops_at_its_timeout(
     """The timeout cuts the first wait short, so the caller gets the write's own error and the landed piece stays."""
     clock = Clock()
     clock.install(monkeypatch)
-    real_sleep = anyio.sleep
     waits: list[float] = []
     landed = anyio.Event()
 
     async def pass_the_timeout(seconds: float) -> None:
         waits.append(seconds)
         clock.advance()
-        await real_sleep(seconds)
+        await anyio.sleep(seconds)
 
     async def fail_after_one_piece(command: str) -> httpx2.Response:
         if command == instance.pieces[0]:
@@ -302,7 +311,7 @@ async def test_refused_cleanup_stops_at_its_timeout(
         await landed.wait()
         return httpx2.Response(500)
 
-    monkeypatch.setattr('pydantic_ai_harness.agent37_sandbox._files.anyio.sleep', pass_the_timeout)
+    replace_sleep(monkeypatch, pass_the_timeout)
     instance.on_piece = fail_after_one_piece
     instance.refuse = lambda command: '.removed' in command
 
