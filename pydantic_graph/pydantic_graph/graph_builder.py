@@ -2406,6 +2406,9 @@ _YAML_QUOTED_TITLE = re.compile(
 )
 """Matches a title that is already a quoted YAML scalar, written as it is so that its quotes aren't displayed."""
 
+_YAML_RAW_FORBIDDEN_CHARS = re.compile(r'[\x7f-\x9f\u2028\u2029\ud800-\udfff\ufffe\uffff]')
+"""Matches the characters a JSON string may hold raw but a double-quoted YAML scalar may not."""
+
 NodeKind = Literal['broadcast', 'map', 'join', 'start', 'end', 'step', 'decision']
 
 
@@ -2497,8 +2500,7 @@ class MermaidGraph:
         if title:
             if not _YAML_QUOTED_TITLE.fullmatch(title) and _YAML_UNSAFE_TITLE.search(title):
                 # A JSON string is a double-quoted YAML scalar, except for characters YAML doesn't allow raw.
-                title = re.sub(
-                    r'[\x7f-\x9f\u2028\u2029\ud800-\udfff\ufffe\uffff]',
+                title = _YAML_RAW_FORBIDDEN_CHARS.sub(
                     lambda match: f'\\u{ord(match[0]):04x}',
                     json.dumps(title, ensure_ascii=False),
                 )
