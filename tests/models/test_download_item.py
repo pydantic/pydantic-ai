@@ -472,7 +472,7 @@ def _round_trip(item: FileUrlT) -> FileUrlT:
         ),
         pytest.param(
             # A saved `audio/3gpp`, the extension table's type, counts as inferred and yields to the header.
-            VideoUrl(url='https://93.184.215.14/clip.3gp', media_type='audio/3gpp'),
+            _round_trip(VideoUrl(url='https://93.184.215.14/clip.3gp', media_type='audio/3gpp')),
             {'content-type': 'video/3gpp'},
             'video/3gpp',
             id='round-tripped-3gp-audio-under-specific-header',

@@ -8216,6 +8216,10 @@ async def test_video_url_unsupported_format(bedrock_provider: BedrockProvider):
 
 @pytest.mark.parametrize('extension', ['3gp', '3gpp'])
 async def test_video_url_3gp(bedrock_provider: BedrockProvider, extension: str):
+    """A `.3gp` or `.3gpp` S3 video is sent as `three_gp`.
+
+    Cassette matching ignores the request body by default, so only the mapped payload pins the format.
+    """
     model = BedrockConverseModel('us.amazon.nova-pro-v1:0', provider=bedrock_provider)
     video_url = VideoUrl(url=f's3://bucket/clip.{extension}')
 
