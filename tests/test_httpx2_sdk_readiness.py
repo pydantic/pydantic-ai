@@ -370,8 +370,7 @@ timeout = httpx2.Timeout(1)
 assert Holder(settings={'timeout': timeout}).settings.get('timeout') is timeout
 """
     # GitHub Models checks the class of the client it rebuilds when it is entered again.
-    if openai_imports_successful():
-        script += """
+    github = """
 import asyncio
 
 from pydantic_ai.providers.github import GitHubProvider
@@ -388,6 +387,7 @@ async def enter_twice():
 
 asyncio.run(enter_twice())
 """
+    script += github if openai_imports_successful() else ''
     run = subprocess.run([sys.executable, '-c', script], capture_output=True, text=True)
     assert run.returncode == 0, run.stderr
 

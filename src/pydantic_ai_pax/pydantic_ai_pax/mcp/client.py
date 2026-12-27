@@ -70,7 +70,7 @@ if TYPE_CHECKING or httpx.Auth is not httpx2.Auth:
     class EitherAuth(httpx.Auth, httpx2.Auth):  # pyright: ignore[reportIncompatibleMethodOverride]
         """An MCP connection's `auth` under FastMCP 3 or 4; subclasses type their flows' requests as `RequestT`."""
 
-else:
+else:  # pragma: no cover - exercised by the aliased-import test in a subprocess
     EitherAuth = httpx2.Auth
 
 
