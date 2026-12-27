@@ -7,7 +7,6 @@ sources into a single output.
 
 from __future__ import annotations
 
-import inspect
 from abc import abstractmethod
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
@@ -16,6 +15,7 @@ from typing import Any, Generic, Literal, Self, cast, overload
 from typing_extensions import Protocol, TypeAliasType, TypeVar
 
 from pydantic_graph import BaseNode, End, GraphRunContext
+from pydantic_graph._utils import signature_parameters
 from pydantic_graph.id_types import ForkID, ForkStack, JoinID
 
 StateT = TypeVar('StateT', infer_variance=True)
@@ -202,7 +202,7 @@ class Join(Generic[StateT, DepsT, InputT, OutputT]):
     def reduce(self, ctx: ReducerContext[StateT, DepsT], current: OutputT, inputs: InputT) -> OutputT:
         takes_ctx = self.takes_ctx
         if takes_ctx is None:
-            takes_ctx = len(inspect.signature(self.reducer).parameters) != 2
+            takes_ctx = len(signature_parameters(self.reducer)) != 2
         if takes_ctx:
             return cast(ContextReducerFunction[StateT, DepsT, InputT, OutputT], self.reducer)(ctx, current, inputs)
         return cast(PlainReducerFunction[InputT, OutputT], self.reducer)(current, inputs)

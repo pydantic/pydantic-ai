@@ -6,24 +6,31 @@ This module has no `from __future__ import annotations`, which would turn every 
 
 import sys
 from importlib.util import find_spec
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import pytest
 
 from pydantic_ai import Agent, Choice, Choices, FunctionToolset
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.capabilities import HandleDeferredToolCalls
+from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelRequest, StatePart, SystemPromptPart
 from pydantic_ai.models.test import TestModel
+from pydantic_graph import GraphBuilder, StepContext
 
 from .realtime.test_webrtc import SAMPLE_SDP_OFFER, _SignalingModel  # pyright: ignore[reportPrivateUsage]
 
 if TYPE_CHECKING:
     from decimal import Decimal
 
+    from temporalio.workflow import ActivityConfig
+
     from pydantic_ai import DeferredToolRequests, DeferredToolResults, RunContext
+    from pydantic_ai.agent import AbstractAgent
     from pydantic_ai.realtime import WebRTCAnswer
     from pydantic_ai.toolsets import AbstractToolset
+
+    LazyInt = int
 
 pytestmark = pytest.mark.skipif(
     sys.version_info < (3, 14), reason='an unquoted `TYPE_CHECKING`-only hint needs PEP 649'
@@ -78,8 +85,11 @@ def test_output_validator_function():
     assert agent.run_sync('Hello').output == 'done at step 1'
 
 
-def test_deferred_tool_handler():
-    def handler(ctx: RunContext, requests: DeferredToolRequests) -> DeferredToolResults:
+def test_deferred_tool_token_handler():
+    tokens: list[str] = []
+
+    def handler(ctx: RunContext, requests: DeferredToolRequests, token: str) -> DeferredToolResults:
+        tokens.append(token)
         return requests.build_results(approve_all=True)
 
     agent = Agent(TestModel(), capabilities=[HandleDeferredToolCalls(handler=handler)])
@@ -89,6 +99,15 @@ def test_deferred_tool_handler():
         return 'deleted'
 
     assert agent.run_sync('Hello').output == '{"delete_file":"deleted"}'
+    assert len(tokens) == 1
+
+
+def test_callable_choice_value_requiring_arguments():
+    def one(value: int) -> Decimal:
+        return value  # pyright: ignore[reportReturnType]
+
+    with pytest.raises(UserError, match='requires some'):
+        Choice(value=one)
 
 
 def test_callable_choice_value():
@@ -100,13 +119,33 @@ def test_callable_choice_value():
     assert agent.run_sync('Hello').output == 1
 
 
+def test_hint_that_raises_another_error_is_left_to_the_caller():
+    """Only a `NameError` is worked around: `Choice` keeps accepting a value whose hint raises a `TypeError`."""
+
+    class Later:
+        pass
+
+    def pick(value: str | 'Later') -> object:  # pyright: ignore[reportGeneralTypeIssues]
+        return value
+
+    Choice(value=pick)
+
+
 @pytest.mark.skipif(find_spec('temporalio') is None, reason='temporal not installed')
 def test_temporalize_toolset_func():
     from pydantic_ai.durable_exec.temporal import TemporalAgent  # pyright: ignore[reportDeprecated]
 
     prepared: list[str | None] = []
 
-    def prepare(toolset: AbstractToolset, *args: Any) -> AbstractToolset:
+    def prepare(
+        toolset: AbstractToolset,
+        activity_name_prefix: str,
+        activity_config: ActivityConfig,
+        tool_activity_config: dict[str, ActivityConfig | Literal[False]],
+        deps_type: type[Any],
+        run_context_type: type[Any],
+        agent: AbstractAgent[object, Any] | None,
+    ) -> AbstractToolset:
         prepared.append(toolset.id)
         return toolset
 
@@ -115,6 +154,31 @@ def test_temporalize_toolset_func():
         TemporalAgent(Agent(TestModel(), name='lazy', toolsets=[toolset]), temporalize_toolset_func=prepare)  # pyright: ignore[reportDeprecated]
 
     assert 'tools' in prepared
+
+
+async def test_graph_join_reducer():
+    g = GraphBuilder(output_type=int)
+
+    @g.step
+    async def source(ctx: StepContext[None, None, None]) -> list[int]:
+        return [1, 2]
+
+    @g.step
+    async def process(ctx: StepContext[None, None, int]) -> int:
+        return ctx.inputs
+
+    def add(current: LazyInt, inputs: LazyInt) -> int:
+        return current + inputs
+
+    total = g.join(add, initial=0)
+    g.add(
+        g.edge_from(g.start_node).to(source),
+        g.edge_from(source).map().to(process),
+        g.edge_from(process).to(total),
+        g.edge_from(total).to(g.end_node),
+    )
+
+    assert await g.build().run() == 3
 
 
 class LazyHintSignalingModel(_SignalingModel):

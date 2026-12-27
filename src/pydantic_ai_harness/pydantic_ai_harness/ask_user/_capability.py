@@ -13,6 +13,7 @@ from pydantic import JsonValue, TypeAdapter, ValidationError
 from typing_extensions import TypeIs
 
 from pydantic_ai._run_context import set_current_run_context
+from pydantic_ai._utils import signature_parameters
 from pydantic_ai.capabilities import (
     AbstractCapability,
     CapabilityOrdering,
@@ -296,20 +297,24 @@ async def _ask(
 
 
 def _takes_token(answerer: AnyAnswerer[AgentDepsT]) -> TypeIs[TokenAnswerer[AgentDepsT]]:
-    try:
-        parameters = tuple(inspect.signature(answerer).parameters.values())
-    except ValueError:
-        return False
     positional = [
         parameter
-        for parameter in parameters
+        for parameter in _parameters(answerer)
         if parameter.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
     ]
     return len(positional) >= 3 and positional[2].default is inspect.Parameter.empty
 
 
 def _takes_context(answerer: AnyAnswerer[AgentDepsT]) -> TypeIs[ContextAnswerer[AgentDepsT]]:
-    return takes_context(answerer) is True
+    return takes_context(answerer, parameters=_parameters(answerer)) is True
+
+
+def _parameters(answerer: AnyAnswerer[AgentDepsT]) -> tuple[inspect.Parameter, ...]:
+    """The answerer's parameters, or none for a callable without a signature."""
+    try:
+        return tuple(signature_parameters(answerer).values())
+    except ValueError:
+        return ()
 
 
 def _request_for(call: ToolCallPart, metadata: dict[str, Any]) -> AskUserRequest:

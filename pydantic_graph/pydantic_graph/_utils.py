@@ -2,9 +2,10 @@ from __future__ import annotations as _annotations
 
 import asyncio
 import inspect
+import sys
 import types
 import warnings
-from collections.abc import Awaitable, Generator
+from collections.abc import Awaitable, Callable, Generator, Mapping
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, TypeAlias, TypeVar, get_args, get_origin
 
@@ -283,3 +284,20 @@ def infer_obj_name(obj: Any, *, depth: int) -> str | None:
                 return name
 
     return None
+
+
+def signature_parameters(func: Callable[..., Any]) -> Mapping[str, inspect.Parameter]:
+    """The parameters of `func`, for callers that don't use their annotations.
+
+    On Python 3.14+ `inspect.signature` evaluates annotations, so a hint naming a `TYPE_CHECKING`-only
+    import raises `NameError`. Only then are the hints read as `ForwardRef`s: `Format.FORWARDREF` also
+    swallows other errors, which some callers handle themselves.
+    """
+    try:
+        return inspect.signature(func).parameters
+    except NameError:
+        if sys.version_info < (3, 14):
+            raise
+        import annotationlib
+
+        return inspect.signature(func, annotation_format=annotationlib.Format.FORWARDREF).parameters

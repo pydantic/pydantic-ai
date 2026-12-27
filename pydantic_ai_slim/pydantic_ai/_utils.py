@@ -64,6 +64,7 @@ from typing_inspection.introspection import is_union_origin
 from pydantic_graph._utils import (
     AbstractSpan,
     run_until_complete as _graph_run_until_complete,
+    signature_parameters as signature_parameters,
 )
 from pydantic_graph.exceptions import UnsupportedEventLoopError
 from pydantic_graph.util import get_callable_name
@@ -1027,19 +1028,6 @@ def own_annotations(cls: type) -> dict[str, Any]:
 
         return dict(annotationlib.get_annotations(cls, format=annotationlib.Format.FORWARDREF))
     return dict(inspect.get_annotations(cls))
-
-
-def signature_parameters(func: Callable[..., Any]) -> Mapping[str, inspect.Parameter]:
-    """The parameters of `func`, for callers that don't use their annotations.
-
-    On Python 3.14+ `inspect.signature` evaluates annotations by default, so a hint naming a
-    `TYPE_CHECKING`-only import raises `NameError`. `Format.FORWARDREF` leaves it as a `ForwardRef`.
-    """
-    if sys.version_info >= (3, 14):
-        import annotationlib
-
-        return inspect.signature(func, annotation_format=annotationlib.Format.FORWARDREF).parameters
-    return inspect.signature(func).parameters
 
 
 def prepend_class_annotations(cls: type, extra: dict[str, Any]) -> None:
