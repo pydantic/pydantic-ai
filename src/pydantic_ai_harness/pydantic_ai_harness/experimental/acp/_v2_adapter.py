@@ -851,8 +851,9 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
         """Echo the turn's prompt in its own task, so that one cancel of the turn cannot cut it short.
 
         `cancel_session` uses a native `Task.cancel()`, which a shield does not stop. A first cancel is raised once
-        the echo is done, so a slow client gets the whole prompt before `idle`. A second one raises `_EchoAbandoned`:
-        the client may have stopped reading, so the turn ends now, as it does on a second cancel during `idle`.
+        the echo is done, so a slow client gets the whole prompt before `idle`. A second one raises `_EchoAbandoned`
+        while the echo is still being sent: the client may have stopped reading, so the turn ends now, as it does on
+        a second cancel during `idle`.
         """
         echoing = asyncio.create_task(self._echo_prompt(state, turn, message_id, prompt))
         cancelled = False
@@ -860,9 +861,17 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
             await asyncio.wait((echoing,))
         except asyncio.CancelledError:
             cancelled = True
-            try:
-                await asyncio.wait((echoing,))
-            except asyncio.CancelledError:
+            current = asyncio.current_task()
+            assert current is not None
+            # Two cancels made before this task next ran raise a single `CancelledError`.
+            cancelled_again = current.cancelling() > 1
+            if not cancelled_again:
+                try:
+                    await asyncio.wait((echoing,))
+                except asyncio.CancelledError:
+                    cancelled_again = True
+            # A finished echo sends no `idle`, so the turn takes the normal cancel path, which does.
+            if cancelled_again and not echoing.done():
                 # The turn stops counting here; the echo task takes its place until it has sent the `idle`.
                 state.active_turn_updates = []
                 state.current_state = v2_schema.IdleSessionStateUpdate()

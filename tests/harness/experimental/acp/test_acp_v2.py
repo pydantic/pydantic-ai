@@ -330,6 +330,44 @@ class TestV2PromptEchoOrdering:
             # After two `cancel_session` calls during the echo, its task still waits to send `idle`.
             await asyncio.wait_for(adapter.aclose(), timeout=READINESS_WAIT_TIMEOUT)
 
+    async def test_second_cancel_just_after_the_echo_finishes_still_sends_idle(self) -> None:
+        adapter = PydanticAIACPv2Agent(Agent(TestModel()))
+        cancels: list[asyncio.Task[None]] = []
+
+        class CancellingClient(_StallingClient):
+            async def session_update(self, session_id: str, update: v2_schema.SessionUpdate, **kwargs: object) -> None:
+                await super().session_update(session_id, update, **kwargs)
+                if isinstance(update, v2_schema.UserMessageChunk):
+                    # Runs after the echo task has ended and before its turn resumes.
+                    cancels.append(asyncio.create_task(adapter.cancel_session(session_id)))
+
+        client = CancellingClient(v2_schema.UserMessageChunk)
+        sid = await _start_v2(adapter, client)
+        await adapter.prompt(session_id=sid, prompt=[_v2_text('one')])
+        await asyncio.wait_for(client.stalled.wait(), timeout=READINESS_WAIT_TIMEOUT)
+        await adapter.cancel_session(sid)
+        await anyio.wait_all_tasks_blocked()
+        client.drain.set()
+
+        assert (await client.wait_for_idle()).stop_reason == 'cancelled'
+        assert _user_echo_and_idle(client.updates) == ['one', 'idle']
+
+    async def test_two_cancels_in_one_loop_iteration_end_a_turn_stalled_in_the_echo(self) -> None:
+        """asyncio raises one `CancelledError` for two `Task.cancel()` calls made before the task next runs."""
+        adapter = PydanticAIACPv2Agent(Agent(TestModel()))
+        client = _StallingClient(v2_schema.UserMessageChunk)
+        sid = await _start_v2(adapter, client)
+        with no_leaked_tasks():
+            await adapter.prompt(session_id=sid, prompt=[_v2_text('one'), _v2_text('two')])
+            [turn] = [task for task in asyncio.all_tasks() if task.get_name().startswith('acp-v2-turn-')]
+            await asyncio.wait_for(client.stalled.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            await adapter.cancel_session(sid)
+            await adapter.cancel_session(sid)
+            await asyncio.wait((turn,), timeout=READINESS_WAIT_TIMEOUT)
+            done = turn.done()
+            await asyncio.wait_for(adapter.aclose(), timeout=READINESS_WAIT_TIMEOUT)
+            assert done
+
     async def test_idle_follows_an_echo_cut_by_a_second_cancel(self) -> None:
         adapter = PydanticAIACPv2Agent(Agent(TestModel()))
         client = _StallingClient(v2_schema.UserMessageChunk)
