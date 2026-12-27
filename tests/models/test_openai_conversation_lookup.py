@@ -1,5 +1,5 @@
 """Continuing server-side state past a response that was cut off: an `openai_conversation_id` conversation that may
-be missing it, and an `openai_previous_response_id='auto'` chain, which is sent again without it when the API refuses it.
+be missing it, and an `openai_previous_response_id='auto'` chain, which is sent again without it if the API refuses it.
 
 OpenAI adds a response to its conversation only once the response completes. A response whose stream dropped, was
 cancelled, or ended before its terminal event is looked up among the conversation's newest items before the history
@@ -39,7 +39,6 @@ with try_import() as imports_successful:
     from openai import AsyncOpenAI
 
     from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings
-    from pydantic_ai.profiles.openai import OpenAIModelProfile
     from pydantic_ai.providers.openai import OpenAIProvider
 
 pytestmark = [
@@ -226,16 +225,10 @@ class _ConversationTransport:
 
     turns: list[httpx2.Response]
     conversation_items: list[dict[str, Any]]
-    retrieved: httpx2.Response | None = None
-    """What retrieving a response returns, a 404 by default."""
     bodies: list[dict[str, Any]] = field(default_factory=list[dict[str, Any]])
-    retrievals: list[str] = field(default_factory=list[str])
     item_lookups: list[str] = field(default_factory=list[str])
 
     async def handle(self, request: httpx2.Request) -> httpx2.Response:
-        if request.method == 'GET' and request.url.path.startswith('/v1/responses/'):
-            self.retrievals.append(request.url.path)
-            return self.retrieved or httpx2.Response(404, json={'error': {'message': 'Response not found.'}})
         if request.method == 'GET':
             self.item_lookups.append(str(request.url))
             return httpx2.Response(
@@ -617,7 +610,7 @@ class _PagedConversationTransport(_ConversationTransport):
     """A `_ConversationTransport` that lists only the newest `limit` items of the conversation, as OpenAI pages them."""
 
     async def handle(self, request: httpx2.Request) -> httpx2.Response:
-        if request.method == 'GET' and request.url.path.endswith('/items'):
+        if request.method == 'GET':
             self.item_lookups.append(str(request.url))
             limit = int(request.url.params['limit'])
             return httpx2.Response(
@@ -1004,11 +997,45 @@ async def test_openai_previous_response_id_auto_raises_the_first_refusal_when_th
 
 
 @pytest.mark.vcr(ignore_hosts=['api.openai.com'])
+@pytest.mark.parametrize('after_completed_turn', [False, True], ids=['first-response', 'after-completed-turn'])
+async def test_openai_previous_response_id_auto_resends_without_any_cut_off_response(
+    allow_model_requests: None, after_completed_turn: bool
+):
+    """When the resend is cut off too, the next one leaves out both responses, not only the one just refused."""
+    turns = [
+        _cut_off_turn('text', 'resp_cut_1'),
+        _refusal('not-stored'),
+        _cut_off_turn('text', 'resp_cut_2'),
+        _refusal('not-stored'),
+        httpx2.Response(200, json=_FINAL_MESSAGE_JSON),
+    ]
+    if after_completed_turn:
+        turns.insert(0, httpx2.Response(200, json=_FINAL_MESSAGE_JSON))
+    transport = _ConversationTransport(turns=turns, conversation_items=[])
+    async with transport.openai_client() as openai_client:
+        model = OpenAIResponsesModel('gpt-5', provider=OpenAIProvider(openai_client=openai_client))
+        agent = Agent(model, model_settings=OpenAIResponsesModelSettings(openai_previous_response_id='auto'))
+        history = (await agent.run('First turn')).all_messages() if after_completed_turn else []
+
+        for prompt in ['Second turn', 'Third turn']:
+            with capture_run_messages() as messages, pytest.raises(ModelAPIError):
+                async with agent.run_stream(prompt, message_history=history) as result:
+                    await result.get_output()  # pragma: no cover
+            history = list(messages)
+
+        await agent.run('Fourth turn', message_history=history)
+
+    refused, resent = transport.bodies[-2:]
+    assert refused['previous_response_id'] == 'resp_cut_2'
+    assert resent.get('previous_response_id') == ('resp_final' if after_completed_turn else None)
+
+
+@pytest.mark.vcr(ignore_hosts=['api.openai.com'])
 @pytest.mark.parametrize('response_id', ['resp_cut', 'resp_seed'], ids=['the-cut-off-response', 'another-response'])
 async def test_openai_previous_response_id_set_by_the_caller_is_not_resent(
     allow_model_requests: None, response_id: str
 ):
-    """A response ID the caller set stays on the wire: a refusal is raised."""
+    """With a response ID the caller set, a refusal is raised."""
     transport = _ConversationTransport(turns=[_cut_off_turn('text'), _refusal('not-stored')], conversation_items=[])
 
     with pytest.raises(ModelHTTPError):
@@ -1016,7 +1043,8 @@ async def test_openai_previous_response_id_set_by_the_caller_is_not_resent(
             transport, continuation_settings=OpenAIResponsesModelSettings(openai_previous_response_id=response_id)
         )
 
-    assert len(transport.bodies) == 2
+    # A concrete ID is only a seed: the response in the history is continued from either way.
+    assert [body.get('previous_response_id') for body in transport.bodies] == [None, 'resp_cut']
 
 
 @pytest.mark.vcr(ignore_hosts=['api.openai.com'])
@@ -1042,63 +1070,6 @@ def _function_call_json(call_id: str) -> dict[str, Any]:
         'arguments': '{}',
         'status': 'completed',
     }
-
-
-@pytest.mark.vcr(ignore_hosts=['api.openai.com'])
-@pytest.mark.parametrize('retrievable', [True, False], ids=['retrieved', 'not-found'])
-async def test_openai_conversation_id_answers_calls_the_history_lacks(allow_model_requests: None, retrievable: bool):
-    """OpenAI can finish a response after its stream was cut off, with more function calls than the history holds, and
-    rejects the next request until each has an output. Each missing call gets an interrupted one, found by retrieving
-    the response. When that fails, the request goes out with what the history holds. A completed response isn't
-    retrieved.
-
-    A mock transport stands in for a cassette: no real provider drops a stream on demand.
-    """
-    completed = {
-        **_FINAL_MESSAGE_JSON,
-        'id': 'resp_001',
-        'output': [_function_call_json('call_1'), _function_call_json('call_2'), _function_call_json('call_3')],
-    }
-    transport = _ConversationTransport(
-        turns=[
-            httpx2.Response(
-                200,
-                stream=_DroppedStream(_lookup_call_events('resp_001', 'call_1', completed=False)),
-                headers={'content-type': 'text/event-stream'},
-            ),
-            httpx2.Response(200, json=_FINAL_MESSAGE_JSON),
-            httpx2.Response(200, json=_FINAL_MESSAGE_JSON),
-        ],
-        conversation_items=_COMMITTED_LOOKUP_CALL,
-        retrieved=httpx2.Response(200, json=completed) if retrievable else None,
-    )
-    async with transport.openai_client() as openai_client:
-        model = OpenAIResponsesModel('gpt-5', provider=OpenAIProvider(openai_client=openai_client))
-        agent = Agent(model, model_settings=OpenAIResponsesModelSettings(openai_conversation_id='conv_1'))
-
-        @agent.tool_plain
-        def lookup() -> str:
-            return 'known value'  # pragma: no cover
-
-        with capture_run_messages() as history, pytest.raises(ModelAPIError):
-            async with agent.run_stream('Look up a value') as result:
-                await result.get_output()  # pragma: no cover
-
-        continued = await agent.run('Continue', message_history=history)
-        await agent.run('Again', message_history=continued.all_messages())
-
-    interrupted_outputs = [
-        {
-            'type': 'function_call_output',
-            'call_id': call_id,
-            'output': 'The tool call was interrupted before a result was produced.',
-        }
-        for call_id in (['call_1', 'call_2', 'call_3'] if retrievable else ['call_1'])
-    ]
-    assert transport.bodies[1]['input'] == [*interrupted_outputs, {'role': 'user', 'content': 'Continue'}]
-    assert transport.bodies[2]['input'] == [{'role': 'user', 'content': 'Again'}]
-    assert transport.retrievals == ['/v1/responses/resp_001']
-    assert 'The tool call was interrupted' not in str(history[-1])
 
 
 @pytest.mark.vcr(ignore_hosts=['api.openai.com'])
@@ -1144,11 +1115,9 @@ async def test_openai_previous_response_id_auto_continues_from_a_response_whose_
 
 
 @pytest.mark.vcr(ignore_hosts=['api.openai.com'])
-async def test_openai_conversation_id_answers_no_lost_calls_where_unpaired_calls_are_accepted(
-    allow_model_requests: None,
-):
-    """With the profile's `rejects_unpaired_tool_calls` off, the cut-off response isn't retrieved, and the request
-    holds only what the history does.
+async def test_openai_conversation_id_sends_only_the_history_after_a_cut_off_response(allow_model_requests: None):
+    """A conversation that holds a cut-off response gets what the history holds: the response isn't retrieved, and a
+    refusal is raised.
 
     A mock transport stands in for a cassette: no real provider drops a stream on demand.
     """
@@ -1159,16 +1128,12 @@ async def test_openai_conversation_id_answers_no_lost_calls_where_unpaired_calls
                 stream=_DroppedStream(_lookup_call_events('resp_001', 'call_1', completed=False)),
                 headers={'content-type': 'text/event-stream'},
             ),
-            httpx2.Response(200, json=_FINAL_MESSAGE_JSON),
+            _refusal('more-calls'),
         ],
         conversation_items=_COMMITTED_LOOKUP_CALL,
     )
     async with transport.openai_client() as openai_client:
-        model = OpenAIResponsesModel(
-            'gpt-5',
-            provider=OpenAIProvider(openai_client=openai_client),
-            profile=OpenAIModelProfile(rejects_unpaired_tool_calls=False),
-        )
+        model = OpenAIResponsesModel('gpt-5', provider=OpenAIProvider(openai_client=openai_client))
         agent = Agent(model, model_settings=OpenAIResponsesModelSettings(openai_conversation_id='conv_1'))
 
         @agent.tool_plain
@@ -1179,9 +1144,10 @@ async def test_openai_conversation_id_answers_no_lost_calls_where_unpaired_calls
             async with agent.run_stream('Look up a value') as result:
                 await result.get_output()  # pragma: no cover
 
-        await agent.run('Continue', message_history=history)
+        with pytest.raises(ModelHTTPError):
+            await agent.run('Continue', message_history=history)
 
-    assert transport.retrievals == []
+    assert len(transport.bodies) == 2
     assert transport.bodies[1]['input'] == [
         {
             'type': 'function_call_output',
