@@ -63,6 +63,7 @@ from typing_inspection.introspection import is_union_origin
 
 from pydantic_graph._utils import (
     AbstractSpan,
+    get_signature as get_signature,
     run_until_complete as _graph_run_until_complete,
 )
 from pydantic_graph.exceptions import UnsupportedEventLoopError

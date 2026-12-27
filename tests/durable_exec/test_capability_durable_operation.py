@@ -5,6 +5,7 @@ import gc
 import inspect
 import pickle
 import re
+import runpy
 import sys
 import uuid
 import warnings
@@ -21,6 +22,7 @@ from collections.abc import (
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
@@ -106,6 +108,7 @@ from ..harness._recording_durability import (
     RecordingDurability as HarnessRecordingDurability,
     SerializedContextDurability,
 )
+from ..lazy_hint_utils import lazy_hint_source
 from ..model_lifecycle_utils import LifecycleTrackingModel
 from ..models.conftest import scale_download_limits, serve_text_files
 from .preamble_text import (
@@ -470,6 +473,36 @@ async def test_capability_operation_is_direct_outside_durable_context() -> None:
     assert events == []
     assert built_models == []
     assert not any('__capability__' in name for name, _ in durability.calls)
+
+
+async def test_capability_operation_type_checking_only_hint(tmp_path: Path) -> None:
+    """The run has no durable engine: an engine resolves the operation's hints to declare it, before any call.
+
+    Not a VCR test: binding the operation call is local, so there is no provider exchange to record.
+    """
+    # This module's `from __future__ import annotations` would hide the bug, so the capability has its own.
+    module = tmp_path / 'lazy_capability.py'
+    module.write_text(
+        lazy_hint_source(
+            'from typing import TYPE_CHECKING\n'
+            'from pydantic_ai import RunContext\n'
+            'from pydantic_ai.capabilities import AbstractCapability, durable_operation\n'
+            'if TYPE_CHECKING:\n'
+            '    from decimal import Decimal\n'
+            'class Shouting(AbstractCapability[None]):\n'
+            '    shouted: str | None = None\n'
+            "    @durable_operation(name='shout')\n"
+            '    async def shout(self, word: str, unit: Decimal | None = None) -> str:\n'
+            '        return word.upper()\n'
+            '    async def before_run(self, ctx: RunContext[None]) -> None:\n'
+            "        self.shouted = await self.shout('hi')\n"
+        )
+    )
+    capability = runpy.run_path(str(module))['Shouting']()
+
+    await Agent(TestModel(), capabilities=[capability]).run('test')
+
+    assert capability.shouted == 'HI'
 
 
 async def test_capability_operation_maps_serialization_failure() -> None:
