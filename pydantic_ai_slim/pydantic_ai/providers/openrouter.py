@@ -153,9 +153,10 @@ class _OpenRouterInlineDefsJsonSchemaTransformer(InlineDefsJsonSchemaTransformer
         try:
             check = OpenAIJsonSchemaTransformer(inlined)
             checked = check.walk()
-        except Exception:
-            # Any failure means not strict: the check can raise on a schema this transformer sends as is, such as a
-            # `TypeError` on `required: null` or a `RecursionError` on a deeply nested one.
+        except (UserError, TypeError, AttributeError, RecursionError):
+            # Not strict when the check fails on a schema this transformer sends as is. `UserError` is how
+            # `OpenAIJsonSchemaTransformer` refuses a schema, `TypeError` comes from a `required: null`,
+            # `AttributeError` from a `definitions` that isn't an object, and `RecursionError` from deep nesting.
             self.is_strict_compatible = False
             return inlined
         self.is_strict_compatible = check.is_strict_compatible

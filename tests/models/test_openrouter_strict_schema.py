@@ -55,6 +55,13 @@ _RECURSIVE_SCHEMA: dict[str, Any] = {
 }
 # The strict check can't read `required: null`, which this route sends as written.
 _NULL_REQUIRED_SCHEMA: dict[str, Any] = {'type': 'object', 'properties': {'city': {'type': 'string'}}, 'required': None}
+# Nor `definitions: true`, which is also sent as written.
+_BOOLEAN_DEFINITIONS_SCHEMA: dict[str, Any] = {
+    'type': 'object',
+    'properties': {'city': {'type': 'string'}},
+    'required': ['city'],
+    'definitions': True,
+}
 
 
 async def _openrouter_request_body(model_name: str, model_request_parameters: ModelRequestParameters) -> dict[str, Any]:
@@ -109,6 +116,7 @@ async def test_openrouter_inlined_schema_is_strict_only_when_compatible(
                 ToolDefinition(name='compatible', parameters_json_schema=_STRICT_COMPATIBLE_SCHEMA),
                 ToolDefinition(name='recursive', parameters_json_schema=_RECURSIVE_SCHEMA),
                 ToolDefinition(name='null_required', parameters_json_schema=_NULL_REQUIRED_SCHEMA),
+                ToolDefinition(name='boolean_definitions', parameters_json_schema=_BOOLEAN_DEFINITIONS_SCHEMA),
             ]
         ),
     )
@@ -163,6 +171,16 @@ async def test_openrouter_inlined_schema_is_strict_only_when_compatible(
                 'name': 'null_required',
                 'description': '',
                 'parameters': {'type': 'object', 'properties': {'city': {'type': 'string'}}, 'required': None},
+            },
+            {
+                'name': 'boolean_definitions',
+                'description': '',
+                'parameters': {
+                    'type': 'object',
+                    'properties': {'city': {'type': 'string'}},
+                    'required': ['city'],
+                    'definitions': True,
+                },
             },
         ]
     )
