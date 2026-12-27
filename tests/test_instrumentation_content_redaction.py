@@ -26,7 +26,7 @@ import hashlib
 import inspect
 import json
 import os
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
@@ -116,12 +116,12 @@ from pydantic_ai.workspaces import (
     WrapperWorkspace,
 )
 
-if TYPE_CHECKING:
-    from pydantic_ai._instrumentation import _CapabilityTelemetryRecord  # pyright: ignore[reportPrivateUsage]
-
 from .conftest import try_import
 from .manifests import assert_classified
 from .realtime.test_session import FakeRealtimeConnection, FakeRealtimeModel
+
+if TYPE_CHECKING:
+    from pydantic_ai._instrumentation import _CapabilityTelemetryRecord  # pyright: ignore[reportPrivateUsage]
 
 with try_import() as otel_sdk_installed:
     # `opentelemetry-sdk` arrives with the `logfire` extra, so it is not importable in the
@@ -222,14 +222,14 @@ SECRETS = {
 }
 
 
-def _span_text(span: ReadableSpan) -> str:
+def _span_text(span: ReadableSpan, *, exclude_attributes: Collection[str] = ()) -> str:
     """Everything a backend would receive for one span, as text to search.
 
     Deliberately not `exported_spans_as_dict()`: that view drops the status, whose description
     repeated every exception message, and truncates stack traces.
     """
     parts: list[str] = [span.name, str(span.status.description or '')]
-    parts += [f'{key}={value}' for key, value in (span.attributes or {}).items()]
+    parts += [f'{key}={value}' for key, value in (span.attributes or {}).items() if key not in exclude_attributes]
     for event in span.events:
         parts.append(event.name)
         parts += [f'{key}={value}' for key, value in (event.attributes or {}).items()]
@@ -1362,6 +1362,8 @@ async def test_no_content_reaches_telemetry_from_harness_skills(
     agent = Agent(FunctionModel(respond), capabilities=[Skills('skills'), Instrumentation(settings=settings)])
     await agent.run('go', workspace=workspace)
 
+    check(exporter, include_content, {'capability_description', 'capability_instruction'})
+
     spans = exporter.get_finished_spans()
     (run_span,) = [span for span in spans if span.name.startswith('invoke_agent')]
     capabilities_attr = str((run_span.attributes or {}).get('pydantic_ai.capabilities', ''))
@@ -1372,20 +1374,16 @@ async def test_no_content_reaches_telemetry_from_harness_skills(
         if authority_mode == 'operator':
             assert skill_name in capabilities_attr
     else:
-        assert leaked_channels(spans) == set()
         assert expected_hash not in exported
         if authority_mode == 'user':
             assert skill_name not in exported
         else:
-            # `model_request_parameters` retains `deferred_capabilities` and `instruction_parts` ids unless
-            # `include_model_request_parameters=False`; every other span attribute redacts `_id_is_content()`.
-            non_param_attrs = '\n'.join(
-                f'{span.name}:{key}={value}'
-                for span in spans
-                for key, value in (span.attributes or {}).items()
-                if key != 'model_request_parameters'
+            # `model_request_parameters` retains `deferred_capabilities` and `deferred_capability_ids` unless
+            # `include_model_request_parameters=False`; every other span field redacts `_id_is_content()`.
+            non_param_exported = '\n'.join(
+                _span_text(span, exclude_attributes={'model_request_parameters'}) for span in spans
             )
-            assert skill_name not in non_param_attrs
+            assert skill_name not in non_param_exported
 
 
 @pytest.mark.parametrize('include_content', [True, False])
