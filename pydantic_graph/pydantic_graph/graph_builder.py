@@ -1223,15 +1223,6 @@ def _matches_literal(tp: Any, inputs: Any) -> bool:
     return inputs in literal_values
 
 
-def _nearest_type_is(node_type: type[Any], node_types: set[type[Any]]) -> Callable[[object], bool]:
-    """Match values whose closest class in `node_types` is `node_type`, so a subclass is preferred over its base."""
-
-    def matches(value: object) -> bool:
-        return next((cls for cls in type(value).__mro__ if cls in node_types), None) is node_type
-
-    return matches
-
-
 def _decision_branch_matches(branch: DecisionBranch[Any], inputs: Any) -> bool:
     if branch.matches is not None:
         return branch.matches(inputs)
@@ -1945,11 +1936,20 @@ class GraphBuilder(Generic[StateT, DepsT, GraphInputT, GraphOutputT]):
             if not isinstance(node, NodeStep):
                 if isinstance(destination, NodeStep):
                     source = destination.node_type
-                    matches = _nearest_type_is(destination.node_type, node_types)
+                    matches = self._nearest_type_is(destination.node_type, node_types)
                 elif destination is self.end_node:
                     source = End
             decision = decision.branch(self.match(source, matches=matches).to(destination))
         return decision
+
+    @staticmethod
+    def _nearest_type_is(node_type: type[Any], node_types: set[type[Any]]) -> Callable[[object], bool]:
+        """Match values whose closest class in `node_types` is `node_type`, so a subclass is preferred over its base."""
+
+        def matches(value: object) -> bool:
+            return next((cls for cls in type(value).__mro__ if cls in node_types), None) is node_type
+
+        return matches
 
     def _destination_from_return_type(
         self, node: SourceNode[StateT, DepsT, Any], return_type: Any
