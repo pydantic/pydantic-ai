@@ -359,7 +359,7 @@ async def _seed_image_url(
     *,
     provider_name: str,
     supports_images: bool,
-    image_media_types: Container[str] = ('image/png', 'image/jpeg'),
+    image_media_types: Container[str],
 ) -> BinaryContent:
     if not supports_images:
         raise UserError(

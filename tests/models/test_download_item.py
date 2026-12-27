@@ -797,7 +797,9 @@ async def _cloudflare_images(item: ImageUrl) -> object:
 
 
 async def _realtime_seed(item: ImageUrl) -> object:
-    return await _seed_image_url(item, provider_name='openai', supports_images=True)
+    return await _seed_image_url(
+        item, provider_name='openai', supports_images=True, image_media_types=('image/png', 'image/jpeg')
+    )
 
 
 _GIF = b'GIF89a'

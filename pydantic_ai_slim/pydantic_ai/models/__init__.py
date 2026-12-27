@@ -5352,7 +5352,10 @@ async def _download_item(  # pyright: ignore[reportUnusedFunction]
     `sends` is the image media types the caller's provider is known to accept. A wrong label is only corrected to one of
     them: any other type the bytes show could break a request the provider reads under the label the server or URL gave.
 
-    With `url_fallback`, that other label is the URL's, not the server's, also where the bytes are not recognized.
+    `url_fallback`, used with `sends`, is for adapters that send the URL's type rather than the server's (Anthropic and
+    Bedrock). Unless the caller passed a `media_type`, a file whose bytes show no type in `sends` gets the type the URL
+    implies. That type is checked as the server's is, so a non-image behind a `.png` URL raises a `UserError` whatever
+    type the server gave.
     """
     _require_download_budget()
     if sends is None or not isinstance(item, ImageUrl):

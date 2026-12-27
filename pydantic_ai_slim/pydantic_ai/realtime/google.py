@@ -458,8 +458,8 @@ _MIN_WEBSOCKET_CLOSE_CODE = 1000
 INPUT_SAMPLE_RATE = 16000
 """Sample rate (Hz) Gemini expects for PCM16 input audio."""
 
-# The types a seeded `ImageUrl` is relabelled with from its bytes. No other type has been tested on the Live API's
-# seeded history, so any other keeps the server's or URL's label.
+# The types a seeded `ImageUrl` is relabelled with from its bytes; any other keeps the server's or URL's label. Only
+# JPEG is recorded in `clientContent` (`test_image_then_typed_question`); PNG is assumed to be read there too.
 _SEED_IMAGE_MEDIA_TYPES = ('image/png', 'image/jpeg')
 
 # How recently an image must have been sent for a typed turn to carry it again, on a model whose typed
