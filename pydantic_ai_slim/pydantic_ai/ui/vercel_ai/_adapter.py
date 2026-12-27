@@ -91,13 +91,13 @@ from .._adapter import (
 )
 from .._event_stream import DEFAULT_KEEPALIVE_INTERVAL
 from .._utils import (
+    UIMessageIdRecorder,
     client_error_text,
     client_file_error,
     client_view,
     custom_file_identifier,
     get_ui_message_id,
     load_provider_details,
-    record_ui_message_id,
     without_internal_text_metadata,
 )
 from ._event_stream import VercelAIEventStream
@@ -457,7 +457,7 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
         """Transform Vercel AI messages into Pydantic AI messages."""
         builder = MessagesBuilder()
 
-        user_message_target: ModelRequest | None = None
+        ui_ids = UIMessageIdRecorder()
         for msg in messages:
             checkpoint = builder.checkpoint()
             enqueued: list[ModelMessage] = []
@@ -480,9 +480,8 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
             target_type = ModelResponse if msg.role == 'assistant' else ModelRequest
             if (target := _metadata_target(builder, checkpoint, target_type, enqueued)) is not None:
                 apply_message_metadata(target, msg.metadata)
-                user_message_target = record_ui_message_id(
-                    target, msg.id, is_user_message=msg.role == 'user', user_message_target=user_message_target
-                )
+                ui_ids.record(target, msg.id, is_user_message=msg.role == 'user')
+        ui_ids.flush()
 
         # Parts above are built as base `ToolCallPart`/`ToolReturnPart`/`NativeTool*Part` carrying a
         # `tool_kind` claim; promote them to their typed subclasses in one best-effort pass.

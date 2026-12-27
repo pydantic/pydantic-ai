@@ -109,22 +109,34 @@ def add_ui_message_id(message: ModelMessage, ui_message_id: str) -> None:
     set_ui_message_ids(message, ids)
 
 
-def record_ui_message_id(
-    target: ModelMessage,
-    ui_message_id: str,
-    *,
-    is_user_message: bool,
-    user_message_target: ModelRequest | None,
-) -> ModelRequest | None:
-    """Record `ui_message_id` on `target`, keeping earlier ids when consecutive user messages merge."""
-    if is_user_message and isinstance(target, ModelRequest):
-        if target is user_message_target:
-            add_ui_message_id(target, ui_message_id)
+class UIMessageIdRecorder:
+    """Records UI message ids on loaded `ModelMessage`s in linear time across merged user messages."""
+
+    def __init__(self) -> None:
+        self._user_target: ModelRequest | None = None
+        self._user_ids: dict[str, None] = {}
+
+    def record(self, target: ModelMessage, ui_message_id: str, *, is_user_message: bool) -> None:
+        """Record `ui_message_id` on `target`, buffering consecutive user ids for one linear flush."""
+        if is_user_message and isinstance(target, ModelRequest):
+            if target is not self._user_target:
+                self.flush()
+                self._user_target = target
+                self._user_ids = {}
+            self._user_ids.pop(ui_message_id, None)
+            self._user_ids[ui_message_id] = None
         else:
+            if target is self._user_target:
+                self._user_target = None
+                self._user_ids = {}
             set_ui_message_id(target, ui_message_id)
-        return target
-    set_ui_message_id(target, ui_message_id)
-    return user_message_target
+
+    def flush(self) -> None:
+        """Write any buffered user message ids to the current user-message target."""
+        if self._user_target is not None and self._user_ids:
+            set_ui_message_ids(self._user_target, list(self._user_ids))
+        self._user_target = None
+        self._user_ids = {}
 
 
 def get_ui_message_id(message: ModelMessage) -> str | None:

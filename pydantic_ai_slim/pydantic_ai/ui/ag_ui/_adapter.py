@@ -99,13 +99,13 @@ from .._adapter import (
 from .._event_stream import DEFAULT_KEEPALIVE_INTERVAL
 from .._utils import (
     MCP_APPS_UI_TYPE,
+    UIMessageIdRecorder,
     client_error_text,
     client_file_error,
     client_view,
     get_ui_message_id,
     load_provider_details,
     mcp_app_ui_payload,
-    record_ui_message_id,
 )
 
 try:
@@ -656,7 +656,7 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
             preserve_file_data=preserve_file_data,
         )
         chat_message_target: ModelMessage | None = None
-        user_message_target: ModelRequest | None = None
+        ui_ids = UIMessageIdRecorder()
         for msg in messages:
             checkpoint = builder.checkpoint()
             match msg:
@@ -701,14 +701,10 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
             )
             if target is None or (isinstance(msg, ActivityMessage) and target is chat_message_target):
                 continue
-            user_message_target = record_ui_message_id(
-                target,
-                msg.id,
-                is_user_message=isinstance(msg, UserMessage),
-                user_message_target=user_message_target,
-            )
+            ui_ids.record(target, msg.id, is_user_message=isinstance(msg, UserMessage))
             if not isinstance(msg, ActivityMessage):
                 chat_message_target = target
+        ui_ids.flush()
 
         for message in builder.messages:
             if isinstance(message, ModelResponse):

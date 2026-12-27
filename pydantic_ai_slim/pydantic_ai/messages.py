@@ -8465,16 +8465,16 @@ def _extract_ui_message_ids(namespace: object) -> list[str]:
     """Return the UI message ids stored in a reserved `__pydantic_ai__` namespace, deduplicated in order."""
     if not _utils.is_str_dict(namespace):
         return []
-    ids: list[str] = []
+    seen: dict[str, None] = {}
     raw_ids = namespace.get(_UI_MESSAGE_IDS_KEY)
     if isinstance(raw_ids, list):
         for item in raw_ids:  # pyright: ignore[reportUnknownVariableType]
-            if isinstance(item, str) and item not in ids:
-                ids.append(item)
+            if isinstance(item, str):
+                seen[item] = None
     raw_id = namespace.get(_UI_MESSAGE_ID_KEY)
-    if isinstance(raw_id, str) and raw_id not in ids:
-        ids.append(raw_id)
-    return ids
+    if isinstance(raw_id, str):
+        seen[raw_id] = None
+    return list(seen)
 
 
 def _merged_reserved_metadata(first: ModelRequest, second: ModelRequest) -> dict[str, Any] | None:
