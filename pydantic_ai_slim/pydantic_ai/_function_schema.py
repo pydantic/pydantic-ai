@@ -1274,20 +1274,18 @@ def _validate_single_arg(
 
 
 def _tool_return_schema_type(return_annotation: Any, function: Callable[..., Any]) -> Any:
-    """`extract_return_schema_type` for a tool's return schema, which also looks for `ToolReturn[T]` inside a wrapper.
+    """`extract_return_schema_type` for a tool's return schema, which also looks for `ToolReturn[T]` inside a wrapper and resolves `ToolReturn[Self]`.
 
     Durable operations type their recorded results with `extract_return_schema_type` itself, where a `ToolReturn`
     member of a union has to survive to round-trip.
     """
-    if ToolReturn not in (return_annotation, get_origin(return_annotation)):
-        return_annotation = _unwrap_nested_tool_returns(return_annotation, function)
-    return extract_return_schema_type(return_annotation, function)
+    return extract_return_schema_type(_unwrap_nested_tool_returns(return_annotation, function), function)
 
 
 def _unwrap_nested_tool_returns(
     annotation: Any, function: Callable[..., Any], expanding: frozenset[int] = frozenset()
 ) -> Any:
-    """Replace each `ToolReturn[T]` behind `Annotated`, a type alias or a union with `T`.
+    """Replace each `ToolReturn[T]` with `T`, looking behind `Annotated`, type aliases and unions.
 
     Returns `annotation` itself when there is none, so that Pydantic reads it as written.
     """
