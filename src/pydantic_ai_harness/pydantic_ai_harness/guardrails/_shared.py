@@ -11,7 +11,7 @@ from __future__ import annotations
 import functools
 import inspect
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field
 from typing import Annotated, Any, ClassVar, Literal, TypeAlias, assert_never
 
 from pydantic import Field, GetCoreSchemaHandler, TypeAdapter
@@ -366,19 +366,6 @@ class RaisedGuardError:
         return _CARRIED_ERRORS[self.kind](*self.args)
 
 
-def _encoded_fields(record: RecordedVerdict | GuardrailResult | RaisedGuardError) -> dict[str, object]:
-    """A record's fields as its JSON schema has them: without an unset `replacement` or the `live` exception."""
-    # Mirrors the `exclude_if` on `GuardrailResult.replacement` and the `exclude` on `RaisedGuardError.live`.
-    encoded: dict[str, object] = {}
-    for spec in fields(record):
-        value: object = getattr(record, spec.name)
-        if spec.name == 'live' or value is _UNSET:
-            continue
-        nested = isinstance(value, (GuardrailResult, RaisedGuardError))
-        encoded[spec.name] = _encoded_fields(value) if nested else value
-    return encoded
-
-
 @dataclass
 class RecordedVerdict:
     """What a guard chain's durable operation records: its verdict, or the exception it raised.
@@ -387,21 +374,22 @@ class RecordedVerdict:
     a JSON transport flattened is rebuilt as the value it replaces, and only then.
     """
 
-    __pydantic_serializer__: ClassVar = SchemaSerializer(
-        core_schema.any_schema(serialization=core_schema.plain_serializer_function_ser_schema(_encoded_fields)),
-        config=core_schema.CoreConfig(ser_json_inf_nan='constants'),  # `to_json`'s own default
-    )
-    """What `pydantic_core.to_json` uses when it is given no type, as by Temporal's payload converter.
-
-    Given no type, `pydantic-core` looks this attribute up on the value it serializes.
-    Without it, `to_json` reaches the unset `replacement` and the `live` exception, and fails on them.
-    Serializing through the declared type, as the other engines do, doesn't use it.
-    """
+    __pydantic_serializer__: ClassVar[SchemaSerializer]
+    """What `pydantic_core.to_json` uses when it is given no type, as by Temporal's payload converter."""
 
     verdict: GuardrailResult | None = None
     position: int = 0
     replacement_type: str | None = None
     raised: RaisedGuardError | None = None
+
+
+# Given no type, `pydantic-core` looks `__pydantic_serializer__` up on the value it serializes. Without one, `to_json`
+# reaches the unset `replacement` and the `live` exception, and fails on them. Building it from the declared type
+# leaves both out as the type says to.
+RecordedVerdict.__pydantic_serializer__ = SchemaSerializer(
+    TypeAdapter(RecordedVerdict).core_schema,
+    config=core_schema.CoreConfig(ser_json_inf_nan='constants'),  # `to_json`'s own default
+)
 
 
 async def record_verdict(evaluation: Awaitable[tuple[GuardrailResult, int]]) -> RecordedVerdict:
