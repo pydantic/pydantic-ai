@@ -2116,7 +2116,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         if model_settings.get('openai_transport') == 'websocket' and (span := current_model_request_span()) is not None:
             span.set_attribute(_RESPONSES_TRANSPORT_ATTRIBUTE, 'http')
         try:
-            return await self._create_over_http(create_params, stream, model_settings)
+            return await self._create_over_http(create_params, stream, model_settings, model_request_parameters)
         except ModelHTTPError as error:
             # Only a 400 has been observed for a response the API won't continue from; a 404 is how it reports other
             # IDs it can't find.
@@ -2130,16 +2130,28 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             create_params, model_settings = await self._prepare_responses_create(
                 messages, given_settings, model_request_parameters, skip_cut_off=True
             )
-            return await self._create_over_http(create_params, stream, model_settings)
+            return await self._create_over_http(create_params, stream, model_settings, model_request_parameters)
         except Exception:
             # The caller gets the refusal of the request they made, not the failure of this attempt to recover.
             raise refusal
 
     async def _create_over_http(
-        self, create_params: _ResponsesCreateParams, stream: bool, model_settings: OpenAIResponsesModelSettings
+        self,
+        create_params: _ResponsesCreateParams,
+        stream: bool,
+        model_settings: OpenAIResponsesModelSettings,
+        model_request_parameters: ModelRequestParameters,
     ) -> responses.Response | AsyncStream[responses.ResponseStreamEvent] | ModelResponse:
         extra_headers, timeout = self._build_request_options(model_settings)
-        with map_api_errors(self.model_name, self._provider.model_id_namespace), map_decode_errors(self.model_name):
+        with (
+            map_api_errors(
+                self.model_name,
+                self._provider.model_id_namespace,
+                tool_defs=model_request_parameters.tool_defs,
+                url_derived_toolset_ids=model_request_parameters._telemetry_mcp_url_toolset_ids,  # pyright: ignore[reportPrivateUsage]
+            ),
+            map_decode_errors(self.model_name),
+        ):
             try:
                 return await with_max_retries(self.client, model_settings).responses.create(
                     **create_params,

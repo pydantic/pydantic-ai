@@ -232,30 +232,32 @@ def _infer_docstring_style(doc: str) -> DocstringStyle:
     return 'google'
 
 
+_sphinx_fields = [
+    'param',
+    'parameter',
+    'arg',
+    'argument',
+    'key',
+    'keyword',
+    'type',
+    'var',
+    'ivar',
+    'cvar',
+    'vartype',
+    'returns',
+    'return',
+    'rtype',
+    'raises',
+    'raise',
+    'except',
+    'exception',
+]
+
 # See https://github.com/mkdocstrings/griffe/issues/329#issuecomment-2425017804
 _docstring_style_patterns: list[tuple[str, list[str], DocstringStyle]] = [
     (
         r'\n[ \t]*:{0}([ \t]+\w+)*:([ \t]+.+)?\n',
-        [
-            'param',
-            'parameter',
-            'arg',
-            'argument',
-            'key',
-            'keyword',
-            'type',
-            'var',
-            'ivar',
-            'cvar',
-            'vartype',
-            'returns',
-            'return',
-            'rtype',
-            'raises',
-            'raise',
-            'except',
-            'exception',
-        ],
+        _sphinx_fields,
         'sphinx',
     ),
     (
@@ -305,5 +307,12 @@ _docstring_style_patterns: list[tuple[str, list[str], DocstringStyle]] = [
             'modules',
         ],
         'numpy',
+    ),
+    # A field on the last line, with the closing quotes right after it. Tried last, so that a Google or NumPy
+    # docstring ending in a line like this keeps its style.
+    (
+        r'\n[ \t]*:{0}([ \t]+\w+)*:([ \t]+.+)?$',
+        _sphinx_fields,
+        'sphinx',
     ),
 ]

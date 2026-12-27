@@ -80,6 +80,9 @@ Make `<sender>` the GitHub login of the person who made the decision. Cite a dec
 Never make `<sender>` an internal agent or session name: the PR body publishes it.
 Never cite a local path in any field: the PR body publishes this log.
 
+A decisions-log entry that grants an exception until a time stops applying at that time. Then follow the
+skill's default, and ask whoever granted it before you extend it.
+
 Entry shape (script writes this):
 
 ```

@@ -1901,7 +1901,15 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         initial_betas = prepared.initial_betas
         initial_thinking_override = prepared.initial_thinking_override
         retry_container = prepared.container
-        with map_api_errors(self.model_name, self._provider.model_id_namespace), map_decode_errors(self.model_name):
+        with (
+            map_api_errors(
+                self.model_name,
+                self._provider.model_id_namespace,
+                tool_defs=model_request_parameters.tool_defs,
+                url_derived_toolset_ids=model_request_parameters._telemetry_mcp_url_toolset_ids,  # pyright: ignore[reportPrivateUsage]
+            ),
+            map_decode_errors(self.model_name),
+        ):
             try:
                 return await self._first_attempt(
                     messages,
