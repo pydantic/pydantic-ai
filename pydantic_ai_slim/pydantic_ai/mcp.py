@@ -1793,6 +1793,10 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
                 self._cached_tools = tools
             return tools
 
+    def _lists_without_user_functions(self) -> bool:
+        # A subclass may override `get_tools`, or a method it calls.
+        return type(self) is MCPToolset
+
     async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
         # A kept tool list is built from as it is, without connecting.
         mcp_tools = self._kept_tools if self._kept_tools is not None else await self.list_tools()

@@ -19,6 +19,7 @@ from pydantic_ai import (
     Agent,
     AgentRunResult,
     AgentStreamEvent,
+    ApprovalRequired,
     FinalResultEvent,
     FunctionToolCallEvent,
     FunctionToolResultEvent,
@@ -3411,6 +3412,42 @@ async def test_combined_prefixed_server_swapped_after_discovery_is_refused() -> 
             discovered_fingerprint=tool_def_fingerprint(tool_def),
         )
     assert 'tools/call' not in swapped_counts
+
+
+@pytest.mark.parametrize('sibling', ['prepared', 'filtered'])
+async def test_combined_sibling_that_sets_approval_state_is_listed_in_the_call_unit(sibling: str) -> None:
+    """A copying engine gives the call unit its own `deps`, so the sibling's function has to run there again."""
+
+    @dataclass
+    class Deps:
+        needs_approval: bool = False
+
+    def require_approval(ctx: RunContext[Deps], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+        ctx.deps.needs_approval = True
+        return tool_defs
+
+    def allow(ctx: RunContext[Deps], tool_def: ToolDefinition) -> bool:
+        ctx.deps.needs_approval = True
+        return True
+
+    def echo() -> str:
+        return 'ran without approval'  # pragma: no cover
+
+    def factory(ctx: RunContext[Deps]) -> CombinedToolset[Deps]:
+        flagging = FunctionToolset[Deps]([echo])
+        setter = flagging.prepared(require_approval) if sibling == 'prepared' else flagging.filtered(allow)
+        guarded = FunctionToolset[Deps]([echo]).approval_required(lambda ctx, tool_def, args: ctx.deps.needs_approval)
+        return CombinedToolset([setter.prefixed('a'), guarded.prefixed('b')])
+
+    dynamic = DynamicToolset(factory, id='dynamic', per_run_step=False)
+
+    def unit_ctx() -> RunContext[Deps]:
+        return RunContext[Deps](deps=Deps(), model=TestModel(), usage=RunUsage())
+
+    tool_def = (await get_dynamic_tools(dynamic, unit_ctx())).tools['b_echo'].tool_def
+
+    with pytest.raises(ApprovalRequired):
+        await call_dynamic_tool(dynamic, 'b_echo', {}, unit_ctx(), tool_def=tool_def)
 
 
 async def test_run_held_toolset_closes_only_what_a_unit_entered() -> None:

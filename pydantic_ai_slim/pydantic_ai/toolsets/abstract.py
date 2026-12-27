@@ -271,12 +271,17 @@ class AbstractToolset(ABC, Generic[AgentDepsT]):
         """
         return not self._instruction_children()
 
-    def _may_hold_tool_name(self, name: str) -> bool:
-        """Whether `get_tools` could return a tool named `name`, answered without listing.
+    def _needs_listing_for(self, name: str) -> bool:
+        """Whether a container that rebuilds the single tool `name` has to list this toolset.
 
-        `False` lets a container skip this toolset when it rebuilds a single tool.
+        `False` takes both: `get_tools` can't return that name, and listing runs no user function whose effect
+        another toolset could depend on.
         """
         return True
+
+    def _lists_without_user_functions(self) -> bool:
+        """Whether `get_tools` runs no user function, such as a `prepare` or filter function."""
+        return False
 
     @abstractmethod
     async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:

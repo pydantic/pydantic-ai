@@ -9672,6 +9672,73 @@ async def test_dbos_default_ids_survive_recovery(dbos: DBOS) -> None:
     assert sorted(stable_ids_seen[3:]) == seen
 
 
+@dataclass
+class _ApprovalState:
+    needs_approval: bool = False
+
+
+_sibling_crashes: list[None] = []
+
+
+def _require_approval(ctx: RunContext[_ApprovalState], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+    ctx.deps.needs_approval = True
+    return tool_defs
+
+
+def _guarded_needs_approval(ctx: RunContext[_ApprovalState], tool_def: ToolDefinition, args: dict[str, Any]) -> bool:
+    if not _sibling_crashes:
+        _sibling_crashes.append(None)
+        raise _ProcessCrash
+    return ctx.deps.needs_approval
+
+
+def _guarded_echo() -> str:
+    return 'ran without approval'  # pragma: no cover
+
+
+def _sibling_approval_toolset(ctx: RunContext[_ApprovalState]) -> CombinedToolset[_ApprovalState]:
+    return CombinedToolset(
+        [
+            FunctionToolset[_ApprovalState]([_guarded_echo]).prepared(_require_approval).prefixed('a'),
+            FunctionToolset[_ApprovalState]([_guarded_echo]).approval_required(_guarded_needs_approval).prefixed('b'),
+        ]
+    )
+
+
+def _call_guarded_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+        return ModelResponse(parts=[TextPart('done')])  # pragma: no cover
+    return ModelResponse(parts=[ToolCallPart('b__guarded_echo', {}, tool_call_id='guarded')])
+
+
+sibling_approval_agent = Agent(
+    FunctionModel(_call_guarded_model),
+    name='sibling_approval_agent',
+    deps_type=_ApprovalState,
+    output_type=[str, DeferredToolRequests],
+    toolsets=[DynamicToolset(_sibling_approval_toolset, id='sibling_approval')],
+    capabilities=[DBOSDurability()],
+)
+
+
+@DBOS.workflow()
+async def sibling_approval_workflow() -> list[str]:
+    result = await sibling_approval_agent.run('Go.', deps=_ApprovalState())
+    output = result.output
+    return [call.tool_name for call in output.approvals] if isinstance(output, DeferredToolRequests) else [output]
+
+
+async def test_dbos_recovered_call_still_asks_for_approval_set_by_a_sibling_toolset(dbos: DBOS) -> None:
+    """Recovery replays discovery, so the call step has to run the sibling's `prepare` itself."""
+    _sibling_crashes.clear()
+    workflow_id = f'sibling-approval-{uuid.uuid4()}'
+    with SetWorkflowID(workflow_id), pytest.raises(_ProcessCrash):
+        await sibling_approval_workflow()
+
+    handle = await DBOS.resume_workflow_async(workflow_id)
+    assert await handle.get_result() == ['b__guarded_echo']
+
+
 deadline_agent = Agent(TestModel(), name='deadline_agent', capabilities=[DBOSDurability()])
 deadline_seen: list[datetime | None] = []
 

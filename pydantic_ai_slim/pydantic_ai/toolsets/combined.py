@@ -69,8 +69,8 @@ class CombinedToolset(AbstractToolset[AgentDepsT]):
     async def get_tool_for_tool_def(
         self, tool_def: ToolDefinition, ctx: RunContext[AgentDepsT]
     ) -> ToolsetTool[AgentDepsT]:
-        # A child that can't hold the name isn't listed: for an MCP server, listing is a round trip.
-        toolsets = [toolset for toolset in self.toolsets if toolset._may_hold_tool_name(tool_def.name)]
+        # For an MCP server, listing is a round trip, so skip the children that don't need it.
+        toolsets = [toolset for toolset in self.toolsets if toolset._needs_listing_for(tool_def.name)]
         # A subclass that takes over `get_tools` decides what there is to call.
         if type(self).get_tools is not CombinedToolset.get_tools or len(toolsets) == len(self.toolsets):
             return await super().get_tool_for_tool_def(tool_def, ctx)

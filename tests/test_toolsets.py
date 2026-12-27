@@ -21,6 +21,7 @@ from pydantic_ai import (
     FunctionToolset,
     PrefixedToolset,
     PreparedToolset,
+    RenamedToolset,
     ToolCallPart,
     ToolsetTool,
     WrapperToolset,
@@ -3377,66 +3378,76 @@ def test_apply_walks_combined_and_wrapper_toolsets():
     assert inner2 in visited
 
 
-async def test_combined_toolset_get_tool_for_tool_def_lists_only_children_that_may_hold_the_name():
-    """A prefixed child can't hold a name without its prefix, so it isn't listed to rebuild one."""
+async def test_combined_toolset_get_tool_for_tool_def_skips_only_prefixed_mcp_servers_without_the_name():
+    """A child is skipped when its prefix rules the name out and listing it would run no user function."""
+    pytest.importorskip('mcp')
+    pytest.importorskip('fastmcp')
+    from fastmcp.server import FastMCP
+
+    from pydantic_ai.mcp import MCPToolset
+
     listed: list[str] = []
 
-    class RecordingToolset(FunctionToolset[None]):
-        async def get_tools(self, ctx: RunContext[None]) -> dict[str, ToolsetTool[None]]:
-            listed.append(self.id or '')
-            return await super().get_tools(ctx)
+    def server(tool_name: str) -> FastMCP:
+        mcp_server = FastMCP()
+        mcp_server.tool(name=tool_name)(lambda: tool_name)
+        return mcp_server
 
-    def child(id: str, tool_name: str) -> RecordingToolset:
-        toolset = RecordingToolset(id=id)
-        toolset.add_function(lambda: id, name=tool_name)
+    class Subclassed(MCPToolset[None]):
+        pass
+
+    def recording(toolset: MCPToolset[None], label: str) -> MCPToolset[None]:
+        list_tools = toolset.list_tools
+
+        async def record() -> list[Any]:
+            listed.append(label)
+            return await list_tools()
+
+        toolset.list_tools = record
         return toolset
 
     ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
-    # The prefixes overlap, so a name starting with `a_b_` could belong to either of the first two.
     combined = CombinedToolset(
         [
-            PrefixedToolset(child('one', 'b_echo'), 'a'),
-            PrefixedToolset(child('two', 'ping'), 'a_b'),
-            PrefixedToolset(child('three', 'echo'), 'c'),
+            PrefixedToolset(recording(MCPToolset(server('echo')), 'owner'), 'a'),
+            PrefixedToolset(recording(MCPToolset(server('echo')), 'plain'), 'b'),
+            PrefixedToolset(
+                WrapperToolset(RenamedToolset(recording(MCPToolset(server('echo')), 'renamed'), {'say': 'echo'})), 'c'
+            ),
+            PrefixedToolset(recording(Subclassed(server('echo')), 'subclass'), 'd'),
+            PrefixedToolset(recording(MCPToolset(server('echo')), 'filtered').filtered(lambda ctx, td: True), 'e'),
         ]
     )
-    tool_def = (await combined.get_tools(ctx))['a_b_echo'].tool_def
+    async with combined:
+        tool_def = (await combined.get_tools(ctx))['a_echo'].tool_def
 
-    listed.clear()
-    tool = await combined.get_tool_for_tool_def(tool_def, ctx)
-    assert sorted(listed) == ['one', 'two']
-    assert tool.tool_def == tool_def
-    assert await combined.call_tool('a_b_echo', {}, ctx, tool) == 'one'
+        listed.clear()
+        tool = await combined.get_tool_for_tool_def(tool_def, ctx)
+        assert sorted(listed) == ['filtered', 'owner', 'subclass']
+        assert tool.tool_def == tool_def
 
-    listed.clear()
-    with pytest.raises(KeyError):
-        await combined.get_tool_for_tool_def(ToolDefinition(name='missing'), ctx)
-    assert listed == []
+        listed.clear()
+        with pytest.raises(KeyError):
+            await combined.get_tool_for_tool_def(ToolDefinition(name='missing'), ctx)
+        assert sorted(listed) == ['filtered', 'subclass']
 
 
-async def test_combined_toolset_get_tool_for_tool_def_lists_every_child_it_cannot_rule_out():
-    """A subclass that overrides `get_tools` may offer any name, so it is still listed, or left in charge."""
+async def test_combined_toolset_get_tool_for_tool_def_leaves_a_subclass_in_charge():
+    """A `CombinedToolset` subclass that overrides `get_tools` decides what there is to call."""
+    pytest.importorskip('mcp')
+    pytest.importorskip('fastmcp')
+    from fastmcp.server import FastMCP
 
-    def echo() -> str:
-        return 'echo'
-
-    class Unprefixing(PrefixedToolset[None]):
-        async def get_tools(self, ctx: RunContext[None]) -> dict[str, ToolsetTool[None]]:
-            return await self.wrapped.get_tools(ctx)
+    from pydantic_ai.mcp import MCPToolset
 
     class Hiding(CombinedToolset[None]):
         async def get_tools(self, ctx: RunContext[None]) -> dict[str, ToolsetTool[None]]:
             return {}
 
     ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
-    children = [Unprefixing(FunctionToolset([echo]), 'a'), PrefixedToolset(FunctionToolset[None](), 'b')]
-    combined = CombinedToolset(children)
-    tool_def = (await combined.get_tools(ctx))['echo'].tool_def
-    tool = await combined.get_tool_for_tool_def(tool_def, ctx)
-    assert await combined.call_tool('echo', {}, ctx, tool) == 'echo'
-
+    hiding = Hiding([PrefixedToolset(MCPToolset(FastMCP()), 'a')])
     with pytest.raises(KeyError):
-        await Hiding(children).get_tool_for_tool_def(tool_def, ctx)
+        await hiding.get_tool_for_tool_def(ToolDefinition(name='echo'), ctx)
 
 
 async def test_get_tool_for_tool_def_lists_tools_by_default():
