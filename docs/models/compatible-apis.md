@@ -612,6 +612,27 @@ The [API key documentation](https://docs.oracle.com/en-us/iaas/Content/generativ
 !!! note "Allow API keys in an IAM policy"
     An API key works only once an IAM policy lets API keys use Generative AI. To authorize every key in a compartment, create the policy before the key. To limit the policy to one key, create the key first and use its OCID. See [Adding Key Permissions](https://docs.oracle.com/en-us/iaas/Content/generative-ai/add-api-permission.htm) for the policy statements.
 
+### Qubrid AI {#qubrid-ai}
+
+[Qubrid AI](https://www.qubrid.com/) serves open-weight models from many vendors through an [OpenAI-compatible Chat Completions API](https://www.qubrid.com/docs/chat-completions) at `https://api.qubrid.com/v1`. Pass your [Qubrid API key](https://www.qubrid.com/docs/api-keys) (`QUBRID_API_KEY` in their documentation) as `api_key`:
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
+
+provider = OpenAICompatibleProvider(
+    'qubrid',
+    base_url='https://api.qubrid.com/v1',
+    api_key='your-qubrid-api-key',
+)
+model = OpenAIChatModel('openai/gpt-oss-120b', provider=provider)
+agent = Agent(model)
+...
+```
+
+Model IDs with a `<vendor>/` prefix, such as `openai/gpt-oss-120b`, get the profile of their family, as [Other endpoints](#other-endpoints) explains. IDs without one, such as `deepseek-v4.1-flash`, get the profile OpenAI-compatible APIs share, which ignores the [`thinking`](../capabilities/thinking.md) setting. To control reasoning for those, set [`openai_reasoning_effort`][pydantic_ai.models.openai.OpenAIChatModelSettings.openai_reasoning_effort] to a level Qubrid [lists for the model](https://www.qubrid.com/docs/chat-completions). Reasoning counts toward `max_tokens`, so leave room for it. Qubrid publishes a [model list](https://www.qubrid.com/models) with the current model IDs.
+
 ### Rapid-MLX {#rapid-mlx}
 
 [Rapid-MLX](https://rapidmlx.com) runs open models locally on Apple Silicon Macs and serves an [OpenAI-compatible Chat Completions API](https://rapidmlx.com/docs/openai-compatible-server) at `http://127.0.0.1:8000/v1`. Install it, start a model by its [alias](https://rapidmlx.com/models/), and pass the alias as the model name:
