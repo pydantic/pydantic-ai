@@ -178,6 +178,7 @@ from ..messages import (
     FileUrl,
     FinalResultEvent,
     FinishReason,
+    ImageUrl,
     InstructionBaselinePart,
     InstructionDeltaPart,
     InstructionPart,
@@ -5178,6 +5179,21 @@ async def _download_within_request_budget(url: str, *, allow_local: bool) -> htt
         return response
 
 
+def _explicit_media_type(item: FileUrl) -> str | None:
+    """The `media_type` the caller passed, or `None` if there is none or it is the one the URL implies.
+
+    A serialized history loads the inferred type back as an explicit one, so one that matches what the URL implies
+    may not be the caller's.
+    """
+    media_type = item._media_type or None  # pyright: ignore[reportPrivateUsage]
+    try:
+        if media_type == item._infer_media_type():  # pyright: ignore[reportPrivateUsage]
+            return None
+    except ValueError:
+        pass
+    return media_type
+
+
 @overload
 async def download_item(
     item: FileUrl,
@@ -5211,6 +5227,9 @@ async def download_item(
 
     Set `item.force_download='allow-local'` to allow private IP addresses.
 
+    The media type of a downloaded `ImageUrl` is the one its bytes show, when they are a PNG, JPEG, GIF, WebP,
+    HEIC, HEIF, AVIF, BMP or TIFF image, unless you passed a `media_type` that differs from the one the URL implies.
+
     Args:
         item: The item to download.
         data_format: The format to return the content in:
@@ -5223,7 +5242,9 @@ async def download_item(
             - `extension`: The media type as an extension.
 
     Raises:
-        UserError: If the URL points to a YouTube video.
+        UserError: If the URL points to a YouTube video, or if the content of an `ImageUrl` is not a recognized
+            image while its media type is one of the image types above, unless it is an ICO, SVG or JPEG 2000 image
+            or you passed a `media_type` that differs from the one the URL implies.
         ValueError: If the URL uses an unsupported protocol or targets a private/internal
             IP address (unless allow-local is set), the body exceeds 50 MiB, or the downloads of one model
             request exceed 500 MiB in total.
@@ -5235,22 +5256,26 @@ async def download_item(
     response = await _download_within_request_budget(item.url, allow_local=allow_local)
 
     # A media type the caller passed explicitly is the only way to correct a wrong server type, so it wins.
-    media_type = item._media_type or None  # pyright: ignore[reportPrivateUsage]
-    if media_type is not None:
-        # A serialized history loads the inferred type back as an explicit one, so one that matches what
-        # the URL implies may not be the caller's and doesn't override the server.
-        try:
-            if media_type == item._infer_media_type():  # pyright: ignore[reportPrivateUsage]
-                media_type = None
-        except ValueError:
-            pass
+    media_type = _explicit_media_type(item)
     if media_type is None:
         content_type = response.headers.get('content-type', '').split(';')[0].strip()
         # Generic binary types (S3 serves `binary/octet-stream`) say nothing, so infer from the URL instead.
-        if content_type.lower() in ('', 'application/octet-stream', 'binary/octet-stream'):
-            media_type = item.media_type
-        else:
+        if content_type.lower() not in ('', 'application/octet-stream', 'binary/octet-stream'):
             media_type = content_type
+
+        if isinstance(item, ImageUrl):
+            # Imported here because `pydantic_ai.images` imports this module.
+            from ..images._media_type import image_media_type_from_bytes, verified_image_media_type
+
+            # The bytes are sniffed before inferring from the URL, which may have no extension to infer from.
+            media_type = verified_image_media_type(
+                response.content,
+                media_type or image_media_type_from_bytes(response.content) or item.media_type,
+                url=item.url,
+                server_type=content_type or None,
+            )
+        else:
+            media_type = media_type or item.media_type
 
     data_type = media_type
     if type_format == 'extension':

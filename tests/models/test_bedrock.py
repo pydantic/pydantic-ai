@@ -17,6 +17,7 @@ from typing import Any, Literal, cast
 import anyio
 import anyio.from_thread
 import anyio.to_thread
+import httpx2
 import pytest
 from _pytest.mark import ParameterSet
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -99,7 +100,7 @@ from pydantic_ai.usage import RunUsage, UsageLimits
 from .._inline_snapshot import snapshot
 from ..cassette_utils import request_json, single_request_body
 from ..conftest import IsDatetime, IsInstance, IsNow, IsStr, TestEnv, legacy_retry_prompt_part, try_import
-from .conftest import capture_bedrock_request_bodies, stream_bedrock_converse_mock
+from .conftest import capture_bedrock_request_bodies, mock_downloads, stream_bedrock_converse_mock
 
 with try_import() as imports_successful:
     from botocore.awsrequest import AWSPreparedRequest, AWSResponse, HTTPHeaders
@@ -10276,3 +10277,63 @@ async def test_non_json_response_body_raises_model_api_error(
     assert exc_info.value.message.startswith(message)
     if call == 'stream':
         assert isinstance(exc_info.value.__cause__, EventStreamParserError)
+
+
+@pytest.mark.vcr(ignore_hosts=['93.184.215.14'])
+@pytest.mark.parametrize(
+    ('url', 'content', 'content_type', 'image_format'),
+    [
+        pytest.param('https://93.184.215.14/a.png', b'\xff\xd8\xff\xe0', 'image/png', 'jpeg', id='bytes-decide'),
+        pytest.param('https://93.184.215.14/render', b'GIF89a', 'text/html', 'gif', id='no-extension'),
+        pytest.param('https://93.184.215.14/a.png', b'\x00\x00\x01\x00', 'text/html', 'png', id='pass-through'),
+    ],
+)
+async def test_image_url_format_from_bytes(
+    allow_model_requests: None,
+    url: str,
+    content: bytes,
+    content_type: str,
+    image_format: str,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: MockerFixture,
+):
+    """Mocked, since the request has to carry bytes a recording can't pair with a server header and URL."""
+    mock_downloads(
+        monkeypatch,
+        lambda request: httpx2.Response(200, content=content, headers={'content-type': content_type}, request=request),
+    )
+    provider = BedrockProvider(region_name='us-east-1', aws_access_key_id='test', aws_secret_access_key='test')
+    model = BedrockConverseModel('us.amazon.nova-lite-v1:0', provider=provider)
+    converse = mocker.patch.object(model.client, 'converse')
+    converse.return_value = {
+        'output': {'message': {'role': 'assistant', 'content': [{'text': 'ok'}]}},
+        'usage': {'inputTokens': 1, 'outputTokens': 1, 'totalTokens': 2},
+        'stopReason': 'end_turn',
+    }
+
+    await Agent(model).run([ImageUrl(url=url)])
+
+    assert converse.call_args.kwargs['messages'][0]['content'] == [
+        {'image': {'format': image_format, 'source': {'bytes': content}}}
+    ]
+
+
+@pytest.mark.vcr(ignore_hosts=['93.184.215.14'])
+async def test_image_url_non_image_sent_as_image(
+    allow_model_requests: None, monkeypatch: pytest.MonkeyPatch, mocker: MockerFixture
+):
+    """Bedrock is sent the format the URL implies, so that label is checked even when the server gave another type."""
+    mock_downloads(
+        monkeypatch,
+        lambda request: httpx2.Response(
+            200, content=b'<html></html>', headers={'content-type': 'text/html'}, request=request
+        ),
+    )
+    provider = BedrockProvider(region_name='us-east-1', aws_access_key_id='test', aws_secret_access_key='test')
+    model = BedrockConverseModel('us.amazon.nova-lite-v1:0', provider=provider)
+    converse = mocker.patch.object(model.client, 'converse')
+
+    with pytest.raises(UserError, match="not an image; the server gave media type 'text/html'"):
+        await Agent(model).run([ImageUrl(url='https://93.184.215.14/a.png')])
+
+    converse.assert_not_called()

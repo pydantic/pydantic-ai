@@ -4453,16 +4453,6 @@ UNRECOGNIZED_BYTES = b'opaque'
             id='bytes-contradict-url-and-server',
         ),
         pytest.param(
-            'https://93.184.215.14/photo.jpg',
-            'application/octet-stream',
-            UNRECOGNIZED_BYTES,
-            'image/jpeg',
-            id='generic-type',
-        ),
-        pytest.param(
-            'https://93.184.215.14/photo.jpg', 'text/html', UNRECOGNIZED_BYTES, 'image/jpeg', id='non-image-type'
-        ),
-        pytest.param(
             'https://93.184.215.14/anim.gif', 'image/jpeg', GIF_BYTES, 'image/gif', id='gif-bytes-server-jpeg'
         ),
         pytest.param(
@@ -4481,7 +4471,7 @@ async def test_image_url_force_download_media_type(
     media_type: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A force-downloaded image is sent with the type its bytes sniff to, else the type its URL implies.
+    """A force-downloaded image is sent with the type its bytes sniff to.
 
     The download is mocked, not recorded: it needs an image CDN that serves a type other than its URL's extension,
     which no provider endpoint can be made to record. The Anthropic client is mocked too, because the request has to
@@ -4510,7 +4500,7 @@ async def test_image_url_force_download_media_type(
 async def test_image_url_force_download_unrecognized_bytes_without_url_type(
     allow_model_requests: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Bytes Claude can't read behind a URL with no extension still fail locally, as they did before the bytes were sniffed.
+    """Unrecognized bytes of a generic type behind a URL with no extension fail locally: there is no type to send.
 
     Not a VCR test: the error is raised before any request, so a recording would add nothing; the download is mocked
     like the others here.
@@ -4518,7 +4508,7 @@ async def test_image_url_force_download_unrecognized_bytes_without_url_type(
     mock_downloads(
         monkeypatch,
         lambda request: httpx2.Response(
-            200, content=UNRECOGNIZED_BYTES, headers={'content-type': 'image/png'}, request=request
+            200, content=UNRECOGNIZED_BYTES, headers={'content-type': 'application/octet-stream'}, request=request
         ),
     )
     response = completion_message([BetaTextBlock(text='ok', type='text')], BetaUsage(input_tokens=5, output_tokens=6))
@@ -4527,6 +4517,29 @@ async def test_image_url_force_download_unrecognized_bytes_without_url_type(
 
     with pytest.raises(ValueError, match='Could not infer media type'):
         await Agent(m).run([ImageUrl(url='https://93.184.215.14/render?id=42', force_download=True)])
+
+    assert get_mock_chat_completion_kwargs(mock_client) == []
+
+
+@pytest.mark.vcr(ignore_hosts=['93.184.215.14'])
+async def test_image_url_force_download_non_image_sent_as_image(
+    allow_model_requests: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Claude is sent the type the URL implies, so that label is checked even when the server gave a non-image type.
+
+    Not a VCR test: the error is raised before any request.
+    """
+    mock_downloads(
+        monkeypatch,
+        lambda request: httpx2.Response(
+            200, content=UNRECOGNIZED_BYTES, headers={'content-type': 'text/html'}, request=request
+        ),
+    )
+    mock_client = MockAnthropic.create_mock([])
+    m = AnthropicModel('claude-haiku-5-5', provider=AnthropicProvider(anthropic_client=mock_client))
+
+    with pytest.raises(UserError, match="not an image; the server gave media type 'text/html'"):
+        await Agent(m).run([ImageUrl(url='https://93.184.215.14/photo.jpg', force_download=True)])
 
     assert get_mock_chat_completion_kwargs(mock_client) == []
 

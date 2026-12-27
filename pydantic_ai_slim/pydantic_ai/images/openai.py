@@ -354,7 +354,8 @@ class OpenAIImageGenerationModel(ImageGenerationModel):
             # OpenAI echoes the requested `output_format` even when it returns bytes in a different
             # format (openai-node#1850), so trust the actual bytes rather than attach an unverified
             # media type to arbitrary data.
-            if (sniffed_media_type := image_media_type_from_bytes(image_data)) is None:
+            sniffed_media_type = image_media_type_from_bytes(image_data)
+            if sniffed_media_type is None or sniffed_media_type not in _INPUT_EXTENSIONS:
                 raise UnexpectedModelBehavior(
                     'OpenAI image generation response did not contain a recognized image format',
                     _response_body(response),

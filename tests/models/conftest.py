@@ -225,7 +225,7 @@ def serve_images(monkeypatch: pytest.MonkeyPatch, *, force_download: bool = Fals
     mock_downloads(
         monkeypatch,
         lambda request: httpx2.Response(
-            200, content=b'x' * 1024, headers={'content-type': 'image/png'}, request=request
+            200, content=b'\x89PNG' + b'x' * 1020, headers={'content-type': 'image/png'}, request=request
         ),
     )
     return [ImageUrl(url=f'https://93.184.215.14/img{i}.png', force_download=force_download) for i in range(3)]

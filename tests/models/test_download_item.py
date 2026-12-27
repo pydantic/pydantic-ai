@@ -1,3 +1,4 @@
+import base64
 import re
 from collections.abc import Sequence
 from unittest.mock import patch
@@ -479,14 +480,18 @@ async def test_download_item_media_type_precedence(
     A mock transport serves each header, since a recording can't pair every server header with every URL.
     """
 
+    content = {'image/png': b'\x89PNG', 'image/jpeg': b'\xff\xd8\xff', 'image/webp': b'RIFF\x00\x00\x00\x00WEBP'}[
+        expected_media_type
+    ]
+
     def handle_request(request: httpx2.Request) -> httpx2.Response:
-        return httpx2.Response(200, content=b'\x89PNG', headers=headers, request=request)
+        return httpx2.Response(200, content=content, headers=headers, request=request)
 
     mock_downloads(monkeypatch, handle_request)
 
     downloaded_item = await download_item(url, data_format='base64_uri')
     assert downloaded_item == {
-        'data': f'data:{expected_media_type};base64,iVBORw==',
+        'data': f'data:{expected_media_type};base64,{base64.b64encode(content).decode()}',
         'data_type': expected_media_type,
     }
 
@@ -547,3 +552,118 @@ async def test_a_file_url_download_refuses_local_urls_unless_opted_in(monkeypatc
         )
 
     assert allow_local_calls == [False, True]
+
+
+def _ftyp(*brands: bytes) -> bytes:
+    """An `ftyp` box with `brands[0]` as the major brand and the rest as compatible brands."""
+    body = b'ftyp' + brands[0] + bytes(4) + b''.join(brands[1:])
+    return (len(body) + 4).to_bytes(4, 'big') + body
+
+
+def _serve(monkeypatch: pytest.MonkeyPatch, content: bytes, content_type: str | None) -> None:
+    headers = {} if content_type is None else {'content-type': content_type}
+    mock_downloads(monkeypatch, lambda request: httpx2.Response(200, content=content, headers=headers, request=request))
+
+
+@pytest.mark.parametrize(
+    ('content', 'media_type'),
+    (
+        pytest.param(b'\x89PNG\r\n\x1a\n', 'image/png', id='png'),
+        pytest.param(b'\xff\xd8\xff\xe0', 'image/jpeg', id='jpeg'),
+        pytest.param(b'GIF87a', 'image/gif', id='gif87a'),
+        pytest.param(b'GIF89a', 'image/gif', id='gif89a'),
+        pytest.param(b'RIFF\x00\x00\x00\x00WEBP', 'image/webp', id='webp'),
+        pytest.param(b'BM' + bytes(12) + (40).to_bytes(4, 'little'), 'image/bmp', id='bmp'),
+        pytest.param(b'II*\x00\x08\x00\x00\x00', 'image/tiff', id='tiff-little-endian'),
+        pytest.param(b'MM\x00*\x00\x00\x00\x08', 'image/tiff', id='tiff-big-endian'),
+        pytest.param(b'II+\x00\x08\x00\x00\x00', 'image/tiff', id='bigtiff'),
+        pytest.param(_ftyp(b'heic', b'mif1'), 'image/heic', id='heic'),
+        pytest.param(_ftyp(b'mif1', b'heic'), 'image/heic', id='heic-compatible-brand'),
+        pytest.param(_ftyp(b'mif1'), 'image/heif', id='heif'),
+        pytest.param(_ftyp(b'mif1', b'avif'), 'image/avif', id='avif'),
+    ),
+)
+@pytest.mark.parametrize('content_type', ['image/png', 'text/html', 'application/octet-stream'])
+async def test_download_item_labels_an_image_from_its_bytes(
+    content: bytes, media_type: str, content_type: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Whatever the server calls a recognized image, and whether or not the URL has an extension, the bytes decide.
+
+    A mock transport serves the bytes, since a recording can't pair each signature with each server header.
+    """
+    _serve(monkeypatch, content, content_type)
+
+    downloaded_item = await download_item(ImageUrl(url='https://93.184.215.14/render'), data_format='bytes')
+
+    assert downloaded_item == {'data': content, 'data_type': media_type}
+
+
+@pytest.mark.parametrize(
+    ('content', 'content_type'),
+    (
+        pytest.param(b'<!doctype html><svg></svg>', 'image/png', id='html-with-inline-svg'),
+        pytest.param(b'%PDF-1.7', 'image/jpeg', id='pdf'),
+        pytest.param(b'hello', 'IMAGE/JPG', id='alias-in-capitals'),
+        pytest.param(b'BMW,Audi\n1,2\n', 'image/bmp', id='text-starting-bm'),
+        pytest.param(b'....ftypavif', 'image/avif', id='text-holding-ftyp'),
+        pytest.param(_ftyp(b'isom', b'mp42'), 'image/heic', id='video-ftyp'),
+        pytest.param(b'\n\x89PNG\r\n\x1a\n', 'image/png', id='leading-newline'),
+        pytest.param(b'<!--a-->' * 100 + b'x', 'image/png', id='many-comments'),
+        pytest.param(b'<svg/>'.rjust(1100), 'image/png', id='svg-past-the-first-kib'),
+        pytest.param(b'hello', None, id='type-from-the-url'),
+    ),
+)
+async def test_download_item_refuses_a_non_image_labelled_as_one(
+    content: bytes, content_type: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Mocked because no recording can pair each of these bytes with each server header."""
+    _serve(monkeypatch, content, content_type)
+
+    with pytest.raises(
+        UserError, match=re.escape("`ImageUrl` 'https://93.184.215.14/a.png' returned content that is not")
+    ):
+        await download_item(ImageUrl(url='https://93.184.215.14/a.png'), data_format='bytes')
+
+
+@pytest.mark.parametrize(
+    ('item', 'content', 'content_type', 'media_type'),
+    (
+        pytest.param(ImageUrl('https://93.184.215.14/a.png'), b'\x00\x00\x01\x00', 'image/png', 'image/png', id='ico'),
+        pytest.param(
+            ImageUrl('https://93.184.215.14/a.png'),
+            b'\x00\x00\x00\x0cjP  \r\n\x87\n',
+            'image/png',
+            'image/png',
+            id='jp2',
+        ),
+        pytest.param(ImageUrl('https://93.184.215.14/a.png'), b'\xff\x4f\xff\x51', 'image/png', 'image/png', id='j2k'),
+        pytest.param(
+            ImageUrl('https://93.184.215.14/a.png'),
+            b'\xef\xbb\xbf<?xml version="1.0"?>\n<!-- logo -->\n<!DOCTYPE svg [<!ENTITY a "b">]>\n<svg:svg/>',
+            'image/png',
+            'image/png',
+            id='svg',
+        ),
+        pytest.param(
+            ImageUrl('https://93.184.215.14/a.svg'), b'hello', 'image/svg+xml', 'image/svg+xml', id='no-signature-type'
+        ),
+        pytest.param(ImageUrl('https://93.184.215.14/a.png'), b'hello', 'text/html', 'text/html', id='non-image-type'),
+        pytest.param(
+            ImageUrl('https://93.184.215.14/a.png'), b'BMW,Audi\n', 'text/csv', 'text/csv', id='text-starting-bm'
+        ),
+        pytest.param(
+            ImageUrl('https://93.184.215.14/a.png', media_type='image/jpeg'),
+            b'hello',
+            'image/png',
+            'image/jpeg',
+            id='explicit',
+        ),
+    ),
+)
+async def test_download_item_leaves_an_unrecognized_file_as_it_is(
+    item: ImageUrl, content: bytes, content_type: str, media_type: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Mocked because no recording can pair each of these bytes with each server header."""
+    _serve(monkeypatch, content, content_type)
+
+    assert await download_item(item, data_format='bytes') == {'data': content, 'data_type': media_type}

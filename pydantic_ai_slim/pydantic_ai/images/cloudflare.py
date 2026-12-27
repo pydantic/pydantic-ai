@@ -134,7 +134,7 @@ class CloudflareImageGenerationModel(ImageGenerationModel):
             raise
         data = _image_data(response)
         media_type = image_media_type_from_bytes(data)
-        if media_type is None:
+        if media_type not in ('image/png', 'image/jpeg', 'image/webp'):
             raise UnexpectedModelBehavior('Cloudflare returned unrecognized or empty image data.')
         return ImageGenerationResult(
             images=[

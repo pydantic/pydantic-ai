@@ -96,6 +96,7 @@ from pydantic_ai.exceptions import (
     UserError,
     _FeatureUnsupportedNotImplementedError,  # pyright: ignore[reportPrivateUsage]
 )
+from pydantic_ai.images._media_type import image_media_type_from_bytes, verified_image_media_type
 from pydantic_ai.messages import (
     ERROR_OUTCOMES,
     RETURN_VALUE_KEY,
@@ -108,6 +109,7 @@ from pydantic_ai.models import (
     ModelRequestParameters,
     StreamedResponse,
     _download_item,  # pyright: ignore[reportPrivateUsage]
+    _explicit_media_type,  # pyright: ignore[reportPrivateUsage]
     _request_scoped_suffix_start,  # pyright: ignore[reportPrivateUsage]
     _request_scoped_tail_texts,  # pyright: ignore[reportPrivateUsage]
     _sendable_request_parts,  # pyright: ignore[reportPrivateUsage]
@@ -2388,6 +2390,34 @@ class BedrockConverseModel(Model[BaseClient]):
             _insert_cache_point_before_trailing_documents(content, cache_point, replace_existing=True)
 
     @staticmethod
+    async def _map_image_url(file: ImageUrl) -> ContentBlockUnionTypeDef:
+        """Map an image URL to an image block, naming the format its bytes show."""
+        source: DocumentSourceTypeDef
+        media_type: str | None = None
+        if file.url.startswith('s3://'):
+            source = _parse_s3_source(file.url)
+        else:
+            # `type_format='extension'` would raise for an image type the URL's extension doesn't cover.
+            downloaded = await _download_item(file, data_format='bytes', type_format='mime')
+            data = downloaded['data']
+            source = {'bytes': data}
+            if _explicit_media_type(file) is None:
+                media_type = verified_image_media_type(
+                    data,
+                    image_media_type_from_bytes(data) or file.media_type,
+                    url=file.url,
+                    server_type=downloaded['data_type'],
+                )
+
+        if media_type is not None:
+            return _make_image_block(media_type.split('/', 1)[1], source)
+        try:
+            format = file.format
+        except ValueError:
+            format = file.media_type.split('/', 1)[1]
+        return _make_image_block(format, source)
+
+    @staticmethod
     async def _map_file_to_content_block(
         file: ImageUrl | DocumentUrl | VideoUrl | BinaryContent,
         document_count: Iterator[int],
@@ -2417,6 +2447,9 @@ class BedrockConverseModel(Model[BaseClient]):
                     f'Unsupported binary content type for Bedrock: {file.media_type}',
                 )
 
+        if isinstance(file, ImageUrl):
+            return await BedrockConverseModel._map_image_url(file)
+
         if file.url.startswith('s3://'):
             source = _parse_s3_source(file.url)
         else:
@@ -2432,9 +2465,7 @@ class BedrockConverseModel(Model[BaseClient]):
         except ValueError:
             format = file.media_type.split('/', 1)[1]
 
-        if isinstance(file, ImageUrl):
-            return _make_image_block(format, source)
-        elif isinstance(file, DocumentUrl):
+        if isinstance(file, DocumentUrl):
             return _make_document_block(
                 f'Document {next(document_count)}', format, source, include_citations=include_citations
             )
