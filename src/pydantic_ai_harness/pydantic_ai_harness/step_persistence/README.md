@@ -615,7 +615,9 @@ falling back to an older one, and `list_snapshots` skips and logs each such
 snapshot. Saving the same message again keeps the stored row, so it does not
 repair it. `compact_inline_snapshots()` logs a mismatching row and leaves it
 as it is. History held inline in a snapshot row, and externalized media, are
-not part of this check.
+not part of this check. The check catches hand edits and corruption: a writer
+who changes a row and its key together passes it
+([#9208](https://github.com/pydantic/pydantic-ai/issues/9208)).
 
 Databases from earlier releases keep working: their rows hold history and
 instructions inline and still read, and new snapshots store messages and long

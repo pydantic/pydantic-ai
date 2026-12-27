@@ -1385,7 +1385,9 @@ class TestSqliteStoresEachMessageOnce:
             key = hashlib.sha256(text.encode()).hexdigest()
             conn.execute('UPDATE snapshot_messages SET sha256 = ?, message = ? WHERE sha256 = ?', (key, text, msg_sha))
             conn.execute('UPDATE snapshot_message_refs SET sha256 = ? WHERE sha256 = ?', (key, msg_sha))
-            conn.execute('UPDATE snapshot_message_instructions SET message_sha256 = ?', (key,))
+            conn.execute(
+                'UPDATE snapshot_message_instructions SET message_sha256 = ? WHERE message_sha256 = ?', (key, msg_sha)
+            )
 
         with pytest.raises(ValueError, match='not a string'):
             await store.latest_snapshot(run_id='r1')
