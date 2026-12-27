@@ -82,6 +82,7 @@ from ...exceptions import (
     _TokenCountingUnavailableError,  # pyright: ignore[reportPrivateUsage]
 )
 from ...messages import (
+    INTERRUPTED_TOOL_RETURN_CONTENT,
     AudioUrl,
     BinaryContent,
     CachePoint,
@@ -1716,7 +1717,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         if not tools and not history_declared_tool_names:
             tool_choice = None
 
-        previous_response_id, conversation_id, new_messages = await self._resolve_server_side_state(
+        previous_response_id, conversation_id, new_messages, lost_call_ids = await self._resolve_server_side_state(
             model_settings, messages, chained_instructions=chained_instructions
         )
         server_computer_calls = self._server_stored_computer_calls(
@@ -1744,6 +1745,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             server_computer_calls=server_computer_calls,
             server_tool_search_call_ids=server_tool_search_call_ids,
         )
+        _answer_lost_calls(openai_messages, lost_call_ids)
         reasoning = self._translate_thinking(model_settings, effort_request_parameters)
 
         system_prompt_role = profile.get('openai_system_prompt_role', None) or 'system'
@@ -2847,9 +2849,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             if isinstance(m, ModelResponse) and self._is_compaction_boundary(m):
                 # Continue from the compaction item instead of restoring the older server-side context.
                 return None, messages, True
-            # A cut-off response may never have been stored, or have finished server-side with tool calls the
-            # history lacks, so it's sent as input after an earlier response instead of being continued from.
-            if isinstance(m, ModelResponse) and self.accepts_server_state(m) and not self._stream_cut_off(m):
+            if isinstance(m, ModelResponse) and self.accepts_server_state(m) and not self._run_was_cut_off(m):
                 at_boundary = self._chain_break(
                     m, messages[:index], store, websocket_mode=websocket_mode, chained_instructions=chained_instructions
                 )
@@ -2862,6 +2862,15 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         if previous_response_id and (allow_no_new_messages or trimmed_messages):
             return previous_response_id, list(reversed(trimmed_messages)), False
         return None, messages, False
+
+    @staticmethod
+    def _run_was_cut_off(response: ModelResponse) -> bool:
+        """Whether the run was cut off from `response`, which a request then sends as input instead of continuing from.
+
+        OpenAI may never have stored such a response, or have finished it with tool calls the history lacks. One whose
+        stream just ended early is still continued from: the run acts on it, and the server may well hold it.
+        """
+        return response.state == 'interrupted' and response.finish_reason is None
 
     def _chain_break(
         self,
@@ -2963,7 +2972,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         messages: list[ModelMessage],
         *,
         chained_instructions: Sequence[str],
-    ) -> tuple[str | None, str | None, list[ModelMessage]]:
+    ) -> tuple[str | None, str | None, list[ModelMessage], list[str]]:
         previous_response_id_setting = model_settings.get('openai_previous_response_id')
         conversation_id_setting = model_settings.get('openai_conversation_id')
         if previous_response_id_setting is not None and conversation_id_setting is not None:
@@ -2973,10 +2982,10 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             )
 
         if conversation_id_setting is not None:
-            conversation_id, messages = await self._resolve_conversation_id(
+            conversation_id, messages, lost_call_ids = await self._resolve_conversation_id(
                 conversation_id_setting, messages, model_settings
             )
-            return None, conversation_id, messages
+            return None, conversation_id, messages, lost_call_ids
 
         previous_response_id, messages = self._resolve_previous_response_id(
             previous_response_id_setting,
@@ -2985,14 +2994,14 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             websocket_mode=model_settings.get('openai_transport') == 'websocket',
             chained_instructions=chained_instructions,
         )
-        return previous_response_id, None, messages
+        return previous_response_id, None, messages, []
 
     async def _resolve_conversation_id(
         self,
         setting: Literal['auto'] | str,
         messages: list[ModelMessage],
         model_settings: OpenAIResponsesModelSettings,
-    ) -> tuple[str | None, list[ModelMessage]]:
+    ) -> tuple[str | None, list[ModelMessage], list[str]]:
         if setting == 'auto':
             # Agent runs stamp the active Pydantic AI conversation ID on the final request.
             # Direct model calls may still pass an empty message list.
@@ -3011,8 +3020,10 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         *,
         openai_conversation_id: str | None = None,
         pydantic_ai_conversation_id: str | None = None,
-    ) -> tuple[str | None, list[ModelMessage]]:
-        """The OpenAI conversation to send to, and the messages after the last response it holds.
+    ) -> tuple[str | None, list[ModelMessage], list[str]]:
+        """The OpenAI conversation to send to, the messages after the last response it holds, and its lost calls.
+
+        Lost calls are the ones the conversation holds for that response and `messages` don't, by `call_id`.
 
         Without such a response, every message is sent, to `openai_conversation_id` if one is given, or else to
         the conversation of a response it doesn't hold.
@@ -3028,13 +3039,14 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             ):
                 candidate = m.provider_details and m.provider_details.get('conversation_id')
                 if isinstance(candidate, str) and conversation_id in (None, candidate):
-                    if await self._conversation_holds(candidate, m, model_settings):
-                        return candidate, list(reversed(trimmed_messages))
+                    lost_call_ids = await self._conversation_holds(candidate, m, trimmed_messages, model_settings)
+                    if lost_call_ids is not None:
+                        return candidate, list(reversed(trimmed_messages)), lost_call_ids
                     # Send this response again, with what came before it, to the same conversation.
                     conversation_id = candidate
             trimmed_messages.append(m)
 
-        return conversation_id, messages
+        return conversation_id, messages, []
 
     @staticmethod
     def _stream_cut_off(response: ModelResponse) -> bool:
@@ -3046,9 +3058,13 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         return (response.state == 'interrupted' or ended_early) and response.finish_reason is None
 
     async def _conversation_holds(
-        self, conversation_id: str, response: ModelResponse, model_settings: OpenAIResponsesModelSettings
-    ) -> bool:
-        """Whether the OpenAI conversation holds `response`.
+        self,
+        conversation_id: str,
+        response: ModelResponse,
+        later_messages: Sequence[ModelMessage],
+        model_settings: OpenAIResponsesModelSettings,
+    ) -> list[str] | None:
+        """`None` if the OpenAI conversation lacks `response`, else the calls it holds for it that are lost.
 
         OpenAI adds a response's input and output items to its conversation only once the response completes.
         A response whose stream dropped, was cancelled, or ended before its terminal event may have completed
@@ -3064,7 +3080,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         again, and a tool result whose call the conversation lacks.
         """
         if not self._stream_cut_off(response):
-            return True
+            return []
         ended_early = response.state == 'incomplete'
         item_ids = {
             part.id
@@ -3072,13 +3088,52 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             if not isinstance(part, NativeToolReturnPart | NativeToolSearchReturnPart) and part.id
         }
         if not item_ids:
-            return ended_early
+            return [] if ended_early else None
         extra_headers, timeout = self._build_request_options(model_settings)
         with map_api_errors(self.model_name, self._provider.model_id_namespace), map_decode_errors(self.model_name):
             items = await with_max_retries(self.client, model_settings).conversations.items.list(
                 conversation_id, order='desc', limit=100, extra_headers=extra_headers, timeout=timeout
             )
-        return not item_ids.isdisjoint(item.id for item in items.data) or (ended_early and items.has_more is True)
+        if not item_ids.isdisjoint(item.id for item in items.data):
+            return await self._lost_call_ids(response, later_messages, model_settings)
+        return [] if ended_early and items.has_more is True else None
+
+    async def _lost_call_ids(
+        self,
+        response: ModelResponse,
+        later_messages: Sequence[ModelMessage],
+        model_settings: OpenAIResponsesModelSettings,
+    ) -> list[str]:
+        """The `call_id`s of the function calls OpenAI made in `response` that the history neither has nor answers.
+
+        OpenAI can finish a response after its stream was cut off, and it rejects the next request until each of
+        its calls has an output. If the response can't be retrieved, none are reported.
+        """
+        if response.provider_response_id is None:
+            return []
+        extra_headers, timeout = self._build_request_options(model_settings)
+        try:
+            # Not `_responses_retrieve`, whose errors are about resuming a background job.
+            retrieved = await with_max_retries(self.client, model_settings).responses.retrieve(
+                response_id=response.provider_response_id, extra_headers=extra_headers, timeout=timeout
+            )
+            call_ids = [item.call_id for item in retrieved.output if item.type == 'function_call']
+        except Exception:
+            # The request then goes out without the extra outputs, and OpenAI says if it needs them.
+            return []
+        known = {
+            split_combined_tool_call_id(part.tool_call_id)[0]
+            for part in response.parts
+            if isinstance(part, ToolCallPart | NativeToolCallPart)
+        }
+        known.update(
+            split_combined_tool_call_id(part.tool_call_id)[0]
+            for message in later_messages
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, ToolReturnPart)
+        )
+        return [call_id for call_id in call_ids if call_id not in known]
 
     async def _map_messages(
         self,
@@ -4394,6 +4449,22 @@ def flush_function_call_segment(grouped_parts: list[ModelResponsePart], segment:
     grouped_parts.extend(part for part in segment if not isinstance(part, ToolCallPart))
     grouped_parts.extend(part for part in segment if isinstance(part, ToolCallPart))
     segment.clear()
+
+
+def _answer_lost_calls(openai_messages: list[responses.ResponseInputItemParam], call_ids: Sequence[str]) -> None:
+    """Add an interrupted output for each of `call_ids`, after the last function call output, or else first."""
+    position = next(
+        (
+            index + 1
+            for index in reversed(range(len(openai_messages)))
+            if openai_messages[index].get('type') == 'function_call_output'
+        ),
+        0,
+    )
+    openai_messages[position:position] = [
+        FunctionCallOutput(type='function_call_output', call_id=call_id, output=INTERRUPTED_TOOL_RETURN_CONTENT)
+        for call_id in call_ids
+    ]
 
 
 def split_combined_tool_call_id(combined_id: str) -> tuple[str, str | None]:

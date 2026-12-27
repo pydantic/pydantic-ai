@@ -223,10 +223,16 @@ class _ConversationTransport:
 
     turns: list[httpx2.Response]
     conversation_items: list[dict[str, Any]]
+    retrieved: httpx2.Response | None = None
+    """What retrieving a response returns, a 404 by default."""
     bodies: list[dict[str, Any]] = field(default_factory=list[dict[str, Any]])
+    retrievals: list[str] = field(default_factory=list[str])
     item_lookups: list[str] = field(default_factory=list[str])
 
     async def handle(self, request: httpx2.Request) -> httpx2.Response:
+        if request.method == 'GET' and request.url.path.startswith('/v1/responses/'):
+            self.retrievals.append(request.url.path)
+            return self.retrieved or httpx2.Response(404, json={'error': {'message': 'Response not found.'}})
         if request.method == 'GET':
             self.item_lookups.append(str(request.url))
             return httpx2.Response(
@@ -608,7 +614,7 @@ class _PagedConversationTransport(_ConversationTransport):
     """A `_ConversationTransport` that lists only the newest `limit` items of the conversation, as OpenAI pages them."""
 
     async def handle(self, request: httpx2.Request) -> httpx2.Response:
-        if request.method == 'GET':
+        if request.method == 'GET' and request.url.path.endswith('/items'):
             self.item_lookups.append(str(request.url))
             limit = int(request.url.params['limit'])
             return httpx2.Response(
@@ -844,5 +850,115 @@ async def test_openai_previous_response_id_auto_skips_cut_off_response(
     assert continuation['input'] == [
         {'role': 'user', 'content': 'Look up a value'},
         *_RESENT_AFTER_CUT_OFF[cut_off],
+        {'role': 'user', 'content': 'Continue'},
+    ]
+
+
+def _function_call_json(call_id: str) -> dict[str, Any]:
+    return {
+        'type': 'function_call',
+        'id': f'fc_{call_id}',
+        'call_id': call_id,
+        'name': 'lookup',
+        'arguments': '{}',
+        'status': 'completed',
+    }
+
+
+@pytest.mark.vcr(ignore_hosts=['api.openai.com'])
+@pytest.mark.parametrize('retrievable', [True, False], ids=['retrieved', 'not-found'])
+async def test_openai_conversation_id_answers_calls_the_history_lacks(allow_model_requests: None, retrievable: bool):
+    """OpenAI can finish a response after its stream was cut off, with more function calls than the history holds, and
+    rejects the next request until each has an output. Each missing call gets an interrupted one, found by retrieving
+    the response. When that fails, the request goes out with what the history holds. A completed response isn't
+    retrieved.
+
+    A mock transport stands in for a cassette: no real provider drops a stream on demand.
+    """
+    completed = {
+        **_FINAL_MESSAGE_JSON,
+        'id': 'resp_001',
+        'output': [_function_call_json('call_1'), _function_call_json('call_2'), _function_call_json('call_3')],
+    }
+    transport = _ConversationTransport(
+        turns=[
+            httpx2.Response(
+                200,
+                stream=_DroppedStream(_lookup_call_events('resp_001', 'call_1', completed=False)),
+                headers={'content-type': 'text/event-stream'},
+            ),
+            httpx2.Response(200, json=_FINAL_MESSAGE_JSON),
+            httpx2.Response(200, json=_FINAL_MESSAGE_JSON),
+        ],
+        conversation_items=_COMMITTED_LOOKUP_CALL,
+        retrieved=httpx2.Response(200, json=completed) if retrievable else None,
+    )
+    async with transport.openai_client() as openai_client:
+        model = OpenAIResponsesModel('gpt-5', provider=OpenAIProvider(openai_client=openai_client))
+        agent = Agent(model, model_settings=OpenAIResponsesModelSettings(openai_conversation_id='conv_1'))
+
+        @agent.tool_plain
+        def lookup() -> str:
+            return 'known value'  # pragma: no cover
+
+        with capture_run_messages() as history, pytest.raises(ModelAPIError):
+            async with agent.run_stream('Look up a value') as result:
+                await result.get_output()  # pragma: no cover
+
+        continued = await agent.run('Continue', message_history=history)
+        await agent.run('Again', message_history=continued.all_messages())
+
+    interrupted_outputs = [
+        {
+            'type': 'function_call_output',
+            'call_id': call_id,
+            'output': 'The tool call was interrupted before a result was produced.',
+        }
+        for call_id in (['call_1', 'call_2', 'call_3'] if retrievable else ['call_1'])
+    ]
+    assert transport.bodies[1]['input'] == [*interrupted_outputs, {'role': 'user', 'content': 'Continue'}]
+    assert transport.bodies[2]['input'] == [{'role': 'user', 'content': 'Again'}]
+    assert transport.retrievals == ['/v1/responses/resp_001']
+    assert 'The tool call was interrupted' not in str(history[-1])
+
+
+@pytest.mark.vcr(ignore_hosts=['api.openai.com'])
+async def test_openai_previous_response_id_auto_continues_from_a_response_whose_stream_ended_early(
+    allow_model_requests: None,
+):
+    """A stream that ends without its terminal event leaves an `'incomplete'` response the run still acts on, and the
+    next request continues from it.
+
+    A mock transport stands in for a cassette: no real provider ends a stream early on demand.
+    """
+    transport = _ConversationTransport(
+        turns=[
+            httpx2.Response(
+                200,
+                content=_lookup_call_events('resp_001', 'call_1', completed=False),
+                headers={'content-type': 'text/event-stream'},
+            ),
+            httpx2.Response(200, json=_FINAL_MESSAGE_JSON),
+        ],
+        conversation_items=[],
+    )
+    async with transport.openai_client() as openai_client:
+        model = OpenAIResponsesModel('gpt-5', provider=OpenAIProvider(openai_client=openai_client))
+        agent = Agent(model, model_settings=OpenAIResponsesModelSettings(openai_previous_response_id='auto'))
+
+        @agent.tool_plain
+        def lookup() -> str:
+            return 'known value'
+
+        with capture_run_messages() as history, pytest.raises(UsageLimitExceeded):
+            async with agent.run_stream('Look up a value', usage_limits=UsageLimits(request_limit=1)) as result:
+                await result.get_output()  # pragma: no cover
+
+        assert message(history, ModelResponse, index=-2).state == 'incomplete'
+        await agent.run('Continue', message_history=history)
+
+    assert transport.bodies[1]['previous_response_id'] == 'resp_001'
+    assert transport.bodies[1]['input'] == [
+        {'type': 'function_call_output', 'call_id': 'call_1', 'output': 'known value'},
         {'role': 'user', 'content': 'Continue'},
     ]
