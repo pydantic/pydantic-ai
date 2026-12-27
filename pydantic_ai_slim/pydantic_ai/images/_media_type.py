@@ -80,12 +80,12 @@ _SNIFFABLE_LABELS = frozenset(
 )
 
 # The first element is `svg`, after any XML declaration, SVG doctype and comments. The groups are atomic, so a
-# file of many comments can't make the match backtrack.
+# file of many comments can't make the match backtrack. It reads the bytes decoded as Latin-1, one character each.
 _SVG_START = re.compile(
-    rb'(?:\xef\xbb\xbf)?'
-    rb'(?>\s|<\?.*?\?>|<!--.*?-->|<!(?i:DOCTYPE)\s+(?:[\w.-]+:)?svg(?>[^>\[]|\[[^\]]*\])*+>)*+'
-    rb'<(?:[\w.-]+:)?svg[\s/>]',
-    re.DOTALL,
+    r'(?:\xef\xbb\xbf)?'
+    r'(?>\s|<\?.*?\?>|<!--.*?-->|<!(?i:DOCTYPE)\s+(?:[\w.-]+:)?svg(?>[^>\[]|\[[^\]]*\])*+>)*+'
+    r'<(?:[\w.-]+:)?svg[\s/>]',
+    re.DOTALL | re.ASCII,
 )
 
 
@@ -93,7 +93,7 @@ def _is_pass_through_image(data: bytes) -> bool:
     """Whether `data` is an ICO, JPEG 2000 or SVG image, which Gemini reads even when labelled as another image type."""
     return (
         data.startswith((b'\x00\x00\x01\x00', b'\x00\x00\x00\x0cjP  \r\n\x87\n', b'\xff\x4f\xff\x51'))
-        or _SVG_START.match(data[:1024]) is not None
+        or _SVG_START.match(data[:1024].decode('latin-1')) is not None
     )
 
 

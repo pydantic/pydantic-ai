@@ -498,9 +498,8 @@ async def test_download_item_media_type_precedence(
     A mock transport serves each header, since a recording can't pair every server header with every URL.
     """
 
-    content = {'image/png': b'\x89PNG', 'image/jpeg': b'\xff\xd8\xff', 'image/webp': b'RIFF\x00\x00\x00\x00WEBP'}[
-        expected_media_type
-    ]
+    # An ICO is never relabelled, so the label shows which of the header, the URL and the caller won.
+    content = b'\x00\x00\x01\x00'
 
     def handle_request(request: httpx2.Request) -> httpx2.Response:
         return httpx2.Response(200, content=content, headers=headers, request=request)
