@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from pydantic_ai.messages import CompactionPart, CompactionReason, ModelMessage
+from pydantic_ai.messages import CompactionPart, CompactionReason, ModelMessage, ModelResponse
 from pydantic_ai.usage import RequestUsage
 
 if TYPE_CHECKING:
@@ -85,6 +85,21 @@ class CompactionRequest:
 
     fallback: bool = False
     """Whether the other capabilities may compact once [`capabilities`][pydantic_ai.capabilities.CompactionRequest.capabilities] declined."""
+
+    # Both lists are private to Pydantic AI and the Harness. They're init fields so that a copy made with
+    # `dataclasses.replace`, such as the one `TieredCompaction` gives its next tier, shares them.
+    _billed_unused: list[RequestUsage] = field(default_factory=list[RequestUsage], repr=False, compare=False)
+    """The usage of each billed model call of a handler whose response isn't used, already counted in the run's usage.
+
+    Core records them on the model request's context, for `SpendLimits` to accrue.
+    """
+    _record_notes: list[tuple[ModelResponse, RequestUsage]] = field(
+        default_factory=list[tuple[ModelResponse, RequestUsage]], repr=False, compare=False
+    )
+    """Each compaction record a handler returned, with a copy of its usage as returned.
+
+    `TieredCompaction` moves one to `_billed_unused` when a later tier raises, so the record is never used.
+    """
 
 
 @dataclass(kw_only=True)

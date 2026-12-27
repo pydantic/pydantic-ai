@@ -6647,6 +6647,8 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             # A failed attempt, like an error from the model it's for, so `ModelFallback` can move on to another one.
             compaction.error = error
             return
+        finally:
+            request_context._usage_response_ledger.compaction_unused.extend(request._billed_unused)  # pyright: ignore[reportPrivateUsage]
         if result is None:
             return
         kept_from = _check_compaction_result(result, view.messages, standing)

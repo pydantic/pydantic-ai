@@ -629,7 +629,8 @@ own requests. With
 token limits and, priced as core prices them, its `cost_limit`; over one, or when counting fails, an automatic compaction leaves
 the request to the next handler (`'usage_limit'`, or `'summary_failed'`) and a `'manual'` one raises. A record a
 `FallbackModel` rejected was billed too, so its tokens and cost count in the run and are checked
-against its usage limits, as core counts a rejected response, though not as a request. A compaction
+against its usage limits, as core counts a rejected response, though not as a request. `SpendLimits`
+charges a record that is billed but not used too, when its recorded cost is complete. A compaction
 emits a `compact_messages` span with the record request's input, cache-read and output tokens.
 
 ## `RelevanceCompaction`: keep what the task still needs

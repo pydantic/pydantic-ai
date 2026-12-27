@@ -148,6 +148,7 @@ class _UsageRequestContext:
     _usage_responses: tuple[ModelResponse, ...] = ()
     _usage_attempts: tuple[ModelRequestAttempt, ...] = ()
     _rejected_usage_responses: tuple[ModelResponse, ...] = ()
+    _compaction_unused_usages: tuple[RequestUsage, ...] = ()
 
 
 def _response(
@@ -2370,9 +2371,12 @@ class _RecordingSpendLimits(SpendLimits[AgentDepsT]):
         boundaries: Sequence[tuple[ModelResponse, Callable[[], str]]] = (),
         *,
         failed_attempt: bool = False,
+        unused: Sequence[tuple[int, Decimal]] = (),
     ) -> Exception | None:
         self.accrued.append((response.model_name, failed_attempt))
-        return await super()._accrue_safely(ctx, response, token, boundaries, failed_attempt=failed_attempt)
+        return await super()._accrue_safely(
+            ctx, response, token, boundaries, failed_attempt=failed_attempt, unused=unused
+        )
 
 
 class TestFallbackAttempts:

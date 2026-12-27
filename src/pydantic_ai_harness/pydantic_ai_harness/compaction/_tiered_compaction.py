@@ -239,4 +239,19 @@ async def _run_tier(
             return await tier.compact_history(ctx, request)
         except Exception:
             ctx.usage.incr(sum_usage(spent))
+            _discard_records(request, spent)
             raise
+
+
+def _discard_records(request: CompactionRequest, spent: Sequence[RequestUsage]) -> None:
+    """Note as unused each record among *spent*, the usage of the earlier tiers' results, which are now dropped.
+
+    A record is one only while a tier's result carries its own usage, unchanged: usage summed with another call's
+    could hold a cost for only part of it.
+    """
+    notes = request._record_notes  # pyright: ignore[reportPrivateUsage]
+    for note in list(notes):
+        response, returned = note
+        if any(usage is response.usage for usage in spent) and response.usage == returned:
+            request._billed_unused.append(returned)  # pyright: ignore[reportPrivateUsage]
+            notes.remove(note)

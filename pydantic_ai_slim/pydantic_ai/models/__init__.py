@@ -703,6 +703,8 @@ class _ModelRequestUsageLedger:
     attempts: list[ModelRequestAttempt] = field(default_factory=list[ModelRequestAttempt])
     rejected: list[ModelResponse] = field(default_factory=list[ModelResponse])
     """The responses in `responses` that a hook rejected to make another attempt."""
+    compaction_unused: list[RequestUsage] = field(default_factory=list[RequestUsage])
+    """The usage of each billed compaction call whose response isn't used, so no response in `responses` carries it."""
 
 
 @dataclass(kw_only=True)
@@ -897,6 +899,16 @@ class ModelRequestContext:
         Private for now, like `_usage_responses`: read by the Pydantic AI Harness's `SpendLimits`.
         """
         return tuple(self._usage_response_ledger.attempts)
+
+    @property
+    def _compaction_unused_usages(self) -> tuple[RequestUsage, ...]:
+        """The usage of each billed compaction call of this request whose response isn't used.
+
+        The run's usage counts it, but no response in `_usage_responses` carries it.
+
+        Private for now, like `_usage_responses`: read by the Pydantic AI Harness's `SpendLimits`.
+        """
+        return tuple(self._usage_response_ledger.compaction_unused)
 
 
 @dataclass(frozen=True, kw_only=True)

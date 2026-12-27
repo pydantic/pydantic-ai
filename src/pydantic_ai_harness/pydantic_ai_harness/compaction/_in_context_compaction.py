@@ -7,6 +7,7 @@ import re
 from bisect import bisect_left
 from collections.abc import Iterator, Sequence
 from contextlib import suppress
+from copy import deepcopy
 from dataclasses import KW_ONLY, dataclass, replace
 from itertools import groupby, islice
 from typing import Literal, cast
@@ -302,7 +303,7 @@ class InContextCompaction(MigratesLegacySummaries[AgentDepsT], AbstractCapabilit
             return None
         response, record = answered
         if record is None:
-            _count_unused(ctx, response)
+            _count_unused(ctx, request, response)
             model_name = request.conversation_request.model.model_name
             error = UnexpectedModelBehavior(f'{model_name!r} returned no compaction record with a `<summary>`.')
             if is_manual(request.reason):
@@ -317,8 +318,9 @@ class InContextCompaction(MigratesLegacySummaries[AgentDepsT], AbstractCapabilit
         compacted = reinject_pinned(messages, compacted, protected_tail=len(tail))
         result = handler_result(self.strategy_id, request, compacted, part, usage=response.usage)
         if not (is_manual(request.reason) or is_smaller(ctx, self.strategy_id, messages, result, None)):
-            _count_unused(ctx, response)
+            _count_unused(ctx, request, response)
             return None
+        request._record_notes.append((response, deepcopy(response.usage)))  # pyright: ignore[reportPrivateUsage]
         record_span_attributes(
             {
                 'compaction.input_tokens': response.usage.input_tokens,
@@ -467,7 +469,7 @@ async def _counted_over_limit(
     return None
 
 
-def _count_unused(ctx: RunContext[AgentDepsT], response: ModelResponse) -> None:
+def _count_unused(ctx: RunContext[AgentDepsT], request: CompactionRequest, response: ModelResponse) -> None:
     """Count the tokens of a record request whose record isn't used in the run, priced if the response wasn't.
 
     No `CompactionResult` carries them, so they're counted here, and checked against the run's usage limits.
@@ -477,6 +479,8 @@ def _count_unused(ctx: RunContext[AgentDepsT], response: ModelResponse) -> None:
         with suppress(LookupError):
             usage.cost = response.cost().total_price
     ctx.usage.incr(usage)
+    # Ahead of the limit checks: the call is billed even when it takes the run over a limit.
+    request._billed_unused.append(usage)  # pyright: ignore[reportPrivateUsage]
     # An agent run always has usage limits.
     if ctx.usage_limits is not None:  # pragma: no branch
         ctx.usage_limits.check_tokens(ctx.usage)
