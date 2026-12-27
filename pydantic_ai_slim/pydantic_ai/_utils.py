@@ -1354,9 +1354,15 @@ def strip_markdown_fences(text: str, *, allow_partial: bool = False) -> str:
     # Unfenced JSON after leading whitespace can hold backticks at the end of a string, which only the looser opening
     # would take for a fence.
     if not opening and not text.lstrip().startswith('{'):
-        # A block tagged as some kind of JSON wins over an earlier block in another language.
+        # A block tagged as some kind of JSON wins over an earlier block in another language. Its fence has to start
+        # its line: backticks inside a JSON string have at least a quote before them.
         openings = list(_MARKDOWN_FENCE_OPENING_PATTERN.finditer(text))
-        opening = next((o for o in openings if 'json' in o['info'].lower()), openings[0] if openings else None)
+        tagged = (
+            o
+            for o in openings
+            if 'json' in o['info'].lower() and not text[text.rfind('\n', 0, o.start()) + 1 : o.start()].strip(' \t`')
+        )
+        opening = next(tagged, openings[0] if openings else None)
     if opening:
         match = _MARKDOWN_FENCES_PATTERN.match(text, opening.start())
         if match:

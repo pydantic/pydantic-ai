@@ -1592,6 +1592,13 @@ def test_strip_markdown_fences_prefers_indented_json_block():
         assert strip_markdown_fences(earlier + opening + '{"a": "b', allow_partial=True) == '{"a": "b'
 
 
+@pytest.mark.parametrize('opening', ['```c++\n', '```\n  '])
+def test_strip_markdown_fences_ignores_json_fence_inside_string(opening: str):
+    """Not a VCR test: a recording can't make a model end a line of a JSON string with a `json` fence."""
+    obj = '{"items": [{"m": "```json"},\n{"m": "b"}]}'
+    assert strip_markdown_fences(f'{opening}{obj}\n```') == obj
+
+
 class _StepCountingPattern:
     """Stands in for a compiled pattern, adding the steps each `search` or `match` takes to `calls`."""
 
