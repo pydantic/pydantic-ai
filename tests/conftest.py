@@ -572,6 +572,12 @@ class TestEnv:
                 os.environ[name] = value  # pragma: lax no cover
 
 
+def clear_platform_headers() -> None:
+    """Forget the OpenAI platform headers this process has built, as in a new process."""
+    openai_platform_headers.cache_clear()  # pyright: ignore[reportFunctionMemberAccess]
+    openai_headers_loader._built = False  # pyright: ignore[reportPrivateUsage]
+
+
 @pytest.fixture
 def platform_probe_threads(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[int]]:
     """The threads the OpenAI SDK reads the platform on, starting from a cold `platform_headers` cache.
@@ -587,9 +593,9 @@ def platform_probe_threads(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[int
     monkeypatch.setattr('openai._base_client.get_platform', get_platform)
     # A test module may have replaced the cached function with a wrapper around it.
     monkeypatch.setattr('openai._base_client.platform_headers', openai_platform_headers)
-    openai_platform_headers.cache_clear()  # pyright: ignore[reportFunctionMemberAccess]
+    clear_platform_headers()
     yield threads
-    openai_platform_headers.cache_clear()  # pyright: ignore[reportFunctionMemberAccess]
+    clear_platform_headers()
 
 
 @pytest.fixture
@@ -1133,6 +1139,8 @@ with try_import():
 
 with try_import():
     from openai._base_client import platform_headers as openai_platform_headers
+
+    from pydantic_ai.models.openai import _platform_headers as openai_headers_loader
 
 Instrumented: TypeAlias = 'Callable[[bool], tuple[Instrumentation, InMemorySpanExporter]]'
 """The `instrumented` fixture: builds an `Instrumentation` and the exporter its spans go to, by `include_content`."""

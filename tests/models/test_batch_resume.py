@@ -22,12 +22,11 @@ from pydantic_ai.exceptions import ModelAPIError, ModelHTTPError, SuspendedRespo
 from pydantic_ai.messages import ModelResponse
 
 from ..batch_utils import FAST_BATCH_SETTINGS, FAST_POLLING, UNRUN_MESSAGES
-from ..conftest import try_import
+from ..conftest import clear_platform_headers, try_import
 
 with try_import() as imports_successful:
     import httpx2
     from openai import AsyncOpenAI
-    from openai._base_client import platform_headers
 
     from pydantic_ai.models.openai import OpenAIResponsesModel
     from pydantic_ai.providers.openai import OpenAIProvider
@@ -233,7 +232,7 @@ async def test_resuming_reads_the_platform_off_the_event_loop(platform_probe_thr
     stored = (await _agent(api).run('Hello')).all_messages_json()
     # Submitting filled the SDK's cache, which a new process wouldn't have.
     platform_probe_threads.clear()
-    platform_headers.cache_clear()  # pyright: ignore[reportFunctionMemberAccess]
+    clear_platform_headers()
 
     await _resume(api, stored)
 

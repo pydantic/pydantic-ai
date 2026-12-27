@@ -41,14 +41,13 @@ from pydantic_ai.output import OutputObjectDefinition
 from pydantic_ai.profiles.openai import OpenAIModelProfile
 from pydantic_ai.tools import ToolDefinition
 from tests.batch_utils import UNRUN_MESSAGES
-from tests.conftest import try_import
+from tests.conftest import clear_platform_headers, try_import
 from tests.models.mock_openai import with_history_digests
 
 with try_import() as imports_successful:
     import httpx
     import httpx2
     from openai import AsyncAzureOpenAI, AsyncOpenAI
-    from openai._base_client import platform_headers
     from openai.auth import WorkloadIdentity
 
     from pydantic_ai.models.openai import (
@@ -656,7 +655,7 @@ async def test_batch_reads_the_platform_off_the_event_loop(
         # Encoding fills the cache, which a request encoded by another process wouldn't have.
         request = await model.batch_encode(_request())
         platform_probe_threads.clear()
-        platform_headers.cache_clear()  # pyright: ignore[reportFunctionMemberAccess]
+        clear_platform_headers()
         await model.batch_create([request])
     elif call == 'status':
         await model.batch_status(batch)
