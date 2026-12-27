@@ -27,7 +27,7 @@ from opentelemetry.trace import (
 )
 from opentelemetry.util.types import AttributeValue
 from pydantic import ConfigDict, PydanticUserError, TypeAdapter
-from pydantic_core import PydanticSerializationError, to_json, to_jsonable_python
+from pydantic_core import PydanticSerializationError, to_json
 from typing_extensions import TypedDict
 
 from pydantic_graph._utils import get_traceparent
@@ -556,20 +556,17 @@ def serialize_any(value: Any) -> str:
             return f'Unable to serialize: {e}'
 
 
-def safe_to_json(value: object, *, bytes_mode: Literal['utf8', 'base64'] = 'utf8') -> bytes:
+def safe_to_json(value: object) -> bytes:
     """Serialize `value` to compact JSON bytes, tolerating lone surrogates.
 
     `to_json` raises on unpaired surrogates (e.g. text decoded with `errors='surrogateescape'`),
     which would crash an otherwise-successful run from within instrumentation. The stdlib fallback
-    escapes them, matching the lenient behavior callers had before adopting `to_json`. `bytes_mode`
-    applies to `bytes` on both paths.
+    escapes them, matching the lenient behavior callers had before adopting `to_json`.
     """
     try:
-        return to_json(value, bytes_mode=bytes_mode)
+        return to_json(value)
     except PydanticSerializationError:
-        # The stdlib knows no `bytes`, so hand it what `to_json` would have written for them.
-        default = partial(to_jsonable_python, bytes_mode=bytes_mode)
-        return json.dumps(value, separators=(',', ':'), default=default).encode()
+        return json.dumps(value, separators=(',', ':')).encode()
 
 
 def run_otel_messages(
