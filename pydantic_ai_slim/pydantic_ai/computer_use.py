@@ -45,6 +45,7 @@ from pydantic import BeforeValidator, ConfigDict, Field
 from pydantic.dataclasses import dataclass
 from typing_extensions import TypedDict
 
+from ._enqueue import register_acted_on_metadata
 from .messages import BinaryImage, ToolCallPart, ToolKind, ToolReturnPart
 
 __all__ = (
@@ -350,6 +351,14 @@ sent to the model in place of the tool of this kind, which still runs the calls.
 
 A runner must set [`confirmed`][pydantic_ai.computer_use.ComputerResult.confirmed] on the result of a call with a
 [`confirmation`][pydantic_ai.computer_use.ComputerCallPart.confirmation] that a person approved."""
+
+
+def _is_computer_call(call: ToolCallPart) -> bool:
+    return call.tool_kind == COMPUTER_KIND.id
+
+
+# A model adapter reads `confirmed` on any result of a `computer` call, a plain return such as a failed call's included.
+register_acted_on_metadata('confirmed', applies_to=_is_computer_call)
 
 
 class ComputerCallPart(ToolCallPart[ComputerArgs], kind=COMPUTER_KIND):

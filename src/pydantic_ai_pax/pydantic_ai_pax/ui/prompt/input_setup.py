@@ -8,7 +8,7 @@ from typing import Literal, assert_never
 from pydantic_ai_pax.config.input_bindings import InputAction, InputBindings, KeyboardLabels, key_label
 from pydantic_ai_pax.ui.prompt.prompt_buffer import PromptBuffer
 
-SendRoute = Literal['save', 'choose-save', 'question', 'choose', 'send', 'after-turn', 'next-checkpoint']
+SendRoute = Literal['save', 'question', 'send', 'after-turn', 'next-checkpoint']
 """What Send does with the draft now; each caller words it for its own surface."""
 
 
@@ -17,13 +17,9 @@ def describe_send_route(route: SendRoute, *, question_hint: str | None = None) -
     match route:
         case 'save':
             return 'save queued edit'
-        case 'choose-save':
-            return 'choose save delivery'
         case 'question':
             assert question_hint is not None
             return question_hint
-        case 'choose':
-            return 'choose delivery'
         case 'send':
             return 'send'
         case 'after-turn':
@@ -188,6 +184,9 @@ class PromptCalibration:
                     return (
                         'steer oldest queued' if state.turn_active and state.has_queued else 'no active steering target'
                     )
+                if state.send_route == 'next-checkpoint':
+                    # Send steers this draft, so the steer key queues it after the turn instead.
+                    return 'queue after turn'
                 return 'steer' if state.turn_active else 'send'
             case 'newline':
                 return 'newline'

@@ -6,26 +6,40 @@ import inspect
 import warnings
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Literal, Self, TypeVar, get_args
+from typing import Any, ClassVar, Literal, Self, TypeVar, get_args
 
 from typing_extensions import TypeIs
 
 from pydantic_ai import Agent
 from pydantic_ai._utils import replace_no_init
-from pydantic_ai.capabilities import AbstractCapability, ModelSelection, NativeOrLocalTool, durable_operation
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    CapabilityState,
+    ModelSelection,
+    NativeOrLocalTool,
+    durable_operation,
+)
 from pydantic_ai.capabilities._internal_agent import parent_instrumentation
 from pydantic_ai.exceptions import UnexpectedModelBehavior, UserError
 from pydantic_ai.messages import ModelMessage, ModelResponse
 from pydantic_ai.models import AbstractModel, KnownModelName, Model, ModelRequestContext, parse_model_id
 from pydantic_ai.native_tools import AdvisorTool
 from pydantic_ai.output import OutputSpec
-from pydantic_ai.settings import CacheConfig, CacheRetention, CacheSetting, ModelSettings
+from pydantic_ai.settings import CacheConfig, CacheRetention, CacheSetting, ModelSettings, merge_model_settings
 from pydantic_ai.tools import AgentDepsT, RunContext, Tool
 from pydantic_ai.toolsets import AbstractToolset, ToolsetTool, WrapperToolset
 from pydantic_ai_harness._durable import RetryRequest, raise_retry
 from pydantic_ai_harness._usage import run_with_count_tokens_fallback
 
 _LIMIT_REACHED = 'Advisor consultation limit reached for this model request. Continue without further advice.'
+
+
+@dataclass
+class _Consultations:
+    """The local consultations of the current executor request, and their limit."""
+
+    uses: int = 0
+    max_uses: int | None = None
 
 
 @dataclass
@@ -40,19 +54,20 @@ class _CountedConsultations(WrapperToolset[AgentDepsT]):
     advisor: Advisor[AgentDepsT]
 
     async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
+        advisor = self.advisor
         # Fixed once per request, so parallel calls share it.
-        self.advisor._local_max_uses = self.advisor._max_uses_for(ctx)  # pyright: ignore[reportPrivateUsage]
+        advisor._consultations(ctx).max_uses = advisor._max_uses_for(ctx)  # pyright: ignore[reportPrivateUsage]
         return await super().get_tools(ctx)
 
     async def call_tool(
         self, name: str, tool_args: dict[str, Any], ctx: RunContext[AgentDepsT], tool: ToolsetTool[AgentDepsT]
     ) -> Any:
-        advisor = self.advisor
+        consultations = self.advisor._consultations(ctx)  # pyright: ignore[reportPrivateUsage]
         # Checked and counted before any await, so parallel calls can't overshoot.
-        if (limit := advisor._local_max_uses) is not None:  # pyright: ignore[reportPrivateUsage]
-            if advisor._local_uses >= limit:  # pyright: ignore[reportPrivateUsage]
+        if (limit := consultations.max_uses) is not None:
+            if consultations.uses >= limit:
                 return _LIMIT_REACHED
-            advisor._local_uses += 1  # pyright: ignore[reportPrivateUsage]
+            consultations.uses += 1
         return await super().call_tool(name, tool_args, ctx, tool)
 
 
@@ -193,6 +208,12 @@ class Advisor(NativeOrLocalTool[AgentDepsT]):
     Local-only: native execution keeps the provider's transcript behavior unchanged.
     """
 
+    model_settings: ModelSettings | None
+    """Settings for local consultations, over the advisor model's own and beneath `max_tokens`.
+
+    Local-only: the native advisor takes only `max_uses`, `max_tokens` and `caching`.
+    """
+
     id: str | None = 'advisor'
     """The capability id, `'advisor'` by default.
 
@@ -201,12 +222,14 @@ class Advisor(NativeOrLocalTool[AgentDepsT]):
     built tools conflict, since both are named `advisor`.
     """
 
-    _local_uses: int = field(init=False, repr=False, compare=False, default=0)
-    """This executor request's local consultations, on the instance `for_run` returns."""
-    _local_max_uses: int | None = field(init=False, repr=False, compare=False, default=None)
-    """This executor request's local consultation limit, on the instance `for_run` returns."""
     _toolset: AbstractToolset[AgentDepsT] | None = field(init=False, repr=False, compare=False, default=None)
-    """The local toolset, built on first use so every per-run copy returns the instance durable execution registered."""
+    """The local toolset, built on first use so every call returns the instance durable execution registered."""
+
+    # Only `_CountedConsultations`, which wraps the tool outside its durable unit, and `after_model_request` read and
+    # change it, in the run's own code, which a durable engine replays, so the default `tool_access='refuse'` keeps it
+    # out of every durable unit's payload.
+    _consultations: ClassVar[CapabilityState[_Consultations]] = CapabilityState(_Consultations)
+    """The current executor request's local consultations and their limit, held by the run."""
 
     def __init__(
         self,
@@ -221,6 +244,7 @@ class Advisor(NativeOrLocalTool[AgentDepsT]):
         max_tokens: int | None = None,
         caching: CacheSetting | None = None,
         forward_history: bool = False,
+        model_settings: ModelSettings | None = None,
         id: str | None = None,
         defer_loading: bool = False,
         description: str | None = None,
@@ -236,8 +260,8 @@ class Advisor(NativeOrLocalTool[AgentDepsT]):
             local: The local fallback: `True` (the default) or `None` builds the `advisor` tool from
                 the fields, `False` disables it, and a `Tool` or function replaces it. Like the built
                 tool, a replacement is left out of requests where the native advisor applies, and it
-                keeps its own tool name. `output_type` and `forward_history` apply only to the
-                built tool, so they are rejected with a replacement, as is `max_uses` on OpenRouter,
+                keeps its own tool name. `output_type`, `forward_history` and `model_settings` apply only
+                to the built tool, so they are rejected with a replacement, as is `max_uses` on OpenRouter,
                 where it would leave only the unlimited replacement. Otherwise `max_uses`,
                 `max_tokens` and `caching` still shape the native advisor. `None` is stored as
                 `True`, so that a later default `Advisor` in a merge restores the built local
@@ -248,6 +272,7 @@ class Advisor(NativeOrLocalTool[AgentDepsT]):
             caching: Prompt caching for the native advisor's transcript, as for `ModelSettings.cache`: a
                 retention snaps down to `'5m'` or `'1h'`, `True` is `'5m'`, and `False` turns it off.
             forward_history: Whether local consultations receive the executor's message history.
+            model_settings: Settings for local consultations, over the advisor model's own and beneath `max_tokens`.
             id: The capability id. Defaults to the class-level `id`: `'advisor'`, or a subclass's own.
             defer_loading: Whether to make this an on-demand capability, whose tools the model loads by `id`.
             description: The capability description.
@@ -265,7 +290,7 @@ class Advisor(NativeOrLocalTool[AgentDepsT]):
         self.max_tokens = max_tokens
         self.caching = caching
         self.forward_history = forward_history
-        self._local_uses = 0
+        self.model_settings = model_settings
         super().__init__(native=native, local=local, id=id, defer_loading=defer_loading, description=description)
 
     @classmethod
@@ -279,6 +304,7 @@ class Advisor(NativeOrLocalTool[AgentDepsT]):
         max_tokens: int | None = None,
         caching: CacheSetting | None = None,
         forward_history: bool = False,
+        model_settings: ModelSettings | None = None,
         id: str | None = None,
         defer_loading: bool = False,
         description: str | None = None,
@@ -299,6 +325,7 @@ class Advisor(NativeOrLocalTool[AgentDepsT]):
             max_tokens=max_tokens,
             caching=caching,
             forward_history=forward_history,
+            model_settings=model_settings,
             id=id,
             defer_loading=defer_loading,
             description=description,
@@ -308,7 +335,7 @@ class Advisor(NativeOrLocalTool[AgentDepsT]):
     def __post_init__(self) -> None:
         """Validate the declared configuration, then resolve `native` and `local`.
 
-        Runs on construction and again on every merged or per-run copy, so a merge can't reach a
+        Runs on construction and again on every merged copy, so a merge can't reach a
         combination no constructor accepts.
         """
         if isinstance(self.max_uses, int) and self.max_uses < 1:
@@ -340,10 +367,10 @@ class Advisor(NativeOrLocalTool[AgentDepsT]):
 
     def _check_local_replacement(self) -> None:
         """Reject options that only the built `advisor` tool applies, which a `local=` replacement would drop."""
-        if self.output_type is not str or self.forward_history:
+        if self.output_type is not str or self.forward_history or self.model_settings is not None:
             raise UserError(
-                '`Advisor.output_type` and `Advisor.forward_history` apply only to the built `advisor` tool, '
-                'not to a `local=` replacement'
+                '`Advisor.output_type`, `Advisor.forward_history` and `Advisor.model_settings` apply only to the '
+                'built `advisor` tool, not to a `local=` replacement'
             )
         if self.max_uses is not None and self._parse_native_model(self.model)[0] == 'openrouter':
             raise UserError(
@@ -406,7 +433,9 @@ class Advisor(NativeOrLocalTool[AgentDepsT]):
                 )
                 + 'Do not address the end user.'
             ),
-            model_settings=ModelSettings(max_tokens=self.max_tokens) if self.max_tokens is not None else None,
+            model_settings=merge_model_settings(
+                self.model_settings, ModelSettings(max_tokens=self.max_tokens) if self.max_tokens is not None else None
+            ),
         )
         try:
             result = await run_with_count_tokens_fallback(
@@ -461,7 +490,7 @@ class Advisor(NativeOrLocalTool[AgentDepsT]):
     def get_toolset(self) -> AbstractToolset[AgentDepsT] | None:
         """The local `advisor` toolset, counting consultations against `max_uses` for this run.
 
-        Every per-run copy wraps the toolset built when the agent was, which durable execution registered.
+        Every call wraps the toolset built when the agent was, which durable execution registered.
         """
         if self._toolset is None:
             self._toolset = super().get_toolset()
@@ -470,10 +499,8 @@ class Advisor(NativeOrLocalTool[AgentDepsT]):
         return _CountedConsultations(self._toolset, advisor=self)
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> Self:
-        """Return a copy that counts this run's local consultations against `max_uses`."""
-        if self.max_uses is None or self._declared_local is not True:
-            return self
-        return replace_no_init(self, _local_uses=0, _local_max_uses=None)
+        """Return this instance: the run's local consultation count is per-run capability state, so it needs no copy."""
+        return self
 
     async def after_model_request(
         self,
@@ -483,7 +510,7 @@ class Advisor(NativeOrLocalTool[AgentDepsT]):
         response: ModelResponse,
     ) -> ModelResponse:
         """Reset the local consultation allowance for each executor response."""
-        self._local_uses = 0
+        self._consultations(ctx).uses = 0
         return response
 
     def _native_unique_id(self) -> str:

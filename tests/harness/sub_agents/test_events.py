@@ -241,7 +241,7 @@ class TestOutcomes:
         assert end.outcome == 'timeout'
         assert "Sub-agent 'worker' exceeded its 0.01s time budget" in end.output
 
-    async def test_timeout_seconds_applies_when_a_subclass_skips_the_base_post_init(self) -> None:
+    async def test_timeout_applies_when_a_subclass_skips_the_base_post_init(self) -> None:
         @dataclass(frozen=True)
         class OwnPostInit(SubAgent[object]):
             def __post_init__(self) -> None:

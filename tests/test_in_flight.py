@@ -441,6 +441,156 @@ async def test_work_the_run_doesnt_wait_for_doesnt_block_the_output(on_end: Lite
     release.set()
 
 
+async def test_work_that_swallows_its_cancellation_is_abandoned_past_its_cancel_timeout():
+    """The run stops waiting for cancelled work at its `cancel_timeout`, and reports it abandoned while it runs on."""
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart(tool_name='start', args={})])
+        return _answer(2)
+
+    agent = Agent(FunctionModel(model_fn), output_type=ToolOutput(str))
+    release = anyio.Event()
+    finished = anyio.Event()
+    works: list[InFlightWork[None]] = []
+
+    async def stubborn() -> None:
+        try:
+            await anyio.sleep_forever()
+        except anyio.get_cancelled_exc_class():
+            # Swallowed: the work runs on until the test releases it.
+            await release.wait()
+        finished.set()
+
+    @agent.tool
+    async def start(ctx: RunContext) -> str:
+        works.append(
+            ctx.in_flight.start(stubborn, kind='test', name='work', id='work', on_end='cancel', cancel_timeout=0)
+        )
+        return 'started'
+
+    result = await asyncio.wait_for(agent.run('go'), timeout=READINESS_WAIT_TIMEOUT)
+
+    assert result.output == 'answer 2'
+    [work] = works
+    assert (work.state, work.abandoned, finished.is_set()) == ('cancelled', True, False)
+    release.set()
+    await asyncio.wait_for(finished.wait(), timeout=READINESS_WAIT_TIMEOUT)
+    await asyncio.sleep(0)
+    assert work.abandoned is False
+
+
+async def test_work_that_fails_as_it_stops_within_its_cancel_timeout_reports_the_failure():
+    """Cancelled work with a `cancel_timeout` is cancelled once, and a failure as it stops in time is reported."""
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart(tool_name='start', args={})])
+        return _answer(2)  # pragma: no cover
+
+    agent = Agent(FunctionModel(model_fn), output_type=ToolOutput(str))
+    started = anyio.Event()
+    cleaning_up = anyio.Event()
+    proceed = anyio.Event()
+
+    async def cleanup_fails() -> None:
+        try:
+            started.set()
+            await anyio.sleep_forever()
+        except anyio.get_cancelled_exc_class():
+            cleaning_up.set()
+            # A second cancellation would cut this wait short, and the work would stop cancelled.
+            await proceed.wait()
+            raise RuntimeError('cleanup failed')
+
+    @agent.tool
+    async def start(ctx: RunContext) -> str:
+        work = ctx.in_flight.start(cleanup_fails, kind='test', name='work', id='work', cancel_timeout=60)
+        await started.wait()
+        work.cancel()
+        await cleaning_up.wait()
+        work.cancel()
+        proceed.set()
+        await work.wait()
+        assert (work.state, work.abandoned) == ('failed', False)
+        return 'cancelled'
+
+    with pytest.raises(RuntimeError, match='cleanup failed'):
+        await asyncio.wait_for(agent.run('go'), timeout=READINESS_WAIT_TIMEOUT)
+
+
+async def test_work_that_fails_at_once_when_cancelled_isnt_abandoned_by_a_zero_cancel_timeout():
+    """A timeout that runs out as the work stops, before it has settled, leaves the work to settle as what it ended with."""
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart(tool_name='start', args={})])
+        return _answer(2)  # pragma: no cover
+
+    agent = Agent(FunctionModel(model_fn), output_type=ToolOutput(str))
+    started = anyio.Event()
+
+    async def fails_at_once() -> None:
+        try:
+            started.set()
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            raise RuntimeError('cleanup failed')
+
+    @agent.tool
+    async def start(ctx: RunContext) -> str:
+        work = ctx.in_flight.start(fails_at_once, kind='test', name='work', id='work', cancel_timeout=0)
+        await started.wait()
+        work.cancel()
+        await work.wait()
+        assert (work.state, work.abandoned) == ('failed', False)
+        return 'cancelled'
+
+    with pytest.raises(RuntimeError, match='cleanup failed'):
+        await asyncio.wait_for(agent.run('go'), timeout=READINESS_WAIT_TIMEOUT)
+
+
+async def test_work_abandoned_during_the_run_is_reported_in_its_settled_event(emitted: _Emitted):
+    """Work cancelled during the run that outlives its `cancel_timeout` settles with an event that says it's abandoned."""
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart(tool_name='start', args={})])
+        return _answer(2)
+
+    agent = Agent(FunctionModel(model_fn), output_type=ToolOutput(str))
+    release = anyio.Event()
+    started = anyio.Event()
+    finished = anyio.Event()
+
+    async def stubborn() -> None:
+        try:
+            started.set()
+            await anyio.sleep_forever()
+        except anyio.get_cancelled_exc_class():
+            await release.wait()
+        finally:
+            finished.set()
+
+    @agent.tool
+    async def start(ctx: RunContext) -> str:
+        work = ctx.in_flight.start(stubborn, kind='test', name='work', id='work', cancel_timeout=0)
+        await started.wait()
+        work.cancel()
+        await work.wait()
+        return 'abandoned'
+
+    result = await asyncio.wait_for(agent.run('go'), timeout=READINESS_WAIT_TIMEOUT)
+
+    assert result.output == 'answer 2'
+    settled = [event for event in emitted.events if event.phase == 'settled']
+    assert [(snapshot.state, snapshot.abandoned) for event in settled for snapshot in event.work] == [
+        ('cancelled', True)
+    ]
+    release.set()
+    await asyncio.wait_for(finished.wait(), timeout=READINESS_WAIT_TIMEOUT)
+
+
 async def test_an_output_function_doesnt_run_for_a_refused_output(emitted: _Emitted):
     """An output refused for work an earlier step started is refused before its output function runs."""
     saved: list[str] = []
@@ -1089,10 +1239,120 @@ async def test_a_failing_cancel_callback_doesnt_replace_the_runs_own_error():
         )
         raise ValueError('the run fails')
 
-    with pytest.raises(ValueError, match='the run fails'):
+    with pytest.raises(ValueError, match='the run fails') as error:
         await agent.run('go')
 
     assert handles['job'].state == 'cancelled'
+    # Not raised, but in the run's error's notes, so its traceback still shows it.
+    assert "Cancelling in-flight work also failed: RuntimeError('process already gone')" in error.value.__notes__
+
+
+async def test_a_failing_cancel_callback_is_noted_on_the_runs_cancellation():
+    """A cancelled run raises its cancellation, with what a `cancel` callback raised as it ended in the notes."""
+    scope = anyio.CancelScope()
+    cancelled: list[BaseException] = []
+
+    async def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart(tool_name='start', args={})])
+        scope.cancel()
+        await anyio.lowlevel.checkpoint()
+        raise NotImplementedError  # pragma: no cover
+
+    agent = Agent(FunctionModel(model_fn))
+
+    def fail_to_cancel() -> None:
+        raise RuntimeError('process already gone')
+
+    @agent.tool
+    async def start(ctx: RunContext) -> str:
+        ctx.in_flight.register(kind='test', name='job', id='job', on_end='cancel', cancel=fail_to_cancel)
+        return 'started'
+
+    with scope:
+        try:
+            await agent.run('go')
+        except anyio.get_cancelled_exc_class() as error:
+            cancelled.append(error)
+            raise
+
+    assert scope.cancelled_caught
+    assert cancelled[0].__notes__ == ["Cancelling in-flight work also failed: RuntimeError('process already gone')"]
+
+
+async def test_a_failing_cancel_callback_is_noted_on_the_error_of_a_run_that_fails_while_it_starts():
+    """A run that fails in `before_run`, before its toolset is entered, still cancels the work it started then.
+
+    The run's own error is what it raises, with what the work's `cancel` callback raised in its notes.
+    """
+
+    def fail_to_cancel() -> None:
+        raise RuntimeError('process already gone')
+
+    @dataclass
+    class _StartsThenFails(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            ctx.in_flight.register(kind='test', name='job', id='job', on_end='cancel', cancel=fail_to_cancel)
+            raise ValueError('setup failed')
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        raise NotImplementedError  # pragma: no cover
+
+    agent = Agent(FunctionModel(model_fn), capabilities=[_StartsThenFails()], deps_type=type(None))
+
+    with pytest.raises(ValueError, match='setup failed') as error:
+        await agent.run('go')
+
+    assert error.value.__notes__ == ["Cancelling in-flight work also failed: RuntimeError('process already gone')"]
+
+
+async def test_a_cancellation_while_an_abandoned_run_stops_its_work_is_not_replaced_by_a_failing_on_deactivate():
+    """A run left by a `break` has no error of its own. A cancellation landing while it waits for its work to stop, as
+    an enclosing `asyncio.timeout` can, is what it leaves with: what `on_deactivate` raised goes in its notes."""
+    started = asyncio.Event()
+    driver: list[asyncio.Task[None]] = []
+    cancelled: list[BaseException] = []
+
+    @dataclass
+    class _Leasing(AbstractCapability[None]):
+        async def on_activate(self, ctx: RunContext[None]) -> None:
+            async def uses_the_lease() -> None:
+                started.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    # The run waits for this work to stop, so the cancellation lands in that wait.
+                    driver[0].cancel()
+
+            ctx.in_flight.start(uses_the_lease, kind='test', name='lease', id='lease', on_end='cancel')
+
+        async def on_deactivate(self, ctx: RunContext[None]) -> None:
+            raise RuntimeError('cannot release the lease')
+
+    async def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        await started.wait()
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(model_fn), capabilities=[_Leasing()], deps_type=type(None))
+
+    async def abandon() -> None:
+        try:
+            async with agent.iter('go') as run:
+                async for node in run:
+                    if Agent.is_call_tools_node(node):
+                        break
+        except asyncio.CancelledError as error:
+            cancelled.append(error)
+            raise
+
+    task = asyncio.create_task(abandon())
+    driver.append(task)
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert cancelled[0].__notes__ == [
+        "Deactivating the capabilities also failed: RuntimeError('cannot release the lease')"
+    ]
 
 
 async def test_work_failing_at_a_step_boundary_ends_the_run():

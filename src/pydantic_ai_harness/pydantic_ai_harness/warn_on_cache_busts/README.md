@@ -50,8 +50,6 @@ flowchart TB
     classDef capability stroke:#E520E9,stroke-width:2px
 ```
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](https://pydantic.dev/docs/ai/harness/#version-policy).
-
 ## Retention and classification
 
 A collapse has two shapes the token counts can't tell apart: the cacheable prefix
@@ -218,7 +216,8 @@ logging.captureWarnings(True)  # warnings.warn(...) -> the 'py.warnings' logger 
   instructions, or model settings, so it composes with any other capability,
   toolset, or `ToolSearch` setup without interference.
 - The marks live on the `WarnOnCacheBusts` instance the agent was built with, keyed
-  by conversation; `for_run` binds each run to its conversation's marks. Reuse one
+  by conversation; each run binds to its conversation's marks on its first response,
+  and keeps that binding and its request count in per-run capability state. Reuse one
   instance across many `Agent.run` calls: runs of the same conversation share a
   mark, runs of different conversations are judged apart.
 - With Pydantic AI's instrumentation enabled on the same agent, each keeps its own

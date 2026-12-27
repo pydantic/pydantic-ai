@@ -46,8 +46,11 @@ Report each of these to the manager:
 
 - a `CI Review` change request;
 - a person's review that still requests changes on the current head;
-- a douwebot review-body finding that step 4 of "After you push — the loop" settled without a push,
-  since only a new head with a clean douwebot approval clears it;
+- a douwebot review-body finding that step 4 of "After you push — the loop" settled without a push.
+  Only a maintainer's dismissal of that review (directly, or by an agent with the helper's
+  `--decision-url` flag linking the maintainer's recorded decision), or a new head with a clean
+  douwebot approval, clears it. Dismissal leaves the review's inline findings blocking, and the
+  head still needs a clean douwebot approval of its own;
 - each maintainer decision that step 5 of "After you push — the loop" raises, in addition to the PR
   comment step 5 asks for.
 

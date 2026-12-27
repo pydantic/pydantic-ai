@@ -314,6 +314,9 @@ class DurableWorkspace(WrapperWorkspace):
     `ref` and `working_dir` report what `ensure` journaled.
     """
 
+    # A call from workflow code is traced where it runs, in the durable unit, so a replay exports nothing again.
+    _traces_own_calls = False
+
     def __init__(self, wrapped: Workspace, *, durability: BaseDurabilityCapability[Any], ctx: RunContext[Any]) -> None:
         super().__init__(wrapped)
         self._durability = durability

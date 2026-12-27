@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import warnings
 from collections.abc import Sequence
-from typing import TypeVar
 
 
 class HarnessDeprecationWarning(UserWarning):
@@ -30,37 +29,6 @@ class MCPReadOnlyNoToolsWarning(UserWarning):
     publish no annotations at all. Disable `read_only`, or filter this category when an empty
     toolset is intended.
     """
-
-
-def warn_argument_renamed(owner: str, old: str, new: str, *, note: str = '', stacklevel: int = 3) -> None:
-    """Emit a `HarnessDeprecationWarning` that `<owner>(<old>=...)` is now `<owner>(<new>=...)`.
-
-    `note` follows the new name, such as a unit change.
-    """
-    warnings.warn(
-        f'`{owner}({old}=...)` has been renamed to `{owner}({new}=...)`{note}. '
-        'Update the call; this deprecated alias will be removed in a future release.',
-        category=HarnessDeprecationWarning,
-        stacklevel=stacklevel,
-    )
-
-
-_SelectorT = TypeVar('_SelectorT')
-
-
-def renamed_selector(
-    owner: str, old: str, value: _SelectorT | None, tools: _SelectorT, *, stacklevel: int = 5
-) -> _SelectorT:
-    """Return `tools`, or a deprecated `<old>` tool selector in its place when one was passed, warning when it was.
-
-    `stacklevel` defaults to reporting the caller of a dataclass `__post_init__`.
-    """
-    if value is None:
-        return tools
-    if tools != 'all':
-        raise TypeError(f'Pass `tools` only: `{old}` is its deprecated name.')
-    warn_argument_renamed(owner, old, 'tools', stacklevel=stacklevel)
-    return value
 
 
 class _NoTools(tuple[str, ...]):

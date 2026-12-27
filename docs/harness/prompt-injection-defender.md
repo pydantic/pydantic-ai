@@ -17,8 +17,6 @@ verdict.
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/prompt_injection_defender/)
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
-
 ```mermaid
 flowchart TB
     accTitle: Prompt Injection Defender: check tool results for injected instructions
@@ -44,9 +42,9 @@ pip/uv-add "pydantic-ai-harness[prompt-injection-defender]"
 ```
 
 The capability requires Python 3.11 or newer. The base extra provides pattern
-detection over recognized text fields, bare string results, and `ToolReturn`
-content. To classify text under other fields, install the ML extra and enable
-`semantic_detection`:
+detection over recognized text fields, bare string results, the strings in a
+list result, and `ToolReturn` content. To classify text under other fields,
+install the ML extra and enable `semantic_detection`:
 
 ```bash
 pip/uv-add "pydantic-ai-harness[prompt-injection-defender-ml]"
@@ -89,8 +87,7 @@ replaces the rejected result before the model sees it.
   requires the `prompt-injection-defender-ml` extra. On Python 3.15 that extra
   installs pattern detection only, until ONNX Runtime publishes Python 3.15 wheels.
 - `tools`: classify all tools, selected tool names, or tools accepted by a
-  [`ToolSelector`][pydantic_ai.tools.ToolSelector]. `tool_filter` is its
-  deprecated name and still works, with a warning.
+  [`ToolSelector`][pydantic_ai.tools.ToolSelector].
   A run that never had a tool named in a `tools` list warns when it ends, naming it, as a typo or a toolset prefix would otherwise leave those calls unscanned with no sign.
 - `on_detection`: run a sync or async callback for each flagged verdict. A
   `ToolReturn` can produce separate verdicts for its return value and additional
@@ -155,10 +152,11 @@ Each run, whether it succeeds or fails, ends with a `prompt_injection coverage` 
 - For `ToolReturn`, both `return_value` and model-visible `content` are classified.
   `ToolReturn.metadata` and metadata on additional content items are not. A
   rejected result drops the original value, content, and metadata.
-- The default pattern detector checks common text fields. Bare string results and
-  strings in `ToolReturn.content` are treated as content fields. Other strings not
-  under recognized text fields require `semantic_detection=True`. Strings used as
-  mapping keys are not classified, even with `semantic_detection=True`.
+- The default pattern detector checks common text fields. Bare string results, the
+  strings in a list result, and strings in `ToolReturn.content` are treated as
+  content fields. Other strings not under recognized text fields require
+  `semantic_detection=True`. Strings used as mapping keys are not classified, even
+  with `semantic_detection=True`.
 - Referenced media is not fetched or decoded, so instructions inside images,
   audio, video, or documents are not inspected.
 

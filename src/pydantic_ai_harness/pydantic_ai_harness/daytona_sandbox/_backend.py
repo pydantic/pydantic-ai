@@ -41,6 +41,7 @@ from pydantic_ai_harness._workspace_provider import (
     check_timeout,
     command_argv,
     command_deadline,
+    lifecycle_span,
     new_create_name,
     require_asyncio,
     run_to_completion,
@@ -560,13 +561,19 @@ class DaytonaSandboxBackend(
         require_asyncio(_ASYNCIO_ONLY)
         async with self._lock:
             if (sandbox := self._sandbox) is None:
-                sandbox = await self._acquire_locked()
-            if self._working_dir_pending:
-                # A caller cancelled during creation stops here; the next operation makes the directory.
-                await anyio.lowlevel.checkpoint_if_cancelled()
-                await self._make_working_dir(sandbox)
+                with lifecycle_span(self, 'daytona', attach=self._ref is not None):
+                    sandbox = await self._acquire_locked()
+                    await self._make_pending_working_dir(sandbox)
+            else:
+                await self._make_pending_working_dir(sandbox)
         await anyio.lowlevel.checkpoint_if_cancelled()
         return sandbox
+
+    async def _make_pending_working_dir(self, sandbox: AsyncSandbox) -> None:
+        if self._working_dir_pending:
+            # A caller cancelled during creation stops here; the next operation makes the directory.
+            await anyio.lowlevel.checkpoint_if_cancelled()
+            await self._make_working_dir(sandbox)
 
     async def _acquire_locked(self) -> AsyncSandbox:
         """Create or attach to the sandbox; the caller holds `_lock`."""

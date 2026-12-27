@@ -2,8 +2,10 @@
 
 import io
 import os
+import sqlite3
 import stat
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from uuid import UUID
 
@@ -27,6 +29,7 @@ from pydantic_ai_pax.config.credential_store import (
     load_credentials,
     save_credentials,
 )
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.conftest import stored_accounts
 
 Vault = dict[tuple[str, str], str]
@@ -567,6 +570,93 @@ def test_locked_keyring_is_not_a_fallback(fallback: Path, monkeypatch: pytest.Mo
     assert not fallback.exists()
     with pytest.raises(KeyringLocked):
         load_credentials(fallback=fallback)
+
+
+def save_while_locked(monkeypatch: pytest.MonkeyPatch, *, fallback: Path, value: str) -> None:
+    """Save from another thread, a separate SQLite lock holder like another process, that gives up on a held lock at once."""
+    connect = sqlite3.connect
+
+    def connect_without_waiting(path: Path, *, timeout: float) -> sqlite3.Connection:
+        return connect(path, timeout=0)
+
+    monkeypatch.setattr(sqlite3, 'connect', connect_without_waiting)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        saving = pool.submit(save_credentials, fallback=fallback, value=value)
+        with pytest.raises(UserError, match='Another Pax process'):
+            saving.result(timeout=READINESS_WAIT_TIMEOUT)
+    monkeypatch.setattr(sqlite3, 'connect', connect)
+
+
+def test_mixed_mode_saves_of_one_login_keep_one_copy(
+    vault: Vault, fallback: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An unlocked session cannot save while a locked one does, so neither deletes the copy the other writes.
+
+    Not a VCR test: the credential store is local keyring and file state; no provider request is made.
+    """
+    save_credentials(fallback=fallback, value='old')
+    new_session()
+    get, write = keyring.get_password, credential_store.write_private
+
+    def locked_get(service: str, account: str) -> str | None:
+        raise NoKeyringError(NO_BACKEND)
+
+    def write_then_race(*, path: Path, value: str, replace: bool = True) -> None:
+        """Between the locked save's write and its delete, the unlocked session saves too."""
+        write(path=path, value=value, replace=replace)
+        monkeypatch.setattr(credential_store, 'write_private', write)
+        monkeypatch.setattr(keyring, 'get_password', get)
+        save_while_locked(monkeypatch, fallback=fallback, value='unlocked')
+
+    monkeypatch.setattr(keyring, 'get_password', locked_get)
+    monkeypatch.setattr(credential_store, 'write_private', write_then_race)
+    save_credentials(fallback=fallback, value='locked')
+    assert list(fallback.parent.glob('credentials.*')) == [fallback]
+    save_credentials(fallback=fallback, value='unlocked')
+    assert list(fallback.parent.glob('credentials.*')) == [fallback.with_suffix('.enc')]
+    assert load_credentials(fallback=fallback) == 'unlocked'
+
+
+def test_a_plaintext_login_saved_during_a_migration_wins(
+    vault: Vault, monkeypatch: pytest.MonkeyPatch, fallback: Path
+) -> None:
+    """A locked session saves a new login after this one read the older entry; the older entry is dropped, not moved.
+
+    Not a VCR test: the credential store is local keyring and file state; no provider request is made.
+    """
+    vault[LEGACY] = 'older'
+    get = keyring.get_password
+
+    def read_then_save(service: str, account: str) -> str | None:
+        value = get(service, account)
+        monkeypatch.setattr(keyring, 'get_password', get)
+        credential_store.write_private(path=fallback, value='newer')
+        return value
+
+    monkeypatch.setattr(keyring, 'get_password', read_then_save)
+    assert load_credentials(fallback=fallback) == 'newer'
+    assert LEGACY not in vault
+    assert load_credentials(fallback=fallback) == 'newer'
+
+
+def test_a_save_waits_for_a_migration(vault: Vault, monkeypatch: pytest.MonkeyPatch, fallback: Path) -> None:
+    """Another session cannot save while this one moves the older entry into its file.
+
+    Not a VCR test: the credential store is local keyring and file state; no provider request is made.
+    """
+    vault[LEGACY] = 'older'
+    write = credential_store.write_private
+
+    def write_then_race(*, path: Path, value: str, replace: bool = True) -> None:
+        """Between the move's write and its deletes, another session saves a new login."""
+        write(path=path, value=value, replace=replace)
+        monkeypatch.setattr(credential_store, 'write_private', write)
+        save_while_locked(monkeypatch, fallback=fallback, value='newer')
+
+    monkeypatch.setattr(credential_store, 'write_private', write_then_race)
+    assert load_credentials(fallback=fallback) == 'older'
+    assert list(vault) == [KEY]
+    assert list(fallback.parent.glob('credentials.*')) == [fallback.with_suffix('.enc')]
 
 
 def test_keyring_save_removes_plaintext_copy(vault: Vault, fallback: Path) -> None:

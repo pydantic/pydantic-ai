@@ -22,11 +22,12 @@ from pydantic_ai_harness.compaction._shared import (
     iter_tool_pairs,
     rebuild_with_cleared,
 )
+from pydantic_ai_harness.compaction._summary import MigratesLegacySummaries
 
 
 @reject_trigger_fields(*TRIGGER_FIELDS)
 @dataclass
-class DeduplicateFileReads(AbstractCapability[AgentDepsT]):
+class DeduplicateFileReads(MigratesLegacySummaries[AgentDepsT], AbstractCapability[AgentDepsT]):
     """Zero-cost in-place clearing of superseded file reads.
 
     When the same file is read more than once, only the latest read keeps its content;
@@ -49,8 +50,8 @@ class DeduplicateFileReads(AbstractCapability[AgentDepsT]):
         def file_key(call: ToolCallPart) -> str | None:
             if call.tool_name != 'read_file':
                 return None
-            args = call.args_as_dict()
-            return args.get('path')
+            path = call.args_as_dict().get('path')
+            return path if isinstance(path, str) else None
 
         agent = Agent(
             'openai:gpt-4o',
@@ -63,7 +64,11 @@ class DeduplicateFileReads(AbstractCapability[AgentDepsT]):
 
     _: KW_ONLY
     file_key: Callable[[ToolCallPart], str | None]
-    """Map a tool call to a stable file key, or `None` if it is not a file read."""
+    """Map a tool call to a stable file key, or `None` if it is not a file read.
+
+    Tool arguments come from the model, so a key that isn't a `str`, such as a list the model sent as the path,
+    counts as `None` rather than failing the compaction.
+    """
 
     placeholder: str = '[superseded file read]'
     """Replacement content for a superseded file read."""
@@ -103,6 +108,8 @@ class DeduplicateFileReads(AbstractCapability[AgentDepsT]):
         latest_order: dict[str, int] = {}
         for pair in pairs:
             key = self.file_key(pair.call_part)
+            # A custom `file_key` can pass model-sent arguments through, such as a list as the path.
+            key = key if isinstance(key, str) else None
             keys.append(key)
             if key is not None:
                 latest_order[key] = pair.order

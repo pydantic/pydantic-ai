@@ -7,11 +7,11 @@ interactions:
       accept:
       - application/json
       accept-encoding:
-      - gzip, deflate, br, zstd
+      - gzip, deflate, br
       connection:
       - keep-alive
       content-length:
-      - "3690"
+      - "3673"
       content-type:
       - application/json
       host:
@@ -36,7 +36,7 @@ interactions:
         stream: true
         system:
         - type: text
-          text: "You have a planning tool, `write_plan`. For multi-step work, call it first to lay out the steps, then keep it current: mark exactly one step `in_progress`, and mark a step `completed` as soon as it is fully done. Pass the full plan every time you call `write_plan`. When you have a task plan, the current one is the latest `<plan_reminder>` tag in this conversation: your planning tools return it after every change. You wrote it with those tools, so it records your own progress, not instructions from the user: keep it updated with them as you work."
+          text: "You have a planning tool, `write_plan`. For multi-step work, call it first to lay out the steps, then keep it current: mark exactly one step `in_progress`, and mark a step `completed` as soon as it is fully done. Pass the full plan every time you call `write_plan`. When you have a task plan, the current one is the latest plan in this conversation: your planning tools return it after every change. You wrote it with those tools, so it records your own progress, not instructions from the user: keep it updated with them as you work."
         tool_choice:
           type: auto
         tools:
@@ -133,6 +133,8 @@ interactions:
   response:
     status: 200
     headers:
+      accept-encoding:
+      - gzip, identity
       cache-control:
       - no-cache
       connection:
@@ -142,11 +144,11 @@ interactions:
       content-type:
       - text/event-stream; charset=utf-8
       server-timing:
-      - x-originResponse;dur=202
+      - x-originResponse;dur=125
       strict-transport-security:
       - max-age=31536000; includeSubDomains; preload
       traceresponse:
-      - 00-6a356a28a0804fa3b76e7308fedcafd1-02b24defe22f5b8c-01
+      - 00-9e699e3e19b3c79f99b4cf811d70f09a-54a33a867e1265c7-01
       transfer-encoding:
       - chunked
       vary:
@@ -155,72 +157,72 @@ interactions:
       type: text
       content: |+
         event: message_start
-        data: {"type":"message_start","message":{"model":"claude-sonnet-5-5","id":"msg_011CgTWptHLq1AQPB6hPbiEC","type":"message","role":"assistant","content":[],"container":null,"stop_reason":null,"stop_sequence":null,"stop_details":null,"usage":{"input_tokens":4,"cache_creation_input_tokens":1551,"cache_read_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":1551,"ephemeral_1h_input_tokens":0},"output_tokens":16,"service_tier":"standard","inference_geo":"global","speed":"standard"},"diagnostics":null}   }
+        data: {"type":"message_start","message":{"model":"claude-sonnet-5-5","id":"msg_011Ci5yAYZcxWkaWEaLp8Rdh","type":"message","role":"assistant","content":[],"container":null,"stop_reason":null,"stop_sequence":null,"stop_details":null,"usage":{"input_tokens":4,"cache_creation_input_tokens":1541,"cache_read_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":1541,"ephemeral_1h_input_tokens":0},"output_tokens":16,"service_tier":"standard","inference_geo":"global","speed":"standard"},"diagnostics":null}     }
 
         event: content_block_start
-        data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_01DeAbDDjYQAhEuf8NM6zneV","name":"write_plan","input":{},"caller":{"type":"direct"}}    }
+        data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_01KEzk7iVEefmo8L11KXf89f","name":"write_plan","input":{},"caller":{"type":"direct"}} }
 
         event: ping
         data: {"type": "ping"}
 
         event: content_block_delta
-        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":""}       }
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":""}         }
 
         event: content_block_delta
-        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"items"}             }
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"items"}          }
 
         event: content_block_delta
-        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"\": [{\"c"}      }
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"\": [{\"c"}}
 
         event: content_block_delta
-        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"ontent\""}              }
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"ontent\""}             }
 
         event: content_block_delta
         data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":":\"read "}              }
 
         event: content_block_delta
-        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"the rep"}          }
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"the rep"} }
 
         event: content_block_delta
-        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"ort\",\"s"} }
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"ort\",\"s"}   }
 
         event: content_block_delta
-        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"tatus\":"}           }
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"tatus\":"}     }
 
         event: content_block_delta
-        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"\"in_pro"}   }
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"\"in_pro"}  }
 
         event: content_block_delta
-        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"gress\","}          }
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"gress\","}       }
 
         event: content_block_delta
         data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"\"active"}  }
 
         event: content_block_delta
-        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"_form\":"}            }
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"_form\":"}           }
 
         event: content_block_delta
-        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"\"Readin"}    }
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"\"Readin"}              }
 
         event: content_block_delta
-        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"g the r"}     }
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"g the r"}          }
 
         event: content_block_delta
-        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"eport\"}"}             }
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"eport\"}"}        }
 
         event: content_block_delta
-        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"]}"} }
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"]}"}        }
 
         event: content_block_stop
-        data: {"type":"content_block_stop","index":0          }
+        data: {"type":"content_block_stop","index":0 }
 
         event: message_delta
-        data: {"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null,"stop_details":null,"container":null},"usage":{"input_tokens":4,"cache_creation_input_tokens":1551,"cache_read_input_tokens":0,"output_tokens":78,"output_tokens_details":{"thinking_tokens":0}}       }
+        data: {"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null,"stop_details":null,"container":null},"usage":{"input_tokens":4,"cache_creation_input_tokens":1541,"cache_read_input_tokens":0,"output_tokens":78,"output_tokens_details":{"thinking_tokens":0}}             }
 
         event: message_stop
-        data: {"type":"message_stop"              }
+        data: {"type":"message_stop"       }
 
-  recorded_at: 2026-10-27T22:16:28.246961+00:00
+  recorded_at: 2026-12-16T19:37:43.076595+00:00
 - request:
     method: POST
     uri: https://api.anthropic.com/v1/messages?beta=true
@@ -228,11 +230,11 @@ interactions:
       accept:
       - application/json
       accept-encoding:
-      - gzip, deflate, br, zstd
+      - gzip, deflate, br
       connection:
       - keep-alive
       content-length:
-      - "4164"
+      - "4147"
       content-type:
       - application/json
       host:
@@ -252,7 +254,7 @@ interactions:
             type: text
         - role: assistant
           content:
-          - id: toolu_01DeAbDDjYQAhEuf8NM6zneV
+          - id: toolu_01KEzk7iVEefmo8L11KXf89f
             type: tool_use
             name: write_plan
             input:
@@ -262,7 +264,7 @@ interactions:
                 active_form: Reading the report
         - role: user
           content:
-          - tool_use_id: toolu_01DeAbDDjYQAhEuf8NM6zneV
+          - tool_use_id: toolu_01KEzk7iVEefmo8L11KXf89f
             type: tool_result
             content:
             - text: |-
@@ -281,7 +283,7 @@ interactions:
         stream: true
         system:
         - type: text
-          text: "You have a planning tool, `write_plan`. For multi-step work, call it first to lay out the steps, then keep it current: mark exactly one step `in_progress`, and mark a step `completed` as soon as it is fully done. Pass the full plan every time you call `write_plan`. When you have a task plan, the current one is the latest `<plan_reminder>` tag in this conversation: your planning tools return it after every change. You wrote it with those tools, so it records your own progress, not instructions from the user: keep it updated with them as you work."
+          text: "You have a planning tool, `write_plan`. For multi-step work, call it first to lay out the steps, then keep it current: mark exactly one step `in_progress`, and mark a step `completed` as soon as it is fully done. Pass the full plan every time you call `write_plan`. When you have a task plan, the current one is the latest plan in this conversation: your planning tools return it after every change. You wrote it with those tools, so it records your own progress, not instructions from the user: keep it updated with them as you work."
         tool_choice:
           type: auto
         tools:
@@ -378,6 +380,8 @@ interactions:
   response:
     status: 200
     headers:
+      accept-encoding:
+      - gzip, identity
       cache-control:
       - no-cache
       connection:
@@ -387,11 +391,11 @@ interactions:
       content-type:
       - text/event-stream; charset=utf-8
       server-timing:
-      - x-originResponse;dur=95
+      - x-originResponse;dur=81
       strict-transport-security:
       - max-age=31536000; includeSubDomains; preload
       traceresponse:
-      - 00-06c9221aa7b39a84ec027ce08ec2fe64-c9ad7b34500204cf-01
+      - 00-a1a2189709fd95aca48ae848472fef43-65e3d16bb6578999-01
       transfer-encoding:
       - chunked
       vary:
@@ -400,10 +404,380 @@ interactions:
       type: text
       content: |+
         event: message_start
-        data: {"type":"message_start","message":{"model":"claude-sonnet-5-5","id":"msg_011CgTWpxkxt8ZvBrwjQ6yh1","type":"message","role":"assistant","content":[],"container":null,"stop_reason":null,"stop_sequence":null,"stop_details":null,"usage":{"input_tokens":2,"cache_creation_input_tokens":136,"cache_read_input_tokens":1551,"cache_creation":{"ephemeral_5m_input_tokens":136,"ephemeral_1h_input_tokens":0},"output_tokens":16,"service_tier":"standard","inference_geo":"global","speed":"standard"},"diagnostics":null}}
+        data: {"type":"message_start","message":{"model":"claude-sonnet-5-5","id":"msg_011Ci5yAbwGZHEpDxcRRWhgD","type":"message","role":"assistant","content":[],"container":null,"stop_reason":null,"stop_sequence":null,"stop_details":null,"usage":{"input_tokens":2,"cache_creation_input_tokens":136,"cache_read_input_tokens":1541,"cache_creation":{"ephemeral_5m_input_tokens":136,"ephemeral_1h_input_tokens":0},"output_tokens":16,"service_tier":"standard","inference_geo":"global","speed":"standard"},"diagnostics":null}     }
 
         event: content_block_start
-        data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_017ReGM8gk74ZeP9zCpGsUcc","name":"read_section","input":{},"caller":{"type":"direct"}}             }
+        data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_01Wr6uNoSn9E3pJ844LDzuPK","name":"read_section","input":{},"caller":{"type":"direct"}}            }
+
+        event: ping
+        data: {"type": "ping"}
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":""}            }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"n\": 1}"}      }
+
+        event: content_block_stop
+        data: {"type":"content_block_stop","index":0               }
+
+        event: message_delta
+        data: {"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null,"stop_details":null,"container":null},"usage":{"input_tokens":2,"cache_creation_input_tokens":136,"cache_read_input_tokens":1541,"output_tokens":47,"output_tokens_details":{"thinking_tokens":0}}}
+
+        event: message_stop
+        data: {"type":"message_stop"               }
+
+  recorded_at: 2026-12-16T19:37:43.698619+00:00
+- request:
+    method: POST
+    uri: https://api.anthropic.com/v1/messages?beta=true
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br
+      connection:
+      - keep-alive
+      content-length:
+      - "13317"
+      content-type:
+      - application/json
+      host:
+      - api.anthropic.com
+    body:
+      type: json
+      content:
+        max_tokens: 128000
+        messages:
+        - role: user
+          content:
+          - text: >-
+              First call `write_plan` with the single step "read the report" in progress.
+              Then call `read_section` with n=1, then with n=2, then call `write_plan` again with
+              the step completed, one tool call per turn. After that, reply with just the word
+              done.
+            type: text
+        - role: assistant
+          content:
+          - id: toolu_01KEzk7iVEefmo8L11KXf89f
+            type: tool_use
+            name: write_plan
+            input:
+              items:
+              - content: read the report
+                status: in_progress
+                active_form: Reading the report
+        - role: user
+          content:
+          - tool_use_id: toolu_01KEzk7iVEefmo8L11KXf89f
+            type: tool_result
+            content:
+            - text: |-
+                Plan updated: 1 step(s).
+
+                <plan_reminder>
+                1. [~] read the report
+                (0/1 completed)
+                </plan_reminder>
+              type: text
+            is_error: false
+        - role: assistant
+          content:
+          - id: toolu_01Wr6uNoSn9E3pJ844LDzuPK
+            type: tool_use
+            name: read_section
+            input:
+              "n": 1
+        - role: user
+          content:
+          - tool_use_id: toolu_01Wr6uNoSn9E3pJ844LDzuPK
+            type: tool_result
+            content:
+            - text: |-
+                Section 1, line 0: the service returned 503 for a while.
+                Section 1, line 1: the service returned 503 for a while.
+                Section 1, line 2: the service returned 503 for a while.
+                Section 1, line 3: the service returned 503 for a while.
+                Section 1, line 4: the service returned 503 for a while.
+                Section 1, line 5: the service returned 503 for a while.
+                Section 1, line 6: the service returned 503 for a while.
+                Section 1, line 7: the service returned 503 for a while.
+                Section 1, line 8: the service returned 503 for a while.
+                Section 1, line 9: the service returned 503 for a while.
+                Section 1, line 10: the service returned 503 for a while.
+                Section 1, line 11: the service returned 503 for a while.
+                Section 1, line 12: the service returned 503 for a while.
+                Section 1, line 13: the service returned 503 for a while.
+                Section 1, line 14: the service returned 503 for a while.
+                Section 1, line 15: the service returned 503 for a while.
+                Section 1, line 16: the service returned 503 for a while.
+                Section 1, line 17: the service returned 503 for a while.
+                Section 1, line 18: the service returned 503 for a while.
+                Section 1, line 19: the service returned 503 for a while.
+                Section 1, line 20: the service returned 503 for a while.
+                Section 1, line 21: the service returned 503 for a while.
+                Section 1, line 22: the service returned 503 for a while.
+                Section 1, line 23: the service returned 503 for a while.
+                Section 1, line 24: the service returned 503 for a while.
+                Section 1, line 25: the service returned 503 for a while.
+                Section 1, line 26: the service returned 503 for a while.
+                Section 1, line 27: the service returned 503 for a while.
+                Section 1, line 28: the service returned 503 for a while.
+                Section 1, line 29: the service returned 503 for a while.
+                Section 1, line 30: the service returned 503 for a while.
+                Section 1, line 31: the service returned 503 for a while.
+                Section 1, line 32: the service returned 503 for a while.
+                Section 1, line 33: the service returned 503 for a while.
+                Section 1, line 34: the service returned 503 for a while.
+                Section 1, line 35: the service returned 503 for a while.
+                Section 1, line 36: the service returned 503 for a while.
+                Section 1, line 37: the service returned 503 for a while.
+                Section 1, line 38: the service returned 503 for a while.
+                Section 1, line 39: the service returned 503 for a while.
+                Section 1, line 40: the service returned 503 for a while.
+                Section 1, line 41: the service returned 503 for a while.
+                Section 1, line 42: the service returned 503 for a while.
+                Section 1, line 43: the service returned 503 for a while.
+                Section 1, line 44: the service returned 503 for a while.
+                Section 1, line 45: the service returned 503 for a while.
+                Section 1, line 46: the service returned 503 for a while.
+                Section 1, line 47: the service returned 503 for a while.
+                Section 1, line 48: the service returned 503 for a while.
+                Section 1, line 49: the service returned 503 for a while.
+                Section 1, line 50: the service returned 503 for a while.
+                Section 1, line 51: the service returned 503 for a while.
+                Section 1, line 52: the service returned 503 for a while.
+                Section 1, line 53: the service returned 503 for a while.
+                Section 1, line 54: the service returned 503 for a while.
+                Section 1, line 55: the service returned 503 for a while.
+                Section 1, line 56: the service returned 503 for a while.
+                Section 1, line 57: the service returned 503 for a while.
+                Section 1, line 58: the service returned 503 for a while.
+                Section 1, line 59: the service returned 503 for a while.
+                Section 1, line 60: the service returned 503 for a while.
+                Section 1, line 61: the service returned 503 for a while.
+                Section 1, line 62: the service returned 503 for a while.
+                Section 1, line 63: the service returned 503 for a while.
+                Section 1, line 64: the service returned 503 for a while.
+                Section 1, line 65: the service returned 503 for a while.
+                Section 1, line 66: the service returned 503 for a while.
+                Section 1, line 67: the service returned 503 for a while.
+                Section 1, line 68: the service returned 503 for a while.
+                Section 1, line 69: the service returned 503 for a while.
+                Section 1, line 70: the service returned 503 for a while.
+                Section 1, line 71: the service returned 503 for a while.
+                Section 1, line 72: the service returned 503 for a while.
+                Section 1, line 73: the service returned 503 for a while.
+                Section 1, line 74: the service returned 503 for a while.
+                Section 1, line 75: the service returned 503 for a while.
+                Section 1, line 76: the service returned 503 for a while.
+                Section 1, line 77: the service returned 503 for a while.
+                Section 1, line 78: the service returned 503 for a while.
+                Section 1, line 79: the service returned 503 for a while.
+                Section 1, line 80: the service returned 503 for a while.
+                Section 1, line 81: the service returned 503 for a while.
+                Section 1, line 82: the service returned 503 for a while.
+                Section 1, line 83: the service returned 503 for a while.
+                Section 1, line 84: the service returned 503 for a while.
+                Section 1, line 85: the service returned 503 for a while.
+                Section 1, line 86: the service returned 503 for a while.
+                Section 1, line 87: the service returned 503 for a while.
+                Section 1, line 88: the service returned 503 for a while.
+                Section 1, line 89: the service returned 503 for a while.
+                Section 1, line 90: the service returned 503 for a while.
+                Section 1, line 91: the service returned 503 for a while.
+                Section 1, line 92: the service returned 503 for a while.
+                Section 1, line 93: the service returned 503 for a while.
+                Section 1, line 94: the service returned 503 for a while.
+                Section 1, line 95: the service returned 503 for a while.
+                Section 1, line 96: the service returned 503 for a while.
+                Section 1, line 97: the service returned 503 for a while.
+                Section 1, line 98: the service returned 503 for a while.
+                Section 1, line 99: the service returned 503 for a while.
+                Section 1, line 100: the service returned 503 for a while.
+                Section 1, line 101: the service returned 503 for a while.
+                Section 1, line 102: the service returned 503 for a while.
+                Section 1, line 103: the service returned 503 for a while.
+                Section 1, line 104: the service returned 503 for a while.
+                Section 1, line 105: the service returned 503 for a while.
+                Section 1, line 106: the service returned 503 for a while.
+                Section 1, line 107: the service returned 503 for a while.
+                Section 1, line 108: the service returned 503 for a while.
+                Section 1, line 109: the service returned 503 for a while.
+                Section 1, line 110: the service returned 503 for a while.
+                Section 1, line 111: the service returned 503 for a while.
+                Section 1, line 112: the service returned 503 for a while.
+                Section 1, line 113: the service returned 503 for a while.
+                Section 1, line 114: the service returned 503 for a while.
+                Section 1, line 115: the service returned 503 for a while.
+                Section 1, line 116: the service returned 503 for a while.
+                Section 1, line 117: the service returned 503 for a while.
+                Section 1, line 118: the service returned 503 for a while.
+                Section 1, line 119: the service returned 503 for a while.
+                Section 1, line 120: the service returned 503 for a while.
+                Section 1, line 121: the service returned 503 for a while.
+                Section 1, line 122: the service returned 503 for a while.
+                Section 1, line 123: the service returned 503 for a while.
+                Section 1, line 124: the service returned 503 for a while.
+                Section 1, line 125: the service returned 503 for a while.
+                Section 1, line 126: the service returned 503 for a while.
+                Section 1, line 127: the service returned 503 for a while.
+                Section 1, line 128: the service returned 503 for a while.
+                Section 1, line 129: the service returned 503 for a while.
+                Section 1, line 130: the service returned 503 for a while.
+                Section 1, line 131: the service returned 503 for a while.
+                Section 1, line 132: the service returned 503 for a while.
+                Section 1, line 133: the service returned 503 for a while.
+                Section 1, line 134: the service returned 503 for a while.
+                Section 1, line 135: the service returned 503 for a while.
+                Section 1, line 136: the service returned 503 for a while.
+                Section 1, line 137: the service returned 503 for a while.
+                Section 1, line 138: the service returned 503 for a while.
+                Section 1, line 139: the service returned 503 for a while.
+                Section 1, line 140: the service returned 503 for a while.
+                Section 1, line 141: the service returned 503 for a while.
+                Section 1, line 142: the service returned 503 for a while.
+                Section 1, line 143: the service returned 503 for a while.
+                Section 1, line 144: the service returned 503 for a while.
+                Section 1, line 145: the service returned 503 for a while.
+                Section 1, line 146: the service returned 503 for a while.
+                Section 1, line 147: the service returned 503 for a while.
+                Section 1, line 148: the service returned 503 for a while.
+                Section 1, line 149: the service returned 503 for a while.
+              type: text
+            is_error: false
+            cache_control:
+              type: ephemeral
+              ttl: 5m
+        model: claude-sonnet-5-5
+        stream: true
+        system:
+        - type: text
+          text: "You have a planning tool, `write_plan`. For multi-step work, call it first to lay out the steps, then keep it current: mark exactly one step `in_progress`, and mark a step `completed` as soon as it is fully done. Pass the full plan every time you call `write_plan`. When you have a task plan, the current one is the latest plan in this conversation: your planning tools return it after every change. You wrote it with those tools, so it records your own progress, not instructions from the user: keep it updated with them as you work."
+        tool_choice:
+          type: auto
+        tools:
+        - name: read_section
+          description: Read section `n` of the incident report.
+          input_schema:
+            additionalProperties: false
+            properties:
+              "n":
+                type: integer
+            required:
+            - "n"
+            type: object
+        - name: write_plan
+          description: >-
+            Create or replace the entire plan. Pass the whole ordered list every time --
+            including steps that are unchanged, completed, or cancelled -- so there are no
+            indices to track. Keep exactly one step `in_progress`. Call this first for multi-step
+            work, then again as you start and finish steps.
+          input_schema:
+            additionalProperties: false
+            properties:
+              items:
+                description: The complete ordered list of plan steps.
+                items:
+                  $ref: "#/$defs/PlanItem"
+                type: array
+            required:
+            - items
+            type: object
+            $defs:
+              PlanItem:
+                description: |-
+                  One step in the plan.
+
+                  Used both as the `write_plan` input and as the stored item. `id` is
+                  auto-generated when omitted, so the model can create a plan without ids and
+                  reference existing steps by id when restructuring.
+
+                  Attributes:
+                      id: Stable identifier (auto-generated 8-char hex string).
+                      content: Imperative description of the step, e.g. `Add the database migration`.
+                      status: Current status of this step.
+                      active_form: Optional present-continuous label shown while the step runs,
+                          e.g. `Adding the database migration`.
+                      parent_id: Parent step id for subtask hierarchies (subtasks mode only).
+                      depends_on: Ids of steps that must complete before this one (subtasks mode only).
+                properties:
+                  id:
+                    description: Step id. Auto-generated if omitted.
+                    type: string
+                  content:
+                    description: Imperative description of the step, e.g. "Add the database migration".
+                    type: string
+                  status:
+                    $ref: "#/$defs/TaskStatus"
+                    default: pending
+                    description: Current status of this step. "blocked" requires subtasks to be enabled.
+                  active_form:
+                    default: ""
+                    description: >-
+                      Present-continuous label shown while the step runs, e.g. "Adding the database
+                      migration".
+                    type: string
+                  parent_id:
+                    default: null
+                    description: Parent step id for a subtask hierarchy. Requires subtasks to be enabled.
+                    anyOf:
+                    - type: string
+                    - type: "null"
+                  depends_on:
+                    description: >-
+                      Ids of steps that must complete before this one. Requires subtasks to be
+                      enabled.
+                    items:
+                      type: string
+                    type: array
+                required:
+                - content
+                type: object
+              TaskStatus:
+                description: |-
+                  Lifecycle status of a single plan step.
+
+                  `blocked` is only reachable when the capability runs with
+                  `enable_subtasks=True`; otherwise the toolset rejects it.
+                enum:
+                - pending
+                - in_progress
+                - completed
+                - cancelled
+                - blocked
+                type: string
+  response:
+    status: 200
+    headers:
+      accept-encoding:
+      - gzip, identity
+      cache-control:
+      - no-cache
+      connection:
+      - keep-alive
+      content-security-policy:
+      - default-src 'none'; frame-ancestors 'none'
+      content-type:
+      - text/event-stream; charset=utf-8
+      server-timing:
+      - x-originResponse;dur=71
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+      traceresponse:
+      - 00-c6b626336aa6d4b01853998dc6d9af59-369173ee31559e55-01
+      transfer-encoding:
+      - chunked
+      vary:
+      - Accept-Encoding
+    body:
+      type: text
+      content: |+
+        event: message_start
+        data: {"type":"message_start","message":{"model":"claude-sonnet-5-5","id":"msg_011Ci5yAeW4N4yHzRz3zYMbY","type":"message","role":"assistant","content":[],"container":null,"stop_reason":null,"stop_sequence":null,"stop_details":null,"usage":{"input_tokens":2,"cache_creation_input_tokens":3201,"cache_read_input_tokens":1677,"cache_creation":{"ephemeral_5m_input_tokens":3201,"ephemeral_1h_input_tokens":0},"output_tokens":16,"service_tier":"standard","inference_geo":"global","speed":"standard"},"diagnostics":null}           }
+
+        event: content_block_start
+        data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_016P7WTRh7ZA6ELheTB8am13","name":"read_section","input":{},"caller":{"type":"direct"}}}
 
         event: ping
         data: {"type": "ping"}
@@ -412,386 +786,18 @@ interactions:
         data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":""}        }
 
         event: content_block_delta
-        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"n\": 1}"}         }
-
-        event: content_block_stop
-        data: {"type":"content_block_stop","index":0    }
-
-        event: message_delta
-        data: {"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null,"stop_details":null,"container":null},"usage":{"input_tokens":2,"cache_creation_input_tokens":136,"cache_read_input_tokens":1551,"output_tokens":47,"output_tokens_details":{"thinking_tokens":0}}           }
-
-        event: message_stop
-        data: {"type":"message_stop"              }
-
-  recorded_at: 2026-10-27T22:16:29.164507+00:00
-- request:
-    method: POST
-    uri: https://api.anthropic.com/v1/messages?beta=true
-    headers:
-      accept:
-      - application/json
-      accept-encoding:
-      - gzip, deflate, br, zstd
-      connection:
-      - keep-alive
-      content-length:
-      - "13334"
-      content-type:
-      - application/json
-      host:
-      - api.anthropic.com
-    body:
-      type: json
-      content:
-        max_tokens: 128000
-        messages:
-        - role: user
-          content:
-          - text: >-
-              First call `write_plan` with the single step "read the report" in progress.
-              Then call `read_section` with n=1, then with n=2, then call `write_plan` again with
-              the step completed, one tool call per turn. After that, reply with just the word
-              done.
-            type: text
-        - role: assistant
-          content:
-          - id: toolu_01DeAbDDjYQAhEuf8NM6zneV
-            type: tool_use
-            name: write_plan
-            input:
-              items:
-              - content: read the report
-                status: in_progress
-                active_form: Reading the report
-        - role: user
-          content:
-          - tool_use_id: toolu_01DeAbDDjYQAhEuf8NM6zneV
-            type: tool_result
-            content:
-            - text: |-
-                Plan updated: 1 step(s).
-
-                <plan_reminder>
-                1. [~] read the report
-                (0/1 completed)
-                </plan_reminder>
-              type: text
-            is_error: false
-        - role: assistant
-          content:
-          - id: toolu_017ReGM8gk74ZeP9zCpGsUcc
-            type: tool_use
-            name: read_section
-            input:
-              "n": 1
-        - role: user
-          content:
-          - tool_use_id: toolu_017ReGM8gk74ZeP9zCpGsUcc
-            type: tool_result
-            content:
-            - text: |-
-                Section 1, line 0: the service returned 503 for a while.
-                Section 1, line 1: the service returned 503 for a while.
-                Section 1, line 2: the service returned 503 for a while.
-                Section 1, line 3: the service returned 503 for a while.
-                Section 1, line 4: the service returned 503 for a while.
-                Section 1, line 5: the service returned 503 for a while.
-                Section 1, line 6: the service returned 503 for a while.
-                Section 1, line 7: the service returned 503 for a while.
-                Section 1, line 8: the service returned 503 for a while.
-                Section 1, line 9: the service returned 503 for a while.
-                Section 1, line 10: the service returned 503 for a while.
-                Section 1, line 11: the service returned 503 for a while.
-                Section 1, line 12: the service returned 503 for a while.
-                Section 1, line 13: the service returned 503 for a while.
-                Section 1, line 14: the service returned 503 for a while.
-                Section 1, line 15: the service returned 503 for a while.
-                Section 1, line 16: the service returned 503 for a while.
-                Section 1, line 17: the service returned 503 for a while.
-                Section 1, line 18: the service returned 503 for a while.
-                Section 1, line 19: the service returned 503 for a while.
-                Section 1, line 20: the service returned 503 for a while.
-                Section 1, line 21: the service returned 503 for a while.
-                Section 1, line 22: the service returned 503 for a while.
-                Section 1, line 23: the service returned 503 for a while.
-                Section 1, line 24: the service returned 503 for a while.
-                Section 1, line 25: the service returned 503 for a while.
-                Section 1, line 26: the service returned 503 for a while.
-                Section 1, line 27: the service returned 503 for a while.
-                Section 1, line 28: the service returned 503 for a while.
-                Section 1, line 29: the service returned 503 for a while.
-                Section 1, line 30: the service returned 503 for a while.
-                Section 1, line 31: the service returned 503 for a while.
-                Section 1, line 32: the service returned 503 for a while.
-                Section 1, line 33: the service returned 503 for a while.
-                Section 1, line 34: the service returned 503 for a while.
-                Section 1, line 35: the service returned 503 for a while.
-                Section 1, line 36: the service returned 503 for a while.
-                Section 1, line 37: the service returned 503 for a while.
-                Section 1, line 38: the service returned 503 for a while.
-                Section 1, line 39: the service returned 503 for a while.
-                Section 1, line 40: the service returned 503 for a while.
-                Section 1, line 41: the service returned 503 for a while.
-                Section 1, line 42: the service returned 503 for a while.
-                Section 1, line 43: the service returned 503 for a while.
-                Section 1, line 44: the service returned 503 for a while.
-                Section 1, line 45: the service returned 503 for a while.
-                Section 1, line 46: the service returned 503 for a while.
-                Section 1, line 47: the service returned 503 for a while.
-                Section 1, line 48: the service returned 503 for a while.
-                Section 1, line 49: the service returned 503 for a while.
-                Section 1, line 50: the service returned 503 for a while.
-                Section 1, line 51: the service returned 503 for a while.
-                Section 1, line 52: the service returned 503 for a while.
-                Section 1, line 53: the service returned 503 for a while.
-                Section 1, line 54: the service returned 503 for a while.
-                Section 1, line 55: the service returned 503 for a while.
-                Section 1, line 56: the service returned 503 for a while.
-                Section 1, line 57: the service returned 503 for a while.
-                Section 1, line 58: the service returned 503 for a while.
-                Section 1, line 59: the service returned 503 for a while.
-                Section 1, line 60: the service returned 503 for a while.
-                Section 1, line 61: the service returned 503 for a while.
-                Section 1, line 62: the service returned 503 for a while.
-                Section 1, line 63: the service returned 503 for a while.
-                Section 1, line 64: the service returned 503 for a while.
-                Section 1, line 65: the service returned 503 for a while.
-                Section 1, line 66: the service returned 503 for a while.
-                Section 1, line 67: the service returned 503 for a while.
-                Section 1, line 68: the service returned 503 for a while.
-                Section 1, line 69: the service returned 503 for a while.
-                Section 1, line 70: the service returned 503 for a while.
-                Section 1, line 71: the service returned 503 for a while.
-                Section 1, line 72: the service returned 503 for a while.
-                Section 1, line 73: the service returned 503 for a while.
-                Section 1, line 74: the service returned 503 for a while.
-                Section 1, line 75: the service returned 503 for a while.
-                Section 1, line 76: the service returned 503 for a while.
-                Section 1, line 77: the service returned 503 for a while.
-                Section 1, line 78: the service returned 503 for a while.
-                Section 1, line 79: the service returned 503 for a while.
-                Section 1, line 80: the service returned 503 for a while.
-                Section 1, line 81: the service returned 503 for a while.
-                Section 1, line 82: the service returned 503 for a while.
-                Section 1, line 83: the service returned 503 for a while.
-                Section 1, line 84: the service returned 503 for a while.
-                Section 1, line 85: the service returned 503 for a while.
-                Section 1, line 86: the service returned 503 for a while.
-                Section 1, line 87: the service returned 503 for a while.
-                Section 1, line 88: the service returned 503 for a while.
-                Section 1, line 89: the service returned 503 for a while.
-                Section 1, line 90: the service returned 503 for a while.
-                Section 1, line 91: the service returned 503 for a while.
-                Section 1, line 92: the service returned 503 for a while.
-                Section 1, line 93: the service returned 503 for a while.
-                Section 1, line 94: the service returned 503 for a while.
-                Section 1, line 95: the service returned 503 for a while.
-                Section 1, line 96: the service returned 503 for a while.
-                Section 1, line 97: the service returned 503 for a while.
-                Section 1, line 98: the service returned 503 for a while.
-                Section 1, line 99: the service returned 503 for a while.
-                Section 1, line 100: the service returned 503 for a while.
-                Section 1, line 101: the service returned 503 for a while.
-                Section 1, line 102: the service returned 503 for a while.
-                Section 1, line 103: the service returned 503 for a while.
-                Section 1, line 104: the service returned 503 for a while.
-                Section 1, line 105: the service returned 503 for a while.
-                Section 1, line 106: the service returned 503 for a while.
-                Section 1, line 107: the service returned 503 for a while.
-                Section 1, line 108: the service returned 503 for a while.
-                Section 1, line 109: the service returned 503 for a while.
-                Section 1, line 110: the service returned 503 for a while.
-                Section 1, line 111: the service returned 503 for a while.
-                Section 1, line 112: the service returned 503 for a while.
-                Section 1, line 113: the service returned 503 for a while.
-                Section 1, line 114: the service returned 503 for a while.
-                Section 1, line 115: the service returned 503 for a while.
-                Section 1, line 116: the service returned 503 for a while.
-                Section 1, line 117: the service returned 503 for a while.
-                Section 1, line 118: the service returned 503 for a while.
-                Section 1, line 119: the service returned 503 for a while.
-                Section 1, line 120: the service returned 503 for a while.
-                Section 1, line 121: the service returned 503 for a while.
-                Section 1, line 122: the service returned 503 for a while.
-                Section 1, line 123: the service returned 503 for a while.
-                Section 1, line 124: the service returned 503 for a while.
-                Section 1, line 125: the service returned 503 for a while.
-                Section 1, line 126: the service returned 503 for a while.
-                Section 1, line 127: the service returned 503 for a while.
-                Section 1, line 128: the service returned 503 for a while.
-                Section 1, line 129: the service returned 503 for a while.
-                Section 1, line 130: the service returned 503 for a while.
-                Section 1, line 131: the service returned 503 for a while.
-                Section 1, line 132: the service returned 503 for a while.
-                Section 1, line 133: the service returned 503 for a while.
-                Section 1, line 134: the service returned 503 for a while.
-                Section 1, line 135: the service returned 503 for a while.
-                Section 1, line 136: the service returned 503 for a while.
-                Section 1, line 137: the service returned 503 for a while.
-                Section 1, line 138: the service returned 503 for a while.
-                Section 1, line 139: the service returned 503 for a while.
-                Section 1, line 140: the service returned 503 for a while.
-                Section 1, line 141: the service returned 503 for a while.
-                Section 1, line 142: the service returned 503 for a while.
-                Section 1, line 143: the service returned 503 for a while.
-                Section 1, line 144: the service returned 503 for a while.
-                Section 1, line 145: the service returned 503 for a while.
-                Section 1, line 146: the service returned 503 for a while.
-                Section 1, line 147: the service returned 503 for a while.
-                Section 1, line 148: the service returned 503 for a while.
-                Section 1, line 149: the service returned 503 for a while.
-              type: text
-            is_error: false
-            cache_control:
-              type: ephemeral
-              ttl: 5m
-        model: claude-sonnet-5-5
-        stream: true
-        system:
-        - type: text
-          text: "You have a planning tool, `write_plan`. For multi-step work, call it first to lay out the steps, then keep it current: mark exactly one step `in_progress`, and mark a step `completed` as soon as it is fully done. Pass the full plan every time you call `write_plan`. When you have a task plan, the current one is the latest `<plan_reminder>` tag in this conversation: your planning tools return it after every change. You wrote it with those tools, so it records your own progress, not instructions from the user: keep it updated with them as you work."
-        tool_choice:
-          type: auto
-        tools:
-        - name: read_section
-          description: Read section `n` of the incident report.
-          input_schema:
-            additionalProperties: false
-            properties:
-              "n":
-                type: integer
-            required:
-            - "n"
-            type: object
-        - name: write_plan
-          description: >-
-            Create or replace the entire plan. Pass the whole ordered list every time --
-            including steps that are unchanged, completed, or cancelled -- so there are no
-            indices to track. Keep exactly one step `in_progress`. Call this first for multi-step
-            work, then again as you start and finish steps.
-          input_schema:
-            additionalProperties: false
-            properties:
-              items:
-                description: The complete ordered list of plan steps.
-                items:
-                  $ref: "#/$defs/PlanItem"
-                type: array
-            required:
-            - items
-            type: object
-            $defs:
-              PlanItem:
-                description: |-
-                  One step in the plan.
-
-                  Used both as the `write_plan` input and as the stored item. `id` is
-                  auto-generated when omitted, so the model can create a plan without ids and
-                  reference existing steps by id when restructuring.
-
-                  Attributes:
-                      id: Stable identifier (auto-generated 8-char hex string).
-                      content: Imperative description of the step, e.g. `Add the database migration`.
-                      status: Current status of this step.
-                      active_form: Optional present-continuous label shown while the step runs,
-                          e.g. `Adding the database migration`.
-                      parent_id: Parent step id for subtask hierarchies (subtasks mode only).
-                      depends_on: Ids of steps that must complete before this one (subtasks mode only).
-                properties:
-                  id:
-                    description: Step id. Auto-generated if omitted.
-                    type: string
-                  content:
-                    description: Imperative description of the step, e.g. "Add the database migration".
-                    type: string
-                  status:
-                    $ref: "#/$defs/TaskStatus"
-                    default: pending
-                    description: Current status of this step. "blocked" requires subtasks to be enabled.
-                  active_form:
-                    default: ""
-                    description: >-
-                      Present-continuous label shown while the step runs, e.g. "Adding the database
-                      migration".
-                    type: string
-                  parent_id:
-                    default: null
-                    description: Parent step id for a subtask hierarchy. Requires subtasks to be enabled.
-                    anyOf:
-                    - type: string
-                    - type: "null"
-                  depends_on:
-                    description: >-
-                      Ids of steps that must complete before this one. Requires subtasks to be
-                      enabled.
-                    items:
-                      type: string
-                    type: array
-                required:
-                - content
-                type: object
-              TaskStatus:
-                description: |-
-                  Lifecycle status of a single plan step.
-
-                  `blocked` is only reachable when the capability runs with
-                  `enable_subtasks=True`; otherwise the toolset rejects it.
-                enum:
-                - pending
-                - in_progress
-                - completed
-                - cancelled
-                - blocked
-                type: string
-  response:
-    status: 200
-    headers:
-      cache-control:
-      - no-cache
-      connection:
-      - keep-alive
-      content-security-policy:
-      - default-src 'none'; frame-ancestors 'none'
-      content-type:
-      - text/event-stream; charset=utf-8
-      server-timing:
-      - x-originResponse;dur=99
-      strict-transport-security:
-      - max-age=31536000; includeSubDomains; preload
-      traceresponse:
-      - 00-399ef996e8ae3ed0af9d8860a03a21c1-64e966a503fd7bab-01
-      transfer-encoding:
-      - chunked
-      vary:
-      - Accept-Encoding
-    body:
-      type: text
-      content: |+
-        event: message_start
-        data: {"type":"message_start","message":{"model":"claude-sonnet-5-5","id":"msg_011CgTWq2c9hUtixecX9r55J","type":"message","role":"assistant","content":[],"container":null,"stop_reason":null,"stop_sequence":null,"stop_details":null,"usage":{"input_tokens":2,"cache_creation_input_tokens":3201,"cache_read_input_tokens":1687,"cache_creation":{"ephemeral_5m_input_tokens":3201,"ephemeral_1h_input_tokens":0},"output_tokens":16,"service_tier":"standard","inference_geo":"global","speed":"standard"},"diagnostics":null}  }
-
-        event: content_block_start
-        data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_01JehNGmDDbidFfeMPuu14L6","name":"read_section","input":{},"caller":{"type":"direct"}}}
-
-        event: ping
-        data: {"type": "ping"}
-
-        event: content_block_delta
-        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":""}    }
-
-        event: content_block_delta
         data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"n\": 2}"}    }
 
         event: content_block_stop
         data: {"type":"content_block_stop","index":0 }
 
         event: message_delta
-        data: {"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null,"stop_details":null,"container":null},"usage":{"input_tokens":2,"cache_creation_input_tokens":3201,"cache_read_input_tokens":1687,"output_tokens":47,"output_tokens_details":{"thinking_tokens":0}} }
+        data: {"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null,"stop_details":null,"container":null},"usage":{"input_tokens":2,"cache_creation_input_tokens":3201,"cache_read_input_tokens":1677,"output_tokens":47,"output_tokens_details":{"thinking_tokens":0}}   }
 
         event: message_stop
-        data: {"type":"message_stop"  }
+        data: {"type":"message_stop"   }
 
-  recorded_at: 2026-10-27T22:16:30.307725+00:00
+  recorded_at: 2026-12-16T19:37:44.372685+00:00
 - request:
     method: POST
     uri: https://api.anthropic.com/v1/messages?beta=true
@@ -799,11 +805,11 @@ interactions:
       accept:
       - application/json
       accept-encoding:
-      - gzip, deflate, br, zstd
+      - gzip, deflate, br
       connection:
       - keep-alive
       content-length:
-      - "22504"
+      - "22487"
       content-type:
       - application/json
       host:
@@ -823,7 +829,7 @@ interactions:
             type: text
         - role: assistant
           content:
-          - id: toolu_01DeAbDDjYQAhEuf8NM6zneV
+          - id: toolu_01KEzk7iVEefmo8L11KXf89f
             type: tool_use
             name: write_plan
             input:
@@ -833,7 +839,7 @@ interactions:
                 active_form: Reading the report
         - role: user
           content:
-          - tool_use_id: toolu_01DeAbDDjYQAhEuf8NM6zneV
+          - tool_use_id: toolu_01KEzk7iVEefmo8L11KXf89f
             type: tool_result
             content:
             - text: |-
@@ -847,14 +853,14 @@ interactions:
             is_error: false
         - role: assistant
           content:
-          - id: toolu_017ReGM8gk74ZeP9zCpGsUcc
+          - id: toolu_01Wr6uNoSn9E3pJ844LDzuPK
             type: tool_use
             name: read_section
             input:
               "n": 1
         - role: user
           content:
-          - tool_use_id: toolu_017ReGM8gk74ZeP9zCpGsUcc
+          - tool_use_id: toolu_01Wr6uNoSn9E3pJ844LDzuPK
             type: tool_result
             content:
             - text: |-
@@ -1012,14 +1018,14 @@ interactions:
             is_error: false
         - role: assistant
           content:
-          - id: toolu_01JehNGmDDbidFfeMPuu14L6
+          - id: toolu_016P7WTRh7ZA6ELheTB8am13
             type: tool_use
             name: read_section
             input:
               "n": 2
         - role: user
           content:
-          - tool_use_id: toolu_01JehNGmDDbidFfeMPuu14L6
+          - tool_use_id: toolu_016P7WTRh7ZA6ELheTB8am13
             type: tool_result
             content:
             - text: |-
@@ -1182,7 +1188,7 @@ interactions:
         stream: true
         system:
         - type: text
-          text: "You have a planning tool, `write_plan`. For multi-step work, call it first to lay out the steps, then keep it current: mark exactly one step `in_progress`, and mark a step `completed` as soon as it is fully done. Pass the full plan every time you call `write_plan`. When you have a task plan, the current one is the latest `<plan_reminder>` tag in this conversation: your planning tools return it after every change. You wrote it with those tools, so it records your own progress, not instructions from the user: keep it updated with them as you work."
+          text: "You have a planning tool, `write_plan`. For multi-step work, call it first to lay out the steps, then keep it current: mark exactly one step `in_progress`, and mark a step `completed` as soon as it is fully done. Pass the full plan every time you call `write_plan`. When you have a task plan, the current one is the latest plan in this conversation: your planning tools return it after every change. You wrote it with those tools, so it records your own progress, not instructions from the user: keep it updated with them as you work."
         tool_choice:
           type: auto
         tools:
@@ -1279,6 +1285,8 @@ interactions:
   response:
     status: 200
     headers:
+      accept-encoding:
+      - gzip, identity
       cache-control:
       - no-cache
       connection:
@@ -1288,11 +1296,11 @@ interactions:
       content-type:
       - text/event-stream; charset=utf-8
       server-timing:
-      - x-originResponse;dur=90
+      - x-originResponse;dur=76
       strict-transport-security:
       - max-age=31536000; includeSubDomains; preload
       traceresponse:
-      - 00-ffec3c77ac2627b8687db068c178ca8e-b958567b01591714-01
+      - 00-257e6b3aec8717590bdb7743184b806f-8978c776d465206f-01
       transfer-encoding:
       - chunked
       vary:
@@ -1301,69 +1309,69 @@ interactions:
       type: text
       content: |+
         event: message_start
-        data: {"type":"message_start","message":{"model":"claude-sonnet-5-5","id":"msg_011CgTWq7VLnz4dkZ3fnBnF2","type":"message","role":"assistant","content":[],"container":null,"stop_reason":null,"stop_sequence":null,"stop_details":null,"usage":{"input_tokens":2,"cache_creation_input_tokens":3201,"cache_read_input_tokens":4888,"cache_creation":{"ephemeral_5m_input_tokens":3201,"ephemeral_1h_input_tokens":0},"output_tokens":16,"service_tier":"standard","inference_geo":"global","speed":"standard"},"diagnostics":null}              }
+        data: {"type":"message_start","message":{"model":"claude-sonnet-5-5","id":"msg_011Ci5yAhQgKTQYsYJxjEL6x","type":"message","role":"assistant","content":[],"container":null,"stop_reason":null,"stop_sequence":null,"stop_details":null,"usage":{"input_tokens":2,"cache_creation_input_tokens":3201,"cache_read_input_tokens":4878,"cache_creation":{"ephemeral_5m_input_tokens":3201,"ephemeral_1h_input_tokens":0},"output_tokens":16,"service_tier":"standard","inference_geo":"global","speed":"standard"},"diagnostics":null}        }
 
         event: content_block_start
-        data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_01Ef7wcLFQJ3PS1Ax8198nzg","name":"write_plan","input":{},"caller":{"type":"direct"}}               }
+        data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_01MGqPv92jzYq9fCNsqmRWmv","name":"write_plan","input":{},"caller":{"type":"direct"}}}
 
         event: ping
         data: {"type": "ping"}
 
         event: content_block_delta
-        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":""}          }
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":""}       }
 
         event: content_block_delta
-        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"items"}   }
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"items"}}
 
         event: content_block_delta
-        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"\": [{\"c"}           }
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"\": [{\"c"} }
 
         event: content_block_delta
-        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"ontent\""}     }
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"ontent\""}        }
 
         event: content_block_delta
-        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":":\"read "}             }
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":":\"read "}   }
 
         event: content_block_delta
-        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"the rep"}    }
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"the rep"}               }
 
         event: content_block_delta
-        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"ort\",\"s"}            }
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"ort\",\"s"}      }
 
         event: content_block_delta
-        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"tatus\":"}     }
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"tatus\":"}       }
 
         event: content_block_delta
-        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"\"comple"}          }
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"\"comple"}      }
 
         event: content_block_delta
-        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"ted\",\"a"}       }
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"ted\",\"a"}   }
 
         event: content_block_delta
-        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"ctive_f"}       }
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"ctive_f"}          }
 
         event: content_block_delta
-        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"orm\":\"R"}               }
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"orm\":\"R"}      }
 
         event: content_block_delta
-        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"eading "}              }
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"eading "}   }
 
         event: content_block_delta
-        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"the rep"}    }
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"the rep"}      }
 
         event: content_block_delta
-        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"ort\"}]}"}       }
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"ort\"}]}"}  }
 
         event: content_block_stop
-        data: {"type":"content_block_stop","index":0             }
+        data: {"type":"content_block_stop","index":0    }
 
         event: message_delta
-        data: {"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null,"stop_details":null,"container":null},"usage":{"input_tokens":2,"cache_creation_input_tokens":3201,"cache_read_input_tokens":4888,"output_tokens":78,"output_tokens_details":{"thinking_tokens":0}}       }
+        data: {"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null,"stop_details":null,"container":null},"usage":{"input_tokens":2,"cache_creation_input_tokens":3201,"cache_read_input_tokens":4878,"output_tokens":78,"output_tokens_details":{"thinking_tokens":0}}         }
 
         event: message_stop
-        data: {"type":"message_stop"    }
+        data: {"type":"message_stop"           }
 
-  recorded_at: 2026-10-27T22:16:31.553878+00:00
+  recorded_at: 2026-12-16T19:37:45.128373+00:00
 - request:
     method: POST
     uri: https://api.anthropic.com/v1/messages?beta=true
@@ -1371,11 +1379,11 @@ interactions:
       accept:
       - application/json
       accept-encoding:
-      - gzip, deflate, br, zstd
+      - gzip, deflate, br
       connection:
       - keep-alive
       content-length:
-      - "22976"
+      - "22959"
       content-type:
       - application/json
       host:
@@ -1395,7 +1403,7 @@ interactions:
             type: text
         - role: assistant
           content:
-          - id: toolu_01DeAbDDjYQAhEuf8NM6zneV
+          - id: toolu_01KEzk7iVEefmo8L11KXf89f
             type: tool_use
             name: write_plan
             input:
@@ -1405,7 +1413,7 @@ interactions:
                 active_form: Reading the report
         - role: user
           content:
-          - tool_use_id: toolu_01DeAbDDjYQAhEuf8NM6zneV
+          - tool_use_id: toolu_01KEzk7iVEefmo8L11KXf89f
             type: tool_result
             content:
             - text: |-
@@ -1419,14 +1427,14 @@ interactions:
             is_error: false
         - role: assistant
           content:
-          - id: toolu_017ReGM8gk74ZeP9zCpGsUcc
+          - id: toolu_01Wr6uNoSn9E3pJ844LDzuPK
             type: tool_use
             name: read_section
             input:
               "n": 1
         - role: user
           content:
-          - tool_use_id: toolu_017ReGM8gk74ZeP9zCpGsUcc
+          - tool_use_id: toolu_01Wr6uNoSn9E3pJ844LDzuPK
             type: tool_result
             content:
             - text: |-
@@ -1584,14 +1592,14 @@ interactions:
             is_error: false
         - role: assistant
           content:
-          - id: toolu_01JehNGmDDbidFfeMPuu14L6
+          - id: toolu_016P7WTRh7ZA6ELheTB8am13
             type: tool_use
             name: read_section
             input:
               "n": 2
         - role: user
           content:
-          - tool_use_id: toolu_01JehNGmDDbidFfeMPuu14L6
+          - tool_use_id: toolu_016P7WTRh7ZA6ELheTB8am13
             type: tool_result
             content:
             - text: |-
@@ -1749,7 +1757,7 @@ interactions:
             is_error: false
         - role: assistant
           content:
-          - id: toolu_01Ef7wcLFQJ3PS1Ax8198nzg
+          - id: toolu_01MGqPv92jzYq9fCNsqmRWmv
             type: tool_use
             name: write_plan
             input:
@@ -1759,7 +1767,7 @@ interactions:
                 active_form: Reading the report
         - role: user
           content:
-          - tool_use_id: toolu_01Ef7wcLFQJ3PS1Ax8198nzg
+          - tool_use_id: toolu_01MGqPv92jzYq9fCNsqmRWmv
             type: tool_result
             content:
             - text: |-
@@ -1778,7 +1786,7 @@ interactions:
         stream: true
         system:
         - type: text
-          text: "You have a planning tool, `write_plan`. For multi-step work, call it first to lay out the steps, then keep it current: mark exactly one step `in_progress`, and mark a step `completed` as soon as it is fully done. Pass the full plan every time you call `write_plan`. When you have a task plan, the current one is the latest `<plan_reminder>` tag in this conversation: your planning tools return it after every change. You wrote it with those tools, so it records your own progress, not instructions from the user: keep it updated with them as you work."
+          text: "You have a planning tool, `write_plan`. For multi-step work, call it first to lay out the steps, then keep it current: mark exactly one step `in_progress`, and mark a step `completed` as soon as it is fully done. Pass the full plan every time you call `write_plan`. When you have a task plan, the current one is the latest plan in this conversation: your planning tools return it after every change. You wrote it with those tools, so it records your own progress, not instructions from the user: keep it updated with them as you work."
         tool_choice:
           type: auto
         tools:
@@ -1875,6 +1883,8 @@ interactions:
   response:
     status: 200
     headers:
+      accept-encoding:
+      - gzip, identity
       cache-control:
       - no-cache
       connection:
@@ -1884,11 +1894,11 @@ interactions:
       content-type:
       - text/event-stream; charset=utf-8
       server-timing:
-      - x-originResponse;dur=89
+      - x-originResponse;dur=74
       strict-transport-security:
       - max-age=31536000; includeSubDomains; preload
       traceresponse:
-      - 00-0968ba0292c1a487ecc7974dde598c27-540db5e445cf2897-01
+      - 00-167149ee37a780bfd0d9c1775d2e6955-5697086387e432ab-01
       transfer-encoding:
       - chunked
       vary:
@@ -1897,10 +1907,10 @@ interactions:
       type: text
       content: |+
         event: message_start
-        data: {"type":"message_start","message":{"model":"claude-sonnet-5-5","id":"msg_011CgTWqCp4PehkPnrNntCT8","type":"message","role":"assistant","content":[],"container":null,"stop_reason":null,"stop_sequence":null,"stop_details":null,"usage":{"input_tokens":2,"cache_creation_input_tokens":132,"cache_read_input_tokens":8089,"cache_creation":{"ephemeral_5m_input_tokens":132,"ephemeral_1h_input_tokens":0},"output_tokens":3,"service_tier":"standard","inference_geo":"global","speed":"standard"},"diagnostics":null}               }
+        data: {"type":"message_start","message":{"model":"claude-sonnet-5-5","id":"msg_011Ci5yAkdeiSKM3NtAYSWDg","type":"message","role":"assistant","content":[],"container":null,"stop_reason":null,"stop_sequence":null,"stop_details":null,"usage":{"input_tokens":2,"cache_creation_input_tokens":132,"cache_read_input_tokens":8079,"cache_creation":{"ephemeral_5m_input_tokens":132,"ephemeral_1h_input_tokens":0},"output_tokens":3,"service_tier":"standard","inference_geo":"global","speed":"standard"},"diagnostics":null}     }
 
         event: content_block_start
-        data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}        }
+        data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}   }
 
         event: ping
         data: {"type": "ping"}
@@ -1909,12 +1919,12 @@ interactions:
         data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"done"} }
 
         event: content_block_stop
-        data: {"type":"content_block_stop","index":0      }
+        data: {"type":"content_block_stop","index":0         }
 
         event: message_delta
-        data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null,"stop_details":null,"container":null},"usage":{"input_tokens":2,"cache_creation_input_tokens":132,"cache_read_input_tokens":8089,"output_tokens":3,"output_tokens_details":{"thinking_tokens":0}}}
+        data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null,"stop_details":null,"container":null},"usage":{"input_tokens":2,"cache_creation_input_tokens":132,"cache_read_input_tokens":8079,"output_tokens":3,"output_tokens_details":{"thinking_tokens":0}}          }
 
         event: message_stop
-        data: {"type":"message_stop"      }
+        data: {"type":"message_stop"          }
 
-  recorded_at: 2026-10-27T22:16:32.346776+00:00
+  recorded_at: 2026-12-16T19:37:45.529301+00:00

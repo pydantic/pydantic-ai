@@ -9,21 +9,19 @@ description: "Give a Pydantic AI agent a todo list it plans and updates itself, 
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/planning/)
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
-
 ```mermaid
 flowchart TB
     accTitle: Planning: a task list the model keeps up to date
-    accDescr: The model calls the Planning tools write_plan, add_task and update_task_status, which read and write a PlanStore in memory, SQLite, Postgres or Redis. After each change, a plan_reminder block with the whole plan as a checklist reaches the model in the conversation. Before each request, the plan from the PlanStore also goes into a plan_reminder block if the model can't see it.
+    accDescr: The model calls the Planning tools write_plan, add_task and update_task_status, which read and write a PlanStore in memory, SQLite, Postgres or Redis. After each change, the tool result ends with the whole plan as a checklist. Before each request, the plan from the PlanStore is also recorded in the conversation as a plan reminder if the model can't see it.
     model(["model"])
     tools["Planning()<br/>write_plan, add_task,<br/>update_task_status"]:::capability
     store[("PlanStore<br/>in memory, SQLite,<br/>Postgres or Redis")]:::external
-    reminder["&lt;plan_reminder&gt;<br/>the whole plan<br/>as a checklist"]:::capability
+    plan["the whole plan<br/>as a checklist"]:::capability
     model -->|"tool call"| tools
     tools <-->|"reads, writes"| store
-    tools -->|"after each change"| reminder
-    store -.->|"before each request,<br/>if the model can't see it"| reminder
-    reminder -->|"in the conversation"| model
+    tools -->|"in each change's tool result"| plan
+    store -.->|"before each request,<br/>if the model can't see it"| plan
+    plan -->|"in the conversation"| model
     classDef capability stroke:#E520E9,stroke-width:2px
     classDef external stroke:#0E9C86,stroke-width:2px
 ```
@@ -34,11 +32,11 @@ Long agentic runs drift: the model loses track of what it set out to do and what
 
 ## The solution
 
-Every tool that changes the plan (`write_plan`, `add_task`, `update_task_status`, `update_task_statuses`, `remove_task`, `add_subtask`, and `set_dependency`) appends the full plan as a checklist in a `<plan_reminder>` tag to its tool result. Because the plan is model-written text, it stays on the tool-result channel rather than in system voice, and tags in step text are escaped so they cannot close the frame or speak as the system. A fixed note in `Planning`'s instructions tells the model that the latest `<plan_reminder>` tag holds its current plan, which records the model's own progress rather than instructions from the user. Because the note never changes, it stays in the cached prefix.
+Every tool that changes the plan (`write_plan`, `add_task`, `update_task_status`, `update_task_statuses`, `remove_task`, `add_subtask`, and `set_dependency`) appends the full plan as a checklist to its tool result, as the model wrote its steps. Because the plan is model-written text, it stays on the tool-result channel rather than in system voice, with no tag of its own, and step text that looks like an application frame gets core's note saying it has no authority, as in any tool result. A fixed note in `Planning`'s instructions tells the model that the latest plan in the conversation is its current one, which records the model's own progress rather than instructions from the user. Because the note never changes, it stays in the cached prefix.
 
 In a normal tool loop, the latest plan is already in the conversation and `Planning` adds nothing to the request. The cached prefix holds turn over turn, and on models with [preserved thinking](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking) earlier reasoning stays valid.
 
-Before each model request, `Planning` checks whether the model can still see the current plan from its store. When it cannot, `Planning` records the plan on the user channel as a `PlanReminderPart` (from `pydantic_ai_harness.planning`) in the same `<plan_reminder>` tag:
+Before each model request, `Planning` checks whether the model can still see the current plan from its store. When it cannot, `Planning` records the plan on the user channel as a `PlanReminderPart` (from `pydantic_ai_harness.planning`) in a `<pyai:data kind="planning.plan_reminder">` frame like every capability data part:
 
 - after compaction removed or cleared (`ClearToolResults`) the plan tools' results;
 - at the start of a run whose history has no plan tool results, such as an executor reading from a shared store;
@@ -99,7 +97,7 @@ Pass `enable_subtasks=True` to add three more tools, the `blocked` status, and a
 
 ## Persistence
 
-By default the plan is a fresh, isolated in-memory plan per run. Pass a `store` to persist it:
+By default each run gets a fresh, isolated plan, which lasts until the run ends. Pass a `store` to persist it across runs:
 
 ```python
 from pydantic_ai_harness import Planning
@@ -193,7 +191,18 @@ With a [durable execution](../durable_execution/overview.md) capability attached
 
 Under an engine that runs function tools in workflow code, like DBOS, a plan tool call runs alone without overlapping other tool calls and emits its run events after its last store call. Its recorded store calls therefore keep the same order on replay, including relative to steps an `event_stream_handler` runs for those events.
 
-Engines that run tools and capability operations in a separate worker, like Temporal, don't carry the run's in-memory plan there: each call resolves its store from the run context. Pass a persistent `store` or a `store_resolver` (such as `SqlitePlanStore` or `PostgresPlanStore`) to keep the plan across steps.
+Without a `store` or `store_resolver`, a durable agent's run keeps the plan itself, in [capability state](../capabilities/custom.md#tool-access-and-durable-execution). Each plan tool call works on a copy of the plan that goes into its Temporal activity, DBOS step or Prefect task, and its change comes back in the recorded result. So the next tool call sees the plan the last one left, even in another worker process, and so does a replay or recovery. In such a run, plan tool calls execute one at a time, so two never change copies of the same plan. A run recorded by an earlier release called plan tools alongside its other tool calls. How such a run behaves when it replays or recovers after the upgrade depends on the engine:
+
+| Engine | Run in flight across the upgrade |
+|---|---|
+| Temporal | Keeps calling plan tools alongside its other tool calls, so it finds the units it recorded. Two overlapping plan calls keep the last write, as before |
+| DBOS | Nothing changes: plan tools already ran alone |
+| Absurd | As Temporal in `'parallel'` mode; nothing changes in the default `'sequential'` mode |
+| pgtask | In `'parallel'` mode, as Temporal once [#17592](https://github.com/pydantic/pydantic-ai/issues/17592) lands; until then, as the last row. Nothing changes in the default `'sequential'` mode |
+| AWS Lambda | As Temporal, once [#17581](https://github.com/pydantic/pydantic-ai/issues/17581) lands; until then, as the last row |
+| Hatchet, Prefect, Azure Durable Task, Render | Limited: a run started before the upgrade replays on the new scheduling ([#17467](https://github.com/pydantic/pydantic-ai/issues/17467)) |
+
+A `store` or `store_resolver` you pass keeps the plan instead, as without durable execution. Every worker that runs a plan tool reads and writes that store, so it needs to be one they can all reach, such as `PostgresPlanStore` or `RedisPlanStore`: an `InMemoryPlanStore` you pass lives in one process's memory.
 
 ## Configuration
 
@@ -202,7 +211,7 @@ from pydantic_ai_harness import Planning
 
 Planning(
     guidance=None,           # static tool guidance; None = default, '' = omit (the plan note stays)
-    store=None,              # None = fresh in-memory plan per run; or a PlanStore to persist
+    store=None,              # None = fresh plan per run; or a PlanStore to persist
     enable_subtasks=False,   # add subtask/dependency tools and the 'blocked' status
     inject=True,             # show the model the plan: in the plan tools' results, the note, and a record
     tools=None,              # None = every tool the mode registers; or an allowlist of names

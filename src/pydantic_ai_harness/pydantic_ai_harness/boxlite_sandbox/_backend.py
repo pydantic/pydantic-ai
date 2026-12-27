@@ -1,8 +1,10 @@
 """A local [BoxLite](https://github.com/boxlite-ai/boxlite) micro-VM behind Pydantic AI's `WorkspaceBackend` protocol.
 
 SDK behavior verified 2026-10-20 against boxlite 0.10.7 on macOS (Apple silicon), see
-https://github.com/boxlite-ai/boxlite/tree/main/sdks/python. Re-check these before changing acquisition,
-command, or error handling:
+https://github.com/boxlite-ai/boxlite/tree/main/sdks/python. The points below are what 0.10.7 did, except where one
+names a later version. The versions the `boxlite` extra allows have not been run against a real box: in their
+source, at 0.12.0 and 0.15.0, only what `Box.exec` reports for a command it can't start was checked. Re-check
+these before changing acquisition, command, or error handling:
 
 - A process opens one runtime per BoxLite home directory (`~/.boxlite`, or `BOXLITE_HOME`). A second
   process opening the same one fails with a Rust panic, which Python sees as a `BaseException`.
@@ -12,7 +14,9 @@ command, or error handling:
   BoxLite's bundled `bwrap` (verified on GitHub's `ubuntu-latest`).
 - A box stops when this process drops its last handle to it or exits. With `auto_delete=0` its disk,
   unflushed writes included, survives, and `get` plus `start()` boots it again.
-- `Box.exec` raises instead of exiting 127 for a missing program, and leaves the command's stdin open.
+- `Box.exec` leaves the command's stdin open. It raises for a missing `cwd`. From 0.12.0 on, a missing program
+  exits 127 and one that isn't executable exits 126, where 0.10.7 raised (from source only:
+  https://github.com/boxlite-ai/boxlite/pull/2220).
 - Output and exit status come over separate streams: `Execution.wait()` returns when the process exits,
   but its output ends only once every process holding its pipes has exited; a caller can stop reading
   it there, and the box's next exec works as usual. The guest buffers 1 MiB of
@@ -58,6 +62,7 @@ from pydantic_ai_harness._workspace_provider import (
     check_provider,
     check_timeout,
     command_argv,
+    lifecycle_span,
     require_asyncio,
 )
 from pydantic_ai_harness.computer_use import Display, SupportsDisplay
@@ -503,13 +508,16 @@ class BoxLiteSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsDisplay)
         async with self._lock:
             if self._box is not None:
                 return self._box
-            boxes = runtime()
-            if (ref := self._ref) is not None:
-                return await self._acquire(boxes, ref.id, create=False)
-            # Named and recorded before the creation starts, so cleanup has the ref whatever ends the run.
-            ref = self._ref = WorkspaceRef(provider='boxlite', id=f'{_NAME_PREFIX}{uuid.uuid4().hex}')
-            logger.info('Creating BoxLite box %s', ref.id)
-            return await self._acquire(boxes, ref.id, create=True)
+            with lifecycle_span(self, 'boxlite', attach=self._ref is not None):
+                # Opened before a new box is named, so a runtime that fails to open, such as one whose home is
+                # locked, leaves no ref to a box that was never created.
+                boxes = runtime()
+                if (ref := self._ref) is not None:
+                    return await self._acquire(boxes, ref.id, create=False)
+                # Named and recorded before the creation starts, so cleanup has the ref whatever ends the run.
+                ref = self._ref = WorkspaceRef(provider='boxlite', id=f'{_NAME_PREFIX}{uuid.uuid4().hex}')
+                logger.info('Creating BoxLite box %s', ref.id)
+                return await self._acquire(boxes, ref.id, create=True)
 
     async def _acquire(self, boxes: _Runtime, name: str, *, create: bool) -> _Box:
         with _marking(_acquiring, name):
@@ -660,7 +668,7 @@ class BoxLiteSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsDisplay)
             if 'spawn_failed' in str(error):
                 raise WorkspaceError(
                     f'Could not start the command in BoxLite box {_key(box)}: {error}. '
-                    f'The working_dir {working_dir!r} or `/bin/sh` is missing in the box.'
+                    f'The working_dir {working_dir!r} is missing in the box.'
                 ) from error
             raise
 

@@ -29,9 +29,9 @@ covers choosing those models. How pages write aliases is in the "Model names" se
   switch providers without checking which tiers exist.
 - Mirror the `anthropic:` tiers in the `bedrock:` tiers, with the same Claude models.
 
-## Realtime, image, and embedding models
+## Realtime, image, embedding, and transcription models
 
-- Point `<provider>:realtime`, `<provider>:image`, and `<provider>:embedding` at the model the
+- Point `<provider>:realtime`, `<provider>:image`, `<provider>:embedding`, and `<provider>:transcription` at the model the
   provider recommends for general use, not at its largest one. Readers copy examples as written.
 
 ## Known models
@@ -55,3 +55,4 @@ Update this table whenever a change to `aliases.json` fills, opens, or moves a g
 | `xai:medium`, `xai:large`, `xai:xlarge` | `grok-4.7` | Sonnet-priced and newer than `grok-4.3`. It replaced `grok-4.6` at the same price. Nothing sits above it. |
 | `openai:image` | `gpt-image-2.5-flare` | Same price as `gpt-image-2`, newer. Sunburst is OpenAI's slower premium editing model. |
 | `openai:embedding` | `text-embedding-3-small` | OpenAI's general-purpose embedding model. `text-embedding-3-large` costs 6.5 times as much. |
+| `openai:transcription` | `gpt-transcribe` | OpenAI's current general-purpose batch transcription model. `whisper-1` and `gpt-4o-*` transcribe models are deprecated. |

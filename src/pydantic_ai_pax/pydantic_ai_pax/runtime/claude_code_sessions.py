@@ -90,7 +90,7 @@ _FRAMING = ImportedFraming(
         '{subject} was imported from {source}. Up to the note at its end, it ran in '
         "Claude Code's harness: the tool calls in it (such as Bash, Read, Edit, Write, Agent, SendMessage, Skill and "
         "ToolSearch), its `<system-reminder>` blocks and the other context it added are Claude Code's, and its "
-        "sub-agents' reports appear as `<task_output>` blocks."
+        "sub-agents' reports appear as task reports."
     ),
     closing=(
         'The conversation above was imported from Claude Code, and continues here in Pax, a different harness. The '
@@ -174,7 +174,7 @@ def messages(path: Path) -> list[ModelMessage]:
     closing = _FRAMING.closing + (
         "\n\nClaude Code's sub-agents were imported as tasks, by task ID. A report that isn't above, such as one "
         "from before a compaction, is its task's output; one that stopped before it reported has none. "
-        f'The accompanying `<{listing.rendering.tag}>` lists them.'
+        'The accompanying list of imported sub-agents names them.'
         if listing
         else ''
     )

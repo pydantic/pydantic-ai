@@ -10,8 +10,6 @@ Lambda keeps a log of durable operations. When an execution resumes, the handler
 the top and completed steps return their stored results rather than executing. Without
 checkpointing, a resumed run would repeat every model request and tool call.
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](https://pydantic.dev/docs/ai/harness/#version-policy).
-
 ```mermaid
 flowchart TB
     accTitle: AWS Lambda Durability: resume an agent run from its last completed step
@@ -269,6 +267,11 @@ Questions from Pydantic AI Harness's [`AskUser`](https://pydantic.dev/docs/ai/ha
 step, and an answerer that takes a resume token can hand the question on and let the answer arrive
 through the callback.
 
+Treat the callback ID as a bearer credential: anyone allowed to call `SendDurableExecutionCallbackSuccess` with it
+can resolve the wait and decide the pending calls without going through your approval endpoint. Keep it out of client
+responses and logs, restrict IAM permission for `lambda:SendDurableExecutionCallbackSuccess`, and authorize the
+approver in your endpoint.
+
 Outside a durable handler, as in local development, the same agent waits in process instead, and
 `resolve_external_event` from `pydantic_ai.external_events` resolves its token: see
 [A round trip in one process](https://pydantic.dev/docs/ai/capabilities/handle-deferred-tool-calls/#a-round-trip-in-one-process). A handler without a token
@@ -359,7 +362,10 @@ agent that start concurrently. A run started inside a parallel branch gets a ran
   resumes. On top of that, the SDK's default retry policy is six attempts with exponential backoff
   (5s to 60s), applied to every model request and every tool call. A step that fails with an error
   a retry can't fix (`pydantic_ai.durable_exec.NON_RETRYABLE_ERRORS`, such as
-  `UserError` or `UsageLimitExceeded`) isn't retried, whatever its `retry_strategy`. Keep tool side effects
+  `UserError` or `UsageLimitExceeded`) isn't retried, whatever its `retry_strategy`; nor is a model step whose
+  request the provider rejected (`ModelRequestRejectedError`, such as a 400). A failed model step reaches the agent
+  as the model error it raised, not as the SDK's step error, so `ModelFallback` and `on_model_request_error` hooks
+  see it, and the `retry_strategy` you configure is called with it too. Keep tool side effects
   idempotent. `AT_MOST_ONCE_PER_RETRY` alone is not enough to make a tool run once: it prevents
   re-execution after an interruption *within* an attempt, but the retry policy still starts further
   attempts that do execute the body. For a tool that must not repeat, set both:
@@ -427,14 +433,23 @@ agent that start concurrently. A run started inside a parallel branch gets a ran
   step for agent events), don't carry it: a resumed execution serves the recorded step output and
   would drop the enqueued messages, so `ctx.enqueue()` raises there. Enqueue from handler-level
   code instead.
+- **A failed step delivers what its tool enqueued and emitted.** A tool or durable operation that
+  called `ctx.enqueue()` or `ctx.emit()` before it raised leaves them, as outside durable execution,
+  when the run recovers from the error, such as with an `on_tool_execute_error` hook: the step
+  checkpoints them in its error's data like a step result, and fails with a `StepError` that keeps
+  the original error's type, on the first invocation and on resume alike. An error the run decides
+  on by its type, such as a model error or one a retry can't fix, fails its step without them, and
+  so do side effects that encode to more than 32 KiB of JSON, those of a step with its own `serdes`,
+  which the SDK doesn't apply to an error's data, or any on SDK versions before 2.0.
 - **`ctx.in_flight` raises throughout a durable execution**, in handler-level code and in steps alike.
   Lambda runs tool calls sequentially and records steps in the order they run, so work can't run
   alongside the run. See
   [Work that outlives a step](https://pydantic.dev/docs/ai/capabilities/custom/#in-flight-work).
-- **Checkpoints hold run data.** Model responses, tool results, and the error messages of failed
-  steps (which can include a provider's error response body) are stored in the execution's durable
-  state for the `RetentionPeriodInDays` of the durable configuration. Anyone who can read the
-  execution history can read them, so keep the retention period short for sensitive workloads.
+- **Checkpoints hold run data.** Model responses, tool results, the error messages of failed
+  steps (which can include a provider's error response body), and what a failed step enqueued and
+  emitted are stored in the execution's durable state for the `RetentionPeriodInDays` of the durable
+  configuration. Anyone who can read the execution history can read them, so keep the retention
+  period short for sensitive workloads.
 - **Budgets.** A durable execution allows 30,000 operations and 100 MB of cumulative checkpointed
   state. A turn costs one model step plus one step per tool call, so the operation budget is
   generous, but large tool results consume the state budget: return a reference (an S3 key, say)

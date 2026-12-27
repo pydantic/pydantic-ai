@@ -43,9 +43,11 @@ Docs outside the package are copied into `pydantic_ai_pax/_docs/` by the wheel's
 
 _HARNESS_DOCS = (
     'advisor',
+    'agent37_sandbox',
     'announce_current_time',
     'approval_reviewer',
     'ask_user',
+    'background_tools',
     'boxd_sandbox',
     'boxlite_sandbox',
     'bubblewrap_sandbox',
@@ -61,6 +63,7 @@ _HARNESS_DOCS = (
     'detect_loops',
     'e2b_sandbox',
     'file_system',
+    'freehand',
     'github',
     'google_workspace',
     'grain',
@@ -81,7 +84,6 @@ _HARNESS_DOCS = (
     'permissions',
     'plan_mode',
     'planning',
-    'playwright',
     'posthog',
     'pydantic_ai_docs',
     'pylon',

@@ -209,6 +209,28 @@ This is the same boundary as `core-boundary.md`, one level down: there, harness
 does not reimplement core semantics; here, a capability does not reimplement its
 dependency's operational policy.
 
+## Lazy Setup
+
+A capability may be deferred (`defer_loading=True`), so it can be loaded mid-run or never. Start its resources at activation:
+
+- Put resources in a toolset the capability owns, whose `__aenter__`/`__aexit__` the framework times by activation, or start them on first use and release them in `on_deactivate` or the owned toolset's `__aexit__`. Don't start them in `__init__`, `for_run`, `before_run` or `wrap_run`. A failure to enter an owned toolset when the model loads the capability becomes a readable load failure.
+- `before_run` is a check, not setup. It never runs for a capability loaded mid-run, so whatever the tools need must also work without it. Setup and teardown that must work then go in `on_activate`/`on_deactivate`.
+- Instructions that need I/O go in the capability's own instructions; a deferred capability's are resolved at the load.
+- Don't wait inside a hook for the capability to be loaded: a deferred capability's per-step hooks are skipped until it's active. In a toolset's `prepare` callback or another capability's hooks, check the deferred capability's ID, for example `'ledger' in ctx.active_capability_ids`.
+- Per-run state lives on the run, not the shared capability instance.
+
+| Hook | Runs | Use it for |
+|---|---|---|
+| `for_run` | Once per run, before any run hook | A fresh instance for per-run state; no resources |
+| `before_run` | Once, as the run starts, for capabilities active then | Run-wide checks, not setup |
+| `wrap_run` | Once, around the whole run, for capabilities active when it starts | Wrapping the run (tracing, timing), not setup a mid-run load needs |
+| `on_activate` | Each activation, including a mid-run load | Setup that isn't a toolset |
+| `on_deactivate` | Run end, also on failure or cancellation, or earlier when it's unloaded or a per-step `DynamicCapability` drops it | Releasing what `on_activate` set up |
+| `after_run` | After the run produces a result | Changing the result, not cleanup |
+| Owned toolset `__aenter__`/`__aexit__` | Before `on_activate` / after `on_deactivate` | Connections and processes the tools use. Overlapping runs can enter the same toolset. For shared resources, lock the entry count and resource changes, open on first entry and close on last exit. |
+
+The core docs have the details: [Setting up lazily](../../../docs/capabilities/custom.md#lazy-setup).
+
 ## Composition Checks
 
 Before treating a capability as done, check how it composes with:
@@ -333,6 +355,19 @@ each area in
 [Capability Conformance](../../../agent_docs/capability-conformance.md) says
 what else the entry must pass.
 
+### Decide From The Record, Not The Text
+
+When a capability treats text differently by who wrote it, it decides from the
+record: `effective_authority(part)` for a part, or the `WorkspaceSource` it
+built with `WorkspaceSource.from_workspace` when it read a file. It never reads
+`.authority` off another object's source, and never looks for a frame tag such
+as `<pyai:...>` or `<system>` in text: the text, or a lower-authority author,
+can shape both. `tests/test_capability_decides_from_the_record.py` finds those
+sites in core's `capabilities/`, the Harness and Pax's `builtin_plugins/`; a new
+one fails until it is listed in `DECISION_SITES` with the reason it is safe.
+[Capability Conformance](../../../agent_docs/capability-conformance.md) has the
+full rules, under "Voice and authority".
+
 ## Telemetry
 
 Decide what a capability emits to OpenTelemetry while designing it, not after
@@ -393,7 +428,10 @@ Where the tracer comes from:
 - Record from `before_run` or the tool and model request hooks. `for_run` runs before the run's tracing
   settings are final and before its `invoke_agent` span opens, so it can use a tracer or content setting
   the run then drops. In a realtime session, `before_run` also runs before the session span opens.
-  `Skills` still records its scan from `for_run`; moving it is a follow-up.
+  `Skills` is a known exception, not a pattern to copy: it records the skills its scan skips from
+  `for_run`, where it reads them, so these records sit outside the run's `invoke_agent` span. Recording
+  them later would mean `Skills` adding a capability to the run, and that capability would still have to
+  pass the checks a per-step `DynamicCapability` makes on what it returns, since one can return `Skills`.
 - Replayed work is not exported twice only on Temporal, and only from `wrap_run` on. DBOS and Prefect
   don't report replay to these helpers.
 

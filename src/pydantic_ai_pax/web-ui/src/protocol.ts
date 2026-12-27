@@ -3,7 +3,7 @@
 /** The wire version the page names in the WebSocket URL; a page without it gets the tags from before it. */
 export const PROTOCOL = 2
 
-export type ItemKind = 'user' | 'assistant' | 'thinking' | 'tool'
+export type ItemKind = 'user' | 'assistant' | 'thinking' | 'tool' | 'compaction' | 'task_report'
 export type ToolState = 'running' | 'done' | 'error' | 'interrupted'
 
 export interface Diff {
@@ -255,6 +255,8 @@ export type ItemMessage =
   | { type: 'tool_done'; id: string; text: string; state: ToolState }
   | { type: 'shell_done'; id: string; exit_code: number | null }
   | { type: 'diff'; id: string; diff: Diff }
+  | { type: 'compaction_done'; id: string; name: string; text: string }
+  | { type: 'compaction_skipped'; id: string }
 
 /** A transcript's item, turn, and question messages, which the session and the orchestrator chat both get. */
 export type ChatMessage =
@@ -468,12 +470,8 @@ export interface PluginRow {
   error: string | null
   notice: string | null
   provides: string
-  /** It has a settings menu. */
-  has_menu: boolean
-  /** That menu is declared, so this page shows it; otherwise it opens in the terminal. */
+  /** It declares a settings menu, which this page shows. */
   settings_menu: boolean
-  /** Whether this Pax has a terminal for an undeclared menu to open in; `pax --web` has none. */
-  terminal: boolean
   form: PluginForm | null
   /** The plugin serving this page, which the page must not turn off, reload, or reconfigure. */
   serving: boolean

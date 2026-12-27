@@ -9,6 +9,7 @@ if TYPE_CHECKING:
     from .absurd import AbsurdDurability
     from .adaptive_reasoning import AdaptiveReasoning
     from .advisor import Advisor
+    from .agent37_sandbox import Agent37Sandbox, Agent37SandboxBackend
     from .announce_current_time import AnnounceCurrentTime
     from .announce_working_directory import AnnounceWorkingDirectory
     from .approval_reviewer import ApprovalReviewer
@@ -16,7 +17,7 @@ if TYPE_CHECKING:
     from .ask_user import AskUser
     from .aws_lambda import AWSLambdaDurability
     from .azure_durable_task import AzureDurableTaskDurability
-    from .background_tools import BackgroundTools
+    from .background_tools import BackgroundCallCompletion, BackgroundTools, RunningCall, RunningCalls
     from .bedrock_agentcore_sandbox import BedrockAgentCoreSandbox, BedrockAgentCoreSandboxBackend
     from .boxd_sandbox import BoxdSandbox, BoxdSandboxBackend
     from .boxlite_sandbox import BoxLiteSandbox, BoxLiteSandboxBackend
@@ -70,6 +71,13 @@ if TYPE_CHECKING:
         FileSystem,
     )
     from .firecrawl import FirecrawlSearch
+    from .freehand import (
+        Freehand,
+        FreehandEditedTranscriptPart,
+        FreehandMeterPart,
+        FreehandTranscriptDetailPart,
+        FreehandTranscriptNotePart,
+    )
     from .github import GitHub
     from .goal import Goal, GoalVerifier
     from .google_workspace import GoogleWorkspace
@@ -175,6 +183,8 @@ __all__ = [
     'AbsurdDurability',
     'AdaptiveReasoning',
     'Advisor',
+    'Agent37Sandbox',
+    'Agent37SandboxBackend',
     'AnnounceCurrentTime',
     'AnnounceWorkingDirectory',
     'ApprovalReviewer',
@@ -182,6 +192,7 @@ __all__ = [
     'AskUser',
     'AWSLambdaDurability',
     'AzureDurableTaskDurability',
+    'BackgroundCallCompletion',
     'BackgroundTools',
     'BedrockAgentCoreSandbox',
     'BedrockAgentCoreSandboxBackend',
@@ -247,6 +258,11 @@ __all__ = [
     'FILE_SYSTEM_TOOL_NAMES',
     'FileSystem',
     'FirecrawlSearch',
+    'Freehand',
+    'FreehandEditedTranscriptPart',
+    'FreehandMeterPart',
+    'FreehandTranscriptDetailPart',
+    'FreehandTranscriptNotePart',
     'GitHub',
     'Goal',
     'GoalVerifier',
@@ -313,6 +329,8 @@ __all__ = [
     'Researcher',
     'ResetCompaction',
     'RestateChangedInstructions',
+    'RunningCall',
+    'RunningCalls',
     'Slack',
     'Timers',
     'SSHWorkspace',
@@ -364,6 +382,8 @@ _LAZY_EXPORTS = {
     'AbsurdDurability': 'absurd',
     'AdaptiveReasoning': 'adaptive_reasoning',
     'Advisor': 'advisor',
+    'Agent37Sandbox': 'agent37_sandbox',
+    'Agent37SandboxBackend': 'agent37_sandbox',
     'AnnounceCurrentTime': 'announce_current_time',
     'AnnounceWorkingDirectory': 'announce_working_directory',
     'ApprovalReviewer': 'approval_reviewer',
@@ -371,6 +391,7 @@ _LAZY_EXPORTS = {
     'AskUser': 'ask_user',
     'AWSLambdaDurability': 'aws_lambda',
     'AzureDurableTaskDurability': 'azure_durable_task',
+    'BackgroundCallCompletion': 'background_tools',
     'BackgroundTools': 'background_tools',
     'BedrockAgentCoreSandbox': 'bedrock_agentcore_sandbox',
     'BedrockAgentCoreSandboxBackend': 'bedrock_agentcore_sandbox',
@@ -431,6 +452,11 @@ _LAZY_EXPORTS = {
     'FILE_SYSTEM_TOOL_NAMES': 'file_system',
     'FileSystem': 'file_system',
     'FirecrawlSearch': 'firecrawl',
+    'Freehand': 'freehand',
+    'FreehandEditedTranscriptPart': 'freehand',
+    'FreehandMeterPart': 'freehand',
+    'FreehandTranscriptDetailPart': 'freehand',
+    'FreehandTranscriptNotePart': 'freehand',
     'GitHub': 'github',
     'Goal': 'goal',
     'GoalVerifier': 'goal',
@@ -495,6 +521,8 @@ _LAZY_EXPORTS = {
     'Researcher': 'researcher',
     'ResetCompaction': 'compaction',
     'RestateChangedInstructions': 'system_reminders',
+    'RunningCall': 'background_tools',
+    'RunningCalls': 'background_tools',
     'Slack': 'slack',
     'Timers': 'timers',
     'SHELL_TOOL_NAMES': 'shell',

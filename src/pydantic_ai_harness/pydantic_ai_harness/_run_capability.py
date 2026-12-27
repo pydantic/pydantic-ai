@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any, TypeVar
 
 from pydantic_ai.capabilities import AbstractCapability, WrapperCapability
+from pydantic_ai.durable_exec import DurableRunContext
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.tools import RunContext
 from pydantic_ai.toolsets import AbstractToolset
@@ -45,6 +46,18 @@ def find_capabilities(ctx: RunContext[Any], cls: type[CapabilityT]) -> list[Capa
         # boundary, so there is nothing to find inside a durable unit.
         return []
     return [found for capability in capabilities.values() if isinstance(found := unwrap(capability), cls)]
+
+
+def recording_ctx(ctx: RunContext[Any], capability: AbstractCapability[Any]) -> RunContext[Any]:
+    """`ctx` as `capability`'s, so `ctx.instrumentation` records under its namespace and id.
+
+    For a capability's tool that reaches the run through something that is not the capability itself, such as
+    `Skills`' `read_skill_file` offered as a `Toolset` or a `MemoryToolset` registered directly. A durable unit's
+    context already records without a capability.
+    """
+    if isinstance(ctx, DurableRunContext):
+        return ctx
+    return ctx._attributed_to(capability)  # pyright: ignore[reportPrivateUsage]
 
 
 def unwrap(capability: AbstractCapability[Any]) -> AbstractCapability[Any]:

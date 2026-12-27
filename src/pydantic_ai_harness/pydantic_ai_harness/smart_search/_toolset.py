@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
-from typing import Annotated
+from typing import Annotated, Any
 
 from pydantic import Field
 
+from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import ModelAPIError, ToolFailed, UnexpectedModelBehavior
 from pydantic_ai.messages import InstructionPart
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import FunctionToolset, ToolsetTool
 from pydantic_ai.workspaces import WorkspaceError
+from pydantic_ai_harness._standalone_toolset import recording_ctx
 from pydantic_ai_harness._workspace import raise_tool_failure, require_workspace, supports_commands
 from pydantic_ai_harness.smart_search._chunks import Chunk
 from pydantic_ai_harness.smart_search._index import MAX_CACHED_INDEXES, SnippetIndexes
@@ -47,6 +49,15 @@ rephrase or narrow the query, or fall back to exact search. If `smart_search` fa
 regular search and targeted reads rather than retrying. `smart_search` sends selected source, paths and
 the query to the judge model's provider, so honor requests to keep code local by using local search
 instead."""
+
+
+class _StandaloneSmartSearch(AbstractCapability[Any]):
+    """Stands in as the capability a directly registered toolset's span is recorded for, as no capability contributed it."""
+
+    telemetry_namespace = 'smart_search'
+
+
+_STANDALONE_SMART_SEARCH = _StandaloneSmartSearch()
 
 
 def validate_settings(threshold: float, concurrency: int) -> None:
@@ -131,16 +142,14 @@ class SmartSearchToolset(FunctionToolset[AgentDepsT]):
                 judged snippet counts as one request against the run's request limit.
         """
         model = self._model
-        attributes: dict[str, str] = {
-            'smart_search.judge_model': model if isinstance(model, str) else f'{model.system}:{model.model_name}'
-        }
-        if ctx.trace_include_content:
-            attributes['smart_search.query'] = query
-        # The judge runs are not instrumented (their prompts carry source), so this span is what a trace shows.
-        # Failures are left to the enclosing tool span, which redacts them by `include_content`: an exception
-        # message here can carry the arguments or a judge's error body.
-        with ctx.tracer.start_as_current_span(
-            'smart search', attributes=attributes, record_exception=False, set_status_on_exception=False
+        with recording_ctx(ctx, _STANDALONE_SMART_SEARCH).instrumentation.open_span(
+            'smart search',
+            attributes={
+                'pydantic_ai.smart_search.judge_model': model
+                if isinstance(model, str)
+                else f'{model.system}:{model.model_name}'
+            },
+            content={'pydantic_ai.smart_search.query': query},
         ) as span:
             try:
                 result = await search_code(
@@ -160,19 +169,18 @@ class SmartSearchToolset(FunctionToolset[AgentDepsT]):
             except (ModelAPIError, UnexpectedModelBehavior) as error:
                 # Report the judge's failure to the model, which can fall back to regular search.
                 raise ToolFailed(f'`smart_search` failed: {type(error).__name__}: {error}') from error
-            if span.is_recording():
-                coverage = result.coverage
-                span.set_attributes(
-                    {
-                        'smart_search.files': coverage.files,
-                        'smart_search.skipped_files': coverage.skipped_files,
-                        'smart_search.snippets': coverage.snippets,
-                        'smart_search.evaluated': coverage.evaluated,
-                        'smart_search.selection_complete': coverage.selection_complete,
-                        'smart_search.matches': len(result.matches),
-                        'smart_search.omitted_matches': result.omitted_matches,
-                    }
-                )
+            coverage = result.coverage
+            span.set_attributes(
+                {
+                    'pydantic_ai.smart_search.files': coverage.files,
+                    'pydantic_ai.smart_search.skipped_files': coverage.skipped_files,
+                    'pydantic_ai.smart_search.snippets': coverage.snippets,
+                    'pydantic_ai.smart_search.evaluated': coverage.evaluated,
+                    'pydantic_ai.smart_search.selection_complete': coverage.selection_complete,
+                    'pydantic_ai.smart_search.matches': len(result.matches),
+                    'pydantic_ai.smart_search.omitted_matches': result.omitted_matches,
+                }
+            )
             return result
 
     async def _judge(self, ctx: RunContext[AgentDepsT], query: str, chunks: list[Chunk]) -> list[float | None]:

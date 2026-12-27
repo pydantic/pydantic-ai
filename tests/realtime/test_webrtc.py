@@ -23,7 +23,7 @@ from cassetter import RawRequest, RawResponse
 
 from pydantic_ai import Agent
 from pydantic_ai.agent import WrapperAgent
-from pydantic_ai.capabilities import ProcessHistory
+from pydantic_ai.capabilities import AbstractCapability, ProcessHistory
 from pydantic_ai.exceptions import (
     ModelConnectionError,
     ModelHTTPError,
@@ -167,6 +167,27 @@ async def test_agent_realtime_signaling_resolves_bound_configuration() -> None:
         assert tools is not None
         assert [tool.name for tool in tools] == ['agent_tool', 'accessor_tool']
         assert settings == RealtimeModelSettings(max_tokens=100, output_modality='text')
+
+
+async def test_agent_realtime_signaling_does_not_activate_capabilities() -> None:
+    """Signaling resolves a capability's contributions but isn't a run: only the session that attaches activates it."""
+    log: list[str] = []
+
+    class _ActivationLog(AbstractCapability[None]):
+        async def on_activate(self, ctx: RunContext[None]) -> None:
+            # Signaling must not activate.
+            log.append('activate')  # pragma: no cover
+
+        async def on_deactivate(self, ctx: RunContext[None]) -> None:
+            # Signaling must not deactivate.
+            log.append('deactivate')  # pragma: no cover
+
+    realtime = Agent[None, str](deps_type=type(None), capabilities=[_ActivationLog()]).realtime(_SignalingModel())
+
+    await realtime.answer_webrtc_offer(SAMPLE_SDP_OFFER)
+    await realtime.create_client_secret()
+
+    assert log == []
 
 
 async def test_agent_realtime_signaling_includes_system_prompt() -> None:

@@ -29,6 +29,7 @@ from ._utils import (
     await_maybe,
     check_object_json_schema,
     is_async_callable,
+    is_call_ctx,
     is_list,
     is_model_like,
     is_str_dict,
@@ -350,7 +351,8 @@ def function_schema(
         attribute_docstrings: Whether a field's attribute docstring becomes its description in the JSON schema.
         resets_file_url_force_download: Whether the validators reset the `force_download` of each `FileUrl` in the
             arguments to `False`, at any depth, as `sanitize_messages` does. On by default, for a function tool's
-            arguments, which the model chooses; other callers whose files should keep it pass `False`.
+            arguments and an output function's, which the model chooses; other callers whose files should keep it pass
+            `False`.
 
     Returns:
         A `FunctionSchema` instance.
@@ -531,7 +533,7 @@ def _schema_validator(
 ) -> SchemaValidator:
     """A validator for `function`'s arguments `schema`, which installed pydantic plugins observe.
 
-    With `resets_file_url_force_download`, it is a `_ToolArgsValidator`.
+    With `resets_file_url_force_download`, it is a `_ModelChosenValueValidator`.
     """
     # noinspection PyUnresolvedReferences
     validator = create_schema_validator(
@@ -547,14 +549,19 @@ def _schema_validator(
     schema_validator = cast(SchemaValidator, validator)
     if not resets_file_url_force_download:
         return schema_validator
-    # `_ToolArgsValidator` is only compatible with `SchemaValidatorProt`, its `validate_python` and `validate_json`,
-    # which are all that tool validation calls.
-    return cast(SchemaValidator, _ToolArgsValidator(schema_validator))
+    return resetting_file_url_force_download(schema_validator)
+
+
+def resetting_file_url_force_download(validator: SchemaValidator) -> SchemaValidator:
+    """`validator`, validating with `_validating_tool_args` set, so a `FileUrl` the model chose is reset."""
+    # `_ModelChosenValueValidator` is only compatible with `SchemaValidatorProt`, its `validate_python` and
+    # `validate_json`, which are all that tool argument and output validation call.
+    return cast(SchemaValidator, _ModelChosenValueValidator(validator))
 
 
 @dataclass(frozen=True)
-class _ToolArgsValidator:
-    """A function tool's arguments validator, which validates with `_validating_tool_args` set.
+class _ModelChosenValueValidator:
+    """A validator for what the model chose, such as a tool's arguments, validating with `_validating_tool_args` set.
 
     So each `FileUrl` in the arguments, which the model chose, has its `force_download` reset. A `ContextVar` set
     around the call rather than a schema of our own: a model or dataclass in the arguments validates with the
@@ -1299,11 +1306,6 @@ def extract_return_schema_type(return_annotation: Any, function: Callable[..., A
         inner_type = type_args[0] if type_args else Any
         return inner_type
     return return_annotation
-
-
-def is_call_ctx(annotation: Any) -> bool:
-    """Return whether the annotation is the `RunContext` class, parameterized or not."""
-    return annotation is RunContext or get_origin(annotation) is RunContext
 
 
 def find_typed_parameter(

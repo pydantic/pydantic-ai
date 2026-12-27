@@ -20,22 +20,40 @@ from openai.types import responses
 from pydantic import BaseModel, ValidationError
 
 from ... import ModelAPIError, ModelHTTPError, _model_errors, _utils
+from ..._http import (
+    LegacyHTTPStatusError as _LegacyHTTPStatusError,
+    LegacyTimeoutException as _LegacyTimeoutException,
+    LegacyTransportError as _LegacyTransportError,
+)
 from ..._utils import is_str_dict as _is_str_dict
-from ...exceptions import ModelConnectionError, ModelContextWindowExceededError, ModelRequestRejectedError
+from ...exceptions import (
+    ModelConnectionError,
+    ModelContextWindowExceededError,
+    ModelRequestRejectedError,
+    _HTTPModelFeatureUnsupportedError,  # pyright: ignore[reportPrivateUsage]
+)
 from ...messages import ModelResponse
 from .. import (
     _suggest_known_model_id_from_provider_error,  # pyright: ignore[reportPrivateUsage]
 )
 from .._transport_errors import transport_error_message
 
+# A deprecated legacy `httpx.AsyncClient` raises its own errors, which `openai` lets through unwrapped too.
+# TODO(v3): drop the legacy errors, along with legacy `httpx.AsyncClient` support.
+TRANSPORT_STATUS_ERRORS = (httpx2.HTTPStatusError, _LegacyHTTPStatusError)
+"""A status a retrying transport gave up on, on an `httpx2` or a legacy `httpx` client, which `openai` doesn't wrap."""
+
 
 @contextmanager
-def map_api_errors(model_name: str, model_id_namespace: str = 'openai') -> Generator[None]:
+def map_api_errors(
+    model_name: str, model_id_namespace: str = 'openai', *, forced_tool_choice: bool = False
+) -> Generator[None]:
+    """Raise the Pydantic AI error for an OpenAI SDK error; `forced_tool_choice` is whether the request forced a tool."""
     try:
         yield
     except APIStatusError as e:
         if e.status_code >= 400:
-            raise map_status_error(e, model_name, model_id_namespace) from e
+            raise map_status_error(e, model_name, model_id_namespace, forced_tool_choice=forced_tool_choice) from e
         raise ModelAPIError(model_name=model_name, message=e.message) from e  # pragma: lax no cover
     except APIConnectionError as e:
         raise map_connection_error(e, model_name) from e
@@ -43,12 +61,14 @@ def map_api_errors(model_name: str, model_id_namespace: str = 'openai') -> Gener
         # The SDK raises the base `APIError` for an error object inside a stream, after the HTTP 200 has already
         # been received; it gets the status the same error has before a stream opens.
         raise _model_errors.stream_error(model_name, e.message, e.body) from e
-    except httpx2.HTTPStatusError as e:
-        raise map_transport_status_error(e, model_name, model_id_namespace) from e
-    except httpx2.TransportError as e:
+    except TRANSPORT_STATUS_ERRORS as e:
+        raise map_transport_status_error(
+            e, model_name, model_id_namespace, forced_tool_choice=forced_tool_choice
+        ) from e
+    except (httpx2.TransportError, _LegacyTransportError) as e:
         # For a streamed request, `openai` reads the body of an error status outside its own transport error handling,
-        # so a connection that breaks off while sending that body surfaces as the raw `httpx2` error.
-        timeout = isinstance(e, httpx2.TimeoutException)
+        # so a connection that breaks off while sending that body surfaces as the raw transport error.
+        timeout = isinstance(e, httpx2.TimeoutException | _LegacyTimeoutException)
         raise _model_errors.connection_error(model_name, transport_error_message(e), e, timeout=timeout) from e
     except OpenAIError as e:
         # The SDK's Bedrock client signs requests with botocore, which refreshes expired temporary credentials as it
@@ -61,7 +81,9 @@ def map_api_errors(model_name: str, model_id_namespace: str = 'openai') -> Gener
         raise _model_errors.bedrock_credential_error(model_name, cause) from e
 
 
-def map_status_error(e: APIStatusError, model_name: str, model_id_namespace: str) -> ModelHTTPError:
+def map_status_error(
+    e: APIStatusError, model_name: str, model_id_namespace: str, *, forced_tool_choice: bool = False
+) -> ModelHTTPError:
     return status_error(
         model_name,
         model_id_namespace,
@@ -71,10 +93,17 @@ def map_status_error(e: APIStatusError, model_name: str, model_id_namespace: str
         error_type=e.type,
         message=e.message,
         headers=dict(e.response.headers),
+        forced_tool_choice=forced_tool_choice,
     )
 
 
-def map_transport_status_error(e: httpx2.HTTPStatusError, model_name: str, model_id_namespace: str) -> ModelHTTPError:
+def map_transport_status_error(
+    e: httpx2.HTTPStatusError | _LegacyHTTPStatusError,
+    model_name: str,
+    model_id_namespace: str,
+    *,
+    forced_tool_choice: bool = False,
+) -> ModelHTTPError:
     """The error for a status a retrying transport gave up on, which `openai` lets through unwrapped."""
     body, error, text = _model_errors.transport_error_body(e.response)
     code, error_type = _model_errors.openai_error_fields(error)
@@ -88,6 +117,7 @@ def map_transport_status_error(e: httpx2.HTTPStatusError, model_name: str, model
         message=_model_errors.openai_error_message(error, text),
         headers=dict(e.response.headers),
         error_object=error,
+        forced_tool_choice=forced_tool_choice,
     )
 
 
@@ -102,11 +132,15 @@ def status_error(
     message: str | None,
     headers: Mapping[str, str] | None = None,
     error_object: Mapping[str, object] | None = None,
+    forced_tool_choice: bool = False,
 ) -> ModelHTTPError:
     """The error for an HTTP error status, which a batch also reports for each request that failed.
 
     `body` is the error object, as `openai` unwraps it from the response body, unless `error_object` is given: the body
     of a status a retrying transport gave up on is the whole response body, which wraps it.
+
+    A 400 naming `tool_choice` on a request that forced a tool (`forced_tool_choice`) is a
+    `ModelFeatureUnsupportedError`, as for an API that only accepts `'auto'`, like Meta's Model API.
     """
     suggested_model_id = None
     if code == 'model_not_found':
@@ -130,6 +164,23 @@ def status_error(
     if status_code == 403 and flags_input(metadata):
         # OpenRouter sends a 403 for flagged input too: a rejected request, not a credentials problem.
         category = ModelRequestRejectedError
+    if (
+        forced_tool_choice
+        and category is ModelRequestRejectedError
+        and _model_errors.rejects_forced_tool_choice(
+            status_code, message, reported.get('param') if _utils.is_str_dict(reported) else None
+        )
+    ):
+        return _HTTPModelFeatureUnsupportedError(
+            status_code,
+            model_name,
+            body,
+            feature='tool_choice',
+            headers=headers,
+            suggested_model_id=suggested_model_id,
+            provider_error_code=code,
+            provider_error_type=error_type,
+        )
     return ModelHTTPError.for_category(
         category,
         status_code=status_code,

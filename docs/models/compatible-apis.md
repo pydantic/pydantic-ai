@@ -456,6 +456,29 @@ print(result.output)
 !!! note "Multiple system messages are merged by default"
     Some vLLM chat templates reject multiple leading system messages, so `VLLMProvider` merges them by default. To opt out, pass an [`OpenAIModelProfile`][pydantic_ai.profiles.openai.OpenAIModelProfile] with `openai_chat_supports_multiple_system_messages=True`. See [Models that accept only one leading system message](#models-that-accept-only-one-leading-system-message).
 
+### Nebius Serverless AI {#nebius-serverless-ai}
+
+[Nebius Serverless AI](https://docs.nebius.com/serverless/overview) runs a vLLM server you deploy as an endpoint, as vLLM's [Nebius Serverless AI guide](https://docs.vllm.ai/en/stable/deployment/frameworks/nebius/) shows. It's separate from [Nebius AI Studio](#nebius-ai-studio), which [`NebiusProvider`][pydantic_ai.providers.nebius.NebiusProvider] connects to. Pass the endpoint's managed HTTPS URL followed by `/v1` as `base_url`, and, if you enabled token authentication on the endpoint, its token as `api_key`; the endpoint token is not your Nebius CLI credentials. If your agent uses tools, add the flags from the tool calling note above to the endpoint's vLLM arguments:
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.providers.vllm import VLLMProvider
+
+model = OpenAIChatModel(
+    'Qwen/Qwen3-0.6B',  # the model your endpoint serves
+    provider=VLLMProvider(
+        base_url='https://<endpoint-url>/v1',
+        api_key='your-endpoint-token',
+    ),
+)
+agent = Agent(model)
+...
+```
+
+!!! note "Wait for the model to load"
+    The endpoint can report `RUNNING` before vLLM has loaded the model, so wait until its `/health` check succeeds and `/v1/models` lists the model before sending requests.
+
 ## Other endpoints
 
 For an OpenAI-compatible service or server that Pydantic AI has no provider for, use [`OpenAICompatibleProvider`][pydantic_ai.providers.openai_compatible.OpenAICompatibleProvider] with a name for the service, its `base_url` and, if it needs one, its `api_key`. Use [`OpenAIChatModel`][pydantic_ai.models.openai.OpenAIChatModel] for a Chat Completions endpoint, or [`OpenAIResponsesModel`][pydantic_ai.models.openai.OpenAIResponsesModel] if the service implements the Responses API:
@@ -541,6 +564,27 @@ Helmcode's model IDs, such as `glm5.3-flash` and `deepseek-v4-flash`, have no `<
 
 Helmcode [does not stream `/v1/responses`](https://helmcode.com/docs/pydantic-ai) yet, so use `OpenAIChatModel`.
 
+### Inference.net {#inference-net}
+
+[Inference.net](https://inference.net/) serves open-source and closed-source models through an [OpenAI-compatible Chat Completions API](https://inference.net/docs/api/quickstart/) at `https://api.inference.net/v1`, or at `https://us.api.inference.net/v1` to keep requests on US infrastructure for the models its catalog marks US. Pass your [Inference.net API key](https://inference.net/docs/api-keys/) (`INFERENCE_API_KEY` in their documentation) as `api_key`:
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
+
+provider = OpenAICompatibleProvider(
+    'inference-net',
+    base_url='https://api.inference.net/v1',
+    api_key='your-inference-net-api-key',
+)
+model = OpenAIChatModel('moonshotai/kimi-k3', provider=provider)
+agent = Agent(model)
+...
+```
+
+Model IDs with a `<vendor>/` prefix, such as `moonshotai/kimi-k3`, get the profile of their family, as [Other endpoints](#other-endpoints) explains. IDs without one, such as `deepseek-v4.1-flash`, get the profile OpenAI-compatible APIs share, which ignores the [`thinking`](../capabilities/thinking.md) setting. To control reasoning for those, set [`openai_reasoning_effort`][pydantic_ai.models.openai.OpenAIChatModelSettings.openai_reasoning_effort] to a level `GET https://api.inference.net/v1/models` [lists in the model's `reasoning_efforts`](https://inference.net/docs/api/reasoning/). That endpoint lists the current model IDs without an API key; Inference.net also publishes a [model catalog](https://inference.net/models/).
+
 ### Oracle Cloud Infrastructure (OCI) Generative AI {#oci-generative-ai}
 
 [OCI Generative AI](https://docs.oracle.com/en-us/iaas/Content/generative-ai/home.htm) serves an [OpenAI-compatible API](https://docs.oracle.com/en-us/iaas/Content/generative-ai/openai-compatible-api.htm) at `https://inference.generativeai.<region>.oci.oraclecloud.com/openai/v1`. Create a [Generative AI API key](https://docs.oracle.com/en-us/iaas/Content/generative-ai/api-keys.htm) in the region of the model you want to use, and pass it as `api_key`:
@@ -567,6 +611,49 @@ The [API key documentation](https://docs.oracle.com/en-us/iaas/Content/generativ
 
 !!! note "Allow API keys in an IAM policy"
     An API key works only once an IAM policy lets API keys use Generative AI. To authorize every key in a compartment, create the policy before the key. To limit the policy to one key, create the key first and use its OCID. See [Adding Key Permissions](https://docs.oracle.com/en-us/iaas/Content/generative-ai/add-api-permission.htm) for the policy statements.
+
+### Rapid-MLX {#rapid-mlx}
+
+[Rapid-MLX](https://rapidmlx.com) runs open models locally on Apple Silicon Macs and serves an [OpenAI-compatible Chat Completions API](https://rapidmlx.com/docs/openai-compatible-server) at `http://127.0.0.1:8000/v1`. Install it, start a model by its [alias](https://rapidmlx.com/models/), and pass the alias as the model name:
+
+```bash
+brew install rapid-mlx
+rapid-mlx serve qwen3.5-9b-4bit
+```
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
+
+provider = OpenAICompatibleProvider('rapid-mlx', base_url='http://127.0.0.1:8000/v1')
+model = OpenAIChatModel('qwen3.5-9b-4bit', provider=provider)
+agent = Agent(model)
+...
+```
+
+If port 8000 is taken, the server listens on the next free port, and its startup banner prints the URL. `GET http://127.0.0.1:8000/v1/models` lists the model the server is serving. Aliases such as `qwen3.5-9b-4bit` have no `<vendor>/` prefix, so each model gets the profile OpenAI-compatible APIs share. The server checks no API key unless you start it with `--api-key` or `RAPID_MLX_API_KEY`; then pass the same key as `api_key`. The [Rapid-MLX guide for Pydantic AI](https://rapidmlx.com/docs/pydantic-ai) has a multi-turn tool example.
+
+### Sarvam AI {#sarvam-ai}
+
+[Sarvam AI](https://www.sarvam.ai/) serves its own Sarvam-105B models and open-weight models through an [OpenAI-compatible Chat Completions API](https://docs.sarvam.ai/api/token-factory/chat-completions) at `https://api.sarvam.ai/v2`. Pass your [Sarvam API key](https://docs.sarvam.ai/api-reference/authentication) (`SARVAM_API_KEY` in their documentation) as `api_key`: Sarvam's own examples send it in an `api-subscription-key` header, and its API also accepts it in the `Authorization: Bearer` header the OpenAI client sends:
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
+
+provider = OpenAICompatibleProvider(
+    'sarvam',
+    base_url='https://api.sarvam.ai/v2',
+    api_key='your-sarvam-api-key',
+)
+model = OpenAIChatModel('sarvam-105b', provider=provider)
+agent = Agent(model)
+...
+```
+
+Sarvam's model IDs have no `<vendor>/` prefix, so `sarvam-105b` gets the profile OpenAI-compatible APIs share, which ignores the [`thinking`](../capabilities/thinking.md) setting. `sarvam-105b` [reasons by default](https://docs.sarvam.ai/api/token-factory/models/sarvam-105b). To control reasoning, set [`openai_reasoning_effort`][pydantic_ai.models.openai.OpenAIChatModelSettings.openai_reasoning_effort] to a level Sarvam [lists for the model](https://docs.sarvam.ai/api/token-factory/chat-completions). Reasoning counts toward `max_tokens`, so leave room for it. `GET https://api.sarvam.ai/v2/models` [lists the current model IDs](https://docs.sarvam.ai/api-reference/chat/models-v2). Use `/v2`: Sarvam's legacy `/v1` endpoint serves only the Sarvam-105B models.
 
 ### WaveSpeed AI {#wavespeed-ai}
 

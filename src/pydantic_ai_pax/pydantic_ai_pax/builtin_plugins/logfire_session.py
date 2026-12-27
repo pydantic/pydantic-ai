@@ -41,7 +41,10 @@ class SessionTracing(AbstractCapability[None]):
     """The current session's user email, when known, which identifies the user on roots only."""
     id: str | None = 'pax_session_tracing'
     attributes: Mapping[str, str] = field(default_factory=dict[str, str])
-    """Session-wide attributes, such as the managed settings file's: baggage in every run, so on each of its spans."""
+    """Session-wide attributes, such as the managed settings file's: on the session root and each run's span.
+
+    Not baggage, which an instrumented HTTP client sends in a `baggage` header on every request.
+    """
     _loop: asyncio.AbstractEventLoop | None = field(default=None, init=False)
     """The loop the session started on, while it is active."""
     _rotation: asyncio.TimerHandle | None = field(default=None, init=False)
@@ -212,13 +215,15 @@ class SessionTracing(AbstractCapability[None]):
 
     async def before_run(self, ctx: RunContext[None]) -> None:
         """Remember the conversation's run, whose span `Instrumentation` opened, as its latest turn."""
-        run = get_current_span().get_span_context()
+        run_span = get_current_span()
+        run_span.set_attributes(self.attributes)
+        run = run_span.get_span_context()
         session_id = self.session_id()
         if run.is_valid and session_id is not None and ctx.conversation_id == session_id:
             self._turns[session_id] = run
 
     async def wrap_run(self, ctx: RunContext[None], *, handler: WrapRunHandler) -> AgentRunResult[object]:
-        with parent_span(self.root()), logfire.set_baggage(**self.attributes):
+        with parent_span(self.root()):
             try:
                 return await handler()
             except Exception as exc:

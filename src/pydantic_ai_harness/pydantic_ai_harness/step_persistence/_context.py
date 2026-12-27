@@ -18,23 +18,14 @@ Set by `StepPersistence.wrap_run` for the duration of a run; read by a
 nested capability's `for_run` to auto-fill `parent_run_id`, and by
 `annotate_tool_effect` to find the in-flight tool's run scope.
 
+A context variable rather than `CapabilityState`, which a run keeps to itself:
+its readers are another run (the delegate's `for_run`) and
+`annotate_tool_effect`, which gets only a store and a `RunContext`, not the
+capability.
+
 Module-level rather than a class attribute so the helpers in `_helpers.py`
 and the capability in `_capability.py` can share it without a circular
 import.
-"""
-
-live_run_history: ContextVar[tuple[list[ModelMessage], int] | None] = ContextVar(
-    'pydantic_ai_harness.step_persistence.live_run_history',
-    default=None,
-)
-"""Async-context-local `(live message list, run_step)` refreshed at each node boundary.
-
-The list is held by reference so `on_run_error` can persist the at-failure
-history; `StepPersistence._stash_live_history` explains why and the core
-invariant this relies on.
-
-Reset to `None` in `wrap_run` so a run never inherits a prior run's tail.
-Task-isolated like `current_run_id`.
 """
 
 
@@ -59,3 +50,7 @@ incremental_save_hint: ContextVar[IncrementalSaveHint | None] = ContextVar(
     'pydantic_ai_harness.step_persistence.incremental_save_hint',
     default=None,
 )
+"""Set around one `save_snapshot` call for the store to read.
+
+A per-call value, not run state: `StepStore.save_snapshot` gets no `RunContext`, so a context variable carries it.
+"""

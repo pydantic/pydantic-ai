@@ -16,6 +16,8 @@ from pydantic_ai.profiles.openai import OpenAIJsonSchemaTransformer
 from pydantic_ai.profiles.qwen import qwen_model_profile
 from pydantic_ai.tools import ToolDefinition
 
+from ._inline_snapshot import snapshot
+
 
 @pytest.mark.parametrize('transformer', [InlineDefsJsonSchemaTransformer, GoogleOpenAPISchemaTransformer])
 @pytest.mark.parametrize('definition', [True, False])
@@ -54,6 +56,10 @@ def test_inline_boolean_defs(
         ('X/Y', '#/$defs/X~1Y', 'X~1Y'),
         ('X~Y', '#/$defs/X~0Y', 'X~0Y'),
         ('X~1Y', '#/$defs/X~01Y', 'X~01Y'),
+        ('X Y', '#/$defs/X%20Y', 'X%2520Y'),
+        ('X/Y', '#/$defs/X%7E1Y', 'X~1Y'),
+        ('X%20Y', '#/$defs/X%2520Y', 'X Y'),
+        ('X%20Y', '#/$defs/X%20Y', 'X Y'),
     ],
 )
 def test_inline_boolean_defs_escaped_names(
@@ -101,6 +107,10 @@ def test_inline_boolean_defs_single_member_union(union_kind: str, definition: bo
         ('X/Y', '#/$defs/X~1Y', 'X~1Y'),
         ('X~Y', '#/$defs/X~0Y', 'X~0Y'),
         ('X~1Y', '#/$defs/X~01Y', 'X~01Y'),
+        ('X Y', '#/$defs/X%20Y', 'X%2520Y'),
+        ('X/Y', '#/$defs/X%7E1Y', 'X~1Y'),
+        ('X%20Y', '#/$defs/X%2520Y', 'X Y'),
+        ('X%20Y', '#/$defs/X%20Y', 'X Y'),
     ],
 )
 def test_inline_dictionary_defs_escaped_names(name: str, reference: str, encoded_name: str, recursive: bool):
@@ -141,7 +151,15 @@ def test_openai_boolean_root_defs(definition: bool, strict: bool | None, sibling
 @pytest.mark.parametrize('definition', [True, False])
 @pytest.mark.parametrize(
     'name,reference',
-    [('X/Y', '#/$defs/X~1Y'), ('X~Y', '#/$defs/X~0Y'), ('X~1Y', '#/$defs/X~01Y')],
+    [
+        ('X/Y', '#/$defs/X~1Y'),
+        ('X~Y', '#/$defs/X~0Y'),
+        ('X~1Y', '#/$defs/X~01Y'),
+        ('X Y', '#/$defs/X%20Y'),
+        ('X/Y', '#/$defs/X%7E1Y'),
+        ('X%20Y', '#/$defs/X%2520Y'),
+        ('X%20Y', '#/$defs/X%20Y'),
+    ],
 )
 def test_openai_boolean_root_defs_escaped_names(name: str, reference: str, definition: bool):
     schema: JsonSchema = {'$ref': reference, '$defs': {name: definition}, 'not': {'type': 'string'}}
@@ -156,6 +174,22 @@ def test_openai_boolean_root_defs_escaped_names(name: str, reference: str, defin
     assert schema == original
 
 
+@pytest.mark.parametrize('strict', [True, None, False])
+def test_openai_root_ref_outside_defs_is_not_a_definition_name(strict: bool | None):
+    """A root `$ref` that does not start with `#/$defs/` is not read as a definition name, decoded or not.
+
+    `#/%24defs/R` points at the definition `R`; the unrelated definition literally named `#/$defs/R` (here
+    `false`) must not make the root a boolean `false` schema. Unit test: the walker prepares the request locally.
+    """
+    schema: JsonSchema = {'$ref': '#/%24defs/R', '$defs': {'R': True, '#/$defs/R': False}}
+    original = deepcopy(schema)
+
+    assert OpenAIJsonSchemaTransformer(schema, strict=strict).walk() == snapshot(
+        {'$defs': {'R': True, '#/$defs/R': False}}
+    )
+    assert schema == original
+
+
 @pytest.mark.parametrize('decoy_definition', [True, False])
 @pytest.mark.parametrize(
     'name,reference,encoded_name',
@@ -163,6 +197,10 @@ def test_openai_boolean_root_defs_escaped_names(name: str, reference: str, defin
         ('X/Y', '#/$defs/X~1Y', 'X~1Y'),
         ('X~Y', '#/$defs/X~0Y', 'X~0Y'),
         ('X~1Y', '#/$defs/X~01Y', 'X~01Y'),
+        ('X Y', '#/$defs/X%20Y', 'X%2520Y'),
+        ('X/Y', '#/$defs/X%7E1Y', 'X~1Y'),
+        ('X%20Y', '#/$defs/X%2520Y', 'X Y'),
+        ('X%20Y', '#/$defs/X%20Y', 'X Y'),
     ],
 )
 def test_openai_dictionary_root_defs_escaped_names(

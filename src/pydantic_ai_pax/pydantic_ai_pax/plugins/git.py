@@ -25,7 +25,7 @@ CHECKOUTS_DIR = '_git'
 CANCEL_DRAIN_GRACE = 1.0
 """How long cancellation cleanup drains Git's stderr, which a descendant that survived the kill may hold open."""
 
-_SCP_URL = re.compile(r'[\w.-]+@[\w.-]+:[^:\s].*')
+_SCP_URL = re.compile(r'\A[\w.-]+@[\w.-]+:[^:\s].*')
 _PLUGIN_ID = re.compile(r'[A-Za-z][A-Za-z0-9_]*')
 
 

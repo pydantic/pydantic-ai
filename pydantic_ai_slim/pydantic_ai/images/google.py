@@ -29,6 +29,10 @@ from .result import GeneratedImage, ImageGenerationResult
 from .settings import ImageGenerationSettings
 
 try:
+    from google.auth.exceptions import (
+        RefreshError as GoogleAuthRefreshError,
+        TransportError as GoogleAuthTransportError,
+    )
     from google.genai import Client, errors
     from google.genai.types import (
         BlobDict,
@@ -47,6 +51,7 @@ try:
     from pydantic_ai.models.google import (
         _GEMINI_API_PROVIDER_NAMES,  # pyright: ignore[reportPrivateUsage]
         _GOOGLE_CLOUD_PROVIDER_NAMES,  # pyright: ignore[reportPrivateUsage]
+        _map_google_credential_error,  # pyright: ignore[reportPrivateUsage]
         _metadata_as_usage,  # pyright: ignore[reportPrivateUsage]
         _move_caller_user_agent,  # pyright: ignore[reportPrivateUsage]
     )
@@ -257,6 +262,8 @@ class GoogleImageGenerationModel(ImageGenerationModel):
             # `google.genai` doesn't wrap connection errors and timeouts in its own exceptions.
             timeout = isinstance(e, httpx2.TimeoutException)
             raise connection_error(self.model_name, transport_error_message(e), e, timeout=timeout) from e
+        except (GoogleAuthTransportError, GoogleAuthRefreshError) as e:
+            raise _map_google_credential_error(self.model_name, e) from e
 
         return self._map_response(prompt, response)
 

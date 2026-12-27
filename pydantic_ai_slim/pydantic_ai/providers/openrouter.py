@@ -150,9 +150,12 @@ def _openrouter_google_model_profile(model_name: str) -> ModelProfile | None:
 _MANDATORY_REASONING_MODEL_PREFIXES: dict[str, tuple[str, ...]] = {
     'aion-labs': ('aion-2.0', 'aion-3.0', 'aion-3.5'),
     # Claude Sonnet 5.5 turns thinking off with `thinking={'type': 'between_tools'}` on the Anthropic API, which
-    # OpenRouter's `reasoning` field can't express.
+    # OpenRouter's `reasoning` field can't express. Claude Opus 5.6 and Sonnet 5.6 can't turn thinking off on
+    # their own API either, and OpenRouter lists both routes' reasoning as mandatory with no `minimal` effort.
     'anthropic': (
+        'claude-opus-5-6',
         'claude-sonnet-5-5',
+        'claude-sonnet-5-6',
         'claude-fable-latest',
         'claude-opus-latest',
         'claude-sonnet-latest',
@@ -206,6 +209,8 @@ live (2026-11-05), except on the routes in `_LOW_REASONING_FLOOR_MODEL_PREFIXES`
 """
 
 _LOW_REASONING_FLOOR_MODEL_PREFIXES: dict[str, tuple[str, ...]] = {
+    # OpenRouter's model list gives the Claude 5.6 routes `low` as their lowest effort, with no `minimal`.
+    'anthropic': ('claude-opus-5-6', 'claude-sonnet-5-6'),
     'perplexity': ('sonar-deep-research',),
 }
 """Mandatory-reasoning routes not known to accept `minimal`, so `thinking=False` keeps sending `low`.
@@ -232,17 +237,25 @@ on Meta but accepted on Google Vertex.
 
 
 _MID_CONVERSATION_EFFORT_MODEL_PREFIXES: dict[str, tuple[str, ...]] = {
-    'anthropic': ('claude-fable-5-1', 'claude-fable-5-2', 'claude-opus-5', 'claude-sonnet-5-5', 'claude-haiku-5-5'),
+    'anthropic': (
+        'claude-fable-5-1',
+        'claude-fable-5-2',
+        'claude-opus-5',
+        'claude-sonnet-5-6',
+        'claude-sonnet-5-5',
+        'claude-haiku-5-5',
+    ),
     'openai': ('gpt-6-astra', 'gpt-6-sol', 'gpt-6-luna', 'gpt-6.1-sol', 'gpt-6.2-sol', 'gpt-6.2-astra'),
 }
 """Model-name prefixes, per upstream provider, of the OpenRouter routes that accept a mid-conversation effort change.
 
 OpenRouter routes a request carrying a `configuration_update` only to endpoints that accept it, and rejects it with a
 400 ("Mid-conversation reasoning effort (configuration_update) is not supported") on every other model, so this lists
-the models live probes found accepting it (2026-10-26, 2026-11-10 for Claude Fable 5.2, and 2026-11-17 for GPT-6.2):
-Claude Fable 5.1 and 5.2, Opus 5.5, Opus 5, Sonnet 5.5 and Haiku 5.5, and GPT-6 Astra, Sol and Luna, GPT-6.1 Sol, and
-GPT-6.2 Sol and Astra. Claude Fable 5 and Sonnet 5, GPT-6.1 Terra and GPT-5.6 are rejected, as is every `-pro` variant,
-which `OpenRouterProvider.model_profile` excludes.
+the models live probes found accepting it (2026-10-26, 2026-11-10 for Claude Fable 5.2, 2026-11-17 for GPT-6.2, and
+2026-12-21 for Claude Opus 5.6 and Sonnet 5.6):
+Claude Fable 5.1 and 5.2, Opus 5.5 and 5.6, Opus 5, Sonnet 5.6, Sonnet 5.5 and Haiku 5.5, and GPT-6 Astra, Sol and Luna,
+GPT-6.1 Sol, and GPT-6.2 Sol and Astra. Claude Fable 5 and Sonnet 5, GPT-6.1 Terra and GPT-5.6 are rejected, as is every
+`-pro` variant, which `OpenRouterProvider.model_profile` excludes.
 https://openrouter.ai/docs/guides/best-practices/reasoning-tokens#changing-effort-mid-conversation
 """
 

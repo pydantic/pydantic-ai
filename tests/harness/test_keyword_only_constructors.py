@@ -105,8 +105,8 @@ CASES: tuple[_Case, ...] = (
     ),
     _Case(
         'ToolOutputLimits',
-        lambda: ToolOutputLimits((), {}, None),  # pyright: ignore[reportCallIssue]
-        lambda: ToolOutputLimits(bands=(), per_tool={}, tool_filter=None),
+        lambda: ToolOutputLimits((), {}),  # pyright: ignore[reportCallIssue]
+        lambda: ToolOutputLimits(bands=(), per_tool={}),
     ),
     _Case(
         'WarnNearLimits',

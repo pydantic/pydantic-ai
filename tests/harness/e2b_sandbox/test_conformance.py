@@ -17,6 +17,7 @@ from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
 from pydantic_ai.workspaces.conformance import WorkspaceBackendSuite
 from pydantic_ai_harness.e2b_sandbox import E2BSandboxBackend
 
+from .._startup_spans import StartupSpanCases
 from .fake_e2b import FakeE2B
 
 
@@ -31,7 +32,7 @@ async def _kill(backend: WorkspaceBackend) -> None:
 
 
 @pytest.mark.skipif(os.name != 'posix', reason='needs a POSIX host')
-class TestFakeE2BSandboxBackend(WorkspaceBackendSuite):
+class TestFakeE2BSandboxBackend(WorkspaceBackendSuite, StartupSpanCases):
     @pytest.fixture
     def backend(self, fake_e2b: FakeE2B, tmp_path: Path) -> E2BSandboxBackend:
         # Resolved so the working directory `pwd -P` reports matches it on hosts whose temp
