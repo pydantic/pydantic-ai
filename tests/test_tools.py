@@ -6084,6 +6084,24 @@ def test_return_schema_tool_return_in_union(annotation: object, plain_annotation
     assert Tool(my_tool).tool_def.return_schema == Tool(plain_tool).tool_def.return_schema
 
 
+def test_return_schema_tool_return_self_in_union():
+    """`ToolReturn[Self]` in a union is described as the class the method is bound to.
+
+    Not a VCR test: the return schema is built from the annotation before any model request.
+    """
+
+    from typing import Self
+
+    class Item(BaseModel):
+        def find(self) -> ToolReturn[Self] | None:
+            pass  # pragma: no cover
+
+    def expected() -> Item | None:
+        pass  # pragma: no cover
+
+    assert Tool(Item().find).tool_def.return_schema == Tool(expected).tool_def.return_schema
+
+
 def test_return_schema_self_bound_method():
     """Self return type on a bound method resolves to the owning class."""
     from typing import Self

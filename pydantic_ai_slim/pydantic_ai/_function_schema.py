@@ -11,7 +11,6 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from functools import cached_property, partial
 from inspect import Parameter, Signature, signature
-from types import UnionType
 from typing import TYPE_CHECKING, Any, Concatenate, Literal, Self, Union, cast, get_args, get_origin
 
 from pydantic import ConfigDict, Secret, SecretBytes, SecretStr, TypeAdapter, ValidationError, types as pydantic_types
@@ -34,6 +33,7 @@ from ._utils import (
     is_list,
     is_model_like,
     is_str_dict,
+    is_union_origin,
     run_in_executor,
     takes_run_context,
 )
@@ -1278,14 +1278,19 @@ def _tool_return_schema_type(return_annotation: Any, function: Callable[..., Any
     Durable operations type their recorded results with `extract_return_schema_type` itself, where a `ToolReturn`
     member of a union has to survive to round-trip.
     """
-    if get_origin(return_annotation) in (Union, UnionType):
+    if is_union_origin(get_origin(return_annotation)):
         members = get_args(return_annotation)
         unwrapped = tuple(
             extract_return_schema_type(member, function) if ToolReturn in (member, get_origin(member)) else member
             for member in members
         )
         if unwrapped != members:
-            return Union[unwrapped]  # noqa: UP007
+            # A `Self` taken out of its `ToolReturn` needs resolving too: `TypeAdapter` rejects a bare one.
+            return Union[  # noqa: UP007
+                tuple(
+                    extract_return_schema_type(member, function) if member is Self else member for member in unwrapped
+                )
+            ]
     return extract_return_schema_type(return_annotation, function)
 
 
