@@ -21,9 +21,8 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 from typing_extensions import TypeIs
 
 from pydantic_ai import Agent, RunContext
-from pydantic_ai._instrumentation import _CapabilityTelemetryRecord  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai.agent.spec import AgentSpec
-from pydantic_ai.capabilities import AbstractCapability, DurableTraits, LocalWorkspace, WrapperCapability
+from pydantic_ai.capabilities import DurableTraits, LocalWorkspace
 from pydantic_ai.durable_exec import WorkspaceCall
 from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import (
@@ -471,34 +470,6 @@ class TestSkills:
             assert attrs['pydantic_ai.skills.content_hash'] == expected_hash
         else:
             assert 'pydantic_ai.skills.content_hash' not in attrs
-
-    @pytest.mark.parametrize('include_content', [False, True])
-    async def test_wrapper_capability_forwards_telemetry_record(self, include_content: bool) -> None:
-        class _TelemetryLeaf(AbstractCapability[object]):
-            id = 'leaf'
-
-            def _telemetry_record(self, *, include_content: bool) -> _CapabilityTelemetryRecord:
-                record: _CapabilityTelemetryRecord = {'line_count': 12}
-                if include_content:
-                    record['content_hash'] = '0123456789abcdef'
-                return record
-
-        exporter = InMemorySpanExporter()
-        provider = TracerProvider()
-        provider.add_span_processor(SimpleSpanProcessor(exporter))
-        agent = Agent(TestModel(), capabilities=[WrapperCapability(_TelemetryLeaf())])
-        agent.instrument = InstrumentationSettings(tracer_provider=provider, include_content=include_content)
-
-        await agent.run('go')
-
-        (run_span,) = [span for span in exporter.get_finished_spans() if span.name.startswith('invoke_agent')]
-        records = json.loads(str((run_span.attributes or {})['pydantic_ai.capabilities']))
-        (entry,) = records['pydantic_ai.capabilities.WrapperCapability']
-        assert entry['line_count'] == 12
-        if include_content:
-            assert entry['content_hash'] == '0123456789abcdef'
-        else:
-            assert 'content_hash' not in entry
 
     @pytest.mark.parametrize(
         ('suffix', 'spec_text'),

@@ -72,12 +72,14 @@ class UntrustedSkillsToolset(FunctionToolset[AgentDepsT]):
         for skill in read.skills:
             if skill.name != name:
                 continue
-            # Avoid computing the SHA-256 digest when tool-call tracing is inactive:
+            # Avoid computing the SHA-256 digest when tool-call tracing or content capture is inactive:
             # https://github.com/pydantic/pydantic-ai/issues/17357
             if ctx.instrumentation._is_recording_tool_call:  # pyright: ignore[reportPrivateUsage]
                 ctx.instrumentation.annotate_tool_call(
                     {'pydantic_ai.skills.line_count': skill.line_count},
-                    content={'pydantic_ai.skills.content_hash': skill.content_hash},
+                    content={'pydantic_ai.skills.content_hash': skill.content_hash}
+                    if ctx.trace_include_content
+                    else None,
                 )
             source = read.user_sources.get(name)
             if source is None:

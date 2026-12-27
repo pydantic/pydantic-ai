@@ -6,12 +6,14 @@ import warnings
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Annotated, Any, ClassVar, Self, get_args, overload
+from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Self, get_args, overload
 
 from pydantic import Field
 
-from pydantic_ai._instrumentation import _CapabilityTelemetryRecord  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai._utils import replace_no_init
+
+if TYPE_CHECKING:
+    from pydantic_ai._instrumentation import _CapabilityTelemetryRecord  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai.capabilities import AbstractCapability, CapabilityState, CombinedCapability, DurableTraits, Toolset
 from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.exceptions import ModelRetry, ToolFailed, UserError

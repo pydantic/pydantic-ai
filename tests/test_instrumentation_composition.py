@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, replace
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import httpx
 import httpx2
@@ -23,7 +23,17 @@ from pydantic_ai import Agent, ModelMessage, ModelResponse, RunContext, TextPart
 from pydantic_ai._instrumentation import public_class_path
 from pydantic_ai._output import OutputToolset
 from pydantic_ai.agent import AbstractAgent
-from pydantic_ai.capabilities import AbstractCapability, Capability, CombinedCapability, DynamicCapability, Thinking
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    Capability,
+    CombinedCapability,
+    DynamicCapability,
+    Thinking,
+    WrapperCapability,
+)
+
+if TYPE_CHECKING:
+    from pydantic_ai._instrumentation import _CapabilityTelemetryRecord  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai.capabilities.instrumentation import Instrumentation
 from pydantic_ai.capabilities.mcp import MCP
 from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -749,3 +759,27 @@ def test_class_path_is_the_public_path_when_no_export_is_in_sys_modules(monkeypa
     public_class_path.cache_clear()
     assert public_class_path(ToolSearch) == 'pydantic_ai.capabilities.ToolSearch'
     assert public_class_path(BillingGuard) == 'pydantic_ai.capabilities.AbstractCapability'
+
+
+@pytest.mark.parametrize('include_content', [False, True])
+async def test_wrapper_capability_forwards_telemetry_record(include_content: bool) -> None:
+    class _TelemetryLeaf(AbstractCapability[object]):
+        id = 'leaf'
+
+        def _telemetry_record(self, *, include_content: bool) -> _CapabilityTelemetryRecord:
+            record: _CapabilityTelemetryRecord = {'line_count': 12}
+            if include_content:
+                record['content_hash'] = '0123456789abcdef'
+            return record
+
+    capability, exporter = instrumentation(include_content=include_content)
+    agent = Agent(TestModel(), capabilities=[capability, WrapperCapability(_TelemetryLeaf())])
+
+    await agent.run('go')
+
+    (entry,) = run_span_composition(exporter)['capabilities']['pydantic_ai.capabilities.WrapperCapability']
+    assert entry['line_count'] == 12
+    if include_content:
+        assert entry['content_hash'] == '0123456789abcdef'
+    else:
+        assert 'content_hash' not in entry
