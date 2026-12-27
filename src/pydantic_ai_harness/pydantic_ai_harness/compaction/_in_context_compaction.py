@@ -19,6 +19,7 @@ from pydantic_ai._unsupported_settings import suppress_warnings as suppress_unsu
 from pydantic_ai._usage_reservations import RequestReservation
 from pydantic_ai._utils import has_yaml_structured_suffix, is_text_like_media_type
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult
+from pydantic_ai.capabilities.compaction import _record_usages  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai.direct import model_request
 from pydantic_ai.exceptions import FallbackExceptionGroup, ModelAPIError, UnexpectedModelBehavior, UsageLimitExceeded
 from pydantic_ai.framing import neutralize_tags, register_tag, wrap
@@ -303,7 +304,7 @@ class InContextCompaction(MigratesLegacySummaries[AgentDepsT], AbstractCapabilit
             return None
         response, record = answered
         if record is None:
-            _count_unused(ctx, request, response)
+            _count_unused(ctx, response)
             model_name = request.conversation_request.model.model_name
             error = UnexpectedModelBehavior(f'{model_name!r} returned no compaction record with a `<summary>`.')
             if is_manual(request.reason):
@@ -318,10 +319,10 @@ class InContextCompaction(MigratesLegacySummaries[AgentDepsT], AbstractCapabilit
         compacted = reinject_pinned(messages, compacted, protected_tail=len(tail))
         result = handler_result(self.strategy_id, request, compacted, part, usage=response.usage)
         if not (is_manual(request.reason) or is_smaller(ctx, self.strategy_id, messages, result, None)):
-            _count_unused(ctx, request, response)
+            _count_unused(ctx, response)
             return None
-        notes: list[tuple[RequestUsage, RequestUsage]] = getattr(request, '_record_notes', [])
-        notes.append((response.usage, deepcopy(response.usage)))
+        if (records := _record_usages.get()) is not None:
+            records.record_notes.append((response.usage, deepcopy(response.usage)))
         record_span_attributes(
             {
                 'compaction.input_tokens': response.usage.input_tokens,
@@ -470,7 +471,7 @@ async def _counted_over_limit(
     return None
 
 
-def _count_unused(ctx: RunContext[AgentDepsT], request: CompactionRequest, response: ModelResponse) -> None:
+def _count_unused(ctx: RunContext[AgentDepsT], response: ModelResponse) -> None:
     """Count the tokens of a record request whose record isn't used in the run, priced if the response wasn't.
 
     No `CompactionResult` carries them, so they're counted here, and checked against the run's usage limits.
@@ -481,8 +482,8 @@ def _count_unused(ctx: RunContext[AgentDepsT], request: CompactionRequest, respo
             usage.cost = response.cost().total_price
     ctx.usage.incr(usage)
     # Ahead of the limit checks: the call is billed even when it takes the run over a limit.
-    unused: list[tuple[RequestUsage, RequestUsage]] = getattr(request, '_billed_unused', [])
-    unused.append((usage, usage))
+    if (records := _record_usages.get()) is not None:
+        records.billed_unused.append((usage, usage))
     # An agent run always has usage limits.
     if ctx.usage_limits is not None:  # pragma: no branch
         ctx.usage_limits.check_tokens(ctx.usage)

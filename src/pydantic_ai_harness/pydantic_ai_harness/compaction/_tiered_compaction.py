@@ -8,7 +8,7 @@ from contextvars import ContextVar
 from dataclasses import KW_ONLY, dataclass, field, replace
 
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult
-from pydantic_ai.capabilities.compaction import _take_back_record  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai.capabilities.compaction import _record_usages, _take_back_record  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.usage import RequestUsage
 from pydantic_ai_harness.compaction._context_window import DEFAULT_CONTEXT_WINDOW, target_window
@@ -240,23 +240,25 @@ async def _run_tier(
             result = await tier.compact_history(ctx, request)
         except Exception:
             ctx.usage.incr(sum_usage(spent))
-            _discard_records(request, spent)
+            _discard_records(spent)
             raise
-    _take_back_record(request, result)
+    _take_back_record(result)
     return result
 
 
-def _discard_records(request: CompactionRequest, spent: Sequence[RequestUsage]) -> None:
+def _discard_records(spent: Sequence[RequestUsage]) -> None:
     """Note as unused each record among *spent*, the usage of the earlier tiers' results, which are now dropped.
 
     A record is one only while a tier's result carries its own usage, unchanged: usage summed with another call's
     could hold a cost for only part of it.
     """
-    notes: list[tuple[RequestUsage, RequestUsage]] = getattr(request, '_record_notes', [])
+    if (records := _record_usages.get()) is None:
+        return
+    notes = records.record_notes
     for usage in spent:
         # One note for each result: a cached response can answer two record requests, only one of them discarded.
         for index, (noted, returned) in enumerate(notes):
             if usage is noted and usage == returned:
-                request._billed_unused.append((noted, returned))  # pyright: ignore[reportPrivateUsage]
+                records.billed_unused.append((noted, returned))
                 del notes[index]
                 break

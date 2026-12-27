@@ -6,7 +6,6 @@ import asyncio
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field, replace
 from decimal import Decimal, InvalidOperation, localcontext
-from types import SimpleNamespace
 
 import pytest
 
@@ -14,6 +13,7 @@ from pydantic_ai import Agent
 from pydantic_ai.capabilities import (
     AbstractCapability,
     CombinedCapability,
+    CompactionModelRequest,
     CompactionRequest,
     CompactionResult,
     CompactionThreshold,
@@ -36,11 +36,11 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
-from pydantic_ai.models import ModelRequestContext
+from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.tools import RunContext
-from pydantic_ai.usage import RequestUsage, UsageLimits
+from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 from pydantic_ai_harness.compaction import (
     FallbackCompaction,
     InContextCompaction,
@@ -627,50 +627,56 @@ async def test_a_cached_record_response_used_once_and_discarded_once_is_charged_
     assert await _spent(guard) == (3, 2025, 2 * PRICE + Decimal('0.002'))
 
 
-class OwnInitRequest(CompactionRequest):
-    """A subclass whose `__init__` sets only the public fields."""
-
-    def __init__(self, request: CompactionRequest) -> None:
-        self.reason = request.reason
-        self.messages = request.messages
-        self.conversation_request = request.conversation_request
-        self.focus = request.focus
-        self.capabilities = request.capabilities
-        self.fallback = request.fallback
-
-
-def _duck_request(request: CompactionRequest) -> CompactionRequest:
-    public = {name: value for name, value in vars(request).items() if not name.startswith('_')}
-    return SimpleNamespace(**public)  # pyright: ignore[reportReturnType]
-
-
 @dataclass
-class Substitutes(WrapperCapability[None]):
-    substitute: Callable[[CompactionRequest], CompactionRequest]
+class Rebuilds(WrapperCapability[None]):
+    """Compacts with a request it builds itself, not the one core built or a copy of it."""
 
     async def compact_history(self, ctx: RunContext[None], request: CompactionRequest) -> CompactionResult | None:
-        return await self.wrapped.compact_history(ctx, self.substitute(request))
+        rebuilt = CompactionRequest(
+            reason=request.reason, messages=request.messages, conversation_request=request.conversation_request
+        )
+        return await self.wrapped.compact_history(ctx, rebuilt)
 
 
-@pytest.mark.parametrize('substitute', [OwnInitRequest, _duck_request], ids=['own-init', 'duck'])
 @pytest.mark.parametrize(
     ('record', 'expected'),
-    [('nothing', (1, 105, PRICE)), (SUMMARY, (2, 1065, 2 * PRICE))],
+    [('nothing', (2, 1065, PRICE + Decimal('0.002'))), (SUMMARY, (2, 1065, 2 * PRICE))],
     ids=['unused', 'used'],
 )
-async def test_a_request_without_the_private_lists(
-    substitute: Callable[[CompactionRequest], CompactionRequest], record: str, expected: tuple[int, int, Decimal]
-) -> None:
+async def test_a_wrapper_that_builds_its_own_request(record: str, expected: tuple[int, int, Decimal]) -> None:
     guard = _guard(Price())
     agent = Agent(
         _model(record, cost=Decimal('0.002')),
         deps_type=type(None),
-        capabilities=[guard, Substitutes(wrapped=InContextCompaction(), substitute=substitute)],
+        capabilities=[guard, Rebuilds(wrapped=InContextCompaction())],
     )
 
     await _run(agent)
 
     assert await _spent(guard) == expected
+
+
+@pytest.mark.parametrize('tiered', [False, True], ids=['unused', 'discarded'])
+async def test_a_handler_called_outside_a_compaction_still_counts_the_record(tiered: bool) -> None:
+    """Not a VCR test: it calls a handler directly, outside core's compaction step, where no charge is collected."""
+    model = _model(SUMMARY if tiered else 'nothing')
+    handler: AbstractCapability[None] = InContextCompaction()
+    if tiered:
+        handler = TieredCompaction(tiers=[handler, Raises()], target_tokens=1)
+    ctx = RunContext[None](deps=None, model=model, usage=RunUsage())
+    request = CompactionRequest(
+        reason='manual' if tiered else 'threshold',
+        messages=[*_history(), ModelRequest(parts=[UserPromptPart('next')])],
+        conversation_request=CompactionModelRequest(model=model, settings=None, parameters=ModelRequestParameters()),
+    )
+
+    if tiered:
+        with pytest.raises(ModelAPIError):
+            await handler.compact_history(ctx, request)
+    else:
+        assert await handler.compact_history(ctx, request) is None
+
+    assert ctx.usage.total_tokens == 960
 
 
 def test_spend_limits_declares_its_replay_patch_for_the_run_to_ask_as_it_starts() -> None:
