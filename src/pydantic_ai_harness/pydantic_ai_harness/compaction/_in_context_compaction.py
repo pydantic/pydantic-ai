@@ -15,6 +15,7 @@ from pydantic_ai._capability_parts import effective_authority
 from pydantic_ai._genai_prices import best_effort_price
 from pydantic_ai._request_settings import sent_request_settings
 from pydantic_ai._unsupported_settings import suppress_warnings as suppress_unsupported_setting_warnings
+from pydantic_ai._usage_attribution import record_usage
 from pydantic_ai._usage_reservations import RequestReservation
 from pydantic_ai._utils import has_yaml_structured_suffix, is_text_like_media_type
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult
@@ -493,7 +494,7 @@ def _count_attempts(ctx: RunContext[AgentDepsT], attempts: Sequence[ModelRequest
     if not billed:
         return
     for usage in billed:
-        ctx.usage.incr(usage)
+        record_usage(ctx.usage, usage)
     # An agent run always has usage limits.
     if ctx.usage_limits is not None:  # pragma: no branch
         ctx.usage_limits.check_tokens(ctx.usage)
