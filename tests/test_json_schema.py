@@ -2122,3 +2122,28 @@ def test_inline_defs_percent_spelling_copy_past_the_size_limit(monkeypatch: pyte
     # One inlining of the definition counts 6 values, and its copy another 6.
     monkeypatch.setattr('pydantic_ai._json_schema.MAX_INLINED_SCHEMA_VALUES', 11)
     assert InlineDefsJsonSchemaTransformer(schema).walk() == {'$ref': _PERCENT_REF, '$defs': {'X Y': _PERCENT_NODE}}
+
+
+def test_inline_defs_percent_ref_left_in_place_never_binds_to_the_root(monkeypatch: pytest.MonkeyPatch):
+    """When the definition can't be written out, a root titled with its name moves aside rather than being copied."""
+    recursive = {'type': 'object', 'properties': {'n': {'$ref': '#/$defs/N'}}}
+    schema: JsonSchema = {
+        'title': 'X Y',
+        **recursive,
+        'not': {'$ref': _PERCENT_REF},
+        '$defs': {'X Y': {'enum': list(range(100))}, 'N': recursive},
+    }
+    # Room for the walk and for a copy of the root, not for writing out the definition under `not`.
+    monkeypatch.setattr('pydantic_ai._json_schema.MAX_INLINED_SCHEMA_VALUES', 60)
+    assert InlineDefsJsonSchemaTransformer(schema).walk() == {
+        '$ref': '#/$defs/X Y_root',
+        '$defs': {
+            'N': recursive,
+            'X Y_root': {
+                'title': 'X Y',
+                'type': 'object',
+                'properties': {'n': recursive},
+                'not': {'$ref': _PERCENT_REF},
+            },
+        },
+    }

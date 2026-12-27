@@ -102,28 +102,29 @@ def test_inline_boolean_defs_single_member_union(union_kind: str, definition: bo
 
 @pytest.mark.parametrize('recursive', [False, True])
 @pytest.mark.parametrize(
-    'name,reference,encoded_name',
+    'name,reference,encoded_name,copied_as',
     [
-        ('X/Y', '#/$defs/X~1Y', 'X~1Y'),
-        ('X~Y', '#/$defs/X~0Y', 'X~0Y'),
-        ('X~1Y', '#/$defs/X~01Y', 'X~01Y'),
-        ('X Y', '#/$defs/X%20Y', 'X%2520Y'),
-        ('X/Y', '#/$defs/X%7E1Y', 'X~1Y'),
-        ('X%20Y', '#/$defs/X%2520Y', 'X Y'),
-        ('X%20Y', '#/$defs/X%20Y', 'X Y'),
+        ('X/Y', '#/$defs/X~1Y', 'X~1Y', None),
+        ('X~Y', '#/$defs/X~0Y', 'X~0Y', None),
+        ('X~1Y', '#/$defs/X~01Y', 'X~01Y', None),
+        ('X Y', '#/$defs/X%20Y', 'X%2520Y', 'X%20Y'),
+        ('X/Y', '#/$defs/X%7E1Y', 'X~1Y', 'X%7E1Y'),
+        ('X%20Y', '#/$defs/X%2520Y', 'X Y', 'X%2520Y'),
+        ('X%20Y', '#/$defs/X%20Y', 'X Y', None),
     ],
 )
-def test_inline_dictionary_defs_escaped_names(name: str, reference: str, encoded_name: str, recursive: bool):
+def test_inline_dictionary_defs_escaped_names(
+    name: str, reference: str, encoded_name: str, copied_as: str | None, recursive: bool
+):
     definition: JsonSchema = (
         {'type': 'object', 'properties': {'child': {'$ref': reference}}} if recursive else {'type': 'integer'}
     )
     schema: JsonSchema = {'$ref': reference, '$defs': {name: definition, encoded_name: False}}
     original = deepcopy(schema)
     expected: JsonSchema = {'$ref': reference, '$defs': {name: deepcopy(definition)}} if recursive else definition
-    spelling = reference.removeprefix('#/$defs/')
-    if recursive and '%' in spelling and spelling != name:
+    if recursive and copied_as is not None:
         # A `$ref` that stays and only matches percent-decoded gets the definition under its own spelling too.
-        expected['$defs'][spelling] = deepcopy(definition)
+        expected['$defs'][copied_as] = deepcopy(definition)
     walker = InlineDefsJsonSchemaTransformer(schema)
     assert walker.walk() == expected
     assert walker.walk() == expected
