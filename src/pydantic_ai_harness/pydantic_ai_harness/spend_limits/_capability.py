@@ -457,6 +457,8 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
         Accruing the whole merged response in one call would replay the recorded accrual in
         its place instead.
 
+        The first accrual also carries `unused`, the tokens, cost and request of each unused compaction record.
+
         The request and, when `response` is unpriced, the unpriced request are counted with
         the first accrual. A boundary that cannot be priced adds no USD and `response` catches
         up, so pricing errors and `on_unpriced` apply to `response` alone. USD growth is floored
