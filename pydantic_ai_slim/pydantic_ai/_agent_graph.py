@@ -1692,12 +1692,12 @@ class GraphAgentState:
     last_model_request_parameters: models.ModelRequestParameters | None = None
     """The model request parameters of the latest request attempt, before the model's own `prepare_request`.
 
-    Only the output retries error message reads them, to tell whether text output was allowed.
+    Nothing in Pydantic AI reads them.
     """
-    last_model_can_force_tool_choice: bool = True
-    """Whether the latest request attempt's model profile lets a resolved forced tool choice be sent.
+    last_model_request_forced_tool_choice: bool = False
+    """Whether the latest request attempt sent a tool choice that Pydantic AI forced itself.
 
-    Only the output retries error message reads it, to tell whether a request without text output was forced.
+    Only the output retries error message reads it.
     """
     default_output_modes: dict[str, StructuredOutputMode] = dataclasses.field(
         default_factory=dict[str, StructuredOutputMode]
@@ -1793,12 +1793,7 @@ class GraphAgentState:
                 and isinstance(response := self.message_history[-1], _messages.ModelResponse)
                 and (text := response.text) is not None
             ):
-                params = self.last_model_request_parameters
-                forced = (
-                    params is not None
-                    and not (params.allow_text_output or params.allow_image_output)
-                    and self.last_model_can_force_tool_choice
-                )
+                forced = self.last_model_request_forced_tool_choice
                 if hint := _output.text_tool_calls_hint(text, forced_tool_choice=forced):
                     message = f'{message}. {hint}'
             assert isinstance(feedback, _messages.RetryFeedbackPart)
@@ -3243,7 +3238,7 @@ def _can_force_tool_choice(model: models.Model) -> bool:
     would turn off, counts as unable to force even on a request that doesn't think. The output retries error then
     leaves out its forced tool choice advice rather than give it for a request that wasn't forced.
 
-    A `FallbackModel` has no single profile, so it counts as able to force, as every model did before this check.
+    A `FallbackModel` has no single profile, so it counts as able to force.
     """
     try:
         profile = model.profile
@@ -3254,6 +3249,25 @@ def _can_force_tool_choice(model: models.Model) -> bool:
         and profile.get('supports_forced_tool_choice_with_thinking', True)
         and not profile.get('forced_tool_choice_disables_thinking', False)
     )
+
+
+def _sends_forced_tool_choice(
+    state: GraphAgentState,
+    model: models.Model,
+    model_settings: ModelSettings | None,
+    params: models.ModelRequestParameters,
+) -> bool:
+    """Whether a request attempt sends a tool choice that Pydantic AI forced itself, such as to call an output tool.
+
+    A forcing `tool_choice` the user set doesn't count, nor does one the run stopped forcing after the API rejected it.
+    With an `output_type` that picks no output mode, a `FallbackModel` leaves the mode to the model that answers, so
+    the request counts as not forced.
+    """
+    if is_explicit_forcing(model_settings) or params._unforced_tool_choice:  # pyright: ignore[reportPrivateUsage]
+        return False
+    if (kept_mode := state.default_output_modes.get(model.model_id)) is not None:
+        params = params.with_default_output_mode(kept_mode)
+    return not (params.allow_text_output or params.allow_image_output) and _can_force_tool_choice(model)
 
 
 def _keep_default_output_mode(
@@ -6562,7 +6576,9 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
 
         ctx.state.last_max_tokens = model_settings.get('max_tokens') if model_settings else None
         ctx.state.last_model_request_parameters = model_request_parameters
-        ctx.state.last_model_can_force_tool_choice = _can_force_tool_choice(model)
+        ctx.state.last_model_request_forced_tool_choice = _sends_forced_tool_choice(
+            ctx.state, model, model_settings, model_request_parameters
+        )
 
         self.last_request_context = request_context
 

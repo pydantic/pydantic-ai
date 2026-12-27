@@ -3781,6 +3781,45 @@ async def test_output_retries_error_leaves_out_forced_tool_choice_when_the_profi
     )
 
 
+async def test_output_retries_error_leaves_out_forced_tool_choice_when_the_user_forced_it():
+    """`supports_forced_tool_choice=False` rejects a `tool_choice` the user forced, so the hint doesn't suggest it.
+
+    No provider can be made to return its tool calls as text on demand, so this is a unit test, not a VCR test.
+    """
+    agent = Agent(
+        FunctionModel(lambda _, __: ModelResponse(parts=[TextPart(TEXT_TOOL_CALLS)])),
+        output_type=ToolOutput(int),
+        model_settings={'tool_choice': ['final_result']},
+        retries={'output': 1},
+    )
+
+    with pytest.raises(UnexpectedModelBehavior) as exc_info:
+        await agent.run('What is the weather in Paris?')
+
+    assert str(exc_info.value) == snapshot(
+        "Exceeded maximum output retries (1). The model wrote tool calls as text, so the host may not parse this model's tool-call format."
+    )
+
+
+async def test_output_retries_error_points_at_forced_tool_choice_on_the_first_request_of_a_default_output_mode():
+    """An `output_type` that picks no output mode resolves to Tool Output, whose forced choice the hint points at.
+
+    No provider can be made to return its tool calls as text on demand, so this is a unit test, not a VCR test.
+    """
+    agent = Agent(
+        FunctionModel(lambda _, __: ModelResponse(parts=[TextPart(TEXT_TOOL_CALLS)])),
+        output_type=int,
+        retries={'output': 0},
+    )
+
+    with pytest.raises(UnexpectedModelBehavior) as exc_info:
+        await agent.run('What is the weather in Paris?')
+
+    assert str(exc_info.value) == snapshot(
+        "Exceeded maximum output retries (0). The model wrote tool calls as text, so the host may not parse this model's tool-call format. Text output isn't allowed, so the request forced a tool call. Some hosts only parse tool calls when none is forced: setting `supports_forced_tool_choice=False` on the model profile stops forcing it."
+    )
+
+
 async def test_output_retries_error_leaves_out_forced_tool_choice_when_text_output_is_allowed():
     """With text output allowed, the tool choice isn't forced, so the hint doesn't point at
     `supports_forced_tool_choice`.
