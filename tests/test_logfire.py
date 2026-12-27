@@ -2069,6 +2069,43 @@ def test_include_tool_args_span_attributes(
 
 
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+@pytest.mark.parametrize(
+    'data,recorded',
+    [
+        (b'hello', snapshot('{"data":"hello"}')),
+        (b'\x89PNG\xff', snapshot('{"data":"iVBOR_8="}')),
+    ],
+    ids=['utf8', 'non-utf8'],
+)
+def test_bytes_tool_args_span_attributes(
+    get_logfire_summary: Callable[[], LogfireSummary], data: bytes, recorded: str
+) -> None:
+    """`bytes` arguments, as `CodeMode` passes between tools, are recorded as text, or as base64 if not UTF-8."""
+
+    def model_function(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        # Explicit usage: estimating it would serialize the `bytes` arguments as if a model had sent them.
+        usage = RequestUsage(input_tokens=1, output_tokens=1)
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('decode_data', {'data': data})], usage=usage)
+        return ModelResponse(parts=[TextPart('done')], usage=usage)
+
+    agent = Agent(FunctionModel(model_function), capabilities=[Instrumentation(settings=InstrumentationSettings())])
+
+    @agent.tool_plain
+    def decode_data(data: bytes) -> int:
+        return len(data)
+
+    assert agent.run_sync('Decode the data.').output == 'done'
+
+    tool_attributes = next(
+        attributes
+        for attributes in get_logfire_summary().attributes.values()
+        if attributes.get('gen_ai.tool.name') == 'decode_data'
+    )
+    assert tool_attributes['gen_ai.tool.call.arguments'] == recorded
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
 @pytest.mark.parametrize('include_content', [True, False])
 @pytest.mark.parametrize('failure_source', ['schema', 'validator'])
 def test_tool_argument_validation_failure_emits_span(

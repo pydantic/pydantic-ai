@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from opentelemetry.baggage import set_baggage as _otel_set_baggage
 from opentelemetry.context import Context, attach as _otel_attach, detach as _otel_detach
 from opentelemetry.trace import StatusCode, get_current_span
-from pydantic_core import ValidationError, to_json
+from pydantic_core import PydanticSerializationError, ValidationError, to_json
 
 from pydantic_ai import _usage_attribution
 from pydantic_ai._cache_health import CacheHealthDetector, CollapseReason, ConversationCacheMarkStore
@@ -748,11 +748,19 @@ class Instrumentation(AbstractCapability[Any]):
         """
         names = self._instrumentation_names
         include_content = self.settings.include_content
+        arguments: str | None = None
+        if include_content:
+            try:
+                arguments = call.args_as_json_str()
+            except PydanticSerializationError:
+                # A call made from code (such as `CodeMode`'s) can carry `bytes` that aren't UTF-8. Base64 only
+                # then: `args_as_json_str` also builds model requests, and UTF-8 `bytes` are recorded as text.
+                arguments = to_json(call.args_as_dict(), bytes_mode='base64').decode()
         return {
             'gen_ai.operation.name': 'execute_tool',
             'gen_ai.tool.name': call.tool_name,
             'gen_ai.tool.call.id': call.tool_call_id,
-            **({names.tool_arguments_attr: call.args_as_json_str()} if include_content else {}),
+            **({names.tool_arguments_attr: arguments} if arguments is not None else {}),
             **get_agent_run_baggage_attributes(),
             **run_metadata_span_attributes(self.settings, ctx.metadata),
             'logfire.msg': f'running tool: {call.tool_name}',
