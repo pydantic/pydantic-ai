@@ -6,7 +6,7 @@ import json
 import math
 import threading
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from datetime import timedelta
 from functools import partial, wraps
 from pathlib import Path
@@ -1908,10 +1908,10 @@ async def _result_names(*evaluators: Evaluator[str, str, None]) -> dict[str | No
 
 
 @pytest.mark.parametrize(
-    'first_score,second_score,expected',
+    'first_has_score,second_has_score,expected',
     [
         pytest.param(
-            OutputConfig(),
+            True,
             False,
             snapshot(
                 {
@@ -1923,8 +1923,8 @@ async def _result_names(*evaluators: Evaluator[str, str, None]) -> dict[str | No
             id='first-has-two-results',
         ),
         pytest.param(
-            OutputConfig(),
-            OutputConfig(),
+            True,
+            True,
             snapshot(
                 {
                     'none fails': ['LLMJudge_score', 'LLMJudge_score_2', 'LLMJudge_pass', 'LLMJudge_pass_2'],
@@ -1949,11 +1949,14 @@ async def _result_names(*evaluators: Evaluator[str, str, None]) -> dict[str | No
     ],
 )
 async def test_failed_llm_judge_holds_the_names_it_reports(
-    first_score: OutputConfig | Literal[False],
-    second_score: OutputConfig | Literal[False],
+    first_has_score: bool,
+    second_has_score: bool,
     expected: object,
 ):
-    names = await _result_names(_llm_judge('first', score=first_score), _llm_judge('second', score=second_score))
+    names = await _result_names(
+        _llm_judge('first', score=OutputConfig() if first_has_score else False),
+        _llm_judge('second', score=OutputConfig() if second_has_score else False),
+    )
 
     assert names == expected
 
@@ -2028,12 +2031,14 @@ class _NoteTypedDict(TypedDict):
 
 
 @pytest.mark.parametrize(
-    'judge,answered,unanswered',
+    'questions,output_type,evaluation_name,answered,unanswered',
     [
-        pytest.param(StructuredJudge(_NoteModel), {'note': 'ok'}, {'note': None}, id='nullable-field'),
-        pytest.param(StructuredJudge(_NoteTypedDict), {'note': 'ok'}, {}, id='not-required-key'),
+        pytest.param(_NoteModel, bool, None, {'note': 'ok'}, {'note': None}, id='nullable-field'),
+        pytest.param(_NoteTypedDict, bool, None, {'note': 'ok'}, {}, id='not-required-key'),
         pytest.param(
-            StructuredJudge('Is it polite?', output_type=bool | None, evaluation_name='note'),
+            'Is it polite?',
+            bool | None,
+            'note',
             {'response': True},
             {'response': None},
             id='nullable-question',
@@ -2041,7 +2046,11 @@ class _NoteTypedDict(TypedDict):
     ],
 )
 async def test_failed_structured_judge_holds_optional_fields(
-    judge: StructuredJudge, answered: dict[str, object], unanswered: dict[str, object]
+    questions: str | type[object],
+    output_type: type[object],
+    evaluation_name: str | None,
+    answered: dict[str, object],
+    unanswered: dict[str, object],
 ):
     """A failed `StructuredJudge` holds every field it declares, including ones that can be `None`.
 
@@ -2067,7 +2076,12 @@ async def test_failed_structured_judge_holds_optional_fields(
     dataset = Dataset[str, str, None](
         name='optional_field_failures',
         cases=[Case(name=inputs, inputs=inputs) for inputs in ('answered', 'unanswered', 'judge fails')],
-        evaluators=[replace(judge, model=FunctionModel(respond)), Later()],
+        evaluators=[
+            StructuredJudge(
+                questions, output_type=output_type, evaluation_name=evaluation_name, model=FunctionModel(respond)
+            ),
+            Later(),
+        ],
     )
 
     async def task(inputs: str) -> str:
