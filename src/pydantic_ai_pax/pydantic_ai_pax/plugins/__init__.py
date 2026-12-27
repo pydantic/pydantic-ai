@@ -233,7 +233,7 @@ class Conversation(Protocol):
 
     @property
     def title(self) -> str | None:
-        """The conversation's title; `None` until its first prompt is saved."""
+        """The conversation's title; `None` until its first prompt or a `/rename` is saved."""
         ...
 
     @property
@@ -359,6 +359,8 @@ class SessionCatalog(Protocol):
 
     async def rename(self, conversation_id: str, title: str) -> None:
         """Retitle a saved conversation, as a rename in `/resume` does; raises `ValueError` if it changed meanwhile.
+
+        The current conversation is saved now, under the title, if it was not yet.
 
         For the current conversation, plugins hear `on_conversation_changed` at once, even while a turn
         runs, unlike background naming, which waits for the turn to end.
@@ -957,14 +959,14 @@ class ConversationChanged:
     """The shell switched to another conversation, or the current one got a new title.
 
     Fires after `/new`, `/clear`, and `/resume`, when the first prompt titles a new conversation,
-    and when background naming, a rename in `/resume`, or `host.sessions.rename` retitles the current one. A startup
+    and when background naming, `/rename`, a rename in `/resume`, or `host.sessions.rename` retitles the current one. A startup
     `--resume SESSION-ID`, `--session-id`, or `--fork-session` is already in place when
     `on_session_start` runs, so it fires nothing.
     """
 
     conversation_id: str
     title: str | None
-    """`None` until the conversation's first prompt is saved."""
+    """`None` until the conversation's first prompt or a `/rename` is saved."""
 
 
 @dataclass(frozen=True, kw_only=True)

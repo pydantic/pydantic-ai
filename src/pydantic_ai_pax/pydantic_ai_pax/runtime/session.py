@@ -24,7 +24,7 @@ from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path, PurePath
 from time import monotonic
-from typing import TYPE_CHECKING, Generic, Literal, TypeVar, cast
+from typing import TYPE_CHECKING, ClassVar, Generic, Literal, TypeVar, cast
 from uuid import uuid4
 
 from anyio import CancelScope, Lock, get_cancelled_exc_class, move_on_after, to_thread
@@ -49,6 +49,7 @@ from pydantic_ai.capabilities import (
     AgentNode,
     Capability,
     CapabilityOrdering,
+    CapabilityState,
     CombinedCapability,
     DynamicCapability,
     LocalWorkspace,
@@ -57,7 +58,7 @@ from pydantic_ai.capabilities import (
     WindowsWorkspace,
     WrapperCapability,
 )
-from pydantic_ai.exceptions import UserError
+from pydantic_ai.exceptions import FallbackExceptionGroup, ModelAPIError, RetryModelRequest, UserError
 from pydantic_ai.messages import (
     SYNTHESIZED_TOOL_RETURN_METADATA_KEY,
     Authority,
@@ -433,6 +434,62 @@ class ClampOversizedParts(ClampOversizedMessages[DepsT]):
     def get_ordering(self) -> CapabilityOrdering:
         """Outermost, so compaction and every other hook sees the clamped history."""
         return CapabilityOrdering(position='outermost')
+
+
+def _string_too_long(error: Exception) -> bool:
+    """Whether OpenAI, or an OpenAI-compatible provider, rejected a string as over its length limit."""
+    if isinstance(error, FallbackExceptionGroup):
+        return any(_string_too_long(each) for each in error.exceptions)
+    # The `code` of OpenAI's 400 error, as seen from the Responses API in https://github.com/pydantic/pydantic-ai/issues/18312.
+    return isinstance(error, ModelAPIError) and error.provider_error_code == 'string_above_max_length'
+
+
+@dataclass
+class _LoweredLimit:
+    max_part_chars: int | None = None
+
+
+@dataclass
+class RetryOversizedParts(AbstractCapability[DepsT]):
+    """Clamp further, and send again, a request OpenAI rejected for a string over its length limit."""
+
+    _lowered: ClassVar[CapabilityState[_LoweredLimit]] = CapabilityState(_LoweredLimit)
+
+    def get_ordering(self) -> CapabilityOrdering:
+        """Innermost, so it sees the rejection before a `ModelFallback` moves to another model."""
+        return CapabilityOrdering(position='innermost')
+
+    async def prepare_model_request(
+        self, ctx: RunContext[DepsT], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        """Clamp the request to the lowered limit."""
+        if (limit := self._lowered(ctx).max_part_chars) is not None:
+            clamp = ClampOversizedMessages[DepsT](max_part_chars=limit)
+            request_context.messages = await clamp.compact(request_context.messages, ctx)
+        return request_context
+
+    async def after_model_request(
+        self, ctx: RunContext[DepsT], *, request_context: ModelRequestContext, response: ModelResponse
+    ) -> ModelResponse:
+        """Clamp the history too once that worked, so a later turn isn't rejected and a failed retry loses nothing."""
+        if (limit := self._lowered(ctx).max_part_chars) is not None:
+            ctx.messages[:] = await ClampOversizedMessages[DepsT](max_part_chars=limit).compact(ctx.messages, ctx)
+        return response
+
+    async def on_model_request_error(
+        self, ctx: RunContext[DepsT], *, request_context: ModelRequestContext, error: Exception
+    ) -> ModelResponse:
+        """Lower the limit until it clamps something in the request, and send it again, or raise `error`."""
+        lowered = self._lowered(ctx)
+        if _string_too_long(error):
+            for limit in (262_144, 65_536, 16_384):
+                clamp = ClampOversizedMessages[DepsT](max_part_chars=limit)
+                if await clamp.compact(request_context.messages, ctx) != request_context.messages:
+                    lowered.max_part_chars = limit
+                    raise RetryModelRequest() from error
+        # A fallback model starts from the whole history.
+        lowered.max_part_chars = None
+        raise error
 
 
 def _prompt_content(text: str | None, images: Sequence[BinaryContent]) -> str | Sequence[UserContent]:
@@ -1963,7 +2020,9 @@ class Session(Generic[DepsT, OutputT]):
         """Shows the restored history after a recorded `resume`; the shell's `Sessions` sets it."""
         self.on_cancel_stage: Callable[[CancelStage], None] | None = None
         """Told what shielded cleanup step a cancelled turn is waiting on."""
-        self._published = (self.conversation_id, self.title)
+        self._published = self._identity_shown()
+        self.saving = Lock()
+        """Held while a save writes this conversation, and by a rename, so neither misses the other's title."""
         self.step_store: StepStore | None = step_store(conversations) if conversations else None
         if isinstance(self.step_store, SessionStepStore):
             self.step_store.search_index = search_index
@@ -2252,12 +2311,20 @@ class Session(Generic[DepsT, OutputT]):
 
     @property
     def title(self) -> str | None:
-        """The saved title; `None` until the first prompt is saved."""
+        """The saved title; `None` until the first prompt or `/rename` saves one."""
         return self.summary.title if self.summary.revision else None
+
+    @property
+    def user_titled(self) -> bool:
+        """Whether the user typed the title, which naming never replaces."""
+        return self.summary.title_source == 'user'
+
+    def _identity_shown(self) -> tuple[str, str | None, bool]:
+        return self.conversation_id, self.title, self.user_titled
 
     async def _publish(self) -> None:
         """Tell `on_change` about a new conversation ID or title, once per change."""
-        identity = (self.conversation_id, self.title)
+        identity = self._identity_shown()
         if identity == self._published:
             return
         self._published = identity
@@ -2415,11 +2482,18 @@ class Session(Generic[DepsT, OutputT]):
             return
         raise ValueError(f'A saved session already uses the ID {conversation_id}.')
 
-    async def renamed(self, *, conversation_id: str, title: str) -> None:
-        """Adopt a title already saved for `conversation_id`, if that is this conversation."""
+    async def renamed(self, *, conversation_id: str, title: str, manual: bool = False) -> None:
+        """Adopt a title already saved for `conversation_id`, `manual` if the user typed it, if that is this conversation."""
         if conversation_id == self.summary.id:
-            self.summary = replace(self.summary, title=title)
+            source = 'user' if manual else self.summary.title_source
+            self.summary = replace(self.summary, title=title, title_source=source)
             await self._publish()
+
+    async def save_titled(self, title: str) -> None:
+        """Save this conversation before its first prompt, under a title the user typed; the caller holds `saving`."""
+        assert self.conversations is not None
+        summary = await self._with_checkout(replace(self.summary, title=title, title_source='user', model=self.model))
+        self.summary = await self._committed(self.conversations.save(summary=summary, messages=self._messages))
 
     def replace_messages(self, messages: Sequence[ModelMessage]) -> None:
         """Swap the retained history, as `/compact` does after summarising it."""
@@ -2441,10 +2515,13 @@ class Session(Generic[DepsT, OutputT]):
 
     async def _persist_messages(self, messages: Sequence[ModelMessage]) -> None:
         if self.conversations is not None:
-            summary = await self._with_checkout(replace(self.summary, outcome='ready', run_id=None, model=self.model))
-            # Cancelled once the store committed, the session keeps that revision, so its next save, of the history
-            # from before this replacement, isn't refused as changed in another process.
-            self.summary = await self._committed(self.conversations.save(summary=summary, messages=messages))
+            async with self.saving:
+                summary = await self._with_checkout(
+                    replace(self.summary, outcome='ready', run_id=None, model=self.model)
+                )
+                # Cancelled once the store committed, the session keeps that revision, so its next save, of the history
+                # from before this replacement, isn't refused as changed in another process.
+                self.summary = await self._committed(self.conversations.save(summary=summary, messages=messages))
             self._unsaved_turn = False
         self._messages = list(messages)
         if self.write_diffs is not None:
@@ -2498,7 +2575,7 @@ class Session(Generic[DepsT, OutputT]):
                 run_capabilities.extend(capabilities)
                 # As in `_bind_prompt`: beside a sole group, an append makes core flatten it (#16708).
                 if not _would_flatten_group(run_capabilities):
-                    run_capabilities.append(ClampOversizedParts[DepsT]())
+                    run_capabilities += [ClampOversizedParts[DepsT](), RetryOversizedParts[DepsT]()]
                 result = await self.agent.compact_history(
                     self._messages,
                     focus=focus,
@@ -2761,12 +2838,13 @@ class Session(Generic[DepsT, OutputT]):
             await to_thread.run_sync(self.write_diffs.sync_store)
         if self.conversations is None:
             return
-        self.summary = await self._committed(
-            self.conversations.save(
-                summary=replace(self.summary, outcome=outcome, model=self.model, owner_pid=None),
-                messages=self._messages,
+        async with self.saving:
+            self.summary = await self._committed(
+                self.conversations.save(
+                    summary=replace(self.summary, outcome=outcome, model=self.model, owner_pid=None),
+                    messages=self._messages,
+                )
             )
-        )
         self._unsaved_turn = False
 
     async def _committed(self, write: Awaitable[ConversationSummary]) -> ConversationSummary:
@@ -3397,7 +3475,11 @@ class Session(Generic[DepsT, OutputT]):
         peers = Peers[DepsT](
             self.peer_input, address='session', tools=(), max_received_per_request=None, id='pax_peer_input'
         )
-        capabilities[before_workspace:before_workspace] = [peers, ClampOversizedParts[DepsT]()]
+        capabilities[before_workspace:before_workspace] = [
+            peers,
+            ClampOversizedParts[DepsT](),
+            RetryOversizedParts[DepsT](),
+        ]
         if self.shell_jobs is not None:
             capabilities.append(self.shell_jobs.reports())
         if (calls := self.running_calls()) is not None:
@@ -3426,13 +3508,14 @@ class Session(Generic[DepsT, OutputT]):
     ) -> None:
         if self.conversations is None:
             return
-        candidate = replace(self.summary, run_id=run_id, owner_pid=os.getpid(), model=self.model)
-        if self.summary.revision == 0:
-            candidate = replace(candidate, title=_first_title(text))
         accepted: list[ModelMessage] = [*previous, *submitted]
-        self.summary = await self._save_running_head(
-            await self._with_checkout(replace(candidate, outcome='running')), accepted
-        )
+        async with self.saving:
+            candidate = replace(self.summary, run_id=run_id, owner_pid=os.getpid(), model=self.model)
+            if self.summary.revision == 0:
+                candidate = replace(candidate, title=_first_title(text))
+            self.summary = await self._save_running_head(
+                await self._with_checkout(replace(candidate, outcome='running')), accepted
+            )
         # `accepted` holds every earlier turn, one left unsaved by a locked database included.
         self._unsaved_turn = False
         self._messages = accepted

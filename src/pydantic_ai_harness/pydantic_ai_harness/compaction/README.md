@@ -544,9 +544,11 @@ It clamps two kinds of part in each `ModelResponse`:
   `clamp_tool_call_args=False` to clamp response text only. A typed call (`run_code`,
   `search_tools`, `load_capability`, ...) keeps its args' shape, since its args are validated when
   persisted history is restored (for example a `StepPersistence` resume), which the `_clamped`
-  object would fail: each long string in them is clamped. Args that aren't a JSON object, such as
-  a call cut off mid-stream, are cut as one raw string, and valid args that would still be
-  oversized are left as they are.
+  object would fail: each long string in them is clamped, or, if that isn't enough, each argument
+  as a whole (a list becomes a list of one clamped string). When neither fits the args' shape, such
+  as a huge map of numbers, the call becomes a plain `ToolCallPart` with `_clamped` args, still
+  paired with its return. Args that aren't a JSON object, such as a call cut off mid-stream, are
+  cut as one raw string.
 
 Request-side parts (user prompts, tool *returns*, system prompts) are out of scope: user input
 should not be rewritten, and oversized tool returns are for

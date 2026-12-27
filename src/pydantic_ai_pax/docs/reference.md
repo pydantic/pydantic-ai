@@ -53,6 +53,7 @@ everything it does, in detail. For an overview with screenshots, start with the
 | `/cost` | Total retained-history and auxiliary cost and tokens |
 | `/copy [N]` | Copy the last response's Markdown to the clipboard, or the `N`th-latest |
 | `/resume [ID\|claude\|codex]` | Browse or restore a saved session, or import one from Claude Code or Codex |
+| `/rename [TITLE]` | Rename this session, also while a turn runs; no title shows the current one (alias `/name`) |
 | `/clear` | Start a new session on a clear screen (alias `/new`) |
 | `/fork [[@MODEL] PROMPT]` | No arguments opens a picker to fork this session from a chosen turn into a new saved session; with a prompt, runs a copy in the background; `/fork cancel N` stops one |
 | `/forks` | Show this session's background forks |
@@ -60,7 +61,7 @@ everything it does, in detail. For an overview with screenshots, start with the
 | `/diffs [all\|uncommitted\|since-review]` | Browse Git diffs with persistent review checkpoints (`Ctrl+A`) and line-anchored notes (`Ctrl+N`) that go into the prompt draft |
 | `/timers [cancel <id\|all>]` | List or cancel scheduled wake-up timers for the current conversation (cancelled automatically on `/clear`, `/new`, `/resume`, or conversation delete) |
 | `/commit [MESSAGE]` | Commit every change in the session's directory; the model drafts the message when none is given |
-| `/workspace [local smol\|local boxlite\|e2b\|boxd\|daytona\|opensandbox\|modal\|render\|sprites\|kubernetes\|bubblewrap [on\|off]\|delete]` | Start a new conversation in a sandbox: `local smol` (SmolVM) and `local boxlite` (BoxLite) run a VM on this machine, the others are cloud sandboxes; `/workspace local` asks which engine, and no argument says where this one runs. See [Sandboxes](#sandboxes-workspace). `bubblewrap` instead wraps every conversation's commands in bubblewrap on Linux, in place; see [Bubblewrap](#bubblewrap-workspace-bubblewrap) |
+| `/workspace [local smol\|local boxlite\|e2b\|boxd\|daytona\|opensandbox\|modal\|render\|sprites\|kubernetes\|agent37\|bubblewrap [on\|off]\|delete]` | Start a new conversation in a sandbox: `local smol` (SmolVM) and `local boxlite` (BoxLite) run a VM on this machine, the others are cloud sandboxes; `/workspace local` asks which engine, and no argument says where this one runs. See [Sandboxes](#sandboxes-workspace). `bubblewrap` instead wraps every conversation's commands in bubblewrap on Linux, in place; see [Bubblewrap](#bubblewrap-workspace-bubblewrap) |
 | `/sandbox ...` | Deprecated alias of `/workspace` |
 | `/cd [DIR]` | Under `pax --web`, start a new session in DIR, an absolute path; bare, show where this one works |
 | `/computer-use [on\|off]` | Let the model see and control the sandbox's desktop. See [Computer use](#computer-use-computer-use) |
@@ -992,7 +993,7 @@ repository symlinks can select any readable file beneath it. See
 [Repo Context](../../../docs/harness/repo-context.md#shared-instruction-symlinks)
 for symlink loading, scope, and backend requirements.
 
-Interactive commands: `/login`, `/set` (alias `/settings`), `/system-prompt`, `/theme`, `/model`, `/model add`, `/model decision`, `/model settings`, `/model chains`, `/help`, `/clear` (alias `/new`), `/resume`, `/diffs`, `/tasks`, `/exit`, `/config`,
+Interactive commands: `/login`, `/set` (alias `/settings`), `/system-prompt`, `/theme`, `/model`, `/model add`, `/model decision`, `/model settings`, `/model chains`, `/help`, `/clear` (alias `/new`), `/rename` (alias `/name`), `/resume`, `/diffs`, `/tasks`, `/exit`, `/config`,
 `/plugins`, `/reload`, `/update`, `/usage`, `/cost`, `/copy`, `/fork`, `/forks`, `/compact` and `/auto-compact` from the built-in `compaction` plugin, and `/refine` and `/reflect` from the built-in `refinement` plugin.
 Tab completion suggests commands, settings, boolean values, plugin identifiers,
 and paths after `@`. Suggestions match any substring, case-sensitively. While
@@ -4188,9 +4189,12 @@ Once a tool call's arguments or a reply pass 1,048,576 characters, each long str
 them (a `run_code` call's `code`, say) is cut to its first and last 2,000 characters,
 joined by a `[clamped: removed N of M characters]` marker, in the saved session and in
 each request. A call to a tool Pax doesn't type, such as one from a custom tool or MCP
-server, has its whole arguments cut that way instead, under a `_clamped` key. OpenAI
-rejects any longer string, so one left in the history would fail every later turn of the
-session.
+server, has its whole arguments cut that way instead, under a `_clamped` key. A typed call
+that is still too long has each argument cut as a whole, or else becomes such a call.
+OpenAI rejects any longer string, so one left in the history would fail every later turn of
+the session. If OpenAI, or an OpenAI-compatible provider that reports the same error code,
+rejects a call's arguments or a reply as too long anyway, Pax lowers the limit, to 16,384
+characters at the least, and sends the request again.
 
 ```bash
 pax --resume                 # browse saved sessions
@@ -4235,8 +4239,8 @@ only from the session's folder, so Pax names that folder when it is not the one 
 When the folder was removed, for example with its worktree, Pax says so and prints `pax --resume`,
 whose browser can continue the session where you are. The line above the command quotes the folder
 and session ID it names as it would an argument, since pasting both lines runs that line too, and
-nothing prints when one of them cannot be quoted. Nothing prints for a session no prompt was saved
-in, or when `/update` restarts Pax. `-p`, `--web`, and `acp` print no command, and a process that is
+nothing prints when one of them cannot be quoted. Nothing prints for a session no prompt or `/rename`
+was saved in, or when `/update` restarts Pax. `-p`, `--web`, and `acp` print no command, and a process that is
 killed, such as by closing the terminal, cannot print one.
 
 From Python, `chat(on_resumable_exit=...)` receives that session's ID and folder.
@@ -4280,7 +4284,8 @@ The browser follows Code Puppy's project/session design:
   with newer messages first. Left returns to projects.
 - `/` searches across projects, including saved user/assistant text. `s` cycles
   recent, message-count, and token-count sorting. `m` loads another 200 summaries.
-- `r` sets a manual title, which the namer will not overwrite. `d` asks for
+- `r` sets a manual title, which the namer will not overwrite, as `/rename TITLE` does
+  for the current session, saving it if no prompt has yet. `d` asks for
   confirmation before deletion. The active session cannot be deleted.
 - Esc goes back, and from a transcript keeps the search; Ctrl+C closes. The footer drops the
   hints that do not fit but keeps the one that closes. Narrow screens show one focused pane at a time.
@@ -4786,7 +4791,7 @@ The note and search inputs edit like the prompt (see [Word deletion](#word-delet
 <span id="cloud-sandboxes-sandbox"></span>
 
 Run `/workspace PROVIDER` (`local smol`, `local boxlite`, `e2b`, `boxd`, `daytona`, `opensandbox`, `modal`, `render`,
-`sprites`, or `kubernetes`) in a new conversation, before its first prompt. `local smol` and `local boxlite` run a
+`sprites`, `kubernetes`, or `agent37`) in a new conversation, before its first prompt. `local smol` and `local boxlite` run a
 microVM on this machine, with SmolVM or BoxLite; `/workspace local` alone asks which, and says what each still needs.
 The others are cloud sandboxes. Pax copies this checkout (the branch, its unpushed commits, and
 uncommitted files) into a new sandbox, saying which step it is on, and every command and file edit of the
@@ -4829,11 +4834,12 @@ fail once it stops working. Without a `gh` login, the sandbox has no GitHub acce
 | `render` | `pydantic-ai-pax[render]` | `RENDER_API_KEY` and `RENDER_WORKSPACE_ID` | in the sandbox | anything run in the sandbox |
 | `sprites` | `pydantic-ai-pax[sprites]` | `SPRITE_TOKEN` | in the Sprite | anything run in the Sprite |
 | `kubernetes` | `pydantic-ai-pax[kubernetes]` | `PAX_KUBERNETES_WARM_POOL`, and `PAX_KUBERNETES_NAMESPACE` if it is not `default` (falls back to `CLAI_KUBERNETES_*`); `kubectl`'s current context | in the sandbox pod | anything run in the pod, and anyone who can exec into it |
+| `agent37` | `pydantic-ai-pax[agent37]` | `AGENT37_API_KEY` | in the instance | anything run in the instance |
 
 A key the agent asks for with `request_env` reaches every command it starts in the sandbox afterwards,
 on every provider, for as long as this conversation stays open in Pax. After a restart, a `/reload`, or a
 conversation reopened in another session, it asks again and you pick the same saved `/keys` entry.
-It goes to the provider with each command: inside the command for `boxd`, `daytona` and `render`, in its URL for `sprites`.
+It goes to the provider with each command: inside the command for `boxd`, `daytona`, `render` and `agent37`, in its URL for `sprites`.
 
 Install a provider with `uv tool install 'pydantic-ai-pax[PROVIDER]'`, and add its keys in `/keys`.
 `/workspace PROVIDER` says what is missing.
@@ -4862,12 +4868,14 @@ or CLI or by Daytona's auto-delete, run `/workspace delete` in its conversation 
 behind. A sandbox made by an older Pax can't be matched to its secret that way: delete that secret on
 Daytona's Secrets page.
 
-**In the sandbox** (`local smol`, `local boxlite`, `modal`, `render`, `sprites`, `kubernetes`): these have no proxy that can add it, so
+**In the sandbox** (`local smol`, `local boxlite`, `modal`, `render`, `sprites`, `kubernetes`, `agent37`): these have no proxy that can add it, so
 Pax saves the token in the sandbox's home folder for `git` and `gh`. Anything run there, the agent
 included, can read it, and it goes when the sandbox does. A `kubernetes` sandbox is a pod Pax claims from
 your [agent-sandbox](https://agent-sandbox.sigs.k8s.io) warm pool, on the cluster `kubectl`'s current
 context names, and reaches through `kubectl port-forward`. Its pod runs commands but takes no file
-uploads, so the token travels base64-encoded inside a command to the pod.
+uploads, so the token travels base64-encoded inside a command to the pod. An `agent37` instance's backend likewise
+has no file API, so its token travels base64-encoded inside the exec request's body to Agent37's API, never in a
+URL; anyone who can read those requests can read it too.
 On Windows, `/workspace` does not start or reopen a `kubernetes` sandbox while the folder Pax runs in holds a
 `kubectl.exe`: move it out, or start Pax from another folder.
 
@@ -4893,7 +4901,8 @@ does, and starts again when the conversation is reopened. Where Pax drives the `
 stops its VM, so a command another Pax session is running there fails; run it again. An `e2b` sandbox that times out is paused, and Daytona stops an idle
 one; both keep their files, so delete them when you are done. A `modal` or `render` sandbox ends after
 24 hours, with its files and any unpushed work, and a Modal sandbox cannot be paused. A Sprite has no
-time limit and sleeps while idle. An `opensandbox` sandbox or a `kubernetes` claim has no time limit.
+time limit and sleeps while idle. An `opensandbox` sandbox, a `kubernetes` claim or an Agent37 instance has no
+time limit; delete the instance when you are done.
 
 With `boxd`, the real token goes only into request headers to GitHub, which `gh` and `git`
 use, not into a URL or body, so a command can't save it in a GitHub file or issue and read it back
@@ -4967,7 +4976,7 @@ build that predates it ignores it.
   anything. Under another mode the tool stays declared, so the prompt cache holds, but its calls are refused; the
   model is told the desktop needs `/permissions full`, and `/computer-use` says so too.
 - `local smol` needs `smolmachines` for a desktop (`pydantic-ai-pax[local]`, on macOS Apple silicon
-  or Linux), so not on Windows. `opensandbox` has no desktop.
+  or Linux), so not on Windows. `opensandbox` and `agent37` have no desktop.
 
 The setting is saved in the conversation, so `/resume`, `/fork` and compaction keep it.
 
@@ -5406,7 +5415,9 @@ session's state to the terminal through three OSC channels:
   when the last running turn finishes (or `idle` when cancelled), and `clear` on exit.
 - **OSC 0 tab title** (`title`, `auto` by default): sets the tab title to the
   active plan step while a turn runs, else the conversation title, saving the
-  shell's title first and restoring it on `/new` or exit. In `auto` mode it is
+  shell's title first and restoring it on `/new` or exit. A title you typed, with
+  `/rename` or `r` in `/resume`, stays on the tab instead of plan steps, and
+  `/rename` says so when Pax isn't setting the tab title. In `auto` mode it is
   sent only to terminals known to honour the `CSI 22;0t`/`23;0t` title stack
   (Ghostty, WezTerm, iTerm2, Kitty, VS Code/xterm.js, Windows Terminal,
   VTE 0.56+, xterm). Sent unwrapped inside tmux (`title='on'`), where tmux

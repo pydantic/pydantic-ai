@@ -333,9 +333,10 @@ jobs:
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-24.04' }}
     # Pyright's step has its own limit, but any other step that stalls would otherwise hold the job
     # until GitHub's 6-hour limit, and a merge group until the `main` ruleset's status-check timeout.
-    # From 2026-11-28 to 30 the job passed in at most 15.4 minutes on pull requests, 16.7 in merge
-    # groups and 18.8 on `main` pushes; 30 is about 1.6x that maximum. Those runs included the steps that
-    # `workflow-checks` now runs.
+    # In the newest 100 green runs of each event on 2026-12-24, the job took at most 10.8 minutes on pull
+    # requests, 25.7 in merge groups and 23.4 on `main` pushes, whose sample starts on 2026-12-23. An
+    # estimate for a merge group whose pyright-rs stalls: 25.7, plus its 5-minute limit, less the 3.4
+    # minutes or more of steps that moved to `workflow-checks` (#20213), is about 27.
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -385,20 +386,21 @@ jobs:
       # succeeded, so a failing pre-commit hook or policy check does not hide type errors.
       # `pyright-trend.yml` watches how long Pyright takes on `main`.
       #
-      # A pull request checks with pyright-rs first: a Rust port of pyright's command-line check
-      # that prints pyright's output and exit code for the same command line and configuration, in
-      # about a fifth of the time (https://github.com/dsfaccini/pyright-rs). The release is pinned
-      # by tag and checksum, and used only when it ports the pyright version `uv.lock` installs, so a
-      # pyright bump is never checked by an older port. When the install or the pyright-rs check
-      # fails, pyright checks, and its result counts, so a pull request never fails on a pyright-rs
-      # mistake. A merge group checks with pyright alone, so a wrong pyright-rs pass never reaches
-      # `main`; a push to `main` checks with pyright too.
+      # A pull request or merge group checks with pyright-rs first: a Rust port of pyright's
+      # command-line check that prints pyright's output and exit code for the same command line and
+      # configuration, in about a fifth of the time (https://github.com/dsfaccini/pyright-rs). The
+      # release is pinned by tag and checksum, and used only when it ports the pyright version
+      # `uv.lock` installs, so a pyright bump is never checked by an older port. When the install or
+      # the pyright-rs check fails, pyright checks, and its result counts, so neither ever fails on a
+      # pyright-rs mistake. A push to `main` or of a tag checks with pyright alone, even when
+      # `classify` reuses the merge group's test results, so an error that pyright-rs missed fails
+      # there.
       - name: Install pyright-rs
         id: pyright-rs
-        if: ${{ !cancelled() && github.event_name == 'pull_request' && steps.install.outcome == 'success' && needs.classify.outputs.pyright_changed == 'true' }}
+        if: ${{ !cancelled() && (github.event_name == 'pull_request' || github.event_name == 'merge_group') && steps.install.outcome == 'success' && needs.classify.outputs.pyright_changed == 'true' }}
         continue-on-error: true
         # A step that times out fails, so a stalled download hands the check to pyright like any other
-        # failure here. From 2026-11-28 to 30 this step took at most 2 s on pull requests.
+        # failure here. On 2026-12-24 this step took at most 2 s on pull requests.
         timeout-minutes: 2
         env:
           PYRIGHT_RS_RELEASE: v1.1.414-1
@@ -425,8 +427,8 @@ jobs:
         id: pyright-rs-check
         if: ${{ !cancelled() && steps.pyright-rs.outputs.path != '' }}
         continue-on-error: true
-        # As above: a stall hands the check to pyright instead of failing the pull request at the job's
-        # limit. From 2026-11-28 to 30 this step took at most 58 s on pull requests.
+        # As above: a stall hands the check to pyright instead of failing the job at its
+        # limit. On 2026-12-24 this step took at most 87 s on pull requests.
         timeout-minutes: 5
         env:
           PYRIGHT: ${{ steps.pyright-rs.outputs.path }}
@@ -436,14 +438,14 @@ jobs:
       - name: Type-check with Pyright
         if: ${{ !cancelled() && steps.install.outcome == 'success' && needs.classify.outputs.pyright_changed == 'true' && steps.pyright-rs-check.outcome != 'success' }}
         # Fail a pyright run that stalls. A stalled pyright held this step for over 44 minutes
-        # (#15192), with nothing to stop it before GitHub's 6-hour job limit. A merge group or `main`
-        # push makes two runs here, then one for `.github/scripts`; together they took 294 to 373 s
-        # on #15641, and 20 minutes is about 3x the slowest.
+        # (#15192), with nothing to stop it before GitHub's 6-hour job limit. A merge group or
+        # push makes two runs here, then one for `.github/scripts`; together they took at most 994 s
+        # on 2026-12-23 and 24, and 20 minutes is 1.2x that.
         timeout-minutes: 20
         env:
           # A pyright process empties its type cache once its heap passes about 86% of Node's limit,
           # even in the middle of a file, and can then report a used `import a.b` as unused or a
-          # type as unknown (#15632). So merge groups and `main` pushes check the root project as two
+          # type as unknown (#15632). So merge groups and pushes check the root project as two
           # single-process runs, one after the other, each over half of pyright's file list, with a
           # 12 GB heap (`PYRIGHT_PARTS`). Two samples of each layout and three of the halves, on
           # different runners (#15641); wall is the sum of pyright's own times, `.github/scripts` included:
@@ -453,9 +455,10 @@ jobs:
           #   one process, 12 GB heap             46 and 51      10.7 to 11.2 GB at flush  13.0 GB          319 and 328 s
           #   two halves in turn, 12 GB heap      0              8.4 and 6.2 GB at most    9.7 GB           294 to 373 s
           #
-          # Three workers in parallel fill the runner's 16 GB. A pull request gets here only when
-          # pyright-rs did not pass, and keeps them with a 6 GB heap, and with that the risk of
-          # running out of memory and of flushing.
+          # Three workers in parallel fill the runner's 16 GB. A pull request or merge group gets here only
+          # when pyright-rs did not pass. The pull request keeps the three workers with a 6 GB heap, and with
+          # that the risk of running out of memory and of flushing. The merge group does not take that risk,
+          # because a wrong failure removes a pull request from the queue.
           PYRIGHT_THREADS: ${{ github.event_name == 'pull_request' && '3' || '' }}
           PYRIGHT_PARTS: ${{ github.event_name != 'pull_request' && '2' || '' }}
           NODE_OPTIONS: ${{ github.event_name == 'pull_request' && '--max-old-space-size=6144' || '--max-old-space-size=12288' }}
@@ -1157,12 +1160,13 @@ jobs:
           mkdir -p test-durations
           baselines=()
           for python in 3.11 3.12 3.13 3.14 3.15; do
-            all_extras_shards=8
-            # 3.11 runs 16 shards and 3.14 runs 10; the other versions run 8. `fetch` skips a run that has
+            all_extras_shards=6
+            # 3.11 runs 14 shards, 3.14 runs 8, 3.12 runs 7, and 3.13 and 3.15 run 6. `fetch` skips a run that has
             # not uploaded all of them (falling back to the newest completed successful contiguous run
             # with the largest total duration-artifact bytes during transitions).
-            if [[ "$python" == 3.11 ]]; then all_extras_shards=16; fi
-            if [[ "$python" == 3.14 ]]; then all_extras_shards=10; fi
+            if [[ "$python" == 3.11 ]]; then all_extras_shards=14; fi
+            if [[ "$python" == 3.12 ]]; then all_extras_shards=7; fi
+            if [[ "$python" == 3.14 ]]; then all_extras_shards=8; fi
             baselines+=(--prefix "test-durations-$python-all-extras-"
               --shards "$all_extras_shards" --output "test-durations/$python-all-extras.json")
             # No 3.15 lowest-versions shards exist to fetch: like `test-durable-exec`'s `lowest` leg, they
@@ -1198,9 +1202,12 @@ jobs:
   # `all-extras` is the slowest install shape by a wide margin -- it alone pulls in every
   # optional dependency -- so it gets its own job, split into shards, instead of sharing the
   # `test` job's timeout budget with the three much lighter install shapes.
-  # Shard counts are sized so every shard stays under ~5 minutes: 3.11's legacy coverage tracer
-  # gets 16 shards, 3.14's sys.monitoring coverage gets 10 shards (also keeping peak memory well
-  # below the 16 GB runner limit, #19821), and the coverage-free versions get 8 shards.
+  # Each shard spends about 2 minutes on setup and collection before its tests run, so more shards cost
+  # more runner time. The counts aim to keep every shard under 7 minutes, so that the `coverage`
+  # job, which takes longer than that to get its other results, never waits for one: 3.11's legacy
+  # coverage tracer gets 14 shards, 3.14's sys.monitoring coverage gets 8 (also to keep peak memory
+  # below the 16 GB runner limit, #19821), 3.12, whose shards take longer than the other coverage-free
+  # versions', gets 7, and 3.13 and 3.15 get 6.
   # A `pydantic-ai-harness`-only change runs just `tests/harness` and `tests/pax` here, using
   # 6 shards on 3.11 and 4 on every other version. Shard 1 also runs the tests in the
   # root of `tests/` that read the Harness source or its bundled skills, which such a change can
@@ -1209,9 +1216,10 @@ jobs:
   test-all-extras:
     name: >-
       test on ${{ matrix.python-version }} (all-extras, shard ${{ matrix.shard }}/${{
-        matrix.python-version == '3.11' && (needs.classify.outputs.harness_only == 'true' && 6 || 16)
-        || matrix.python-version == '3.14' && (needs.classify.outputs.harness_only == 'true' && 4 || 10)
-        || (needs.classify.outputs.harness_only == 'true' && 4 || 8)
+        matrix.python-version == '3.11' && (needs.classify.outputs.harness_only == 'true' && 6 || 14)
+        || matrix.python-version == '3.14' && (needs.classify.outputs.harness_only == 'true' && 4 || 8)
+        || matrix.python-version == '3.12' && (needs.classify.outputs.harness_only == 'true' && 4 || 7)
+        || (needs.classify.outputs.harness_only == 'true' && 4 || 6)
       }})
     needs: [classify, test-durations-baseline]
     if: >-
@@ -1225,7 +1233,7 @@ jobs:
       fail-fast: ${{ github.event_name == 'merge_group' }}
       matrix:
         python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
-        shard: ${{ fromJSON(needs.classify.outputs.harness_only == 'true' && '[1, 2, 3, 4]' || '[1, 2, 3, 4, 5, 6, 7, 8]') }}
+        shard: ${{ fromJSON(needs.classify.outputs.harness_only == 'true' && '[1, 2, 3, 4]' || '[1, 2, 3, 4, 5, 6, 7]') }}
         # 3.11 and 3.14 collect coverage and 3.13 enforces the per-test budget, so a pull request skips
         # 3.12, and 3.15 unless it changes only `pydantic-ai-harness`: the `test` job runs the newest
         # Python on a pull request, but not for that route, where this leg is the only 3.15
@@ -1234,13 +1242,18 @@ jobs:
         pull_request: ["${{ github.event_name == 'pull_request' && 'true' || 'false' }}"]
         harness_only: ["${{ needs.classify.outputs.harness_only }}"]
         include: >-
-          ${{ fromJSON(needs.classify.outputs.harness_only == 'true' && '[{"python-version": "3.11", "shard": 5}, {"python-version": "3.11", "shard": 6}]' || '[{"python-version": "3.11", "shard": 9}, {"python-version": "3.11", "shard": 10}, {"python-version": "3.11", "shard": 11}, {"python-version": "3.11", "shard": 12}, {"python-version": "3.11", "shard": 13}, {"python-version": "3.11", "shard": 14}, {"python-version": "3.11", "shard": 15}, {"python-version": "3.11", "shard": 16}, {"python-version": "3.14", "shard": 9}, {"python-version": "3.14", "shard": 10}]') }}
+          ${{ fromJSON(needs.classify.outputs.harness_only == 'true' && '[{"python-version": "3.11", "shard": 5}, {"python-version": "3.11", "shard": 6}]' || '[{"python-version": "3.11", "shard": 8}, {"python-version": "3.11", "shard": 9}, {"python-version": "3.11", "shard": 10}, {"python-version": "3.11", "shard": 11}, {"python-version": "3.11", "shard": 12}, {"python-version": "3.11", "shard": 13}, {"python-version": "3.11", "shard": 14}, {"python-version": "3.14", "shard": 8}]') }}
         exclude:
           - pull_request: "true"
             python-version: "3.12"
           - pull_request: "true"
             harness_only: "false"
             python-version: "3.15"
+          # 3.13 and 3.15 run 6 shards on the full route; `harness_only` has no shard 7.
+          - python-version: "3.13"
+            shard: 7
+          - python-version: "3.15"
+            shard: 7
     env:
       CI: true
       # Collect 3.14 for fast coverage and 3.11 for branches and extras unavailable on 3.14.
@@ -1250,9 +1263,10 @@ jobs:
       # Computed from `classify`'s output, so passed to the shell through the environment.
       SHARD: ${{ matrix.shard }}
       SPLITS: >-
-        ${{ matrix.python-version == '3.11' && (needs.classify.outputs.harness_only == 'true' && 6 || 16)
-        || matrix.python-version == '3.14' && (needs.classify.outputs.harness_only == 'true' && 4 || 10)
-        || (needs.classify.outputs.harness_only == 'true' && 4 || 8) }}
+        ${{ matrix.python-version == '3.11' && (needs.classify.outputs.harness_only == 'true' && 6 || 14)
+        || matrix.python-version == '3.14' && (needs.classify.outputs.harness_only == 'true' && 4 || 8)
+        || matrix.python-version == '3.12' && (needs.classify.outputs.harness_only == 'true' && 4 || 7)
+        || (needs.classify.outputs.harness_only == 'true' && 4 || 6) }}
       TEST_PATHS: >-
         ${{ needs.classify.outputs.harness_only == 'true' && (matrix.shard == 1 && 'tests/harness tests/pax
         tests/test_role_sites.py tests/test_no_direct_model_calls.py tests/test_capability_decides_from_the_record.py
@@ -1332,12 +1346,11 @@ jobs:
             exit 1
           fi
 
-      # This environment's uv cache is about 3 GB below Python 3.14, mostly torch's CUDA wheels, so the
-      # jobs that install it, or all but a few packages of it, share this job's cache at each Python:
-      # `quality`, `workflow-checks`, `docs-only`, `test-examples` and `test-harness-browser-use` restore
-      # it and never save it. The first save fixes a key's contents and an exact hit saves nothing, so only this
-      # job saves the key, and the cache holds this whole environment. The key includes the runner's
-      # OS, so those jobs run on this job's image: on another, every install downloads the CUDA wheels.
+      # The jobs that install this environment, or all but a few packages of it, share this job's cache at
+      # each Python: `quality`, `workflow-checks`, `docs-only`, `test-examples` and `test-harness-browser-use`
+      # restore it and never save it. The first save fixes a key's contents and an exact hit saves nothing, so
+      # only this job saves the key, and the cache holds this whole environment. The key includes the runner's
+      # OS, so those jobs run on this job's image: on another, every install downloads the whole environment.
       - uses: $/.github/actions/setup-uv
         with:
           python-version: ${{ matrix.python-version }}
@@ -1742,10 +1755,9 @@ jobs:
       # the module-level `try_import` skip-gating (logfire, mcp, openai, anthropic, ...)
       # behaves identically and coverage combination stays complete. The lowest leg was
       # synced above, so `--no-sync` there keeps its resolution.
-      # `sentence-transformers` is the exception: it brings torch and the CUDA wheels, about
-      # 2.6 GB of a 3.2 GB install, and no test here imports it. A slow download of them has
-      # run this job past `timeout-minutes` (#12625). Keep every `uv` call in this job on the
-      # same extras, so none of them syncs it back in.
+      # `sentence-transformers` is the exception: it brings torch, a 190 MB wheel, and no
+      # test here imports it. A slow download has run this job past `timeout-minutes` (#12625).
+      # Keep every `uv` call in this job on the same extras, so none of them syncs it back in.
       # A sharded leg runs its share of the `tests/durable_exec` modules, split as in `test-all-extras`.
       - name: run tests
         shell: bash
@@ -2087,23 +2099,14 @@ jobs:
       # requests run every leg.
       fail-fast: ${{ github.event_name == 'merge_group' }}
       matrix:
-        # No 3.15: the examples need duckdb and datasets, which are skipped there (see `examples/pyproject.toml`).
-        python-version: ["3.11", "3.12", "3.13", "3.14"]
-        # A pull request imports the examples on the oldest and newest versions only (see the
-        # `test` job's matrix).
-        pull_request: ["${{ github.event_name == 'pull_request' && 'true' || 'false' }}"]
-        exclude:
-          - pull_request: "true"
-            python-version: "3.12"
-          - pull_request: "true"
-            python-version: "3.13"
+        # The two versions that collect coverage. `examples-nightly.yml` imports the `examples/` package.
+        python-version: ["3.11", "3.14"]
     env:
       CI: true
       BLOCKBUSTER_ENABLED: false
       # `tests/test_examples.py` runs here in parallel with `test-all-extras` on both coverage versions
       # (3.11 and 3.14), type-checking the docs examples with pyright on 3.14.
       TYPECHECK_EXAMPLES: ${{ matrix.python-version == '3.14' }}
-      COLLECT_COVERAGE: ${{ matrix.python-version == '3.14' || matrix.python-version == '3.11' }}
       # Match `test-all-extras`: skip the prefix check's per-test overhead on 3.11's legacy tracer.
       FUNCTION_MODEL_PREFIX_CHECK: ${{ matrix.python-version != '3.11' }}
     steps:
@@ -2119,10 +2122,7 @@ jobs:
           cache-suffix: all-extras
           save-cache: false
 
-      - run: uv run --all-extras python tests/import_examples.py
-
       - name: run the docs examples
-        if: env.COLLECT_COVERAGE == 'true'
         shell: bash
         run: |
           mkdir -p .coverage
@@ -2133,13 +2133,11 @@ jobs:
           COVERAGE_FILE: ${{ github.workspace }}/.coverage/.coverage.${{ matrix.python-version }}-docs-examples
 
       - name: combine coverage files
-        if: env.COLLECT_COVERAGE == 'true'
         run: uv run --all-packages --all-extras coverage combine
         env:
           COVERAGE_FILE: ${{ github.workspace }}/.coverage/.coverage.${{ matrix.python-version }}-docs-examples
 
       - name: store coverage files
-        if: env.COLLECT_COVERAGE == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage-${{ matrix.python-version }}-docs-examples
@@ -2502,10 +2500,9 @@ jobs:
       # is the only BlockBuster-on lane that uploads coverage. `tests/test_history_append_only.py`
       # builds the core `MCP` case, whose FastMCP import lives in `tests/capability_cases.py`, where
       # the pattern doesn't look.
-      # `--no-extra sentence-transformers`: no MCP test module imports it, and its torch and CUDA
-      # wheels are about 2.6 GB of the 3.2 GB this step downloads on a uv cache miss. A slow download
-      # of them has run this job past `timeout-minutes` (#13931), as in `test-durable-exec`. The
-      # combine step drops it too, so it doesn't sync it back in.
+      # `--no-extra sentence-transformers`: no MCP test module imports it, and it brings torch,
+      # a 190 MB wheel. A slow download has run this job past `timeout-minutes` (#13931), as in
+      # `test-durable-exec`. The combine step drops it too, so it doesn't sync it back in.
       - name: run tests
         shell: bash
         run: |
