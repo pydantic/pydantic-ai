@@ -117,11 +117,12 @@ Claim each added issue as your setup requires.
 Assign yourself to each added issue that has no assignee.
 Write a failing regression test for each runtime item before its fix.
 Move the commits of an added PR onto this branch.
-Close that PR with a link to this PR once this PR opens, when the manager decides to close it.
+Close that PR with a link to this PR once this PR opens, when your manager, or the maintainer when you have none, decides to close it.
 Never hold a ready PR to wait for an item.
 Never add another author's open PR.
 
 Title the PR with one imperative sentence that names the shared topic or root cause.
+A PR in a cluster also keeps the `[<name>] ` prefix from [PR clusters](../pushing-commits-to-the-repo/SKILL.md#pr-clusters).
 Write one `Closes #<issue>` line per issue.
 Give each item one short paragraph in the opening explanation.
 
