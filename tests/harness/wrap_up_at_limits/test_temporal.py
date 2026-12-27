@@ -1,8 +1,9 @@
-"""`WrapUpAtLimits` under `TemporalDurability`: the time trigger reads the workflow clock and decides the same on replay."""
+"""`WrapUpAtLimits` under `TemporalDurability`: the triggers decide the same on replay."""
 
 from __future__ import annotations
 
 from datetime import timedelta
+from typing import Literal
 from uuid import uuid4
 
 import pytest
@@ -10,6 +11,7 @@ import pytest
 from pydantic_ai import Agent
 from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.usage import UsageLimits
 
 pytest.importorskip('temporalio')
 
@@ -37,14 +39,15 @@ pytestmark = [
 def _model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
     if info.model_settings and info.model_settings.get('tool_choice') == 'none':
         return ModelResponse(parts=[TextPart('what I found so far')])
-    return ModelResponse(parts=[ToolCallPart('look_up', {'topic': 'a'})])  # pragma: no cover
+    return ModelResponse(parts=[ToolCallPart('look_up', {'topic': 'a'})])
 
 
-def look_up(topic: str) -> str:  # pragma: no cover
+def look_up(topic: str) -> str:
     return f'notes on {topic}'
 
 
 # A 60s reserve on a 30s timeout makes the first request the last, whatever the steps take.
+# Without a timeout, a `tool_calls_limit` of 1 makes the second request the last.
 agent = Agent(
     FunctionModel(_model),
     name='wrap_up_temporal',
@@ -58,12 +61,16 @@ class WrapUpWorkflow(PydanticAIWorkflow):
     __pydantic_ai_agents__ = [agent]
 
     @workflow.run
-    async def run(self) -> bytes:
-        result = await agent.run('Research', timeout=30)
+    async def run(self, limit: Literal['timeout', 'tool_calls_limit']) -> bytes:
+        if limit == 'timeout':
+            result = await agent.run('Research', timeout=30)
+        else:
+            result = await agent.run('Research', usage_limits=UsageLimits(tool_calls_limit=1))
         return ModelMessagesTypeAdapter.dump_json(result.all_messages())
 
 
-async def test_timeout_wraps_up_in_workflow_code_and_survives_replay() -> None:
+@pytest.mark.parametrize('limit', ['timeout', 'tool_calls_limit'])
+async def test_wraps_up_in_workflow_code_and_survives_replay(limit: Literal['timeout', 'tool_calls_limit']) -> None:
     runner = SandboxedWorkflowRunner(
         restrictions=SandboxRestrictions.default.with_passthrough_modules(__name__, 'annotated_types', 'coverage')
     )
@@ -73,6 +80,7 @@ async def test_timeout_wraps_up_in_workflow_code_and_survives_replay() -> None:
         async with Worker(client, task_queue='wrap-up-at-limits', workflows=[WrapUpWorkflow], workflow_runner=runner):
             dumped = await client.execute_workflow(
                 WrapUpWorkflow.run,
+                limit,
                 id=workflow_id,
                 task_queue='wrap-up-at-limits',
                 execution_timeout=timedelta(seconds=60),
@@ -80,11 +88,11 @@ async def test_timeout_wraps_up_in_workflow_code_and_survives_replay() -> None:
         history = await client.get_workflow_handle(workflow_id).fetch_history()
 
     messages = ModelMessagesTypeAdapter.validate_json(dumped)
-    assert wrap_ups(messages) == [(DEFAULT_WRAP_UP_PROMPT, 'timeout')]
+    assert wrap_ups(messages) == [(DEFAULT_WRAP_UP_PROMPT, limit)]
     assert isinstance(messages[-1], ModelResponse)
     assert messages[-1].text == 'what I found so far'
-    # Replaying re-runs the hooks in workflow code against the workflow clock; a different decision would be
-    # a nondeterminism error.
+    # Replaying re-runs the hooks in workflow code against the workflow clock and the replayed usage; a different
+    # decision would be a nondeterminism error.
     replayer = Replayer(workflows=[WrapUpWorkflow], plugins=[PydanticAIPlugin()], workflow_runner=runner)
     replay = await replayer.replay_workflow(history, raise_on_replay_failure=False)
     assert replay.replay_failure is None
