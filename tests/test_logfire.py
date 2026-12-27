@@ -2074,16 +2074,18 @@ def test_include_tool_args_span_attributes(
     [
         (b'hello', snapshot('{"data":"hello"}')),
         (b'\x89PNG\xff', snapshot('{"data":"iVBOR_8="}')),
+        ('\udc80', snapshot('{"data":"\\udc80"}')),
+        ([b'\xff', '\udc80'], snapshot('{"data":["_w==","\\udc80"]}')),
     ],
-    ids=['utf8', 'non-utf8'],
+    ids=['utf8', 'non-utf8', 'lone-surrogate', 'both'],
 )
-def test_bytes_tool_args_span_attributes(
-    get_logfire_summary: Callable[[], LogfireSummary], data: bytes, recorded: str
+def test_unencodable_tool_args_span_attributes(
+    get_logfire_summary: Callable[[], LogfireSummary], data: object, recorded: str
 ) -> None:
-    """`bytes` arguments, as `CodeMode` passes between tools, are recorded as text, or as base64 if not UTF-8."""
+    """Arguments that aren't UTF-8 are recorded as base64 (`bytes`) or escaped (lone surrogates), not raised."""
 
     def model_function(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        # Explicit usage: estimating it would serialize the `bytes` arguments as if a model had sent them.
+        # Explicit usage: estimating it would serialize these arguments as if a model had sent them.
         usage = RequestUsage(input_tokens=1, output_tokens=1)
         if len(messages) == 1:
             return ModelResponse(parts=[ToolCallPart('decode_data', {'data': data})], usage=usage)
@@ -2092,8 +2094,8 @@ def test_bytes_tool_args_span_attributes(
     agent = Agent(FunctionModel(model_function), capabilities=[Instrumentation(settings=InstrumentationSettings())])
 
     @agent.tool_plain
-    def decode_data(data: bytes) -> int:
-        return len(data)
+    def decode_data(data: object) -> str:
+        return 'decoded'
 
     assert agent.run_sync('Decode the data.').output == 'done'
 
