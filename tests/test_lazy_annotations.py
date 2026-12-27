@@ -20,7 +20,11 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelRequest, StatePart, SystemPromptPart
 from pydantic_ai.models.test import TestModel
 
+from .conftest import try_import
 from .realtime.test_webrtc import SAMPLE_SDP_OFFER, _SignalingModel  # pyright: ignore[reportPrivateUsage]
+
+with try_import() as evals_available:
+    from pydantic_evals.evaluators import Evaluator, EvaluatorContext
 
 if TYPE_CHECKING:
     from decimal import Decimal
@@ -146,10 +150,8 @@ def test_capability_from_spec():
     assert values == ['1.5']
 
 
-@pytest.mark.skipif(find_spec('pydantic_evals') is None, reason='pydantic-evals not installed')
+@pytest.mark.skipif(not evals_available(), reason='pydantic-evals not installed')
 def test_evaluator_as_spec():
-    from pydantic_evals.evaluators import Evaluator, EvaluatorContext
-
     @dataclass
     class Limit(Evaluator):
         limit: Decimal = field(init=False)
