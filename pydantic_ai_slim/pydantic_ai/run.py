@@ -522,8 +522,13 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
             task = [self._node_to_task(node)]
             try:
                 task = await self._graph_run.next(task)
-            except StopAsyncIteration:
-                pass
+            except StopAsyncIteration as exc:
+                next_task = self._graph_run.next_task
+                if isinstance(next_task, EndMarker):
+                    return self._task_to_node(next_task)
+                raise exceptions.UserError(
+                    'Cannot advance `AgentRun.next()` because the underlying graph run has already terminated.'
+                ) from exc
             return self._task_to_node(task)
         finally:
             # See _node_error: cached tracebacks must not retain this run or bound callbacks.

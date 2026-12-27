@@ -3007,3 +3007,22 @@ def test_keyboard_interrupt_raised_in_iter_body_propagates_from_the_caller():
         asyncio.run(interrupted_run())
 
     assert events == ['wrap_run: CancelledError', 'wrap_run: cleanup done']
+
+
+async def test_agent_run_next_raises_after_caught_timeout():
+    """Calling `agent_run.next()` after an external timeout terminated the graph run raises UserError."""
+    agent = Agent('test')
+
+    @agent.tool_plain
+    async def slow() -> str:
+        await anyio.sleep(1)
+        return 'ok'
+
+    async with agent.iter('hi') as agent_run:
+        node = agent_run.next_node
+        with anyio.move_on_after(0.05):
+            while True:
+                node = await agent_run.next(node)
+
+        with pytest.raises(UserError, match='already terminated'):
+            await agent_run.next(node)
