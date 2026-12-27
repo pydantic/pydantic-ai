@@ -227,7 +227,10 @@ async def test_a_stored_history_resumes_in_a_new_process_with_a_rotated_api_key(
 
 
 async def test_resuming_reads_the_platform_off_the_event_loop(platform_probe_threads: list[int]) -> None:
-    """Resuming identifies the client's credential before any request, which may be the first to need the platform."""
+    """Resuming identifies the client's credential before any request, which may be the first to need the platform.
+
+    A unit test, as which thread reads the platform isn't visible in a recording.
+    """
     api = _BatchAPI()
     stored = (await _agent(api).run('Hello')).all_messages_json()
     # Submitting filled the SDK's cache, which a new process wouldn't have.
