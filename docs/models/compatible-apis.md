@@ -655,6 +655,27 @@ agent = Agent(model)
 
 Sarvam's model IDs have no `<vendor>/` prefix, so `sarvam-105b` gets the profile OpenAI-compatible APIs share, which ignores the [`thinking`](../capabilities/thinking.md) setting. `sarvam-105b` [reasons by default](https://docs.sarvam.ai/api/token-factory/models/sarvam-105b). To control reasoning, set [`openai_reasoning_effort`][pydantic_ai.models.openai.OpenAIChatModelSettings.openai_reasoning_effort] to a level Sarvam [lists for the model](https://docs.sarvam.ai/api/token-factory/chat-completions). Reasoning counts toward `max_tokens`, so leave room for it. `GET https://api.sarvam.ai/v2/models` [lists the current model IDs](https://docs.sarvam.ai/api-reference/chat/models-v2). Use `/v2`: Sarvam's legacy `/v1` endpoint serves only the Sarvam-105B models.
 
+### Wafer {#wafer}
+
+[Wafer](https://docs.wafer.ai/serverless/models) serves open-weight models (Kimi, GLM, DeepSeek, Qwen) through an OpenAI-compatible API at `https://pass.wafer.ai/v1`. Pass your [Wafer API key](https://app.wafer.ai) (`WAFER_API_KEY` in their documentation) as `api_key`:
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
+
+provider = OpenAICompatibleProvider(
+    'wafer',
+    base_url='https://pass.wafer.ai/v1',
+    api_key='your-wafer-api-key',
+)
+model = OpenAIChatModel('Kimi-K3.1-Pro', provider=provider)
+agent = Agent(model)
+...
+```
+
+Wafer's model IDs have no `<vendor>/` prefix, so `Kimi-K3.1-Pro` gets the profile OpenAI-compatible APIs share, as [Other endpoints](#other-endpoints) explains, which ignores the [`thinking`](../capabilities/thinking.md) setting. To control reasoning, set [`openai_reasoning_effort`][pydantic_ai.models.openai.OpenAIChatModelSettings.openai_reasoning_effort] to one of the levels Wafer's [model list](https://docs.wafer.ai/serverless/models) reports for the model. Both `OpenAIChatModel` and `OpenAIResponsesModel` run against this base URL, and `GET https://pass.wafer.ai/v1/models` lists the current model IDs without an API key.
+
 ### WaveSpeed AI {#wavespeed-ai}
 
 [WaveSpeed AI](https://wavespeed.ai/llm) serves models from many vendors through an [OpenAI-compatible Chat Completions API](https://wavespeed.ai/docs/llm-service-quick-start) at `https://llm.wavespeed.ai/v1`. Pass your WaveSpeed API key as `api_key`:
