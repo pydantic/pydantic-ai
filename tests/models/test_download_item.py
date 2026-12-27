@@ -627,6 +627,8 @@ async def test_download_item_labels_an_image_from_its_bytes(
         pytest.param(b'\n\x89PNG\r\n\x1a\n', 'image/png', id='leading-newline'),
         pytest.param(b'<!--a-->' * 100 + b'x', 'image/png', id='many-comments'),
         pytest.param(b'<svg/>'.rjust(1100), 'image/png', id='svg-past-the-first-kib'),
+        pytest.param(b'\xa0<svg/>', 'image/png', id='non-breaking-space-before-svg'),
+        pytest.param(b'<\xe9:svg/>', 'image/png', id='non-ascii-prefix-on-svg'),
         pytest.param(b'hello', None, id='type-from-the-url'),
     ),
 )

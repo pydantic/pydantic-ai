@@ -81,6 +81,7 @@ _SNIFFABLE_LABELS = frozenset(
 
 # The first element is `svg`, after any XML declaration, SVG doctype and comments. The groups are atomic, so a
 # file of many comments can't make the match backtrack. It reads the bytes decoded as Latin-1, one character each.
+# `re.ASCII` keeps a byte such as 0xA0, a non-breaking space in Latin-1, from counting as whitespace or a name.
 _SVG_START = re.compile(
     r'(?:\xef\xbb\xbf)?'
     r'(?>\s|<\?.*?\?>|<!--.*?-->|<!(?i:DOCTYPE)\s+(?:[\w.-]+:)?svg(?>[^>\[]|\[[^\]]*\])*+>)*+'
