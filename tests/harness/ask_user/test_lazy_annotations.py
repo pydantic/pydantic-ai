@@ -12,11 +12,11 @@ import pytest
 from pydantic_ai import Agent
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
-from pydantic_ai_harness.ask_user import AskUser
+from pydantic_ai_harness.ask_user import AskUser, AskUserAnswer, AskUserResponse
 
 if TYPE_CHECKING:
     from pydantic_ai import RunContext
-    from pydantic_ai_harness.ask_user import AskUserRequest, AskUserResponse
+    from pydantic_ai_harness.ask_user import AskUserRequest
 
 pytestmark = pytest.mark.skipif(
     sys.version_info < (3, 14), reason='an unquoted `TYPE_CHECKING`-only hint needs PEP 649'
@@ -34,8 +34,6 @@ async def test_answerer_that_takes_the_run_context():
     asked: list[int] = []
 
     async def answerer(ctx: RunContext, request: AskUserRequest) -> AskUserResponse:
-        from pydantic_ai_harness.ask_user import AskUserAnswer, AskUserResponse
-
         asked.append(ctx.run_step)
         return AskUserResponse(
             answers=tuple(AskUserAnswer(header=q.header, selected=('A',)) for q in request.questions)
