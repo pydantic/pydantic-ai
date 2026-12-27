@@ -41,7 +41,7 @@ pip:
 pip install "pydantic-ai-harness[coder]"
 ```
 
-The extra installs `ripgrep==14.1.0` where PyPI has a wheel for it: Linux, macOS and Windows on common CPUs. On other platforms, such as the BSDs, Android and Windows on ARM64, `Coder` uses the `rg` on `PATH`, or a slower POSIX command without one.
+The extra installs `ripgrep==14.1.0` where PyPI has a wheel for it: Linux, macOS and Windows, on the CPU architectures PyPI ships wheels for. On other platforms, such as the BSDs, Android and Windows on ARM64, `Coder` uses the `rg` on `PATH`, or a slower POSIX command without one, which rejects some regex syntax that needs `rg`.
 Add a provider extra such as `[coder,anthropic]` when needed.
 `Coder` works in the run's [workspace](https://pydantic.dev/docs/ai/core-concepts/workspace/). Here that is the current directory on your machine:
 
