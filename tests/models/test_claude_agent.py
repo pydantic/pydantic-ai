@@ -1624,7 +1624,7 @@ async def test_a_force_download_image_url_tool_result_is_downloaded_and_continue
     """Claude Code takes a tool's files only as data, so an image marked `force_download` is sent over MCP as one."""
     downloaded: list[str] = []
 
-    async def download_item(item: ImageUrl, data_format: str, type_format: str = 'mime') -> dict[str, object]:
+    async def download_item(item: ImageUrl, data_format: str, **_: object) -> dict[str, object]:
         downloaded.append(item.url)
         return {'data': b'\x89PNG', 'data_type': 'image/png'}
 
