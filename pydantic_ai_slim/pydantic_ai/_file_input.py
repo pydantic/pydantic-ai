@@ -56,17 +56,19 @@ _MEDIA_TYPE_ALIASES = {
     'audio/x-wav': 'audio/wav',
     'audio/x-m4a': 'audio/mp4',
     'application/ogg': 'audio/ogg',
+    'audio/x-aiff': 'audio/aiff',
+    'video/matroska': 'video/x-matroska',
 }
-"""Spellings in common use that providers which read the registered media type also read."""
+"""Spellings in common use, each mapped to the one that profiles and adapters list."""
 
 
 def registered_media_type(media_type: str) -> str:
-    """`media_type` under its registered name when it's one of a few common aliases, such as `image/jpg`."""
+    """`media_type` under its listed spelling when it's one of a few common aliases, such as `image/jpg`."""
     return _MEDIA_TYPE_ALIASES.get(media_type, media_type)
 
 
 def media_type_supported(media_type: str, supported: frozenset[str]) -> bool:
-    """Whether `supported` lists `media_type` as given or under its registered name."""
+    """Whether `supported` lists `media_type` as given or under the spelling it's an alias of."""
     return media_type in supported or registered_media_type(media_type) in supported
 
 
@@ -76,7 +78,7 @@ def unsupported_file_input(item: SendableFile, profile: ModelProfile) -> str | N
     A file is judged by its kind's flag, then by its media type when the profile lists the media types it reads
     for that kind (`supported_image_media_types` and the others): one outside the set can't be read. Without a
     set, a file is judged by its kind alone. Documents are judged by media type only for the types
-    `DocumentMediaType` lists. A few common aliases, such as `image/jpg`, count as their registered media type.
+    `DocumentMediaType` lists. A few common aliases, such as `image/jpg`, also count as the type they're an alias of.
     A URL whose media type can't be inferred, or is of another kind, is judged by kind alone. Binary content
     that is neither an image, audio, video nor a document is left to the model adapter.
     """
