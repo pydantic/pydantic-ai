@@ -180,6 +180,12 @@ class ConversationStoreContract:
         with pytest.raises(ValueError, match='stored message digest mismatch'):
             await backend.store.read_entry(record.head_id)
 
+        # Forking reads the whole history first, so it can't start before the edited message either.
+        with pytest.raises(ValueError, match='stored message digest mismatch'):
+            await backend.store.fork(conversation.conversation_id, at=0)
+        with pytest.raises(ValueError, match='stored message digest mismatch'):
+            await backend.store.branch(conversation.conversation_id, at=0, expected_revision=conversation.revision)
+
         # A save that has to compare with the stored history reads it, as after the conversation was serialized.
         compared = Conversation(
             messages=conversation.messages,

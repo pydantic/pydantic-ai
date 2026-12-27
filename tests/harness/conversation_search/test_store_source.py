@@ -267,7 +267,10 @@ async def test_an_edited_message_leaves_only_its_conversation_out_of_a_search_ov
     await _save(store, 'damaged', _turn('keep the files', 'ok'))
     await _save(store, 'intact', _turn('the giraffe is tall', 'ok'))
     with closing(sqlite3.connect(database, isolation_level=None)) as connection:
-        connection.execute("UPDATE conversation_messages SET message = replace(message, 'keep', 'drop')")
+        ((key,),) = connection.execute("SELECT sha256 FROM conversation_messages WHERE message LIKE '%keep%'")
+        connection.execute(
+            "UPDATE conversation_messages SET message = replace(message, 'keep', 'drop') WHERE sha256 = ?", (key,)
+        )
     source = ConversationStoreHistorySource(store, conversation_scope=None)
 
     with caplog.at_level(logging.WARNING):

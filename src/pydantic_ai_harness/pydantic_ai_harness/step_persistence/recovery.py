@@ -22,7 +22,10 @@ class RecoveryInspection:
 
 
 async def inspect_recovery(*, store: StepStore, run_id: str) -> RecoveryInspection:
-    """Read store facts without executing tools or rewriting history."""
+    """Read store facts without executing tools or rewriting history.
+
+    Raises `ValueError` if either snapshot holds a stored message that doesn't match its SHA-256 key.
+    """
     events = await store.list_events(run_id=run_id)
     return RecoveryInspection(
         latest=await store.latest_snapshot(run_id=run_id, include_interrupted=True),

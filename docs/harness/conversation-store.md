@@ -90,13 +90,14 @@ stays with your application: row-level security on the entries or messages table
 `load` fail.
 
 Reads check each stored message against its SHA-256 key. After a message row is edited by hand, or corrupted,
-`load`, `load_entries`, `read_entry` and `read_history` raise `ValueError` (`stored message digest mismatch for
-<sha256>`) for every conversation that shares the row, as does a save that has to read it. A save that only appends
-to a conversation saved before the edit does not read the older rows, so it succeeds and the next load raises.
-Saving the same message again keeps the stored row, so it does not repair it. `delete` and `list_conversations`
-still work. Externalized media is not part of this check. A `conversation_search` of an affected conversation raises
-too, while a search over all conversations leaves it out and logs a warning. A row whose key was changed along with
-it is not detected ([#9208](https://github.com/pydantic/pydantic-ai/issues/9208)).
+`load`, `load_entries`, `read_entry`, `read_history`, `branch` and `fork` raise `ValueError` (`stored message digest
+mismatch for <sha256>`) for every conversation that shares the row, as does a save that has to read it. `branch` and
+`fork` read the whole history first, so you can't fork from before the edited message either. A save that only
+appends to a conversation saved before the edit does not read the older rows, so it succeeds and the next load
+raises. Saving the same message again keeps the stored row, so it does not repair it. `delete` and
+`list_conversations` still work. Externalized media is not part of this check. A `conversation_search` of an
+affected conversation raises too, while a search over all conversations leaves it out and logs a warning. A row
+whose key was changed along with it is not detected ([#9208](https://github.com/pydantic/pydantic-ai/issues/9208)).
 
 Each message's JSON is stored once, keyed by its SHA-256, however many conversations hold it. Binary and text parts
 at or above `media_threshold_bytes` (64 KiB by default) are externalized like step snapshots' (see

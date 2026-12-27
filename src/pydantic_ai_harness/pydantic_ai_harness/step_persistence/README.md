@@ -611,12 +611,13 @@ and `snapshot_instructions`.
 message stored once against its SHA-256 key on read. After a message row is
 edited by hand, or corrupted, `latest_snapshot` raises `ValueError` (`stored
 message digest mismatch for <sha256>`) for a snapshot that holds it, without
-falling back to an older one, and `list_snapshots` skips and logs each such
-snapshot. Saving the same message again keeps the stored row, so it does not
-repair it. `compact_inline_snapshots()` logs a mismatching row and leaves it
-as it is. History held inline in a snapshot row, and externalized media, are
-not part of this check. A row whose key was changed along with it is not
-detected ([#9208](https://github.com/pydantic/pydantic-ai/issues/9208)).
+falling back to an older one (so do `continue_run`, `fork_run` and
+`inspect_recovery`), and `list_snapshots` skips and logs each such snapshot.
+Saving the same message again keeps the stored row, so it does not repair it.
+`compact_inline_snapshots()` logs a mismatching row and leaves it as it is.
+History held inline in a snapshot row, and externalized media, are not part of
+this check. A row whose key was changed along with it is not detected
+([#9208](https://github.com/pydantic/pydantic-ai/issues/9208)).
 
 Databases from earlier releases keep working: their rows hold history and
 instructions inline and still read, and new snapshots store messages and long

@@ -3249,7 +3249,10 @@ async def test_an_edited_step_message_leaves_the_other_tasks_loading(
         agent = Agent(TestModel(), capabilities=[StepPersistence(store=store)])
         await agent.run(prompt, run_id=task_id)
     with closing(sqlite3.connect(database, isolation_level=None)) as connection:
-        connection.execute("UPDATE snapshot_messages SET message = replace(message, 'keep', 'drop')")
+        keys = connection.execute("SELECT sha256 FROM snapshot_messages WHERE message LIKE '%keep%'").fetchall()
+        connection.executemany(
+            "UPDATE snapshot_messages SET message = replace(message, 'keep', 'drop') WHERE sha256 = ?", keys
+        )
 
     directory = tmp_path / 'tasks'
     directory.mkdir()
