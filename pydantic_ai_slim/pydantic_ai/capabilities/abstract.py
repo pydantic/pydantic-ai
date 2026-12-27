@@ -527,6 +527,13 @@ class _CapabilityAuthority:
     """
 
 
+class CapabilityTelemetryRecord(TypedDict, total=False):
+    """Non-content metadata fields a capability adds to its `pydantic_ai.capabilities` span record."""
+
+    content_hash: str
+    line_count: int
+
+
 @dataclass(init=False)
 class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
     """Abstract base class for agent capabilities.
@@ -748,6 +755,10 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         A trace then records the id only when the run includes content, like the rest of that content.
         """
         return False
+
+    def _telemetry_record(self) -> CapabilityTelemetryRecord:
+        """Non-content metadata fields to merge into this capability's `pydantic_ai.capabilities` span record."""
+        return {}
 
     def _derived_id_source(self) -> str | None:
         """What this capability derived its `id` from, or `None` if it was given one or has none.

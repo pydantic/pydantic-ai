@@ -72,6 +72,12 @@ class UntrustedSkillsToolset(FunctionToolset[AgentDepsT]):
         for skill in read.skills:
             if skill.name != name:
                 continue
+            ctx.instrumentation.annotate_tool_call(
+                {
+                    'pydantic_ai.skills.content_hash': skill.content_hash,
+                    'pydantic_ai.skills.line_count': skill.line_count,
+                }
+            )
             source = read.user_sources.get(name)
             if source is None:
                 return skill.render()

@@ -789,6 +789,8 @@ class CapabilityRecord(_ComponentRecord, total=False):
 
     defer_loading: bool
     active: bool
+    content_hash: str
+    line_count: int
     members: dict[str, list[CapabilityRecord]]
     """For a bundle of capabilities, like Harness `Coder`: the capabilities it's made of, by class."""
 
@@ -975,10 +977,12 @@ class _CapabilityRecorder:
         capability = self.capabilities[capability_id]
         recorded = _may_record_id(capability, capability_id, self.url_ids, include_content=self.include_content)
         record = _component_record(cls, capability_id if recorded else None, include_content=self.include_content)
+        extra = capability._telemetry_record()  # pyright: ignore[reportPrivateUsage]
         return {
             **record,
             'defer_loading': capability.defer_loading is True,
             'active': capability_id in self.active_ids,
+            **extra,
         }
 
     def owner(self, owner: AbstractCapability[Any]) -> CapabilityRecord:

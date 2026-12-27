@@ -396,8 +396,10 @@ class TestSkills:
         self, tmp_path: Path, include_content: bool
     ) -> None:
         """A skill's name comes from a workspace directory, so it is recorded only with content."""
-        _write_skill(tmp_path / 'skills', 'review')
+        _write_skill(tmp_path / 'skills', 'review', body='First line.\nSecond line.\nThird line.')
         _write_skill(tmp_path / 'skills', 'deploy')
+        catalog = await Skills('skills').load(LocalWorkspaceBackend(tmp_path))
+        by_name = {skill.name: skill for skill in catalog.skills}
         exporter = InMemorySpanExporter()
         provider = TracerProvider()
         provider.add_span_processor(SimpleSpanProcessor(exporter))
@@ -406,6 +408,10 @@ class TestSkills:
 
         await agent.run('go', workspace=LocalWorkspaceBackend(tmp_path))
 
+        assert by_name['review'].content_hash != by_name['deploy'].content_hash
+        assert len(by_name['review'].content_hash) == 16
+        assert by_name['review'].line_count == 3
+        assert by_name['deploy'].line_count == 1
         (run_span,) = [span for span in exporter.get_finished_spans() if span.name.startswith('invoke_agent')]
         records = json.loads(str((run_span.attributes or {})['pydantic_ai.capabilities']))
         assert records['pydantic_ai_harness.skills.Skills'] == [
@@ -415,11 +421,21 @@ class TestSkills:
                 'active': True,
                 'members': {
                     'pydantic_ai.capabilities.AbstractCapability': [
-                        {'id': 'deploy', 'defer_loading': True, 'active': False},
-                        {'id': 'review', 'defer_loading': True, 'active': True},
+                        {
+                            **({'id': 'deploy'} if include_content else {}),
+                            'defer_loading': True,
+                            'active': False,
+                            'content_hash': by_name['deploy'].content_hash,
+                            'line_count': 1,
+                        },
+                        {
+                            **({'id': 'review'} if include_content else {}),
+                            'defer_loading': True,
+                            'active': True,
+                            'content_hash': by_name['review'].content_hash,
+                            'line_count': 3,
+                        },
                     ]
-                    if include_content
-                    else [{'defer_loading': True, 'active': False}, {'defer_loading': True, 'active': True}]
                 },
             }
         ]
@@ -429,6 +445,24 @@ class TestSkills:
             for span in exporter.get_finished_spans()
             if span.name.startswith('chat ') and span.attributes
         ] == [('instrumentation', 'tool_search'), ('instrumentation', 'tool_search', *loaded)]
+
+    async def test_load_skill_span_records_content_hash_and_line_count(self, tmp_path: Path) -> None:
+        _write_skill(tmp_path / 'skills', 'review', body='Line one.\nLine two.')
+        catalog = await Skills('skills').load(LocalWorkspaceBackend(tmp_path))
+        (skill,) = catalog.skills
+        exporter = InMemorySpanExporter()
+        provider = TracerProvider()
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+        model, _, _ = _calling(ToolCallPart('list_skills', {}), ToolCallPart('load_skill', {'name': 'review'}))
+        agent: Agent[None, str] = Agent(model, capabilities=[Skills('skills')])
+        agent.instrument = InstrumentationSettings(tracer_provider=provider, include_content=False)
+
+        await agent.run('go', workspace=untrusted(tmp_path))
+
+        (tool_span,) = [span for span in exporter.get_finished_spans() if span.name == 'execute_tool load_skill']
+        attrs = dict(tool_span.attributes or {})
+        assert attrs['pydantic_ai.skills.content_hash'] == skill.content_hash
+        assert attrs['pydantic_ai.skills.line_count'] == 2
 
     @pytest.mark.parametrize(
         ('suffix', 'spec_text'),

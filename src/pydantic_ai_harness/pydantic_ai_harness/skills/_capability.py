@@ -12,6 +12,7 @@ from pydantic import Field
 
 from pydantic_ai._utils import replace_no_init
 from pydantic_ai.capabilities import AbstractCapability, CapabilityState, CombinedCapability, DurableTraits, Toolset
+from pydantic_ai.capabilities.abstract import CapabilityTelemetryRecord
 from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.exceptions import ModelRetry, ToolFailed, UserError
 from pydantic_ai.messages import WorkspaceSource
@@ -111,12 +112,17 @@ class _Skill(AbstractCapability[AgentDepsT]):
         self.description = catalog_description(skill).replace('\n', '\n  ')
         self.defer_loading = True
         self.instructions = skill.render()
+        self._content_hash = skill.content_hash
+        self._line_count = skill.line_count
 
     def get_instructions(self) -> str:
         return self.instructions
 
     def _id_is_content(self) -> bool:
         return True
+
+    def _telemetry_record(self) -> CapabilityTelemetryRecord:
+        return {'content_hash': self._content_hash, 'line_count': self._line_count}
 
 
 @dataclass(init=False, repr=False)
