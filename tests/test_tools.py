@@ -36,7 +36,7 @@ from pydantic import (
 from pydantic.json_schema import GenerateJsonSchema, JsonSchemaValue
 from pydantic_core import PydanticSerializationError, SchemaValidator, core_schema
 from pytest import LogCaptureFixture
-from typing_extensions import TypedDict
+from typing_extensions import TypeAliasType, TypedDict, TypeVar
 
 from pydantic_ai import (
     AbstractToolset,
@@ -6098,6 +6098,87 @@ def test_return_schema_tool_return_self_in_union():
         pass  # pragma: no cover
 
     assert Tool(Item().find).tool_def.return_schema == Tool(expected).tool_def.return_schema
+
+
+_DESCRIBED = Field(description='d')
+_IntResult = TypeAliasType('_IntResult', ToolReturn[int])
+_OptionalIntResult = TypeAliasType('_OptionalIntResult', ToolReturn[int] | None)
+_T = TypeVar('_T')
+_Result = TypeAliasType('_Result', ToolReturn[_T] | None, type_params=(_T,))
+
+
+@pytest.mark.parametrize(
+    'annotation, plain_annotation',
+    [
+        pytest.param(Annotated[ToolReturn[int], 'x'], int, id='annotated'),
+        pytest.param(Annotated[ToolReturn[int] | None, 'x'], int | None, id='annotated-union'),
+        pytest.param(Optional[Annotated[ToolReturn[int], 'x']], Optional[int], id='annotated-member'),  # noqa: UP045
+        pytest.param(Annotated[ToolReturn[int], _DESCRIBED], Annotated[int, _DESCRIBED], id='field'),
+        pytest.param(
+            Optional[Annotated[ToolReturn[int], _DESCRIBED]],  # noqa: UP045
+            Optional[Annotated[int, _DESCRIBED]],  # noqa: UP045
+            id='field-member',
+        ),
+        pytest.param(_IntResult, int, id='alias'),
+        pytest.param(_OptionalIntResult, int | None, id='alias-union'),
+        pytest.param(Union[_IntResult, str], Union[int, str], id='alias-member'),  # noqa: UP007
+        pytest.param(_Result[int], int | None, id='generic-alias'),
+        pytest.param(Optional[Annotated[_IntResult, 'x']], Optional[int], id='nested'),  # noqa: UP045
+    ],
+)
+def test_return_schema_tool_return_behind_annotated_or_alias(annotation: object, plain_annotation: object):
+    """`ToolReturn[T]` behind `Annotated` or a type alias is described as `T`, keeping the `Annotated` metadata.
+
+    Not a VCR test: the return schema is built from the annotation before any model request.
+    """
+
+    def my_tool() -> None:
+        pass  # pragma: no cover
+
+    def plain_tool() -> None:
+        pass  # pragma: no cover
+
+    my_tool.__annotations__['return'] = annotation
+    plain_tool.__annotations__['return'] = plain_annotation
+
+    assert Tool(my_tool).tool_def.return_schema == Tool(plain_tool).tool_def.return_schema
+
+
+def test_return_schema_annotated_tool_return_self():
+    """`ToolReturn[Self]` behind `Annotated` is described as the class the method is bound to.
+
+    Not a VCR test: the return schema is built from the annotation before any model request.
+    """
+
+    class Item(BaseModel):
+        def find(self) -> Annotated[ToolReturn[Self], 'x']:
+            raise NotImplementedError  # pragma: no cover
+
+    def expected() -> Item:
+        raise NotImplementedError  # pragma: no cover
+
+    assert Tool(Item().find).tool_def.return_schema == Tool(expected).tool_def.return_schema
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason='PEP 695 type alias syntax requires Python 3.12+')
+@pytest.mark.parametrize('statement', ['type Result = Result', 'type Result = Missing'])
+def test_return_schema_unresolvable_type_alias(statement: str):
+    """A circular alias, or one of an undefined name, still registers, with an unconstrained return schema.
+
+    Not a VCR test: the return schema is built from the annotation before any model request.
+    """
+    namespace: dict[str, Any] = {}
+    exec(statement, namespace)
+
+    def my_tool() -> None:
+        pass  # pragma: no cover
+
+    my_tool.__annotations__['return'] = namespace['Result']
+
+    with pytest.warns(UserWarning, match='Could not generate return schema'):
+        tool = Tool(my_tool)
+
+    assert tool.tool_def.return_schema == {}
 
 
 def test_return_schema_self_bound_method():

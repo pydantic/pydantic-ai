@@ -11,10 +11,10 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from functools import cached_property, partial
 from inspect import Parameter, Signature, signature
-from typing import TYPE_CHECKING, Any, Concatenate, Literal, Self, Union, cast, get_args, get_origin
+from typing import TYPE_CHECKING, Annotated, Any, Concatenate, Literal, Self, Union, cast, get_args, get_origin
 
 from pydantic import ConfigDict, Secret, SecretBytes, SecretStr, TypeAdapter, ValidationError, types as pydantic_types
-from pydantic._internal import _decorators, _generate_schema
+from pydantic._internal import _decorators, _generate_schema, _generics
 from pydantic._internal._config import ConfigWrapper
 from pydantic.errors import PydanticSchemaGenerationError, PydanticUserError
 from pydantic.fields import FieldInfo
@@ -22,6 +22,7 @@ from pydantic.json_schema import GenerateJsonSchema
 from pydantic.plugin._schema_validator import create_schema_validator
 from pydantic_core import SchemaSerializer, SchemaValidator, core_schema, to_json, to_jsonable_python
 from typing_extensions import ParamSpec, TypeIs, TypeVar, get_type_hints
+from typing_inspection import typing_objects
 from typing_inspection.introspection import is_union_origin
 
 from ._griffe import doc_descriptions
@@ -1273,25 +1274,62 @@ def _validate_single_arg(
 
 
 def _tool_return_schema_type(return_annotation: Any, function: Callable[..., Any]) -> Any:
-    """`extract_return_schema_type` for a tool's return schema, which also describes each `ToolReturn[T]` in a union as `T`.
+    """`extract_return_schema_type` for a tool's return schema, which also looks for `ToolReturn[T]` inside a wrapper.
 
     Durable operations type their recorded results with `extract_return_schema_type` itself, where a `ToolReturn`
     member of a union has to survive to round-trip.
     """
-    if is_union_origin(get_origin(return_annotation)):
-        members = get_args(return_annotation)
-        unwrapped = tuple(
-            extract_return_schema_type(member, function) if ToolReturn in (member, get_origin(member)) else member
-            for member in members
-        )
+    if ToolReturn not in (return_annotation, get_origin(return_annotation)):
+        return_annotation = _unwrap_nested_tool_returns(return_annotation, function)
+    return extract_return_schema_type(return_annotation, function)
+
+
+def _unwrap_nested_tool_returns(
+    annotation: Any, function: Callable[..., Any], expanding: frozenset[int] = frozenset()
+) -> Any:
+    """Replace each `ToolReturn[T]` behind `Annotated`, a type alias or a union with `T`.
+
+    Returns `annotation` itself when there is none, so that Pydantic reads it as written.
+    """
+    if ToolReturn in (annotation, get_origin(annotation)):
+        inner_type = extract_return_schema_type(annotation, function)
+        # A `Self` taken out of its `ToolReturn` needs resolving too: `TypeAdapter` rejects a bare one.
+        return extract_return_schema_type(inner_type, function) if inner_type is Self else inner_type
+
+    if typing_objects.is_annotated(get_origin(annotation)) and (
+        (inner_type := _unwrap_nested_tool_returns(annotation.__origin__, function, expanding))
+        is not annotation.__origin__
+    ):
+        return Annotated[(inner_type, *annotation.__metadata__)]
+    elif (
+        typing_objects.is_typealiastype(alias := get_origin(annotation) or annotation) and id(alias) not in expanding
+    ):  # `expanding` stops a circular alias.
+        value = _type_alias_value(annotation)
+        inner_type = _unwrap_nested_tool_returns(value, function, expanding | {id(alias)})
+        if inner_type is not value:
+            return inner_type
+    elif is_union_origin(get_origin(annotation)):
+        members = get_args(annotation)
+        unwrapped = tuple(_unwrap_nested_tool_returns(member, function, expanding) for member in members)
         if unwrapped != members:
-            # A `Self` taken out of its `ToolReturn` needs resolving too: `TypeAdapter` rejects a bare one.
             return Union[  # noqa: UP007
                 tuple(
                     extract_return_schema_type(member, function) if member is Self else member for member in unwrapped
                 )
             ]
-    return extract_return_schema_type(return_annotation, function)
+    return annotation
+
+
+def _type_alias_value(annotation: Any) -> Any:
+    """What a type alias, subscripted or not, stands for.
+
+    An alias of an undefined name is returned as written, for Pydantic to report.
+    """
+    alias = get_origin(annotation) or annotation
+    try:
+        return _generics.replace_types(alias.__value__, _generics.get_standard_typevars_map(annotation))
+    except Exception:
+        return annotation
 
 
 def extract_return_schema_type(return_annotation: Any, function: Callable[..., Any]) -> Any:
