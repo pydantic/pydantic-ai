@@ -11,7 +11,7 @@ from urllib.parse import unquote
 from pydantic import JsonValue
 
 from ._json_schema_keywords import SUBSCHEMA_KEYWORDS, Subschema, iter_subschemas, map_subschemas
-from ._utils import capture_class_source, contains_ref
+from ._utils import capture_class_source, contains_ref, is_str_dict
 from .exceptions import UserError
 
 JsonSchema = dict[str, Any]
@@ -493,13 +493,57 @@ class JsonSchemaTransformer(ABC):
                 writer.inlined.add_copy(definition)
                 kept[name] = writer.write_out(definition, unwalked=True, stack=(name,))
             self._add_referenced_definitions(defs, handled, kept)
-        if not defs:
-            return handled
 
-        # If we are preferring inlined defs and there are recursive refs, we _have_ to use a $defs+$ref structure
-        root_ref, root_key = self._root_ref_and_key(defs, handled)
-        defs[root_key] = handled
-        return {'$defs': defs, '$ref': root_ref or f'#/$defs/{root_key}'}
+        result, kept_names = handled, set(defs)
+        if defs:
+            # If we are preferring inlined defs and there are recursive refs, we _have_ to use a $defs+$ref structure
+            root_ref, root_key = self._root_ref_and_key(defs, handled)
+            if root_ref is not None:
+                # The root is the definition its `$ref` named. Without one, `root_key` is a name we picked.
+                kept_names.add(root_key)
+            defs[root_key] = handled
+            result = {'$defs': defs, '$ref': root_ref or f'#/$defs/{root_key}'}
+        if self.prefer_inlined_defs:
+            self._drop_removed_mapping_entries(result, kept_names)
+        return result
+
+    def _drop_removed_mapping_entries(self, walked: JsonSchema, kept_names: Container[str]) -> None:
+        """Drop each `discriminator.mapping` entry in `walked` that points into a definition inlining removed.
+
+        A `mapping` left empty is dropped with them.
+        """
+        pending: list[Subschema] = [walked]
+        while pending:
+            if isinstance(node := pending.pop(), dict):
+                pending.extend(iter_subschemas(node))
+                self._drop_removed_entries(node, walked, kept_names)
+
+    def _drop_removed_entries(self, node: JsonSchema, walked: JsonSchema, kept_names: Container[str]) -> None:
+        """Give `node` of `walked` a new `discriminator` when its `mapping` holds an entry for a removed definition."""
+        discriminator = node.get('discriminator')
+        if not is_str_dict(discriminator) or not is_str_dict(mapping := discriminator.get('mapping')):
+            return
+        entries = {tag: ref for tag, ref in mapping.items() if not self._points_at_removed_def(ref, walked, kept_names)}
+        if len(entries) != len(mapping):
+            discriminator = {key: value for key, value in discriminator.items() if key != 'mapping'}
+            if entries:
+                discriminator['mapping'] = entries
+            node['discriminator'] = discriminator
+
+    def _points_at_removed_def(self, ref: object, walked: JsonSchema, kept_names: Container[str]) -> bool:
+        """Whether `ref` points into `$defs`, and `walked` no longer reads it as the definition it named in the input.
+
+        Resolving in `walked` isn't enough: a root stored under a name we picked can take a removed definition's name.
+        """
+        if not isinstance(ref, str) or not ref.startswith('#/$defs/'):
+            return False
+        definition_ref = '#/$defs/' + ref.removeprefix('#/$defs/').split('/')[0]
+        name = definition_key(definition_ref, self.defs)
+        return (
+            name not in kept_names
+            or definition_key(definition_ref, walked.get('$defs', {})) != name
+            or resolve_json_pointer(walked, ref) is None
+        )
 
     def _root_ref_and_key(self, defs: Mapping[str, JsonSchema], handled: JsonSchema) -> tuple[str | None, str]:
         """The root `$ref` the output keeps, if any, and the `$defs` key the walked root goes under.
@@ -814,6 +858,9 @@ class InlineDefsJsonSchemaTransformer(JsonSchemaTransformer):
     `unevaluatedProperties`, aren't walked, so `transform()` doesn't run under them. A `$ref` there is replaced by its
     definition as written, and one that leads back into its own definition stays, with the definition kept under
     `$defs`.
+
+    An entry in an OpenAPI `discriminator.mapping` that points into a removed definition is dropped, and so is a
+    `mapping` left empty. `propertyName` stays.
     """
 
     def __init__(self, schema: JsonSchema, *, strict: bool | None = None):
