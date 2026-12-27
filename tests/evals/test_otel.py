@@ -364,6 +364,7 @@ async def test_span_node_matches_native_sequence_attributes():
 def test_span_node_attribute_boolean_does_not_match_number(
     stored: AttributeValue, expected: AttributeValue, matches: bool
 ):
+    """Attribute matching is an in-memory comparison: there is no provider request for a cassette to record."""
     timestamp = datetime(2026, 1, 1, tzinfo=UTC)
     node = SpanNode(
         name='span',
