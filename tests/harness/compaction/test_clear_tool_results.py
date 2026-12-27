@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Callable
+from datetime import UTC, datetime
 
 import pytest
 from inline_snapshot import snapshot
@@ -11,6 +13,8 @@ from pydantic_core import to_jsonable_python
 from pydantic_ai import Agent, ToolOutput, ToolReturn
 from pydantic_ai.agent.spec import AgentSpec
 from pydantic_ai.capabilities import AbstractCapability, CompactionThreshold
+from pydantic_ai.conversation import Conversation
+from pydantic_ai.conversation_store import InMemoryConversationStore
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     CompactionPart,
@@ -27,6 +31,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai_harness import CodeMode
 from pydantic_ai_harness.compaction import ClearToolResults, DeduplicateFileReads, pin
+from tests.conftest import conversation_view
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 from tests.harness.compaction._compact import compacted
 
@@ -718,3 +723,106 @@ async def test_clearing_a_run_code_result_clears_its_nested_returns(
     assert cleared.metadata['pydantic-ai-harness.compaction.cleared-tool-result.v1'] is True
     nested = to_jsonable_python(cleared.metadata['tool_returns'])
     assert [value['content'] for value in nested.values()] == ['[cleared with the enclosing result]'] * 2
+
+
+async def _stored_returns(
+    capability: AbstractCapability[None], history: list[ModelMessage]
+) -> tuple[list[str], list[str]]:
+    """The tool returns a store holds, and the ones the model was sent, after a run continues `history` from it."""
+    sent: list[str] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        sent.extend(line for line in conversation_view(messages) if line.startswith('return '))
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(
+        FunctionModel(respond), deps_type=type(None), capabilities=[CompactionThreshold(tokens=1), capability]
+    )
+    store = InMemoryConversationStore()
+    await store.save(Conversation(conversation_id='c', messages=history))
+    result = await agent.run('go on', conversation=await store.load('c'))
+    await store.save(result)
+    loaded = await store.load('c')
+    assert loaded is not None
+    return [line for line in conversation_view(loaded.messages) if line.startswith('return ')], sent
+
+
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+@pytest.mark.parametrize('timestamp', [None, datetime(2026, 1, 1, tzinfo=UTC)])
+async def test_a_cleared_loaded_return_is_stored_once(timestamp: datetime | None):
+    """https://github.com/pydantic/pydantic-ai/issues/18545"""
+    history: list[ModelMessage] = [
+        _user('look'),
+        _call('search', 'a'),
+        ModelRequest(parts=[ToolReturnPart('search', 'a result', tool_call_id='a')], timestamp=timestamp),
+    ]
+
+    stored, sent = await _stored_returns(ClearToolResults[None](keep_pairs=0), history)
+
+    assert sent == [f'return a: {CLEARED}']
+    assert stored == ['return a: a result']
+
+
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+async def test_a_superseded_loaded_file_read_is_stored_once():
+    history: list[ModelMessage] = [
+        _user('read it twice'),
+        _call('read_file', 'a', '{"path": "notes.txt"}'),
+        _return('read_file', 'a', 'old contents'),
+        _call('read_file', 'b', '{"path": "notes.txt"}'),
+        _return('read_file', 'b', 'new contents'),
+    ]
+
+    stored, sent = await _stored_returns(DeduplicateFileReads[None](file_key=_file_key), history)
+
+    assert sent == [f'return a: {SUPERSEDED}', 'return b: new contents']
+    assert stored == ['return a: old contents', 'return b: new contents']
+
+
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+async def test_a_cleared_repair_synthesized_return_is_not_stored():
+    """The store keeps the history it has, without the return a run synthesizes to send it, cleared or not."""
+    history: list[ModelMessage] = [
+        _user('look'),
+        _call('search', 'a'),
+        ModelResponse(parts=[TextPart('moving on')]),
+    ]
+
+    stored, sent = await _stored_returns(ClearToolResults[None](keep_pairs=0), history)
+
+    assert sent == [f'return a: {CLEARED}']
+    assert stored == []
+
+
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+@pytest.mark.parametrize(
+    'keep_pairs,expected_sent',
+    [(1, [f'return X: {CLEARED}', 'return X: B']), (0, [f'return X: {CLEARED}', f'return X: {CLEARED}'])],
+)
+async def test_untimestamped_returns_reusing_a_tool_call_id_stay_apart(keep_pairs: int, expected_sent: list[str]):
+    """Some providers repeat tool call ids across turns."""
+    results = iter(['A', 'B'])
+
+    def call_then_answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if isinstance(messages[-1].parts[-1], ToolReturnPart):
+            return ModelResponse(parts=[TextPart('done')])
+        return ModelResponse(parts=[ToolCallPart('search', tool_call_id='X')])
+
+    agent = Agent(FunctionModel(call_then_answer))
+
+    @agent.tool_plain
+    def search() -> str:
+        return next(results)
+
+    first = await agent.run('one')
+    second = await agent.run('two', conversation=first.conversation)
+    # As a history stored before requests had a timestamp or a run id holds them.
+    history = [
+        dataclasses.replace(message, timestamp=None, run_id=None) if isinstance(message, ModelRequest) else message
+        for message in second.conversation.messages
+    ]
+
+    stored, sent = await _stored_returns(ClearToolResults[None](keep_pairs=keep_pairs), history)
+
+    assert sent == expected_sent
+    assert stored == ['return X: A', 'return X: B']

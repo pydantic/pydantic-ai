@@ -285,6 +285,8 @@ class _HistoryMerge:
 
         A copy that only fills in or adds to a message, as `rewritten` allows, stands for it. So does one that keeps
         its timestamp and run, as `dataclasses.replace` does, as a rewrite of it, even with a `run_id` the run filled in.
+        A request with no timestamp, as one loaded from an older history or added by `repair_messages` has, can't be
+        told apart by it, so its rewritten copy must also answer one of the same tool calls.
         """
         for index in range(self._start, len(self.recorded)):
             original = self.recorded[index]
@@ -295,9 +297,21 @@ class _HistoryMerge:
             if not rewritten(message, original):
                 return index, False
             if (
-                original.timestamp is not None
-                and message.timestamp == original.timestamp
+                message.timestamp == original.timestamp
                 and original.run_id in (None, message.run_id)
+                and (
+                    original.timestamp is not None
+                    or not self._answered_calls(message).isdisjoint(self._answered_calls(original))
+                )
             ):
                 return index, True
         return None, False
+
+    @staticmethod
+    def _answered_calls(message: _messages.ModelMessage) -> set[tuple[str, str | None]]:
+        """The tool calls `message` answers, with a result or a retry."""
+        return {
+            (part.tool_call_id, part.tool_name)
+            for part in message.parts
+            if isinstance(part, _messages.ToolReturnPart | _messages.RetryPromptPart)  # pyright: ignore[reportDeprecated]
+        }
