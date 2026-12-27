@@ -36,7 +36,7 @@ from pydantic import (
 from pydantic.json_schema import GenerateJsonSchema, JsonSchemaValue
 from pydantic_core import PydanticSerializationError, SchemaValidator, core_schema
 from pytest import LogCaptureFixture
-from typing_extensions import TypedDict
+from typing_extensions import TypeAliasType, TypedDict, TypeVar
 
 from pydantic_ai import (
     AbstractToolset,
@@ -6166,6 +6166,13 @@ def test_return_schema_tool_return_generic():
     assert 'value' in td.return_schema['properties']
 
 
+_DESCRIBED = Field(description='d')
+_IntResult = TypeAliasType('_IntResult', ToolReturn[int])
+_OptionalIntResult = TypeAliasType('_OptionalIntResult', ToolReturn[int] | None)
+_T = TypeVar('_T')
+_Result = TypeAliasType('_Result', ToolReturn[_T] | None, type_params=(_T,))
+
+
 @pytest.mark.parametrize(
     'annotation, plain_annotation',
     [
@@ -6174,10 +6181,26 @@ def test_return_schema_tool_return_generic():
         pytest.param(Union[ToolReturn[int], str], Union[int, str], id='union'),  # noqa: UP007
         pytest.param(ToolReturn[int] | ToolReturn[str], int | str, id='all-members'),
         pytest.param(ToolReturn | None, Any | None, id='bare-member'),
+        pytest.param(Annotated[ToolReturn[int], 'x'], int, id='annotated'),
+        pytest.param(Annotated[ToolReturn[int] | None, 'x'], int | None, id='annotated-union'),
+        pytest.param(Optional[Annotated[ToolReturn[int], 'x']], Optional[int], id='annotated-member'),  # noqa: UP045
+        pytest.param(Annotated[ToolReturn[int], _DESCRIBED], Annotated[int, _DESCRIBED], id='field'),
+        pytest.param(
+            Optional[Annotated[ToolReturn[int], _DESCRIBED]],  # noqa: UP045
+            Optional[Annotated[int, _DESCRIBED]],  # noqa: UP045
+            id='field-member',
+        ),
+        pytest.param(_IntResult, int, id='alias'),
+        pytest.param(_OptionalIntResult, int | None, id='alias-union'),
+        pytest.param(Union[_IntResult, str], Union[int, str], id='alias-member'),  # noqa: UP007
+        pytest.param(_Result[int], int | None, id='generic-alias'),
+        pytest.param(Optional[Annotated[_IntResult, 'x']], Optional[int], id='nested'),  # noqa: UP045
     ],
 )
-def test_return_schema_tool_return_in_union(annotation: object, plain_annotation: object):
-    """Each `ToolReturn[T]` member of a union is described as `T`.
+def test_return_schema_tool_return_unwrapped(annotation: object, plain_annotation: object):
+    """Each `ToolReturn[T]` in a union, behind `Annotated` or behind a type alias is described as `T`.
+
+    The `Annotated` metadata is kept.
 
     Not a VCR test: the return schema is built from the annotation before any model request.
     """
@@ -6194,20 +6217,85 @@ def test_return_schema_tool_return_in_union(annotation: object, plain_annotation
     assert Tool(my_tool).tool_def.return_schema == Tool(plain_tool).tool_def.return_schema
 
 
-def test_return_schema_tool_return_self_in_union():
-    """`ToolReturn[Self]` in a union is described as the class the method is bound to.
+class _BareSelfItem(BaseModel):
+    def find(self) -> ToolReturn[Self]:
+        raise NotImplementedError  # pragma: no cover
+
+
+class _AnnotatedSelfItem(BaseModel):
+    def find(self) -> Annotated[ToolReturn[Self], 'x']:
+        raise NotImplementedError  # pragma: no cover
+
+
+class _UnionSelfItem(BaseModel):
+    def find(self) -> ToolReturn[Self] | None:
+        raise NotImplementedError  # pragma: no cover
+
+
+@pytest.mark.parametrize(
+    'method, expected_annotation',
+    [
+        pytest.param(_BareSelfItem().find, _BareSelfItem, id='bare'),
+        pytest.param(_AnnotatedSelfItem().find, _AnnotatedSelfItem, id='annotated'),
+        pytest.param(_UnionSelfItem().find, _UnionSelfItem | None, id='union'),
+    ],
+)
+def test_return_schema_tool_return_self(method: Callable[[], object], expected_annotation: object):
+    """`ToolReturn[Self]` is described as the class the method is bound to.
 
     Not a VCR test: the return schema is built from the annotation before any model request.
     """
 
-    class Item(BaseModel):
-        def find(self) -> ToolReturn[Self] | None:
-            pass  # pragma: no cover
-
-    def expected() -> Item | None:
+    def expected() -> None:
         pass  # pragma: no cover
 
-    assert Tool(Item().find).tool_def.return_schema == Tool(expected).tool_def.return_schema
+    expected.__annotations__['return'] = expected_annotation
+
+    assert Tool(method).tool_def.return_schema == Tool(expected).tool_def.return_schema
+
+
+@pytest.mark.parametrize(
+    'annotation',
+    [
+        pytest.param(ToolReturn[ToolReturn[int]], id='direct'),
+        pytest.param(Annotated[ToolReturn[ToolReturn[int]], 'x'], id='annotated'),
+    ],
+)
+def test_return_schema_nested_tool_return(annotation: object):
+    """Only the outer `ToolReturn` is unwrapped: the model receives the inner one as the return value.
+
+    Not a VCR test: the return schema is built from the annotation before any model request.
+    """
+
+    def my_tool() -> None:
+        pass  # pragma: no cover
+
+    my_tool.__annotations__['return'] = annotation
+
+    return_schema = Tool(my_tool).tool_def.return_schema
+    assert return_schema is not None
+    assert 'return_value' in return_schema['properties']
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason='PEP 695 type alias syntax requires Python 3.12+')
+@pytest.mark.parametrize('statement', ['type Result = Result', 'type Result = Missing'])
+def test_return_schema_unresolvable_type_alias(statement: str):
+    """A circular alias, or one of an undefined name, still registers, with an unconstrained return schema.
+
+    Not a VCR test: the return schema is built from the annotation before any model request.
+    """
+    namespace: dict[str, Any] = {}
+    exec(statement, namespace)
+
+    def my_tool() -> None:
+        pass  # pragma: no cover
+
+    my_tool.__annotations__['return'] = namespace['Result']
+
+    with pytest.warns(UserWarning, match='Could not generate return schema'):
+        tool = Tool(my_tool)
+
+    assert tool.tool_def.return_schema == {}
 
 
 def test_return_schema_self_bound_method():

@@ -19,7 +19,8 @@ execution.
 
 The sandbox gets Monty's `OSAccess` (isolated environment, host clock, in-memory scratch files)
 and, when the run's `FileSystem` allows it (`_mount_mode`) and the run's workspace is this machine,
-a mount of the workspace's working directory at its real path (`_workspace_mount`). A sandbox
+a mount of the workspace's working directory (`_workspace_mount`): at its real path, or at
+`/workspace` for a Windows workspace, whose paths Monty does not take as sandbox paths. A sandbox
 plugin's workspace is not mounted: the host directory is not the filesystem its tools act on.
 There is no network in the sandbox; anything remote goes through a wrapped tool such as `shell`.
 
@@ -225,10 +226,10 @@ _RunPermissions: TypeAlias = Permissions[AgentDepsT] | Sequence[Permissions[Agen
 
 _WORKSPACE_GUIDANCE: Mapping[str | None, str] = {
     'read-write': """\
-- The workspace is mounted read-write at its real absolute path: use
+- The workspace is mounted read-write at {path}: use
   `pathlib.Path` to read, write, glob, and stat project files directly.""",
     'read-only': """\
-- The workspace is mounted read-only at its real absolute path: use
+- The workspace is mounted read-only at {path}: use
   `pathlib.Path` to read, glob, and stat project files directly; `pathlib`
   writes to it fail.""",
     None: """\
@@ -242,12 +243,33 @@ _WORKSPACE_GUIDANCE: Mapping[str | None, str] = {
 """The `GUIDANCE` line for each `_MountMode`, `None` when the file system allows no mount, and
 `'remote'` when it would but the workspace is a sandbox rather than this machine."""
 
+_WINDOWS_MOUNT_PATH = '/workspace'
+"""Where the sandbox mounts a Windows workspace: Monty takes only POSIX sandbox paths, which `C:\\...` is not."""
 
-def guidance(mount: _MountMode | Literal['remote'] | None, *, speculate: bool = True, keeps_state: bool = False) -> str:
-    """Code Puppy's guidance, describing the workspace the sandbox has, whether it speculates, and whether the REPL is saved."""
+_WINDOWS_PATHS_GUIDANCE = f"""
+  `{_WINDOWS_MOUNT_PATH}` is the working directory, and only `pathlib` knows that name: give
+  other functions Windows paths, or paths relative to the working directory."""
+"""Follows the mount line of a Windows workspace, whose file and shell tools take its native paths."""
+
+
+def guidance(
+    mount: _MountMode | Literal['remote'] | None,
+    *,
+    speculate: bool = True,
+    keeps_state: bool = False,
+    windows: bool = False,
+) -> str:
+    """Code Puppy's guidance, describing the workspace the sandbox has, whether it speculates, and whether the REPL is saved.
+
+    `windows` says the mounted workspace is a Windows one, which the sandbox sees at `_WINDOWS_MOUNT_PATH`.
+    """
     mode, how = ('Speculative execution', _SPECULATIVE_HOW) if speculate else ('Code mode', _EAGER_HOW)
     how = how.format(state=_SESSION_STATE if keeps_state else _RUN_STATE)
-    return GUIDANCE.format(mode=mode, how=how, workspace=_WORKSPACE_GUIDANCE[mount])
+    path = f'`{_WINDOWS_MOUNT_PATH}`' if windows else 'its real absolute path'
+    workspace = _WORKSPACE_GUIDANCE[mount].format(path=path)
+    if windows:
+        workspace += _WINDOWS_PATHS_GUIDANCE
+    return GUIDANCE.format(mode=mode, how=how, workspace=workspace)
 
 
 def is_local(workspace: Workspace) -> bool:
@@ -423,7 +445,9 @@ def _toolset_mode(mode: _MountMode | None, toolset: AbstractToolset[AgentDepsT])
 
 
 async def _workspace_mount(workspace: Workspace, mode: _MountMode | None) -> MountDir | None:
-    """The run's working directory at its real path, when `mode` allows a mount and the workspace is local.
+    """The run's working directory, when `mode` allows a mount and the workspace is local.
+
+    It is mounted at its real path, or at `_WINDOWS_MOUNT_PATH` for a Windows workspace.
 
     A sandbox plugin's workspace lives elsewhere, so a host mount would hand `pathlib` a different
     filesystem than the one the file tools act on. A read-only workspace is mounted read-only.
@@ -431,7 +455,8 @@ async def _workspace_mount(workspace: Workspace, mode: _MountMode | None) -> Mou
     if mode is None or not is_local(workspace):
         return None
     directory = await workspace.working_dir()
-    return MountDir(virtual_path=directory, host_path=directory, mode='read-only' if workspace.read_only else mode)
+    virtual_path = _WINDOWS_MOUNT_PATH if workspace.platform == 'windows' else directory
+    return MountDir(virtual_path=virtual_path, host_path=directory, mode='read-only' if workspace.read_only else mode)
 
 
 def _permitted(
@@ -557,7 +582,8 @@ class SpeculativeExecution(AbstractCapability[AgentDepsT]):
             effective = _permitted(self.mount if code_mode is None else code_mode.mount_mode, self.permissions, ctx)
             keeps_state = self.repl_states is not None and self.repl_states.keeps(ctx)
             mount = effective if effective is None or is_local(ctx.workspace) else 'remote'
-            text = guidance(mount, speculate=self.speculate, keeps_state=keeps_state)
+            windows = mount in ('read-write', 'read-only') and ctx.workspace.platform == 'windows'
+            text = guidance(mount, speculate=self.speculate, keeps_state=keeps_state, windows=windows)
             return InstructionPart(text, dynamic=True, name='guidance', on_change='append')
 
         return describe

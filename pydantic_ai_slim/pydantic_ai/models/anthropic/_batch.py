@@ -172,7 +172,9 @@ async def batch_cancel(model: AnthropicModel, batch: Batch) -> Batch:
 def batch_decode(model: AnthropicModel, result: BatchResult, request: BatchRequest) -> ModelResponse:
     if result.status == 'succeeded':
         assert result.body is not None
-        message = BetaMessageBatchSucceededResult.model_validate_json(result.body).message
+        # Read without validation, as the SDK reads Messages responses: the API sends stop reasons its literal doesn't
+        # list yet, such as `schema_enforcement_failed`. `construct` is the SDK's override, which builds nested models.
+        message = BetaMessageBatchSucceededResult.construct(**json.loads(result.body)).message
         prepared_settings, model_request_parameters = prepare_decode(model, request)
         response = model._process_response(  # pyright: ignore[reportPrivateUsage]
             message,

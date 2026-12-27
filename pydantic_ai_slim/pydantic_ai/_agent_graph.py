@@ -9179,7 +9179,7 @@ class OutputToolsFirstToolset(CombinedToolset[DepsT]):
             submitter.record_prepared_tool_defs([tool.tool_def for tool in output_tools.values()])
         tools = await toolset.get_tools(ctx)
         _refuse_gated_output_tool_names(output_tools, tools, toolset)
-        return self._merge_tools([output_tools, tools])
+        return self._merge_tools(self.toolsets, [output_tools, tools])
 
 
 def _refuse_gated_output_tool_names(
