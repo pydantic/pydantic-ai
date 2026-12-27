@@ -22,7 +22,7 @@ from typing_extensions import deprecated
 from .. import _utils, usage
 from .._deferred_capabilities import DEFERRED_CAPABILITY_CATALOG_ID
 from .._instrumentation import model_attributes, open_request_policy, record_uncaught_errors, safe_to_json
-from .._json_schema import InlinedValues
+from .._json_schema import InlinedValues, definition_key
 from .._output import DEFAULT_OUTPUT_TOOL_DESCRIPTION
 from .._run_context import RunContext
 from .._warnings import PydanticAIDeprecationWarning
@@ -1881,7 +1881,8 @@ def _resolved(schema: dict[str, Any], root: dict[str, Any] | None = None) -> dic
     """
     if not (ref := schema.get('$ref')):
         return schema
-    definition = _schema((root or schema)['$defs'][ref.removeprefix('#/$defs/')])
+    defs = (root or schema)['$defs']
+    definition = _schema(defs[definition_key(ref, defs)])
     return {**definition, **{k: v for k, v in schema.items() if k not in ('$ref', '$defs')}}
 
 
@@ -1920,10 +1921,11 @@ def _enum_description(prop: dict[str, Any] | bool, defs: dict[str, Any]) -> str 
     for ref in refs:
         if not ref:
             continue
-        definition = _schema(defs.get(ref.removeprefix('#/$defs/'), {}))
+        key = definition_key(ref, defs)
+        definition = _schema(defs.get(key, {}))
         doc = definition.get('description')
         if 'enum' in definition and isinstance(doc, str) and doc and doc != own:
-            return f'{definition.get("title") or ref.rsplit("/", 1)[-1]}: {doc}'
+            return f'{definition.get("title") or key}: {doc}'
     return None
 
 
@@ -1938,9 +1940,10 @@ def _ancestor(path: str, raw: dict[str, Any], defs: dict[str, Any]) -> list[str]
     if isinstance(own := raw.get('description'), str) and own:
         entries.append(f'{path}: {own}')
     if ref := raw.get('$ref'):
-        definition = _schema(defs[ref.removeprefix('#/$defs/')])
+        key = definition_key(ref, defs)
+        definition = _schema(defs[key])
         if isinstance(doc := definition.get('description'), str) and doc:
-            entries.append(f'{definition.get("title") or ref.rsplit("/", 1)[-1]}: {doc}')
+            entries.append(f'{definition.get("title") or key}: {doc}')
     return entries
 
 
@@ -1979,7 +1982,7 @@ class _FieldWalk:
     def resolve(self, prop: dict[str, Any] | bool) -> dict[str, Any]:
         prop = _schema(prop)
         if ref := prop.get('$ref'):
-            definition = self.defs[ref.removeprefix('#/$defs/')]
+            definition = self.defs[definition_key(ref, self.defs)]
             self.inlined.add_copy(definition)
             prop = {**self.resolve(definition), **{k: v for k, v in prop.items() if k != '$ref'}}
         if 'items' in prop:
