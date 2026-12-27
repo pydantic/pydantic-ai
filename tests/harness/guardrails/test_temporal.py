@@ -315,12 +315,19 @@ def _raised(error: Exception) -> RecordedVerdict:
     ],
 )
 def test_the_untyped_encoding_matches_the_typed_one(record: RecordedVerdict) -> None:
-    """Temporal encodes a record without its type, and has to write the fields its declared type has."""
+    """Temporal encodes a record without its type, and has to write the fields its declared type has.
+
+    Not a VCR test: no provider exchange is involved, only the two encoders on one in-process record.
+    """
     assert json.loads(to_json(record)) == TypeAdapter(RecordedVerdict).dump_python(record, mode='json')
 
 
 @pytest.mark.parametrize('value', [math.inf, math.nan])
 def test_a_non_finite_replacement_in_each_encoding(value: float) -> None:
+    """The two encoders write `inf` and `nan` differently.
+
+    Not a VCR test: no provider exchange is involved, only the two encoders on one in-process record.
+    """
     record = RecordedVerdict(GuardrailResult.replace(value))
     typed = TypeAdapter(RecordedVerdict).dump_python(record, mode='json')
     assert typed['verdict']['replacement'] is None
