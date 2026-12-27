@@ -36,7 +36,7 @@ from pydantic_evals._utils import run_until_complete
 
 from . import _task_run
 from ._ci_provenance import ci_provenance_attributes
-from ._utils import get_function_serialization_name, get_unwrapped_function_name, logfire_span, task_group_gather
+from ._utils import get_function_serialization_name, get_unwrapped_task_name, logfire_span, task_group_gather
 from .evaluators import EvaluationResult, Evaluator
 from .evaluators._base import BaseEvaluator
 from .evaluators._run_evaluator import as_evaluator, run_evaluator
@@ -330,7 +330,7 @@ class Dataset(BaseModel, Generic[InputsT, OutputT, MetadataT], extra='forbid', a
         """
         _check_evaluate_arguments(repeat, max_concurrency, task_timeout)
 
-        task_name = task_name or get_unwrapped_function_name(task)
+        task_name = task_name or get_unwrapped_task_name(task)
         name = name or task_name
 
         tasks_to_run = self._build_tasks_to_run(repeat)
@@ -506,7 +506,7 @@ class Dataset(BaseModel, Generic[InputsT, OutputT, MetadataT], extra='forbid', a
             evaluators: Evaluators specific to this case, in addition to dataset-level evaluators. Plain functions
                 are wrapped in a [`FunctionEvaluator`][pydantic_evals.evaluators.FunctionEvaluator].
         """
-        if name in {case.name for case in self.cases}:
+        if name is not None and name in {case.name for case in self.cases}:
             raise ValueError(f'Duplicate case name: {name!r}')
 
         case = Case[InputsT, OutputT, MetadataT](
@@ -1041,7 +1041,7 @@ async def _run_task(
         token = _task_run.CURRENT_TASK_RUN.set(task_run_)
         try:
             with (
-                logfire_span('execute {task}', task=get_unwrapped_function_name(task)) as task_span,
+                logfire_span('execute {task}', task=get_unwrapped_task_name(task)) as task_span,
                 context_subtree() as span_tree_,
             ):
                 t0 = time.perf_counter()
@@ -1208,7 +1208,7 @@ async def _run_task_and_evaluators(
     span_id: str | None = None
     with logfire_span(
         'case: {case_name}',
-        task_name=get_unwrapped_function_name(task),
+        task_name=get_unwrapped_task_name(task),
         case_name=report_case_name,
         inputs=case.inputs,
         metadata=case.metadata,
@@ -1244,19 +1244,19 @@ async def _run_task_and_evaluators(
             case_span.set_attribute('attributes', scoring_context.attributes)
 
             evaluators = case.evaluators + dataset_evaluators
-            evaluator_outputs: list[EvaluationResult] = []
-            evaluator_failures: list[EvaluatorFailure] = []
+            evaluator_outputs_by_task: Sequence[list[EvaluationResult] | EvaluatorFailure] = []
             if evaluators:
                 evaluator_outputs_by_task = await task_group_gather(
                     [lambda ev=ev: run_evaluator(ev, scoring_context, retry_evaluators) for ev in evaluators]
                 )
-                for outputs in evaluator_outputs_by_task:
-                    if isinstance(outputs, EvaluatorFailure):
-                        evaluator_failures.append(outputs)
-                        continue
-                    evaluator_outputs.extend(outputs)
+            evaluator_failures = [o for o in evaluator_outputs_by_task if isinstance(o, EvaluatorFailure)]
 
-            assertions, scores, labels = _group_evaluator_outputs_by_type(evaluator_outputs)
+            assertions, scores, labels = _group_evaluator_outputs_by_type(
+                [
+                    output if isinstance(output, list) else evaluator._reported_evaluation_names()  # pyright: ignore[reportPrivateUsage]
+                    for evaluator, output in zip(evaluators, evaluator_outputs_by_task, strict=True)
+                ]
+            )
             case_span.set_attribute('assertions', _evaluation_results_adapter.dump_python(assertions))
             case_span.set_attribute('scores', _evaluation_results_adapter.dump_python(scores))
             case_span.set_attribute('labels', _evaluation_results_adapter.dump_python(labels))
@@ -1317,7 +1317,7 @@ _evaluation_results_adapter = TypeAdapter(Mapping[str, EvaluationResult])
 
 
 def _group_evaluator_outputs_by_type(
-    evaluation_results: Sequence[EvaluationResult],
+    evaluator_outputs: Sequence[list[EvaluationResult] | tuple[str, ...]],
 ) -> tuple[
     dict[str, EvaluationResult[bool]],
     dict[str, EvaluationResult[int | float]],
@@ -1326,7 +1326,11 @@ def _group_evaluator_outputs_by_type(
     """Group evaluator outputs by their result type.
 
     Args:
-        evaluation_results: Sequence of evaluation results to group.
+        evaluator_outputs: One entry per evaluator, in evaluator order: its results, or for a failed evaluator
+            the names it holds. Held names are numbered like results, so that a later result with the same name
+            gets the suffix it would have if the failed evaluator had reported them. A custom evaluator holds only
+            its default evaluation name, even if it would have returned a mapping with other names. A failed
+            `StructuredJudge` holds every field it declares, including optional ones.
 
     Returns:
         A tuple of dictionaries mapping evaluator names to their results, grouped by result type:
@@ -1336,20 +1340,22 @@ def _group_evaluator_outputs_by_type(
     scores: dict[str, EvaluationResult[int | float]] = {}
     labels: dict[str, EvaluationResult[str]] = {}
     seen_names = set[str]()
-    for er in evaluation_results:
-        name = er.name
+    results_and_held_names = [item for output in evaluator_outputs for item in output]
+    for item in results_and_held_names:
+        base_name = name = item if isinstance(item, str) else item.name
         # Dedupe repeated names by adding a numeric suffix
-        if name in seen_names:
-            suffix = 2
-            while f'{name}_{suffix}' in seen_names:
-                suffix += 1
-            name = f'{name}_{suffix}'
+        suffix = 1
+        while name in seen_names:
+            suffix += 1
+            name = f'{base_name}_{suffix}'
         seen_names.add(name)
-        if assertion := er.downcast(bool):
+        if isinstance(item, str):
+            continue
+        if assertion := item.downcast(bool):
             assertions[name] = assertion
-        elif score := er.downcast(int, float):
+        elif score := item.downcast(int, float):
             scores[name] = score
-        elif label := er.downcast(str):  # pragma: no branch
+        elif label := item.downcast(str):  # pragma: no branch
             labels[name] = label
     return assertions, scores, labels
 

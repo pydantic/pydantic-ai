@@ -255,6 +255,94 @@ async def test_span_node_find_descendants(span_tree: SpanTree):
     assert not root_node.matches({'max_descendant_count': 0})
 
 
+async def test_span_node_descendants_order(span_tree: SpanTree):
+    """Descendants are walked depth-first, visiting siblings in start order."""
+    root_node = span_tree.roots[0]
+
+    assert [node.name for node in root_node.descendants] == snapshot(
+        ['child1', 'grandchild1', 'grandchild2', 'child2', 'grandchild3']
+    )
+
+
+def _span(name: str, span_id: int, parent_span_id: int | None) -> SpanNode:
+    """Build a span that starts at `span_id` seconds, for in-memory tree tests, which have no provider request to record with VCR."""
+    return SpanNode(
+        name=name,
+        trace_id=1,
+        span_id=span_id,
+        parent_span_id=parent_span_id,
+        start_timestamp=datetime.fromtimestamp(span_id, tz=UTC),
+        end_timestamp=datetime.fromtimestamp(span_id + 1, tz=UTC),
+        attributes={},
+    )
+
+
+async def test_span_node_first_descendant_repeated_name():
+    """With a repeated span name, the earlier span in depth-first order is returned first."""
+    tree = SpanTree()
+    tree.add_spans([_span('root', 1, None), _span('tool_call', 2, 1), _span('tool_call', 3, 1)])
+    root_node = tree.roots[0]
+    query = SpanQuery(name_equals='tool_call')
+
+    first = root_node.first_descendant(query)
+    assert first is not None
+    assert first.span_id == 2
+    assert [node.span_id for node in root_node.find_descendants(query)] == snapshot([2, 3])
+
+
+async def test_span_node_descendants_order_with_pruning(span_tree: SpanTree):
+    root_node = span_tree.roots[0]
+    descendants = root_node.find_descendants(lambda _: True, stop_recursing_when={'name_equals': 'child1'})
+
+    assert [node.name for node in descendants] == snapshot(['child1', 'child2', 'grandchild3'])
+
+
+async def test_span_tree_add_spans_keeps_children_in_start_order():
+    tree = SpanTree()
+    tree.add_spans([_span('root', 1, None), _span('b', 3, 1)])
+    tree.add_spans([_span('a', 2, 1)])
+    root_node = tree.roots[0]
+
+    assert [node.name for node in root_node.children] == snapshot(['a', 'b'])
+    assert [node.name for node in root_node.descendants] == snapshot(['a', 'b'])
+
+
+async def test_span_tree_add_spans_keeps_manually_attached_child():
+    """A child attached with `add_child`, and never added to the tree, survives a rebuild."""
+    tree = SpanTree()
+    tree.add_spans([_span('root', 1, None)])
+    tree.roots[0].add_child(_span('manual', 2, 1))
+    tree.add_spans([_span('unrelated', 3, None)])
+
+    assert [node.name for node in tree.roots[0].children] == snapshot(['manual'])
+
+
+@pytest.mark.parametrize('attach_first', [True, False])
+async def test_span_tree_add_spans_keeps_position_of_manually_attached_child(attach_first: bool):
+    """A rebuild doesn't move a manually attached child, and doesn't compare its timestamps."""
+    root = _span('root', 1, None)
+    manual = _span('manual', 4, 1)
+    manual.start_timestamp = manual.start_timestamp.replace(tzinfo=None)
+    tree = SpanTree()
+    if attach_first:
+        root.add_child(manual)
+    tree.add_spans([root, _span('b', 3, 1)])
+    if not attach_first:
+        root.add_child(manual)
+    tree.add_spans([_span('a', 2, 1)])
+
+    expected = ['manual', 'a', 'b'] if attach_first else ['a', 'manual', 'b']
+    assert [node.name for node in root.children] == expected
+
+
+async def test_span_tree_add_spans_places_reparented_span_in_start_order():
+    tree = SpanTree()
+    tree.add_spans([_span('root', 1, None), _span('p', 2, 1), _span('later', 4, 1), _span('moved', 3, 2)])
+    tree.add_spans([_span('moved', 3, 1)])
+
+    assert [node.name for node in tree.roots[0].children] == snapshot(['p', 'moved', 'later'])
+
+
 async def test_span_node_matches(span_tree: SpanTree):
     """Test the matches method of SpanNode."""
     root_node = span_tree.roots[0]

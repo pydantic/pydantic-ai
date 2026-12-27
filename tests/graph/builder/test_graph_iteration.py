@@ -790,3 +790,128 @@ async def test_stream_node_error_recoverable_via_override_next():
 
     assert run.output == 99
     assert state.counter == 99
+
+
+@pytest.mark.parametrize('use_next', [False, True], ids=['override_next', 'next'])
+async def test_join_waits_for_resubmitted_task(use_next: bool):
+    """Sending a failed task back to the run keeps the join open until the retry's result arrives."""
+    g = GraphBuilder(input_type=list[int], output_type=list[int])
+    attempts = 0
+
+    @g.step
+    async def probe(ctx: StepContext[None, None, int]) -> int:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise TimeoutError
+        return ctx.inputs
+
+    join = g.join(reduce_list_append, initial_factory=list[int])
+    g.add(
+        g.edge_from(g.start_node).map(downstream_join_id=join.id).to(probe),
+        g.edge_from(probe).to(join),
+        g.edge_from(join).to(g.end_node),
+    )
+
+    async with g.build().iter(inputs=[1]) as run:
+        batch = await run.next()
+        assert not isinstance(batch, EndMarker)
+        with pytest.raises(TimeoutError):
+            await run.next()
+        if use_next:
+            await run.next(batch)
+        else:
+            run.override_next(batch)
+        async for _ in run:
+            pass
+
+    assert run.output == [1]
+    assert attempts == 2
+
+
+@pytest.mark.parametrize('use_next', [False, True], ids=['override_next', 'next'])
+async def test_join_waits_for_every_item_of_a_resubmitted_map(use_next: bool):
+    """A map task sent back to the run is still tracked while it streams, so the join waits for its later items."""
+    first_item_reduced = anyio.Event()
+
+    class FailsOnce:
+        attempts = 0
+
+        async def __aiter__(self) -> AsyncIterator[int]:
+            self.attempts += 1
+            if self.attempts == 1:
+                raise TimeoutError
+            yield 1
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await first_item_reduced.wait()
+            yield 2
+
+    def append(current: list[int], inputs: int) -> list[int]:
+        first_item_reduced.set()
+        return [*current, inputs]
+
+    g = GraphBuilder(input_type=FailsOnce, output_type=list[int])
+
+    @g.step
+    async def probe(ctx: StepContext[None, None, int]) -> int:
+        return ctx.inputs
+
+    join = g.join(append, initial_factory=list[int])
+    g.add(
+        g.edge_from(g.start_node).map().to(probe),
+        g.edge_from(probe).to(join),
+        g.edge_from(join).to(g.end_node),
+    )
+    source = FailsOnce()
+
+    async with g.build().iter(inputs=source) as run:
+        batch = await anext(run)  # the map task itself
+        assert not isinstance(batch, EndMarker)
+        with pytest.raises(TimeoutError):
+            await run.next()
+        if use_next:
+            await run.next(batch)
+        else:
+            run.override_next(batch)
+        async for _ in run:
+            pass
+
+    assert run.output == [1, 2]
+    assert source.attempts == 2
+
+
+async def test_join_waits_for_every_item_mapped_from_a_step():
+    """A step that fans out to a join gets every item back, including those that finish after the first is reduced."""
+    first_item_reduced = anyio.Event()
+
+    def append(current: list[int], inputs: int) -> list[int]:
+        first_item_reduced.set()
+        return [*current, inputs]
+
+    g = GraphBuilder(output_type=list[int])
+
+    @g.step
+    async def produce(ctx: StepContext[None, None, None]) -> list[int]:
+        return [1, 2, 3]
+
+    @g.step
+    async def probe(ctx: StepContext[None, None, int]) -> int:
+        if ctx.inputs != 1:
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await first_item_reduced.wait()
+        return ctx.inputs
+
+    join = g.join(append, initial_factory=list[int])
+    g.add(
+        g.edge_from(g.start_node).to(produce),
+        g.edge_from(produce).map().to(probe),
+        g.edge_from(probe).to(join),
+        g.edge_from(join).to(g.end_node),
+    )
+
+    async with g.build().iter() as run:
+        async for _ in run:
+            pass
+
+    assert run.output is not None
+    assert sorted(run.output) == [1, 2, 3]
