@@ -31,9 +31,6 @@ from pydantic_ai.capabilities import (
     Thinking,
     WrapperCapability,
 )
-
-if TYPE_CHECKING:
-    from pydantic_ai._instrumentation import _CapabilityTelemetryRecord  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai.capabilities.instrumentation import Instrumentation
 from pydantic_ai.capabilities.mcp import MCP
 from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -44,6 +41,9 @@ from pydantic_ai.toolsets import AbstractToolset, DynamicToolset, FunctionToolse
 from ._inline_snapshot import snapshot
 from .conftest import IsStr, try_import
 from .function_model_prefix import TOOLS_CHANGE_MID_RUN
+
+if TYPE_CHECKING:
+    from pydantic_ai._instrumentation import _CapabilityTelemetryRecord  # pyright: ignore[reportPrivateUsage]
 
 with try_import() as otel_sdk_installed:
     from opentelemetry.sdk.trace import TracerProvider

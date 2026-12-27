@@ -11,9 +11,6 @@ from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Self, get_args, over
 from pydantic import Field
 
 from pydantic_ai._utils import replace_no_init
-
-if TYPE_CHECKING:
-    from pydantic_ai._instrumentation import _CapabilityTelemetryRecord  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai.capabilities import AbstractCapability, CapabilityState, CombinedCapability, DurableTraits, Toolset
 from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.exceptions import ModelRetry, ToolFailed, UserError
@@ -46,6 +43,9 @@ from pydantic_ai_harness.skills._loader import (
 )
 from pydantic_ai_harness.skills._parts import SkillListingPart
 from pydantic_ai_harness.skills._toolset import UntrustedSkills, UntrustedSkillsToolset
+
+if TYPE_CHECKING:
+    from pydantic_ai._instrumentation import _CapabilityTelemetryRecord  # pyright: ignore[reportPrivateUsage]
 
 _MAX_DESCRIPTION_LENGTH = 1024
 _MAX_READ_CHARS = 50_000
