@@ -293,11 +293,11 @@ def signature_parameters(func: Callable[..., Any]) -> Mapping[str, inspect.Param
     import raises `NameError`. Only then are the hints read as `ForwardRef`s: `Format.FORWARDREF` also
     swallows other errors, which some callers handle themselves.
     """
-    try:
-        return inspect.signature(func).parameters
-    except NameError:
-        if sys.version_info < (3, 14):
-            raise
+    if sys.version_info >= (3, 14):
         import annotationlib
 
-        return inspect.signature(func, annotation_format=annotationlib.Format.FORWARDREF).parameters
+        try:
+            return inspect.signature(func).parameters
+        except NameError:
+            return inspect.signature(func, annotation_format=annotationlib.Format.FORWARDREF).parameters
+    return inspect.signature(func).parameters
