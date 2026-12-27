@@ -178,7 +178,9 @@ def _chmod_sidecars(path: Path) -> None:
 def _connect(path: Path, *, init_wal: bool = False) -> sqlite3.Connection:
     checked = _verify_private_file(path)
     conn = sqlite3.connect(str(path), timeout=30.0, isolation_level=None)
-    # SQLite opens the path itself and follows symlinks, so check it again before running any statement.
+    # SQLite opens the path itself and follows symlinks, and `sqlite3` does not expose the file it holds. Comparing the
+    # path's device and inode before and after the open catches a replacement that is still there afterwards, not one
+    # reverted before the second lookup.
     try:
         if not os.path.samestat(checked, _verify_private_file(path)):
             raise UserError(f'SqlitePeerNetwork database was replaced while it was being opened: {path}')
@@ -253,12 +255,14 @@ class SqlitePeerNetwork:
     Safe for concurrent processes on one machine (such as separate Pax CLI sessions). Creates a
     `0700` parent directory and `0600` database file (refusing a symlink path or parent directory, writable shared
     directories, a directory owned by a user other than the current one or root, a database path that is not a regular
-    file, and a file another user owns, and checking after each open that the path still names the same file), uses
-    atomic `BEGIN IMMEDIATE` transactions, keyed take batches for crash recovery, monotonic epoch fencing on
-    `acknowledge` and `release`, automatic `claim_ttl_seconds` claim reaping for crashed workers, and scrubs
-    acknowledged message bodies while keeping a bounded dedup window (`max_pending * 4` recent IDs per recipient). Once
-    an unregistered address is unclaimed and has no pending messages, its address row, batch rows, and acknowledged
-    message rows are deleted so dynamic per-conversation addresses stay bounded on disk.
+    file, and a file another user owns), uses atomic `BEGIN IMMEDIATE` transactions, keyed take batches for crash
+    recovery, monotonic epoch fencing on `acknowledge` and `release`, automatic `claim_ttl_seconds` claim reaping for
+    crashed workers, and scrubs acknowledged message bodies while keeping a bounded dedup window (`max_pending * 4`
+    recent IDs per recipient). Once an unregistered address is unclaimed and has no pending messages, its address row,
+    batch rows, and acknowledged message rows are deleted so dynamic per-conversation addresses stay bounded on disk.
+
+    Each open compares the database path's device and inode before and after SQLite opens it. This does not detect a
+    replacement that is reverted before the second lookup.
 
     `claim_ttl_seconds` defaults to `300.0` seconds (5 minutes) and is refreshed on `take()`. If a
     durable run suspends or a single active step (such as a slow tool call) runs for longer than
