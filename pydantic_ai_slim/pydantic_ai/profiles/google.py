@@ -953,6 +953,11 @@ class GoogleOpenAPISchemaTransformer(GoogleJsonSchemaTransformer):
             # of the positions, and the length is pinned instead.
             _widen_tuple(schema)
 
+        if schema.get('maxItems') == 0 and 'items' not in schema:
+            # An empty tuple. `generateContent` answers 400 `items: missing field` to an array `Schema` with a
+            # `maxItems` of 0 and no `items` (verified live 2026-12-27).
+            schema['items'] = {}
+
         return schema
 
 
@@ -991,9 +996,8 @@ def _widen_tuple(schema: JsonSchema) -> None:
     elif unique_items:
         schema['items'] = unique_items[0]
     elif closed:
-        # Gemini answers 400 `items: missing field` to an array `Schema` with a `maxItems` of 0 and no `items`
-        # (verified live 2026-12-27).
-        schema['items'] = {}
+        # `Schema.items` takes a schema, not a boolean.
+        del schema['items']
     length = len(prefix_items)
     if closed:
         max_items = schema.get('maxItems')

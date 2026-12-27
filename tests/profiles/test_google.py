@@ -135,8 +135,9 @@ _EITHER: JsonSchema = {'anyOf': _POSITIONS}
             {'prefixItems': _POSITIONS, 'items': {'type': 'boolean'}, 'maxItems': 5},
             {'items': {'anyOf': [{'type': 'boolean'}, *_POSITIONS]}, 'minItems': 2, 'maxItems': 5},
         ),
-        # With no positions that pin allows only an empty array, and has none of the `items` Gemini asks for.
-        ({'prefixItems': []}, {'minItems': 0, 'maxItems': 0}),
+        ({'prefixItems': []}, {'items': {}, 'minItems': 0, 'maxItems': 0}),
+        # Pydantic's schema for `tuple[()]`.
+        ({'minItems': 0, 'maxItems': 0}, {'items': {}, 'minItems': 0, 'maxItems': 0}),
     ],
 )
 def test_openapi_tuple_length(schema: JsonSchema, expected: JsonSchema):
