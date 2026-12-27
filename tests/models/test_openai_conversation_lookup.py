@@ -20,6 +20,7 @@ import pytest
 from pydantic_ai import (
     Agent,
     AgentStreamEvent,
+    FinishReason,
     ModelAPIError,
     ModelHTTPError,
     ModelResponse,
@@ -886,10 +887,11 @@ async def _continue_after_cut_off(
     continuation_settings: OpenAIResponsesModelSettings | None = None,
     after_completed_turn: bool = False,
     stream: bool = False,
+    model_name: str = 'gpt-5',
 ) -> str:
     """Run a turn whose stream is cut off, then another on its history, and return the second one's output."""
     async with transport.openai_client() as openai_client:
-        model = OpenAIResponsesModel('gpt-5', provider=OpenAIProvider(openai_client=openai_client))
+        model = OpenAIResponsesModel(model_name, provider=OpenAIProvider(openai_client=openai_client))
         agent = Agent(model, model_settings=OpenAIResponsesModelSettings(openai_previous_response_id='auto'))
 
         @agent.tool_plain
@@ -902,7 +904,7 @@ async def _continue_after_cut_off(
             async with agent.run_stream(
                 'Look up a value', message_history=completed, model_settings=cut_off_settings
             ) as result:
-                await result.get_output()  # pragma: no cover
+                await result.get_output()
 
         if stream:
             async with agent.run_stream('Continue', message_history=history) as result:
@@ -948,7 +950,10 @@ async def test_openai_previous_response_id_auto_resends_when_the_cut_off_respons
 
 @pytest.mark.vcr(ignore_hosts=['api.openai.com'])
 async def test_openai_previous_response_id_auto_resends_a_refused_streamed_request(allow_model_requests: None):
-    """A refused streamed request is sent once more too, and only the second one's events reach the run."""
+    """A refused streamed request is sent once more too, and only the second one's events reach the run.
+
+    A mock transport stands in for a cassette: no real provider drops a stream on demand.
+    """
     transport = _ConversationTransport(
         turns=[_cut_off_turn('text'), _refusal('not-stored'), _final_message_stream()], conversation_items=[]
     )
@@ -963,7 +968,10 @@ async def test_openai_previous_response_id_auto_resends_a_refused_streamed_reque
 async def test_openai_previous_response_id_auto_continues_from_a_cut_off_response_openai_holds(
     allow_model_requests: None, cut_off: str
 ):
-    """A cut-off response OpenAI accepts is continued from, in one request."""
+    """A cut-off response OpenAI accepts is continued from, in one request.
+
+    A mock transport stands in for a cassette: no real provider drops a stream on demand.
+    """
     transport = _ConversationTransport(
         turns=[_cut_off_turn(cut_off), httpx2.Response(200, json=_FINAL_MESSAGE_JSON)], conversation_items=[]
     )
@@ -985,7 +993,10 @@ async def test_openai_previous_response_id_auto_continues_from_a_cut_off_respons
 async def test_openai_previous_response_id_auto_raises_the_first_refusal_when_the_resend_fails(
     allow_model_requests: None, second_failure: httpx2.Response
 ):
-    """The request is sent once more, not until it succeeds, and the caller gets the first refusal."""
+    """The request is sent once more, not until it succeeds, and the caller gets the first refusal.
+
+    A mock transport stands in for a cassette: no real provider drops a stream on demand.
+    """
     transport = _ConversationTransport(
         turns=[_cut_off_turn('text'), _refusal('not-stored'), second_failure], conversation_items=[]
     )
@@ -1023,7 +1034,7 @@ async def test_openai_previous_response_id_auto_raises_the_first_refusal_when_az
         agent = Agent(model, model_settings=settings)
         with capture_run_messages() as history, pytest.raises(ModelAPIError):
             async with agent.run_stream('Look up a value') as result:
-                await result.get_output()  # pragma: no cover
+                await result.get_output()
 
         if mode == 'fallback':
             fallback = FallbackModel(model, TestModel(custom_output_text='fallback'))
@@ -1046,7 +1057,10 @@ async def test_openai_previous_response_id_auto_raises_the_first_refusal_when_az
 async def test_openai_previous_response_id_auto_resends_without_any_cut_off_response(
     allow_model_requests: None, after_completed_turn: bool
 ):
-    """When the resend is cut off too, the next one leaves out both responses, not only the one just refused."""
+    """When the resend is cut off too, the next one leaves out both responses, not only the one just refused.
+
+    A mock transport stands in for a cassette: no real provider drops a stream on demand.
+    """
     turns = [
         _cut_off_turn('text', 'resp_cut_1'),
         _refusal('not-stored'),
@@ -1065,7 +1079,7 @@ async def test_openai_previous_response_id_auto_resends_without_any_cut_off_resp
         for prompt in ['Second turn', 'Third turn']:
             with capture_run_messages() as messages, pytest.raises(ModelAPIError):
                 async with agent.run_stream(prompt, message_history=history) as result:
-                    await result.get_output()  # pragma: no cover
+                    await result.get_output()
             history = list(messages)
 
         await agent.run('Fourth turn', message_history=history)
@@ -1080,7 +1094,10 @@ async def test_openai_previous_response_id_auto_resends_without_any_cut_off_resp
 async def test_openai_previous_response_id_set_by_the_caller_is_not_resent(
     allow_model_requests: None, response_id: str
 ):
-    """With a response ID the caller set, a refusal is raised."""
+    """With a response ID the caller set, a refusal is raised.
+
+    A mock transport stands in for a cassette: no real provider drops a stream on demand.
+    """
     transport = _ConversationTransport(turns=[_cut_off_turn('text'), _refusal('not-stored')], conversation_items=[])
 
     with pytest.raises(ModelHTTPError):
@@ -1093,8 +1110,52 @@ async def test_openai_previous_response_id_set_by_the_caller_is_not_resent(
 
 
 @pytest.mark.vcr(ignore_hosts=['api.openai.com'])
+async def test_openai_previous_response_id_auto_does_not_resend_without_a_response_to_continue_from(
+    allow_model_requests: None,
+):
+    """A refused request that continued from no response is raised.
+
+    A mock transport stands in for a cassette: the refusal is scripted.
+    """
+    transport = _ConversationTransport(turns=[_refusal('not-stored')], conversation_items=[])
+    async with transport.openai_client() as openai_client:
+        model = OpenAIResponsesModel('gpt-5', provider=OpenAIProvider(openai_client=openai_client))
+        agent = Agent(model, model_settings=OpenAIResponsesModelSettings(openai_previous_response_id='auto'))
+
+        with pytest.raises(ModelHTTPError):
+            await agent.run('First turn')
+
+    assert len(transport.bodies) == 1
+
+
+@pytest.mark.vcr(ignore_hosts=['api.openai.com'])
+@pytest.mark.parametrize('after_completed_turn', [False, True], ids=['first-response', 'after-completed-turn'])
+async def test_openai_previous_response_id_auto_resend_does_not_compare_against_the_cut_off_response(
+    allow_model_requests: None, after_completed_turn: bool
+):
+    """Prompt cache diagnostics name a response too, so the resent request leaves the cut-off one out of them.
+
+    A mock transport stands in for a cassette: no real provider drops a stream on demand.
+    """
+    turns = [_cut_off_turn('text'), _refusal('not-stored'), httpx2.Response(200, json=_FINAL_MESSAGE_JSON)]
+    if after_completed_turn:
+        turns.insert(0, httpx2.Response(200, json=_FINAL_MESSAGE_JSON))
+    transport = _ConversationTransport(turns=turns, conversation_items=[])
+
+    await _continue_after_cut_off(transport, after_completed_turn=after_completed_turn, model_name='gpt-5.6-sol')
+
+    refused, resent = transport.bodies[-2:]
+    assert refused['prompt_cache_options']['comparison_response_id'] == 'resp_cut'
+    compared = resent.get('prompt_cache_options', {}).get('comparison_response_id')
+    assert compared == ('resp_final' if after_completed_turn else None)
+
+
+@pytest.mark.vcr(ignore_hosts=['api.openai.com'])
 async def test_openai_previous_response_id_auto_does_not_resend_other_failures(allow_model_requests: None):
-    """Only a 400 is a refusal."""
+    """Only a 400 is a refusal.
+
+    A mock transport stands in for a cassette: no real provider drops a stream on demand.
+    """
     transport = _ConversationTransport(
         turns=[_cut_off_turn('text'), httpx2.Response(422, json={'error': {'message': 'Invalid.'}})],
         conversation_items=[],
@@ -1107,11 +1168,12 @@ async def test_openai_previous_response_id_auto_does_not_resend_other_failures(a
 
 
 @pytest.mark.vcr(ignore_hosts=['api.openai.com'])
+@pytest.mark.parametrize('refused', [False, True], ids=['accepted', 'refused'])
 async def test_openai_previous_response_id_auto_continues_from_a_response_whose_stream_ended_early(
-    allow_model_requests: None,
+    allow_model_requests: None, refused: bool
 ):
     """A stream that ends without its terminal event leaves an `'incomplete'` response the run still acts on, and the
-    next request continues from it.
+    next request continues from it. A refusal of that request is raised.
 
     A mock transport stands in for a cassette: no real provider ends a stream early on demand.
     """
@@ -1122,7 +1184,7 @@ async def test_openai_previous_response_id_auto_continues_from_a_response_whose_
                 content=_lookup_call_events('resp_001', 'call_1', completed=False),
                 headers={'content-type': 'text/event-stream'},
             ),
-            httpx2.Response(200, json=_FINAL_MESSAGE_JSON),
+            _refusal('not-stored') if refused else httpx2.Response(200, json=_FINAL_MESSAGE_JSON),
         ],
         conversation_items=[],
     )
@@ -1139,8 +1201,10 @@ async def test_openai_previous_response_id_auto_continues_from_a_response_whose_
                 await result.get_output()  # pragma: no cover
 
         assert message(history, ModelResponse, index=-2).state == 'incomplete'
-        await agent.run('Continue', message_history=history)
+        with pytest.raises(ModelHTTPError) if refused else nullcontext():
+            await agent.run('Continue', message_history=history)
 
+    assert len(transport.bodies) == 2
     assert transport.bodies[1]['previous_response_id'] == 'resp_001'
     assert transport.bodies[1]['input'] == [
         {'type': 'function_call_output', 'call_id': 'call_1', 'output': 'known value'},
@@ -1195,14 +1259,18 @@ async def test_openai_conversation_id_sends_only_the_history_after_a_cut_off_res
 @pytest.mark.vcr(ignore_hosts=['api.openai.com'])
 @pytest.mark.parametrize('refused', [False, True], ids=['accepted', 'refused'])
 @pytest.mark.parametrize(
-    'created_with', [{'background': True}, {'transport': 'websocket', 'store': True}], ids=['background', 'websocket']
+    ('created_with', 'finish_reason'),
+    [({'background': True}, None), ({'transport': 'websocket', 'store': True}, None), ({}, 'stop')],
+    ids=['background', 'websocket', 'finished'],
 )
-async def test_openai_previous_response_id_auto_continues_from_cut_off_websocket_and_background_responses(
-    allow_model_requests: None, created_with: dict[str, Any], refused: bool
+async def test_openai_previous_response_id_auto_does_not_resend_for_other_interrupted_responses(
+    allow_model_requests: None, created_with: dict[str, Any], finish_reason: FinishReason | None, refused: bool
 ):
-    """A cut-off response created over a WebSocket or in the background is continued from, and a refusal is raised.
+    """A cut-off response created over a WebSocket or in the background, or one that reported a finish reason, is
+    continued from, and a refusal is raised.
 
-    The history of a dropped HTTP stream is marked as created that way.
+    The history of a dropped HTTP stream is marked that way. A mock transport stands in for a cassette: no real
+    provider drops a stream on demand.
     """
     transport = _ConversationTransport(
         turns=[
@@ -1229,7 +1297,8 @@ async def test_openai_previous_response_id_auto_continues_from_cut_off_websocket
 
         cut_off = message(history, ModelResponse, index=-1)
         assert cut_off.state == 'interrupted'
-        marked = replace(cut_off, provider_details={**(cut_off.provider_details or {}), **created_with})
+        details = {**(cut_off.provider_details or {}), **created_with}
+        marked = replace(cut_off, provider_details=details, finish_reason=finish_reason)
         with pytest.raises(ModelHTTPError) if refused else nullcontext():
             await agent.run('Continue', message_history=[*history[:-1], marked])
 
