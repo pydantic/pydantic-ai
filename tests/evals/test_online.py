@@ -354,6 +354,60 @@ async def test_evaluate_decorator_async_callable_instance():
     assert inspect.isawaitable(ctx.output) is False
 
 
+@needs_logfire
+async def test_evaluate_decorator_callable_with_raising_repr(capfire: CaptureLogfire):
+    """A callable exposing both name attributes keeps its default span name without calling `__repr__`."""
+    config = OnlineEvalConfig(emit_otel_events=False)
+    repr_calls: list[str] = []
+
+    class NamedCallable:
+        def __init__(self) -> None:
+            self.__name__ = 'named_callable'
+            self.__qualname__ = 'named_callable_qualname'
+
+        def __call__(self, x: int) -> int:
+            return x * 2
+
+        def __repr__(self) -> str:
+            repr_calls.append('named_callable')
+            raise RuntimeError('`__repr__` must not be called')
+
+    wrapped = config.evaluate(AlwaysTrue())(NamedCallable())
+    assert wrapped(21) == 42
+
+    await wait_for_evaluations()
+
+    assert repr_calls == []
+    span_names = [span['name'] for span in capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)]
+    assert any(name.endswith('.named_callable_qualname') for name in span_names), span_names
+
+
+@needs_logfire
+async def test_evaluate_decorator_callable_without_qualname_with_raising_repr(capfire: CaptureLogfire):
+    """A callable exposing only `__name__` falls back to it without calling `__repr__`."""
+    config = OnlineEvalConfig(emit_otel_events=False)
+    repr_calls: list[str] = []
+
+    class NameOnlyCallable:
+        __name__ = 'name_only_callable'
+
+        def __call__(self, x: int) -> int:
+            return x * 2
+
+        def __repr__(self) -> str:
+            repr_calls.append('name_only_callable')
+            raise RuntimeError('`__repr__` must not be called')
+
+    wrapped = config.evaluate(AlwaysTrue())(NameOnlyCallable())
+    assert wrapped(21) == 42
+
+    await wait_for_evaluations()
+
+    assert repr_calls == []
+    span_names = [span['name'] for span in capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)]
+    assert any(name.endswith('.name_only_callable') for name in span_names), span_names
+
+
 async def test_evaluate_decorator_async_preserves_signature():
     """evaluate() decorator preserves the function's name and docs."""
 
