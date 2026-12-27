@@ -6,11 +6,15 @@ The worker uses `UnsandboxedWorkflowRunner`, so this module doesn't need `skip_t
 
 from __future__ import annotations
 
+import json
+import math
 import uuid
 from collections.abc import AsyncIterator
 from datetime import timedelta
 
 import pytest
+from pydantic import TypeAdapter
+from pydantic_core import to_json
 
 try:
     from temporalio import workflow
@@ -46,6 +50,7 @@ from pydantic_ai_harness.guardrails import (
     ToolGuardrail,
     ToolResultInfo,
 )
+from pydantic_ai_harness.guardrails._shared import RaisedGuardError, RecordedVerdict
 from tests.temporal_utils import temporal_dev_server_cache_dir
 
 pytestmark = [pytest.mark.temporal, pytest.mark.xdist_group(name='harness-temporal-guardrails')]
@@ -286,3 +291,39 @@ async def test_a_replace_verdict_keeps_its_payload_encoding(temporal_env: Workfl
         b'{"value":{"verdict":{"action":"replace","message":null,"replacement":"replaced"},'
         b'"position":0,"replacement_type":null,"raised":null},'
     )
+
+
+def _raised(error: Exception) -> RecordedVerdict:
+    raised = RaisedGuardError.carry(error)
+    assert raised is not None
+    return RecordedVerdict(raised=raised)
+
+
+@pytest.mark.parametrize(
+    'record',
+    [
+        RecordedVerdict(GuardrailResult.allow()),
+        RecordedVerdict(GuardrailResult.block()),
+        RecordedVerdict(GuardrailResult.block('no')),
+        RecordedVerdict(GuardrailResult.retry('again')),
+        RecordedVerdict(GuardrailResult.approve()),
+        RecordedVerdict(GuardrailResult.replace(None), position=1),
+        RecordedVerdict(GuardrailResult.replace({'key': 'a'}), replacement_type='builtins.dict'),
+        _raised(ToolBlocked('lookup', 'not today')),
+        _raised(ApprovalRequired(metadata={'reason': 'refund'})),
+        _raised(InputBlocked('no')),
+    ],
+)
+def test_the_untyped_encoding_matches_the_typed_one(record: RecordedVerdict) -> None:
+    """Temporal encodes a record without its type, and has to write the fields its declared type has."""
+    assert json.loads(to_json(record)) == TypeAdapter(RecordedVerdict).dump_python(record, mode='json')
+
+
+@pytest.mark.parametrize('value', [math.inf, math.nan])
+def test_a_non_finite_replacement_in_each_encoding(value: float) -> None:
+    record = RecordedVerdict(GuardrailResult.replace(value))
+    typed = TypeAdapter(RecordedVerdict).dump_python(record, mode='json')
+    assert typed['verdict']['replacement'] is None
+    # The untyped side writes the constant, as `to_json` does by default and as `replace` payloads always have.
+    constant = b'Infinity' if value == math.inf else b'NaN'
+    assert b'"replacement":' + constant + b'}' in to_json(record)
