@@ -1501,6 +1501,10 @@ def _unavailable(calls: list[int], failures: int) -> FunctionModel:
     return FunctionModel(fn, model_name='fn')
 
 
+class _AppUnavailable(ModelUnavailableError):
+    """An application's own model error, which can't be saved: only Pydantic AI's own classes are rebuilt."""
+
+
 class TestRetryOnModelErrors:
     """`RetryOnModelErrors` has one budget for the task: a failed request is saved, so no replay sends it again."""
 
@@ -1597,6 +1601,29 @@ class TestRetryOnModelErrors:
     async def test_without_the_capability_a_task_retry_sends_the_request_again(self, pgtask_db: PGTaskDatabase) -> None:
         calls: list[int] = []
         agent = Agent(_unavailable(calls, failures=1), name='plain', capabilities=[PGTaskDurability()])
+
+        async def body() -> None:
+            await agent.run('hi')
+
+        _, state = await run_until_finished(pgtask_db, body, max_attempts=2)
+
+        assert state == 'succeeded'
+        assert calls == [1, 2]
+
+    async def test_an_error_that_cannot_be_saved_is_sent_again(self, pgtask_db: PGTaskDatabase) -> None:
+        calls: list[int] = []
+
+        def fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            calls.append(len(calls) + 1)
+            if len(calls) == 1:
+                raise _AppUnavailable('fn', 'unavailable')
+            return ModelResponse(parts=[TextPart(content='answered')])
+
+        agent = Agent(
+            FunctionModel(fn, model_name='fn'),
+            name='unsaved',
+            capabilities=[PGTaskDurability(), RetryOnModelErrors(max_attempts=1)],
+        )
 
         async def body() -> None:
             await agent.run('hi')

@@ -1459,6 +1459,10 @@ async def _run_through_waits(
     raise AssertionError('the task never stopped suspending')  # pragma: no cover
 
 
+class _AppUnavailable(ModelUnavailableError):
+    """An application's own model error, which can't be saved: only Pydantic AI's own classes are rebuilt."""
+
+
 class TestRetryOnModelErrors:
     """`RetryOnModelErrors` has one budget for the task: a failed request is saved, so no replay sends it again."""
 
@@ -1578,6 +1582,29 @@ class TestRetryOnModelErrors:
             await run()
         async with reenter_running_task(absurd, ctx.task_id):
             await run()
+
+        assert calls == [1, 2]
+
+    async def test_an_error_that_cannot_be_saved_is_sent_again(self, absurd: AsyncAbsurd) -> None:
+        calls: list[int] = []
+
+        def fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            calls.append(len(calls) + 1)
+            if len(calls) == 1:
+                raise _AppUnavailable('fn', 'unavailable')
+            return ModelResponse(parts=[TextPart(content='answered')])
+
+        agent = Agent(
+            FunctionModel(fn, model_name='fn'),
+            name='unsaved',
+            capabilities=[AbsurdDurability(), RetryOnModelErrors(max_attempts=1)],
+        )
+
+        async with running_task_context(absurd) as ctx:
+            with pytest.raises(_AppUnavailable):
+                await agent.run('hi')
+        async with reenter_running_task(absurd, ctx.task_id):
+            assert (await agent.run('hi')).output == 'answered'
 
         assert calls == [1, 2]
 
