@@ -13,18 +13,6 @@ from typing import TypeVar
 
 import pytest
 
-try:
-    from temporalio import workflow
-    from temporalio.client import WorkflowHandle
-    from temporalio.common import RetryPolicy
-    from temporalio.testing import WorkflowEnvironment
-    from temporalio.worker import UnsandboxedWorkflowRunner, Worker
-    from temporalio.workflow import ActivityConfig
-
-    from pydantic_ai.durable_exec.temporal import AgentPlugin, PydanticAIPlugin, TemporalDurability
-except ImportError:  # pragma: lax no cover
-    pytest.skip('temporalio not installed', allow_module_level=True)
-
 from pydantic_ai import Agent, DeferredToolRequests
 from pydantic_ai.exceptions import ApprovalRequired, UserError
 from pydantic_ai.messages import (
@@ -48,9 +36,8 @@ from pydantic_ai_harness.guardrails import (
     ToolGuardrail,
     ToolResultInfo,
 )
-from tests.temporal_utils import temporal_dev_server_cache_dir
 
-pytestmark = [pytest.mark.temporal, pytest.mark.xdist_group(name='harness-temporal-guardrails')]
+from ...conftest import try_import
 
 TASK_QUEUE = 'pydantic-ai-harness-guardrails-queue'
 WorkflowT = TypeVar('WorkflowT')
@@ -110,41 +97,12 @@ def _answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
     return ModelResponse(parts=[TextPart(str(prompt.content))])
 
 
-_activity_config = ActivityConfig(
-    start_to_close_timeout=timedelta(seconds=60), retry_policy=RetryPolicy(maximum_attempts=1)
-)
-
-tool_agent: Agent[None, str | DeferredToolRequests] = Agent(
-    FunctionModel(_call_lookup),
-    name='temporal_tool_guardrail',
-    deps_type=type(None),
-    output_type=[str, DeferredToolRequests],
-    capabilities=[
-        ToolGuardrail(guard=_args_guard, result_guard=_result_guard, id='tool'),
-        TemporalDurability[None](activity_config=_activity_config),
-    ],
-)
-
-
-@tool_agent.tool_plain
 def lookup(key: str) -> str:
     return f'value of {key}'
 
 
 def _replace_result(result: ToolResultInfo) -> GuardrailResult:
     return GuardrailResult.replace('replaced')
-
-
-replace_agent = Agent(
-    FunctionModel(_call_lookup),
-    name='temporal_replace_guardrail',
-    deps_type=type(None),
-    capabilities=[
-        ToolGuardrail(result_guard=_replace_result, id='tool'),
-        TemporalDurability[None](activity_config=_activity_config),
-    ],
-)
-replace_agent.tool_plain(lookup)
 
 
 def _input_guard(prompt: str) -> bool:
@@ -159,49 +117,98 @@ def _output_guard(output: object) -> bool:
     return output != 'output:block'
 
 
-run_agent = Agent(
-    FunctionModel(_answer),
-    name='temporal_run_guardrails',
-    deps_type=type(None),
-    capabilities=[
-        InputGuardrail(guard=_input_guard, id='input'),
-        OutputGuardrail(guard=_output_guard, id='output'),
-        TemporalDurability[None](activity_config=_activity_config),
-    ],
-)
+with try_import() as imports_successful:
+    from temporalio import workflow
+    from temporalio.client import WorkflowHandle
+    from temporalio.common import RetryPolicy
+    from temporalio.testing import WorkflowEnvironment
+    from temporalio.worker import UnsandboxedWorkflowRunner, Worker
+    from temporalio.workflow import ActivityConfig
+
+    from pydantic_ai.durable_exec.temporal import AgentPlugin, PydanticAIPlugin, TemporalDurability
+    from tests.temporal_utils import temporal_dev_server_cache_dir
+
+    _activity_config = ActivityConfig(
+        start_to_close_timeout=timedelta(seconds=60), retry_policy=RetryPolicy(maximum_attempts=1)
+    )
+
+    tool_agent: Agent[None, str | DeferredToolRequests] = Agent(
+        FunctionModel(_call_lookup),
+        name='temporal_tool_guardrail',
+        deps_type=type(None),
+        output_type=[str, DeferredToolRequests],
+        capabilities=[
+            ToolGuardrail(guard=_args_guard, result_guard=_result_guard, id='tool'),
+            TemporalDurability[None](activity_config=_activity_config),
+        ],
+    )
+
+    tool_agent.tool_plain(lookup)
+
+    replace_agent = Agent(
+        FunctionModel(_call_lookup),
+        name='temporal_replace_guardrail',
+        deps_type=type(None),
+        capabilities=[
+            ToolGuardrail(result_guard=_replace_result, id='tool'),
+            TemporalDurability[None](activity_config=_activity_config),
+        ],
+    )
+    replace_agent.tool_plain(lookup)
+
+    run_agent = Agent(
+        FunctionModel(_answer),
+        name='temporal_run_guardrails',
+        deps_type=type(None),
+        capabilities=[
+            InputGuardrail(guard=_input_guard, id='input'),
+            OutputGuardrail(guard=_output_guard, id='output'),
+            TemporalDurability[None](activity_config=_activity_config),
+        ],
+    )
+
+    @workflow.defn
+    class ToolGuardrailWorkflow:
+        @workflow.run
+        async def run(self, key: str) -> str:
+            try:
+                result = await tool_agent.run(key)
+            except ToolBlocked as blocked:
+                return f'{blocked.tool_name} raised: {blocked.reason}'
+            except UserError:
+                return 'verdict refused'
+            # A non-finite replacement has no text for the model to repeat, so report the value the workflow holds.
+            for message in result.all_messages():
+                for part in message.parts:
+                    if isinstance(part, ToolReturnPart) and isinstance(part.content, float):
+                        return f'lookup returned {part.content}'
+            output = result.output
+            if isinstance(output, str):
+                return output
+            metadata = ''.join(f' ({value["reason"]})' for value in output.metadata.values())
+            return f'approval needed: {output.approvals[0].tool_name}{metadata}'
+
+    @workflow.defn
+    class ReplaceGuardrailWorkflow:
+        @workflow.run
+        async def run(self, key: str) -> str:
+            return (await replace_agent.run(key)).output
+
+    @workflow.defn
+    class RunGuardrailsWorkflow:
+        @workflow.run
+        async def run(self, prompt: str) -> str:
+            try:
+                return (await run_agent.run(prompt)).output
+            except (InputBlocked, OutputBlocked) as blocked:
+                return f'{type(blocked).__name__}: {blocked}'
 
 
-@workflow.defn
-class ToolGuardrailWorkflow:
-    @workflow.run
-    async def run(self, key: str) -> str:
-        try:
-            output = (await tool_agent.run(key)).output
-        except ToolBlocked as blocked:
-            return f'{blocked.tool_name} raised: {blocked.reason}'
-        except UserError:
-            return 'verdict refused'
-        if isinstance(output, str):
-            return output
-        metadata = ''.join(f' ({value["reason"]})' for value in output.metadata.values())
-        return f'approval needed: {output.approvals[0].tool_name}{metadata}'
-
-
-@workflow.defn
-class ReplaceGuardrailWorkflow:
-    @workflow.run
-    async def run(self, key: str) -> str:
-        return (await replace_agent.run(key)).output
-
-
-@workflow.defn
-class RunGuardrailsWorkflow:
-    @workflow.run
-    async def run(self, prompt: str) -> str:
-        try:
-            return (await run_agent.run(prompt)).output
-        except (InputBlocked, OutputBlocked) as blocked:
-            return f'{type(blocked).__name__}: {blocked}'
+pytestmark = [
+    pytest.mark.temporal,
+    pytest.mark.xdist_group(name='harness-temporal-guardrails'),
+    pytest.mark.skipif(not imports_successful(), reason='temporalio not installed'),
+]
 
 
 @pytest.fixture(scope='module')
@@ -239,6 +246,8 @@ async def worker(temporal_env: WorkflowEnvironment) -> AsyncIterator[None]:
         ('result:block', 'blocked by the guard'),
         ('result:retry', '{"error":"try another key"}'),
         ('result:replace', 'replaced'),
+        ('result:replace-inf', 'lookup returned inf'),
+        ('result:replace-nan', 'lookup returned nan'),
         ('result:approve', 'verdict refused'),
         ('result:raise', 'lookup raised: not today'),
     ],
