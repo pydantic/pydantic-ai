@@ -207,8 +207,8 @@ async def test_separate_budget_siblings_in_their_own_tasks_share_the_parent_limi
         deps_type=type(None),
         capabilities=[
             meeting_children(child_requests),
-            # The run fails with a sibling still in flight, which can leave Prefect's result file open. Nothing here
-            # reads a stored result.
+            # Nothing here reads a stored result. The run cancels a sibling still in flight, and cancelling a task while
+            # `anyio.open_file` opens Prefect's result file leaves the file open.
             PrefectDurability[None](model_task_config=unpersisted, tool_task_config=unpersisted),
         ],
     )
