@@ -100,6 +100,8 @@ This applies to a search over `StepPersistence` snapshots. `StepPersistence` sav
 
 `SnapshotHistorySource` replays a run's `complete` snapshots in order and adds only what each snapshot holds beyond what it has collected so far. A message that compaction keeps, such as the first request, is in the record once. Messages are matched on a content hash, because durable executors (Temporal, DBOS) re-instantiate messages between steps, and part by part where a compaction merges or edits them. The hash leaves out what core adds to a message after it is first saved (timestamps, run ids, instruction changes appended by `on_change='append'`), and the later copy is kept.
 
+`SnapshotHistorySource` leaves out and logs a snapshot holding a message that fails its [digest check](../step_persistence/), whether it searches one conversation or all of them.
+
 These stay out of the record:
 
 - `interrupted` snapshots (unsettled tool work, synthesized tool returns).
@@ -114,15 +116,12 @@ These stay out of the record:
 
 `ConversationStoreHistorySource` searches the conversations saved in a [`ConversationStore`](../conversation_store/): the in-memory, SQLite, PostgreSQL and MongoDB stores, or your own. It reads through the store's methods, writes nothing and needs no schema. [Usage](#usage) shows it in use.
 
-Over all conversations, one holding a message that fails its [digest check](../conversation_store/) is left out and a warning is logged; a search of that conversation alone raises `ValueError`.
-
-`SnapshotHistorySource` leaves out and logs a snapshot holding a message that fails its [digest check](../step_persistence/), whether it searches one conversation or all of them.
-
 - **Owner.** `conversation_scope` is required. The source passes it as `scope=` to the store's reads, under `scope='all'` and `scope='conversation'` alike, and the store treats a conversation saved with another scope as one it does not have. Your application chooses the value. Build the source per request to serve several owners. `None` searches every owner's conversations: use it only for a store that holds one principal's history, since conversation-scoped search then trusts the run's `conversation_id`.
 - **Current history only.** The search covers the history `store.load` returns, not the [branches](../conversation_store/) a conversation has left. That includes a history your app rewrote and saved, by compacting it for instance: the messages it replaced stay stored on a left branch that the search does not reach.
 - **Forks.** A message that a fork shares with its source is returned once, under the most recently saved in-scope conversation that holds it. The surrounding messages stay within what that conversation contributes: a fork listed after its source shows only what it added.
 - **Cost.** Each search loads the full history of every conversation in scope, then ranks the newest `max_scanned_messages` (2,000 by default) with the same BM25 as the search over a `HistorySource`, taking conversations from the most recently saved. Set it on the source, not on `ConversationSearch`. When older messages were left out, the tool result says so. Deleted conversations are not searched.
 - **Run ids.** A match names the run that added its message, and `run_id` searches only that run's messages.
+- **Damaged messages.** Over all conversations, one holding a message that fails its [digest check](../conversation_store/) is left out and a warning is logged; a search of that conversation alone raises `ValueError`.
 
 ## Indexed search
 
