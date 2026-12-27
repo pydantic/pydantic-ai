@@ -431,7 +431,11 @@ class PromptSurface(io.StringIO):
         above = self.transcript.rows(item, width=self.view.width)[:row]
         wraps = self.transcript.continued(item, width=self.view.width)
         decoder = TranscriptDecoder()
-        preceding = [decoder.decode_line(text).plain for text in above]
+        preceding: list[str] = []
+        for index, text in enumerate(above):
+            code = self.transcript.code_row(item, index, width=self.view.width)
+            line = decoder.decode_line(text) if code is None or code.line is None else code.line.text
+            preceding.append(line.plain)
         flags = list(wraps[: len(above)])
         if through.stop > through.start:
             preceding.append(cells_text(frame, through, joins=joins, code=self._code_rows, whole=through))

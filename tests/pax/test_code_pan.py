@@ -274,6 +274,17 @@ def test_selected_code_is_found_in_the_source() -> None:
     assert (source[start:stop], start) == (LONG, source.index(LONG)), 'not the `alpha` above it'
 
 
+def test_code_scrolled_off_the_top_counts_towards_repeated_words() -> None:
+    prose = [f'line {letter}' for letter in 'abcdefgh']
+    source = '\n\n'.join([f'```\n{LONG}\n```', *prose, 'hotel'])
+    screen = screen_with(source, height=12)
+    assert not any('→' in line for line in screen.lines()), 'the code is off screen'
+    row = screen.lines().index('hotel') + 1
+    clicks(screen, 2, row, 2)
+    [(_, start, stop)] = screen.surface.selected_spans()
+    assert (source[start:stop], start) == ('hotel', source.rindex('hotel')), 'not the `hotel` in the code'
+
+
 def test_a_url_the_edge_cuts_does_not_open() -> None:
     screen = screen_with('```\nab https://x.example/page\n```')
     send(screen, press(8, 2), release(8, 2))
