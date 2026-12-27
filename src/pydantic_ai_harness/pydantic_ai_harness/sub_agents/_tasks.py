@@ -61,6 +61,7 @@ from pydantic_ai_harness._report_delivery import (
 )
 from pydantic_ai_harness._task_report import TaskOutputPart, TaskQuestionPart, make_task_output, make_task_question
 from pydantic_ai_harness.step_persistence import StepPersistence, StepStore
+from pydantic_ai_harness.step_persistence._messages import MessageDigestMismatch
 from pydantic_ai_harness.step_persistence.conversations import process_running
 from pydantic_ai_harness.sub_agents._errors import format_classified_error
 from pydantic_ai_harness.sub_agents._events import DelegationOutcome, bounded_text
@@ -910,10 +911,19 @@ class DelegationTasks:
 
     async def _settle_interrupted(self, record: DelegationTask) -> None:
         """Settle a saved child that was still running when its process exited."""
+        unread_history = False
         if self.step_store is not None:
-            snapshot = await self.step_store.latest_snapshot(run_id=record.run_id, include_interrupted=True)
-            if snapshot is not None:
-                record.messages = snapshot.messages
+            try:
+                snapshot = await self.step_store.latest_snapshot(run_id=record.run_id, include_interrupted=True)
+            except MessageDigestMismatch as error:
+                # The task keeps the history in its own file, so one damaged row doesn't stop the other tasks loading.
+                logging.getLogger(__name__).warning(
+                    'Could not read the saved step history of delegation task %r: %s', record.id, error
+                )
+                unread_history = True
+            else:
+                if snapshot is not None:
+                    record.messages = snapshot.messages
         record.status, record.outcome = 'finished', 'cancelled'
         record.output = (
             'Execution interrupted by process exit while waiting for an answer to:\n'
@@ -921,6 +931,8 @@ class DelegationTasks:
             if record.pending_question is not None
             else 'Execution interrupted by process exit. Inspect effects before resuming.'
         )
+        if unread_history:
+            record.output += " The task's saved step history could not be read."
         record.pending_question = None
         record.finished_at = time.time()
         record.usage = _history_usage(record.messages)
