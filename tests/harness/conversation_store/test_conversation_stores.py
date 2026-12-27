@@ -612,6 +612,7 @@ async def test_a_load_from_media_put_during_a_save_is_checked(tmp_path: Path) ->
         await store.save(Conversation(messages=[_large('b')], conversation_id='new'))
         started.set()
 
+    assert outcomes == ['checked'] * 3
     assert await store.read_record('copy') is None
 
 

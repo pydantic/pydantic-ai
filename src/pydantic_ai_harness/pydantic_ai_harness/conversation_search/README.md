@@ -100,8 +100,6 @@ This applies to a search over `StepPersistence` snapshots. `StepPersistence` sav
 
 `SnapshotHistorySource` replays a run's `complete` snapshots in order and adds only what each snapshot holds beyond what it has collected so far. A message that compaction keeps, such as the first request, is in the record once. Messages are matched on a content hash, because durable executors (Temporal, DBOS) re-instantiate messages between steps, and part by part where a compaction merges or edits them. The hash leaves out what core adds to a message after it is first saved (timestamps, run ids, instruction changes appended by `on_change='append'`), and the later copy is kept.
 
-`SnapshotHistorySource` leaves out and logs a snapshot holding a message that fails its [digest check](../step_persistence/), whether it searches one conversation or all of them.
-
 These stay out of the record:
 
 - `interrupted` snapshots (unsettled tool work, synthesized tool returns).

@@ -254,7 +254,8 @@ For history saved in a `ConversationStore`, pass
 `ConversationStoreHistorySource(store, conversation_scope=user_id)`. `conversation_scope` is required: it limits
 every search to conversations saved with that `scope`, and `None` means every owner. Build it per run for a
 multi-tenant app. It searches each conversation's current history (not left branches), returns a forked history
-once, and takes its own `max_scanned_messages`.
+once, and takes its own `max_scanned_messages`. A conversation holding a stored message that doesn't match its
+SHA-256 key is left out of the search and logged as a warning; any other read error still fails the search.
 
 To search a whole history without loading it, pass a `SearchableHistorySource`: an object whose async
 `search(query, *, conversation_id, run_id, limit, context_lines)` returns `HistoryMatch`es from your

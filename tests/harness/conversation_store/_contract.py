@@ -56,10 +56,6 @@ class Backend:
     """Whether a record write that conflicts leaves none of its entries behind."""
 
 
-def _answer(text: str) -> ModelResponse:
-    return ModelResponse(parts=[TextPart(text)])
-
-
 def _prompt(text: str) -> ModelRequest:
     return ModelRequest(parts=[UserPromptPart(text)])
 
@@ -215,7 +211,7 @@ class ConversationStoreContract:
 
     async def test_a_save_that_reads_further_back_compares_without_checking(self, backend: Backend) -> None:
         request, follow_up = _prompt('keep the files'), _prompt('and the logs')
-        stored = Conversation(messages=[request, follow_up, _answer('done')])
+        stored = Conversation(messages=[request, follow_up, ModelResponse(parts=[TextPart('done')])])
         await backend.store.save(stored)
         # A space changes the stored text and leaves the message it loads as, so the comparison still matches.
         await backend.edit_messages('"content":"keep the files"', '"content": "keep the files"')
