@@ -9,7 +9,8 @@ from typing import TYPE_CHECKING, ClassVar, Literal, TypeAlias, TypeVar
 
 from pydantic_ai._capability_parts import check_operator_text
 from pydantic_ai._utils import replace_no_init
-from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, CapabilityState
+from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, CapabilityState, DurableTraits
+from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     InstructionCapabilityPart,
@@ -53,6 +54,13 @@ DEFAULT_WRAP_UP_PROMPT = (
     'Give your final answer now with what you have, and say what is left unfinished.'
 )
 """What `WrapUpAtLimits` tells the model on the final request, unless `prompt` is set."""
+
+_LARGEST_STEP_PATCH = 'pydantic_ai_harness.wrap_up_at_limits.largest_step'
+"""Patch ID marking durable histories whose `tool_calls_limit` reserve counts the calls of the run's largest step.
+
+The larger reserve can make an earlier request the last, which changes what workflow code does after it, such as
+running an event stream handler's activity. So a run recorded before reserves only for its largest batch.
+"""
 
 _Amount = TypeVar('_Amount', int, Decimal)
 
@@ -167,6 +175,9 @@ class WrapUpAtLimits(AbstractCapability[AgentDepsT]):
             timeout_margin=max(margins) if margins else None,
         )
 
+    def durable_traits(self) -> DurableTraits:
+        return DurableTraits(replay_patches=(_LARGEST_STEP_PATCH,))
+
     def get_ordering(self) -> CapabilityOrdering:
         # Inside the compactions that can make model requests, so a summary charged to the run's usage
         # is counted before this decides whether the request is the last.
@@ -209,7 +220,7 @@ class WrapUpAtLimits(AbstractCapability[AgentDepsT]):
         # A provider-resume turn ends in a suspended `ModelResponse` and continues the request before it.
         if not messages or not isinstance(messages[-1], ModelRequest):
             return request_context
-        limit = self._wrap_up_reason(ctx, messages)
+        limit = await self._wrap_up_reason(ctx, messages)
         if limit is None:
             return request_context
         ctx.instrumentation.record_decision('run wrapped up', attributes={'pydantic_ai.wrap_up_at_limits.limit': limit})
@@ -225,13 +236,15 @@ class WrapUpAtLimits(AbstractCapability[AgentDepsT]):
             settings['tool_choice'] = 'none'
         return replace(request_context, model_settings=settings)
 
-    def _wrap_up_reason(self, ctx: RunContext[AgentDepsT], messages: list[ModelMessage]) -> LimitName | None:
+    async def _wrap_up_reason(self, ctx: RunContext[AgentDepsT], messages: list[ModelMessage]) -> LimitName | None:
         # Measured before the usage limits are checked, so this request's time is recorded even when one fires.
         time_up = self._record_time_and_check(ctx)
         if ctx.usage_limits is not None:
             prompt_tokens = len(self.prompt) // CHARS_PER_TOKEN
             responses = _run_responses(messages, ctx.run_id)
             largest_step = self._record_tool_calls(ctx)
+            if not await replay_patched(ctx, _LARGEST_STEP_PATCH):
+                largest_step = 0
             limit = _limit_reached(ctx.usage, ctx.usage_limits, responses, prompt_tokens, largest_step)
             if limit is not None:
                 return limit

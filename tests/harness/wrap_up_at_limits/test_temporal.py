@@ -23,9 +23,9 @@ from pydantic_ai.usage import UsageLimits
 pytest.importorskip('temporalio')
 
 from temporalio import workflow
-from temporalio.client import Client
+from temporalio.client import Client, WorkflowHistory
 from temporalio.testing import WorkflowEnvironment
-from temporalio.worker import Replayer, Worker
+from temporalio.worker import Replayer, UnsandboxedWorkflowRunner, Worker
 from temporalio.worker.workflow_sandbox import SandboxedWorkflowRunner, SandboxRestrictions
 
 from pydantic_ai.durable_exec.temporal import PydanticAIPlugin, PydanticAIWorkflow, TemporalDurability
@@ -34,6 +34,13 @@ from tests.harness._temporal import ignore_source_reads_left_open, skip_temporal
 from tests.temporal_utils import temporal_dev_server_cache_dir
 
 from ._messages import wrap_ups
+from .main_recorded_temporal import (
+    BRANCH_ON_WRAP_UP_ID,
+    EVENT_STREAM_HANDLER_ID,
+    HISTORIES,
+    BranchOnWrapUpWorkflow,
+    EventStreamHandlerWorkflow,
+)
 
 pytestmark = [
     pytest.mark.temporal,
@@ -136,5 +143,31 @@ async def test_wraps_up_in_workflow_code_and_survives_replay(case: Case, limit: 
     # Replaying re-runs the hooks in workflow code against the workflow clock and the replayed usage; a different
     # decision would be a nondeterminism error.
     replayer = Replayer(workflows=[WrapUpWorkflow], plugins=[PydanticAIPlugin()], workflow_runner=runner)
+    replay = await replayer.replay_workflow(history, raise_on_replay_failure=False)
+    assert replay.replay_failure is None
+
+
+# `WorkflowHistory.from_json` parses the payloads' standard Base64 with `protobuf`'s URL-safe decoder, which Python 3.15
+# warns about; it decodes them the same.
+@pytest.mark.filterwarnings('ignore:invalid character .* in URL-safe Base64 data:FutureWarning')
+@pytest.mark.parametrize(
+    'workflow_id, workflow_cls',
+    [
+        (EVENT_STREAM_HANDLER_ID, EventStreamHandlerWorkflow),
+        (BRANCH_ON_WRAP_UP_ID, BranchOnWrapUpWorkflow),
+    ],
+)
+async def test_histories_recorded_before_the_largest_step_reserve_replay(
+    workflow_id: str, workflow_cls: type[EventStreamHandlerWorkflow | BranchOnWrapUpWorkflow]
+) -> None:
+    """A run recorded before the reserve counted its largest step isn't wrapped up any earlier on replay.
+
+    Wrapping up would schedule an activity the history doesn't have: the event stream handler's in one workflow, and
+    in the other the one the workflow runs itself when `wrapped_up_by` returns a limit.
+    """
+    history = WorkflowHistory.from_json(workflow_id, (HISTORIES / f'{workflow_id}.json').read_text())
+    replayer = Replayer(
+        workflows=[workflow_cls], plugins=[PydanticAIPlugin()], workflow_runner=UnsandboxedWorkflowRunner()
+    )
     replay = await replayer.replay_workflow(history, raise_on_replay_failure=False)
     assert replay.replay_failure is None
