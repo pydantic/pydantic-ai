@@ -19,10 +19,7 @@ from pydantic_ai_harness import Agent37Sandbox
 
 from .test_agent37_sandbox import Agent37Wire, exec_result, run_locally
 
-pytestmark = [
-    pytest.mark.skipif(os.name != 'posix', reason='needs a POSIX host'),
-    pytest.mark.subprocess(reason='The shell commands and the supervisor that move the bytes run as real processes'),
-]
+pytestmark = pytest.mark.skipif(os.name != 'posix', reason='needs a POSIX host')
 
 PIECE_SIZE = 16 * 1024
 DATA = os.urandom(20 * PIECE_SIZE + 5)
