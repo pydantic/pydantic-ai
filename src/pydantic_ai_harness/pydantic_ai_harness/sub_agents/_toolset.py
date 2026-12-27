@@ -25,6 +25,7 @@ from pydantic_ai._run_context import permission_layers  # Private core waiver, #
 # Private import, under a recorded waiver until #18151's public shape: there is no public read of the tool calls
 # reserved against a shared usage.
 from pydantic_ai._usage_reservations import reserved_requests, reserved_tool_calls, reserving_all
+from pydantic_ai._usage_view import root_usage
 from pydantic_ai._utils import replace_no_init
 from pydantic_ai.agent import AbstractAgent, AgentRunResult, EventStreamHandler
 from pydantic_ai.capabilities import (
@@ -205,7 +206,10 @@ it runs under its own budget alone. `_ParentLimits` checks these limits as it ru
 """
 
 _separate_usage: dict[int, list[RunUsage]] = {}
-"""The separate usage of each delegation still running, by the `id` of the usage it's added to when it ends."""
+"""The separate usage of each delegation still running, by the `id` of the usage it's added to when it ends.
+
+By its `root_usage`, as a durable unit holds a view of the run's usage, and sibling delegations may run in different units.
+"""
 
 
 def _live_usage(usage: RunUsage) -> RunUsage:
@@ -215,7 +219,7 @@ def _live_usage(usage: RunUsage) -> RunUsage:
     still running under it have counted separately so far, with what's reserved against those.
     """
     total = usage + RunUsage(requests=reserved_requests(usage), tool_calls=reserved_tool_calls(usage))
-    for separate in _separate_usage.get(id(usage), ()):
+    for separate in _separate_usage.get(id(root_usage(usage)), ()):
         total = total + _live_usage(separate)
     return total
 
@@ -246,7 +250,7 @@ def _apply_limits_above(
         reserving.enter_context(reserving_all())
     registered: tuple[int, list[RunUsage]] | None = None
     if separate is not None and limits_above:
-        key = id(ctx.usage)
+        key = id(root_usage(ctx.usage))
         siblings = _separate_usage.setdefault(key, [])
         siblings.append(separate)
         registered = key, siblings

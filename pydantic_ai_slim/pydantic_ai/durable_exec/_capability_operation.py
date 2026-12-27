@@ -7,8 +7,10 @@ from collections.abc import Awaitable, Callable, Iterable, Iterator, Sequence
 from dataclasses import KW_ONLY, dataclass, field, fields, replace
 from functools import partial, update_wrapper, wraps
 from itertools import accumulate
-from typing import TYPE_CHECKING, Any, Generic, ParamSpec, Self, TypeVar, cast, get_type_hints
+from typing import TYPE_CHECKING, Annotated, Any, Generic, ParamSpec, Self, TypeVar, cast, get_type_hints
 from weakref import WeakKeyDictionary
+
+from pydantic import Field
 
 from pydantic_ai._enqueue import RecordedSideEffects
 from pydantic_ai._function_schema import (
@@ -115,6 +117,7 @@ class CapabilityOperationResult(Generic[ResultT]):
     _: KW_ONLY
     usage_delta: RunUsage
     side_effects: RecordedSideEffects = field(default=None, compare=False)
+    usage_unit: Annotated[str | None, Field(exclude_if=lambda unit: unit is None)] = None
 
 
 def capability_operation_result_type(result_type: object) -> type[CapabilityOperationResult[Any]]:

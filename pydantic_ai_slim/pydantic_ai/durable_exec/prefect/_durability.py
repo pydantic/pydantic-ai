@@ -132,6 +132,8 @@ class PrefectDurability(BaseDurabilityCapability[AgentDepsT]):
     def in_durable_context(self) -> bool:
         return FlowRunContext.get() is not None
 
+    _records_unit_usage = True
+
     @property
     def in_durable_unit(self) -> bool:
         return TaskRunContext.get() is not None or super().in_durable_unit

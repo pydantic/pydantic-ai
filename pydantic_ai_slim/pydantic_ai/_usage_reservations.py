@@ -27,6 +27,8 @@ from copy import deepcopy
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
+from ._usage_view import root_usage
+
 if TYPE_CHECKING:
     from .messages import ToolCallPart
     from .usage import RunUsage, UsageLimits
@@ -59,13 +61,13 @@ something against it, and a reservation keeps its `RunUsage` alive, so the `id` 
 
 
 def _reserve(usage: RunUsage, *, tool_calls: int = 0, requests: int = 0) -> None:
-    entry = _reserved.setdefault(id(usage), _Reserved())
+    entry = _reserved.setdefault(id(root_usage(usage)), _Reserved())
     entry.tool_calls += tool_calls  # usage-attribution: a reservation count in the side table, not a run's usage
     entry.requests += requests  # usage-attribution: a reservation count in the side table, not a run's usage
 
 
 def _unreserve(usage: RunUsage, *, tool_calls: int = 0, requests: int = 0) -> None:
-    key = id(usage)
+    key = id(root_usage(usage))
     entry = _reserved[key]
     entry.tool_calls -= tool_calls
     entry.requests -= requests
@@ -151,7 +153,7 @@ def reserved_tool_calls(usage: RunUsage) -> int:
     delegate its own budget on top of `usage` starts that budget from `usage.tool_calls + reserved_tool_calls(usage)`,
     so the calls already in flight, like the one running the delegate, don't come out of it.
     """
-    entry = _reserved.get(id(usage))
+    entry = _reserved.get(id(root_usage(usage)))
     return entry.tool_calls if entry is not None else 0
 
 
@@ -162,7 +164,7 @@ def reserved_requests(usage: RunUsage) -> int:
     a delegate its own budget on top of `usage` starts that budget from `usage.requests + reserved_requests(usage)`,
     so the request already in flight, like the one whose hook runs the delegate, doesn't come out of it.
     """
-    entry = _reserved.get(id(usage))
+    entry = _reserved.get(id(root_usage(usage)))
     return entry.requests if entry is not None else 0
 
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator, Callable, Sequence
 
 from pydantic_ai import Agent
@@ -9,6 +10,7 @@ from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCall
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness.sub_agents import SubAgent, SubAgents, TaskControl
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from ._sent import sent_texts
 
@@ -115,3 +117,30 @@ def budgeted_children(works: list[str], *, managed: bool = True) -> SubAgents[No
         task_control=TaskControl() if managed else None,
         agent_folders=None,
     )
+
+
+def meeting_children(requests: list[None]) -> SubAgents[None]:
+    """`SubAgents` whose two parallel `worker` delegations, each on its own budget, meet between their two requests.
+
+    So each comes to its second request while the other is still running. `requests` gets an entry per request made.
+    """
+    arrived: list[None] = []
+    both = asyncio.Event()
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        requests.append(None)
+        if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+            return ModelResponse(parts=[TextPart('worked')])
+        return ModelResponse(parts=[ToolCallPart('meet', tool_call_id='meet')])
+
+    child = Agent(FunctionModel(respond), name='worker')
+
+    @child.tool_plain
+    async def meet() -> str:
+        arrived.append(None)
+        if len(arrived) == 2:
+            both.set()
+        await asyncio.wait_for(both.wait(), timeout=READINESS_WAIT_TIMEOUT)
+        return 'met'
+
+    return SubAgents[None](agents=[SubAgent(child, usage_limits=UsageLimits(request_limit=5))], agent_folders=None)

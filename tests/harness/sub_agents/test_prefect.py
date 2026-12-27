@@ -7,18 +7,20 @@ from collections.abc import Sequence
 import pytest
 
 from pydantic_ai import Agent
+from pydantic_ai.exceptions import UsageLimitExceeded
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness.sub_agents import SubAgent, SubAgents
 from tests.conftest import try_import
 
-from ._delegation import budgeted_children, delegate_in_parallel, delegating_each
+from ._delegation import budgeted_children, delegate_in_parallel, delegating_each, meeting_children
 
 with try_import() as imports_successful:
     from prefect import flow
     from prefect.context import TaskRunContext
 
-    from pydantic_ai.durable_exec.prefect import PrefectDurability
+    from pydantic_ai.durable_exec.prefect import PrefectDurability, TaskConfig
 
 pytestmark = [
     pytest.mark.xdist_group(name='prefect'),
@@ -193,3 +195,29 @@ async def test_parallel_unmanaged_children_stay_within_their_tool_call_budgets(
     output = await run()
     assert output.count('worked') == 2
     assert works == ['work', 'work']
+
+
+async def test_separate_budget_siblings_in_their_own_tasks_share_the_parent_limit(prefect_test_server: None) -> None:
+    """Delegations that run in separate tasks still count each other's usage against the parent's limits."""
+    child_requests: list[None] = []
+    unpersisted = TaskConfig(persist_result=False)
+    agent = Agent(
+        delegate_in_parallel('worker', 2),
+        name='subagents_prefect_sibling_limit',
+        deps_type=type(None),
+        capabilities=[
+            meeting_children(child_requests),
+            # The run fails with a sibling still in flight, which can leave Prefect's result file open. Nothing here
+            # reads a stored result.
+            PrefectDurability[None](model_task_config=unpersisted, tool_task_config=unpersisted),
+        ],
+    )
+
+    @flow(name='subagents_prefect_sibling_limit')
+    async def delegating() -> str:
+        return (await agent.run('go', usage_limits=UsageLimits(request_limit=3))).output
+
+    with pytest.raises(UsageLimitExceeded, match='request_limit of 3'):
+        await delegating()
+    # The parent made one request, so the limit has room for one each; the second of either would pass it.
+    assert len(child_requests) == 2

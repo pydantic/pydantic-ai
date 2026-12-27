@@ -18,7 +18,7 @@ from pydantic_ai.capabilities import (
 )
 from pydantic_ai.capabilities.instrumentation import Instrumentation
 from pydantic_ai.durable_exec import WorkspaceCall, WorkspaceCallResult
-from pydantic_ai.exceptions import UserError
+from pydantic_ai.exceptions import UsageLimitExceeded, UserError
 from pydantic_ai.messages import (
     ModelMessage,
     ModelResponse,
@@ -31,6 +31,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.toolsets import DynamicToolset
+from pydantic_ai.usage import UsageLimits
 from pydantic_ai.workspaces import Workspace
 from pydantic_ai_harness import DenyUnanswered
 from pydantic_ai_harness.ask_user import AskUser
@@ -46,6 +47,7 @@ from tests.harness.sub_agents._delegation import (
     budgeted_children,
     delegate_each,
     delegate_in_parallel,
+    meeting_children,
     worker,
 )
 from tests.harness.sub_agents._dynamic import POET_CALLS, POET_RESULT, creator
@@ -855,3 +857,23 @@ async def test_a_durable_delegate_to_self_runs_under_its_own_managed_layer(
         return (await agent.run('Delegate it')).output
 
     assert await workflow() == 'A managed permission rule denied this command, so it did not run. Do not retry it.'
+
+
+async def test_separate_budget_siblings_in_their_own_units_share_the_parent_limit(dbos: DBOS) -> None:
+    """Delegations that run in separate units still count each other's usage against the parent's limits."""
+    child_requests: list[None] = []
+    agent = Agent(
+        delegate_in_parallel('worker', 2),
+        name='subagents_sibling_limit',
+        deps_type=type(None),
+        capabilities=[meeting_children(child_requests), DBOSDurability[None]()],
+    )
+
+    @DBOS.workflow(name='subagents_sibling_limit')
+    async def workflow() -> str:
+        return (await agent.run('go', usage_limits=UsageLimits(request_limit=3))).output
+
+    with pytest.raises(UsageLimitExceeded, match='request_limit of 3'):
+        await workflow()
+    # The parent made one request, so the limit has room for one each; the second of either would pass it.
+    assert len(child_requests) == 2

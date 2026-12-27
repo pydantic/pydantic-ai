@@ -6073,13 +6073,8 @@ class UsageDelegationWorkflow:
         return result.usage
 
 
-async def test_delegate_agent_usage_is_not_merged_back_from_activity(client: Client):
-    """Pins the documented Temporal limitation: `ctx.usage` mutations inside an activity are lost.
-
-    A tool running inside an activity gets a deserialized copy of the run's `RunUsage`, so the
-    usage a delegate agent accrues through `usage=ctx.usage` never reaches the workflow-side run:
-    the delegate's 100 input tokens, 10 output tokens, and its request are missing from the
-    workflow result, while the same agent run in-process (below) counts them.
+async def test_delegate_agent_usage_is_counted_from_activity(client: Client):
+    """What a tool adds to `ctx.usage` inside an activity reaches the run in the activity's result.
 
     See https://github.com/pydantic/pydantic-ai/issues/16262.
     """
@@ -6094,10 +6089,54 @@ async def test_delegate_agent_usage_is_not_merged_back_from_activity(client: Cli
             id=UsageDelegationWorkflow.__name__,
             task_queue=TASK_QUEUE,
         )
-    assert workflow_usage == snapshot(RunUsage(input_tokens=10, output_tokens=2, requests=2, tool_calls=1))
+    assert workflow_usage == snapshot(RunUsage(requests=3, input_tokens=110, output_tokens=12, tool_calls=1))
 
     in_process_result = await usage_delegation_agent.run('delegate please')
-    assert in_process_result.usage == snapshot(RunUsage(requests=3, input_tokens=110, output_tokens=12, tool_calls=1))
+    assert in_process_result.usage == workflow_usage
+
+
+class SpendingOperations(AbstractCapability[None]):
+    id = 'spending_operations'
+
+    async def before_run(self, ctx: RunContext[None]) -> None:
+        await asyncio.gather(self.delegate(ctx), self.delegate(ctx), self.count(ctx))
+
+    @durable_operation('delegate')
+    async def delegate(self, ctx: RunContext[None]) -> None:
+        await _usage_delegate_agent.run('delegate this', usage=ctx.usage)
+
+    @durable_operation('count')
+    async def count(self, ctx: RunContext[None]) -> None:
+        ctx.usage.input_tokens += 7
+
+
+_spending_operations_agent = Agent(
+    TestModel(custom_output_text='ok'),
+    deps_type=type(None),
+    name='spending_operations',
+    capabilities=[SpendingOperations(), TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
+)
+
+
+@workflow.defn
+class SpendingOperationsWorkflow:
+    @workflow.run
+    async def run(self) -> RunUsage:
+        return (await _spending_operations_agent.run('go')).usage
+
+
+async def test_concurrent_operation_usage_is_counted_from_activities(client: Client):
+    """Each operation's activity carries what it alone added to the usage."""
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[SpendingOperationsWorkflow],
+        plugins=[AgentPlugin(_spending_operations_agent)],
+    ):
+        usage = await client.execute_workflow(
+            SpendingOperationsWorkflow.run, id=SpendingOperationsWorkflow.__name__, task_queue=TASK_QUEUE
+        )
+    assert (usage.requests, usage.input_tokens) == snapshot((3, 258))
 
 
 _instruction_values: list[str | None] = []

@@ -8710,3 +8710,53 @@ def test_an_operator_description_authority_is_left_out_of_a_cache_key_and_a_lowe
 
     assert key_for(tool_def) == snapshot('b075d6fdfe3850c5171e8f4914a70f22')
     assert key_for(replace(tool_def, description_authority='none')) != key_for(tool_def)
+
+
+async def test_prefect_flow_retry_counts_what_cached_tasks_added_to_the_usage() -> None:
+    """A retried flow takes tool calls and operations from the task cache, which carries their usage (#16262)."""
+    delegate = Agent(
+        FunctionModel(
+            lambda messages, info: ModelResponse(parts=[TextPart('d')], usage=RequestUsage(input_tokens=100))
+        ),
+        name='prefect_usage_delegate',
+    )
+    bodies: list[str] = []
+
+    class Spending(AbstractCapability[Any]):
+        id = 'prefect_spending'
+
+        async def before_run(self, ctx: RunContext[Any]) -> None:
+            await asyncio.gather(self.spend(ctx, 1), self.spend(ctx, 2))
+
+        @durable_operation('spend')
+        async def spend(self, ctx: RunContext[Any], n: int) -> None:
+            bodies.append('operation')
+            await delegate.run('go', usage=ctx.usage)
+
+    def lead(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        done = any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts)
+        part = TextPart('done') if done else ToolCallPart('spend_tool', {}, tool_call_id='spend')
+        return ModelResponse(parts=[part], usage=RequestUsage(input_tokens=1))
+
+    agent = Agent(FunctionModel(lead), name='prefect_usage_retry', capabilities=[Spending(), PrefectDurability()])
+
+    @agent.tool
+    async def spend_tool(ctx: RunContext[Any]) -> str:
+        bodies.append('tool')
+        await delegate.run('go', usage=ctx.usage)
+        return 'spent'
+
+    usages: list[RunUsage] = []
+
+    @flow(retries=1, name='test_prefect_flow_retry_counts_usage')
+    async def retried() -> None:
+        usages.append((await agent.run('go')).usage)
+        if len(usages) == 1:
+            raise RuntimeError('retry the flow')
+
+    await retried()
+
+    assert sorted(bodies) == ['operation', 'operation', 'tool']
+    first, retry = usages
+    assert (first.requests, first.input_tokens) == (5, 302)
+    assert retry == first

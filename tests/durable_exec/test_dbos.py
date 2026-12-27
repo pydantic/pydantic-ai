@@ -11975,3 +11975,45 @@ async def test_dbos_replay_patch_hook_is_applied_outside_a_workflow(dbos: DBOS) 
     _asks_replay_patch.answers.clear()
     assert (await _replay_patch_agent.run('Ask.')).output == 'done'
     assert _asks_replay_patch.answers == [('run', True), ('unit', True)]
+
+
+async def test_dbos_recovery_counts_what_concurrent_operations_added_to_the_usage(dbos: DBOS) -> None:
+    """Recovery returns each operation's step result, which carries what that operation alone added (#16262)."""
+    delegate = Agent(
+        FunctionModel(
+            lambda messages, info: ModelResponse(parts=[TextPart('d')], usage=RequestUsage(input_tokens=100))
+        ),
+        name='dbos_usage_delegate',
+    )
+
+    class Spending(AbstractCapability[Any]):
+        id = 'dbos_spending'
+
+        async def before_run(self, ctx: RunContext[Any]) -> None:
+            await asyncio.gather(self.spend(ctx, 1), self.spend(ctx, 2))
+
+        @durable_operation('spend')
+        async def spend(self, ctx: RunContext[Any], n: int) -> None:
+            await delegate.run('go', usage=ctx.usage)
+            ctx.usage.tool_calls += 1
+
+    agent = Agent(
+        FunctionModel(
+            lambda messages, info: ModelResponse(parts=[TextPart('done')], usage=RequestUsage(input_tokens=1))
+        ),
+        name='dbos_usage_operations',
+        capabilities=[Spending(), DBOSDurability()],
+    )
+
+    @DBOS.workflow(name='dbos_usage_operations')
+    async def workflow() -> RunUsage:
+        return (await agent.run('go')).usage
+
+    workflow_id = str(uuid.uuid4())
+    with SetWorkflowID(workflow_id):
+        first = await workflow()
+    assert (first.requests, first.input_tokens, first.tool_calls) == (3, 201, 2)
+
+    steps = await dbos.list_workflow_steps_async(workflow_id)
+    handle = await DBOS.fork_workflow_async(workflow_id, len(steps))
+    assert await handle.get_result() == first

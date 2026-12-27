@@ -705,6 +705,8 @@ class TemporalDurability(BaseDurabilityCapability[AgentDepsT]):
     def _counts_tokens_in_durable_unit(self) -> bool:
         return workflow.patched(_DURABLE_COUNT_TOKENS_PATCH)
 
+    _records_unit_usage = True
+
     def _rolls_up_child_workflow_usage(self) -> bool:
         return workflow.patched(CHILD_WORKFLOW_USAGE_PATCH)
 

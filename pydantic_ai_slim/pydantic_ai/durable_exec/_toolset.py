@@ -476,11 +476,12 @@ async def run_args_validator(tool: ToolsetTool[AgentDepsT], args: dict[str, Any]
 
 @dataclass(kw_only=True)
 class _CarriesUsage:
-    # Set only by a tool call's child workflow, and left out of the payload otherwise, so other results record as
-    # they did before it existed.
+    # Set only by a tool call's child workflow, or a unit whose body used something (which also sets `usage_unit`),
+    # and left out of the payload otherwise, so other results record as they did before it existed.
     usage_delta: Annotated[RunUsage | None, Field(exclude_if=lambda usage: usage is None)] = field(
         default=None, compare=False
     )
+    usage_unit: Annotated[str | None, Field(exclude_if=lambda unit: unit is None)] = field(default=None, compare=False)
 
 
 @dataclass(kw_only=True)
@@ -809,6 +810,11 @@ async def record_child_workflow_usage(ctx: RunContext[Any], coro: Awaitable[Call
     if usage_delta.has_values() or usage_delta.unmeasured_requests:
         return replace(result, usage_delta=usage_delta)
     return result
+
+
+def tool_call_usage_unit(result: CallToolResult) -> str | None:
+    """The token of the usage object a tool call's unit wrote to, for a unit that recorded what it used."""
+    return result.usage_unit if isinstance(result, _CarriesUsage) else None
 
 
 def tool_call_usage_delta(result: CallToolResult) -> RunUsage | None:

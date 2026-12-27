@@ -67,6 +67,7 @@ from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition, matches_to
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, ToolsetTool
 from pydantic_ai.toolsets.function import FunctionToolsetTool
 
+from .._unit_usage import record_unit_usage
 from ._agent import DBOSParallelExecutionMode
 from ._concurrent_units import (
     run_handed_over_unit,
@@ -563,6 +564,8 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
                 return
         await super()._dispatch_event_stream_event(ctx, event)
 
+    _records_unit_usage = True
+
     def _rolls_up_child_workflow_usage(self) -> bool:
         return rolls_up_child_workflow_usage()
 
@@ -696,7 +699,7 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
             ran.append(True)
             # `ctx` is the call's own, which the tool receives, so guarding it records what the tool enqueues.
             with guarding_run_context(ctx, unit_noun='tool call workflow', container_noun='workflow'):
-                return await record_tool_call_result(body())
+                return await record_unit_usage(ctx, record_tool_call_result(body()), enabled=self._records_unit_usage)
 
         # The unit's workflow records the tool call's result, with what it enqueued and emitted, so a replay of the
         # unit re-applies them as a step's would.
