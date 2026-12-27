@@ -43,6 +43,7 @@ from pydantic_ai import (
     ToolCallPart,
     ToolReturnPart,
 )
+from pydantic_ai._file_input import KNOWN_IMAGE_MEDIA_TYPES
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.exceptions import ContentFilterError, UnexpectedModelBehavior, UserError
 from pydantic_ai.messages import (
@@ -1531,7 +1532,7 @@ async def test_image_urls_in_tool_returns_are_downloaded_and_labeled(allow_model
         result = await agent.run('Does the lookup contain an image?', message_history=history)
 
     assert result.output is True
-    download.assert_awaited_once_with(image_url, data_format='bytes')
+    download.assert_awaited_once_with(image_url, data_format='bytes', sends=KNOWN_IMAGE_MEDIA_TYPES)
     tool_output: list[JsonValue] = [
         {'type': 'input_text', 'text': 'before'},
         {'type': 'input_image', 'image_url': 'data:image/png;base64,dG9vbC1pbWFnZQ==', 'detail': 'auto'},
@@ -1943,7 +1944,7 @@ async def test_image_url_with_non_image_content_is_rejected_before_a_decisions_r
     ):
         await agent.run([image_url])
 
-    download.assert_awaited_once_with(image_url, data_format='bytes')
+    download.assert_awaited_once_with(image_url, data_format='bytes', sends=KNOWN_IMAGE_MEDIA_TYPES)
     assert captured.requests == []
 
 
@@ -2162,7 +2163,7 @@ async def test_overfull_speculation_picks_then_fills_under_question_limit(allow_
     ):
         result = await agent.run(['Review the ticket.', image_url])
 
-    download.assert_awaited_once_with(image_url, data_format='bytes')
+    download.assert_awaited_once_with(image_url, data_format='bytes', sends=KNOWN_IMAGE_MEDIA_TYPES)
     assert result.output == Approve(approved=True)
     request_bodies: list[DecisionCreateParams] = [json.loads(request.content) for request in captured.requests]
     assert request_bodies == snapshot(
@@ -2434,7 +2435,7 @@ async def test_exact_question_limit_route_then_fill_stays_under_cap(
             ),
         )
 
-    download.assert_awaited_once_with(image_url, data_format='bytes')
+    download.assert_awaited_once_with(image_url, data_format='bytes', sends=KNOWN_IMAGE_MEDIA_TYPES)
     [output_call] = [part for part in response.parts if isinstance(part, ToolCallPart)]
     assert output_call.tool_name == selected_output.name
     assert output_call.args == {name: True for name in field_names}
@@ -2492,7 +2493,7 @@ async def test_concurrent_image_requests_keep_their_own_inputs(allow_model_reque
     downloads: list[str] = []
     both_downloads_started = anyio.Event()
 
-    async def download(item: ImageUrl, *, data_format: str) -> dict[str, bytes | str]:
+    async def download(item: ImageUrl, *, data_format: str, sends: frozenset[str]) -> dict[str, bytes | str]:
         assert data_format == 'bytes'
         downloads.append(item.url)
         if len(downloads) == 2:

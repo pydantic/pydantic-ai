@@ -21,6 +21,7 @@ from typing_extensions import deprecated
 
 from .. import _utils, usage
 from .._deferred_capabilities import DEFERRED_CAPABILITY_CATALOG_ID
+from .._file_input import KNOWN_IMAGE_MEDIA_TYPES
 from .._instrumentation import model_attributes, open_request_policy, record_uncaught_errors, safe_to_json
 from .._json_schema import InlinedValues
 from .._output import DEFAULT_OUTPUT_TOOL_DESCRIPTION
@@ -953,7 +954,8 @@ class DecisionModel(Model[InterfaceClient]):
 
     async def _download_image_input(self, item: ImageUrl) -> DownloadedItem[bytes]:
         """Download an image input, for a backend that refuses some media types to override."""
-        return await _download_item(item, data_format='bytes')
+        sends = self.profile.get('supported_image_media_types', KNOWN_IMAGE_MEDIA_TYPES)
+        return await _download_item(item, data_format='bytes', sends=sends)
 
     def _check_request_limits(self, *, image_count: int = 0, question_count: int = 0) -> None:
         for kind, count, limit in (

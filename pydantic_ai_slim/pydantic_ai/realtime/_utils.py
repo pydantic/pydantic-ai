@@ -350,7 +350,7 @@ async def _seed_image_url(item: ImageUrl, *, provider_name: str, supports_images
             f'{provider_name} realtime sessions do not support images in seeded history or tool results. '
             'Remove the image, or use a realtime provider that supports images.'
         )
-    downloaded = await _download_item(item, data_format='bytes')
+    downloaded = await _download_item(item, data_format='bytes', sends=('image/png', 'image/jpeg'))
     image = BinaryContent(data=downloaded['data'], media_type=downloaded['data_type'])
     if not image.is_image:
         raise UserError(

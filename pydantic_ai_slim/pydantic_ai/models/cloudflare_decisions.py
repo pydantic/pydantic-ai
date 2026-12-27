@@ -20,7 +20,7 @@ from ..settings import ModelSettings
 from ..usage import RequestUsage
 from . import (
     DownloadedItem,
-    _download_image,  # pyright: ignore[reportPrivateUsage]
+    _download_item,  # pyright: ignore[reportPrivateUsage]
 )
 from .decision import (
     DecisionModel,
@@ -137,7 +137,7 @@ class CloudflareDecisionsModel(DecisionModel[httpx2.AsyncClient]):
         return _decision_response(parsed.result, questions, question_names, response)
 
     async def _download_image_input(self, item: ImageUrl) -> DownloadedItem[bytes]:
-        return await _download_image(item, sends=_IMAGE_MEDIA_TYPES)
+        return await _download_item(item, data_format='bytes', sends=_IMAGE_MEDIA_TYPES)
 
     def _request_body(
         self, request: DecisionRequest, model_settings: DecisionModelSettings

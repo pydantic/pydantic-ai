@@ -105,6 +105,7 @@ from pydantic_ai.messages import (
     _tool_result_provenance_tags,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.models import (
+    _CLAUDE_IMAGE_MEDIA_TYPES,  # pyright: ignore[reportPrivateUsage]
     Model,
     ModelRequestParameters,
     StreamedResponse,
@@ -429,9 +430,6 @@ async def _call_bedrock(
 
 
 _SUPPORTED_IMAGE_FORMATS = ('jpeg', 'png', 'gif', 'webp')
-# No live result shows whether Bedrock reads these under the format the URL implies, so that one is still sent.
-# TIFF and HEIC were refused that way, so they're named and fail here.
-_UNPROBED_IMAGE_MEDIA_TYPES = ('image/bmp', 'image/avif', 'image/heif')
 _SUPPORTED_VIDEO_FORMATS = ('mkv', 'mov', 'mp4', 'webm', 'flv', 'mpeg', 'mpg', 'wmv', 'three_gp')
 _SUPPORTED_DOCUMENT_FORMATS = ('pdf', 'txt', 'csv', 'doc', 'docx', 'xls', 'xlsx', 'html', 'md')
 _ADAPTIVE_THINKING_SETTING = "bedrock_additional_model_requests_fields={'thinking': {'type': 'adaptive'}}"
@@ -2412,7 +2410,7 @@ class BedrockConverseModel(Model[BaseClient]):
                     server_type=downloaded['data_type'],
                 )
 
-        if media_type is not None and media_type not in _UNPROBED_IMAGE_MEDIA_TYPES:
+        if media_type is not None and media_type in _CLAUDE_IMAGE_MEDIA_TYPES:
             return _make_image_block(media_type.split('/', 1)[1], source)
         try:
             format = file.format

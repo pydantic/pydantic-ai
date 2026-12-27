@@ -101,6 +101,10 @@ retry — `models/google.py` maps `IMAGE_OTHER` to `None`, as it does `OTHER`.
 """
 
 
+# Input types a wrong label is corrected to: https://ai.google.dev/gemini-api/docs/image-understanding
+_INPUT_MEDIA_TYPES = frozenset({'image/png', 'image/jpeg', 'image/webp', 'image/heic', 'image/heif'})
+
+
 class GoogleImageGenerationSettings(ImageGenerationSettings, total=False):
     """Settings used for a Google image generation request.
 
@@ -329,7 +333,7 @@ class GoogleImageGenerationModel(ImageGenerationModel):
                     "`ImageUrl(url, media_type='image/png')`."
                 ) from e
             return PartDict(file_data=FileDataDict(file_uri=image.url, mime_type=media_type))
-        downloaded_image = await _download_item(image, data_format='bytes')
+        downloaded_image = await _download_item(image, data_format='bytes', sends=_INPUT_MEDIA_TYPES)
         return PartDict(
             inline_data=BlobDict(
                 data=downloaded_image['data'],

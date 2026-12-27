@@ -107,6 +107,7 @@ from ...providers.gateway import is_gateway_provider
 from ...settings import CacheConfig, CacheRetention, CacheSetting, ModelSettings, merge_model_settings
 from ...tools import AgentDepsT, ToolDefinition
 from .. import (
+    _CLAUDE_IMAGE_MEDIA_TYPES,  # pyright: ignore[reportPrivateUsage]
     Model,
     ModelRequestContext,
     ModelRequestParameters,
@@ -4479,12 +4480,16 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
             data = downloaded['data']
             # `download_item` checks the type it resolved, and Claude is sent the one the URL implies when the
             # bytes don't sniff, so that label is checked too.
-            media_type = _explicit_media_type(item) or verified_image_media_type(
-                data,
-                image_media_type_from_bytes(data) or item.media_type,
-                url=item.url,
-                server_type=downloaded['data_type'],
-            )
+            media_type = _explicit_media_type(item)
+            if media_type is None:
+                media_type = verified_image_media_type(
+                    data,
+                    image_media_type_from_bytes(data) or item.media_type,
+                    url=item.url,
+                    server_type=downloaded['data_type'],
+                )
+                if media_type not in _CLAUDE_IMAGE_MEDIA_TYPES:
+                    media_type = item.media_type
             return self._map_binary_data(  # pyright: ignore[reportReturnType]
                 downloaded['data'], media_type, include_citations=include_citations
             )

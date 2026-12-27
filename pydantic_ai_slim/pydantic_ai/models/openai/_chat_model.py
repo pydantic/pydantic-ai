@@ -39,7 +39,7 @@ from openai.types.shared import ReasoningEffort
 from pydantic import JsonValue, ValidationError
 
 from ... import _utils, usage
-from ..._file_input import KNOWN_DOCUMENT_MEDIA_TYPES, TEXT_DOCUMENT_MEDIA_TYPES
+from ..._file_input import KNOWN_DOCUMENT_MEDIA_TYPES, KNOWN_IMAGE_MEDIA_TYPES, TEXT_DOCUMENT_MEDIA_TYPES
 from ..._http import to_httpx2_timeout
 from ..._run_context import RunContext
 from ..._thinking_part import render_replayed_thinking
@@ -1558,7 +1558,12 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
         if metadata := item.vendor_metadata:
             image_url['detail'] = metadata.get('detail', 'auto')
         if item.force_download:
-            image_content = await _download_item(item, data_format='base64_uri', type_format='extension')
+            image_content = await _download_item(
+                item,
+                data_format='base64_uri',
+                type_format='extension',
+                sends=self.profile.get('supported_image_media_types', KNOWN_IMAGE_MEDIA_TYPES),
+            )
             image_url['url'] = image_content['data']
         return ChatCompletionContentPartImageParam(image_url=image_url, type='image_url')
 

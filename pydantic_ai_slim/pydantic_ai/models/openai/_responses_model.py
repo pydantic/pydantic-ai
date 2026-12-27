@@ -6,7 +6,7 @@ import asyncio
 import functools
 import importlib
 import warnings
-from collections.abc import AsyncGenerator, Iterator, Mapping, Sequence, Set
+from collections.abc import AsyncGenerator, Container, Iterator, Mapping, Sequence, Set
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
@@ -56,7 +56,7 @@ from pydantic_core import to_json
 from typing_extensions import TypedDict
 
 from ... import ModelHTTPError, UnexpectedModelBehavior, _utils, usage
-from ..._file_input import NamedToolFiles, registered_media_type, unsupported_file_input
+from ..._file_input import KNOWN_IMAGE_MEDIA_TYPES, NamedToolFiles, registered_media_type, unsupported_file_input
 from ..._http import to_httpx2_timeout
 from ..._instrumentation import current_model_request_span
 from ..._run_context import RunContext
@@ -4112,6 +4112,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
                         item,  # pyright: ignore[reportArgumentType]
                         'user prompts',
                         model_name=self.model_name,
+                        sends=self.profile.get('supported_image_media_types', KNOWN_IMAGE_MEDIA_TYPES),
                     )
                 )
             else:
@@ -4168,6 +4169,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         context: str,
         *,
         model_name: str,
+        sends: Container[str] = KNOWN_IMAGE_MEDIA_TYPES,
     ) -> ResponseInputMediaParam:
         """Map a multimodal file item to its OpenAI Responses API content param."""
         if isinstance(item, BinaryContent):
@@ -4178,7 +4180,12 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             if metadata := item.vendor_metadata:
                 detail = metadata.get('detail', 'auto')
             if item.force_download:
-                downloaded = await _download_item(item, data_format='base64_uri', type_format='extension')
+                downloaded = await _download_item(
+                    item,
+                    data_format='base64_uri',
+                    type_format='extension',
+                    sends=sends,
+                )
                 image_url = downloaded['data']
             return ResponseInputImageContentParam(
                 image_url=image_url,
@@ -4237,6 +4244,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
                         item,  # pyright: ignore[reportArgumentType]
                         'tool returns',
                         model_name=self.model_name,
+                        sends=self.profile.get('supported_image_media_types', KNOWN_IMAGE_MEDIA_TYPES),
                     )
                 )
             elif isinstance(item, str):  # pragma: no branch

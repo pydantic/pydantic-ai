@@ -39,6 +39,10 @@ CloudflareImageGenerationModelName = (
 """Workers AI image model IDs. Unlisted models use the native JSON request format."""
 
 
+# Input types a wrong label is corrected to.
+_INPUT_MEDIA_TYPES = frozenset({'image/png', 'image/jpeg', 'image/webp'})
+
+
 class CloudflareImageGenerationSettings(ImageGenerationSettings, total=False):
     """Native image controls; availability and limits depend on the selected model.
 
@@ -216,7 +220,7 @@ async def _reference_image(image: ImageGenerationInput) -> BinaryImage:
         case BinaryImage():
             return image
         case ImageUrl():
-            downloaded = await _download_item(image, data_format='bytes', type_format='mime')
+            downloaded = await _download_item(image, data_format='bytes', type_format='mime', sends=_INPUT_MEDIA_TYPES)
             return BinaryImage(data=downloaded['data'], media_type=downloaded['data_type'])
         case UploadedFile():
             raise UserError('Cloudflare image generation requires image bytes or URLs, not uploaded file IDs.')

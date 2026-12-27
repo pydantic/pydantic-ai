@@ -52,6 +52,10 @@ The `Literal` lists the models to pick from, for autocomplete. Any other model i
 """
 
 
+# Input types a wrong label is corrected to: https://docs.x.ai/docs/guides/image-understanding
+_INPUT_MEDIA_TYPES = frozenset({'image/png', 'image/jpeg', 'image/webp'})
+
+
 class XaiImageGenerationSettings(ImageGenerationSettings, total=False):
     """Settings used for an xAI image generation request.
 
@@ -238,7 +242,9 @@ class XaiImageGenerationModel(ImageGenerationModel):
                     seen_reference = True
                 case ImageUrl():
                     if image.force_download:
-                        downloaded_image = await _download_item(image, data_format='base64_uri')
+                        downloaded_image = await _download_item(
+                            image, data_format='base64_uri', sends=_INPUT_MEDIA_TYPES
+                        )
                         image_references.append(downloaded_image['data'])
                     else:
                         image_references.append(image.url)

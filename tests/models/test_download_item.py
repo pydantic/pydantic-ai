@@ -1,7 +1,7 @@
 import base64
 import re
-from collections.abc import Sequence
-from unittest.mock import patch
+from collections.abc import Awaitable, Callable, Sequence
+from unittest.mock import Mock, patch
 
 import anyio
 import httpx2
@@ -44,6 +44,24 @@ with try_import() as openai_imports_successful:
 with try_import() as anthropic_imports_successful:
     from pydantic_ai.models.anthropic import AnthropicModel
     from pydantic_ai.providers.anthropic import AnthropicProvider
+
+with try_import() as adapters_available:
+    from pydantic_ai.images import cloudflare as cloudflare_images
+    from pydantic_ai.images.google import GoogleImageGenerationModel
+    from pydantic_ai.images.xai import XaiImageGenerationModel
+    from pydantic_ai.models.anthropic import AnthropicModel
+    from pydantic_ai.models.google import GoogleModel
+    from pydantic_ai.models.google_interactions import GoogleInteractionsModel
+    from pydantic_ai.models.groq import GroqModel
+    from pydantic_ai.models.mistral import MistralModel
+    from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
+    from pydantic_ai.models.xai import XaiModel
+    from pydantic_ai.providers.anthropic import AnthropicProvider
+    from pydantic_ai.providers.google import GoogleProvider
+    from pydantic_ai.providers.groq import GroqProvider
+    from pydantic_ai.providers.openai import OpenAIProvider
+    from pydantic_ai.providers.xai import XaiProvider
+    from pydantic_ai.realtime._utils import _seed_image_url  # pyright: ignore[reportPrivateUsage]
 
 
 @pytest.mark.parametrize(
@@ -667,3 +685,109 @@ async def test_download_item_leaves_an_unrecognized_file_as_it_is(
     _serve(monkeypatch, content, content_type)
 
     assert await download_item(item, data_format='bytes') == {'data': content, 'data_type': media_type}
+
+
+async def _openai_chat(item: ImageUrl) -> object:
+    model = OpenAIChatModel('gpt-5.6', provider=OpenAIProvider(api_key='test'))
+    return await model._map_image_url_item(item)  # pyright: ignore[reportPrivateUsage]
+
+
+async def _openai_responses(item: ImageUrl) -> object:
+    return await OpenAIResponsesModel._map_file_to_response_content(  # pyright: ignore[reportPrivateUsage]
+        item, 'user prompts', model_name='gpt-5.6'
+    )
+
+
+async def _groq(item: ImageUrl) -> object:
+    model = GroqModel('qwen/qwen3.8-27b', provider=GroqProvider(api_key='test'))
+    return await model._map_image_url(item)  # pyright: ignore[reportPrivateUsage]
+
+
+async def _xai(item: ImageUrl) -> object:
+    model = XaiModel('grok-4.3', provider=XaiProvider(api_key='test'))
+    return await model._map_image_url(item)  # pyright: ignore[reportPrivateUsage]
+
+
+async def _mistral(item: ImageUrl) -> object:
+    return await MistralModel._map_image_url(item)  # pyright: ignore[reportPrivateUsage]
+
+
+async def _anthropic(item: ImageUrl) -> object:
+    model = AnthropicModel('claude-haiku-5-5', provider=AnthropicProvider(api_key='test'))
+    return await model._map_image_url(item)  # pyright: ignore[reportPrivateUsage]
+
+
+async def _gemini_2_5(item: ImageUrl) -> object:
+    model = GoogleModel('gemini-2.5-flash', provider=GoogleProvider(api_key='test'))
+    return await model._resolve_file(item)  # pyright: ignore[reportPrivateUsage]
+
+
+async def _gemini_3(item: ImageUrl) -> object:
+    model = GoogleModel('gemini-3.8-flash', provider=GoogleProvider(api_key='test'))
+    return await model._resolve_file(item)  # pyright: ignore[reportPrivateUsage]
+
+
+async def _gemini_interactions(item: ImageUrl) -> object:
+    model = GoogleInteractionsModel('gemini-2.5-flash', provider=GoogleProvider(api_key='test'))
+    return await model._map_file(item, Mock())  # pyright: ignore[reportPrivateUsage]
+
+
+async def _google_images(item: ImageUrl) -> object:
+    model = GoogleImageGenerationModel('gemini-3.1-flash-image', provider=GoogleProvider(api_key='test'))
+    return await model._map_image_url(item)  # pyright: ignore[reportPrivateUsage]
+
+
+async def _xai_images(item: ImageUrl) -> object:
+    model = XaiImageGenerationModel('grok-imagine-image', provider=XaiProvider(api_key='test'))
+    return await model._map_input_images([item])  # pyright: ignore[reportPrivateUsage]
+
+
+async def _cloudflare_images(item: ImageUrl) -> object:
+    return await cloudflare_images._reference_image(item)  # pyright: ignore[reportPrivateUsage]
+
+
+async def _realtime_seed(item: ImageUrl) -> object:
+    return await _seed_image_url(item, provider_name='openai', supports_images=True)
+
+
+_GIF = b'GIF89a'
+_TIFF = b'II*\x00\x08\x00\x00\x00'
+_HEIF = b'\x00\x00\x00\x10ftypmif1\x00\x00\x00\x00'
+_AVIF = b'\x00\x00\x00\x14ftypavif\x00\x00\x00\x00mif1'
+
+
+@pytest.mark.skipif(not adapters_available(), reason='provider SDKs not installed')
+@pytest.mark.parametrize(
+    ('send', 'content', 'label'),
+    (
+        pytest.param(_openai_chat, _TIFF, 'image/png', id='openai-chat'),
+        pytest.param(_openai_responses, _TIFF, 'image/png', id='openai-responses'),
+        pytest.param(_groq, _TIFF, 'image/png', id='groq'),
+        pytest.param(_xai, _GIF, 'image/png', id='xai'),
+        pytest.param(_mistral, _HEIF, 'image/png', id='mistral-unlisted'),
+        pytest.param(_mistral, _TIFF, 'image/tiff', id='mistral-listed'),
+        pytest.param(_anthropic, _AVIF, 'image/png', id='anthropic'),
+        pytest.param(_gemini_2_5, _TIFF, 'image/png', id='gemini-2.5-tiff'),
+        pytest.param(_gemini_3, _TIFF, 'image/tiff', id='gemini-3-tiff'),
+        pytest.param(_gemini_interactions, _TIFF, 'image/png', id='gemini-interactions'),
+        pytest.param(_google_images, _GIF, 'image/png', id='google-images'),
+        pytest.param(_xai_images, _GIF, 'image/png', id='xai-images'),
+        pytest.param(_cloudflare_images, _GIF, 'image/png', id='cloudflare-images'),
+        pytest.param(_realtime_seed, _GIF, 'image/png', id='realtime-seed'),
+    ),
+)
+async def test_a_wrong_label_is_corrected_only_to_a_type_the_provider_accepts(
+    send: Callable[[ImageUrl], Awaitable[object]], content: bytes, label: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A file served as PNG that is something else.
+
+    Calls each adapter's file mapping, since no recording can pair these bytes with a PNG header.
+    """
+    _serve(monkeypatch, content, 'image/png')
+    item = ImageUrl(url='https://93.184.215.14/a.png', force_download=True)
+
+    with _open_request_download_budget():
+        sent = str(await send(item))
+
+    assert label in sent
+    assert sent.count('image/') == sent.count(label)

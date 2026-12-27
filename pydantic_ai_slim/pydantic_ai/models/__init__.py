@@ -80,6 +80,7 @@ from .._capability_parts import (
 from .._deferred_capabilities import capability_unload_notes, unloaded_reveals
 from .._file_input import (
     KNOWN_DOCUMENT_MEDIA_TYPES,
+    KNOWN_IMAGE_MEDIA_TYPES,
     FileInputKind,
     InlinesTextFile,
     NamedToolFiles,
@@ -5195,6 +5196,10 @@ def _explicit_media_type(item: FileUrl) -> str | None:
     return media_type
 
 
+# Claude's API and Bedrock: the four common types, and TIFF and HEIC, which they refused under a wrong label too.
+_CLAUDE_IMAGE_MEDIA_TYPES = KNOWN_IMAGE_MEDIA_TYPES | {'image/tiff', 'image/heic'}
+
+
 @overload
 async def download_item(
     item: FileUrl,
@@ -5251,7 +5256,16 @@ async def download_item(
             request exceed 500 MiB in total.
     """
     content, media_type, _ = await _download_with_media_type(item)
+    return _format_download(item, content, media_type, data_format, type_format)
 
+
+def _format_download(
+    item: FileUrl,
+    content: bytes,
+    media_type: str,
+    data_format: Literal['bytes', 'base64', 'base64_uri', 'text'],
+    type_format: Literal['mime', 'extension'],
+) -> DownloadedItem[str] | DownloadedItem[bytes]:
     data_type = media_type
     if type_format == 'extension':
         data_type = item.format
@@ -5310,6 +5324,8 @@ async def _download_item(
     item: FileUrl,
     data_format: Literal['bytes'],
     type_format: Literal['mime', 'extension'] = 'mime',
+    *,
+    sends: Container[str] | None = None,
 ) -> DownloadedItem[bytes]: ...
 
 
@@ -5318,6 +5334,8 @@ async def _download_item(
     item: FileUrl,
     data_format: Literal['base64', 'base64_uri', 'text'],
     type_format: Literal['mime', 'extension'] = 'mime',
+    *,
+    sends: Container[str] | None = None,
 ) -> DownloadedItem[str]: ...
 
 
@@ -5325,14 +5343,24 @@ async def _download_item(  # pyright: ignore[reportUnusedFunction]
     item: FileUrl,
     data_format: Literal['bytes', 'base64', 'base64_uri', 'text'] = 'bytes',
     type_format: Literal['mime', 'extension'] = 'mime',
+    *,
+    sends: Container[str] | None = None,
 ) -> DownloadedItem[str] | DownloadedItem[bytes]:
     """`download_item` for the library's own callers, which must run inside a per-request download budget.
 
     Raises a `RuntimeError` when none is open, so a caller that forgot to open one fails in its own tests instead of
     downloading the per-file limit once per URL. Open one with `_open_request_download_budget()`.
+
+    `sends` is the image media types the caller's provider is known to accept. A wrong label is only corrected to one of
+    them: any other type the bytes show could break a request the provider reads under the label the server or URL gave.
     """
     _require_download_budget()
-    return await download_item(item, data_format, type_format)
+    if sends is None or not isinstance(item, ImageUrl):
+        return await download_item(item, data_format, type_format)
+    content, media_type, declared = await _download_with_media_type(item)
+    if media_type not in sends:
+        media_type = declared or item.media_type
+    return _format_download(item, content, media_type, data_format, type_format)
 
 
 def _require_download_budget() -> None:
@@ -5341,21 +5369,6 @@ def _require_download_budget() -> None:
             'File URLs must be downloaded within a per-request download budget; '
             'open one with `_open_request_download_budget()`.'
         )
-
-
-async def _download_image(  # pyright: ignore[reportUnusedFunction]
-    item: ImageUrl, *, sends: Container[str]
-) -> DownloadedItem[bytes]:
-    """`_download_item` for a caller that refuses media types outside `sends` before its request.
-
-    Where the bytes show a type outside `sends`, the file keeps the label the server or URL gave it, since no live
-    result shows that the provider can't read it under that one.
-    """
-    _require_download_budget()
-    content, media_type, declared = await _download_with_media_type(item)
-    if media_type not in sends:
-        media_type = declared or item.media_type
-    return DownloadedItem[bytes](data=content, data_type=media_type)
 
 
 @cache

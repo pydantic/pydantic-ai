@@ -15,7 +15,7 @@ import httpx2
 
 from .. import UnexpectedModelBehavior, _model_errors, _utils, usage
 from .._context_size import mark_context_input_tokens
-from .._file_input import KNOWN_DOCUMENT_MEDIA_TYPES, files_outside_media_types
+from .._file_input import KNOWN_DOCUMENT_MEDIA_TYPES, KNOWN_IMAGE_MEDIA_TYPES, files_outside_media_types
 from .._gateway_cost import fill_gateway_header_cost, gateway_reported_cost
 from .._http import (
     LegacyHTTPStatusError as _LegacyHTTPStatusError,
@@ -1811,7 +1811,11 @@ class GoogleModel(Model[Client]):
             return ('file', file.url, file.media_type)
         elif isinstance(file, FileUrl):
             if file.force_download or (not self._is_google_cloud and not _utils.is_google_files_api_url(file.url)):
-                downloaded_item = await _download_item(file, data_format='bytes')
+                downloaded_item = await _download_item(
+                    file,
+                    data_format='bytes',
+                    sends=self.profile.get('supported_image_media_types', KNOWN_IMAGE_MEDIA_TYPES),
+                )
                 return ('inline', downloaded_item['data'], downloaded_item['data_type'])
             else:
                 return ('file', file.url, file.media_type)  # pragma: lax no cover
