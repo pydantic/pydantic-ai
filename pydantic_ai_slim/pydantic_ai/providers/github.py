@@ -3,6 +3,7 @@ from __future__ import annotations as _annotations
 import os
 from typing import TYPE_CHECKING, overload
 
+import httpx2
 from typing_extensions import deprecated
 
 from pydantic_ai import ModelProfile
@@ -147,5 +148,6 @@ class GitHubProvider(Provider[AsyncOpenAI]):
             )
 
     def _set_http_client(self, http_client: AsyncHTTPClient) -> None:
-        assert legacy_httpx is not None and isinstance(http_client, legacy_httpx.AsyncClient)
-        self._client._client = http_client  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]
+        # `legacy_httpx` is `None` here only when `httpx` is aliased to `httpx2`, so the client is an `httpx2` one.
+        assert isinstance(http_client, (legacy_httpx or httpx2).AsyncClient)
+        self._client._client = http_client  # pyright: ignore[reportPrivateUsage]

@@ -9,7 +9,7 @@ import sys
 import webbrowser
 from collections.abc import Callable
 from functools import partial
-from typing import TypeVar
+from typing import TYPE_CHECKING, TypeVar
 
 import anyio
 import fastmcp
@@ -64,8 +64,14 @@ RequestT = TypeVar('RequestT', httpx.Request, httpx2.Request)
 # The MCP connection's client is legacy `httpx` under FastMCP 3 and `httpx2` under FastMCP 4, and each rejects
 # another family's `Auth` as an invalid `auth`, so an `auth` that serves either is both. The flow methods the two
 # declare for their own `Request` are what Pyright objects to.
-class EitherAuth(httpx.Auth, httpx2.Auth):  # pyright: ignore[reportIncompatibleMethodOverride]
-    """An MCP connection's `auth` under FastMCP 3 or 4; subclasses type their flows' requests as `RequestT`."""
+# After `httpx2.alias_httpx()` the two are one class, which can't be listed as a base twice.
+if TYPE_CHECKING or httpx.Auth is not httpx2.Auth:
+
+    class EitherAuth(httpx.Auth, httpx2.Auth):  # pyright: ignore[reportIncompatibleMethodOverride]
+        """An MCP connection's `auth` under FastMCP 3 or 4; subclasses type their flows' requests as `RequestT`."""
+
+else:
+    EitherAuth = httpx2.Auth
 
 
 class PathStdioTransport(StdioTransport):

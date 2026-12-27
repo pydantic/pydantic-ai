@@ -47,6 +47,10 @@ try:
     import httpx as legacy_httpx
 except ImportError:
     legacy_httpx = None
+else:
+    # After `httpx2.alias_httpx()`, `import httpx` returns `httpx2`, so there is no legacy HTTPX to tell apart.
+    if legacy_httpx is httpx2:
+        legacy_httpx = None
 
 if TYPE_CHECKING:
     import httpx
