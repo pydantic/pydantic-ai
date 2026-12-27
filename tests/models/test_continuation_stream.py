@@ -1646,6 +1646,37 @@ async def test_run_stream_ends_with_pending_output_after_streaming_partial_text(
     assert (model.segments, model.cancelled) == ([], [])
 
 
+@dataclass
+class _RaisingGetStream(StreamedResponse):
+    """A stream that yields `events`, then raises `error` from `get()`."""
+
+    error: Exception
+    events: list[ModelResponseStreamEvent] = field(default_factory=list[ModelResponseStreamEvent])
+
+    @property
+    def model_name(self) -> str:
+        return 'raising-get'
+
+    @property
+    def provider_name(self) -> str:  # pragma: no cover
+        return 'raising-get'
+
+    @property
+    def provider_url(self) -> str | None:  # pragma: no cover
+        return None
+
+    @property
+    def timestamp(self) -> datetime:  # pragma: no cover
+        return _TIMESTAMP
+
+    async def _get_event_iterator(self) -> AsyncIterator[ModelResponseStreamEvent]:
+        for event in self.events:
+            yield event
+
+    def get(self) -> ModelResponse:
+        raise self.error
+
+
 async def test_a_primed_segment_is_closed_when_get_raises() -> None:
     """A custom `get()` that raises while a stream is primed closes the segment and reaches the error hook.
 
@@ -1656,30 +1687,6 @@ async def test_a_primed_segment_is_closed_when_get_raises() -> None:
     opened_in: list[asyncio.Task[Any] | None] = []
     closed_in: list[asyncio.Task[Any] | None] = []
     seen: list[Exception] = []
-
-    class _RaisingGetStream(StreamedResponse):
-        @property
-        def model_name(self) -> str:
-            return 'raising-get'
-
-        @property
-        def provider_name(self) -> str:  # pragma: no cover
-            return 'raising-get'
-
-        @property
-        def provider_url(self) -> str | None:  # pragma: no cover
-            return None
-
-        @property
-        def timestamp(self) -> datetime:  # pragma: no cover
-            return _TIMESTAMP
-
-        async def _get_event_iterator(self) -> AsyncIterator[ModelResponseStreamEvent]:
-            for event in ():
-                yield event
-
-        def get(self) -> ModelResponse:
-            raise error
 
     class _FailsFirstModel(TestModel):
         @asynccontextmanager
@@ -1693,7 +1700,7 @@ async def test_a_primed_segment_is_closed_when_get_raises() -> None:
             opened_in.append(asyncio.current_task())
             try:
                 if len(opened_in) == 1:
-                    yield _RaisingGetStream(model_request_parameters)
+                    yield _RaisingGetStream(model_request_parameters, error)
                 else:
                     async with super().request_stream(messages, model_settings, model_request_parameters) as stream:
                         yield stream
@@ -1721,3 +1728,25 @@ async def test_a_primed_segment_is_closed_when_get_raises() -> None:
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         async with agent.run_stream('second') as result:
             assert await result.get_output() == 'second'
+
+
+async def test_closing_an_unread_primed_stream_closes_the_segment_when_get_raises() -> None:
+    """Teardown closes a primed segment nobody iterated, even when its custom `get()` raises."""
+    closed: list[bool] = []
+
+    class _Model(TestModel):
+        @asynccontextmanager
+        async def request_stream(
+            self,
+            messages: list[ModelMessage],
+            model_settings: ModelSettings | None,
+            model_request_parameters: ModelRequestParameters,
+            run_context: object | None = None,
+        ) -> AsyncGenerator[StreamedResponse]:
+            yield _RaisingGetStream(model_request_parameters, ValueError('`get()` failed'), _starts((0, 'a')))
+            closed.append(True)
+
+    stream = _composite(_Model())
+    await stream.prime()
+    await stream.aclose()
+    assert closed == [True]
