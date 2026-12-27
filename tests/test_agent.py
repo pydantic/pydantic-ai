@@ -3801,23 +3801,28 @@ async def test_output_retries_error_leaves_out_forced_tool_choice_when_the_user_
     )
 
 
-async def test_output_retries_error_points_at_forced_tool_choice_on_the_first_request_of_a_default_output_mode():
-    """An `output_type` that picks no output mode resolves to Tool Output, whose forced choice the hint points at.
+@pytest.mark.parametrize(
+    ('retries', 'advises'),
+    [pytest.param(1, True, id='kept-mode'), pytest.param(0, False, id='first-request')],
+)
+async def test_output_retries_error_points_at_forced_tool_choice_once_the_default_output_mode_is_known(
+    retries: int, advises: bool
+):
+    """An `output_type` that picks no output mode resolves to Tool Output, whose forced choice the hint points at once
+    the run keeps that mode. On the first request the mode is still `'auto'`, so the advice is left out.
 
     No provider can be made to return its tool calls as text on demand, so this is a unit test, not a VCR test.
     """
     agent = Agent(
         FunctionModel(lambda _, __: ModelResponse(parts=[TextPart(TEXT_TOOL_CALLS)])),
         output_type=int,
-        retries={'output': 0},
+        retries={'output': retries},
     )
 
     with pytest.raises(UnexpectedModelBehavior) as exc_info:
         await agent.run('What is the weather in Paris?')
 
-    assert str(exc_info.value) == snapshot(
-        "Exceeded maximum output retries (0). The model wrote tool calls as text, so the host may not parse this model's tool-call format. Text output isn't allowed, so the request forced a tool call. Some hosts only parse tool calls when none is forced: setting `supports_forced_tool_choice=False` on the model profile stops forcing it."
-    )
+    assert ('request forced a tool call' in str(exc_info.value)) is advises
 
 
 async def test_output_retries_error_leaves_out_forced_tool_choice_when_text_output_is_allowed():

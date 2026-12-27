@@ -13,6 +13,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 
 import pytest
+from inline_snapshot import snapshot
 from pydantic import BaseModel
 
 from pydantic_ai import (
@@ -390,16 +391,16 @@ class RefusingOutputToolModel(FunctionModel):
 
 @pytest.mark.moves_cache_prefix(reason='the second request changes output mode')
 @pytest.mark.parametrize(
-    ('model_class', 'advises'),
+    'model_class',
     [
-        pytest.param(SwitchingProfileModel, True, id='kept-native-now-tool'),
-        pytest.param(RefusingOutputToolModel, False, id='kept-tool-now-prompted'),
+        pytest.param(SwitchingProfileModel, id='kept-native-now-tool'),
+        pytest.param(RefusingOutputToolModel, id='kept-tool-now-prompted'),
     ],
 )
-async def test_output_retries_error_follows_the_output_mode_the_request_resolved(
-    model_class: type[SwitchingProfileModel] | type[RefusingOutputToolModel], advises: bool
+async def test_output_retries_error_leaves_out_forced_tool_choice_when_the_kept_output_mode_is_refused(
+    model_class: type[SwitchingProfileModel] | type[RefusingOutputToolModel],
 ):
-    """The forced tool choice advice follows the mode the failing request used, not the one the run kept.
+    """When the model refuses the mode the run kept, the request counts as not forced, whatever it resolves to.
 
     No provider can be made to change its output mode and write tool calls as text on demand, so this isn't a VCR test.
     """
@@ -422,7 +423,9 @@ async def test_output_retries_error_follows_the_output_mode_the_request_resolved
     with pytest.raises(OutputRetriesExceeded) as exc_info:
         await agent.run('Where?')
 
-    assert ('request forced a tool call' in str(exc_info.value)) is advises
+    assert str(exc_info.value) == snapshot(
+        "Exceeded maximum output retries (0). The model wrote tool calls as text, so the host may not parse this model's tool-call format."
+    )
 
 
 # --- A file the model can't take, which the adapter rejects while mapping the request ---

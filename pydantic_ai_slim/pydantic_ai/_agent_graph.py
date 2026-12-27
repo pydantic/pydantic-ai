@@ -3239,6 +3239,9 @@ def _can_force_tool_choice(model: models.Model) -> bool:
     leaves out its forced tool choice advice rather than give it for a request that wasn't forced.
 
     A `FallbackModel` has no single profile, so it counts as able to force.
+
+    Only the generic profile flags are read, so a model class with its own forcing gate, such as Bedrock's
+    `bedrock_supports_tool_choice`, can count as forcing when it doesn't force.
     """
     try:
         profile = model.profile
@@ -3259,18 +3262,16 @@ def _sends_forced_tool_choice(
     """Whether a request attempt sends a tool choice that Pydantic AI forced itself, such as to call an output tool.
 
     A forcing `tool_choice` the user set doesn't count, nor does one the run stopped forcing after the API rejected it.
-    With an `output_type` that picks no output mode, a `FallbackModel` leaves the mode to the model that answers, so
-    the request counts as not forced.
+    A request whose output mode is still `'auto'` counts as not forced, as only the model knows which mode it resolves
+    to: the first request to a model, one whose kept default output mode the model refused, and any request to a
+    `FallbackModel`, when the `output_type` picks no mode.
     """
-    if is_explicit_forcing(model_settings) or params._unforced_tool_choice:  # pyright: ignore[reportPrivateUsage]
+    if (
+        is_explicit_forcing(model_settings)
+        or params._unforced_tool_choice  # pyright: ignore[reportPrivateUsage]
+        or params.output_mode == 'auto'
+    ):
         return False
-    if params.output_mode == 'auto':
-        try:
-            with suppress_unsupported_setting_warnings():
-                _, params = model.prepare_request(model_settings, params)
-        except exceptions.UserError:
-            # The attempt raises this again, where `ModelFallback` can act on it.
-            return False
     return not (params.allow_text_output or params.allow_image_output) and _can_force_tool_choice(model)
 
 
