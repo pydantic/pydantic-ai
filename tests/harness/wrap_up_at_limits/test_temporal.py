@@ -8,8 +8,15 @@ from uuid import uuid4
 
 import pytest
 
-from pydantic_ai import Agent
-from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter, ModelResponse, TextPart, ToolCallPart
+from pydantic_ai import Agent, RunContext, Tool
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelMessagesTypeAdapter,
+    ModelResponse,
+    TextPart,
+    ToolCallPart,
+    UserPromptPart,
+)
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.usage import UsageLimits
 
@@ -39,6 +46,8 @@ pytestmark = [
 def _model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
     if info.model_settings and info.model_settings.get('tool_choice') == 'none':
         return ModelResponse(parts=[TextPart('what I found so far')])
+    if any(isinstance(part, UserPromptPart) and part.content == 'Delegate' for part in messages[0].parts):
+        return ModelResponse(parts=[ToolCallPart('delegate')])
     return ModelResponse(parts=[ToolCallPart('look_up', {'topic': 'a'})])
 
 
@@ -46,14 +55,37 @@ def look_up(topic: str) -> str:
     return f'notes on {topic}'
 
 
+async def _helper_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    if len(messages) > 1:
+        return ModelResponse(parts=[TextPart('notes')])
+    return ModelResponse(parts=[ToolCallPart('fetch', {'topic': topic}) for topic in ('a', 'b')])
+
+
+async def fetch(topic: str) -> str:
+    return f'notes on {topic}'
+
+
+helper = Agent(FunctionModel(_helper_model), tools=[fetch])
+
+
+async def delegate(ctx: RunContext[object]) -> str:
+    result = await helper.run('Research', usage=ctx.usage)
+    return result.output
+
+
 # A 60s reserve on a 30s timeout makes the first request the last, whatever the steps take.
-# Without a timeout, a `tool_calls_limit` of 1 makes the second request the last.
+# Without a timeout, a `tool_calls_limit` of 1 makes the second request the last. A `delegate` step counts three calls
+# from a batch of one, so under a limit of 5 only the step's size makes the second request the last.
 agent = Agent(
     FunctionModel(_model),
     name='wrap_up_temporal',
-    tools=[look_up],
+    # `delegate` runs in workflow code, so the calls its helper makes are counted again on replay.
+    tools=[look_up, Tool(delegate, metadata={'temporal': False})],
     capabilities=[WrapUpAtLimits(timeout_margin=60), TemporalDurability()],
 )
+
+
+Case = Literal['timeout', 'tool_calls_limit', 'delegated_tool_calls']
 
 
 @workflow.defn
@@ -61,16 +93,25 @@ class WrapUpWorkflow(PydanticAIWorkflow):
     __pydantic_ai_agents__ = [agent]
 
     @workflow.run
-    async def run(self, limit: Literal['timeout', 'tool_calls_limit']) -> bytes:
-        if limit == 'timeout':
+    async def run(self, case: Case) -> bytes:
+        if case == 'timeout':
             result = await agent.run('Research', timeout=30)
-        else:
+        elif case == 'tool_calls_limit':
             result = await agent.run('Research', usage_limits=UsageLimits(tool_calls_limit=1))
+        else:
+            result = await agent.run('Delegate', usage_limits=UsageLimits(tool_calls_limit=5))
         return ModelMessagesTypeAdapter.dump_json(result.all_messages())
 
 
-@pytest.mark.parametrize('limit', ['timeout', 'tool_calls_limit'])
-async def test_wraps_up_in_workflow_code_and_survives_replay(limit: Literal['timeout', 'tool_calls_limit']) -> None:
+@pytest.mark.parametrize(
+    'case, limit, responses',
+    [
+        ('timeout', 'timeout', 1),
+        ('tool_calls_limit', 'tool_calls_limit', 2),
+        ('delegated_tool_calls', 'tool_calls_limit', 2),
+    ],
+)
+async def test_wraps_up_in_workflow_code_and_survives_replay(case: Case, limit: str, responses: int) -> None:
     runner = SandboxedWorkflowRunner(
         restrictions=SandboxRestrictions.default.with_passthrough_modules(__name__, 'annotated_types', 'coverage')
     )
@@ -80,7 +121,7 @@ async def test_wraps_up_in_workflow_code_and_survives_replay(limit: Literal['tim
         async with Worker(client, task_queue='wrap-up-at-limits', workflows=[WrapUpWorkflow], workflow_runner=runner):
             dumped = await client.execute_workflow(
                 WrapUpWorkflow.run,
-                limit,
+                case,
                 id=workflow_id,
                 task_queue='wrap-up-at-limits',
                 execution_timeout=timedelta(seconds=60),
@@ -89,6 +130,7 @@ async def test_wraps_up_in_workflow_code_and_survives_replay(limit: Literal['tim
 
     messages = ModelMessagesTypeAdapter.validate_json(dumped)
     assert wrap_ups(messages) == [(DEFAULT_WRAP_UP_PROMPT, limit)]
+    assert sum(isinstance(message, ModelResponse) for message in messages) == responses
     assert isinstance(messages[-1], ModelResponse)
     assert messages[-1].text == 'what I found so far'
     # Replaying re-runs the hooks in workflow code against the workflow clock and the replayed usage; a different
