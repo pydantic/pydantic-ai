@@ -875,14 +875,24 @@ def test_string_length_bounds_that_contradict_each_other():
     assert _JsonSchemaTestData(schema, seed=94).generate() == snapshot({'code': 'aaaaaa'})
 
 
-def test_untyped_argument_keeps_to_max_length():
-    """A schema without a `type`, as `Any = Field(max_length=1)` produces, is filled with a string that fits."""
+@pytest.mark.parametrize(
+    ('min_length', 'max_length', 'seed', 'expected'),
+    [
+        pytest.param(None, 1, len(_chars), 'a', id='max-length-high-seed'),
+        pytest.param(None, 0, 0, '', id='max-length-zero'),
+        pytest.param(3, None, 0, 'aaa', id='min-length'),
+    ],
+)
+def test_untyped_argument_keeps_to_length_bounds(
+    min_length: int | None, max_length: int | None, seed: int, expected: str
+):
+    """A schema without a `type`, as an `Any` field produces, is filled with a string that fits."""
 
     class Currency(BaseModel):
-        code: Any = Field(max_length=1)
+        code: Any = Field(min_length=min_length, max_length=max_length)
 
-    result = Agent(TestModel(seed=len(_chars)), output_type=Currency).run_sync('currency')
-    assert result.output.code == snapshot('a')
+    result = Agent(TestModel(seed=seed), output_type=Currency).run_sync('currency')
+    assert result.output.code == expected
 
 
 def test_chars_wrap():

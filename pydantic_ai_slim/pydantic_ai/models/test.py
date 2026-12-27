@@ -622,8 +622,12 @@ class _JsonSchemaTestData:
 
         match schema.get('type'):
             case None:
-                # if there's no type or ref, we can't generate anything but a string, which still has to fit `maxLength`
-                return self._str_gen({'maxLength': schema.get('maxLength')})
+                # if there's no type or ref, we can't generate anything but a string, which still has to fit the length
+                # bounds, as `Any = Field(max_length=1)` produces
+                bounds: dict[str, Any] = {'maxLength': schema.get('maxLength')}
+                if isinstance(min_length := schema.get('minLength'), int) and min_length > 0:
+                    bounds['minLength'] = min_length
+                return self._str_gen(bounds)
             case [_, *_] as types:
                 # a JSON Schema type list: the seed picks one member, as an `anyOf` does
                 return self._gen_any({**schema, 'type': types[self.seed % len(types)]})
