@@ -96,7 +96,6 @@ from pydantic_ai.exceptions import (
     UserError,
     _FeatureUnsupportedNotImplementedError,  # pyright: ignore[reportPrivateUsage]
 )
-from pydantic_ai.images._media_type import image_media_type_from_bytes, verified_image_media_type
 from pydantic_ai.messages import (
     ERROR_OUTCOMES,
     RETURN_VALUE_KEY,
@@ -105,12 +104,10 @@ from pydantic_ai.messages import (
     _tool_result_provenance_tags,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.models import (
-    _CLAUDE_IMAGE_MEDIA_TYPES,  # pyright: ignore[reportPrivateUsage]
     Model,
     ModelRequestParameters,
     StreamedResponse,
     _download_item,  # pyright: ignore[reportPrivateUsage]
-    _explicit_media_type,  # pyright: ignore[reportPrivateUsage]
     _request_scoped_suffix_start,  # pyright: ignore[reportPrivateUsage]
     _request_scoped_tail_texts,  # pyright: ignore[reportPrivateUsage]
     _sendable_request_parts,  # pyright: ignore[reportPrivateUsage]
@@ -430,6 +427,13 @@ async def _call_bedrock(
 
 
 _SUPPORTED_IMAGE_FORMATS = ('jpeg', 'png', 'gif', 'webp')
+# The types a downloaded `ImageUrl` is labelled with from its bytes: Converse's `ImageFormat`, which is
+# `_SUPPORTED_IMAGE_FORMATS`, plus TIFF and HEIC. Those two are not in `ImageFormat`: listing them makes such a
+# file raise `Unsupported image format` here, where the probed models refused it under another label too.
+_URL_IMAGE_MEDIA_TYPES = frozenset(f'image/{image_format}' for image_format in _SUPPORTED_IMAGE_FORMATS) | {
+    'image/tiff',
+    'image/heic',
+}
 _SUPPORTED_VIDEO_FORMATS = ('mkv', 'mov', 'mp4', 'webm', 'flv', 'mpeg', 'mpg', 'wmv', 'three_gp')
 _SUPPORTED_DOCUMENT_FORMATS = ('pdf', 'txt', 'csv', 'doc', 'docx', 'xls', 'xlsx', 'html', 'md')
 _ADAPTIVE_THINKING_SETTING = "bedrock_additional_model_requests_fields={'thinking': {'type': 'adaptive'}}"
@@ -2398,19 +2402,13 @@ class BedrockConverseModel(Model[BaseClient]):
         if file.url.startswith('s3://'):
             source = _parse_s3_source(file.url)
         else:
-            # `type_format='extension'` would raise for an image type the URL's extension doesn't cover.
-            downloaded = await _download_item(file, data_format='bytes', type_format='mime')
-            data = downloaded['data']
-            source = {'bytes': data}
-            if _explicit_media_type(file) is None:
-                media_type = verified_image_media_type(
-                    data,
-                    image_media_type_from_bytes(data) or file.media_type,
-                    identifier=file.identifier,
-                    server_type=downloaded['data_type'],
-                )
+            downloaded = await _download_item(
+                file, data_format='bytes', sends=_URL_IMAGE_MEDIA_TYPES, url_fallback=True
+            )
+            source = {'bytes': downloaded['data']}
+            media_type = downloaded['data_type']
 
-        if media_type is not None and media_type in _CLAUDE_IMAGE_MEDIA_TYPES:
+        if media_type is not None and media_type in _URL_IMAGE_MEDIA_TYPES:
             return _make_image_block(media_type.split('/', 1)[1], source)
         try:
             format = file.format

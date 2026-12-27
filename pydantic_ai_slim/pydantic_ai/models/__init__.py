@@ -80,7 +80,6 @@ from .._capability_parts import (
 from .._deferred_capabilities import capability_unload_notes, unloaded_reveals
 from .._file_input import (
     KNOWN_DOCUMENT_MEDIA_TYPES,
-    KNOWN_IMAGE_MEDIA_TYPES,
     FileInputKind,
     InlinesTextFile,
     NamedToolFiles,
@@ -5196,11 +5195,6 @@ def _explicit_media_type(item: FileUrl) -> str | None:
     return media_type
 
 
-# Claude's API and every Bedrock model: the four common types, and TIFF and HEIC, which the models probed there
-# refused under a wrong label too.
-_CLAUDE_IMAGE_MEDIA_TYPES = KNOWN_IMAGE_MEDIA_TYPES | {'image/tiff', 'image/heic'}
-
-
 @overload
 async def download_item(
     item: FileUrl,
@@ -5327,6 +5321,7 @@ async def _download_item(
     type_format: Literal['mime', 'extension'] = 'mime',
     *,
     sends: Container[str] | None = None,
+    url_fallback: bool = False,
 ) -> DownloadedItem[bytes]: ...
 
 
@@ -5337,6 +5332,7 @@ async def _download_item(
     type_format: Literal['mime', 'extension'] = 'mime',
     *,
     sends: Container[str] | None = None,
+    url_fallback: bool = False,
 ) -> DownloadedItem[str]: ...
 
 
@@ -5346,6 +5342,7 @@ async def _download_item(  # pyright: ignore[reportUnusedFunction]
     type_format: Literal['mime', 'extension'] = 'mime',
     *,
     sends: Container[str] | None = None,
+    url_fallback: bool = False,
 ) -> DownloadedItem[str] | DownloadedItem[bytes]:
     """`download_item` for the library's own callers, which must run inside a per-request download budget.
 
@@ -5354,12 +5351,22 @@ async def _download_item(  # pyright: ignore[reportUnusedFunction]
 
     `sends` is the image media types the caller's provider is known to accept. A wrong label is only corrected to one of
     them: any other type the bytes show could break a request the provider reads under the label the server or URL gave.
+
+    With `url_fallback`, that other label is the URL's, not the server's, also where the bytes are not recognized.
     """
     _require_download_budget()
     if sends is None or not isinstance(item, ImageUrl):
         return await download_item(item, data_format, type_format)
     content, media_type, declared = await _download_with_media_type(item)
-    if media_type not in sends:
+    if url_fallback and _explicit_media_type(item) is None:
+        from ..images._media_type import image_media_type_from_bytes, verified_image_media_type
+
+        sniffed = image_media_type_from_bytes(content)
+        # `_download_with_media_type` checked the server's type where it gave one, so the URL's is left to check.
+        if sniffed is None and declared is not None:
+            verified_image_media_type(content, item.media_type, identifier=item.identifier, server_type=declared)
+        media_type = sniffed if sniffed is not None and sniffed in sends else item.media_type
+    elif media_type not in sends:
         media_type = declared or item.media_type
     return _format_download(item, content, media_type, data_format, type_format)
 

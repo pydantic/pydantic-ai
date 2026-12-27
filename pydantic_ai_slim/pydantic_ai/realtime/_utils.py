@@ -5,7 +5,7 @@ from __future__ import annotations
 import io
 import random
 import wave
-from collections.abc import Awaitable, Callable, MutableMapping, Sequence
+from collections.abc import Awaitable, Callable, Container, MutableMapping, Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Literal, assert_never, overload
 
@@ -316,9 +316,12 @@ def inject_trace_context(headers: MutableMapping[str, str]) -> None:
 
 
 async def seed_user_content(
-    *, part: UserPromptPart, provider_name: str, supports_images: bool
+    *, part: UserPromptPart, provider_name: str, supports_images: bool, image_media_types: Container[str]
 ) -> list[str | BinaryContent]:
-    """Normalize a user prompt to replayable text and image content."""
+    """Normalize a user prompt to replayable text and image content.
+
+    A downloaded `ImageUrl` is relabelled from its bytes only as one of `image_media_types`.
+    """
     content: Sequence[UserContent] = [part.content] if isinstance(part.content, str) else part.content
     result: list[str | BinaryContent] = []
     for item in content:
@@ -330,7 +333,14 @@ async def seed_user_content(
             case CachePoint():
                 continue
             case ImageUrl():
-                result.append(await _seed_image_url(item, provider_name=provider_name, supports_images=supports_images))
+                result.append(
+                    await _seed_image_url(
+                        item,
+                        provider_name=provider_name,
+                        supports_images=supports_images,
+                        image_media_types=image_media_types,
+                    )
+                )
             case BinaryContent():
                 result.append(_seed_binary_content(item, provider_name=provider_name, supports_images=supports_images))
             case AudioUrl() | VideoUrl() | DocumentUrl() | UploadedFile():
@@ -344,14 +354,19 @@ async def seed_user_content(
     return result
 
 
-async def _seed_image_url(item: ImageUrl, *, provider_name: str, supports_images: bool) -> BinaryContent:
+async def _seed_image_url(
+    item: ImageUrl,
+    *,
+    provider_name: str,
+    supports_images: bool,
+    image_media_types: Container[str] = ('image/png', 'image/jpeg'),
+) -> BinaryContent:
     if not supports_images:
         raise UserError(
             f'{provider_name} realtime sessions do not support images in seeded history or tool results. '
             'Remove the image, or use a realtime provider that supports images.'
         )
-    # OpenAI's realtime API documents PNG and JPEG (`realtime_conversation_item_user_message.py` in its SDK).
-    downloaded = await _download_item(item, data_format='bytes', sends=('image/png', 'image/jpeg'))
+    downloaded = await _download_item(item, data_format='bytes', sends=image_media_types)
     image = BinaryContent(data=downloaded['data'], media_type=downloaded['data_type'])
     if not image.is_image:
         raise UserError(

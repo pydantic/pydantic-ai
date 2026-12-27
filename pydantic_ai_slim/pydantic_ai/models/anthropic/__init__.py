@@ -28,7 +28,6 @@ from ...exceptions import (
     UserError,
     _FeatureUnsupportedNotImplementedError,  # pyright: ignore[reportPrivateUsage]
 )
-from ...images._media_type import image_media_type_from_bytes, verified_image_media_type
 from ...messages import (
     ERROR_OUTCOMES,
     AudioUrl,
@@ -107,7 +106,6 @@ from ...providers.gateway import is_gateway_provider
 from ...settings import CacheConfig, CacheRetention, CacheSetting, ModelSettings, merge_model_settings
 from ...tools import AgentDepsT, ToolDefinition
 from .. import (
-    _CLAUDE_IMAGE_MEDIA_TYPES,  # pyright: ignore[reportPrivateUsage]
     Model,
     ModelRequestContext,
     ModelRequestParameters,
@@ -116,7 +114,6 @@ from .. import (
     _declare_lone_newcomers,  # pyright: ignore[reportPrivateUsage]
     _download_item,  # pyright: ignore[reportPrivateUsage]
     _effort_window_baseline,  # pyright: ignore[reportPrivateUsage]
-    _explicit_media_type,  # pyright: ignore[reportPrivateUsage]
     _fit_tool_call_ids,  # pyright: ignore[reportPrivateUsage]
     _request_scoped_tail_texts,  # pyright: ignore[reportPrivateUsage]
     _sendable_request_parts,  # pyright: ignore[reportPrivateUsage]
@@ -395,6 +392,11 @@ __all__ = (
     'text_editor_code_execution_tool_result_content_ta',
     'web_search_tool_result_content_ta',
 )
+
+# The types a downloaded `ImageUrl` is labelled with from its bytes: the SDK's `BetaBase64ImageSourceParam.media_type`,
+# plus TIFF and HEIC. The SDK's type does not list those two, which the probed models refused under another label too:
+# listing them keeps the label true in the refused request.
+_URL_IMAGE_MEDIA_TYPES = frozenset({'image/jpeg', 'image/png', 'image/gif', 'image/webp', 'image/tiff', 'image/heic'})
 
 _CACHE_SETTINGS_KEYS = (
     'anthropic_cache',
@@ -4476,22 +4478,11 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
 
     async def _map_image_url(self, item: ImageUrl, *, include_citations: bool = False) -> BetaImageBlockParam:
         if item.force_download:
-            downloaded = await _download_item(item, data_format='bytes')
-            data = downloaded['data']
-            # `download_item` checks the type it resolved, and Claude is sent the one the URL implies when the
-            # bytes don't sniff, so that label is checked too.
-            media_type = _explicit_media_type(item)
-            if media_type is None:
-                media_type = verified_image_media_type(
-                    data,
-                    image_media_type_from_bytes(data) or item.media_type,
-                    identifier=item.identifier,
-                    server_type=downloaded['data_type'],
-                )
-                if media_type not in _CLAUDE_IMAGE_MEDIA_TYPES:
-                    media_type = item.media_type
+            downloaded = await _download_item(
+                item, data_format='bytes', sends=_URL_IMAGE_MEDIA_TYPES, url_fallback=True
+            )
             return self._map_binary_data(  # pyright: ignore[reportReturnType]
-                downloaded['data'], media_type, include_citations=include_citations
+                downloaded['data'], downloaded['data_type'], include_citations=include_citations
             )
         return BetaImageBlockParam(source={'type': 'url', 'url': item.url}, type='image')
 
