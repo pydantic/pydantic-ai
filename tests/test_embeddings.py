@@ -249,8 +249,10 @@ async def test_test_embedding_model_returns_a_separate_vector_per_input():
 
     result = await embedder.embed_documents(['first document', 'second document'])
 
-    assert result.embeddings == snapshot([[1.0, 1.0, 1.0], [1.0, 1.0, 1.0]])
-    assert result.embeddings[0] is not result.embeddings[1]
+    first = result.embeddings[0]
+    assert isinstance(first, list)
+    first[0] = 99.0
+    assert result.embeddings == snapshot([[99.0, 1.0, 1.0], [1.0, 1.0, 1.0]])
 
 
 STSB_BERT_TINY_MODEL = 'sentence-transformers-testing/stsb-bert-tiny-safetensors'
