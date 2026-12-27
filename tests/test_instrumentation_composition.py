@@ -19,13 +19,32 @@ import httpx
 import httpx2
 import pytest
 
-from pydantic_ai import Agent, ModelMessage, ModelResponse, RunContext, TextPart, ToolCallPart
+from pydantic_ai import (
+    Agent,
+    CompactionPart,
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    RunContext,
+    TextPart,
+    ToolCallPart,
+    UserPromptPart,
+)
 from pydantic_ai._instrumentation import public_class_path
 from pydantic_ai._output import OutputToolset
 from pydantic_ai.agent import AbstractAgent
-from pydantic_ai.capabilities import AbstractCapability, Capability, CombinedCapability, DynamicCapability, Thinking
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    Capability,
+    CombinedCapability,
+    CompactionRequest,
+    CompactionResult,
+    DynamicCapability,
+    Thinking,
+)
 from pydantic_ai.capabilities.instrumentation import Instrumentation
 from pydantic_ai.capabilities.mcp import MCP
+from pydantic_ai.exceptions import ModelContextWindowExceededError
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
@@ -749,3 +768,40 @@ def test_class_path_is_the_public_path_when_no_export_is_in_sys_modules(monkeypa
     public_class_path.cache_clear()
     assert public_class_path(ToolSearch) == 'pydantic_ai.capabilities.ToolSearch'
     assert public_class_path(BillingGuard) == 'pydantic_ai.capabilities.AbstractCapability'
+
+
+async def test_overflow_resend_span_reports_compacted_input():
+    @dataclass
+    class Summarize(AbstractCapability[Any]):
+        async def compact_history(self, ctx: RunContext[Any], request: CompactionRequest) -> CompactionResult:
+            part = CompactionPart(content='SUMMARY')
+            return CompactionResult(
+                messages=[ModelRequest(parts=[part]), *request.messages[-1:]],
+                part=part,
+                handler='summarize',
+            )
+
+    sent: list[list[ModelMessage]] = []
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        sent.append(list(messages))
+        if len(sent) == 1:
+            raise ModelContextWindowExceededError('m', 'too long')
+        return ModelResponse(parts=[TextPart('ok')])
+
+    instrumentation_capability, exporter = instrumentation()
+    agent = Agent(FunctionModel(model), capabilities=[instrumentation_capability, Summarize()])
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('OLD QUESTION')]),
+        ModelResponse(parts=[TextPart('OLD ANSWER')]),
+    ]
+    await agent.run('hi', message_history=history)
+
+    chat_spans = [span for span in exporter.get_finished_spans() if span.name.startswith('chat ')]
+    assert chat_spans
+    chat_span = chat_spans[-1]
+    assert chat_span.attributes is not None
+    input_messages = str(chat_span.attributes['gen_ai.input.messages'])
+    assert 'SUMMARY' in input_messages
+    assert 'OLD QUESTION' not in input_messages
+    assert 'OLD ANSWER' not in input_messages

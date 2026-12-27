@@ -5428,6 +5428,8 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                     ctx, run_context, request_context, state, failed, start, overflow
                 )
             _record_carried_attempts(ctx, request_context, overflow)
+            # The compacted request is what's sent now, so its span describes that one.
+            capture_model_request_span_context(request_context)
             return await self._resend_attempt(
                 ctx, run_context, request_context, state, failed, start, on_progress, compaction
             )
