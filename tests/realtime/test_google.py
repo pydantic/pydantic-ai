@@ -495,6 +495,7 @@ def test_schema_handles_boolean_property_schemas() -> None:
 
 
 def test_schema_handles_true_items() -> None:
+    # Not a VCR test: the failure is local, while the declaration is built and before anything is sent.
     schema = rt_google._schema_from_json_schema(  # pyright: ignore[reportPrivateUsage]
         {'type': 'object', 'properties': {'values': {'type': 'array', 'items': True}}}
     )
