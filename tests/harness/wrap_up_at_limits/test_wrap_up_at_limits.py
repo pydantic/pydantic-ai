@@ -261,6 +261,28 @@ class TestWrapUpAtLimits:
         assert sorted(looked_up) == ['t0', 't1', 't2', 't3']
         assert wrapped_up_by(result.new_messages()) == 'tool_calls_limit'
 
+    async def test_a_smaller_later_step_keeps_the_larger_reserve(self) -> None:
+        big_script = '\n'.join(f'await look_up(topic="t{i}")' for i in range(3))
+
+        def write_scripts(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if info.model_settings and info.model_settings.get('tool_choice') == 'none':
+                return ModelResponse(parts=[TextPart('what I found so far')])
+            script = big_script if len(messages) == 1 else '1 + 1'
+            return ModelResponse(parts=[ToolCallPart('run_code', {'code': script})])
+
+        agent = Agent(FunctionModel(write_scripts), capabilities=[CodeMode(), WrapUpAtLimits()])
+
+        @agent.tool_plain
+        def look_up(topic: str) -> str:
+            return f'notes on {topic}'
+
+        # The first step uses four of the eight calls and the second one, leaving too few for another like the first.
+        result = await agent.run('Research', usage_limits=UsageLimits(tool_calls_limit=8))
+
+        assert result.output == 'what I found so far'
+        assert result.usage.tool_calls == 5
+        assert wrapped_up_by(result.new_messages()) == 'tool_calls_limit'
+
     async def test_tool_calls_a_delegate_makes_are_reserved_for(self) -> None:
         def delegate(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             if info.model_settings and info.model_settings.get('tool_choice') == 'none':
