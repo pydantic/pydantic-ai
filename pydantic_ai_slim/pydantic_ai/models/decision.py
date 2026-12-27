@@ -1873,6 +1873,19 @@ def _schema(node: dict[str, Any] | bool) -> dict[str, Any]:
     return node
 
 
+def _definition_key(ref: str, defs: dict[str, Any]) -> tuple[str, str]:
+    """The key in `defs` that `ref` points at, and the name of a definition there that has no `title`.
+
+    The text after `#/$defs/` is tried as written, even where it is not a valid JSON pointer, such as a `~1` that is
+    part of the name. `definition_key` decodes it only when `defs` has no such key.
+    """
+    token = ref.removeprefix('#/$defs/')
+    if token in defs:
+        return token, ref.rsplit('/', 1)[-1]
+    key = definition_key(ref, defs)
+    return key, key
+
+
 def _resolved(schema: dict[str, Any], root: dict[str, Any] | None = None) -> dict[str, Any]:
     """A schema through its `$ref` to `root`'s `$defs`, with what the referring schema says beside it taking precedence.
 
@@ -1882,7 +1895,8 @@ def _resolved(schema: dict[str, Any], root: dict[str, Any] | None = None) -> dic
     if not (ref := schema.get('$ref')):
         return schema
     defs = (root or schema)['$defs']
-    definition = _schema(defs[definition_key(ref, defs)])
+    key, _ = _definition_key(ref, defs)
+    definition = _schema(defs[key])
     return {**definition, **{k: v for k, v in schema.items() if k not in ('$ref', '$defs')}}
 
 
@@ -1921,11 +1935,11 @@ def _enum_description(prop: dict[str, Any] | bool, defs: dict[str, Any]) -> str 
     for ref in refs:
         if not ref:
             continue
-        key = definition_key(ref, defs)
+        key, name = _definition_key(ref, defs)
         definition = _schema(defs.get(key, {}))
         doc = definition.get('description')
         if 'enum' in definition and isinstance(doc, str) and doc and doc != own:
-            return f'{definition.get("title") or key}: {doc}'
+            return f'{definition.get("title") or name}: {doc}'
     return None
 
 
@@ -1940,10 +1954,10 @@ def _ancestor(path: str, raw: dict[str, Any], defs: dict[str, Any]) -> list[str]
     if isinstance(own := raw.get('description'), str) and own:
         entries.append(f'{path}: {own}')
     if ref := raw.get('$ref'):
-        key = definition_key(ref, defs)
+        key, name = _definition_key(ref, defs)
         definition = _schema(defs[key])
         if isinstance(doc := definition.get('description'), str) and doc:
-            entries.append(f'{definition.get("title") or key}: {doc}')
+            entries.append(f'{definition.get("title") or name}: {doc}')
     return entries
 
 
@@ -1982,7 +1996,8 @@ class _FieldWalk:
     def resolve(self, prop: dict[str, Any] | bool) -> dict[str, Any]:
         prop = _schema(prop)
         if ref := prop.get('$ref'):
-            definition = self.defs[definition_key(ref, self.defs)]
+            key, _ = _definition_key(ref, self.defs)
+            definition = self.defs[key]
             self.inlined.add_copy(definition)
             prop = {**self.resolve(definition), **{k: v for k, v in prop.items() if k != '$ref'}}
         if 'items' in prop:

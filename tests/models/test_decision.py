@@ -3856,3 +3856,53 @@ async def test_percent_encoded_refs_to_defs_resolve(allow_model_requests: None):
             ),
         }
     )
+
+
+async def test_refs_that_name_defs_as_written_resolve(allow_model_requests: None):
+    """A `$defs` name the `$ref` spells as is resolves, though the `$ref` is not a valid JSON pointer to it.
+
+    A title-less definition is named by what follows the last `/`. Not a VCR test, as above.
+    """
+    schema = {
+        'type': 'object',
+        'properties': {
+            'sender': {'$ref': '#/$defs/a~1b'},
+            'colour': {'$ref': '#/$defs/shop/colour', 'description': 'Which colour?'},
+        },
+        'required': ['sender', 'colour'],
+        '$defs': {
+            'a~1b': {
+                'type': 'object',
+                'description': 'Who wrote in.',
+                'properties': {'vip': {'type': 'boolean', 'description': 'Are they a VIP?'}},
+                'required': ['vip'],
+            },
+            'a/b': {'type': 'string'},
+            'shop/colour': {'type': 'string', 'enum': ['red', 'blue'], 'description': 'The colour of the product.'},
+        },
+    }
+    model = InMemoryDecisionModel()
+    toolset = ExternalToolset([ToolDefinition(name='review', parameters_json_schema=schema)])
+    agent = Agent(model, output_type=[bool, DeferredToolRequests], toolsets=[toolset], instructions='Triage.')
+
+    await agent.run('My red kettle broke.')
+
+    questions = model.requests[-1].questions
+    assert [questions[name].instructions for name in ('review.sender.vip', 'review.colour')] == snapshot(
+        [
+            {
+                'field': 'sender.vip',
+                'premise': "If the user's request calls for review.",
+                'context': ['a~1b: Who wrote in.'],
+                'question': 'Are they a VIP?',
+                'background': 'Triage.',
+            },
+            {
+                'field': 'colour',
+                'premise': "If the user's request calls for review.",
+                'context': ['colour: The colour of the product.'],
+                'question': 'Which colour?',
+                'background': 'Triage.',
+            },
+        ]
+    )
