@@ -72,6 +72,7 @@ from pydantic_ai import (
     UserError,
     UserPromptPart,
     VideoUrl,
+    _output,
     capture_run_messages,
 )
 from pydantic_ai._agent_graph import ModelRequestNode, _check_continuation_usage  # pyright: ignore[reportPrivateUsage]
@@ -3758,11 +3759,14 @@ async def test_output_retries_error_says_when_the_model_wrote_tool_calls_as_text
         pytest.param(ModelProfile(forced_tool_choice_disables_thinking=True), id='forcing-disables-thinking'),
     ],
 )
-async def test_output_retries_error_leaves_out_forced_tool_choice_when_the_profile_stops_forcing(
+async def test_output_retries_error_leaves_out_forced_tool_choice_when_the_profile_may_stop_forcing(
     profile: ModelProfile,
 ):
-    """When the profile keeps an output tool's forced choice from being sent, the request wasn't forced, so the hint
-    doesn't tell the user to set the flag that stops forcing.
+    """When the profile may keep an output tool's forced choice from being sent, the hint doesn't tell the user to set
+    the flag that stops forcing.
+
+    `supports_forced_tool_choice=False` always keeps it from being sent. The two thinking flags only do so on a request
+    that thinks, but the hint reads the profile alone, so it leaves the advice out for this request too.
 
     No provider can be made to return its tool calls as text on demand, so this is a unit test, not a VCR test.
     """
@@ -3806,7 +3810,6 @@ async def test_output_retries_error_leaves_out_forced_tool_choice_when_text_outp
         '[{"name": "get_weather"}]',
         '[{"name": "get_weather", "parameters": {}}, "get_time"]',
         '[{"name": "get_weather", "parameters": {"city": "Paris"}',
-        pytest.param('[' * 100_000 + ']' * 100_000, id='nested-deeper-than-the-json-parser-allows'),
     ],
 )
 async def test_output_retries_error_is_unchanged_for_text_that_is_not_tool_calls(text: str):
@@ -3816,6 +3819,31 @@ async def test_output_retries_error_is_unchanged_for_text_that_is_not_tool_calls
     """
     agent = Agent(
         FunctionModel(lambda _, __: ModelResponse(parts=[TextPart(text)])),
+        output_type=ToolOutput(int),
+        retries={'output': 1},
+    )
+
+    with pytest.raises(UnexpectedModelBehavior) as exc_info:
+        await agent.run('What is the weather in Paris?')
+
+    assert str(exc_info.value) == 'Exceeded maximum output retries (1)'
+
+
+async def test_output_retries_error_is_unchanged_when_the_json_parser_hits_its_recursion_limit(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """JSON nested deeper than the parser's limit raises `RecursionError`, which must not replace the retry error.
+
+    The limit differs between Python versions and takes a huge input to reach, so the parser is patched to raise.
+    No provider can be made to return such text on demand, so this is a unit test, not a VCR test.
+    """
+
+    def loads(_: str) -> object:
+        raise RecursionError
+
+    monkeypatch.setattr(_output, 'json', SimpleNamespace(loads=loads))
+    agent = Agent(
+        FunctionModel(lambda _, __: ModelResponse(parts=[TextPart(TEXT_TOOL_CALLS)])),
         output_type=ToolOutput(int),
         retries={'output': 1},
     )
