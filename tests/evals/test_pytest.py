@@ -985,3 +985,26 @@ async def test_wrong(text: str) -> str:
     assert '= Pydantic Evals =' in output
     assert 'Evaluation Summary: test_wrong' in output.split('= Pydantic Evals =')[1]
     assert 'Evaluation Summary: test_uppercase' not in output
+
+
+def test_direct_task_staticmethod_and_classmethod(pytester: pytest.Pytester) -> None:
+    pytester.makepyfile(
+        _with_dataset(
+            """
+class TestMethods:
+    @staticmethod
+    @pytest.mark.eval(dataset)
+    def test_static(text: str) -> str:
+        return text.upper()
+
+    @classmethod
+    @pytest.mark.eval(dataset)
+    def test_class(cls, text: str) -> str:
+        return text.upper()
+"""
+        )
+    )
+
+    result = _run(pytester)
+
+    result.assert_outcomes(passed=2)

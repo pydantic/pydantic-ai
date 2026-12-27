@@ -157,6 +157,10 @@ def pytest_configure(config: pytest.Config) -> None:
 def pytest_pycollect_makeitem(
     collector: pytest.Module | pytest.Class, name: str, obj: object
 ) -> pytest.Collector | pytest.Item | list[pytest.Collector | pytest.Item] | None:
+    descriptor_type: type[staticmethod[Any, Any]] | type[classmethod[Any, Any, Any]] | None = None
+    if isinstance(obj, (staticmethod, classmethod)):
+        descriptor_type = type(obj)
+        obj = obj.__func__
     if not isinstance(obj, FunctionType) or obj in _STAND_INS:
         return None
 
@@ -189,7 +193,8 @@ def pytest_pycollect_makeitem(
     # function.
     stand_in = _stand_in(obj, inputs_parameter=inputs_parameter)
     _STAND_INS.add(stand_in)
-    return collector.ihook.pytest_pycollect_makeitem(collector=collector, name=name, obj=stand_in)
+    collected: object = descriptor_type(stand_in) if descriptor_type is not None else stand_in
+    return collector.ihook.pytest_pycollect_makeitem(collector=collector, name=name, obj=collected)
 
 
 @pytest.hookimpl(wrapper=True)
