@@ -1396,9 +1396,10 @@ class GraphBuilder(Generic[StateT, DepsT, GraphInputT, GraphOutputT]):
         This method can be used as a decorator or called directly to create
         a step node from an async function.
 
-        A callable instance or `functools.partial` step needs an explicit outgoing edge, unless it carries
-        a wrapped function's annotations, as `functools.update_wrapper` gives it. Such a step gets an inferred
-        edge, so adding one by hand runs the target twice.
+        `add()` infers a step's outgoing edge when every type in its return annotation is a node or `End`,
+        so adding that edge by hand runs the target twice. A callable instance or `functools.partial` has
+        no annotation to read, so it needs an explicit outgoing edge, unless it carries a wrapped function's
+        annotations, as `functools.update_wrapper` gives it.
 
         Args:
             call: The step function to wrap

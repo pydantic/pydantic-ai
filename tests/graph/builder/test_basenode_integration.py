@@ -778,7 +778,7 @@ class Decorated:
         self.func = func
 
     async def __call__(self, ctx: object) -> object:
-        return await self.func(ctx)  # pragma: no cover
+        return await self.func(ctx)
 
 
 async def test_decorated_callable_step_annotation_error_raises() -> None:
@@ -789,3 +789,14 @@ async def test_decorated_callable_step_annotation_error_raises() -> None:
     step: Step[None, None, None, object] = g.step(Decorated(create), node_id='create')  # pyright: ignore[reportUnknownArgumentType]
     with pytest.raises(TypeError, match='unsupported operand'):
         g.add(g.edge_from(g.start_node).to(step))
+
+
+async def test_decorated_callable_step_infers_edge() -> None:
+    async def create(ctx: object) -> CallableStepFinish:
+        return CallableStepFinish(7)
+
+    g = GraphBuilder(output_type=int)
+    step: Step[None, None, None, object] = g.step(Decorated(create), node_id='create')
+    g.add(g.node(CallableStepFinish), g.edge_from(g.start_node).to(step))
+
+    assert await g.build().run() == 7
