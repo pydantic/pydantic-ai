@@ -42,6 +42,7 @@ from pydantic_ai import (
     ToolReturnPart,
     UserPromptPart,
 )
+from pydantic_ai._utils import disable_threads
 from pydantic_ai.capabilities import Hooks, ModelFallback, ResolveModelId, SelectModel
 from pydantic_ai.durable_exec._operation_backend import durable_unit_scope
 from pydantic_ai.exceptions import (
@@ -1088,7 +1089,9 @@ async def test_run_on_another_event_loop_doesnt_wait_for_the_socket_this_loop_op
     # The handshake outlasts the time the other run gets to finish.
     settings: OpenAIResponsesModelSettings = {'timeout': 6 * READINESS_WAIT_TIMEOUT}
     async with model:
-        opening = asyncio.create_task(model.request(user_prompt('first'), settings, ModelRequestParameters()))
+        # Without the thread hop before the handshake, all tasks being blocked means the request has reached it.
+        with disable_threads():
+            opening = asyncio.create_task(model.request(user_prompt('first'), settings, ModelRequestParameters()))
         await anyio.wait_all_tasks_blocked()
         assert sockets.connect_count == 1
         other_loop.start()
@@ -1118,8 +1121,10 @@ async def test_request_waiting_for_another_to_open_the_socket(
     gate = sockets.connect_gate = anyio.Event()
     model = websocket_model(http.provider())
     async with model:
-        opening = asyncio.create_task(model.request(user_prompt('first'), None, ModelRequestParameters()))
-        waiting = asyncio.create_task(model.request(user_prompt('second'), None, ModelRequestParameters()))
+        # Without the thread hop before the handshake, the requests reach it in the order they were created.
+        with disable_threads():
+            opening = asyncio.create_task(model.request(user_prompt('first'), None, ModelRequestParameters()))
+            waiting = asyncio.create_task(model.request(user_prompt('second'), None, ModelRequestParameters()))
         await anyio.wait_all_tasks_blocked()
         assert sockets.connect_count == 1
         if connect_fails:

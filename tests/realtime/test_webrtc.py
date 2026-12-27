@@ -545,6 +545,21 @@ def test_client_secret_value_absent_from_repr() -> None:
     assert 'secret system prompt' not in rendered
 
 
+async def test_webrtc_headers_read_the_platform_off_the_event_loop(platform_probe_threads: list[int]) -> None:
+    """A unit test, as which thread reads the platform isn't visible in a recording."""
+    sent: list[str] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        sent.append(request.headers['x-stainless-async'])
+        return httpx2.Response(200, json={'value': 'ek_test', 'expires_at': 1_700_000_060})
+
+    await OpenAIRealtimeModel('gpt-realtime', provider=_mock_provider(handler)).create_client_secret()
+
+    assert platform_probe_threads
+    assert threading.get_ident() not in platform_probe_threads
+    assert sent == [f'async:{sniffio.current_async_library()}']
+
+
 # --- WebRTC offer relay -----------------------------------------------------------------------------
 
 
@@ -633,21 +648,6 @@ async def test_answer_webrtc_offer_rejects_redirect() -> None:
 
 
 # --- Azure Microsoft Entra ID + endpoints -----------------------------------------------------------
-
-
-async def test_webrtc_headers_read_the_platform_off_the_event_loop(platform_probe_threads: list[int]) -> None:
-    """A unit test, as which thread reads the platform isn't visible in a recording."""
-    sent: list[str] = []
-
-    def handler(request: httpx2.Request) -> httpx2.Response:
-        sent.append(request.headers['x-stainless-async'])
-        return httpx2.Response(200, json={'value': 'ek_test', 'expires_at': 1_700_000_060})
-
-    await OpenAIRealtimeModel('gpt-realtime', provider=_mock_provider(handler)).create_client_secret()
-
-    assert platform_probe_threads
-    assert threading.get_ident() not in platform_probe_threads
-    assert sent == [f'async:{sniffio.current_async_library()}']
 
 
 def _azure_mock_provider(handler: Any) -> Any:
