@@ -741,7 +741,10 @@ async def test_resuming_a_pause_whose_response_repeats_a_call_of_one_tool_fails_
 
 
 def _shared_call_id_agent(waiting_call_first: bool, runs: list[str]) -> Agent[None, str | DeferredToolRequests]:
-    """An agent whose first response calls a tool that runs and one that needs approval under the same ID."""
+    """An agent whose first response calls a tool that runs and one that needs approval under the same ID.
+
+    A `FunctionModel` rather than a cassette: a live provider can't be made to repeat an ID on demand.
+    """
 
     def response_calls(messages: list[ModelMessage]) -> list[ToolCallPart]:
         if any(isinstance(message, ModelResponse) for message in messages):
@@ -845,7 +848,10 @@ async def test_run_stream_deferred_tool_results_answer_the_waiting_call_that_sha
 
 
 async def test_empty_deferred_tool_results_do_not_drop_a_call_that_shares_an_id_with_a_failed_output_call():
-    """The failed output call's retry doesn't answer the waiting call, so the resume asks for its result."""
+    """The failed output call's retry doesn't answer the waiting call, so the resume asks for its result.
+
+    A `FunctionModel` rather than a cassette: a live provider can't be made to repeat an ID on demand.
+    """
     received: list[list[ModelMessage]] = []
 
     def model_function(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:

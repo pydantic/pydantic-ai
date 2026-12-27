@@ -899,9 +899,10 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
 
         The resume path must supply a result for every eligible call from the original response,
         including `'unknown'` (hallucinated) ones, using the `'skip'` sentinel for any call that
-        was already handled in a prior step. Non-eligible `'output'` calls settled in the original
-        step also arrive as `'skip'` entries (from their retry/status parts in the trailing
-        request), so results may cover more than the eligible calls but never more than the
+        was already handled in a prior step. A finished call that shares its ID with a call still
+        waiting gets no `'skip'`: that ID's entry is the waiting call's result.
+        Non-eligible `'output'` calls settled in the original step also arrive as `'skip'` entries
+        (from their retry/status parts in the trailing request), so results may cover more than the eligible calls but never more than the
         response's calls. The check below relies on that convention.
         """
         eligible_calls = [
