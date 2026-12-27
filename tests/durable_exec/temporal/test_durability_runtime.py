@@ -14,7 +14,15 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
-from pydantic import TypeAdapter
+from pydantic import (
+    BaseModel,
+    Field,
+    SerializerFunctionWrapHandler,
+    TypeAdapter,
+    computed_field,
+    field_serializer,
+)
+from pydantic_core import PydanticSerializationError, to_json
 
 from pydantic_ai import (
     Agent,
@@ -55,6 +63,7 @@ from pydantic_ai.exceptions import (
     UserError,
 )
 from pydantic_ai.messages import CapabilitySource, OperatorSource, StatePart, UploadedFile
+from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
@@ -68,9 +77,16 @@ try:
     from temporalio.client import (
         Client,
         WorkflowFailureError,
+        WorkflowHistory,
     )
     from temporalio.common import RetryPolicy
+    from temporalio.contrib.pydantic import ToJsonOptions
+    from temporalio.converter import DataConverter
+    from temporalio.exceptions import ActivityError, ApplicationError
     from temporalio.worker import (
+        ActivityInboundInterceptor,
+        ExecuteActivityInput,
+        Interceptor,
         Replayer,
         UnsandboxedWorkflowRunner,
         Worker,
@@ -82,11 +98,19 @@ try:
 
     from pydantic_ai.durable_exec.temporal import (
         AgentPlugin,
+        PydanticAIPayloadConverter,
         PydanticAIPlugin,
         TemporalDurability,
     )
     from pydantic_ai.durable_exec.temporal._durability import worker_registrations
     from pydantic_ai.durable_exec.temporal._run_context import TemporalRunContext
+
+    from .main_recorded_unserializable import (
+        MAIN_RECORDED_UNSERIALIZABLE_HISTORY,
+        MAIN_RECORDED_UNSERIALIZABLE_WORKFLOW_ID,
+        MainRecordedUnserializableWorkflow,
+        main_recorded_unserializable_agent,
+    )
 
 
 except ImportError:  # pragma: lax no cover
@@ -1488,3 +1512,389 @@ async def test_durability_activity_enqueues_a_statement_without_a_source(client:
         )
     recorded = _stated(ModelMessagesTypeAdapter.validate_json(messages_json))
     assert sorted(recorded, key=repr) == sorted(in_process, key=repr)
+
+
+# --- an activity result that can't be serialized (#20482) ---
+
+
+class _Unserializable:
+    pass
+
+
+_unserializable_result_attempts: list[str] = []
+
+# A short backoff and an attempt limit, so a result that is retried still ends the workflow quickly.
+_QUICK_RETRY_CONFIG = ActivityConfig(
+    start_to_close_timeout=timedelta(seconds=60),
+    retry_policy=RetryPolicy(initial_interval=timedelta(milliseconds=1), maximum_attempts=3),
+)
+
+_unserializable_tool_agent = Agent(
+    TestModel(),
+    name='unserializable_tool_result',
+    capabilities=[TemporalDurability(activity_config=_QUICK_RETRY_CONFIG)],
+)
+
+
+@_unserializable_tool_agent.tool_plain
+async def _unserializable_tool() -> Any:
+    _unserializable_result_attempts.append('tool')
+    return _Unserializable()
+
+
+def _unserializable_response(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    _unserializable_result_attempts.append('model')
+    return ModelResponse(parts=[TextPart('hello')], provider_details={'raw': _Unserializable()})
+
+
+_unserializable_model_agent = Agent(
+    FunctionModel(_unserializable_response),
+    name='unserializable_model_response',
+    capabilities=[TemporalDurability(activity_config=_QUICK_RETRY_CONFIG)],
+)
+
+
+class _UnserializableOperation(AbstractCapability[Any]):
+    id = 'unserializable_operation'
+
+    @durable_operation('lookup')
+    async def lookup(self, ctx: RunContext[Any]) -> Any:
+        _unserializable_result_attempts.append('operation')
+        return _Unserializable()
+
+    async def before_model_request(
+        self, ctx: RunContext[Any], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        await self.lookup(ctx)
+        return request_context  # pragma: no cover
+
+
+_unserializable_operation_agent = Agent(
+    TestModel(),
+    name='unserializable_operation_result',
+    capabilities=[_UnserializableOperation(), TemporalDurability(activity_config=_QUICK_RETRY_CONFIG)],
+)
+
+
+_serializing_tool_agent = Agent(
+    TestModel(),
+    name='tool_that_serializes',
+    capabilities=[TemporalDurability(activity_config=_QUICK_RETRY_CONFIG)],
+)
+
+
+@_serializing_tool_agent.tool_plain
+async def _tool_that_serializes() -> str:
+    _unserializable_result_attempts.append('serialize')
+    if len(_unserializable_result_attempts) == 1:
+        to_json(_Unserializable())
+    return 'ok'
+
+
+@workflow.defn
+class SerializingToolWorkflow:
+    @workflow.run
+    async def run(self) -> str:
+        return (await _serializing_tool_agent.run('go')).output
+
+
+class _ToleratingValue(BaseModel):
+    """A serializer that handles a value `to_json` can't serialize, beside a computed field that raises once."""
+
+    value: object = Field(default_factory=_Unserializable)
+
+    @field_serializer('value', mode='wrap')
+    def _tolerate(self, value: object, handler: SerializerFunctionWrapHandler) -> object:
+        try:
+            return handler(value)
+        except PydanticSerializationError:
+            return 'opaque'
+
+    @computed_field
+    @property
+    def flaky(self) -> str:
+        _raise_once('tolerating')
+        return 'ok'
+
+
+class _FlakyComputedField(BaseModel):
+    @computed_field
+    @property
+    def flaky(self) -> str:
+        _raise_once('computed')
+        return 'ok'
+
+
+def _raise_once(case: str) -> None:
+    _unserializable_result_attempts.append(case)
+    if _unserializable_result_attempts.count(case) == 1:
+        raise ConnectionError('try again')
+
+
+def _unknown_beside_a_circular_reference() -> list[object]:
+    """A value of an unknown type, then a circular reference, so a second look at it fails too."""
+    result: list[object] = [_Unserializable()]
+    result.append(result)
+    return result
+
+
+class _CircularResults(AbstractCapability[Any]):
+    id = 'awkward_results'
+
+    @durable_operation('circular')
+    async def circular(self, ctx: RunContext[Any]) -> Any:
+        _unserializable_result_attempts.append('circular')
+        return _unknown_beside_a_circular_reference()
+
+    async def before_model_request(
+        self, ctx: RunContext[Any], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        await self.circular(ctx)
+        return request_context  # pragma: no cover
+
+
+_circular_operation_agent = Agent(
+    TestModel(),
+    name='circular_operation_result',
+    capabilities=[_CircularResults(), TemporalDurability(activity_config=_QUICK_RETRY_CONFIG)],
+)
+
+
+@workflow.defn
+class CircularOperationResultWorkflow:
+    @workflow.run
+    async def run(self) -> str:
+        return (await _circular_operation_agent.run('go')).output
+
+
+class _ExcludeUnsetConverter(PydanticAIPayloadConverter):
+    def __init__(self) -> None:
+        super().__init__(ToJsonOptions(exclude_unset=True))
+
+
+_recovering_attempts: list[tuple[str, int]] = []
+
+
+class _RecoveringOperations(AbstractCapability[Any]):
+    id = 'recovering_operations'
+
+    @durable_operation('tolerating')
+    async def tolerating(self, ctx: RunContext[Any]) -> Any:
+        _recovering_attempts.append(('tolerating', activity.info().attempt))
+        return _ToleratingValue()
+
+    @durable_operation('computed')
+    async def computed(self, ctx: RunContext[Any]) -> Any:
+        _recovering_attempts.append(('computed', activity.info().attempt))
+        return _FlakyComputedField()
+
+    async def before_model_request(
+        self, ctx: RunContext[Any], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        _recovered_results.extend([await self.tolerating(ctx), await self.computed(ctx)])
+        return request_context
+
+
+_recovered_results: list[object] = []
+
+_recovering_results_agent = Agent(
+    TestModel(),
+    name='recovering_results',
+    capabilities=[_RecoveringOperations(), TemporalDurability(activity_config=_QUICK_RETRY_CONFIG)],
+)
+
+
+@workflow.defn
+class RecoveringResultsWorkflow:
+    @workflow.run
+    async def run(self) -> str:
+        return (await _recovering_results_agent.run('go')).output
+
+
+_encoded_by_interceptor: list[str] = []
+_seen_by_interceptor: list[object] = []
+
+
+class _EncodingInterceptor(Interceptor):
+    """Encodes a value of its own after each activity, and looks at what the activity returned."""
+
+    def intercept_activity(self, next: ActivityInboundInterceptor) -> ActivityInboundInterceptor:
+        return _EncodingInbound(next)
+
+
+class _EncodingInbound(ActivityInboundInterceptor):
+    async def execute_activity(self, input: ExecuteActivityInput) -> Any:
+        result = await super().execute_activity(input)
+        _seen_by_interceptor.append(result)
+        try:
+            activity.payload_converter().to_payload(_Unserializable())
+        except PydanticSerializationError:
+            _encoded_by_interceptor.append('caught')
+        return result
+
+
+@workflow.defn
+class UnserializableToolResultWorkflow:
+    @workflow.run
+    async def run(self) -> str:
+        return (await _unserializable_tool_agent.run('go')).output
+
+
+@workflow.defn
+class UnserializableModelResponseWorkflow:
+    @workflow.run
+    async def run(self) -> str:
+        return (await _unserializable_model_agent.run('go')).output
+
+
+@workflow.defn
+class UnserializableOperationResultWorkflow:
+    @workflow.run
+    async def run(self) -> str:
+        return (await _unserializable_operation_agent.run('go')).output
+
+
+@pytest.mark.parametrize(
+    'case,agent,workflow_type',
+    [
+        ('tool', _unserializable_tool_agent, UnserializableToolResultWorkflow),
+        ('model', _unserializable_model_agent, UnserializableModelResponseWorkflow),
+        ('operation', _unserializable_operation_agent, UnserializableOperationResultWorkflow),
+        ('circular', _circular_operation_agent, CircularOperationResultWorkflow),
+    ],
+)
+async def test_durability_unserializable_activity_result_is_not_retried(
+    client: Client, case: str, agent: Agent[None, str], workflow_type: type
+):
+    """An activity result the payload converter can't serialize fails the workflow after one attempt.
+
+    Not a VCR test: no provider request is involved.
+    """
+    _unserializable_result_attempts.clear()
+    async with Worker(client, task_queue=TASK_QUEUE, workflows=[workflow_type], plugins=[AgentPlugin(agent)]):
+        with pytest.raises(WorkflowFailureError) as exc_info:
+            await client.execute_workflow(
+                workflow_type.__name__,
+                id=workflow_type.__name__,
+                task_queue=TASK_QUEUE,
+            )
+
+    assert _unserializable_result_attempts == [case]
+    activity_error = exc_info.value.__cause__
+    assert isinstance(activity_error, ActivityError)
+    failure = activity_error.__cause__
+    assert isinstance(failure, ApplicationError)
+    assert failure.type == 'PydanticSerializationError'
+    assert 'Unable to serialize unknown type' in failure.message
+
+
+async def test_durability_serialization_error_raised_by_a_tool_body_is_retried(client: Client):
+    """A `PydanticSerializationError` that the tool's own code raises is retried like any other error it raises.
+
+    Not a VCR test: no provider request is involved.
+    """
+    _unserializable_result_attempts.clear()
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[SerializingToolWorkflow],
+        plugins=[AgentPlugin(_serializing_tool_agent)],
+    ):
+        output = await client.execute_workflow(
+            SerializingToolWorkflow.run, id=SerializingToolWorkflow.__name__, task_queue=TASK_QUEUE
+        )
+
+    assert output == snapshot('{"_tool_that_serializes":"ok"}')
+    assert _unserializable_result_attempts == ['serialize', 'serialize']
+
+
+async def test_durability_result_that_would_serialize_on_retry_is_retried(client: Client):
+    """A serializer or computed field that raises once fails that attempt only.
+
+    Not a VCR test: no provider request is involved.
+    """
+    _unserializable_result_attempts.clear()
+    _recovering_attempts.clear()
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[RecoveringResultsWorkflow],
+        plugins=[AgentPlugin(_recovering_results_agent)],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ):
+        output = await client.execute_workflow(
+            RecoveringResultsWorkflow.run, id=RecoveringResultsWorkflow.__name__, task_queue=TASK_QUEUE
+        )
+
+    assert output == snapshot('success (no tool calls)')
+    assert _recovering_attempts == snapshot([('tolerating', 1), ('tolerating', 2), ('computed', 1), ('computed', 2)])
+
+
+async def test_durability_activity_interceptor_keeps_its_own_serialization_errors(client: Client):
+    """An interceptor sees the result the activity returned, and catches what encoding its own value raises.
+
+    Not a VCR test: no provider request is involved.
+    """
+    _unserializable_result_attempts.clear()
+    _encoded_by_interceptor.clear()
+    _seen_by_interceptor.clear()
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[SerializingToolWorkflow],
+        plugins=[AgentPlugin(_serializing_tool_agent)],
+        interceptors=[_EncodingInterceptor()],
+    ):
+        # The tool's first attempt raises; skip it so this run is about the interceptor.
+        _unserializable_result_attempts.append('serialize')
+        output = await client.execute_workflow(
+            SerializingToolWorkflow.run, id='InterceptorSerializingToolWorkflow', task_queue=TASK_QUEUE
+        )
+
+    assert output == snapshot('{"_tool_that_serializes":"ok"}')
+    assert _encoded_by_interceptor == ['caught'] * len(_seen_by_interceptor)
+    assert [type(result).__name__ for result in _seen_by_interceptor] == snapshot(
+        ['ModelResponse', '_ToolReturn', 'ModelResponse']
+    )
+
+
+async def test_a_history_with_a_retried_unserializable_result_replays():
+    """A history recorded on `main`, where the activity was retried until its result serialized, replays.
+
+    The history was recorded at c596edfdbd with `main_recorded_unserializable.py`, not with this code.
+    """
+    history = WorkflowHistory.from_json(
+        MAIN_RECORDED_UNSERIALIZABLE_WORKFLOW_ID, MAIN_RECORDED_UNSERIALIZABLE_HISTORY.read_text()
+    )
+    replayer = Replayer(
+        workflows=[MainRecordedUnserializableWorkflow],
+        plugins=[PydanticAIPlugin(), AgentPlugin(main_recorded_unserializable_agent)],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    )
+    replay = await replayer.replay_workflow(history)
+    assert replay.replay_failure is None
+
+
+async def test_durability_unserializable_result_is_not_retried_with_to_json_options(temporal_target: str):
+    """A converter subclass that passes `ToJsonOptions` is covered too.
+
+    Not a VCR test: no provider request is involved.
+    """
+    client = await Client.connect(
+        temporal_target,
+        plugins=[PydanticAIPlugin()],
+        data_converter=DataConverter(payload_converter_class=_ExcludeUnsetConverter),
+    )
+    _unserializable_result_attempts.clear()
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[UnserializableOperationResultWorkflow],
+        plugins=[AgentPlugin(_unserializable_operation_agent)],
+    ):
+        with pytest.raises(WorkflowFailureError):
+            await client.execute_workflow(
+                UnserializableOperationResultWorkflow.run, id='ExcludeUnsetWorkflow', task_queue=TASK_QUEUE
+            )
+
+    assert _unserializable_result_attempts == ['operation']

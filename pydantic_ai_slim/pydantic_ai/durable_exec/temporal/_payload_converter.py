@@ -1,8 +1,13 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
+from contextlib import suppress
+from contextvars import ContextVar
 from typing import Any
 
 from pydantic import TypeAdapter
+from pydantic_core import PydanticSerializationError, SchemaSerializer, to_json
+from pydantic_core.core_schema import any_schema
 from temporalio.api.common.v1 import Payload
 from temporalio.contrib.pydantic import (
     PydanticJSONPlainPayloadConverter,
@@ -10,8 +15,17 @@ from temporalio.contrib.pydantic import (
     ToJsonOptions,
 )
 from temporalio.converter import CompositePayloadConverter, DefaultPayloadConverter, JSONPlainPayloadConverter
+from temporalio.exceptions import ApplicationError
 
 from pydantic_ai._event_registry import event_registry_version
+
+activity_result: ContextVar[object] = ContextVar('pydantic_ai_temporal_activity_result', default=None)
+"""What the running activity's handler returned, which Temporal encodes after the handler is done.
+
+Each activity runs in its own task, so it sees only its own.
+"""
+
+_UNKNOWN_TYPE_ERROR = 'Unable to serialize unknown type: '
 
 _type_adapters: dict[Any, tuple[int, TypeAdapter[Any]]] = {}
 """The adapter built for each type hint, with the event-registry version it was built at.
@@ -72,7 +86,10 @@ class PydanticAIPayloadConverter(PydanticPayloadConverter):
     or extending other conversion behavior.
     """
 
+    _to_json_options: ToJsonOptions | None = None
+
     def __init__(self, to_json_options: ToJsonOptions | None = None) -> None:
+        self._to_json_options = to_json_options
         json_payload_converter = PydanticAIJSONPlainPayloadConverter(to_json_options)
         CompositePayloadConverter.__init__(
             self,
@@ -81,3 +98,38 @@ class PydanticAIPayloadConverter(PydanticPayloadConverter):
                 for converter in DefaultPayloadConverter.default_encoding_payload_converters
             ),
         )
+
+    def to_payloads(self, values: Sequence[object]) -> list[Payload]:
+        """Fail an activity for good when its result holds a value of a type that can't be serialized.
+
+        Temporal encodes a result after the activity returns, and would otherwise retry that failure like any
+        other, running the activity again each time (#20482). Caught here rather than in the JSON converter, so
+        a subclass with its own JSON converter is covered.
+        """
+        try:
+            return super().to_payloads(values)
+        except PydanticSerializationError as error:
+            # Only the activity's own result: code in an activity that encodes a value of its own, like an
+            # interceptor, gets the error it expects.
+            result = activity_result.get()
+            if not any(value is result for value in values):
+                raise
+            # Every other serialization failure is retried, as a later attempt can succeed: a serializer or
+            # computed field that raised, say. So are circular references, invalid UTF-8 bytes and generators,
+            # which can't be told apart from those here. The error's text alone isn't enough, as a computed field
+            # that calls `to_json` produces it too, nor is finding such a value, as a serializer may handle one.
+            if _UNKNOWN_TYPE_ERROR not in str(error) or not self._holds_unknown_type(result):
+                raise
+            raise ApplicationError(str(error), type=type(error).__name__, non_retryable=True) from error
+
+    def _holds_unknown_type(self, value: object) -> bool:
+        unknown: list[object] = []
+        # This pass can fail on something else, like a circular reference, after it has seen the unknown value.
+        with suppress(Exception):
+            if options := self._to_json_options:
+                SchemaSerializer(any_schema()).to_json(
+                    value, exclude_unset=options.exclude_unset, fallback=unknown.append
+                )
+            else:
+                to_json(value, fallback=unknown.append)
+        return bool(unknown)
