@@ -588,9 +588,7 @@ async def test_a_load_from_media_put_during_a_save_is_checked(tmp_path: Path) ->
         outcomes.append('checked')
 
     async def copy() -> None:
-        loaded = await store.load('edited')
-        assert loaded is not None
-        await store.save(Conversation(messages=loaded.messages, conversation_id='copy'))
+        await store.fork('edited', new_conversation_id='copy')
 
     async with anyio.create_task_group() as tasks:
 
@@ -632,6 +630,8 @@ async def test_a_load_from_media_get_during_a_comparison_is_checked(tmp_path: Pa
     await store.save(Conversation(messages=stored.messages, conversation_id='big', revision=stored.revision))
 
     assert checked == [True]
+    # The hook runs once, so the media is read normally afterwards.
+    assert await store.load('big') is not None
 
 
 async def test_a_reread_in_write_record_during_a_save_is_checked(tmp_path: Path) -> None:
