@@ -827,14 +827,15 @@ def test_json_schema_number_generation():
     ],
 )
 def test_string_length_bounds_at_high_seeds(min_length: int | None, max_length: int, expected: list[str]):
-    """Regression test for #18209: from seed 94 the character a string is built from is itself two characters."""
+    """Regression test for #18209: from seed `len(_chars)` the character a string is built from is itself two characters."""
 
     class Currency(BaseModel):
         code: str = Field(min_length=min_length, max_length=max_length)
 
+    base = len(_chars)
     outputs = [
         Agent(TestModel(seed=seed), output_type=Currency).run_sync('currency').output.code
-        for seed in (0, 93, 94, 95, 94 * 94 - 1)
+        for seed in (0, base - 1, base, base + 1, base * base - 1)
     ]
     assert outputs == expected
 
@@ -848,24 +849,40 @@ def test_string_length_bounds_at_high_seeds(min_length: int | None, max_length: 
     ],
 )
 def test_string_length_bounds_keep_seeds_distinct(min_length: int | None, max_length: int, length: int):
-    """Every seed keeps to the bounds, and gets its own string as far as the length allows."""
+    """Every seed keeps to the bounds, and gets its own string as far as the length allows.
+
+    A unit test, as this many seeds are too slow to run through an agent.
+    """
     code: dict[str, object] = {'type': 'string', 'maxLength': max_length}
     if min_length is not None:
         code['minLength'] = min_length
     schema = {'type': 'object', 'required': ['code'], 'properties': {'code': code}}
-    codes: list[str] = [_JsonSchemaTestData(schema, seed=seed).generate()['code'] for seed in range(94 * 94)]
+    codes: list[str] = [_JsonSchemaTestData(schema, seed=seed).generate()['code'] for seed in range(len(_chars) ** 2)]
     assert {len(value) for value in codes} == {length}
-    assert len(set(codes[: 94**length])) == 94**length
+    assert len(set(codes[: len(_chars) ** length])) == len(_chars) ** length
 
 
 def test_string_length_bounds_that_contradict_each_other():
-    """No string satisfies `minLength` above `maxLength`, so `minLength` wins."""
+    """No string satisfies `minLength` above `maxLength`, so `minLength` wins.
+
+    A unit test, as `Field` cannot declare such a schema.
+    """
     schema = {
         'type': 'object',
         'required': ['code'],
         'properties': {'code': {'type': 'string', 'minLength': 3, 'maxLength': 2}},
     }
     assert _JsonSchemaTestData(schema, seed=94).generate() == snapshot({'code': 'aaaaaa'})
+
+
+def test_untyped_argument_keeps_to_max_length():
+    """A schema without a `type`, as `Any = Field(max_length=1)` produces, is filled with a string that fits."""
+
+    class Currency(BaseModel):
+        code: Any = Field(max_length=1)
+
+    result = Agent(TestModel(seed=len(_chars)), output_type=Currency).run_sync('currency')
+    assert result.output.code == snapshot('a')
 
 
 def test_chars_wrap():

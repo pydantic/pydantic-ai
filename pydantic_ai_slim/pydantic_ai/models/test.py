@@ -622,8 +622,8 @@ class _JsonSchemaTestData:
 
         match schema.get('type'):
             case None:
-                # if there's no type or ref, we can't generate anything
-                return self._char()
+                # if there's no type or ref, we can't generate anything but a string, which still has to fit `maxLength`
+                return self._str_gen({'maxLength': schema.get('maxLength')})
             case [_, *_] as types:
                 # a JSON Schema type list: the seed picks one member, as an `anyOf` does
                 return self._gen_any({**schema, 'type': types[self.seed % len(types)]})
