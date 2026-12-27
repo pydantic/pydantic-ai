@@ -598,7 +598,8 @@ class Skips(WrapperCapability[None]):
             return None
 
 
-async def test_a_cached_record_response_used_once_and_discarded_once_is_charged_for_both() -> None:
+@pytest.mark.parametrize('discarded_first', [False, True], ids=['used-first', 'discarded-first'])
+async def test_a_cached_record_response_used_once_and_discarded_once_is_charged_for_both(discarded_first: bool) -> None:
     record = ModelResponse(
         parts=[TextPart(SUMMARY)],
         usage=RequestUsage(input_tokens=900, output_tokens=60, cost=Decimal('0.002')),
@@ -612,13 +613,13 @@ async def test_a_cached_record_response_used_once_and_discarded_once_is_charged_
 
     guard = _guard(Price())
     inner = TieredCompaction[None](tiers=[InContextCompaction(id='second'), Raises()], target_tokens=1)
+    tiers: list[AbstractCapability[None]] = [InContextCompaction(), Skips(wrapped=inner)]
+    if discarded_first:
+        tiers.reverse()
     agent = Agent(
         FunctionModel(respond, model_name='gpt-4o'),
         deps_type=type(None),
-        capabilities=[
-            guard,
-            TieredCompaction(tiers=[InContextCompaction(), Skips(wrapped=inner)], target_tokens=1),
-        ],
+        capabilities=[guard, TieredCompaction(tiers=tiers, target_tokens=1)],
     )
 
     await agent.run('next', message_history=_history(), compact={'reason': 'manual'})
@@ -673,6 +674,7 @@ async def test_a_request_without_the_private_lists(
 
 
 def test_spend_limits_declares_its_replay_patch_for_the_run_to_ask_as_it_starts() -> None:
+    """Not a VCR test: it pins a declared durable trait, which no model request exercises."""
     assert SpendLimits[None]().durable_traits().replay_patches == (
         'pydantic_ai_harness.spend_limits.unused_compaction',
     )
