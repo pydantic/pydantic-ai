@@ -5235,7 +5235,8 @@ async def download_item(
     allow_local = item.force_download == 'allow-local'
     response = await _download_within_request_budget(item.url, allow_local=allow_local)
 
-    # A media type the caller passed explicitly is the only way to correct a wrong server type, so it wins.
+    # A media type the caller passed explicitly is the only way to correct a wrong server type, so it wins,
+    # with the exception below.
     media_type = item._media_type or None  # pyright: ignore[reportPrivateUsage]
     # A serialized history loads the inferred type back as an explicit one, so one that matches the URL's extension
     # may not be the caller's and doesn't override the server. The comparison is with the extension table, not the
