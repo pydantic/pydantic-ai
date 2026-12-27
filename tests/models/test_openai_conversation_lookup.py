@@ -1,4 +1,5 @@
-"""Continuing an OpenAI conversation with `openai_conversation_id` past a response that may be missing from it.
+"""Continuing server-side state past a response that was cut off: an `openai_conversation_id` conversation that may
+be missing it, and an `openai_previous_response_id='auto'` chain, which doesn't continue from it.
 
 OpenAI adds a response to its conversation only once the response completes. A response whose stream dropped, was
 cancelled, or ended before its terminal event is looked up among the conversation's newest items before the history
@@ -741,3 +742,107 @@ async def test_openai_conversation_id_resends_interrupted_stream_behind_full_pag
             {'role': 'user', 'content': 'Continue'},
         ]
     )
+
+
+_REASONING_ITEM: dict[str, Any] = {'type': 'reasoning', 'id': 'rs_cut', 'summary': []}
+_CUT_OFF_ITEMS: dict[str, list[dict[str, Any]]] = {
+    'reasoning-summary': [
+        {'type': 'response.output_item.added', 'output_index': 0, 'item': _REASONING_ITEM},
+        {
+            'type': 'response.reasoning_summary_part.added',
+            'output_index': 0,
+            'item_id': 'rs_cut',
+            'summary_index': 0,
+            'part': {'type': 'summary_text', 'text': ''},
+        },
+        {
+            'type': 'response.reasoning_summary_text.delta',
+            'output_index': 0,
+            'item_id': 'rs_cut',
+            'summary_index': 0,
+            'delta': 'Thinking',
+        },
+    ],
+    'first-function-call': [
+        {
+            'type': 'response.output_item.added',
+            'output_index': 0,
+            'item': {
+                'type': 'function_call',
+                'id': 'fc_cut',
+                'call_id': 'call_cut',
+                'name': 'lookup',
+                'arguments': '{}',
+                'status': 'in_progress',
+            },
+        }
+    ],
+}
+_RESENT_AFTER_CUT_OFF: dict[str, list[dict[str, Any]]] = {
+    'reasoning-summary': [{'role': 'assistant', 'content': IsStr(regex=r'(?s).*Thinking.*')}],
+    'first-function-call': [
+        {'name': 'lookup', 'arguments': '{}', 'call_id': 'call_cut', 'type': 'function_call', 'id': 'fc_cut'},
+        {
+            'type': 'function_call_output',
+            'call_id': 'call_cut',
+            'output': 'The tool call was interrupted before a result was produced.',
+        },
+    ],
+}
+
+
+@pytest.mark.vcr(ignore_hosts=['api.openai.com'])
+@pytest.mark.parametrize('cut_off', ['reasoning-summary', 'first-function-call'])
+@pytest.mark.parametrize('after_completed_turn', [False, True], ids=['first-response', 'after-completed-turn'])
+async def test_openai_previous_response_id_auto_skips_cut_off_response(
+    allow_model_requests: None, after_completed_turn: bool, cut_off: str
+):
+    """OpenAI may never store a cut-off response, or finish it with more tool calls than the history holds, so the
+    next request doesn't continue from it: it continues from the last completed response, or from none, and sends the
+    cut-off turn as input.
+
+    A mock transport stands in for a cassette: recording reads the whole stream, and no real provider drops a stream
+    on demand.
+    """
+    response = {**_failed_response_json(None), 'id': 'resp_cut', 'status': 'in_progress'}
+    events: list[dict[str, Any]] = [{'type': 'response.created', 'response': response}, *_CUT_OFF_ITEMS[cut_off]]
+    turns = [
+        httpx2.Response(
+            200,
+            stream=_DroppedStream(_sse(*({**event, 'sequence_number': i} for i, event in enumerate(events)))),
+            headers={'content-type': 'text/event-stream'},
+        ),
+        httpx2.Response(200, json=_FINAL_MESSAGE_JSON),
+    ]
+    if after_completed_turn:
+        turns.insert(0, httpx2.Response(200, json=_FINAL_MESSAGE_JSON))
+    transport = _ConversationTransport(turns=turns, conversation_items=[])
+    async with transport.openai_client() as openai_client:
+        model = OpenAIResponsesModel('gpt-5', provider=OpenAIProvider(openai_client=openai_client))
+        agent = Agent(model, model_settings=OpenAIResponsesModelSettings(openai_previous_response_id='auto'))
+
+        @agent.tool_plain
+        def lookup() -> str:
+            return 'known value'  # pragma: no cover
+
+        completed = (await agent.run('First turn')).all_messages() if after_completed_turn else []
+
+        with capture_run_messages() as history, pytest.raises(ModelAPIError):
+            async with agent.run_stream('Look up a value', message_history=completed) as result:
+                await result.get_output()  # pragma: no cover
+
+        await agent.run('Continue', message_history=history)
+
+    continuation = transport.bodies[-1]
+    if after_completed_turn:
+        # The completed response is still continued from, both by the cut-off request and by the one after it.
+        assert transport.bodies[1]['previous_response_id'] == 'resp_final'
+        assert transport.bodies[1]['input'] == [{'role': 'user', 'content': 'Look up a value'}]
+        assert continuation['previous_response_id'] == 'resp_final'
+    else:
+        assert 'previous_response_id' not in continuation
+    assert continuation['input'] == [
+        {'role': 'user', 'content': 'Look up a value'},
+        *_RESENT_AFTER_CUT_OFF[cut_off],
+        {'role': 'user', 'content': 'Continue'},
+    ]

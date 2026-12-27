@@ -2847,7 +2847,9 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             if isinstance(m, ModelResponse) and self._is_compaction_boundary(m):
                 # Continue from the compaction item instead of restoring the older server-side context.
                 return None, messages, True
-            if isinstance(m, ModelResponse) and self.accepts_server_state(m):
+            # A cut-off response may never have been stored, or have finished server-side with tool calls the
+            # history lacks, so it's sent as input after an earlier response instead of being continued from.
+            if isinstance(m, ModelResponse) and self.accepts_server_state(m) and not self._stream_cut_off(m):
                 at_boundary = self._chain_break(
                     m, messages[:index], store, websocket_mode=websocket_mode, chained_instructions=chained_instructions
                 )
