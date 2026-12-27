@@ -888,6 +888,19 @@ async def test_a_memoryview_of_other_formats_reaches_the_judge_as_its_elements(
     ]
 
 
+async def test_a_released_memoryview_in_a_list_reaches_the_judge_as_its_repr() -> None:
+    """A released view raises on every attribute access, and grading must still go ahead.
+
+    Not a VCR test: cassette matchers don't fail on how the prompt renders its content.
+    """
+    view = memoryview(b'abc')
+    view.release()
+    model, prompts = _prompt_capture()
+    await judge_output([view], 'R', model=model)
+
+    assert prompts == [f'<Output>\n{view!r}\n</Output>\n<Rubric>\nR\n</Rubric>']
+
+
 async def test_judge_output_mock(mocker: MockerFixture):
     """Test judge_output function with mocked agent."""
     # Mock the agent run method

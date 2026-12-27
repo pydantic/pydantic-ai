@@ -404,7 +404,14 @@ def set_default_judge_model(model: models.Model | models.KnownModelName | str) -
 
 def _is_byte_buffer(value: object) -> bool:
     """Whether `value` is binary data as bytes. A `memoryview` of any other format holds elements, not bytes."""
-    return isinstance(value, (bytes, bytearray)) or (isinstance(value, memoryview) and value.format in ('B', 'c'))
+    if isinstance(value, (bytes, bytearray)):
+        return True
+    if not isinstance(value, memoryview):
+        return False
+    try:
+        return value.format in ('B', 'c')
+    except ValueError:  # A released `memoryview` raises on every attribute access.
+        return False
 
 
 def _stringify(value: Any) -> str:
