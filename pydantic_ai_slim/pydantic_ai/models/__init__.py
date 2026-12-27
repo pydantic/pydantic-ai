@@ -5095,7 +5095,7 @@ def _infer_google_model(
 
 
 def create_async_http_client(*, timeout: int = DEFAULT_HTTP_TIMEOUT, connect: int = 5) -> AsyncClient:
-    """Create a legacy HTTPX async client.
+    """Create an async `httpx.AsyncClient` for providers whose SDKs still require one.
 
     This factory serves the providers whose SDKs still require a legacy `httpx.AsyncClient`;
     providers migrated to `httpx2` build their own `httpx2.AsyncClient` instead.
