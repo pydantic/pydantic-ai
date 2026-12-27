@@ -16,8 +16,9 @@ from pathlib import Path
 import anyio
 import pytest
 
-from pydantic_ai import BinaryImage, Conversation, ModelRequest, UserPromptPart
+from pydantic_ai import BinaryImage, Conversation, ModelMessage, ModelRequest, UserPromptPart
 from pydantic_ai.conversation_store import ConversationConflict, ConversationEntry, ConversationRecord
+from pydantic_ai_harness.conversation_search import ConversationStoreHistorySource
 from pydantic_ai_harness.conversation_store import PostgresConversationStore, SqliteConversationStore
 from pydantic_ai_harness.media import MediaContext, PostgresConnection, SqliteMediaStore
 from tests._timeouts import READINESS_WAIT_TIMEOUT
@@ -657,3 +658,37 @@ async def test_a_reread_in_write_record_during_a_save_is_checked(tmp_path: Path)
         await store.save(
             Conversation(messages=stored.messages, conversation_id=stored.conversation_id, revision=stored.revision)
         )
+
+
+async def test_a_message_row_written_as_a_blob_is_checked_by_its_bytes(tmp_path: Path) -> None:
+    database = tmp_path / 'conversations.db'
+    store = SqliteConversationStore(database=database)
+    for conversation_id, text in (('blob', 'alpha needle'), ('healthy', 'beta needle')):
+        messages: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart(text)])]
+        await store.save(Conversation(messages=messages, conversation_id=conversation_id))
+    source = ConversationStoreHistorySource(store, conversation_scope=None)
+
+    async def search() -> list[str | None]:
+        matches = await source.search('needle', conversation_id=None, run_id=None, limit=5, context_lines=0)
+        return [match.conversation_id for match in matches]
+
+    def rewrite(statement: str) -> None:
+        with closing(sqlite3.connect(database, isolation_level=None)) as connection:
+            connection.execute(statement)
+
+    stored_as_text = await search()
+    rewrite("UPDATE conversation_messages SET message = CAST(message AS BLOB) WHERE instr(message, 'alpha')")
+
+    assert await search() == stored_as_text == ['blob', 'healthy']
+    loaded = await store.load('blob')
+    assert loaded is not None
+    assert [part.content for part in loaded.messages[0].parts if isinstance(part, UserPromptPart)] == ['alpha needle']
+
+    rewrite(
+        "UPDATE conversation_messages SET message = CAST(replace(message, 'alpha', 'gamma') AS BLOB) "
+        "WHERE typeof(message) = 'blob'"
+    )
+
+    with pytest.raises(ValueError, match='stored message digest mismatch'):
+        await store.load('blob')
+    assert await search() == ['healthy']

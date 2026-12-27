@@ -334,7 +334,7 @@ class SqliteConversationStore(DigestCheckedStore):
             message=await load_message(message, sha256=sha256, media_store=self._media_store),
         )
 
-    def _sync_read_entry(self, entry_id: str) -> tuple[str | None, str, str] | None:
+    def _sync_read_entry(self, entry_id: str) -> tuple[str | None, str, str | bytes] | None:
         with self._connected() as conn:
             return conn.execute(
                 'SELECT e.parent_id, e.sha256, m.message FROM conversation_entries e '
@@ -366,7 +366,7 @@ class SqliteConversationStore(DigestCheckedStore):
                 )
             return entries
 
-    def _sync_read_history(self, head_id: str, limit: int) -> list[tuple[str, str | None, str, str | None]]:
+    def _sync_read_history(self, head_id: str, limit: int) -> list[tuple[str, str | None, str, str | bytes | None]]:
         with self._connected() as conn:
             return conn.execute(_HISTORY_SQL, (head_id, limit, limit)).fetchall()
 

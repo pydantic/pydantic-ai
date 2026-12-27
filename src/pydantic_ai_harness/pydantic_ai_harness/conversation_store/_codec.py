@@ -113,12 +113,15 @@ def history_check() -> Generator[bool]:
         _comparing.reset(token)
 
 
-async def load_message(text: str, *, sha256: str, media_store: MediaStore | None, check: bool = True) -> ModelMessage:
+async def load_message(
+    text: str | bytes, *, sha256: str, media_store: MediaStore | None, check: bool = True
+) -> ModelMessage:
     """The message stored as `text` under `sha256`, with externalized parts read back from `media_store`.
 
     Raises `MessageDigestMismatch` when `check` is set and `text` doesn't match `sha256`.
     """
-    if check and hashlib.sha256(text.encode()).hexdigest() != sha256:
+    # SQLite returns a row written as a BLOB as `bytes`, which `json.loads` takes as it does `str`.
+    if check and hashlib.sha256(text.encode() if isinstance(text, str) else text).hexdigest() != sha256:
         raise MessageDigestMismatch(f'stored message digest mismatch for {sha256}')
     payload: object = json.loads(text)
     if media_store is not None:
