@@ -106,7 +106,7 @@ Recursive file walks visit each real directory once, so aliases to a directory d
 `DEFAULT_TOOL_NAMES` (`FILE_SYSTEM_DEFAULT_TOOL_NAMES` at the root), is the eight tools that need only the workspace's
 filesystem. `list_files` and `grep` run the `rg` executable inside the
 workspace when it is on its `PATH`, so they are opt-in by name. The
-`coder` extra installs `rg` for a local workspace where PyPI has a wheel. Without `rg`, both use an in-workspace POSIX command. The fallback lacks ripgrep `file_type` support and some ignore-file rules. On a read-only or filesystem-only workspace, both walk the files instead, without ignore files or `file_type`.
+`coder` extra installs `rg` for a local workspace where PyPI has a wheel. Without `rg`, both use an in-workspace POSIX command. The fallback lacks ripgrep `file_type` support and some ignore-file rules, and rejects some regex syntax that needs `rg` (a `literal` search is exempt). On a read-only or filesystem-only workspace, both walk the files instead, without ignore files or `file_type`.
 
 ```python
 from pydantic_ai_harness import FileSystem
