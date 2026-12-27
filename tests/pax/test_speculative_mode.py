@@ -1348,9 +1348,7 @@ class SandboxPlugin(AbstractCapability[object]):
 class WindowsSandboxElsewhere(Sandbox):
     """A sandbox on another machine that takes Windows paths."""
 
-    @property
-    def workspace_platform(self) -> WorkspacePlatform:
-        return 'windows'
+    workspace_platform: WorkspacePlatform = 'windows'
 
 
 class WindowsSandboxPlugin(AbstractCapability[object]):
