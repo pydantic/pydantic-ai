@@ -554,7 +554,7 @@ async def test_numpy_integer_scalar_stays_a_score():
     [
         pytest.param(lambda: BoolScalar(True, ndim=1), id='stand-in-1d'),
         pytest.param(lambda: BoolScalar('yes'), id='stand-in-non-bool-item'),
-        pytest.param(lambda: pytest.importorskip('numpy').array([True]), id='numpy-1d-array'),
+        pytest.param(lambda: pytest.importorskip('numpy').array([True, False]), id='numpy-1d-array'),
     ],
 )
 async def test_other_array_likes_are_not_converted(make_value: Callable[[], object]):
