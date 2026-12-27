@@ -954,8 +954,8 @@ class GoogleOpenAPISchemaTransformer(GoogleJsonSchemaTransformer):
             _widen_tuple(schema)
 
         if schema.get('maxItems') == 0 and 'items' not in schema:
-            # An empty tuple. `generateContent` answers 400 `items: missing field` to an array `Schema` with a
-            # `maxItems` of 0 and no `items` (verified live 2026-12-27).
+            # Gemini Live and `generateContent` refuse an array `Schema` with a `maxItems` of 0 and no `items`:
+            # `items: missing field` (verified live 2026-12-27).
             schema['items'] = {}
 
         return schema
