@@ -76,6 +76,8 @@ class Agent37Files(_ShellFilesystem):
         except BaseException:
             # A piece whose request was cut off may still be on its way. Renaming the directory first leaves it
             # nowhere to write, so it can neither outlive the cleanup nor make `rm` find the directory not empty.
+            # The timeout cuts the resends of a refused cleanup short: a cancelled caller must not wait a minute, so
+            # an instance that refuses commands for longer keeps the directory.
             removed = shlex.quote(f'{staging_path}.removed')
             with anyio.move_on_after(_SHELL_CLEANUP_TIMEOUT, shield=True):
                 try:

@@ -213,7 +213,7 @@ async def test_refused_piece_is_sent_again(
 
 @pytest.mark.usefixtures('small_pieces')
 async def test_dead_instance_wins_over_other_failures(instance: Instance, workspace: Workspace) -> None:
-    """An instance deleted mid-write cuts some requests off and answers the rest with a 404."""
+    """Of eight failures at once, the one 404 reaches the caller, though a 502 comes first."""
     batch_open = anyio.Event()
 
     async def die(command: str) -> httpx2.Response:
@@ -221,7 +221,7 @@ async def test_dead_instance_wins_over_other_failures(instance: Instance, worksp
         if number == 8:
             batch_open.set()
         await batch_open.wait()
-        return httpx2.Response(404 if number == 8 else 502)
+        return httpx2.Response(404 if number == 4 else 502)
 
     instance.on_piece = die
     with pytest.raises(WorkspaceUnavailableError):
@@ -233,7 +233,7 @@ async def test_dead_instance_wins_over_other_failures(instance: Instance, worksp
 async def test_refused_set_up_join_and_cleanup_are_sent_again(
     monkeypatch: pytest.MonkeyPatch, instance: Instance, workspace: Workspace, fail: bool
 ) -> None:
-    """Every command but the path lookup is refused once, and none of them gets a stop signal."""
+    """The set-up and the join or cleanup are each refused once, and none of them gets a stop signal."""
 
     async def no_wait(seconds: float) -> None:
         pass
