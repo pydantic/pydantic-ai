@@ -47,7 +47,14 @@ from typing import (
     overload,
 )
 
-from anyio import BrokenResourceError, CancelScope, ClosedResourceError, create_memory_object_stream, create_task_group
+from anyio import (
+    BrokenResourceError,
+    CancelScope,
+    ClosedResourceError,
+    create_memory_object_stream,
+    create_task_group,
+    get_cancelled_exc_class,
+)
 from anyio.abc import TaskGroup
 from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
 from typing_extensions import TypeAliasType, TypeVar
@@ -754,10 +761,11 @@ class _GraphIterator(Generic[StateT, DepsT, OutputT]):
             except GeneratorExit:
                 self.task_group.cancel_scope.cancel()
                 return
-            except Exception:
+            except BaseException as exc:
                 # The run can't be resumed, but the caller may catch this inside `graph.iter()` and keep running there,
-                # so tasks are only cancelled on exit. The caller's own cancellation is not an `Exception`.
-                self.failed = True
+                # so tasks are only cancelled on exit. This includes non-`Exception` errors such as `SystemExit`, but not
+                # the backend's cancellation, which is left to the scope that raised it.
+                self.failed = not isinstance(exc, get_cancelled_exc_class())
                 raise
 
         raise RuntimeError(  # pragma: lax no cover
