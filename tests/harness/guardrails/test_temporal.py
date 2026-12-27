@@ -6,18 +6,16 @@ The worker uses `UnsandboxedWorkflowRunner`, so this module doesn't need `skip_t
 
 from __future__ import annotations
 
-import json
-import math
 import uuid
 from collections.abc import AsyncIterator
 from datetime import timedelta
+from typing import TypeVar
 
 import pytest
-from pydantic import TypeAdapter
-from pydantic_core import to_json
 
 try:
     from temporalio import workflow
+    from temporalio.client import WorkflowHandle
     from temporalio.common import RetryPolicy
     from temporalio.testing import WorkflowEnvironment
     from temporalio.worker import UnsandboxedWorkflowRunner, Worker
@@ -50,12 +48,12 @@ from pydantic_ai_harness.guardrails import (
     ToolGuardrail,
     ToolResultInfo,
 )
-from pydantic_ai_harness.guardrails._shared import RaisedGuardError, RecordedVerdict
 from tests.temporal_utils import temporal_dev_server_cache_dir
 
 pytestmark = [pytest.mark.temporal, pytest.mark.xdist_group(name='harness-temporal-guardrails')]
 
 TASK_QUEUE = 'pydantic-ai-harness-guardrails-queue'
+WorkflowT = TypeVar('WorkflowT')
 
 
 def _verdict(call: ToolCallInfo, stage: str) -> GuardrailResult:
@@ -74,6 +72,10 @@ def _verdict(call: ToolCallInfo, stage: str) -> GuardrailResult:
             return GuardrailResult.replace({'key': 'replaced'} if stage == 'args' else 'replaced')
         case 'raise':
             raise ToolBlocked(call.name, 'not today')
+        case 'replace-inf':
+            return GuardrailResult.replace(float('inf'))
+        case 'replace-nan':
+            return GuardrailResult.replace(float('nan'))
         case 'ask':
             raise ApprovalRequired(metadata={'reason': 'refund'})
         case _:
@@ -94,7 +96,8 @@ def _call_lookup(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse
     assert isinstance(request, ModelRequest)
     for part in request.parts:
         if isinstance(part, ToolReturnPart):
-            return ModelResponse(parts=[TextPart(part.model_response_str())])
+            # A non-finite result reads as empty here, which is not a valid answer.
+            return ModelResponse(parts=[TextPart(part.model_response_str() or 'no content')])
     prompt = messages[0].parts[-1]
     assert isinstance(prompt, UserPromptPart)
     return ModelResponse(parts=[ToolCallPart('lookup', {'key': str(prompt.content)})])
@@ -267,13 +270,8 @@ async def test_input_and_output_guardrail_outcome(
     assert output == expected
 
 
-@pytest.mark.usefixtures('worker')
-async def test_a_replace_verdict_keeps_its_payload_encoding(temporal_env: WorkflowEnvironment) -> None:
-    """A history written by an earlier release holds these bytes, so a run has to keep reading and writing them."""
-    handle = await temporal_env.client.start_workflow(
-        ReplaceGuardrailWorkflow.run, 'a', id=f'replace-guardrail-{uuid.uuid4()}', task_queue=TASK_QUEUE
-    )
-    assert await handle.result() == 'replaced'
+async def _verdict_payload(handle: WorkflowHandle[WorkflowT, str], activity: str) -> bytes:
+    """The bytes Temporal recorded as the result of the guard activity whose name ends in `activity`."""
     events = (await handle.fetch_history()).events
     names = {
         event.event_id: event.activity_task_scheduled_event_attributes.activity_type.name
@@ -284,53 +282,54 @@ async def test_a_replace_verdict_keeps_its_payload_encoding(temporal_env: Workfl
         payload
         for event in events
         if event.HasField('activity_task_completed_event_attributes')
-        and names[event.activity_task_completed_event_attributes.scheduled_event_id].endswith('__tool__result_guard')
+        and names[event.activity_task_completed_event_attributes.scheduled_event_id].endswith(activity)
         for payload in event.activity_task_completed_event_attributes.result.payloads
     ]
-    assert payload.data.startswith(
+    return payload.data
+
+
+@pytest.mark.usefixtures('worker')
+async def test_a_replace_verdict_keeps_its_payload_encoding(temporal_env: WorkflowEnvironment) -> None:
+    """A history written by an earlier release holds these bytes, so a run has to keep reading and writing them."""
+    handle = await temporal_env.client.start_workflow(
+        ReplaceGuardrailWorkflow.run, 'a', id=f'replace-guardrail-{uuid.uuid4()}', task_queue=TASK_QUEUE
+    )
+    assert await handle.result() == 'replaced'
+    assert (await _verdict_payload(handle, '__tool__result_guard')).startswith(
         b'{"value":{"verdict":{"action":"replace","message":null,"replacement":"replaced"},'
         b'"position":0,"replacement_type":null,"raised":null},'
     )
 
 
-def _raised(error: Exception) -> RecordedVerdict:
-    raised = RaisedGuardError.carry(error)
-    assert raised is not None
-    return RecordedVerdict(raised=raised)
+def _verdict_json(fields: str) -> str:
+    return f'{{"verdict":{{{fields}}},"position":0,"replacement_type":null,"raised":null}}'
 
 
+def _raised_json(fields: str) -> str:
+    return f'{{"verdict":null,"position":0,"replacement_type":null,"raised":{{{fields}}}}}'
+
+
+@pytest.mark.usefixtures('worker')
 @pytest.mark.parametrize(
-    'record',
+    ('key', 'expected'),
     [
-        RecordedVerdict(GuardrailResult.allow()),
-        RecordedVerdict(GuardrailResult.block()),
-        RecordedVerdict(GuardrailResult.block('no')),
-        RecordedVerdict(GuardrailResult.retry('again')),
-        RecordedVerdict(GuardrailResult.approve()),
-        RecordedVerdict(GuardrailResult.replace(None), position=1),
-        RecordedVerdict(GuardrailResult.replace({'key': 'a'}), replacement_type='builtins.dict'),
-        _raised(ToolBlocked('lookup', 'not today')),
-        _raised(ApprovalRequired(metadata={'reason': 'refund'})),
-        _raised(InputBlocked('no')),
+        ('args:allow', _verdict_json('"action":"allow","message":null')),
+        ('args:block', _verdict_json('"action":"block","message":"blocked by the guard"')),
+        ('args:retry', _verdict_json('"action":"retry","message":"try another key"')),
+        ('args:approve', _verdict_json('"action":"approve","message":null')),
+        ('args:replace', _verdict_json('"action":"replace","message":null,"replacement":{"key":"replaced"}')),
+        ('result:replace-inf', _verdict_json('"action":"replace","message":null,"replacement":Infinity')),
+        ('result:replace-nan', _verdict_json('"action":"replace","message":null,"replacement":NaN')),
+        ('args:raise', _raised_json('"kind":"ToolBlocked","args":["lookup","not today"],"metadata":null')),
+        ('args:ask', _raised_json('"kind":"ApprovalRequired","args":[],"metadata":{"reason":"refund"}')),
     ],
 )
-def test_the_untyped_encoding_matches_the_typed_one(record: RecordedVerdict) -> None:
-    """Temporal encodes a record without its type, and has to write the fields its declared type has.
-
-    Not a VCR test: no provider exchange is involved, only the two encoders on one in-process record.
-    """
-    assert json.loads(to_json(record)) == TypeAdapter(RecordedVerdict).dump_python(record, mode='json')
-
-
-@pytest.mark.parametrize('value', [math.inf, math.nan])
-def test_a_non_finite_replacement_in_each_encoding(value: float) -> None:
-    """The two encoders write `inf` and `nan` differently.
-
-    Not a VCR test: no provider exchange is involved, only the two encoders on one in-process record.
-    """
-    record = RecordedVerdict(GuardrailResult.replace(value))
-    typed = TypeAdapter(RecordedVerdict).dump_python(record, mode='json')
-    assert typed['verdict']['replacement'] is None
-    # The untyped side writes the constant, as `to_json` does by default and as `replace` payloads always have.
-    constant = b'Infinity' if value == math.inf else b'NaN'
-    assert b'"replacement":' + constant + b'}' in to_json(record)
+async def test_the_payload_temporal_writes_for_a_guard(
+    temporal_env: WorkflowEnvironment, key: str, expected: str
+) -> None:
+    handle = await temporal_env.client.start_workflow(
+        ToolGuardrailWorkflow.run, key, id=f'tool-guardrail-{uuid.uuid4()}', task_queue=TASK_QUEUE
+    )
+    await handle.result()
+    activity = '__tool__result_guard' if key.startswith('result:') else '__tool__guard'
+    assert (await _verdict_payload(handle, activity)).startswith(f'{{"value":{expected},'.encode())
