@@ -1334,7 +1334,7 @@ async def test_no_content_reaches_telemetry_from_capability_telemetry_record(inc
 async def test_no_content_reaches_telemetry_from_harness_skills(
     tmp_path: Path, authority_mode: Literal['operator', 'user'], include_content: bool
 ) -> None:
-    """Skill names, descriptions, bodies, and their 16-char SHA-256 `content_hash` stay out of spans when content is off."""
+    """Skill descriptions, bodies, `content_hash`, and content-redacted skill names stay out of spans when content is off."""
     skill_name = 'sentinel-skill-id'
     skill_desc = SECRETS['capability_description']
     skill_body = SECRETS['capability_instruction']
@@ -1368,12 +1368,24 @@ async def test_no_content_reaches_telemetry_from_harness_skills(
     exported = '\n'.join(_span_text(span) for span in spans)
     if include_content:
         assert expected_hash in exported
+        assert skill_name in exported
         if authority_mode == 'operator':
             assert skill_name in capabilities_attr
     else:
         assert leaked_channels(spans) == set()
         assert expected_hash not in exported
-        assert skill_name not in capabilities_attr
+        if authority_mode == 'user':
+            assert skill_name not in exported
+        else:
+            # `model_request_parameters` retains `deferred_capabilities` and `instruction_parts` ids unless
+            # `include_model_request_parameters=False`; every other span attribute redacts `_id_is_content()`.
+            non_param_attrs = '\n'.join(
+                f'{span.name}:{key}={value}'
+                for span in spans
+                for key, value in (span.attributes or {}).items()
+                if key != 'model_request_parameters'
+            )
+            assert skill_name not in non_param_attrs
 
 
 @pytest.mark.parametrize('include_content', [True, False])
