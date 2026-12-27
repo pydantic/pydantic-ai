@@ -655,6 +655,27 @@ agent = Agent(model)
 
 Sarvam's model IDs have no `<vendor>/` prefix, so `sarvam-105b` gets the profile OpenAI-compatible APIs share, which ignores the [`thinking`](../capabilities/thinking.md) setting. `sarvam-105b` [reasons by default](https://docs.sarvam.ai/api/token-factory/models/sarvam-105b). To control reasoning, set [`openai_reasoning_effort`][pydantic_ai.models.openai.OpenAIChatModelSettings.openai_reasoning_effort] to a level Sarvam [lists for the model](https://docs.sarvam.ai/api/token-factory/chat-completions). Reasoning counts toward `max_tokens`, so leave room for it. `GET https://api.sarvam.ai/v2/models` [lists the current model IDs](https://docs.sarvam.ai/api-reference/chat/models-v2). Use `/v2`: Sarvam's legacy `/v1` endpoint serves only the Sarvam-105B models.
 
+### SparkRay {#sparkray}
+
+[SparkRay](https://sparkray.ai/) serves models from many vendors through an [OpenAI-compatible API](https://sparkray.ai/developers/openai-compatible) at `https://api.sparkray.ai/v1`. Pass your [SparkRay API key](https://sparkray.ai/console/keys) (`SPARKRAY_API_KEY` in their documentation) as `api_key`:
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
+
+provider = OpenAICompatibleProvider(
+    'sparkray',
+    base_url='https://api.sparkray.ai/v1',
+    api_key='your-sparkray-api-key',
+)
+model = OpenAIChatModel('openai/gpt-6.2-sol/chat', provider=provider)
+agent = Agent(model)
+...
+```
+
+SparkRay names chat models `<vendor>/<model>/chat` (for example `openai/gpt-6.2-sol/chat` or `anthropic/claude-sonnet-5.6/chat`), so the leading `<vendor>/` prefix picks the family profile, as [Other endpoints](#other-endpoints) explains. Use [`OpenAIResponsesModel`][pydantic_ai.models.openai.OpenAIResponsesModel] with the same provider for models served on `/v1/responses`. `GET https://api.sparkray.ai/v1/models` lists the current model IDs and needs your API key; SparkRay also publishes a [model directory](https://sparkray.ai/models).
+
 ### WaveSpeed AI {#wavespeed-ai}
 
 [WaveSpeed AI](https://wavespeed.ai/llm) serves models from many vendors through an [OpenAI-compatible Chat Completions API](https://wavespeed.ai/docs/llm-service-quick-start) at `https://llm.wavespeed.ai/v1`. Pass your WaveSpeed API key as `api_key`:
