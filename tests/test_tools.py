@@ -16,7 +16,7 @@ from collections.abc import AsyncIterable, AsyncIterator, Callable
 from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
-from typing import Annotated, Any, Literal, cast
+from typing import Annotated, Any, Literal, Optional, Self, Union, cast
 
 import anyio
 import pydantic_core
@@ -6054,6 +6054,50 @@ def test_return_schema_tool_return_generic():
     assert td.return_schema is not None
     assert td.return_schema['type'] == 'object'
     assert 'value' in td.return_schema['properties']
+
+
+@pytest.mark.parametrize(
+    'annotation, plain_annotation',
+    [
+        pytest.param(ToolReturn[int] | None, int | None, id='pipe-none'),
+        pytest.param(Optional[ToolReturn[int]], Optional[int], id='optional'),  # noqa: UP045
+        pytest.param(Union[ToolReturn[int], str], Union[int, str], id='union'),  # noqa: UP007
+        pytest.param(ToolReturn[int] | ToolReturn[str], int | str, id='all-members'),
+        pytest.param(ToolReturn | None, Any | None, id='bare-member'),
+    ],
+)
+def test_return_schema_tool_return_in_union(annotation: object, plain_annotation: object):
+    """Each `ToolReturn[T]` member of a union is described as `T`.
+
+    Not a VCR test: the return schema is built from the annotation before any model request.
+    """
+
+    def my_tool() -> None:
+        pass  # pragma: no cover
+
+    def plain_tool() -> None:
+        pass  # pragma: no cover
+
+    my_tool.__annotations__['return'] = annotation
+    plain_tool.__annotations__['return'] = plain_annotation
+
+    assert Tool(my_tool).tool_def.return_schema == Tool(plain_tool).tool_def.return_schema
+
+
+def test_return_schema_tool_return_self_in_union():
+    """`ToolReturn[Self]` in a union is described as the class the method is bound to.
+
+    Not a VCR test: the return schema is built from the annotation before any model request.
+    """
+
+    class Item(BaseModel):
+        def find(self) -> ToolReturn[Self] | None:
+            pass  # pragma: no cover
+
+    def expected() -> Item | None:
+        pass  # pragma: no cover
+
+    assert Tool(Item().find).tool_def.return_schema == Tool(expected).tool_def.return_schema
 
 
 def test_return_schema_self_bound_method():

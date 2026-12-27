@@ -4884,7 +4884,7 @@ included, can read it, and it goes when the sandbox does. A `kubernetes` sandbox
 your [agent-sandbox](https://agent-sandbox.sigs.k8s.io) warm pool, on the cluster `kubectl`'s current
 context names, and reaches through `kubectl port-forward`. Its pod runs commands but takes no file
 uploads, so the token travels base64-encoded inside a command to the pod. An `agent37` instance's backend likewise
-has no file API, so its token travels base64-encoded inside the exec request's body to Agent37's API, never in a
+writes files through commands, so its token travels base64-encoded inside the exec request's body to Agent37's API, never in a
 URL; anyone who can read those requests can read it too.
 On Windows, `/workspace` does not start or reopen a `kubernetes` sandbox while the folder Pax runs in holds a
 `kubectl.exe`: move it out, or start Pax from another folder.

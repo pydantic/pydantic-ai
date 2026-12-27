@@ -97,6 +97,24 @@ def get_unwrapped_function_name(func: Callable[..., Any]) -> str:
             raise e
 
 
+def get_unwrapped_task_name(task: Callable[..., Any]) -> str:
+    """Get the name of a task, like `get_unwrapped_function_name`, also naming a wrapper around a callable instance.
+
+    A wrapper that `get_unwrapped_function_name` can't name, like a `functools.partial` around an instance of a type
+    with `__call__`, is named after the callable it wraps.
+
+    Raises:
+        AttributeError: If neither the task nor any callable it wraps has a name.
+    """
+    try:
+        return get_unwrapped_function_name(task)
+    except AttributeError:
+        wrapped = task.func if isinstance(task, partial) else getattr(task, '__wrapped__', None)
+        if wrapped is None:
+            raise
+        return get_unwrapped_task_name(wrapped)
+
+
 def get_function_serialization_name(func: Callable[..., Any]) -> str | None:
     """Get the name that identifies a function in serialized data, like a dataset file.
 
