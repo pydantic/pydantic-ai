@@ -2156,11 +2156,12 @@ async def test_anthropic_native_tool_search_regex_strategy(
 @pytest.mark.vcr
 @pytest.mark.parametrize('stream', [False, True])
 async def test_anthropic_native_tool_search_error(
-    allow_model_requests: None, anthropic_api_key: str, stream: bool, vcr: Cassette
+    allow_model_requests: None, anthropic_api_key: str, stream: bool, request_capture: RequestCapture
 ) -> None:
     """A search error Anthropic reports, here an invalid regex, is a failed return that replays as the error block."""
     pytest.importorskip('anthropic')
-    model = AnthropicModel('claude-sonnet-5-5', provider=AnthropicProvider(api_key=anthropic_api_key))
+    provider = AnthropicProvider(api_key=anthropic_api_key, http_client=request_capture.client)
+    model = AnthropicModel('claude-sonnet-5-5', provider=provider)
     agent = Agent(model=model, capabilities=[ToolSearch(strategy='regex')])
 
     @agent.tool_plain(defer_loading=True)
@@ -2209,7 +2210,10 @@ async def test_anthropic_native_tool_search_error(
 
     ui_messages = VercelAIAdapter.dump_messages(result.all_messages(), sdk_version=6)
     assert len([p for m in ui_messages for p in m.parts if isinstance(p, ToolOutputErrorPart)]) == 1
-    reloads = [VercelAIAdapter.load_messages(ui_messages)]
+    reloads = [
+        ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(result.all_messages())),
+        VercelAIAdapter.load_messages(ui_messages),
+    ]
     if ag_ui_preserves_tool_kind():  # pragma: lax no cover
         reloads.append(_ag_ui_tool_history_roundtrip(result.all_messages()))
     for reloaded in reloads:
@@ -2222,7 +2226,7 @@ async def test_anthropic_native_tool_search_error(
         assert block['content'] == {'type': 'tool_search_tool_result_error', 'error_code': 'invalid_tool_input'}
 
     await agent.run('Thanks.', message_history=result.all_messages())
-    assert content_blocks(request_json(vcr.requests[-1]), 'tool_search_tool_result') == [
+    assert content_blocks(request_capture.body('/v1/messages', -1), 'tool_search_tool_result') == [
         {
             'tool_use_id': search_return.tool_call_id,
             'type': 'tool_search_tool_result',

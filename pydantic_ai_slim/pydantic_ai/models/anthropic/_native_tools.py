@@ -518,7 +518,7 @@ def finalize_streamed_tool_search_call_part(part: NativeToolSearchCallPart) -> N
 
 
 def map_tool_search_tool_result_block(item: BetaToolSearchToolResultBlock, provider_name: str) -> NativeToolReturnPart:
-    """Map a tool-search result block into a [`NativeToolSearchReturnPart`][pydantic_ai.messages.NativeToolSearchReturnPart].
+    """Map a tool-search result block into a return part, a [`NativeToolSearchReturnPart`][pydantic_ai.messages.NativeToolSearchReturnPart] on success.
 
     Writes a cross-provider [`ToolSearchReturnContent`][pydantic_ai.messages.ToolSearchReturnContent] to `content` (no
     provider-shape smuggling). A search error instead becomes a failed
