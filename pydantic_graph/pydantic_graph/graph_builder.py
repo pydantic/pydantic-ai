@@ -14,7 +14,7 @@ import inspect
 import itertools
 import json
 import re
-from collections import Counter, defaultdict, deque
+from collections import defaultdict, deque
 from collections.abc import (
     AsyncGenerator,
     AsyncIterable,
@@ -2167,7 +2167,9 @@ def _normalize_forks(
         if len(edges_from_source) == 1:
             new_edges[source_id] = edges_from_source
             continue
-        new_fork = Fork[Any, Any](id=ForkID(NodeID(f'{node.id}_broadcast_fork')), is_map=False, downstream_join_id=None)
+        new_fork = Fork[Any, Any](
+            id=ForkID(_unused_node_id(f'{node.id}_broadcast_fork', new_nodes)), is_map=False, downstream_join_id=None
+        )
         new_nodes[new_fork.id] = new_fork
         new_edges[source_id] = [Path(items=[DestinationMarker(new_fork.id)])]
         new_edges[new_fork.id] = edges_from_source
@@ -2307,18 +2309,31 @@ def _replace_placeholder_node_ids(nodes: dict[NodeID, AnyNode], edges_by_source:
 def _build_placeholder_node_id_remapping(nodes: dict[NodeID, AnyNode]) -> dict[NodeID, NodeID]:
     """The determinism of the generated remapping here is dependent on the determinism of the ordering of the `nodes` dict.
 
+    A generated ID never takes one that another node already uses, so no node silently replaces another.
+
     Note: If we want to generate more interesting names, we could try to make use of information about the edges
     into/out of the relevant nodes. I'm not sure if there's a good use case for that though so I didn't bother for now.
     """
-    counter = Counter[str]()
     remapping: dict[NodeID, NodeID] = {}
+    occupied = {node_id for node_id in nodes if replace_placeholder_id(node_id) == node_id}
     for node_id in nodes.keys():
         replaced_node_id = replace_placeholder_id(node_id)
         if replaced_node_id == node_id:
             continue
-        counter[replaced_node_id] = count = counter[replaced_node_id] + 1
-        remapping[node_id] = NodeID(f'{replaced_node_id}_{count}' if count > 1 else replaced_node_id)
+        new_node_id = _unused_node_id(replaced_node_id, occupied)
+        occupied.add(new_node_id)
+        remapping[node_id] = new_node_id
     return remapping
+
+
+def _unused_node_id(label: str, used: Container[NodeID]) -> NodeID:
+    """Return `label`, or else the first of `label_2`, `label_3`, ... that is not in `used`."""
+    node_id = NodeID(label)
+    count = 1
+    while node_id in used:
+        count += 1
+        node_id = NodeID(f'{label}_{count}')
+    return node_id
 
 
 def _update_node_with_id_remapping(node: AnyNode, node_id_remapping: dict[NodeID, NodeID]) -> AnyNode:

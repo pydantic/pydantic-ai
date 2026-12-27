@@ -3403,6 +3403,24 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
             await toolset.list_prompts()
             assert toolset._cached_prompts is None  # pyright: ignore[reportPrivateUsage]
 
+    async def test_mutating_listed_results_leaves_cache_intact(self, fastmcp_server: FastMCP[None]):
+        toolset = MCPToolset(fastmcp_server)
+        async with toolset:
+            # The first round mutates the freshly fetched lists, the second the lists served from cache.
+            tools = await toolset.list_tools()
+            prompts = await toolset.list_prompts()
+            resources = await toolset.list_resources()
+            expected = (list(tools), list(prompts), list(resources))
+            assert all(expected)
+            for _ in range(2):
+                tools.clear()
+                prompts.clear()
+                resources.clear()
+                tools = await toolset.list_tools()
+                prompts = await toolset.list_prompts()
+                resources = await toolset.list_resources()
+                assert (tools, prompts, resources) == expected
+
     async def test_prompts_cache_invalidation_on_notification(self, fastmcp_server: FastMCP[None]):
         from pydantic_ai.mcp import _build_message_handler  # type: ignore[attr-defined]
 
