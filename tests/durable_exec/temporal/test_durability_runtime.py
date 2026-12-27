@@ -1625,6 +1625,17 @@ class _FlakyComputedField(BaseModel):
         return 'ok'
 
 
+class _SerializingComputedField(BaseModel):
+    """A computed field whose own `to_json` call raises the unknown type error once."""
+
+    @computed_field
+    @property
+    def serialized(self) -> str:
+        _unserializable_result_attempts.append('serializing')
+        value = _Unserializable() if _unserializable_result_attempts.count('serializing') == 1 else 'ok'
+        return to_json(value).decode()
+
+
 def _raise_once(case: str) -> None:
     _unserializable_result_attempts.append(case)
     if _unserializable_result_attempts.count(case) == 1:
@@ -1688,10 +1699,15 @@ class _RecoveringOperations(AbstractCapability[Any]):
         _recovering_attempts.append(('computed', activity.info().attempt))
         return _FlakyComputedField()
 
+    @durable_operation('serializing')
+    async def serializing(self, ctx: RunContext[Any]) -> Any:
+        _recovering_attempts.append(('serializing', activity.info().attempt))
+        return _SerializingComputedField()
+
     async def before_model_request(
         self, ctx: RunContext[Any], request_context: ModelRequestContext
     ) -> ModelRequestContext:
-        _recovered_results.extend([await self.tolerating(ctx), await self.computed(ctx)])
+        _recovered_results.extend([await self.tolerating(ctx), await self.computed(ctx), await self.serializing(ctx)])
         return request_context
 
 
@@ -1827,7 +1843,9 @@ async def test_durability_result_that_would_serialize_on_retry_is_retried(client
         )
 
     assert output == snapshot('success (no tool calls)')
-    assert _recovering_attempts == snapshot([('tolerating', 1), ('tolerating', 2), ('computed', 1), ('computed', 2)])
+    assert _recovering_attempts == snapshot(
+        [('tolerating', 1), ('tolerating', 2), ('computed', 1), ('computed', 2), ('serializing', 1), ('serializing', 2)]
+    )
 
 
 async def test_durability_activity_interceptor_keeps_its_own_serialization_errors(client: Client):

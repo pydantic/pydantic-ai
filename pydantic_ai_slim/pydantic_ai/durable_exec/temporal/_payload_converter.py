@@ -125,7 +125,8 @@ class PydanticAIPayloadConverter(PydanticPayloadConverter):
                 raise
             # Every other serialization failure is retried, as a later attempt can succeed: a serializer or
             # computed field that raised, say. So are circular references, invalid UTF-8 bytes and generators,
-            # which can't be told apart from those here. The error's text alone isn't enough, as a computed field
+            # which can't be told apart from those here. The first failure decides, whatever else the result holds.
+            # The error's text alone isn't enough, as a computed field
             # that calls `to_json` produces it too, nor is finding such a value, as a serializer may handle one.
             if _UNKNOWN_TYPE_ERROR not in str(error) or not self._holds_unknown_type(result):
                 raise
