@@ -8048,7 +8048,7 @@ async def test_args_validator_positional_only_tool():
 
 
 async def test_args_validator_type_checking_only_hint(tmp_path: Path):
-    """A positional-only tool's validator is bound without evaluating its hints. Not a VCR test: it checks internal validator dispatch, which no provider request exercises."""
+    """A positional-only tool's validator is bound without evaluating its hints. Not a VCR test: binding the validator call is local, so there is no provider exchange to record."""
     module = tmp_path / 'lazy_validator.py'
     module.write_text(
         lazy_hint_source(
@@ -8065,8 +8065,18 @@ async def test_args_validator_type_checking_only_hint(tmp_path: Path):
     def double(a: int, /) -> int:
         return a * 2
 
-    toolset = FunctionToolset([Tool(double, takes_ctx=False, args_validator=namespace['validate'])])
-    assert await _run_validated_call(toolset, 'double', {'a': 2}) == 4
+    def call_double(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('double', {'a': 2})])
+        part = messages[-1].parts[0]
+        assert isinstance(part, ToolReturnPart)
+        return ModelResponse(parts=[TextPart(str(part.content))])
+
+    agent = Agent(
+        FunctionModel(call_double), tools=[Tool(double, takes_ctx=False, args_validator=namespace['validate'])]
+    )
+
+    assert (await agent.run('test')).output == '4'
     assert namespace['received'] == [2]
 
 
