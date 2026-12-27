@@ -459,7 +459,7 @@ def function_schema(
 
     # Compute return schema eagerly (before Temporal sandbox where TypeAdapter is too slow)
     return_annotation = type_hints.get('return')
-    return_schema_type = extract_return_schema_type(_unwrap_nested_tool_returns(return_annotation, function), function)
+    return_schema_type = _tool_return_schema_type(return_annotation, function)
     try:
         return_schema: ObjectJsonSchema = TypeAdapter(return_schema_type).json_schema(
             schema_generator=schema_generator, mode='serialization'
@@ -1271,6 +1271,15 @@ def _validate_single_arg(
         return {name: handler(value)}
     except ValidationError:
         return {name: handler(value[name])}
+
+
+def _tool_return_schema_type(return_annotation: Any, function: Callable[..., Any]) -> Any:
+    """The type a tool's return schema describes."""
+    unwrapped = _unwrap_nested_tool_returns(return_annotation, function)
+    if unwrapped is not return_annotation:
+        # A `ToolReturn`'s own `T` is not extracted again: `ToolReturn[ToolReturn[T]]` sends the model a `ToolReturn`.
+        return unwrapped
+    return extract_return_schema_type(return_annotation, function)
 
 
 def _unwrap_nested_tool_returns(

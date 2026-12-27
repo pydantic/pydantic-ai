@@ -6144,6 +6144,29 @@ def test_return_schema_tool_return_behind_annotated_or_alias(annotation: object,
     assert Tool(my_tool).tool_def.return_schema == Tool(plain_tool).tool_def.return_schema
 
 
+@pytest.mark.parametrize(
+    'annotation',
+    [
+        pytest.param(ToolReturn[ToolReturn[int]], id='direct'),
+        pytest.param(Annotated[ToolReturn[ToolReturn[int]], 'x'], id='annotated'),
+    ],
+)
+def test_return_schema_nested_tool_return(annotation: object):
+    """Only the outer `ToolReturn` is unwrapped: the model receives the inner one as the return value.
+
+    Not a VCR test: the return schema is built from the annotation before any model request.
+    """
+
+    def my_tool() -> None:
+        pass  # pragma: no cover
+
+    my_tool.__annotations__['return'] = annotation
+
+    return_schema = Tool(my_tool).tool_def.return_schema
+    assert return_schema is not None
+    assert 'return_value' in return_schema['properties']
+
+
 def test_return_schema_tool_return_self():
     """`ToolReturn[Self]` is described as the class the method is bound to.
 
