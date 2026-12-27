@@ -39,7 +39,7 @@ from pydantic_ai_harness._workspace_provider import (
     stop_shielded,
 )
 
-from ._api import Agent37API, check_command_size, check_instance_id
+from ._api import Agent37API, CommandNotStartedError, check_command_size, check_instance_id
 from ._files import Agent37Files
 from ._runner import RUNNER
 
@@ -207,7 +207,7 @@ class Agent37SandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesyst
         try:
             with anyio.fail_after(timeout):
                 return await self._execute(launch, name=invocation)
-        except (WorkspaceOutputLimitError, WorkspaceUnavailableError):
+        except (CommandNotStartedError, WorkspaceOutputLimitError, WorkspaceUnavailableError):
             raise
         except (WorkspaceError, TimeoutError, anyio.get_cancelled_exc_class()) as error:
             await stop_shielded(lambda: self._stop(stop))

@@ -36,6 +36,7 @@ class Instance:
         self.wire = Agent37Wire()
         self.pieces: list[str] = []
         self.gone = False
+        self.refuse: Callable[[str], bool] = lambda command: False
         self.on_piece: Callable[[str], Awaitable[httpx2.Response]] = self.run
 
     async def run(self, command: str) -> httpx2.Response:
@@ -45,12 +46,14 @@ class Instance:
         response = await self.wire.handle(request)
         if request.url.host != 'sandbox.agent37.app':
             return response
-        if self.gone:
-            return httpx2.Response(404)
         command = self.wire.commands()[-1]
         if command.startswith('staging='):
             self.pieces.append(command)
             return await self.on_piece(command)
+        if self.gone:
+            return httpx2.Response(404)
+        if self.refuse(command):
+            return httpx2.Response(503, json={'error': 'try_again'})
         return await self.run(command)
 
     def files(self) -> list[str]:
@@ -179,7 +182,7 @@ async def test_failed_pieces_leave_the_target_alone(
 
 @pytest.mark.usefixtures('small_pieces')
 @pytest.mark.parametrize('status', [409, 503])
-@pytest.mark.parametrize('refusals', [5, 6])
+@pytest.mark.parametrize('refusals', [7, 8])
 async def test_refused_piece_is_sent_again(
     monkeypatch: pytest.MonkeyPatch, instance: Instance, workspace: Workspace, status: int, refusals: int
 ) -> None:
@@ -198,14 +201,69 @@ async def test_refused_piece_is_sent_again(
 
     monkeypatch.setattr('pydantic_ai_harness.agent37_sandbox._files.anyio.sleep', sleep)
     instance.on_piece = refuse_first_piece
-    if refusals == 5:
+    if refusals == 7:
         await workspace.write_bytes('large.bin', DATA)
         assert (instance.root / 'large.bin').read_bytes() == DATA
     else:
         with pytest.raises(WorkspaceError, match='did not start the command'):
             await workspace.write_bytes('large.bin', DATA)
         assert instance.files() == []
-    assert delays == [0.5, 1, 2, 4, 8]
+    assert delays == [0.5, 1, 2, 4, 8, 16, 32]
+
+
+@pytest.mark.usefixtures('small_pieces')
+async def test_dead_instance_wins_over_other_failures(instance: Instance, workspace: Workspace) -> None:
+    """An instance deleted mid-write cuts some requests off and answers the rest with a 404."""
+    batch_open = anyio.Event()
+
+    async def die(command: str) -> httpx2.Response:
+        number = len(instance.pieces)
+        if number == 8:
+            batch_open.set()
+        await batch_open.wait()
+        return httpx2.Response(404 if number == 8 else 502)
+
+    instance.on_piece = die
+    with pytest.raises(WorkspaceUnavailableError):
+        await workspace.write_bytes('large.bin', DATA)
+
+
+@pytest.mark.usefixtures('small_pieces')
+@pytest.mark.parametrize('fail', [False, True])
+async def test_refused_set_up_join_and_cleanup_are_sent_again(
+    monkeypatch: pytest.MonkeyPatch, instance: Instance, workspace: Workspace, fail: bool
+) -> None:
+    """Every command but the path lookup is refused once, and none of them gets a stop signal."""
+
+    async def no_wait(seconds: float) -> None:
+        pass
+
+    async def failing_piece(command: str) -> httpx2.Response:
+        return httpx2.Response(500)
+
+    monkeypatch.setattr('pydantic_ai_harness.agent37_sandbox._files.anyio.sleep', no_wait)
+    if fail:
+        instance.on_piece = failing_piece
+    staging_commands = 0
+
+    def refuse_every_other(command: str) -> bool:
+        nonlocal staging_commands
+        staging_commands += '.tmp' in command
+        return '.tmp' in command and staging_commands % 2 == 1
+
+    instance.refuse = refuse_every_other
+    if fail:
+        with pytest.raises(WorkspaceError):
+            await workspace.write_bytes('large.bin', DATA)
+        assert instance.files() == []
+    else:
+        await workspace.write_bytes('large.bin', DATA)
+        assert (instance.root / 'large.bin').read_bytes() == DATA
+        assert instance.files() == ['large.bin']
+    # Set-up, then the join or the cleanup, each sent twice.
+    assert staging_commands == 4
+    # Working directory, path lookup, and two commands sent twice: a stop would add to these.
+    assert len(instance.wire.commands()) - len(instance.pieces) == 6
 
 
 @pytest.mark.usefixtures('small_pieces')

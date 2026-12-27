@@ -7,11 +7,12 @@ import os
 import posixpath
 import shlex
 from collections.abc import Awaitable, Callable
+from functools import partial
 from uuid import uuid4
 
 import anyio
 
-from pydantic_ai.workspaces import CommandResult, SupportsCommands
+from pydantic_ai.workspaces import CommandResult, SupportsCommands, WorkspaceUnavailableError
 from pydantic_ai.workspaces.workspace import (
     _SHELL_CHECK_PARENTS,  # pyright: ignore[reportPrivateUsage]
     _SHELL_CLEANUP_TIMEOUT,  # pyright: ignore[reportPrivateUsage]
@@ -21,7 +22,7 @@ from pydantic_ai.workspaces.workspace import (
     _ShellFilesystem,  # pyright: ignore[reportPrivateUsage]
 )
 
-from ._api import InstanceBusyError
+from ._api import CommandNotStartedError
 
 # The shell fallback sends up to this much in two commands, so staging pieces would not be faster.
 _SMALL_WRITE = 96 * 1024
@@ -31,8 +32,9 @@ _SMALL_WRITE = 96 * 1024
 _PIECE_SIZE = 672 * 1024
 # An instance runs up to 48 commands at a time and refuses more with a 503: leave most of them to the caller.
 _PARALLEL_PIECES = 8
-# Seconds to wait before sending a refused piece again: other commands may hold the instance's slots for a while.
-_BUSY_DELAYS = (0.5, 1, 2, 4, 8)
+# Seconds to wait before sending a refused command again. Agent37 can refuse for up to a minute after an instance
+# changes hosts, besides while other commands hold all of its slots.
+_REFUSED_DELAYS = (0.5, 1, 2, 4, 8, 16, 32)
 
 
 class Agent37Files(_ShellFilesystem):
@@ -77,13 +79,15 @@ class Agent37Files(_ShellFilesystem):
             removed = shlex.quote(f'{staging_path}.removed')
             with anyio.move_on_after(_SHELL_CLEANUP_TIMEOUT, shield=True):
                 try:
-                    await self._backend.run(f'mv {staging} {removed} && rm -rf {removed}', shell=True)
+                    await self._start(
+                        lambda: self._backend.run(f'mv {staging} {removed} && rm -rf {removed}', shell=True)
+                    )
                 except Exception:
                     pass  # Best effort: the write's own error matters more.
             raise
 
     async def _run(self, command: str, path: str) -> None:
-        await self._raise_for_error(await self._backend.run(command, shell=True), path)
+        await self._raise_for_error(await self._start(lambda: self._backend.run(command, shell=True)), path)
 
     async def _send_pieces(self, staging_path: str, path: str, data: bytes) -> None:
         pieces = iter(range(0, len(data), _PIECE_SIZE))
@@ -95,11 +99,11 @@ class Agent37Files(_ShellFilesystem):
             # The senders share one iterator, so only the pieces in flight are held encoded.
             for start in pieces:
                 encoded = base64.b64encode(view[start : start + _PIECE_SIZE]).decode()
-                result = await self._send(
+                command = (
                     f'staging=$(printf %s {encoded_staging} | base64 -d); '
                     f'base64 -d > "$staging"/{start // _PIECE_SIZE:08} <<\'EOF\'\n{encoded}\nEOF\n'
                 )
-                await self._raise_for_error(result, path)
+                await self._raise_for_error(await self._start(partial(self._execute, command)), path)
 
         try:
             async with anyio.create_task_group() as senders:
@@ -108,12 +112,12 @@ class Agent37Files(_ShellFilesystem):
         except ExceptionGroup as group:
             # A dead instance can fail several pieces at once, and a backend must raise `WorkspaceUnavailableError`
             # itself for one, not a group. The group stays attached as the cause.
-            raise group.exceptions[0] from group
+            raise (group.subgroup(WorkspaceUnavailableError) or group).exceptions[0] from group
 
-    async def _send(self, command: str) -> CommandResult:
-        for delay in _BUSY_DELAYS:
+    async def _start(self, command: Callable[[], Awaitable[CommandResult]]) -> CommandResult:
+        for delay in _REFUSED_DELAYS:
             try:
-                return await self._execute(command)
-            except InstanceBusyError:
+                return await command()
+            except CommandNotStartedError:
                 await anyio.sleep(delay)
-        return await self._execute(command)
+        return await command()
