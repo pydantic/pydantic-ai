@@ -212,6 +212,8 @@ class IsValidJSON(Evaluator):
             return False
 ```
 
+NumPy and pandas checks, such as `(scores < threshold).all()`, return `numpy.bool_` rather than `bool`. It's converted to `bool`, as is a zero-dimensional boolean array, so these results are assertions too, including as an [`EvaluationReason`][pydantic_evals.evaluators.EvaluationReason] value or a value in a returned dictionary. Arrays with one or more dimensions are invalid return values: reduce them with `.all()` or `.any()`.
+
 ### Numeric Scores
 
 Quality metrics:

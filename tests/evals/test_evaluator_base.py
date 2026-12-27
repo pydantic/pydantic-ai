@@ -1,7 +1,7 @@
 from __future__ import annotations as _annotations
 
 import asyncio
-from collections.abc import Awaitable, Generator, Sequence
+from collections.abc import Awaitable, Callable, Generator, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -20,6 +20,7 @@ with try_import() as imports_successful:
         EvaluationResult,
         Evaluator,
         EvaluatorFailure,
+        EvaluatorOutput,
     )
     from pydantic_evals.otel._errors import SpanTreeRecordingError
 
@@ -479,3 +480,81 @@ async def test_run_evaluator_without_an_evaluator_span_leaves_the_current_span_a
         for span in capfire.exporter.exported_spans
         if (span.attributes or {}).get('logfire.span_type') != 'pending_span'
     ] == [('request', StatusCode.UNSET, 0)]
+
+
+class BoolScalar:
+    """Has the shape of a NumPy scalar, so the conversion is tested on installs without NumPy."""
+
+    def __init__(self, value: object, ndim: int = 0):
+        self.value = value
+        self.ndim = ndim
+
+    def item(self) -> object:
+        return self.value
+
+
+async def _run_returning(output: object) -> list[EvaluationResult] | EvaluatorFailure:
+    """Run an evaluator that returns `output`, which may be outside the declared return type, as NumPy values are."""
+
+    @dataclass
+    class Returning(Evaluator):
+        def evaluate(self, ctx: EvaluatorContext) -> EvaluatorOutput:
+            return output  # pyright: ignore[reportReturnType]
+
+    ctx = EvaluatorContext(
+        name='test',
+        inputs=None,
+        metadata=None,
+        expected_output=None,
+        output=None,
+        duration=0.0,
+        _span_tree=SpanTreeRecordingError('did not record spans'),
+        attributes={},
+        metrics={},
+    )
+    return await run_evaluator(Returning(), ctx)
+
+
+BOOL_LIKE_FACTORIES = [
+    pytest.param(lambda: BoolScalar(False), id='stand-in'),
+    pytest.param(lambda: pytest.importorskip('numpy').bool_(False), id='numpy-bool'),
+    pytest.param(lambda: pytest.importorskip('numpy').array(False), id='numpy-0d-array'),
+]
+
+
+@pytest.mark.parametrize('make_false', BOOL_LIKE_FACTORIES)
+async def test_bool_like_scalar_is_recorded_as_a_bool(make_false: Callable[[], object]):
+    value = make_false()
+    outputs: list[object] = [
+        value,
+        EvaluationReason(value=value, reason='why'),  # pyright: ignore[reportArgumentType]
+        {'check': value},
+        {'check': EvaluationReason(value=value, reason='why')},  # pyright: ignore[reportArgumentType]
+    ]
+    for output in outputs:
+        results = await _run_returning(output)
+        assert isinstance(results, list)
+        assert [result.value for result in results] == [False]
+        # `0.0 == False`, so the equality above does not tell a score from an assertion.
+        assert results[0].value is False
+
+
+async def test_numpy_integer_scalar_stays_a_score():
+    np = pytest.importorskip('numpy')
+    results = await _run_returning(np.int64(3))
+    assert isinstance(results, list)
+    assert [(result.value, type(result.value)) for result in results] == [(3.0, float)]
+
+
+@pytest.mark.parametrize(
+    'make_value',
+    [
+        pytest.param(lambda: BoolScalar(True, ndim=1), id='stand-in-1d'),
+        pytest.param(lambda: BoolScalar('yes'), id='stand-in-non-bool-item'),
+        pytest.param(lambda: pytest.importorskip('numpy').array([True]), id='numpy-1d-array'),
+    ],
+)
+async def test_other_array_likes_are_not_converted(make_value: Callable[[], object]):
+    failure = await _run_returning(make_value())
+    assert isinstance(failure, EvaluatorFailure)
+    assert failure.error_type == 'ValueError'

@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import traceback
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, cast
+from dataclasses import replace
+from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
 
 from opentelemetry.trace import get_current_span
 from pydantic import (
@@ -101,7 +102,7 @@ async def run_evaluator(
                 raw_results = await evaluate(ctx)
 
                 try:
-                    results = _EVALUATOR_OUTPUT_ADAPTER.validate_python(raw_results)
+                    results = _EVALUATOR_OUTPUT_ADAPTER.validate_python(_convert_bool_like_results(raw_results))
                 except ValidationError as e:
                     raise ValueError(
                         f'{evaluator!r}.evaluate returned a value of an invalid type: {raw_results!r}.'
@@ -151,6 +152,44 @@ async def run_evaluator(
 _EVALUATOR_OUTPUT_ADAPTER = TypeAdapter[EvaluatorOutput](
     EvaluatorOutput, config=ConfigDict(revalidate_instances='always')
 )
+
+
+@runtime_checkable
+class _ArrayLike(Protocol):
+    """A NumPy scalar or array, matched by its members so that NumPy is never imported."""
+
+    @property
+    def ndim(self) -> int: ...
+
+    def item(self) -> object: ...
+
+
+_ValueT = TypeVar('_ValueT')
+
+
+def _convert_bool_like(value: _ValueT) -> _ValueT | bool:
+    """Convert a zero-dimensional boolean, such as `numpy.bool_`, to `bool`, also as an `EvaluationReason.value`.
+
+    Any other value is returned as it is, for validation to accept or reject.
+    """
+    if isinstance(value, EvaluationReason):
+        converted = _convert_bool_like(value.value)
+        return value if converted is value.value else replace(value, value=converted)
+    if not isinstance(value, (bool, int, float, str)) and isinstance(value, _ArrayLike) and value.ndim == 0:
+        item = value.item()
+        if isinstance(item, bool):
+            return item
+    return value
+
+
+def _convert_bool_like_results(output: EvaluatorOutput) -> EvaluatorOutput:
+    """Convert each boolean scalar in an evaluator output to `bool`, before validation turns it into a float.
+
+    NumPy and pandas checks return `numpy.bool_`, which validation would record as a score instead of an assertion.
+    """
+    if isinstance(output, Mapping):
+        return {name: _convert_bool_like(result) for name, result in output.items()}
+    return _convert_bool_like(output)
 
 
 def _convert_to_mapping(
