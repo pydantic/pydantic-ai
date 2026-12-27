@@ -16,6 +16,7 @@ import pytest
 
 from pydantic_ai.workspaces import Workspace, WorkspaceError, WorkspaceUnavailableError
 from pydantic_ai_harness import Agent37Sandbox
+from tests.clock_utils import LONG_TIMEOUT
 
 from .test_agent37_sandbox import Agent37Wire, exec_result, run_locally
 
@@ -275,6 +276,33 @@ async def test_failed_cleanup_keeps_the_original_error(instance: Instance, works
     instance.on_piece = lose_instance
     with pytest.raises(WorkspaceError, match='exec request failed'):
         await workspace.write_bytes('large.bin', DATA)
+
+
+@pytest.mark.usefixtures('small_pieces')
+async def test_refused_cleanup_stops_at_its_timeout(
+    monkeypatch: pytest.MonkeyPatch, instance: Instance, workspace: Workspace
+) -> None:
+    """The timeout cuts the first wait short, so the caller gets the write's own error and the pieces stay."""
+    waits: list[float] = []
+
+    async def wait_for_timeout(seconds: float) -> None:
+        waits.append(seconds)
+        if len(waits) == 1:
+            with anyio.move_on_after(LONG_TIMEOUT):
+                await anyio.Event().wait()
+
+    async def failing_piece(command: str) -> httpx2.Response:
+        return httpx2.Response(500)
+
+    monkeypatch.setattr('pydantic_ai_harness.agent37_sandbox._files.anyio.sleep', wait_for_timeout)
+    monkeypatch.setattr('pydantic_ai_harness.agent37_sandbox._files._SHELL_CLEANUP_TIMEOUT', 0.1)
+    instance.on_piece = failing_piece
+    instance.refuse = lambda command: '.removed' in command
+
+    with pytest.raises(WorkspaceError, match='exec request failed'):
+        await workspace.write_bytes('large.bin', DATA)
+    assert len(waits) <= 1
+    assert [name for name in instance.files() if name.endswith('.tmp')]
 
 
 @pytest.mark.usefixtures('small_pieces')
