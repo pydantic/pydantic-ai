@@ -18,7 +18,8 @@ from pydantic_ai_pax.ui.rendering import theme
 CODE = '\ufdd4'
 """Marks a line of fenced code at its start, in a Markdown part's stream.
 
-Model text cannot forge it: `terminal_text` escapes this noncharacter.
+Model text cannot forge it: only a `MarkdownBlock` is read for it, `terminal_text` escapes this noncharacter,
+and HTML entity decoding drops it.
 """
 MIN_WIDTH = 8
 """The narrowest view that pans; a narrower one wraps, as its scrollbar would have no room to move."""

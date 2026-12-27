@@ -184,11 +184,11 @@ class TranscriptDecoder(AnsiDecoder):
 class _Line:
     """One line and the theme that painted it, with rows cached for the last width and theme.
 
-    `theme_name` is `None` for branding, which no theme recolours.
+    `theme_name` is `None` for branding, which no theme recolours. `CODE` marks a line only in a `markdown` stream.
     """
 
-    def __init__(self, text: Text, *, theme_name: str | None) -> None:
-        self.code = text.plain.startswith(CODE)
+    def __init__(self, text: Text, *, theme_name: str | None, markdown: bool = False) -> None:
+        self.code = markdown and text.plain.startswith(CODE)
         """Whether this is a line of fenced code, which wraps between words or pans instead of wrapping by cell."""
         self.text = text[len(CODE) :] if self.code else text
         self.theme_name = theme_name
@@ -293,7 +293,7 @@ class _Lines:
         self.pending = pending[pending.rfind('\r', 0, len(pending) - 1) + 1 :]
         for line in done:
             decoded = self._decoder.decode_line(line.removesuffix('\r'))[-self.max_chars :]
-            self.lines.append(_Line(decoded, theme_name=started))
+            self.lines.append(_Line(decoded, theme_name=started, markdown=True))
             self.chars += len(self.lines[-1].text)
             started = theme.painted_in()
         self.pending_theme = started
@@ -330,7 +330,7 @@ class _Lines:
             return [*self.lines, *self.preview.all()]
         if not self.pending:
             return self.lines
-        return [*self.lines, _Line(self.tail(), theme_name=self.pending_theme)]
+        return [*self.lines, _Line(self.tail(), theme_name=self.pending_theme, markdown=True)]
 
 
 class Render(Protocol):

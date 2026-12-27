@@ -252,6 +252,13 @@ def test_a_growing_block_measures_each_line_once() -> None:
     assert second.line is first.line
 
 
+def test_only_a_markdown_part_marks_code() -> None:
+    screen = Screen(width=20, height=16)
+    screen.surface.paint(ROWS)
+    screen.write(f'{CODE}{LONG}\n')
+    assert clicks(screen, 5, 1, 3) == f'?{LONG}', 'a printed line wraps by cell, so a copy joins its rows'
+
+
 def test_selected_code_is_found_in_the_source() -> None:
     source = f'alpha\n\n```\n{LONG}\n```'
     screen = screen_with(source)
