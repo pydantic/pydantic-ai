@@ -114,6 +114,7 @@ class Agent37Files(_ShellFilesystem):
         except ExceptionGroup as group:
             # A dead instance can fail several pieces at once, and a backend must raise `WorkspaceUnavailableError`
             # itself for one, not a group. The group stays attached as the cause.
+            # A `BaseExceptionGroup` passes through: it can hold an interrupt, which a workspace error must not replace.
             raise (group.subgroup(WorkspaceUnavailableError) or group).exceptions[0] from group
 
     async def _start(self, command: Callable[[], Awaitable[CommandResult]]) -> CommandResult:
