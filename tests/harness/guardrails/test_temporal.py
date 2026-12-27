@@ -24,7 +24,7 @@ except ImportError:  # pragma: lax no cover
     pytest.skip('temporalio not installed', allow_module_level=True)
 
 from pydantic_ai import Agent, DeferredToolRequests
-from pydantic_ai.exceptions import UserError
+from pydantic_ai.exceptions import ApprovalRequired, UserError
 from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
@@ -37,7 +37,9 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai_harness.guardrails import (
     GuardrailResult,
+    InputBlocked,
     InputGuardrail,
+    OutputBlocked,
     OutputGuardrail,
     ToolBlocked,
     ToolCallInfo,
@@ -67,6 +69,8 @@ def _verdict(call: ToolCallInfo, stage: str) -> GuardrailResult:
             return GuardrailResult.replace({'key': 'replaced'} if stage == 'args' else 'replaced')
         case 'raise':
             raise ToolBlocked(call.name, 'not today')
+        case 'ask':
+            raise ApprovalRequired
         case _:
             return GuardrailResult.allow()
 
@@ -92,7 +96,10 @@ def _call_lookup(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse
 
 
 def _answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-    return ModelResponse(parts=[TextPart('answer')])
+    """Answer with the prompt, so the output guard sees it."""
+    prompt = messages[0].parts[-1]
+    assert isinstance(prompt, UserPromptPart)
+    return ModelResponse(parts=[TextPart(str(prompt.content))])
 
 
 _activity_config = ActivityConfig(
@@ -132,8 +139,16 @@ replace_agent = Agent(
 replace_agent.tool_plain(lookup)
 
 
-def _allow(value: object) -> bool:
-    return True
+def _input_guard(prompt: str) -> bool:
+    if prompt == 'input:raise':
+        raise InputBlocked('raised by the guard')
+    return prompt != 'input:block'
+
+
+def _output_guard(output: object) -> bool:
+    if output == 'output:raise':
+        raise OutputBlocked('raised by the guard')
+    return output != 'output:block'
 
 
 run_agent = Agent(
@@ -141,8 +156,8 @@ run_agent = Agent(
     name='temporal_run_guardrails',
     deps_type=type(None),
     capabilities=[
-        InputGuardrail(guard=_allow, id='input'),
-        OutputGuardrail(guard=_allow, id='output'),
+        InputGuardrail(guard=_input_guard, id='input'),
+        OutputGuardrail(guard=_output_guard, id='output'),
         TemporalDurability[None](activity_config=_activity_config),
     ],
 )
@@ -172,7 +187,10 @@ class ReplaceGuardrailWorkflow:
 class RunGuardrailsWorkflow:
     @workflow.run
     async def run(self, prompt: str) -> str:
-        return (await run_agent.run(prompt)).output
+        try:
+            return (await run_agent.run(prompt)).output
+        except (InputBlocked, OutputBlocked) as blocked:
+            return f'{type(blocked).__name__}: {blocked}'
 
 
 @pytest.fixture(scope='module')
@@ -205,6 +223,7 @@ async def worker(temporal_env: WorkflowEnvironment) -> AsyncIterator[None]:
         ('args:approve', 'approval needed: lookup'),
         ('args:replace', 'value of replaced'),
         ('args:raise', 'lookup raised: not today'),
+        ('args:ask', 'approval needed: lookup'),
         ('result:allow', 'value of result:allow'),
         ('result:block', 'blocked by the guard'),
         ('result:retry', '{"error":"try another key"}'),
@@ -221,11 +240,23 @@ async def test_tool_guardrail_outcome(temporal_env: WorkflowEnvironment, key: st
 
 
 @pytest.mark.usefixtures('worker')
-async def test_input_and_output_guardrails_allow(temporal_env: WorkflowEnvironment) -> None:
+@pytest.mark.parametrize(
+    ('prompt', 'expected'),
+    [
+        ('hello', 'hello'),
+        ('input:raise', 'InputBlocked: raised by the guard'),
+        ('output:raise', 'OutputBlocked: raised by the guard'),
+        ('output:block', 'OutputBlocked: Output blocked by output guardrail.'),
+        ('input:block', 'Request blocked by input guardrail.'),
+    ],
+)
+async def test_input_and_output_guardrail_outcome(
+    temporal_env: WorkflowEnvironment, prompt: str, expected: str
+) -> None:
     output = await temporal_env.client.execute_workflow(
-        RunGuardrailsWorkflow.run, 'hello', id=f'run-guardrails-{uuid.uuid4()}', task_queue=TASK_QUEUE
+        RunGuardrailsWorkflow.run, prompt, id=f'run-guardrails-{uuid.uuid4()}', task_queue=TASK_QUEUE
     )
-    assert output == 'answer'
+    assert output == expected
 
 
 @pytest.mark.usefixtures('worker')

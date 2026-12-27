@@ -11,12 +11,11 @@ from __future__ import annotations
 import functools
 import inspect
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass, field
-from typing import Annotated, Any, Literal, TypeAlias, assert_never
+from dataclasses import dataclass, field, fields
+from typing import Annotated, Any, ClassVar, Literal, TypeAlias, assert_never
 
-from pydantic import ConfigDict, Field, GetCoreSchemaHandler, TypeAdapter
-from pydantic.dataclasses import dataclass as pydantic_dataclass
-from pydantic_core import core_schema, to_json
+from pydantic import Field, GetCoreSchemaHandler, TypeAdapter
+from pydantic_core import SchemaSerializer, core_schema, to_json
 from typing_extensions import TypeIs
 
 from pydantic_ai._utils import is_async_callable, run_in_executor
@@ -367,16 +366,34 @@ class RaisedGuardError:
         return _CARRIED_ERRORS[self.kind](*self.args)
 
 
-@pydantic_dataclass(config=ConfigDict(ser_json_inf_nan='constants'))
+def _encoded_fields(record: RecordedVerdict | GuardrailResult | RaisedGuardError) -> dict[str, object]:
+    """A record's fields as its JSON schema has them: without an unset `replacement` or the `live` exception."""
+    encoded: dict[str, object] = {}
+    for spec in fields(record):
+        value: object = getattr(record, spec.name)
+        if spec.name == 'live' or value is _UNSET:
+            continue
+        nested = isinstance(value, (GuardrailResult, RaisedGuardError))
+        encoded[spec.name] = _encoded_fields(value) if nested else value
+    return encoded
+
+
+@dataclass
 class RecordedVerdict:
     """What a guard chain's durable operation records: its verdict, or the exception it raised.
 
     `replacement_type` names a replacement's type when it is not plain JSON data, so a replacement
     a JSON transport flattened is rebuilt as the value it replaces, and only then.
+    """
 
-    A Pydantic dataclass, so that an engine encoding it without its type, as Temporal's payload
-    converter does with `pydantic_core.to_json`, still leaves out the unset `replacement` and `live`.
-    `inf` and `nan` are written as `to_json` writes them by default.
+    __pydantic_serializer__: ClassVar = SchemaSerializer(
+        core_schema.any_schema(serialization=core_schema.plain_serializer_function_ser_schema(_encoded_fields)),
+        config=core_schema.CoreConfig(ser_json_inf_nan='constants'),  # `to_json`'s own default
+    )
+    """What `pydantic_core.to_json` uses when it is given no type, as by Temporal's payload converter.
+
+    Without it, `to_json` reaches the unset `replacement` and the `live` exception, and fails on them.
+    Serializing through the declared type, as the other engines do, doesn't use it.
     """
 
     verdict: GuardrailResult | None = None
