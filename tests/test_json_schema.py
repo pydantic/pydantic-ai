@@ -1087,14 +1087,72 @@ async def test_inline_defs_discriminator_mapping_is_not_sent_dangling(
     ]
 
 
-def test_inline_defs_discriminator_mapping_in_structured_dict() -> None:
+def test_structured_dict_keeps_discriminator_mapping() -> None:
+    """Every provider is sent a `StructuredDict` schema, so building it leaves `mapping` as written."""
+
     class Owner(BaseModel):
         pet: Pet
 
     output_type = StructuredDict(Owner.model_json_schema())
     schema = Agent(TestModel(), output_type=output_type).output_json_schema()
 
-    assert schema['properties']['pet']['discriminator'] == {'propertyName': 'kind'}
+    assert '$defs' not in schema
+    assert schema['properties']['pet']['discriminator'] == {
+        'propertyName': 'kind',
+        'mapping': {'cat': '#/$defs/Cat', 'dog': '#/$defs/Dog'},
+    }
+
+
+class _Owner(BaseModel):
+    pet: Pet
+
+
+_OwnerDict = StructuredDict(_Owner.model_json_schema())
+
+
+@pytest.mark.skipif(not provider_imports_successful(), reason='provider packages not installed')
+async def test_inline_defs_discriminator_mapping_from_a_structured_dict_is_not_sent_dangling(
+    allow_model_requests: None, request_capture: RequestCapture
+) -> None:
+    def record(owner: _OwnerDict) -> None:  # pyright: ignore[reportInvalidTypeForm, reportUnknownParameterType]
+        raise NotImplementedError
+
+    assert await _sent_openrouter_tools(request_capture, Tool(record)) == snapshot(
+        [
+            {
+                'type': 'function',
+                'function': {
+                    'name': 'record',
+                    'description': '',
+                    'parameters': {
+                        'properties': {
+                            'pet': {
+                                'discriminator': {'propertyName': 'kind'},
+                                'title': 'Pet',
+                                'oneOf': [
+                                    {
+                                        'properties': {'kind': {'const': 'cat', 'title': 'Kind', 'type': 'string'}},
+                                        'required': ['kind'],
+                                        'title': 'Cat',
+                                        'type': 'object',
+                                    },
+                                    {
+                                        'properties': {'kind': {'const': 'dog', 'title': 'Kind', 'type': 'string'}},
+                                        'required': ['kind'],
+                                        'title': 'Dog',
+                                        'type': 'object',
+                                    },
+                                ],
+                            }
+                        },
+                        'required': ['pet'],
+                        'title': '_Owner',
+                        'type': 'object',
+                    },
+                },
+            }
+        ]
+    )  # pyright: ignore[reportUnknownArgumentType]
 
 
 def _recursive_node(*refs: str) -> JsonSchema:

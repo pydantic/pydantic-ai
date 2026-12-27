@@ -421,6 +421,8 @@ class JsonSchemaTransformer(ABC):
     pydantic.json_schema.GenerateJsonSchema, rather than making use of this machinery.
     """
 
+    _drops_removed_mapping_entries: ClassVar[bool] = False
+
     def __init__(
         self,
         schema: JsonSchema,
@@ -503,7 +505,7 @@ class JsonSchemaTransformer(ABC):
                 kept_names.add(root_key)
             defs[root_key] = handled
             result = {'$defs': defs, '$ref': root_ref or f'#/$defs/{root_key}'}
-        if self.prefer_inlined_defs:
+        if self._drops_removed_mapping_entries:
             self._drop_removed_mapping_entries(result, kept_names)
         return result
 
@@ -862,6 +864,8 @@ class InlineDefsJsonSchemaTransformer(JsonSchemaTransformer):
     `mapping` left empty. `propertyName` stays.
     """
 
+    _drops_removed_mapping_entries = True
+
     def __init__(self, schema: JsonSchema, *, strict: bool | None = None):
         super().__init__(schema, strict=strict, prefer_inlined_defs=True)
 
@@ -924,3 +928,12 @@ def require_rubric_scale(numbers: list[int], rubric: str, *, pick_one: str) -> N
             f'{rubric} levels are numbered without gaps, but got {numbers!r}. '
             f'For options that are not on one scale, use {pick_one}.'
         )
+
+
+class StructuredDictJsonSchemaTransformer(InlineDefsJsonSchemaTransformer):
+    """`InlineDefsJsonSchemaTransformer` for the schema a `StructuredDict` holds, which every provider is sent.
+
+    `discriminator.mapping` stays as written: a model whose transformer drops the dead entries does so per request.
+    """
+
+    _drops_removed_mapping_entries = False

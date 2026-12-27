@@ -16,16 +16,16 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
-from typing import Annotated, Any, Literal
+from typing import Any, Literal
 
 import anyio
 import httpx
 import httpx2
 import pytest
 from inline_snapshot import snapshot
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 
-from pydantic_ai import Agent, Tool
+from pydantic_ai import Agent, StructuredDict, Tool
 from pydantic_ai._http import AsyncHTTPClient
 from pydantic_ai.exceptions import PydanticAIDeprecationWarning, UnsupportedSettingWarning, UserError
 from pydantic_ai.messages import (
@@ -5374,55 +5374,117 @@ async def test_reconnect_cancels_running_client_tools_and_clears_fire_and_forget
     assert {part.tool_call_id for part in interrupted_returns} == {'c_normal_run', 'c_ff_run'}
 
 
-class _Cat(BaseModel):
-    kind: Literal['feline']
+def _tagged(ref: str) -> dict[str, object]:
+    return {'oneOf': [{'$ref': ref}], 'discriminator': {'propertyName': 'kind', 'mapping': {'x': ref}}}
 
 
-class _Dog(BaseModel):
-    kind: Literal['canine']
+def _stored_tagged(ref: str) -> dict[str, object]:
+    """What `_tagged` is stored as: the definition inlined, and the `mapping` still naming it."""
+    return {**_LEAF_DEF, 'discriminator': {'propertyName': 'kind', 'mapping': {'x': ref}}}
 
 
-class _Owner(BaseModel):
-    pet: Annotated[_Cat | _Dog, Field(discriminator='kind')]
+_LEAF_DEF: dict[str, object] = {'type': 'object', 'properties': {'kind': {'type': 'string'}}}
 
 
-class _Family(BaseModel):
-    """A recursive definition, which stays in `$defs`, holding a union whose definitions are inlined."""
-
-    pet: Annotated[_Cat | _Dog, Field(discriminator='kind')]
-    child: _Family | None = None
+def _node_def(ref: str) -> dict[str, object]:
+    return {'type': 'object', 'properties': {'p0': {'$ref': ref}}}
 
 
-def _adopt_owner(owner: _Owner) -> None:
+_ChoiceDict = StructuredDict(
+    {'type': 'object', 'properties': {'u': _tagged('#/$defs/Cat')}, '$defs': {'Cat': _LEAF_DEF}}
+)
+
+
+def _adopt_choice(choice: _ChoiceDict) -> None:  # pyright: ignore[reportInvalidTypeForm, reportUnknownParameterType]
     """Adopt a pet."""
 
 
-def _adopt_family(family: _Family) -> None:
-    """Adopt a pet."""
+def _tool_from_schema(schema: dict[str, object]) -> Tool[object]:
+    return Tool.from_schema(
+        _adopt_choice,  # pyright: ignore[reportUnknownArgumentType]
+        name='adopt',
+        description='Adopt a pet.',
+        json_schema=schema,
+    )
 
 
-@pytest.mark.parametrize('adopt', [_adopt_owner, _adopt_family], ids=['inlined', 'under-a-recursive-definition'])
-async def test_tool_sync_error_mode_passes_on_a_stored_dangling_discriminator_mapping(
-    adopt: Callable[..., None],
+@pytest.mark.parametrize(
+    'tool,stored',
+    [
+        pytest.param(
+            _tool_from_schema(
+                {'type': 'object', 'properties': {'u': _tagged('#/$defs/Cat')}, '$defs': {'Cat': _LEAF_DEF}}
+            ),
+            {'type': 'object', 'properties': {'u': _stored_tagged('#/$defs/Cat')}},
+            id='inlined',
+        ),
+        pytest.param(
+            _tool_from_schema(
+                {
+                    'title': 'Model',
+                    'type': 'object',
+                    'properties': {'u': _tagged('#/$defs/Model'), 'n': {'$ref': '#/$defs/Node'}},
+                    '$defs': {'Model': _LEAF_DEF, 'Node': _node_def('#/$defs/Node')},
+                }
+            ),
+            {
+                '$defs': {
+                    'Node': _node_def('#/$defs/Node'),
+                    'Model': {
+                        'title': 'Model',
+                        'type': 'object',
+                        'properties': {'u': _stored_tagged('#/$defs/Model'), 'n': _node_def('#/$defs/Node')},
+                    },
+                },
+                '$ref': '#/$defs/Model',
+                'type': 'object',
+                'properties': {},
+            },
+            id='entry-named-as-the-recursive-root',
+        ),
+        pytest.param(
+            _tool_from_schema(
+                {
+                    'type': 'object',
+                    'properties': {'u': _tagged('#/$defs/X%20Y'), 'n': {'$ref': '#/$defs/X Y'}},
+                    '$defs': {'X%20Y': _LEAF_DEF, 'X Y': _node_def('#/$defs/X Y')},
+                }
+            ),
+            {
+                '$defs': {
+                    'X Y': _node_def('#/$defs/X Y'),
+                    'root': {
+                        'type': 'object',
+                        'properties': {'u': _stored_tagged('#/$defs/X%20Y'), 'n': _node_def('#/$defs/X Y')},
+                    },
+                },
+                '$ref': '#/$defs/root',
+                'type': 'object',
+                'properties': {},
+            },
+            id='percent-encoded-beside-a-kept-name',
+        ),
+        pytest.param(
+            Tool(_adopt_choice, name='adopt'),  # pyright: ignore[reportUnknownArgumentType]
+            {'type': 'object', 'properties': {'u': _stored_tagged('#/$defs/Cat')}},
+            id='structured-dict-parameter',
+        ),
+    ],
+)
+async def test_tool_sync_error_mode_passes_on_a_tool_stored_with_discriminator_mapping(
+    tool: Tool[object], stored: dict[str, object]
 ) -> None:
-    """A tool stored with `discriminator.mapping` entries into `$defs` it doesn't have still matches."""
-    agent = Agent(tools=[Tool(adopt, name='adopt')])
-
-    def with_dangling_mapping(node: dict[str, object]) -> dict[str, object]:
-        if 'discriminator' in node:
-            mapping = {'feline': '#/$defs/_Cat', 'canine': '#/$defs/_Dog'}
-            return node | {'discriminator': {'propertyName': 'kind', 'mapping': mapping}}
-        return node
-
-    async def connect(rest: FakeFishRest, settings: FishAudioAgentsRealtimeModelSettings | None = None) -> None:
-        transport = FakeLiveKitTransport()
-        async with agent.realtime(_make_model(rest, transport, settings=settings)).session() as session:
-            transport.push_agent_event({'type': 'session.ended', 'reason': 'user_hangup'})
-            _ = [e async for e in session]
-
-    created = FakeFishRest()
-    await connect(created, {'fishaudio_agents_tool_sync': 'sync'})
-    ((tool_id, stored),) = created.tools.items()
-    stale = json.loads(json.dumps(stored), object_hook=with_dangling_mapping)
-
-    await connect(FakeFishRest(live_tool_ids=[tool_id], tools={tool_id: stale}))
+    """A tool stored with its `discriminator.mapping`, dead entries included, matches the unchanged local tool."""
+    stored_tool = {
+        'tool_id': 't1',
+        'name': 'adopt',
+        'description': 'Adopt a pet.',
+        'tool_type': 'client',
+        'parameters': stored,
+        'expects_response': True,
+    }
+    rest = FakeFishRest(live_tool_ids=['t1'], tools={'t1': stored_tool})
+    transport = FakeLiveKitTransport()
+    async with Agent(tools=[tool]).realtime(_make_model(rest, transport)).session() as session:
+        transport.push_agent_event({'type': 'session.ended', 'reason': 'user_hangup'})
+        _ = [e async for e in session]
