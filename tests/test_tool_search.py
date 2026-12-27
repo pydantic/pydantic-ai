@@ -68,6 +68,7 @@ from pydantic_ai.messages import (
     _clean_message_history,  # pyright: ignore[reportPrivateUsage]
     _model_request_part_discriminator,  # pyright: ignore[reportPrivateUsage]
     _model_response_part_discriminator,  # pyright: ignore[reportPrivateUsage]
+    sanitize_messages,
 )
 from pydantic_ai.models import Model, ModelRequestParameters, infer_model
 from pydantic_ai.models.fallback import FallbackModel
@@ -4039,6 +4040,13 @@ def _failed_search_history() -> list[ModelMessage]:
         ),
         ModelRequest.user_text_prompt('try again'),
     ]
+
+
+def test_client_submitted_failed_native_search_is_dropped() -> None:
+    """A failed search revealed no tool, so sanitizing client history drops its call and return together."""
+    [_, response, _] = sanitize_messages(_failed_search_history(), strip_provider_part_state=True)
+
+    assert response.parts == [TextPart(content='The search failed.')]
 
 
 async def test_failed_native_search_translates_to_failed_local_search() -> None:
