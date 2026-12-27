@@ -827,10 +827,6 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         if is_azure_client:
             # Whether Azure rejects an unfinished reasoning item is unverified.
             profile = merge_profile(profile, OpenAIModelProfile(openai_responses_rejects_cut_off_reasoning=False))
-            # Whether Azure rejects continuing from a cut-off response is unverified.
-            profile = merge_profile(
-                profile, OpenAIModelProfile(openai_responses_rejects_cut_off_previous_response=False)
-            )
             # Background retention is unverified on Azure.
             profile = merge_profile(profile, OpenAIModelProfile(openai_responses_background_items_expire=False))
         if is_azure_client or not isinstance(self._provider, OpenAIProvider | BedrockMantleProvider):
@@ -1679,6 +1675,8 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         model_settings: OpenAIResponsesModelSettings,
         model_request_parameters: ModelRequestParameters,
         profile: OpenAIModelProfile,
+        *,
+        refused_response_id: str | None = None,
     ) -> _ResponsesRequestParams:
         """Build typed request parameters shared by Responses API calls."""
         sends_effort_changes, effort_request_parameters = self._effort_delta_request(
@@ -1722,7 +1720,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             tool_choice = None
 
         previous_response_id, conversation_id, new_messages, lost_call_ids = await self._resolve_server_side_state(
-            model_settings, messages, chained_instructions=chained_instructions
+            model_settings, messages, chained_instructions=chained_instructions, refused_response_id=refused_response_id
         )
         server_computer_calls = self._server_stored_computer_calls(
             messages,
@@ -2103,7 +2101,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         create_params, model_settings = await self._prepare_responses_create(
             messages, model_settings, model_request_parameters
         )
-        extra_headers, timeout = self._build_request_options(model_settings)
+        _, timeout = self._build_request_options(model_settings)
 
         if (websocket_stream := self._websocket_stream) is not None:
             return await self._create_on_websocket(
@@ -2119,6 +2117,27 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
 
         if model_settings.get('openai_transport') == 'websocket' and (span := current_model_request_span()) is not None:
             span.set_attribute(_RESPONSES_TRANSPORT_ATTRIBUTE, 'http')
+        try:
+            return await self._create_over_http(create_params, stream, model_settings)
+        except ModelHTTPError as error:
+            cut_off_response_id = self._auto_chained_cut_off_response_id(messages, given_settings, create_params)
+            if error.status_code not in (400, 404) or cut_off_response_id is None:
+                raise
+            refusal = error
+        # One more request, without the response the API refused to continue from.
+        try:
+            create_params, model_settings = await self._prepare_responses_create(
+                messages, given_settings, model_request_parameters, refused_response_id=cut_off_response_id
+            )
+            return await self._create_over_http(create_params, stream, model_settings)
+        except Exception:
+            # The caller gets the refusal of the request they made, not the failure of this attempt to recover.
+            raise refusal
+
+    async def _create_over_http(
+        self, create_params: _ResponsesCreateParams, stream: bool, model_settings: OpenAIResponsesModelSettings
+    ) -> responses.Response | AsyncStream[responses.ResponseStreamEvent] | ModelResponse:
+        extra_headers, timeout = self._build_request_options(model_settings)
         with map_api_errors(self.model_name, self._provider.model_id_namespace), map_decode_errors(self.model_name):
             try:
                 return await with_max_retries(self.client, model_settings).responses.create(
@@ -2136,6 +2155,38 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
                 if model_response := check_azure_content_filter(e, self.client, self.system, self.model_name):
                     return model_response
                 raise
+
+    def _auto_chained_cut_off_response_id(
+        self,
+        messages: Sequence[ModelMessage],
+        given_settings: OpenAIResponsesModelSettings,
+        create_params: _ResponsesCreateParams,
+    ) -> str | None:
+        """The response an `'auto'` request continued from, if the run was cut off from it.
+
+        OpenAI may never have stored such a response, or have finished it with tool calls the history lacks, and
+        either way it rejects the request that continues from it
+        (https://github.com/pydantic/pydantic-ai/issues/15816). Whether it did can only be told from its answer,
+        so the request goes out as usual, and a rejected one is sent once more without continuing from that
+        response. If that fails too, the first rejection is raised. The guard is the request's shape, not the error's wording, as for Anthropic's rejected
+        container (`models/anthropic/_containers.py`). A response ID the caller set stays on the wire.
+
+        A WebSocket or background response isn't covered: neither is verified.
+        """
+        previous_response_id = create_params.get('previous_response_id')
+        if given_settings.get('openai_previous_response_id') != 'auto' or not isinstance(previous_response_id, str):
+            return None
+        for message in reversed(messages):
+            if isinstance(message, ModelResponse) and message.provider_response_id == previous_response_id:
+                details = message.provider_details or {}
+                cut_off = (
+                    message.state == 'interrupted'
+                    and message.finish_reason is None
+                    and not details.get('background')
+                    and details.get('transport') != 'websocket'
+                )
+                return previous_response_id if cut_off else None
+        return None  # pragma: no cover
 
     async def _create_on_websocket(
         self,
@@ -2271,8 +2322,14 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         messages: list[ModelRequest | ModelResponse],
         model_settings: OpenAIResponsesModelSettings,
         model_request_parameters: ModelRequestParameters,
+        *,
+        refused_response_id: str | None = None,
     ) -> tuple[_ResponsesCreateParams, OpenAIResponsesModelSettings]:
-        """Build the body arguments of a create call, and the settings that carry its request options."""
+        """Build the body arguments of a create call, and the settings that carry its request options.
+
+        `refused_response_id` is a response the API just refused to continue from, which this request then doesn't
+        name.
+        """
         profile = self.profile
 
         include = self._build_include(model_settings)
@@ -2282,6 +2339,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             model_settings,
             model_request_parameters,
             profile,
+            refused_response_id=refused_response_id,
         )
         # These helpers mutate the settings they receive.
         model_settings = self._prepare_responses_settings(messages, OpenAIResponsesModelSettings(**model_settings))
@@ -2294,6 +2352,8 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         prompt_cache_options: ResponsesPromptCacheOptions | Omit = OMIT
         cache_options = model_settings.get('openai_prompt_cache_options')
         comparison_response_id = self._prompt_cache_comparison_response_id(messages, model_settings)
+        if refused_response_id is not None and comparison_response_id == refused_response_id:
+            comparison_response_id = None
         if cache_options is not None or comparison_response_id is not None:
             prompt_cache_options = (
                 # The SDK's `ttl` type only lists `'30m'`, but the Responses API also accepts `'12h'`.
@@ -2727,6 +2787,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         allow_no_new_messages: bool = False,
         websocket_mode: bool = False,
         chained_instructions: Sequence[str] = (),
+        refused_response_id: str | None = None,
     ) -> tuple[str | None, list[ModelMessage]]:
         # Resolve the effective `previous_response_id` and trim already-stored messages.
         #
@@ -2747,6 +2808,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             allow_no_new_messages=allow_no_new_messages,
             websocket_mode=websocket_mode,
             chained_instructions=chained_instructions,
+            refused_response_id=refused_response_id,
         )
         if auto_id is not None:
             return auto_id, trimmed
@@ -2839,6 +2901,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         allow_no_new_messages: bool = False,
         websocket_mode: bool = False,
         chained_instructions: Sequence[str] = (),
+        refused_response_id: str | None = None,
     ) -> tuple[str | None, list[ModelMessage], bool]:
         # Find the most recent `provider_response_id` from messages produced by this
         # provider, and return it along with the messages that came after it (which
@@ -2856,10 +2919,8 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             if (
                 isinstance(m, ModelResponse)
                 and self.accepts_server_state(m)
-                and not (
-                    self.profile.get('openai_responses_rejects_cut_off_previous_response', False)
-                    and self._run_was_cut_off(m)
-                )
+                # The API refused to continue from it, so it's sent as input, after an earlier response if there is one.
+                and (refused_response_id is None or m.provider_response_id != refused_response_id)
             ):
                 at_boundary = self._chain_break(
                     m, messages[:index], store, websocket_mode=websocket_mode, chained_instructions=chained_instructions
@@ -2873,24 +2934,6 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         if previous_response_id and (allow_no_new_messages or trimmed_messages):
             return previous_response_id, list(reversed(trimmed_messages)), False
         return None, messages, False
-
-    @staticmethod
-    def _run_was_cut_off(response: ModelResponse) -> bool:
-        """Whether the run was cut off from `response`, which a request then sends as input instead of continuing from.
-
-        OpenAI may never have stored such a response, or have finished it with tool calls the history lacks. One whose
-        stream just ended early is still continued from: the run acts on it, and the server may well hold it. That
-        makes this narrower than `_stream_cut_off`, which a conversation is checked with. So is leaving a WebSocket or
-        background response continued from: a WebSocket cut-off drains rather than disconnects, so OpenAI likely stores
-        the response, and neither is verified.
-        """
-        details = response.provider_details or {}
-        return (
-            response.state == 'interrupted'
-            and response.finish_reason is None
-            and not details.get('background')
-            and details.get('transport') != 'websocket'
-        )
 
     def _chain_break(
         self,
@@ -2992,6 +3035,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         messages: list[ModelMessage],
         *,
         chained_instructions: Sequence[str],
+        refused_response_id: str | None = None,
     ) -> tuple[str | None, str | None, list[ModelMessage], list[str]]:
         previous_response_id_setting = model_settings.get('openai_previous_response_id')
         conversation_id_setting = model_settings.get('openai_conversation_id')
@@ -3013,6 +3057,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             store=self._resolve_store(model_settings),
             websocket_mode=model_settings.get('openai_transport') == 'websocket',
             chained_instructions=chained_instructions,
+            refused_response_id=refused_response_id,
         )
         return previous_response_id, None, messages, []
 

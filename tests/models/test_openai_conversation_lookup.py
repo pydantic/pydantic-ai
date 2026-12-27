@@ -1,5 +1,5 @@
 """Continuing server-side state past a response that was cut off: an `openai_conversation_id` conversation that may
-be missing it, and an `openai_previous_response_id='auto'` chain, which doesn't continue from it.
+be missing it, and an `openai_previous_response_id='auto'` chain, which is sent again without it when the API refuses it.
 
 OpenAI adds a response to its conversation only once the response completes. A response whose stream dropped, was
 cancelled, or ended before its terminal event is looked up among the conversation's newest items before the history
@@ -10,6 +10,7 @@ from __future__ import annotations as _annotations
 
 import json
 from collections.abc import AsyncGenerator, AsyncIterable
+from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from typing import Any
 
@@ -20,6 +21,7 @@ from pydantic_ai import (
     Agent,
     AgentStreamEvent,
     ModelAPIError,
+    ModelHTTPError,
     ModelResponse,
     PartStartEvent,
     RunContext,
@@ -37,8 +39,7 @@ with try_import() as imports_successful:
     from openai import AsyncOpenAI
 
     from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings
-    from pydantic_ai.profiles.openai import OpenAIModelProfile, openai_model_profile
-    from pydantic_ai.providers.azure import AzureProvider
+    from pydantic_ai.profiles.openai import OpenAIModelProfile
     from pydantic_ai.providers.openai import OpenAIProvider
 
 pytestmark = [
@@ -823,52 +824,75 @@ _RESENT_AFTER_CUT_OFF: dict[str, list[dict[str, Any]]] = {
 }
 
 
-@pytest.mark.parametrize(
-    'provider_sets_it',
-    [True, False],
-    ids=['openai', 'openai-compatible'],
-)
-def test_openai_responses_rejects_cut_off_previous_response_is_set_by_openai_only(provider_sets_it: bool):
-    """`OpenAIProvider` sets the flag; the profile OpenAI-compatible providers share and an Azure client don't."""
-    provider = (
-        OpenAIProvider(api_key='test')
-        if provider_sets_it
-        else AzureProvider(
-            azure_endpoint='https://example.openai.azure.com', api_version='2025-04-01-preview', api_key='test'
-        )
-    )
-    model = OpenAIResponsesModel('gpt-5', provider=provider)
+_REFUSALS: dict[str, tuple[int, dict[str, Any]]] = {
+    'not-stored': (
+        400,
+        {
+            'message': "Previous response with id 'resp_cut' not found.",
+            'type': 'invalid_request_error',
+            'param': 'previous_response_id',
+            'code': 'previous_response_not_found',
+        },
+    ),
+    'more-calls': (
+        400,
+        {
+            'message': 'No tool output found for function call call_extra.',
+            'type': 'invalid_request_error',
+            'param': 'input',
+        },
+    ),
+    'not-found': (404, {'message': 'Not found.', 'type': 'invalid_request_error'}),
+}
 
-    assert model.profile.get('openai_responses_rejects_cut_off_previous_response', False) is provider_sets_it
-    assert 'openai_responses_rejects_cut_off_previous_response' not in openai_model_profile('gpt-5')
+
+def _refusal(kind: str) -> httpx2.Response:
+    status_code, error = _REFUSALS[kind]
+    return httpx2.Response(status_code, json={'error': error})
 
 
-@pytest.mark.vcr(ignore_hosts=['api.openai.com'])
-@pytest.mark.parametrize('cut_off', ['reasoning-summary', 'text', 'first-function-call'])
-@pytest.mark.parametrize('after_completed_turn', [False, True], ids=['first-response', 'after-completed-turn'])
-async def test_openai_previous_response_id_auto_skips_cut_off_response(
-    allow_model_requests: None, after_completed_turn: bool, cut_off: str
-):
-    """OpenAI may never store a cut-off response, or finish it with more tool calls than the history holds, so the
-    next request doesn't continue from it: it continues from the last completed response, or from none, and sends the
-    cut-off turn as input.
-
-    A mock transport stands in for a cassette: recording reads the whole stream, and no real provider drops a stream
-    on demand.
-    """
-    response = {**_failed_response_json(None), 'id': 'resp_cut', 'status': 'in_progress'}
+def _cut_off_turn(cut_off: str, response_id: str = 'resp_cut') -> httpx2.Response:
+    response = {**_failed_response_json(None), 'id': response_id, 'status': 'in_progress'}
     events: list[dict[str, Any]] = [{'type': 'response.created', 'response': response}, *_CUT_OFF_ITEMS[cut_off]]
-    turns = [
-        httpx2.Response(
-            200,
-            stream=_DroppedStream(_sse(*({**event, 'sequence_number': i} for i, event in enumerate(events)))),
-            headers={'content-type': 'text/event-stream'},
-        ),
-        httpx2.Response(200, json=_FINAL_MESSAGE_JSON),
+    return httpx2.Response(
+        200,
+        stream=_DroppedStream(_sse(*({**event, 'sequence_number': i} for i, event in enumerate(events)))),
+        headers={'content-type': 'text/event-stream'},
+    )
+
+
+def _final_message_stream() -> httpx2.Response:
+    message_item = _FINAL_MESSAGE_JSON['output'][0]
+    events: list[dict[str, Any]] = [
+        {'type': 'response.created', 'response': {**_FINAL_MESSAGE_JSON, 'status': 'in_progress', 'output': []}},
+        {'type': 'response.output_item.added', 'output_index': 0, 'item': {**message_item, 'content': []}},
+        {
+            'type': 'response.output_text.delta',
+            'output_index': 0,
+            'item_id': message_item['id'],
+            'content_index': 0,
+            'delta': 'done',
+            'logprobs': [],
+        },
+        {'type': 'response.output_item.done', 'output_index': 0, 'item': message_item},
+        {'type': 'response.completed', 'response': _FINAL_MESSAGE_JSON},
     ]
-    if after_completed_turn:
-        turns.insert(0, httpx2.Response(200, json=_FINAL_MESSAGE_JSON))
-    transport = _ConversationTransport(turns=turns, conversation_items=[])
+    return httpx2.Response(
+        200,
+        content=_sse(*({**event, 'sequence_number': i} for i, event in enumerate(events))),
+        headers={'content-type': 'text/event-stream'},
+    )
+
+
+async def _continue_after_cut_off(
+    transport: _ConversationTransport,
+    *,
+    cut_off_settings: OpenAIResponsesModelSettings | None = None,
+    continuation_settings: OpenAIResponsesModelSettings | None = None,
+    after_completed_turn: bool = False,
+    stream: bool = False,
+) -> str:
+    """Run a turn whose stream is cut off, then another on its history, and return the second one's output."""
     async with transport.openai_client() as openai_client:
         model = OpenAIResponsesModel('gpt-5', provider=OpenAIProvider(openai_client=openai_client))
         agent = Agent(model, model_settings=OpenAIResponsesModelSettings(openai_previous_response_id='auto'))
@@ -880,24 +904,133 @@ async def test_openai_previous_response_id_auto_skips_cut_off_response(
         completed = (await agent.run('First turn')).all_messages() if after_completed_turn else []
 
         with capture_run_messages() as history, pytest.raises(ModelAPIError):
-            async with agent.run_stream('Look up a value', message_history=completed) as result:
+            async with agent.run_stream(
+                'Look up a value', message_history=completed, model_settings=cut_off_settings
+            ) as result:
                 await result.get_output()  # pragma: no cover
 
-        await agent.run('Continue', message_history=history)
+        if stream:
+            async with agent.run_stream('Continue', message_history=history) as result:
+                return await result.get_output()
+        continued = await agent.run('Continue', message_history=history, model_settings=continuation_settings)
+        assert continued.usage.requests == 1
+        return continued.output
 
-    continuation = transport.bodies[-1]
+
+@pytest.mark.vcr(ignore_hosts=['api.openai.com'])
+@pytest.mark.parametrize('refusal', ['not-stored', 'more-calls', 'not-found'])
+@pytest.mark.parametrize('cut_off', ['reasoning-summary', 'text', 'first-function-call'])
+@pytest.mark.parametrize('after_completed_turn', [False, True], ids=['first-response', 'after-completed-turn'])
+async def test_openai_previous_response_id_auto_resends_when_the_cut_off_response_is_refused(
+    allow_model_requests: None, after_completed_turn: bool, cut_off: str, refusal: str
+):
+    """OpenAI may never store a cut-off response, or finish it with more tool calls than the history holds, and then
+    refuses to continue from it. The request is sent once more: it continues from the last completed response, or
+    from none, and sends the cut-off turn as input.
+
+    A mock transport stands in for a cassette: recording reads the whole stream, and no real provider drops a stream
+    on demand.
+    """
+    turns = [_cut_off_turn(cut_off), _refusal(refusal), httpx2.Response(200, json=_FINAL_MESSAGE_JSON)]
     if after_completed_turn:
-        # The completed response is still continued from, both by the cut-off request and by the one after it.
-        assert transport.bodies[1]['previous_response_id'] == 'resp_final'
-        assert transport.bodies[1]['input'] == [{'role': 'user', 'content': 'Look up a value'}]
-        assert continuation['previous_response_id'] == 'resp_final'
+        turns.insert(0, httpx2.Response(200, json=_FINAL_MESSAGE_JSON))
+    transport = _ConversationTransport(turns=turns, conversation_items=[])
+
+    await _continue_after_cut_off(transport, after_completed_turn=after_completed_turn)
+
+    refused, resent = transport.bodies[-2:]
+    assert refused['previous_response_id'] == 'resp_cut'
+    if after_completed_turn:
+        assert resent['previous_response_id'] == 'resp_final'
     else:
-        assert 'previous_response_id' not in continuation
-    assert continuation['input'] == [
+        assert 'previous_response_id' not in resent
+    assert resent['input'] == [
         {'role': 'user', 'content': 'Look up a value'},
         *_RESENT_AFTER_CUT_OFF[cut_off],
         {'role': 'user', 'content': 'Continue'},
     ]
+
+
+@pytest.mark.vcr(ignore_hosts=['api.openai.com'])
+async def test_openai_previous_response_id_auto_resends_a_refused_streamed_request(allow_model_requests: None):
+    """A refused streamed request is sent once more too, and only the second one's events reach the run."""
+    transport = _ConversationTransport(
+        turns=[_cut_off_turn('text'), _refusal('not-stored'), _final_message_stream()], conversation_items=[]
+    )
+
+    assert await _continue_after_cut_off(transport, stream=True) == 'done'
+
+    assert [body.get('previous_response_id') for body in transport.bodies] == [None, 'resp_cut', None]
+
+
+@pytest.mark.vcr(ignore_hosts=['api.openai.com'])
+@pytest.mark.parametrize('cut_off', ['reasoning-summary', 'text', 'first-function-call'])
+async def test_openai_previous_response_id_auto_continues_from_a_cut_off_response_openai_holds(
+    allow_model_requests: None, cut_off: str
+):
+    """A cut-off response OpenAI accepts is continued from, in one request."""
+    transport = _ConversationTransport(
+        turns=[_cut_off_turn(cut_off), httpx2.Response(200, json=_FINAL_MESSAGE_JSON)], conversation_items=[]
+    )
+
+    await _continue_after_cut_off(transport)
+
+    assert [body.get('previous_response_id') for body in transport.bodies] == [None, 'resp_cut']
+
+
+@pytest.mark.vcr(ignore_hosts=['api.openai.com'])
+@pytest.mark.parametrize(
+    'second_failure',
+    [
+        _refusal('more-calls'),
+        httpx2.Response(500, json={'error': {'message': 'Server error.'}}, headers={'x-should-retry': 'false'}),
+    ],
+    ids=['refused', 'server-error'],
+)
+async def test_openai_previous_response_id_auto_raises_the_first_refusal_when_the_resend_fails(
+    allow_model_requests: None, second_failure: httpx2.Response
+):
+    """The request is sent once more, not until it succeeds, and the caller gets the first refusal."""
+    transport = _ConversationTransport(
+        turns=[_cut_off_turn('text'), _refusal('not-stored'), second_failure], conversation_items=[]
+    )
+
+    with pytest.raises(ModelHTTPError) as exc_info:
+        await _continue_after_cut_off(transport)
+
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.body == _REFUSALS['not-stored'][1]
+    assert len(transport.bodies) == 3
+
+
+@pytest.mark.vcr(ignore_hosts=['api.openai.com'])
+@pytest.mark.parametrize('response_id', ['resp_cut', 'resp_seed'], ids=['the-cut-off-response', 'another-response'])
+async def test_openai_previous_response_id_set_by_the_caller_is_not_resent(
+    allow_model_requests: None, response_id: str
+):
+    """A response ID the caller set stays on the wire: a refusal is raised."""
+    transport = _ConversationTransport(turns=[_cut_off_turn('text'), _refusal('not-stored')], conversation_items=[])
+
+    with pytest.raises(ModelHTTPError):
+        await _continue_after_cut_off(
+            transport, continuation_settings=OpenAIResponsesModelSettings(openai_previous_response_id=response_id)
+        )
+
+    assert len(transport.bodies) == 2
+
+
+@pytest.mark.vcr(ignore_hosts=['api.openai.com'])
+async def test_openai_previous_response_id_auto_does_not_resend_other_failures(allow_model_requests: None):
+    """Only a 400 or 404 is a refusal."""
+    transport = _ConversationTransport(
+        turns=[_cut_off_turn('text'), httpx2.Response(422, json={'error': {'message': 'Invalid.'}})],
+        conversation_items=[],
+    )
+
+    with pytest.raises(ModelHTTPError):
+        await _continue_after_cut_off(transport)
+
+    assert len(transport.bodies) == 2
 
 
 def _function_call_json(call_id: str) -> dict[str, Any]:
@@ -1011,46 +1144,6 @@ async def test_openai_previous_response_id_auto_continues_from_a_response_whose_
 
 
 @pytest.mark.vcr(ignore_hosts=['api.openai.com'])
-async def test_openai_previous_response_id_auto_continues_from_cut_off_response_with_the_flag_off(
-    allow_model_requests: None,
-):
-    """With `openai_responses_rejects_cut_off_previous_response` off, a cut-off response is continued from.
-
-    A mock transport stands in for a cassette: no real provider drops a stream on demand.
-    """
-    transport = _ConversationTransport(
-        turns=[
-            httpx2.Response(
-                200,
-                stream=_DroppedStream(_lookup_call_events('resp_001', 'call_1', completed=False)),
-                headers={'content-type': 'text/event-stream'},
-            ),
-            httpx2.Response(200, json=_FINAL_MESSAGE_JSON),
-        ],
-        conversation_items=[],
-    )
-    async with transport.openai_client() as openai_client:
-        model = OpenAIResponsesModel(
-            'gpt-5',
-            provider=OpenAIProvider(openai_client=openai_client),
-            profile=OpenAIModelProfile(openai_responses_rejects_cut_off_previous_response=False),
-        )
-        agent = Agent(model, model_settings=OpenAIResponsesModelSettings(openai_previous_response_id='auto'))
-
-        @agent.tool_plain
-        def lookup() -> str:
-            return 'known value'  # pragma: no cover
-
-        with capture_run_messages() as history, pytest.raises(ModelAPIError):
-            async with agent.run_stream('Look up a value') as result:
-                await result.get_output()  # pragma: no cover
-
-        await agent.run('Continue', message_history=history)
-
-    assert transport.bodies[1]['previous_response_id'] == 'resp_001'
-
-
-@pytest.mark.vcr(ignore_hosts=['api.openai.com'])
 async def test_openai_conversation_id_answers_no_lost_calls_where_unpaired_calls_are_accepted(
     allow_model_requests: None,
 ):
@@ -1100,13 +1193,14 @@ async def test_openai_conversation_id_answers_no_lost_calls_where_unpaired_calls
 
 
 @pytest.mark.vcr(ignore_hosts=['api.openai.com'])
+@pytest.mark.parametrize('refused', [False, True], ids=['accepted', 'refused'])
 @pytest.mark.parametrize(
     'created_with', [{'background': True}, {'transport': 'websocket', 'store': True}], ids=['background', 'websocket']
 )
 async def test_openai_previous_response_id_auto_continues_from_cut_off_websocket_and_background_responses(
-    allow_model_requests: None, created_with: dict[str, Any]
+    allow_model_requests: None, created_with: dict[str, Any], refused: bool
 ):
-    """A cut-off response created over a WebSocket or in the background is continued from.
+    """A cut-off response created over a WebSocket or in the background is continued from, and a refusal is raised.
 
     The history of a dropped HTTP stream is marked as created that way.
     """
@@ -1117,7 +1211,7 @@ async def test_openai_previous_response_id_auto_continues_from_cut_off_websocket
                 stream=_DroppedStream(_lookup_call_events('resp_001', 'call_1', completed=False)),
                 headers={'content-type': 'text/event-stream'},
             ),
-            httpx2.Response(200, json=_FINAL_MESSAGE_JSON),
+            _refusal('not-stored') if refused else httpx2.Response(200, json=_FINAL_MESSAGE_JSON),
         ],
         conversation_items=[],
     )
@@ -1136,6 +1230,7 @@ async def test_openai_previous_response_id_auto_continues_from_cut_off_websocket
         cut_off = message(history, ModelResponse, index=-1)
         assert cut_off.state == 'interrupted'
         marked = replace(cut_off, provider_details={**(cut_off.provider_details or {}), **created_with})
-        await agent.run('Continue', message_history=[*history[:-1], marked])
+        with pytest.raises(ModelHTTPError) if refused else nullcontext():
+            await agent.run('Continue', message_history=[*history[:-1], marked])
 
-    assert transport.bodies[1]['previous_response_id'] == 'resp_001'
+    assert [body.get('previous_response_id') for body in transport.bodies] == [None, 'resp_001']

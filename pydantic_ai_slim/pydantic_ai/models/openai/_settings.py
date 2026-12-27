@@ -346,9 +346,8 @@ class OpenAIResponsesModelSettings(OpenAIChatModelSettings, total=False):
 
     - `'auto'`: chain to the most recent usable `provider_response_id` in the message history.
       If the history contains no such response, no `previous_response_id` is sent.
-      A response whose stream was cancelled or raised an error before OpenAI reported that it finished isn't
-      usable: what came after the last usable one is sent as input. WebSocket and background responses stay usable.
-      This applies where the profile sets `openai_responses_rejects_cut_off_previous_response`, as OpenAI's does.
+      A request that the API refuses to continue from a response whose stream was cut off is sent once more
+      without continuing from that response.
     - A concrete response ID string: use it as the seed while the message history holds no
       usable response to chain to (e.g. to continue from a prior turn). Once it does, as on
       subsequent in-run requests (retries, tool-call continuations), the most recent

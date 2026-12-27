@@ -752,21 +752,6 @@ class OpenAIModelProfile(ModelProfile, total=False):
     OpenAI should; for another server that accepts the item, pass
     `profile=OpenAIModelProfile(openai_responses_rejects_cut_off_reasoning=False)`."""
 
-    openai_responses_rejects_cut_off_previous_response: bool
-    """Whether the Responses API may reject a `previous_response_id` naming a response whose stream was cut off.
-    Default: `False`.
-
-    When enabled, `openai_previous_response_id='auto'` doesn't continue from a response whose stream was cancelled or
-    raised an error before the API reported that it finished: it continues from an earlier one, if it can, and sends
-    what came after as input. That includes a response the API did finish and store, whose copy may hold more than the
-    message history does. WebSocket and background responses are continued from either way. In testing, OpenAI rejected
-    the next request after some cut-off streams: it hadn't stored a response cut off while the model was reasoning, or
-    it had finished one with more function calls than the history held. `OpenAIProvider` enables it, and
-    `OpenAIResponsesModel` turns it off for an Azure OpenAI client. `openai_model_profile` leaves it off, because the
-    behavior is unverified on the OpenAI-compatible endpoints that share that profile. `OpenAIProvider(base_url=...)`
-    keeps the flag, as a proxy to OpenAI should; for another server that stores cut-off responses, pass
-    `profile=OpenAIModelProfile(openai_responses_rejects_cut_off_previous_response=False)`."""
-
     openai_responses_background_items_expire: bool
     """Whether the API deletes a background response's stored items soon after it completes.
     Default: `False`.
