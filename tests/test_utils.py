@@ -1564,9 +1564,10 @@ def test_strip_markdown_fences_leaves_unfenced_json_with_backticks():
     assert strip_markdown_fences(text, allow_partial=True) == text
 
 
-def test_strip_markdown_fences_partial_json_with_backticks():
+@pytest.mark.parametrize('opening', ['```json\n', '```json\n  ', '```JSON-LD\n'])
+def test_strip_markdown_fences_partial_json_with_backticks(opening: str):
     partial = '{"a": "x",\n"items": [{"m": "```"},\n{"m": "b'
-    assert strip_markdown_fences('```json\n' + partial, allow_partial=True) == partial
+    assert strip_markdown_fences(opening + partial, allow_partial=True) == partial
 
 
 class _StepCountingPattern:
@@ -1611,7 +1612,9 @@ def test_strip_markdown_fences_is_linear_in_unclosed_fences(
     steps: list[int] = []
     for n in (32, 64, 128):
         text = 'x' + fragment * n
-        assert strip_markdown_fences(text, allow_partial=allow_partial) == text
+        # A repeated looser opening doesn't count as a second one, so it reads as a single stream in progress.
+        expected = text[text.index('{') :] if allow_partial and fragment == '```c++\n  {' else text
+        assert strip_markdown_fences(text, allow_partial=allow_partial) == expected
         steps.append(sum(calls))
         calls.clear()
 

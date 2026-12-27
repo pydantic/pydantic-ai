@@ -1350,13 +1350,11 @@ def strip_markdown_fences(text: str, *, allow_partial: bool = False) -> str:
 
     # A search with the full pattern would scan to the end of the text from every opening that has no closing, which
     # takes quadratic time, so only match at one opening.
-    pattern = _MARKDOWN_PLAIN_FENCE_OPENING_PATTERN
-    opening = pattern.search(text)
+    opening = _MARKDOWN_PLAIN_FENCE_OPENING_PATTERN.search(text)
     # Unfenced JSON after leading whitespace can hold backticks at the end of a string, which only the looser opening
     # would take for a fence.
     if not opening and not text.lstrip().startswith('{'):
-        pattern = _MARKDOWN_FENCE_OPENING_PATTERN
-        opening = pattern.search(text)
+        opening = _MARKDOWN_FENCE_OPENING_PATTERN.search(text)
     if opening:
         match = _MARKDOWN_FENCES_PATTERN.match(text, opening.start())
         if match:
@@ -1364,8 +1362,9 @@ def strip_markdown_fences(text: str, *, allow_partial: bool = False) -> str:
         # While a still-open fenced response is streaming there is no closing fence yet, so with `allow_partial`
         # return the partial JSON so consumers can validate it incrementally. Only a single opening counts as a
         # stream in progress: with more than one, the partial JSON would also capture text after the object, so
-        # leave such text alone.
-        if allow_partial and not pattern.search(text, opening.end()):
+        # leave such text alone. Only a plain opening counts as another one, as the looser pattern also matches
+        # backticks at the end of a JSON string.
+        if allow_partial and not _MARKDOWN_PLAIN_FENCE_OPENING_PATTERN.search(text, opening.end()):
             return text[opening.end() - 1 :]
 
     return text
