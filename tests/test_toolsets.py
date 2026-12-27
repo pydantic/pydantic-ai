@@ -3430,3 +3430,34 @@ async def test_dynamic_toolset_delegates_get_tool_for_tool_def():
     tool = await resolved.get_tool_for_tool_def(tool_def, ctx)
     assert rebuilt == ['echo']
     assert await resolved.call_tool('echo', {'text': 'hi'}, ctx, tool) == 'hi'
+
+
+def test_function_toolset_add_tool_does_not_mutate_shared_tool():
+    def my_tool(x: int) -> int:
+        return x + 1
+
+    shared = Tool(my_tool)
+    ts1 = FunctionToolset(
+        [shared],
+        defer_loading=True,
+        strict=True,
+        max_retries=5,
+        requires_approval=True,
+        sequential=True,
+        include_return_schema=True,
+        metadata={'k': 'v'},
+    )
+    ts2 = FunctionToolset([shared])
+
+    assert shared.defer_loading is False
+    assert shared.strict is None
+    assert shared.max_retries is None
+    assert shared.requires_approval is False
+    assert shared.sequential is False
+    assert shared.include_return_schema is None
+    assert shared.metadata is None
+
+    assert ts1.tools['my_tool'].defer_loading is True
+    assert ts1.tools['my_tool'].strict is True
+    assert ts2.tools['my_tool'].defer_loading is False
+    assert ts2.tools['my_tool'].strict is None
