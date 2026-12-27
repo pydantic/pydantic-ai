@@ -6,7 +6,7 @@ import asyncio
 from collections.abc import Awaitable, Hashable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Generic, Protocol, TypeAlias
+from typing import Generic, Protocol, TypeAlias
 
 import anyio
 from acp.experimental.v2 import schema as v2_schema
@@ -14,10 +14,6 @@ from acp.experimental.v2 import schema as v2_schema
 from pydantic_ai.messages import ModelMessage
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai_harness.experimental.acp._session import ACPSessionConfig
-
-if TYPE_CHECKING:
-    # `_v2_content` imports this module at runtime.
-    from pydantic_ai_harness.experimental.acp._v2_content import V2PromptContentBlock
 
 # A single MCP server configuration in any of the transports ACP v2 carries.
 V2McpServer: TypeAlias = (
@@ -102,10 +98,8 @@ class V2SessionState(Generic[AgentDepsT]):
     lock: anyio.Lock = field(default_factory=lambda: anyio.Lock(fast_acquire=True))
     queued_turns: dict[asyncio.Task[None], int] = field(default_factory=dict[asyncio.Task[None], int])
     """Turns that have not ended, the running one included, with the size of each one's prompt in bytes."""
-    unechoed_prompts: dict[str, list[V2PromptContentBlock]] = field(
-        default_factory=dict[str, 'list[V2PromptContentBlock]']
-    )
-    """Accepted prompts not yet echoed to the client, by message ID."""
+    replay_lock: anyio.Lock = field(default_factory=lambda: anyio.Lock(fast_acquire=True))
+    """Held while a turn inserts its prompt and while a resume replays, so a replay holds each prompt whole or not at all."""
     idempotency_keys: dict[str, str] = field(default_factory=dict[str, str])
     always_allow: set[Hashable] = field(default_factory=set[Hashable])
     always_reject: set[Hashable] = field(default_factory=set[Hashable])

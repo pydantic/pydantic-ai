@@ -179,6 +179,23 @@ def _user_echo_and_idle(updates: list[v2_schema.SessionUpdate]) -> list[str]:
     ]
 
 
+class _StallingClient(V2WireClient):
+    """Stop draining at the first `stall_on` update: that send and every later one wait until `drain` is set."""
+
+    def __init__(self, stall_on: type[v2_schema.SessionUpdate]) -> None:
+        super().__init__()
+        self._stall_on = stall_on
+        self.stalled = asyncio.Event()
+        self.drain = asyncio.Event()
+
+    async def session_update(self, session_id: str, update: v2_schema.SessionUpdate, **kwargs: object) -> None:
+        await super().session_update(session_id, update, **kwargs)
+        if isinstance(update, self._stall_on):
+            self.stalled.set()
+        if self.stalled.is_set():
+            await self.drain.wait()
+
+
 class TestV2PromptEchoOrdering:
     async def test_cancel_during_the_echo_still_delivers_the_whole_prompt(self) -> None:
         adapter = _PausingACPv2Agent(v2_schema.UserMessageChunk)
@@ -187,12 +204,13 @@ class TestV2PromptEchoOrdering:
             sid = (await conn.new_session(cwd='/ws')).session_id
             await conn.prompt(session_id=sid, prompt=[_v2_text('one'), _v2_text('two')])
             await asyncio.wait_for(adapter.pausing.paused.wait(), timeout=READINESS_WAIT_TIMEOUT)
-            await conn.cancel_session(session_id=sid)
+            await adapter.cancel_session(sid)
+            adapter.pausing.release.set()
             await client.wait_for_idle()
 
             assert _user_echo_and_idle(client.updates) == ['one', 'two', 'idle']
 
-    async def test_prompt_waking_on_a_closed_adapter_is_echoed_before_its_idle(self) -> None:
+    async def test_prompt_waking_on_a_closed_adapter_is_not_echoed(self) -> None:
         started = asyncio.Event()
 
         async def slow_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
@@ -213,12 +231,10 @@ class TestV2PromptEchoOrdering:
             await adapter.aclose()
             await client.wait_for_idle(count=2)
 
-            # Each prompt is echoed before its own session's `idle`.
-            seen = _user_echo_and_idle(client.updates)
-            assert 'raced' in seen
-            assert seen[seen.index('raced') + 1 :].count('idle') >= 1
+            # The second prompt's turn never started, so it was never inserted into the conversation.
+            assert _user_echo_and_idle(client.updates) == ['hold', 'idle', 'idle']
 
-    async def test_close_session_echoes_queued_prompts_before_idle(self) -> None:
+    async def test_close_session_does_not_echo_queued_prompts(self) -> None:
         running = asyncio.Event()
 
         async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
@@ -236,9 +252,9 @@ class TestV2PromptEchoOrdering:
             await conn.close_session(session_id=sid)
             await client.wait_for_idle()
 
-            assert _user_echo_and_idle(client.updates) == ['one', 'two', 'idle']
+            assert _user_echo_and_idle(client.updates) == ['one', 'idle']
 
-    async def test_resume_before_the_echo_shows_the_prompt_once(self) -> None:
+    async def test_resume_while_reporting_running_shows_the_prompt_once(self) -> None:
         adapter = _PausingACPv2Agent(v2_schema.RunningSessionStateUpdate)
         async with wire_v2_agent(adapter) as (conn, client):
             await conn.initialize(protocol_version=2, info=_CLIENT_INFO)
@@ -250,6 +266,83 @@ class TestV2PromptEchoOrdering:
             await client.wait_for_idle()
 
             assert _user_echo_and_idle(client.updates) == ['one', 'idle']
+
+    async def test_resume_during_the_echo_replays_the_whole_prompt_after_it(self) -> None:
+        adapter = _PausingACPv2Agent(v2_schema.UserMessageChunk)
+        async with wire_v2_agent(adapter) as (conn, client):
+            await conn.initialize(protocol_version=2, info=_CLIENT_INFO)
+            sid = (await conn.new_session(cwd='/ws')).session_id
+            await conn.prompt(session_id=sid, prompt=[_v2_text('one'), _v2_text('two')])
+            await asyncio.wait_for(adapter.pausing.paused.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            sent_before = len(client.updates)
+            resuming = asyncio.create_task(
+                adapter.resume_session(session_id=sid, cwd='/ws', replay_from=v2_schema.ReplayFromStartVariant())
+            )
+            await anyio.wait_all_tasks_blocked()
+            adapter.pausing.release.set()
+            await asyncio.wait_for(resuming, timeout=READINESS_WAIT_TIMEOUT)
+            await client.wait_for_idle()
+
+            # The rest of the echo goes out first, then the replay holds each block once.
+            assert _user_echo_and_idle(client.updates[sent_before:]) == ['two', 'one', 'two', 'idle']
+
+    async def test_failed_echo_ends_the_turn_with_an_error(self) -> None:
+        class FailingClient(V2WireClient):
+            async def session_update(self, session_id: str, update: v2_schema.SessionUpdate, **kwargs: object) -> None:
+                if isinstance(update, v2_schema.UserMessageChunk):
+                    raise ConnectionError('gone')
+                await super().session_update(session_id, update, **kwargs)
+
+        adapter = PydanticAIACPv2Agent(Agent(TestModel()))
+        client = FailingClient()
+        sid = await _start_v2(adapter, client)
+        await adapter.prompt(session_id=sid, prompt=[_v2_text('one')])
+
+        assert (await client.wait_for_idle()).stop_reason == 'error'
+
+    @pytest.mark.parametrize('stall_on', [v2_schema.RunningSessionStateUpdate, v2_schema.UserMessageChunk])
+    @pytest.mark.parametrize('second', ['cancel_session', 'close_session', 'aclose'])
+    async def test_second_cancel_ends_a_turn_stalled_on_a_client_that_never_reads(
+        self,
+        stall_on: type[v2_schema.SessionUpdate],
+        second: Literal['cancel_session', 'close_session', 'aclose'],
+    ) -> None:
+        adapter = PydanticAIACPv2Agent(Agent(TestModel()))
+        client = _StallingClient(stall_on)
+        sid = await _start_v2(adapter, client)
+        with no_leaked_tasks():
+            await adapter.prompt(session_id=sid, prompt=[_v2_text('one'), _v2_text('two')])
+            [turn] = [task for task in asyncio.all_tasks() if task.get_name().startswith('acp-v2-turn-')]
+            await asyncio.wait_for(client.stalled.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            await adapter.cancel_session(sid)
+            await anyio.wait_all_tasks_blocked()
+            assert not turn.done()
+
+            if second == 'cancel_session':
+                await adapter.cancel_session(sid)
+            elif second == 'close_session':
+                await asyncio.wait_for(adapter.close_session(sid), timeout=READINESS_WAIT_TIMEOUT)
+            else:
+                await asyncio.wait_for(adapter.aclose(), timeout=READINESS_WAIT_TIMEOUT)
+            await asyncio.wait((turn,), timeout=READINESS_WAIT_TIMEOUT)
+            assert turn.cancelled()
+
+            # After two `cancel_session` calls during the echo, its task still waits to send `idle`.
+            await asyncio.wait_for(adapter.aclose(), timeout=READINESS_WAIT_TIMEOUT)
+
+    async def test_idle_follows_an_echo_cut_by_a_second_cancel(self) -> None:
+        adapter = PydanticAIACPv2Agent(Agent(TestModel()))
+        client = _StallingClient(v2_schema.UserMessageChunk)
+        sid = await _start_v2(adapter, client)
+        await adapter.prompt(session_id=sid, prompt=[_v2_text('one'), _v2_text('two')])
+        await asyncio.wait_for(client.stalled.wait(), timeout=READINESS_WAIT_TIMEOUT)
+        for _ in range(2):
+            await adapter.cancel_session(sid)
+            await anyio.wait_all_tasks_blocked()
+        client.drain.set()
+        await client.wait_for_idle()
+
+        assert _user_echo_and_idle(client.updates) == ['one', 'idle']
 
 
 class TestV2LifecycleAndStreaming:
@@ -414,9 +507,9 @@ class TestV2LifecycleAndStreaming:
         client.updates.clear()
         await adapter.resume_session(session_id=sid, cwd='/ws', replay_from=v2_schema.ReplayFromStartVariant())
 
-        # Replay keeps the blocks as the client sent them.
+        # Replay holds the chunks sent live, and the whole of the block that could not be split.
         replayed = [u.content for u in client.updates if isinstance(u, v2_schema.UserMessageChunk)]
-        assert replayed == [text, image]
+        assert replayed == [*chunks, image]
 
     async def test_queued_prompt_live_user_message_uses_each_receipt_id(self) -> None:
         release = asyncio.Event()
@@ -443,7 +536,7 @@ class TestV2LifecycleAndStreaming:
         assert [chunk.content for chunk in chunks] == [_v2_text('one'), _v2_text('two')]
 
     @pytest.mark.parametrize('end', ['cancel_session', 'close_session'])
-    async def test_prompt_cancelled_before_its_turn_is_still_echoed(
+    async def test_prompt_cancelled_before_its_turn_is_not_echoed(
         self, end: Literal['cancel_session', 'close_session']
     ) -> None:
         running = asyncio.Event()
@@ -459,10 +552,10 @@ class TestV2LifecycleAndStreaming:
         client = V2WireClient()
         sid = await _start_v2(adapter, client)
         first = await adapter.prompt(session_id=sid, prompt=[_v2_text('one')])
-        await running.wait()
-        queued = await adapter.prompt(session_id=sid, prompt=[_v2_text('two')])
+        await asyncio.wait_for(running.wait(), timeout=READINESS_WAIT_TIMEOUT)
+        await adapter.prompt(session_id=sid, prompt=[_v2_text('two')])
         # The last prompt's task has not taken its first step when it is cancelled.
-        unstarted = await adapter.prompt(session_id=sid, prompt=[_v2_text('three')])
+        await adapter.prompt(session_id=sid, prompt=[_v2_text('three')])
         if end == 'cancel_session':
             await adapter.cancel_session(sid)
         else:
@@ -472,11 +565,9 @@ class TestV2LifecycleAndStreaming:
         chunks = [u for u in client.updates if isinstance(u, v2_schema.UserMessageChunk)]
         assert [(chunk.message_id, chunk.content) for chunk in chunks] == [
             (first.message_id, _v2_text('one')),
-            (queued.message_id, _v2_text('two')),
-            (unstarted.message_id, _v2_text('three')),
         ]
 
-    async def test_prompt_cancelled_while_reporting_running_is_still_echoed(self) -> None:
+    async def test_prompt_cancelled_while_reporting_running_is_not_echoed(self) -> None:
         sending, cancelled = asyncio.Event(), asyncio.Event()
 
         class SlowRunningClient(V2WireClient):
@@ -489,13 +580,12 @@ class TestV2LifecycleAndStreaming:
         adapter = PydanticAIACPv2Agent(Agent(TestModel()))
         client = SlowRunningClient()
         sid = await _start_v2(adapter, client)
-        receipt = await adapter.prompt(session_id=sid, prompt=[_v2_text('one')])
-        await sending.wait()
+        await adapter.prompt(session_id=sid, prompt=[_v2_text('one')])
+        await asyncio.wait_for(sending.wait(), timeout=READINESS_WAIT_TIMEOUT)
         await adapter.cancel_session(sid)
-        await client.wait_for_idle()
 
-        chunks = [u for u in client.updates if isinstance(u, v2_schema.UserMessageChunk)]
-        assert [chunk.message_id for chunk in chunks] == [receipt.message_id]
+        assert (await client.wait_for_idle()).stop_reason == 'cancelled'
+        assert not any(isinstance(u, v2_schema.UserMessageChunk) for u in client.updates)
 
     async def test_resume_replay_emits_one_user_message_chunk_per_prompt(self) -> None:
         adapter = PydanticAIACPv2Agent(Agent(TestModel(custom_output_text='ok')), session_store=InMemorySessionStore())
@@ -509,7 +599,7 @@ class TestV2LifecycleAndStreaming:
 
         await adapter.resume_session(session_id=sid, cwd='/ws', replay_from=v2_schema.ReplayFromStartVariant())
 
-        # The live echo is recorded once, so replay holds exactly one chunk per prompt.
+        # Each echoed chunk is recorded as it is sent, so replay holds exactly one chunk per prompt.
         chunks = [u for u in client.updates if isinstance(u, v2_schema.UserMessageChunk)]
         assert [(chunk.message_id, chunk.content) for chunk in chunks] == [
             (first.message_id, _v2_text('one')),
