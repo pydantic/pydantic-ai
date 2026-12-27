@@ -21,11 +21,12 @@ from collections.abc import (
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Annotated, Any, Generic, Literal, NewType, Optional, Protocol, TypeVar, cast
 
 import pytest
 from inline_snapshot import snapshot
 from pydantic_core import PydanticSerializationError
+from typing_extensions import TypeAliasType
 
 from pydantic_ai import Agent, AgentStreamEvent, FinalResultEvent, ModelMessage, ModelSettings
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
@@ -1092,6 +1093,219 @@ class AnyAnnotatedCustomModelRequestOperation(CustomModelRequestOperation):
     async def rewrite_request(self, ctx: RunContext[Any], request: ModelRequestContext) -> Any:
         request.messages = [ModelRequest(parts=[UserPromptPart('custom replacement')])]
         return request
+
+
+OptionalModelRequestContextAlias = TypeAliasType('OptionalModelRequestContextAlias', ModelRequestContext | None)
+
+
+class OptionalContextReturningCustomModelRequestOperation(CustomModelRequestOperation):
+    """A custom operation on the request context annotated as returning `ModelRequestContext | None`."""
+
+    @durable_operation('rewrite_request')
+    async def rewrite_request(  # pyright: ignore[reportIncompatibleMethodOverride]
+        self, ctx: RunContext[Any], request: ModelRequestContext
+    ) -> ModelRequestContext | None:
+        request.messages = [ModelRequest(parts=[UserPromptPart('custom replacement')])]
+        return request
+
+
+class AnnotatedContextReturningCustomModelRequestOperation(CustomModelRequestOperation):
+    """A custom operation on the request context annotated as returning `Annotated[ModelRequestContext, ...]`."""
+
+    @durable_operation('rewrite_request')
+    async def rewrite_request(
+        self, ctx: RunContext[Any], request: ModelRequestContext
+    ) -> Annotated[ModelRequestContext, 'the request context']:
+        request.messages = [ModelRequest(parts=[UserPromptPart('custom replacement')])]
+        return request
+
+
+class ObjectReturningCustomModelRequestOperation(CustomModelRequestOperation):
+    """A custom operation on the request context annotated as returning `object`."""
+
+    @durable_operation('rewrite_request')
+    async def rewrite_request(  # pyright: ignore[reportIncompatibleMethodOverride]
+        self, ctx: RunContext[Any], request: ModelRequestContext
+    ) -> object:
+        request.messages = [ModelRequest(parts=[UserPromptPart('custom replacement')])]
+        return request
+
+
+StringValuedContextAlias = TypeAliasType('StringValuedContextAlias', 'ModelRequestContext | None')
+ForwardRefContextAlias = TypeAliasType('ForwardRefContextAlias', Optional['ModelRequestContext'])
+ContextTypeVar = TypeVar('ContextTypeVar')
+MaybeContextAlias = TypeAliasType('MaybeContextAlias', ContextTypeVar | None, type_params=(ContextTypeVar,))
+NamedContextAlias = TypeAliasType('NamedContextAlias', dict[str, ContextTypeVar], type_params=(ContextTypeVar,))
+
+
+class StringValuedAliasContextReturningCustomModelRequestOperation(CustomModelRequestOperation):
+    """A custom operation annotated as returning a string-valued alias of `ModelRequestContext | None`."""
+
+    @durable_operation('rewrite_request')
+    async def rewrite_request(  # pyright: ignore[reportIncompatibleMethodOverride]
+        self, ctx: RunContext[Any], request: ModelRequestContext
+    ) -> StringValuedContextAlias:
+        request.messages = [ModelRequest(parts=[UserPromptPart('custom replacement')])]
+        return request
+
+
+class ForwardRefAliasContextReturningCustomModelRequestOperation(CustomModelRequestOperation):
+    """A custom operation annotated as returning an alias of `Optional['ModelRequestContext']`."""
+
+    @durable_operation('rewrite_request')
+    async def rewrite_request(  # pyright: ignore[reportIncompatibleMethodOverride]
+        self, ctx: RunContext[Any], request: ModelRequestContext
+    ) -> ForwardRefContextAlias:
+        request.messages = [ModelRequest(parts=[UserPromptPart('custom replacement')])]
+        return request
+
+
+class GenericMaybeContextReturningCustomModelRequestOperation(CustomModelRequestOperation):
+    """A custom operation annotated as returning a subscripted generic alias `Maybe[ModelRequestContext]`."""
+
+    @durable_operation('rewrite_request')
+    async def rewrite_request(  # pyright: ignore[reportIncompatibleMethodOverride]
+        self, ctx: RunContext[Any], request: ModelRequestContext
+    ) -> MaybeContextAlias[ModelRequestContext]:
+        request.messages = [ModelRequest(parts=[UserPromptPart('custom replacement')])]
+        return request
+
+
+class GenericDictReturningCustomModelRequestOperation(CustomModelRequestOperation):
+    """A custom operation annotated as returning a generic alias of `dict[str, T]`, rejected at bind time."""
+
+    @durable_operation('rewrite_request')
+    async def rewrite_request(  # pyright: ignore[reportIncompatibleMethodOverride]
+        self, ctx: RunContext[Any], request: ModelRequestContext
+    ) -> NamedContextAlias[int]:
+        return {}  # pragma: no cover
+
+
+class TypeAliasContextReturningCustomModelRequestOperation(CustomModelRequestOperation):
+    """A custom operation on the request context annotated as returning a `TypeAliasType` of the context."""
+
+    @durable_operation('rewrite_request')
+    async def rewrite_request(  # pyright: ignore[reportIncompatibleMethodOverride]
+        self, ctx: RunContext[Any], request: ModelRequestContext
+    ) -> OptionalModelRequestContextAlias:
+        request.messages = [ModelRequest(parts=[UserPromptPart('custom replacement')])]
+        return request
+
+
+class MyRequestContext(ModelRequestContext):
+    """A subclass of `ModelRequestContext` used as a declared return annotation."""
+
+
+ContextNewType = NewType('ContextNewType', ModelRequestContext)
+
+
+class RequestContextLike(Protocol):
+    """A protocol the request context satisfies structurally."""
+
+    messages: list[ModelMessage]
+
+
+class SubclassContextReturningCustomModelRequestOperation(CustomModelRequestOperation):
+    """A custom operation annotated as returning a `ModelRequestContext` subclass."""
+
+    @durable_operation('rewrite_request')
+    async def rewrite_request(self, ctx: RunContext[Any], request: ModelRequestContext) -> MyRequestContext:
+        request.messages = [ModelRequest(parts=[UserPromptPart('custom replacement')])]
+        return request  # pyright: ignore[reportReturnType]
+
+
+class NewTypeContextReturningCustomModelRequestOperation(CustomModelRequestOperation):
+    """A custom operation annotated as returning a `NewType` of `ModelRequestContext`."""
+
+    @durable_operation('rewrite_request')
+    async def rewrite_request(self, ctx: RunContext[Any], request: ModelRequestContext) -> ContextNewType:
+        request.messages = [ModelRequest(parts=[UserPromptPart('custom replacement')])]
+        return request  # pyright: ignore[reportReturnType]
+
+
+class ProtocolContextReturningCustomModelRequestOperation(CustomModelRequestOperation):
+    """A custom operation annotated as returning a protocol the request context satisfies."""
+
+    @durable_operation('rewrite_request')
+    async def rewrite_request(  # pyright: ignore[reportIncompatibleMethodOverride]  # a protocol is wider than the base return
+        self, ctx: RunContext[Any], request: ModelRequestContext
+    ) -> RequestContextLike:
+        request.messages = [ModelRequest(parts=[UserPromptPart('custom replacement')])]
+        return request
+
+
+GenericContextVar = TypeVar('GenericContextVar', covariant=True)
+
+
+class GenericRequestContext(ModelRequestContext, Generic[ContextTypeVar]):
+    """A generic subclass of `ModelRequestContext` used as a declared return annotation."""
+
+
+class GenericRequestContextLike(Protocol[GenericContextVar]):
+    """A generic protocol the request context satisfies structurally."""
+
+    messages: list[ModelMessage]
+
+
+class GenericSubclassContextReturningCustomModelRequestOperation(CustomModelRequestOperation):
+    """A custom operation annotated as returning a subscripted generic `ModelRequestContext` subclass."""
+
+    @durable_operation('rewrite_request')
+    async def rewrite_request(self, ctx: RunContext[Any], request: ModelRequestContext) -> GenericRequestContext[int]:
+        request.messages = [ModelRequest(parts=[UserPromptPart('custom replacement')])]
+        return request  # pyright: ignore[reportReturnType]  # returns the base context it was given
+
+
+class GenericProtocolContextReturningCustomModelRequestOperation(CustomModelRequestOperation):
+    """A custom operation annotated as returning a subscripted generic protocol the context satisfies."""
+
+    @durable_operation('rewrite_request')
+    async def rewrite_request(  # pyright: ignore[reportIncompatibleMethodOverride]  # a protocol is wider than the base return
+        self, ctx: RunContext[Any], request: ModelRequestContext
+    ) -> GenericRequestContextLike[int]:
+        request.messages = [ModelRequest(parts=[UserPromptPart('custom replacement')])]
+        return request
+
+
+class LiteralReturningCustomModelRequestOperation(CustomModelRequestOperation):
+    """A custom operation on the request context annotated as returning a `Literal`, rejected at bind time."""
+
+    @durable_operation('rewrite_request')
+    async def rewrite_request(  # pyright: ignore[reportIncompatibleMethodOverride]
+        self, ctx: RunContext[Any], request: ModelRequestContext
+    ) -> Literal['replacement']:
+        return 'replacement'  # pragma: no cover
+
+
+class DictReturningCustomModelRequestOperation(CustomModelRequestOperation):
+    """A custom operation on the request context annotated as returning `dict`, rejected at bind time."""
+
+    @durable_operation('rewrite_request')
+    async def rewrite_request(  # pyright: ignore[reportIncompatibleMethodOverride]
+        self, ctx: RunContext[Any], request: ModelRequestContext
+    ) -> dict[str, Any]:
+        request.messages = [ModelRequest(parts=[UserPromptPart('custom replacement')])]  # pragma: no cover
+        return {}  # pragma: no cover
+
+
+class NoneReturningCustomModelRequestOperation(CustomModelRequestOperation):
+    """A custom operation on the request context annotated as returning `None`, rejected at bind time."""
+
+    @durable_operation('rewrite_request')
+    async def rewrite_request(  # pyright: ignore[reportIncompatibleMethodOverride]
+        self, ctx: RunContext[Any], request: ModelRequestContext
+    ) -> None:
+        request.messages = [ModelRequest(parts=[UserPromptPart('custom replacement')])]  # pragma: no cover
+
+
+class ModelResponseReturningCustomModelRequestOperation(CustomModelRequestOperation):
+    """A custom operation on the request context annotated as returning `ModelResponse`, rejected at bind time."""
+
+    @durable_operation('rewrite_request')
+    async def rewrite_request(  # pyright: ignore[reportIncompatibleMethodOverride]
+        self, ctx: RunContext[Any], request: ModelRequestContext
+    ) -> ModelResponse:
+        return ModelResponse(parts=[TextPart('not a request context')])  # pragma: no cover
 
 
 class ModelReplacingBeforeModelRequest(AbstractCapability[Any]):
@@ -3020,7 +3234,23 @@ async def test_decorated_model_request_hook_sees_the_model_before_capabilities_w
 
 @pytest.mark.parametrize(
     'capability',
-    [CustomModelRequestOperation, UnannotatedCustomModelRequestOperation, AnyAnnotatedCustomModelRequestOperation],
+    [
+        CustomModelRequestOperation,
+        UnannotatedCustomModelRequestOperation,
+        AnyAnnotatedCustomModelRequestOperation,
+        OptionalContextReturningCustomModelRequestOperation,
+        AnnotatedContextReturningCustomModelRequestOperation,
+        ObjectReturningCustomModelRequestOperation,
+        StringValuedAliasContextReturningCustomModelRequestOperation,
+        ForwardRefAliasContextReturningCustomModelRequestOperation,
+        GenericMaybeContextReturningCustomModelRequestOperation,
+        TypeAliasContextReturningCustomModelRequestOperation,
+        SubclassContextReturningCustomModelRequestOperation,
+        NewTypeContextReturningCustomModelRequestOperation,
+        ProtocolContextReturningCustomModelRequestOperation,
+        GenericSubclassContextReturningCustomModelRequestOperation,
+        GenericProtocolContextReturningCustomModelRequestOperation,
+    ],
 )
 async def test_custom_model_request_operation_round_trips_request_only_projection(
     capability: type[CustomModelRequestOperation],
@@ -3048,6 +3278,58 @@ async def test_custom_model_request_operation_round_trips_request_only_projectio
     assert isinstance(sent_request, ModelRequest)
     assert isinstance(sent_request.parts[0], UserPromptPart)
     assert sent_request.parts[0].content == 'custom replacement'
+
+
+@pytest.mark.parametrize(
+    'capability,expected',
+    [
+        pytest.param(
+            DictReturningCustomModelRequestOperation,
+            snapshot(
+                "Durable operation 'rewrite_request' takes a `ModelRequestContext`, so it must return one, but its return is annotated as dict[str, typing.Any]. Return the request context, modified in place or copied with `dataclasses.replace()`, and annotate the return as `ModelRequestContext`. To return another value, take the fields the operation needs, such as `messages`, instead of the whole `ModelRequestContext`."
+            ),
+        ),
+        pytest.param(
+            NoneReturningCustomModelRequestOperation,
+            snapshot(
+                "Durable operation 'rewrite_request' takes a `ModelRequestContext`, so it must return one, but its return is annotated as <class 'NoneType'>. Return the request context, modified in place or copied with `dataclasses.replace()`, and annotate the return as `ModelRequestContext`. To return another value, take the fields the operation needs, such as `messages`, instead of the whole `ModelRequestContext`."
+            ),
+        ),
+        pytest.param(
+            LiteralReturningCustomModelRequestOperation,
+            f"Durable operation 'rewrite_request' takes a `ModelRequestContext`, so it must return one, but its "
+            f'return is annotated as {Literal["replacement"]!r}. Return the request context, modified in place or '
+            'copied with `dataclasses.replace()`, and annotate the return as `ModelRequestContext`. To return '
+            'another value, take the fields the operation needs, such as `messages`, instead of the whole '
+            '`ModelRequestContext`.',
+        ),
+        pytest.param(
+            GenericDictReturningCustomModelRequestOperation,
+            f"Durable operation 'rewrite_request' takes a `ModelRequestContext`, so it must return one, but its "
+            f'return is annotated as {NamedContextAlias[int]!r}. Return the request context, modified in place or '
+            'copied with `dataclasses.replace()`, and annotate the return as `ModelRequestContext`. To return '
+            'another value, take the fields the operation needs, such as `messages`, instead of the whole '
+            '`ModelRequestContext`.',
+        ),
+        pytest.param(
+            ModelResponseReturningCustomModelRequestOperation,
+            snapshot(
+                "Durable operation 'rewrite_request' takes a `ModelRequestContext`, so it must return one, but its return is annotated as <class 'pydantic_ai.messages.ModelResponse'>. Return the request context, modified in place or copied with `dataclasses.replace()`, and annotate the return as `ModelRequestContext`. To return another value, take the fields the operation needs, such as `messages`, instead of the whole `ModelRequestContext`."
+            ),
+        ),
+    ],
+)
+def test_custom_operation_incompatible_return_raises_user_error_at_bind(
+    capability: type[CustomModelRequestOperation], expected: str
+) -> None:
+    with pytest.raises(UserError) as exc_info:
+        Agent(
+            TestModel(call_tools=[]),
+            name='custom_model_request',
+            capabilities=[capability(), RecordingDurability()],
+        )
+
+    assert str(exc_info.value) == expected
 
 
 async def test_decorated_model_request_hook_round_trips_registered_model_replacement() -> None:
@@ -3584,6 +3866,92 @@ class AliasedContextOperation(AbstractCapability[Any]):
         params=CapabilityOperationParams(ctx, arguments={'value': 2}),
     )
     assert result == 'PREFIX:2'
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason='PEP 695 type alias syntax requires Python 3.12+')
+async def test_durable_operation_with_pep695_type_alias_return_context(
+    create_module: Callable[[str], Any],
+) -> None:
+    """PEP 695 aliases as a custom operation's return bind and round-trip, including unresolvable ones."""
+    mod = create_module("""
+from typing import Any
+
+from pydantic_ai import RunContext
+from pydantic_ai.capabilities import AbstractCapability, durable_operation
+from pydantic_ai.messages import ModelRequest, UserPromptPart
+from pydantic_ai.models import ModelRequestContext
+
+type MaybeContext = ModelRequestContext | None
+type Loop = Loop | None
+type Unresolvable = Missing | None
+
+
+class MaybeContextOperation(AbstractCapability[Any]):
+    id = 'maybe_context_operation'
+
+    async def before_model_request(
+        self, ctx: RunContext[Any], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        return await self.rewrite_request(ctx, request_context)
+
+    @durable_operation('rewrite_request')
+    async def rewrite_request(self, ctx: RunContext[Any], request: ModelRequestContext) -> MaybeContext:
+        request.messages = [ModelRequest(parts=[UserPromptPart('custom replacement')])]
+        return request
+
+
+class LoopContextOperation(AbstractCapability[Any]):
+    id = 'loop_context_operation'
+
+    async def before_model_request(
+        self, ctx: RunContext[Any], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        return await self.rewrite_request(ctx, request_context)
+
+    @durable_operation('rewrite_request')
+    async def rewrite_request(self, ctx: RunContext[Any], request: ModelRequestContext) -> Loop:
+        request.messages = [ModelRequest(parts=[UserPromptPart('custom replacement')])]
+        return request
+
+
+class UnresolvableContextOperation(AbstractCapability[Any]):
+    id = 'unresolvable_context_operation'
+
+    async def before_model_request(
+        self, ctx: RunContext[Any], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        return await self.rewrite_request(ctx, request_context)
+
+    @durable_operation('rewrite_request')
+    async def rewrite_request(self, ctx: RunContext[Any], request: ModelRequestContext) -> Unresolvable:
+        request.messages = [ModelRequest(parts=[UserPromptPart('custom replacement')])]
+        return request
+""")
+    for capability, name in [
+        (mod.MaybeContextOperation, 'maybe_context_operation'),
+        (mod.LoopContextOperation, 'loop_context_operation'),
+        (mod.UnresolvableContextOperation, 'unresolvable_context_operation'),
+    ]:
+        agent = Agent(
+            TestModel(call_tools=[]),
+            name=name,
+            capabilities=[capability(), RecordingDurability()],
+        )
+
+        result = await agent.run('original')
+
+        requests = [message for message in result.all_messages() if isinstance(message, ModelRequest)]
+        assert isinstance(requests[-1].parts[0], UserPromptPart)
+        assert requests[-1].parts[0].content == 'original'
+        durability = RecordingDurability.from_agent(agent)
+        assert durability is not None
+        model_call = next(
+            cache_key for call_name, cache_key in durability.calls if call_name == f'{name}__model.request'
+        )
+        sent_request = cast(list[ModelMessage], model_call[1])[-1]
+        assert isinstance(sent_request, ModelRequest)
+        assert isinstance(sent_request.parts[0], UserPromptPart)
+        assert sent_request.parts[0].content == 'custom replacement'
 
 
 def _define_prepare_capabilities() -> tuple[type[AbstractCapability[Any]], type[AbstractCapability[Any]]]:
