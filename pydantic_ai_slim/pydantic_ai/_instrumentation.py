@@ -26,7 +26,7 @@ from opentelemetry.trace import (
     get_current_span,
 )
 from opentelemetry.util.types import AttributeValue
-from pydantic import ConfigDict, PydanticUserError, TypeAdapter
+from pydantic import ConfigDict, JsonValue, PydanticUserError, TypeAdapter
 from pydantic_core import PydanticSerializationError, to_json
 from typing_extensions import TypedDict
 
@@ -554,6 +554,11 @@ def serialize_any(value: Any) -> str:
             return str(value)
         except Exception as e:
             return f'Unable to serialize: {e}'
+
+
+def serialize_tool_args(args: dict[str, Any]) -> dict[str, JsonValue]:
+    """Encode a tool call's dict arguments for telemetry, the same way on its message and tool spans."""
+    return {name: serialize_any(value) for name, value in args.items()}
 
 
 def safe_to_json(value: object) -> bytes:

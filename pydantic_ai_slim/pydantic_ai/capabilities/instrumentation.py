@@ -45,6 +45,7 @@ from pydantic_ai._instrumentation import (
     run_otel_messages,
     safe_to_json,
     serialize_any,
+    serialize_tool_args,
     tool_result_otel_value,
     track_top_level_conversation,
     unowned_part_capability_ids,
@@ -754,9 +755,9 @@ class Instrumentation(AbstractCapability[Any]):
                 arguments = call.args_as_json_str()
             except PydanticSerializationError:
                 # A lone surrogate, or `bytes` that aren't UTF-8 (which a call made from code, such as `CodeMode`'s,
-                # can carry). Each argument is encoded as message spans encode a dict's. Only the span falls back:
+                # can carry). Encoded as message spans encode dict arguments. Only the span falls back:
                 # `args_as_json_str` also builds model requests.
-                arguments = safe_to_json({k: serialize_any(v) for k, v in call.args_as_dict().items()}).decode()
+                arguments = safe_to_json(serialize_tool_args(call.args_as_dict())).decode()
         return {
             'gen_ai.operation.name': 'execute_tool',
             'gen_ai.tool.name': call.tool_name,
