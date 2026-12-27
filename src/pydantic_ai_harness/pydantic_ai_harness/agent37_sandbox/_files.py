@@ -72,7 +72,8 @@ class Agent37Files(_ShellFilesystem):
             await self._run(
                 f'{check_target}cd {staging} && if test -f {target}; then cp {target} .joined; fi && '
                 # `cat` joins whichever pieces are there, so a lost one shows only in the size.
-                f'cat ./* > .joined && {_shell_check_size(".joined", len(data))} && mv -f .joined {target}; status=$?; cd / && rm -rf {staging}; exit $status',
+                f'cat ./* > .joined && {_shell_check_size(".joined", len(data))} && '
+                f'mv -f .joined {target}; status=$?; cd / && rm -rf {staging}; exit $status',
                 path,
             )
         except BaseException:
