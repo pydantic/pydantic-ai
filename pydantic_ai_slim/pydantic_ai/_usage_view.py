@@ -55,8 +55,8 @@ class UsageView(RunUsage):
             previous = old if isinstance(old, Decimal) else Decimal(0)
             if value != old:
                 self.spent.cost = (self.spent.cost or Decimal(0)) + value - previous
-        elif isinstance(value, int):
-            previous = old if isinstance(old, int) else 0
+        elif isinstance(value, int | float):
+            previous = old if isinstance(old, int | float) else 0
             setattr(self.spent, name, getattr(self.spent, name, 0) + value - previous)
 
     def incr(self, incr_usage: RunUsage | RequestUsage) -> None:

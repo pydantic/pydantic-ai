@@ -223,3 +223,12 @@ def test_a_token_names_the_root_object():
 
     assert home_of(run) == mark_home(run) == token
     assert home_of(copy.copy(run)) is None
+
+
+def test_a_view_records_a_float_written_to_it():
+    run = RunUsage(audio_seconds=2)
+    view = UsageView(run)
+
+    view.audio_seconds += 1.5
+
+    assert (run.audio_seconds, view.spent.audio_seconds) == (3.5, 1.5)

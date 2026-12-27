@@ -807,9 +807,9 @@ async def record_child_workflow_usage(ctx: RunContext[Any], coro: Awaitable[Call
     usage_before = copy.copy(usage)
     result = await coro
     usage_delta = usage - usage_before
-    if usage_delta.has_values() or usage_delta.unmeasured_requests:
-        return replace(result, usage_delta=usage_delta)
-    return result
+    changed = usage_delta.has_values() or usage_delta.unmeasured_requests
+    # A child workflow's usage reaches the parent behind the roll-up patch, so its result carries no unit token.
+    return replace(result, usage_delta=usage_delta if changed else None, usage_unit=None)
 
 
 def tool_call_usage_unit(result: CallToolResult) -> str | None:
