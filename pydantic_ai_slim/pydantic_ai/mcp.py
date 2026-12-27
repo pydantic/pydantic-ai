@@ -1794,7 +1794,8 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
             return tools
 
     def _lists_without_user_functions(self) -> bool:
-        # A subclass may override `get_tools`, or a method it calls.
+        # A subclass may override `get_tools`, or a method it calls. Client callbacks, such as `log_handler`,
+        # can run during a listing and are deliberately not counted.
         return type(self) is MCPToolset
 
     async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
