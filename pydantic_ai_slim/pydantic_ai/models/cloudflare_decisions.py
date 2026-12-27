@@ -10,6 +10,7 @@ from pydantic import TypeAdapter, ValidationError
 
 from .._http import to_httpx2_timeout
 from ..exceptions import UnexpectedModelBehavior, UserError
+from ..messages import ImageUrl
 from ..profiles import ModelProfile, ModelProfileSpec
 from ..profiles.cloudflare import cloudflare_decisions_model_profile
 from ..providers import Provider
@@ -17,6 +18,10 @@ from ..providers._cloudflare_http import send_request
 from ..providers.cloudflare import CloudflareProvider
 from ..settings import ModelSettings
 from ..usage import RequestUsage
+from . import (
+    DownloadedItem,
+    _download_image,  # pyright: ignore[reportPrivateUsage]
+)
 from .decision import (
     DecisionModel,
     DecisionModelSettings,
@@ -35,6 +40,8 @@ __all__ = ('CloudflareDecisionsModel', 'CloudflareDecisionsModelName')
 
 CloudflareDecisionsModelName = Literal['@cf/cloudflare/clef', '@cf/cloudflare/clef-flash'] | str
 """The name of a Clef model served by Cloudflare Workers AI."""
+
+_IMAGE_MEDIA_TYPES = frozenset({'image/png', 'image/jpeg', 'image/webp'})
 
 
 @dataclass(init=False)
@@ -129,6 +136,9 @@ class CloudflareDecisionsModel(DecisionModel[httpx2.AsyncClient]):
             raise UnexpectedModelBehavior(f'Invalid response from Cloudflare Workers AI: {e}', response.text) from e
         return _decision_response(parsed.result, questions, question_names, response)
 
+    async def _download_image_input(self, item: ImageUrl) -> DownloadedItem[bytes]:
+        return await _download_image(item, sends=_IMAGE_MEDIA_TYPES)
+
     def _request_body(
         self, request: DecisionRequest, model_settings: DecisionModelSettings
     ) -> tuple[dict[str, object], dict[str, DecisionQuestion]]:
@@ -139,7 +149,7 @@ class CloudflareDecisionsModel(DecisionModel[httpx2.AsyncClient]):
             'questions': {name: _wire(question) for name, question in request.questions.items()},
         }
         for image in request.images:
-            if image.media_type not in ('image/png', 'image/jpeg', 'image/webp'):
+            if image.media_type not in _IMAGE_MEDIA_TYPES:
                 raise UserError(f'Cloudflare Clef supports PNG, JPEG, and WebP images; got {image.media_type!r}.')
         if request.images:
             body['images'] = [image.data_uri for image in request.images]

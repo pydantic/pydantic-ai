@@ -14,7 +14,6 @@ from ..._context_size import mark_context_input_tokens
 from ..._file_input import file_input_feature, registered_media_type
 from ..._http import to_httpx2_timeout
 from ..._instrumentation import current_model_request_span
-from ..._media_types import guess_media_type
 from ..._run_context import RunContext
 from ..._thinking_part import REDACTED_THINKING_PART_IDS, render_replayed_thinking
 from ..._tool_search import _NO_MATCHES_MESSAGE  # pyright: ignore[reportPrivateUsage]
@@ -394,7 +393,6 @@ __all__ = (
     'code_execution_tool_result_content_ta',
     'text_editor_code_execution_tool_result_content_ta',
     'web_search_tool_result_content_ta',
-    'guess_media_type',
 )
 
 _CACHE_SETTINGS_KEYS = (

@@ -12,7 +12,7 @@ import httpx2
 from pydantic_ai import _model_errors
 from pydantic_ai.exceptions import ContentFilterError, ModelHTTPError, UnexpectedModelBehavior, UserError
 from pydantic_ai.messages import BinaryImage, ImageUrl, UploadedFile
-from pydantic_ai.models import _download_item, check_allow_model_requests  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai.models import _download_image, check_allow_model_requests  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai.models._decode_errors import check_json_response, map_decode_errors
 from pydantic_ai.native_tools import ImageQuality
 from pydantic_ai.providers import Provider, infer_provider
@@ -313,7 +313,7 @@ class OpenAIImageGenerationModel(ImageGenerationModel):
                     'use `BinaryImage` or `ImageUrl` instead'
                 )
             elif isinstance(image, ImageUrl):
-                downloaded_image = await _download_item(image, data_format='bytes')
+                downloaded_image = await _download_image(image, sends=_INPUT_EXTENSIONS)
                 data = downloaded_image['data']
                 media_type = downloaded_image['data_type']
             elif isinstance(image, BinaryImage):

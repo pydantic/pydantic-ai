@@ -22,6 +22,7 @@ from collections.abc import (
     Awaitable,
     Callable,
     Collection,
+    Container,
     Generator,
     Iterable,
     Iterator,
@@ -5249,39 +5250,13 @@ async def download_item(
             IP address (unless allow-local is set), the body exceeds 50 MiB, or the downloads of one model
             request exceed 500 MiB in total.
     """
-    if isinstance(item, VideoUrl) and item.is_youtube:
-        raise UserError('Downloading YouTube videos is not supported.')
-
-    allow_local = item.force_download == 'allow-local'
-    response = await _download_within_request_budget(item.url, allow_local=allow_local)
-
-    # A media type the caller passed explicitly is the only way to correct a wrong server type, so it wins.
-    media_type = _explicit_media_type(item)
-    if media_type is None:
-        content_type = response.headers.get('content-type', '').split(';')[0].strip()
-        # Generic binary types (S3 serves `binary/octet-stream`) say nothing, so infer from the URL instead.
-        if content_type.lower() not in ('', 'application/octet-stream', 'binary/octet-stream'):
-            media_type = content_type
-
-        if isinstance(item, ImageUrl):
-            # Imported here because `pydantic_ai.images` imports this module.
-            from ..images._media_type import image_media_type_from_bytes, verified_image_media_type
-
-            # The bytes are sniffed before inferring from the URL, which may have no extension to infer from.
-            media_type = verified_image_media_type(
-                response.content,
-                media_type or image_media_type_from_bytes(response.content) or item.media_type,
-                url=item.url,
-                server_type=content_type or None,
-            )
-        else:
-            media_type = media_type or item.media_type
+    content, media_type, _ = await _download_with_media_type(item)
 
     data_type = media_type
     if type_format == 'extension':
         data_type = item.format
 
-    data = response.content
+    data = content
     if data_format in ('base64', 'base64_uri'):
         data = base64.b64encode(data).decode('utf-8')
         if data_format == 'base64_uri':
@@ -5291,6 +5266,43 @@ async def download_item(
         return DownloadedItem[str](data=data.decode('utf-8'), data_type=data_type)
     else:
         return DownloadedItem[bytes](data=data, data_type=data_type)
+
+
+async def _download_with_media_type(item: FileUrl) -> tuple[bytes, str, str | None]:
+    """Download `item`, returning its content, the media type to send it as, and the declared one.
+
+    The declared type is the caller's or the server's, or `None` where only the URL implies one.
+    """
+    if isinstance(item, VideoUrl) and item.is_youtube:
+        raise UserError('Downloading YouTube videos is not supported.')
+
+    allow_local = item.force_download == 'allow-local'
+    response = await _download_within_request_budget(item.url, allow_local=allow_local)
+
+    # A media type the caller passed explicitly is the only way to correct a wrong server type, so it wins.
+    declared = _explicit_media_type(item)
+    if declared is not None:
+        return response.content, declared, declared
+
+    content_type = response.headers.get('content-type', '').split(';')[0].strip()
+    # Generic binary types (S3 serves `binary/octet-stream`) say nothing, so infer from the URL instead.
+    if content_type.lower() not in ('', 'application/octet-stream', 'binary/octet-stream'):
+        declared = content_type
+
+    if not isinstance(item, ImageUrl):
+        return response.content, declared or item.media_type, declared
+
+    # Imported here because `pydantic_ai.images` imports this module.
+    from ..images._media_type import image_media_type_from_bytes, verified_image_media_type
+
+    # The bytes are sniffed before inferring from the URL, which may have no extension to infer from.
+    media_type = verified_image_media_type(
+        response.content,
+        declared or image_media_type_from_bytes(response.content) or item.media_type,
+        url=item.url,
+        server_type=content_type or None,
+    )
+    return response.content, media_type, declared
 
 
 @overload
@@ -5319,12 +5331,31 @@ async def _download_item(  # pyright: ignore[reportUnusedFunction]
     Raises a `RuntimeError` when none is open, so a caller that forgot to open one fails in its own tests instead of
     downloading the per-file limit once per URL. Open one with `_open_request_download_budget()`.
     """
+    _require_download_budget()
+    return await download_item(item, data_format, type_format)
+
+
+def _require_download_budget() -> None:
     if _request_download_budget.get() is None:
         raise RuntimeError(
             'File URLs must be downloaded within a per-request download budget; '
             'open one with `_open_request_download_budget()`.'
         )
-    return await download_item(item, data_format, type_format)
+
+
+async def _download_image(  # pyright: ignore[reportUnusedFunction]
+    item: ImageUrl, *, sends: Container[str]
+) -> DownloadedItem[bytes]:
+    """`_download_item` for a caller that refuses media types outside `sends` before its request.
+
+    Where the bytes show a type outside `sends`, the file keeps the label the server or URL gave it, since no live
+    result shows that the provider can't read it under that one.
+    """
+    _require_download_budget()
+    content, media_type, declared = await _download_with_media_type(item)
+    if media_type not in sends:
+        media_type = declared or item.media_type
+    return DownloadedItem[bytes](data=content, data_type=media_type)
 
 
 @cache

@@ -497,12 +497,12 @@ async def test_image_url_is_downloaded_and_sent_inline():
     image = ImageUrl('https://example.com/fruit.png')
     agent = Agent(captured.model, output_type=bool, instructions='Is this a fruit?')
     with patch(
-        'pydantic_ai.models.decision._download_item',
+        'pydantic_ai.models.cloudflare_decisions._download_image',
         new_callable=AsyncMock,
         return_value={'data': b'fruit', 'data_type': 'image/png'},
     ) as download:
         assert (await agent.run(['Identify this image.', image])).output is True
-    download.assert_awaited_once_with(image, data_format='bytes')
+    download.assert_awaited_once_with(image, sends=frozenset({'image/png', 'image/jpeg', 'image/webp'}))
     body: dict[str, object] = json.loads(captured.requests[0].content)
     assert body['images'] == ['data:image/png;base64,ZnJ1aXQ=']
     assert '<image 1>' in str(body['state'])

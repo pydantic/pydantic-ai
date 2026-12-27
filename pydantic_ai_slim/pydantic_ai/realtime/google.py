@@ -93,7 +93,7 @@ from ..messages import (
 )
 from ..models import (
     ModelRequestParameters,
-    _download_item,  # pyright: ignore[reportPrivateUsage]
+    _download_image,  # pyright: ignore[reportPrivateUsage]
     _within_request_download_budget,  # pyright: ignore[reportPrivateUsage]
 )
 from ..models._google_common import caller_api_version, snap_thinking_level, thinking_effort_to_level
@@ -2041,7 +2041,7 @@ class GoogleRealtimeConnection(RealtimeConnection):
         if isinstance(item, BinaryContent):
             data, media_type = item.data, item.media_type
         elif isinstance(item, ImageUrl) and any(mime_type.startswith('image/') for mime_type in supported):
-            downloaded = await _download_item(item, data_format='bytes')
+            downloaded = await _download_image(item, sends=supported)
             data, media_type = downloaded['data'], downloaded['data_type']
         if data is None or media_type not in supported:
             carries = f'{", ".join(supported)} content, inline or from an `ImageUrl`' if supported else 'only text'

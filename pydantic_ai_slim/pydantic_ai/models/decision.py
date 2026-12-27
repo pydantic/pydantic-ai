@@ -73,6 +73,7 @@ from ..tools import ToolDefinition
 from ..usage import RequestUsage
 from . import (
     DeferredCapabilityEntry,
+    DownloadedItem,
     Model,
     ModelRequestParameters,
     StreamedResponse,
@@ -950,6 +951,10 @@ class DecisionModel(Model[InterfaceClient]):
         state = _map_messages(messages, turn=turn, images=image_inputs if self.supports_image_input else None)
         return state, image_inputs
 
+    async def _download_image_input(self, item: ImageUrl) -> DownloadedItem[bytes]:
+        """Download an image input, for a backend that refuses some media types to override."""
+        return await _download_item(item, data_format='bytes')
+
     def _check_request_limits(self, *, image_count: int = 0, question_count: int = 0) -> None:
         for kind, count, limit in (
             ('images', image_count, self.max_images),
@@ -973,7 +978,7 @@ class DecisionModel(Model[InterfaceClient]):
             if isinstance(item, BinaryContent):
                 images.append(item)
             else:
-                downloaded = await _download_item(item, data_format='bytes')
+                downloaded = await self._download_image_input(item)
                 image = BinaryContent(
                     downloaded['data'], media_type=downloaded['data_type'], vendor_metadata=item.vendor_metadata
                 )

@@ -10286,6 +10286,13 @@ async def test_non_json_response_body_raises_model_api_error(
         pytest.param('https://93.184.215.14/a.png', b'\xff\xd8\xff\xe0', 'image/png', 'jpeg', id='bytes-decide'),
         pytest.param('https://93.184.215.14/render', b'GIF89a', 'text/html', 'gif', id='no-extension'),
         pytest.param('https://93.184.215.14/a.png', b'\x00\x00\x01\x00', 'text/html', 'png', id='pass-through'),
+        pytest.param(
+            'https://93.184.215.14/a.png',
+            b'BM' + bytes(12) + (40).to_bytes(4, 'little'),
+            'image/png',
+            'png',
+            id='type-outside-bedrock-formats',
+        ),
     ],
 )
 async def test_image_url_format_from_bytes(

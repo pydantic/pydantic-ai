@@ -82,6 +82,7 @@ from .conftest import (
     google_user_agents,
     try_import,
 )
+from .models.conftest import mock_downloads
 
 pytestmark = [
     pytest.mark.usefixtures('allow_model_requests'),
@@ -4625,7 +4626,7 @@ async def test_openai_image_edit_vcr(openai_api_key: str, assets_path: Path):
 @pytest.mark.skipif(not openai_imports_successful(), reason='OpenAI not installed')
 async def test_openai_image_edit_downloads_image_url(monkeypatch: pytest.MonkeyPatch, openai_mock_client: AsyncMock):
     download_mock = AsyncMock(return_value={'data': b'downloaded', 'data_type': 'image/webp'})
-    monkeypatch.setattr(openai_images, '_download_item', download_mock)
+    monkeypatch.setattr(openai_images, '_download_image', download_mock)
 
     openai_mock_client.images.edit.return_value = _openai_png_response()
     provider = OpenAIProvider(openai_client=cast(AsyncOpenAI, openai_mock_client))
@@ -4634,8 +4635,30 @@ async def test_openai_image_edit_downloads_image_url(monkeypatch: pytest.MonkeyP
 
     await model.generate('edit this image', images=[image_url])
 
-    download_mock.assert_awaited_once_with(image_url, data_format='bytes')
+    sends = openai_images._INPUT_EXTENSIONS  # pyright: ignore[reportPrivateUsage]
+    download_mock.assert_awaited_once_with(image_url, sends=sends)
     assert openai_mock_client.images.edit.await_args.kwargs['image'] == [('image-0.webp', b'downloaded', 'image/webp')]
+
+
+@pytest.mark.skipif(not openai_imports_successful(), reason='OpenAI not installed')
+async def test_openai_image_edit_keeps_the_label_for_an_unsupported_type(
+    monkeypatch: pytest.MonkeyPatch, openai_mock_client: AsyncMock
+):
+    """A GIF served as PNG still goes out as PNG: no live result shows the endpoint can't read it that way.
+
+    A mock transport serves the bytes, since a recording can't pair a GIF with a PNG header.
+    """
+    mock_downloads(
+        monkeypatch,
+        lambda request: httpx2.Response(200, content=b'GIF89a', headers={'content-type': 'image/png'}, request=request),
+    )
+    openai_mock_client.images.edit.return_value = _openai_png_response()
+    provider = OpenAIProvider(openai_client=cast(AsyncOpenAI, openai_mock_client))
+    model = OpenAIImageGenerationModel('gpt-image-1', provider=provider)
+
+    await model.generate('edit this image', images=[ImageUrl('https://93.184.215.14/reference.png')])
+
+    assert openai_mock_client.images.edit.await_args.kwargs['image'] == [('image-0.png', b'GIF89a', 'image/png')]
 
 
 @pytest.mark.skipif(not openai_imports_successful(), reason='OpenAI not installed')

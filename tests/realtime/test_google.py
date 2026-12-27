@@ -1624,11 +1624,11 @@ async def test_send_tool_result_media_goes_in_function_response_parts(monkeypatc
     the bytes, so this also pins the JSON the SDK would have sent.
     """
 
-    async def download_image(item: ImageUrl, data_format: str) -> Any:
-        assert (item.url, data_format) == ('https://example.com/chart.webp', 'bytes')
+    async def download_image(item: ImageUrl, sends: tuple[str, ...]) -> Any:
+        assert (item.url, 'image/webp' in sends) == ('https://example.com/chart.webp', True)
         return {'data': b'webp', 'data_type': 'image/webp'}
 
-    monkeypatch.setattr(rt_google, '_download_item', download_image)
+    monkeypatch.setattr(rt_google, '_download_image', download_image)
     session = _RecordingSession()
     conn = _conn_with_tool_result_media(session)
     _register_call(conn)
@@ -1722,7 +1722,7 @@ async def test_send_tool_result_image_url_is_not_downloaded_where_images_are_uns
     async def download_image(*args: Any, **kwargs: Any) -> Any:
         raise AssertionError('downloaded an image the model cannot carry')  # pragma: no cover
 
-    monkeypatch.setattr(rt_google, '_download_item', download_image)
+    monkeypatch.setattr(rt_google, '_download_image', download_image)
     conn = _conn(_RecordingSession())
     _register_call(conn)
     with pytest.raises(UserError, match='carry only text, so `ImageUrl` content attached'):
@@ -1795,7 +1795,7 @@ async def test_send_tool_result_media_download_failure_forgets_the_call(monkeypa
     async def download_image(*args: Any, **kwargs: Any) -> Any:
         raise httpx.ConnectError('unreachable')
 
-    monkeypatch.setattr(rt_google, '_download_item', download_image)
+    monkeypatch.setattr(rt_google, '_download_image', download_image)
     session = _RecordingSession()
     conn = _conn_with_tool_result_media(session)
     _register_call(conn)
