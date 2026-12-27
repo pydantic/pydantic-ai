@@ -798,16 +798,16 @@ class _GraphIterator(Generic[StateT, DepsT, OutputT]):
             await self._reduce_join_item(maybe_overridden_result)
         else:
             assert not isinstance(maybe_overridden_result, ErrorMarker)
-            for new_task in maybe_overridden_result:
-                self.active_tasks[new_task.task_id] = new_task
+
+        # Finish the source before dispatching: a caller can send the same task back to retry it, and the retry is
+        # registered under the same ID, which finishing afterwards would remove.
+        if task_result.source_is_finished:
+            await self._finish_task(task_result.source.task_id)
 
         if isinstance(maybe_overridden_result, Sequence):
             if isinstance(task_result.result, Sequence):
                 await self._finish_dropped_tasks(task_result.result, maybe_overridden_result)
             self._handle_execution_request(maybe_overridden_result)
-
-        if task_result.source_is_finished:
-            await self._finish_task(task_result.source.task_id)
 
         return 'continue'
 
