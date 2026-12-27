@@ -311,10 +311,10 @@ _SHELL_CHECK_PARENTS = (
 )
 
 
-def _shell_check_size(quoted_path: str, size: int) -> str:
+def _shell_check_size(path: str, size: int) -> str:
     """Shell code that fails with `_SHELL_EXIT_INCOMPLETE` unless the file holds exactly `size` bytes."""
     # A failed `wc` keeps its own status and message. Some `wc`s pad the number, which `test` accepts.
-    return f'size=$(wc -c < {quoted_path}) && {{ test "$size" -eq {size} || (exit {_SHELL_EXIT_INCOMPLETE}); }}'
+    return f'size=$(wc -c < {shlex.quote(path)}) && {{ test "$size" -eq {size} || (exit {_SHELL_EXIT_INCOMPLETE}); }}'
 
 
 class _DamagedOutputError(WorkspaceError):
@@ -461,7 +461,7 @@ class _ShellFilesystem(SupportsFilesystem):
                 f'if test -f {quoted_destination}; then cp {quoted_destination} {quoted_decoded}; fi && '
                 f'base64 -d < {quoted_temporary} > {quoted_decoded} '
                 # What is left of a staged file that lost a chunk can still decode.
-                f'&& {_shell_check_size(quoted_decoded, len(data))} '
+                f'&& {_shell_check_size(decoded_path, len(data))} '
                 f'&& mv -f {quoted_decoded} {quoted_destination}; '
                 f'status=$?; fi; rm -f {quoted_temporary} {quoted_decoded}; exit $status',
                 shell=True,

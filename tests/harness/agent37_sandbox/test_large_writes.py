@@ -199,22 +199,19 @@ async def test_failed_pieces_leave_the_target_alone(
 
 
 @pytest.mark.usefixtures('small_pieces')
-@pytest.mark.parametrize('emptied', [False, True])
-async def test_lost_piece_leaves_the_target_alone(instance: Instance, workspace: Workspace, emptied: bool) -> None:
+@pytest.mark.parametrize('keep', [None, 0, 1000], ids=['removed', 'emptied', 'cut'])
+async def test_lost_piece_leaves_the_target_alone(instance: Instance, workspace: Workspace, keep: int | None) -> None:
     target = instance.root / 'large.bin'
     target.write_text('old')
-
-    def lose_piece() -> None:
-        (piece,) = instance.root.glob('.pydantic-ai-*.tmp/00000003')
-        if emptied:
-            os.truncate(piece, 0)
-        else:
-            piece.unlink()
 
     async def lose_one(command: str) -> httpx2.Response:
         response = await instance.run(command)
         if command == instance.pieces[3]:
-            await anyio.to_thread.run_sync(lose_piece)
+            (piece,) = [path async for path in anyio.Path(instance.root).glob('.pydantic-ai-*.tmp/00000003')]
+            if keep is None:
+                await piece.unlink()
+            else:
+                await anyio.to_thread.run_sync(os.truncate, piece, keep)
         return response
 
     instance.on_piece = lose_one

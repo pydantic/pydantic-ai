@@ -791,15 +791,12 @@ async def test_shell_write_refuses_a_staged_file_that_lost_data(
             if isinstance(command, str) and "printf '%s'" in command:
                 self.chunks += 1
                 if self.chunks == lose_after:
-                    await anyio.to_thread.run_sync(lose_data)
+                    (staged,) = [path async for path in anyio.Path(tmp_path).glob('.pydantic-ai-*')]
+                    if keep is None:
+                        await staged.unlink()
+                    else:
+                        await anyio.to_thread.run_sync(os.truncate, staged, keep)
             return result
-
-    def lose_data() -> None:
-        (staged,) = tmp_path.glob('.pydantic-ai-*')
-        if keep is None:
-            staged.unlink()
-        else:
-            os.truncate(staged, keep)
 
     target = tmp_path / 'data.bin'
     target.write_bytes(b'original')
