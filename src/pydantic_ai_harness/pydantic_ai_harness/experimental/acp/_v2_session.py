@@ -97,12 +97,7 @@ class V2SessionState(Generic[AgentDepsT]):
     model: str | None = None
     lock: anyio.Lock = field(default_factory=lambda: anyio.Lock(fast_acquire=True))
     queued_turns: dict[asyncio.Task[None], int] = field(default_factory=dict[asyncio.Task[None], int])
-    """Turns that have not ended, the running one included, with the size of each one's prompt in bytes.
-
-    Holds too, with size 0, the echo task of a turn cancelled twice until it has sent that turn's `idle`.
-    """
-    replay_lock: anyio.Lock = field(default_factory=lambda: anyio.Lock(fast_acquire=True))
-    """Held while a turn inserts its prompt and while a resume replays, so a replay holds each prompt whole or not at all."""
+    """Turns that have not ended, the running one included, with the size of each one's prompt in bytes."""
     idempotency_keys: dict[str, str] = field(default_factory=dict[str, str])
     always_allow: set[Hashable] = field(default_factory=set[Hashable])
     always_reject: set[Hashable] = field(default_factory=set[Hashable])

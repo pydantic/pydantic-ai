@@ -81,12 +81,7 @@ from pydantic_ai_harness.experimental.acp._presentation import (
     absolutize,
     default_coding_presenter,
 )
-from pydantic_ai_harness.experimental.acp._serialize import (
-    MAX_TEXT_UPDATE_BYTES,
-    bounded_jsonable,
-    chunk_text,
-    jsonable,
-)
+from pydantic_ai_harness.experimental.acp._serialize import bounded_jsonable, chunk_text, jsonable
 from pydantic_ai_harness.experimental.acp._session import ACPSessionConfig
 from pydantic_ai_harness.experimental.acp._store import SessionStore, StoredSession
 from pydantic_ai_harness.experimental.acp._v2_content import (
@@ -241,10 +236,6 @@ def _sanitize_replay_update(update: v2_schema.SessionUpdate) -> v2_schema.Sessio
     return update
 
 
-class _EchoAbandoned(Exception):
-    """A second cancel gave a turn's prompt echo up; the echo task sends the cancelled `idle`."""
-
-
 @dataclass(kw_only=True)
 class _V2TurnState:
     """Per-turn state shared across stream handlers in a single ACP v2 foreground turn."""
@@ -306,8 +297,6 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
       running the turn in the background and streaming `state_update`, `agent_message_chunk`,
       `agent_thought_chunk`, patch-based `tool_call_update`, and `terminal_update` /
       `terminal_output_chunk` notifications.
-    - A live echo of the prompt under the receipt's `message_id` when its turn starts, as `user_message_chunk`
-      updates, or a `user_message` without `content` for a non-text block too large to send.
     - Tool approvals via v2 `session/request_permission` with a `ToolCallPermissionSubjectVariant`
       (shell commands included, with the command in `raw_input`), with `requires_action` and
       `running` state transitions.
@@ -466,18 +455,15 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
             raise acp.RequestError.invalid_params(
                 {'replay_from': replay_from.type, 'reason': 'unsupported replay cursor'}
             )
-        state = await self._load_resumed_state(session_id, cwd, mcp_servers)
+        state, replay_updates = await self._load_resumed_state(session_id, cwd, mcp_servers)
         self._sessions[session_id] = state
-        # A turn inserts its prompt under this lock, so the replay holds that prompt whole or not at all,
-        # and no live update of the insertion lands inside the replay.
-        async with state.replay_lock:
-            if isinstance(replay_from, v2_schema.ReplayFromStartVariant):
-                for update in [*state.transcript, *state.active_turn_updates]:
-                    await self._conn.session_update(session_id=session_id, update=_sanitize_replay_update(update))
-                await self._conn.session_update(session_id=session_id, update=v2_schema.SessionReplayComplete())
-            # Per ACP v2, every successful session/resume MUST emit the current state snapshot before
-            # returning, even when replay_from is omitted.
-            await self._conn.session_update(session_id=session_id, update=state.current_state)
+        if isinstance(replay_from, v2_schema.ReplayFromStartVariant):
+            for update in replay_updates:
+                await self._conn.session_update(session_id=session_id, update=_sanitize_replay_update(update))
+            await self._conn.session_update(session_id=session_id, update=v2_schema.SessionReplayComplete())
+        # Per ACP v2, every successful session/resume MUST emit the current state snapshot before
+        # returning, even when replay_from is omitted.
+        await self._conn.session_update(session_id=session_id, update=state.current_state)
         options = self._model_config_options(state.model)
         if options is not None:
             return v2_schema.ResumeSessionResponse(config_options=options)
@@ -485,17 +471,17 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
 
     def _reattach_live_state(
         self, resident: V2SessionState[AgentDepsT], config: ACPSessionConfig[AgentDepsT], cwd: str
-    ) -> V2SessionState[AgentDepsT]:
+    ) -> tuple[V2SessionState[AgentDepsT], list[v2_schema.SessionUpdate]]:
         resident.config = config
         resident.cwd = cwd
         resident.config_generation += 1
         resident.always_allow.clear()
         resident.always_reject.clear()
-        return resident
+        return resident, [*resident.transcript, *resident.active_turn_updates]
 
     async def _load_stored_resumed_state(
         self, store: SessionStore, session_id: str, cwd: str, mcp_servers: V2McpServers
-    ) -> V2SessionState[AgentDepsT]:
+    ) -> tuple[V2SessionState[AgentDepsT], list[v2_schema.SessionUpdate]]:
         stored = await load_stored_session(store, session_id)
         if stored is None:
             raise session_not_found(session_id)
@@ -504,7 +490,7 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
                 {'session_id': session_id, 'reason': 'session was persisted on ACP v1 and cannot be resumed on ACP v2'}
             )
         config = await self._build_config(session_id, cwd, mcp_servers)
-        return V2SessionState(
+        state = V2SessionState(
             session_id=session_id,
             config=config,
             cwd=cwd,
@@ -512,10 +498,11 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
             transcript=list(stored.v2_updates),
             model=stored.model,
         )
+        return state, list(stored.v2_updates)
 
     async def _load_resumed_state(
         self, session_id: str, cwd: str, mcp_servers: V2McpServers
-    ) -> V2SessionState[AgentDepsT]:
+    ) -> tuple[V2SessionState[AgentDepsT], list[v2_schema.SessionUpdate]]:
         resident = self._sessions.get(session_id)
         if resident is not None:
             # Keep resident history, transcript, and idempotency keys (which may be ahead of the
@@ -528,7 +515,7 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
                 raise session_not_found(session_id)
             if any(not task.done() for task in resident.queued_turns):
                 return self._reattach_live_state(resident, config, cwd)
-            return V2SessionState(
+            state = V2SessionState(
                 session_id=session_id,
                 config=config,
                 cwd=cwd,
@@ -537,6 +524,7 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
                 model=resident.model,
                 idempotency_keys=dict(resident.idempotency_keys),
             )
+            return state, list(resident.transcript)
         if self._session_store is None:
             raise session_not_found(session_id)
         return await self._load_stored_resumed_state(self._session_store, session_id, cwd, mcp_servers)
@@ -677,15 +665,16 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
 
     async def _cancel_all_turns(self, state: V2SessionState[AgentDepsT]) -> None:
         """Cancel and await every queued or active turn task on `state`."""
-        # Repeated because a turn cancelled twice leaves the task that echoes its prompt behind.
-        while tasks := [task for task in state.queued_turns if not task.done()]:
-            for task in tasks:
-                task.cancel()
-            with anyio.CancelScope(shield=True):
-                await asyncio.wait(tasks)
-            for task in tasks:
-                with contextlib.suppress(asyncio.CancelledError):
-                    task.exception()
+        tasks = [task for task in state.queued_turns if not task.done()]
+        if not tasks:
+            return
+        for task in tasks:
+            task.cancel()
+        with anyio.CancelScope(shield=True):
+            await asyncio.wait(tasks)
+        for task in tasks:
+            with contextlib.suppress(asyncio.CancelledError):
+                task.exception()
 
     async def _send_cancelled_idle(self, session_id: str, *, usage: RunUsage | None = None) -> None:
         assert self._conn is not None
@@ -757,14 +746,20 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
             approval_names=approval_names,
             known_non_approval_names=known_non_approval_names,
         )
+        turn.updates.extend(v2_schema.UserMessageChunk(message_id=user_message_id, content=block) for block in prompt)
         state.active_turn_updates = turn.updates
 
         captured: list[ModelMessage] = []
         try:
             running = v2_schema.RunningSessionStateUpdate()
             state.current_state = running
+            # One update, so a cancel or a resume leaves the client the whole prompt or none of it. It is sent in
+            # the step that recorded it for replay, so a replay that holds the prompt starts after this update.
+            await conn.session_update(
+                session_id=state.session_id,
+                update=v2_schema.UserMessageUpdate(message_id=user_message_id, content=prompt),
+            )
             await conn.session_update(session_id=state.session_id, update=running)
-            await self._insert_prompt(state, turn, user_message_id, prompt)
             while True:
                 with capture_run_messages() as captured:
                     async with self._agent.run_stream_events(
@@ -793,8 +788,6 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
                     break
                 deferred_results = await self._resolve_approvals(turn, state, output)
                 run_input = None
-        except _EchoAbandoned:
-            raise asyncio.CancelledError from None
         except TurnCancelled:
             await self._abort_cancelled_turn(state, turn, repair_messages(captured or history))
             return
@@ -840,94 +833,6 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
                 session_id=state.session_id,
                 update=v2_schema.IdleSessionStateUpdate(stop_reason=stop_reason, usage=_to_v2_usage(usage)),
             )
-
-    async def _insert_prompt(
-        self,
-        state: V2SessionState[AgentDepsT],
-        turn: _V2TurnState,
-        message_id: str,
-        prompt: list[V2PromptContentBlock],
-    ) -> None:
-        """Echo the turn's prompt in its own task, so that one cancel of the turn cannot cut it short.
-
-        `cancel_session` uses a native `Task.cancel()`, which a shield does not stop. A first cancel is raised once
-        the echo is done, so a slow client gets the whole prompt before `idle`. A second one raises `_EchoAbandoned`
-        while the echo is still being sent: the client may have stopped reading, so the turn ends now, as it does on
-        a second cancel during `idle`.
-        """
-        echoing = asyncio.create_task(self._echo_prompt(state, turn, message_id, prompt))
-        cancelled = False
-        try:
-            await asyncio.wait((echoing,))
-        except asyncio.CancelledError:
-            cancelled = True
-            current = asyncio.current_task()
-            assert current is not None
-            # Two cancels made before this task next ran raise a single `CancelledError`.
-            cancelled_again = current.cancelling() > 1
-            if not cancelled_again:
-                try:
-                    await asyncio.wait((echoing,))
-                except asyncio.CancelledError:
-                    cancelled_again = True
-            # A finished echo sends no `idle`, so the turn takes the normal cancel path, which does.
-            if cancelled_again and not echoing.done():
-                # The turn stops counting here; the echo task takes its place until it has sent the `idle`.
-                state.active_turn_updates = []
-                state.current_state = v2_schema.IdleSessionStateUpdate()
-                state.queued_turns[echoing] = 0
-                echoing.add_done_callback(state.queued_turns.pop)
-                echoing.cancel()
-                raise _EchoAbandoned from None
-        failure = echoing.exception()
-        if cancelled:
-            raise asyncio.CancelledError
-        if failure is not None:
-            raise failure
-
-    async def _echo_prompt(
-        self,
-        state: V2SessionState[AgentDepsT],
-        turn: _V2TurnState,
-        message_id: str,
-        prompt: list[V2PromptContentBlock],
-    ) -> None:
-        """Echo the prompt under its receipt's `message_id` in updates that fit a client's read buffer.
-
-        Each update is recorded for replay in the same step that sends it, and `replay_lock` keeps a resume's
-        replay out until the last one is sent. Cancelled only by a turn that gives the echo up: it then sends
-        the turn's cancelled `idle`, which the turn no longer waits for.
-        """
-        try:
-            await self._send_prompt_chunks(state, turn, message_id, prompt)
-        except asyncio.CancelledError:
-            await self._send_cancelled_idle(state.session_id)
-            raise
-
-    async def _send_prompt_chunks(
-        self,
-        state: V2SessionState[AgentDepsT],
-        turn: _V2TurnState,
-        message_id: str,
-        prompt: list[V2PromptContentBlock],
-    ) -> None:
-        async with state.replay_lock:
-            for block in prompt:
-                chunk = v2_schema.UserMessageChunk(message_id=message_id, content=block)
-                wire_size = len(json.dumps(block.model_dump(mode='json', by_alias=True, exclude_none=True)))
-                if wire_size <= MAX_TEXT_UPDATE_BYTES:
-                    await self._send_update(turn, chunk)
-                elif isinstance(block, v2_schema.TextContentBlock):
-                    for text in chunk_text(block.text):
-                        part = block.model_copy(update={'text': text})
-                        await self._send_update(turn, v2_schema.UserMessageChunk(message_id=message_id, content=part))
-                else:
-                    # Other blocks can't be split. Replay keeps the block; live, an update without `content`
-                    # reports the message id and leaves the content the client holds unchanged.
-                    turn.updates.append(chunk)
-                    await turn.conn.session_update(
-                        session_id=turn.session_id, update=v2_schema.UserMessageUpdate(message_id=message_id)
-                    )
 
     async def _forward_events(
         self, turn: _V2TurnState, stream: AsyncIterable[AgentStreamEvent | AgentRunResultEvent[object]]
