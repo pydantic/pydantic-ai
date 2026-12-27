@@ -1762,7 +1762,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
     async def _release_entry_then_close(self) -> None:
         """Exit with FastMCP 4, where a native `Task.cancel()` can't leave the session open.
 
-        Such a cancel goes through an AnyIO shield, so nothing is awaited before the entry is released and the close
+        An AnyIO shield doesn't stop such a cancel, so nothing is awaited before the entry is released and the close
         has either started or has a task of its own to run in.
         """
         if self._running_count == 0:
