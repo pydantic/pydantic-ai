@@ -293,10 +293,10 @@ _docstring_style_patterns: list[tuple[str, list[str], DocstringStyle]] = [
         _sphinx_fields,
         'sphinx',
     ),
-    # A field line directly under a Google section header is nested, but reading the docstring as Google would drop
-    # the field's text. Not under `Examples:`, where such a line is an example.
+    # A field line directly under a Google section header at the base indentation is nested, but reading the docstring
+    # as Google would drop the field's text. Not under `Examples:`, where such a line is an example.
     (
-        r'\n[ \t]*{0}:[ \t]*\n[ \t]*:(' + '|'.join(_sphinx_fields) + r')([ \t]+\w+)*:([ \t]+.+)?\n',
+        r'\n{0}:[ \t]*\n[ \t]*:(' + '|'.join(_sphinx_fields) + r')([ \t]+\w+)*:([ \t]+.+)?\n',
         [header for header in _google_headers if header != 'examples'],
         'sphinx',
     ),

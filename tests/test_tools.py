@@ -662,6 +662,7 @@ def test_docstring_auto_nested_field_line_keeps_google_descriptions():
             'google',
             'sphinx',
         ),
+        ('S.\n\nArgs:\n    q: Like\n\n        Args:\n            :param name: d\n', 'google', 'sphinx'),
         # A field line directly under any other Google section header keeps the field's text.
         ('S.\n\nArgs:\n    :param q: d\n', 'sphinx', 'google'),
         ('S.\n\nKeyword Args:\n    :param q: d\n', 'sphinx', 'google'),
