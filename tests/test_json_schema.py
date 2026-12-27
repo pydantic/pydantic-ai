@@ -1019,12 +1019,9 @@ class Dog(BaseModel):
 Pet = Annotated[Cat | Dog, Field(discriminator='kind')]
 
 
-# The `discriminator.mapping` tests are not VCR tests: a cassette matches on method and URI, so only the schema
-# itself or the outbound body pins them.
-@pytest.mark.skipif(not provider_imports_successful(), reason='provider packages not installed')
-async def test_inline_defs_discriminator_mapping_is_not_sent_dangling(
-    allow_model_requests: None, request_capture: RequestCapture
-) -> None:
+async def _sent_openrouter_tools(request_capture: RequestCapture, tool: Tool[object]) -> object:
+    """The `tools` an `OpenRouterModel` run sends, with a mock transport answering it."""
+
     def handler(_: httpx2.Request) -> httpx2.Response:
         completion = {
             'id': 'gen-1',
@@ -1036,9 +1033,6 @@ async def test_inline_defs_discriminator_mapping_is_not_sent_dangling(
         }
         return httpx2.Response(200, json=completion)
 
-    def record(pet: Pet) -> None:
-        raise NotImplementedError
-
     async with AsyncOpenAI(
         api_key='test',
         base_url='https://openrouter.example/api/v1',
@@ -1046,9 +1040,20 @@ async def test_inline_defs_discriminator_mapping_is_not_sent_dangling(
         http_client=request_capture.http_client(transport=httpx2.MockTransport(handler)),
     ) as client:
         model = OpenRouterModel('qwen/qwen3-coder', provider=OpenRouterProvider(openai_client=client))
-        await Agent(model, tools=[record]).run('Record it.')
+        await Agent(model, tools=[tool]).run('Record it.')
+    return request_capture.body('/chat/completions')['tools']
 
-    assert request_capture.body('/chat/completions')['tools'] == [
+
+# The `discriminator.mapping` tests are not VCR tests: a cassette matches on method and URI, so only the schema
+# itself or the outbound body pins them.
+@pytest.mark.skipif(not provider_imports_successful(), reason='provider packages not installed')
+async def test_inline_defs_discriminator_mapping_is_not_sent_dangling(
+    allow_model_requests: None, request_capture: RequestCapture
+) -> None:
+    def record(pet: Pet) -> None:
+        raise NotImplementedError
+
+    assert await _sent_openrouter_tools(request_capture, Tool(record)) == [
         IsPartialDict(
             function=IsPartialDict(
                 parameters=snapshot(
@@ -1092,12 +1097,11 @@ def test_inline_defs_discriminator_mapping_in_structured_dict() -> None:
     assert schema['properties']['pet']['discriminator'] == {'propertyName': 'kind'}
 
 
+def _recursive_node(*refs: str) -> JsonSchema:
+    return {'type': 'object', 'properties': {f'p{index}': {'$ref': ref} for index, ref in enumerate(refs)}}
+
+
 _LEAF: JsonSchema = {'type': 'object', 'properties': {'kind': {'type': 'string'}}}
-
-
-def _recursive_def(name: str) -> JsonSchema:
-    """A recursive definition, which inlining keeps under `$defs`."""
-    return {'type': 'object', 'properties': {'child': {'$ref': f'#/$defs/{name}'}}}
 
 
 def _discriminated(mapping: object) -> JsonSchema:
@@ -1130,33 +1134,37 @@ def _mapping_at_u(walked: JsonSchema) -> object:
         pytest.param({'a b': _LEAF}, {'x': '#/$defs/a%20b'}, None, id='inlined-percent'),
         pytest.param({}, {'x': '#/$defs/Missing'}, None, id='never-defined'),
         pytest.param(
-            {'Leaf': _LEAF, 'Node': _recursive_def('Node')},
+            {'Leaf': _LEAF, 'Node': _recursive_node('#/$defs/Node')},
             {'leaf': '#/$defs/Leaf', 'node': '#/$defs/Node'},
             {'node': '#/$defs/Node'},
             id='recursive-member-kept',
         ),
-        pytest.param({'a/b': _recursive_def('a~1b')}, {'x': '#/$defs/a~1b'}, {'x': '#/$defs/a~1b'}, id='kept-escaped'),
-        pytest.param({'a b': _recursive_def('a b')}, {'x': '#/$defs/a%20b'}, {'x': '#/$defs/a%20b'}, id='kept-percent'),
         pytest.param(
-            {'Node': _recursive_def('Node')},
-            {'deep': '#/$defs/Node/properties/child', 'gone': '#/$defs/Node/properties/missing'},
-            {'deep': '#/$defs/Node/properties/child'},
+            {'a/b': _recursive_node('#/$defs/a~1b')}, {'x': '#/$defs/a~1b'}, {'x': '#/$defs/a~1b'}, id='kept-escaped'
+        ),
+        pytest.param(
+            {'a b': _recursive_node('#/$defs/a b')}, {'x': '#/$defs/a%20b'}, {'x': '#/$defs/a%20b'}, id='kept-percent'
+        ),
+        pytest.param(
+            {'Node': _recursive_node('#/$defs/Node')},
+            {'deep': '#/$defs/Node/properties/p0', 'gone': '#/$defs/Node/properties/missing'},
+            {'deep': '#/$defs/Node/properties/p0'},
             id='pointer-past-the-name',
         ),
         pytest.param(
-            {'root': _LEAF, 'Node': _recursive_def('Node')},
+            {'root': _LEAF, 'Node': _recursive_node('#/$defs/Node')},
             {'leaf': '#/$defs/root', 'node': '#/$defs/Node'},
             {'node': '#/$defs/Node'},
             id='member-named-as-the-root-key',
         ),
         pytest.param(
-            {'Node': _recursive_def('Node')},
+            {'Node': _recursive_node('#/$defs/Node')},
             {'x': '#/$defs/root', 'node': '#/$defs/Node'},
             {'node': '#/$defs/Node'},
             id='undefined-name-of-the-root-key',
         ),
         pytest.param(
-            {'X%20Y': _LEAF, 'X Y': _recursive_def('X Y')},
+            {'X%20Y': _LEAF, 'X Y': _recursive_node('#/$defs/X Y')},
             {'x': '#/$defs/X%20Y', 'node': '#/$defs/X Y'},
             {'node': '#/$defs/X Y'},
             id='inlined-name-that-decodes-to-a-kept-one',
@@ -1177,9 +1185,9 @@ def test_inline_defs_discriminator_mapping_entries(
 ) -> None:
     # A `$ref` to each recursive definition, which is what gets it kept.
     refs = {
-        f'r{index}': definition['properties']['child']
+        f'r{index}': definition['properties']['p0']
         for index, definition in enumerate(defs.values())
-        if 'child' in definition['properties']
+        if 'p0' in definition['properties']
     }
 
     walked = _walk_twice({**_object_schema(u=_discriminated(mapping), **refs), '$defs': defs})
@@ -1191,7 +1199,7 @@ def test_inline_defs_discriminator_mapping_entry_named_as_the_root_title() -> No
     schema: JsonSchema = {
         'title': 'Model',
         **_object_schema(u=_discriminated({'x': '#/$defs/Model', 'node': '#/$defs/Node'}), n={'$ref': '#/$defs/Node'}),
-        '$defs': {'Model': _LEAF, 'Node': _recursive_def('Node')},
+        '$defs': {'Model': _LEAF, 'Node': _recursive_node('#/$defs/Node')},
     }
 
     walked = _walk_twice(schema)
@@ -1242,7 +1250,7 @@ def test_inline_defs_discriminator_mapping_past_the_value_limit(monkeypatch: pyt
     schema: JsonSchema = {
         **_object_schema(u=_discriminated({'big': '#/$defs/Big', 'node': '#/$defs/Node'}), n={'$ref': '#/$defs/Node'}),
         'not': {'$ref': '#/$defs/Big'},
-        '$defs': {'Big': {'enum': list(range(100))}, 'Node': _recursive_def('Node')},
+        '$defs': {'Big': {'enum': list(range(100))}, 'Node': _recursive_node('#/$defs/Node')},
     }
     monkeypatch.setattr('pydantic_ai._json_schema.MAX_INLINED_SCHEMA_VALUES', 60)
 
@@ -1257,7 +1265,7 @@ def test_inline_defs_discriminator_mapping_entry_for_a_definition_the_second_pas
         {
             **_object_schema(u=_discriminated({'node': '#/$defs/Node'})),
             'not': {'$ref': '#/$defs/Node'},
-            '$defs': {'Node': _recursive_def('Node')},
+            '$defs': {'Node': _recursive_node('#/$defs/Node')},
         }
     )
 
@@ -2244,10 +2252,6 @@ def test_boolean_extra_subschemas_round_trip(type_: str, keyword: str, value: bo
     assert InlineDefsJsonSchemaTransformer(schema).walk() == schema
 
 
-def _recursive_node(*refs: str) -> JsonSchema:
-    return {'type': 'object', 'properties': {f'p{index}': {'$ref': ref} for index, ref in enumerate(refs)}}
-
-
 _PERCENT_REF = '#/$defs/X%20Y'
 _PLAIN_REF = '#/$defs/X Y'
 _PERCENT_NODE = _recursive_node(_PERCENT_REF)
@@ -2439,34 +2443,14 @@ async def test_openrouter_recursive_percent_encoded_ref_names_a_definition(
     Not a VCR test: the claim is about the outbound body.
     """
 
-    def handler(_: httpx2.Request) -> httpx2.Response:
-        completion = {
-            'id': 'gen-1',
-            'object': 'chat.completion',
-            'created': 1704067200,
-            'model': 'qwen/qwen3-coder',
-            'provider': 'Qwen',
-            'choices': [{'index': 0, 'finish_reason': 'stop', 'message': {'role': 'assistant', 'content': 'Done.'}}],
-        }
-        return httpx2.Response(200, json=completion)
-
     def record() -> None:
         raise NotImplementedError
 
     node = {'type': 'object', 'properties': {'child': {'$ref': '#/$defs/X%20Y'}}}
     schema = {'type': 'object', 'properties': {'a': {'$ref': '#/$defs/X%20Y'}}, '$defs': {'X Y': node}}
 
-    async with AsyncOpenAI(
-        api_key='test',
-        base_url='https://openrouter.example/api/v1',
-        max_retries=0,
-        http_client=request_capture.http_client(transport=httpx2.MockTransport(handler)),
-    ) as client:
-        model = OpenRouterModel('qwen/qwen3-coder', provider=OpenRouterProvider(openai_client=client))
-        tool = Tool.from_schema(record, name='record', description=None, json_schema=schema)
-        await Agent(model, tools=[tool]).run('Record it.')
-
-    assert request_capture.body('/chat/completions')['tools'] == [
+    tool = Tool.from_schema(record, name='record', description=None, json_schema=schema)
+    assert await _sent_openrouter_tools(request_capture, tool) == [
         IsPartialDict(
             function=IsPartialDict(
                 parameters=snapshot(

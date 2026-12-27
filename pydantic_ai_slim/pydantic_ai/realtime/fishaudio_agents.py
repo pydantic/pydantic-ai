@@ -39,6 +39,7 @@ import math
 import re
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Coroutine, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from copy import deepcopy
 from dataclasses import KW_ONLY, dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal, Protocol, assert_never, cast
 
@@ -58,7 +59,9 @@ except ImportError as _import_error:
     ) from _import_error
 
 from .. import _utils
-from .._json_schema import JsonSchema, JsonSchemaTransformer
+from .._json_schema import JsonSchema, JsonSchemaTransformer, resolve_json_pointer
+from .._json_schema_keywords import iter_subschemas
+from .._utils import is_str_dict
 from ..exceptions import UserError
 from ..messages import (
     AudioUrl,
@@ -1160,7 +1163,36 @@ def _normalize_schema_value(key: str, value: Any) -> Any:
     return value
 
 
+def _without_dangling_mapping_entries(schema: dict[str, Any]) -> dict[str, Any]:
+    """A copy of `schema` without the `discriminator.mapping` entries that point into `$defs` it doesn't have."""
+    schema = deepcopy(schema)
+    pending: list[object] = [schema]
+    while pending:
+        if is_str_dict(node := pending.pop()):
+            pending.extend(iter_subschemas(node))
+            _drop_dangling_mapping_entries(node, schema)
+    return schema
+
+
+def _drop_dangling_mapping_entries(node: dict[str, object], root: dict[str, Any]) -> None:
+    discriminator = node.get('discriminator')
+    if not is_str_dict(discriminator) or not is_str_dict(mapping := discriminator.get('mapping')):
+        return
+    entries = {
+        tag: ref
+        for tag, ref in mapping.items()
+        if not (isinstance(ref, str) and ref.startswith('#/$defs/') and resolve_json_pointer(root, ref) is None)
+    }
+    if len(entries) != len(mapping):
+        discriminator = {key: value for key, value in discriminator.items() if key != 'mapping'}
+        if entries:
+            discriminator['mapping'] = entries
+        node['discriminator'] = discriminator
+
+
 def _schemas_match(local: dict[str, Any], remote: dict[str, Any]) -> bool:
+    # A tool can be stored with such entries, which `_prepared_parameters` leaves out of `local`.
+    remote = _without_dangling_mapping_entries(remote)
     return _normalize_schema_for_compare(local) == _normalize_schema_for_compare(remote)
 
 
