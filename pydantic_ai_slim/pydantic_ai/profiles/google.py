@@ -124,8 +124,10 @@ def _drop_unsupported_keyword_value(key: str, value: object, *, accepted_keyword
             for item in cast('list[dict[str, Any] | bool]', value)
             if item is not False
         ]
-    if key in _SCHEMA_VALUED_KEYWORDS and isinstance(value, dict):
-        return _drop_unsupported_schema_keywords(cast('dict[str, Any]', value), accepted_keywords=accepted_keywords)
+    if key in _SCHEMA_VALUED_KEYWORDS and (isinstance(value, dict) or (key == 'items' and value is True)):
+        return _drop_unsupported_subschema_keywords(
+            cast('dict[str, Any] | Literal[True]', value), accepted_keywords=accepted_keywords
+        )
     return value
 
 

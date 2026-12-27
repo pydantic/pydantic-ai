@@ -494,6 +494,14 @@ def test_schema_handles_boolean_property_schemas() -> None:
     }
 
 
+def test_schema_handles_true_items() -> None:
+    schema = rt_google._schema_from_json_schema(  # pyright: ignore[reportPrivateUsage]
+        {'type': 'object', 'properties': {'values': {'type': 'array', 'items': True}}}
+    )
+
+    assert schema.properties == {'values': genai_types.Schema(type=genai_types.Type.ARRAY, items=genai_types.Schema())}
+
+
 def test_schema_flattens_all_of_instead_of_erasing_it() -> None:
     """`Schema` can't express an intersection; its members merge rather than vanish.
 
