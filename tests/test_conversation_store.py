@@ -24,6 +24,7 @@ from pydantic_ai import (
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    RetryPromptPart,
     RunContext,
     TextPart,
     ToolCallPart,
@@ -52,7 +53,7 @@ from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_graph import End
 
 from ._inline_snapshot import snapshot
-from .conftest import conversation_view
+from .conftest import conversation_view, legacy_retry_prompt_part
 from .function_model_prefix import COMPACTION_REWRITES_HISTORY
 
 pytestmark = pytest.mark.anyio
@@ -1322,6 +1323,62 @@ async def test_a_tool_result_a_capability_clears_in_place_is_kept_as_it_was_retu
             'return call-2: fact 2',
             'text: done',
         ]
+    )
+
+
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+async def test_a_rewritten_retry_in_a_request_with_no_timestamp_is_stored_once() -> None:
+    retry = legacy_retry_prompt_part('not found, try again', tool_name='lookup', tool_call_id='call-1')
+    shortened = legacy_retry_prompt_part('[shortened]', tool_name='lookup', tool_call_id='call-1')
+
+    def shorten(messages: list[ModelMessage]) -> list[ModelMessage]:
+        return [
+            dataclasses.replace(message, parts=[shortened])
+            if isinstance(message, ModelRequest) and message.parts == [retry]
+            else message
+            for message in messages
+        ]
+
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('look it up')]),
+        ModelResponse(parts=[ToolCallPart('lookup', {'n': 1}, tool_call_id='call-1')]),
+        ModelRequest(parts=[retry]),
+        ModelResponse(parts=[TextPart('giving up')]),
+    ]
+    agent = Agent(FunctionModel(_LookUp()), capabilities=[ProcessHistory(shorten)])
+
+    result = await agent.run('go on', conversation=Conversation(conversation_id='c', messages=history))
+
+    assert shortened in [part for message in result.all_messages() for part in message.parts]
+    retries = [
+        part.content
+        for message in result.conversation.messages
+        for part in message.parts
+        if isinstance(part, RetryPromptPart)  # pyright: ignore[reportDeprecated]
+    ]
+    assert retries == ['not found, try again']
+
+
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+async def test_a_rewritten_return_reusing_the_id_of_a_dropped_one_keeps_both() -> None:
+    def drop_first_and_clear_second(messages: list[ModelMessage]) -> list[ModelMessage]:
+        second = messages[3]
+        assert isinstance(second, ModelRequest)
+        cleared = ToolReturnPart('lookup', '[cleared]', tool_call_id='X')
+        return [dataclasses.replace(second, parts=[cleared]), *messages[4:]]
+
+    history: list[ModelMessage] = [
+        ModelResponse(parts=[ToolCallPart('lookup', tool_call_id='X')]),
+        ModelRequest(parts=[ToolReturnPart('lookup', 'first', tool_call_id='X')]),
+        ModelResponse(parts=[ToolCallPart('lookup', tool_call_id='X')]),
+        ModelRequest(parts=[ToolReturnPart('lookup', 'second', tool_call_id='X')]),
+    ]
+    agent = Agent(FunctionModel(_LookUp()), capabilities=[ProcessHistory(drop_first_and_clear_second)])
+
+    result = await agent.run('go on', conversation=Conversation(conversation_id='c', messages=history))
+
+    assert conversation_view(result.conversation.messages) == snapshot(
+        ['call X', 'return X: first', 'call X', 'return X: second', 'user-prompt: go on', 'text: done']
     )
 
 
