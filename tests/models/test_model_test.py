@@ -899,20 +899,39 @@ def test_string_length_bounds_that_contradict_each_other():
         pytest.param(None, 0, 0, '', id='max-length-zero'),
         pytest.param(3, None, 0, 'aaa', id='min-length'),
         pytest.param(0, None, 0, 'a', id='min-length-zero'),
-        pytest.param(2.0, None, 0, 'aa', id='min-length-float'),
     ],
 )
 def test_untyped_argument_keeps_to_length_bounds(
-    min_length: float | None, max_length: int | None, seed: int, expected: str
+    min_length: int | None, max_length: int | None, seed: int, expected: str
 ):
     """A schema without a `type`, as an `Any` field produces, is filled with a string that fits."""
 
     class Currency(BaseModel):
-        # `Field` types `min_length` as `int`, but passes a float on to the schema
-        code: Any = Field(min_length=min_length, max_length=max_length)  # pyright: ignore[reportArgumentType]
+        code: Any = Field(min_length=min_length, max_length=max_length)
 
     result = Agent(TestModel(seed=seed), output_type=Currency).run_sync('currency')
     assert result.output.code == expected
+
+
+@pytest.mark.parametrize(
+    'code_schema',
+    [
+        pytest.param({'minLength': 2.5}, id='untyped'),
+        pytest.param({'type': 'string', 'minLength': 2.5}, id='string'),
+    ],
+)
+def test_fractional_min_length_is_rounded_up(code_schema: dict[str, object]):
+    calls: list[str] = []
+
+    def set_code(code: str) -> str:
+        calls.append(code)
+        return 'ok'
+
+    schema: dict[str, object] = {'type': 'object', 'required': ['code'], 'properties': {'code': code_schema}}
+    tool = Tool.from_schema(set_code, name='set_code', description=None, json_schema=schema)
+    Agent(TestModel(), tools=[tool]).run_sync('currency')
+
+    assert calls == ['aaa']
 
 
 @pytest.mark.parametrize(
@@ -929,7 +948,7 @@ def test_untyped_argument_keeps_to_length_bounds(
         ),
     ],
 )
-def test_string_length_bounds_reach_every_string(annotation: Any, seed: int, expected: str):
+def test_string_length_bounds_reach_every_string(annotation: TypeForm[object], seed: int, expected: str):
     currency = create_model('Currency', code=(annotation, ...))
 
     output = Agent(TestModel(seed=seed), output_type=currency).run_sync('currency').output
