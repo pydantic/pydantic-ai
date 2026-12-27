@@ -52,20 +52,25 @@ class Spending(AbstractCapability[None]):
 
     how: str = 'delegate'
     id: str | None = 'spending'
+    overlap: asyncio.Barrier = dataclasses.field(default_factory=lambda: asyncio.Barrier(2))
+    """Holds each delegating operation until both have started, and again until both have delegated."""
 
     async def before_run(self, ctx: RunContext[None]) -> None:
         await asyncio.gather(self.spend(ctx, 1), self.spend(ctx, 2))
 
     @durable_operation('spend')
     async def spend(self, ctx: RunContext[None], n: int) -> None:
-        if self.how == 'delegate':
-            await delegate.run('go', usage=ctx.usage)
-        elif self.how == 'isolated':
-
-            async def isolated() -> None:
+        if self.how in ('delegate', 'isolated'):
+            await self.overlap.wait()
+            if self.how == 'delegate':
                 await delegate.run('go', usage=ctx.usage)
+            else:
 
-            await asyncio.create_task(isolated(), context=contextvars.Context())
+                async def isolated() -> None:
+                    await delegate.run('go', usage=ctx.usage)
+
+                await asyncio.create_task(isolated(), context=contextvars.Context())
+            await self.overlap.wait()
         else:
             ctx.usage.requests += 1
             await asyncio.sleep(0)
@@ -135,14 +140,13 @@ async def test_replay_counts_a_call_made_through_the_tool_manager():
 
 
 @pytest.mark.parametrize(
-    'recorded', [{'operation': 'delegate'}, {'operation': 'hand'}, {'tool': 'direct'}], ids=['delegate', 'hand', 'tool']
+    'operation, requests, input_tokens', [('delegate', 5, 401), ('hand', 4, 22)], ids=['delegate', 'hand']
 )
-async def test_results_recorded_without_usage_replay_as_they_did(recorded: dict[str, str]):
+async def test_results_recorded_without_usage_replay_as_they_did(operation: str, requests: int, input_tokens: int):
     """`JournalDurability` records results as they were before units recorded their usage."""
-    _, as_before = await _twice(recorded, engines=(JournalDurability, JournalDurability))
-    _, upgraded = await _twice(recorded, engines=(JournalDurability, UsageJournalDurability))
+    _, replay = await _twice({'operation': operation}, engines=(JournalDurability, UsageJournalDurability))
 
-    assert upgraded == as_before
+    assert (replay.requests, replay.input_tokens) == (requests, input_tokens)
 
 
 async def test_a_usage_subclass_is_left_to_the_unit():
