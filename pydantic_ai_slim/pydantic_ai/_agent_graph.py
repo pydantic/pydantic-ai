@@ -1695,9 +1695,10 @@ class GraphAgentState:
     Nothing in Pydantic AI reads them.
     """
     last_model_request_forced_tool_choice: bool = False
-    """Whether the latest request attempt sent a tool choice that Pydantic AI forced itself.
+    """Internal: whether the latest request attempt is known to have sent a tool choice that Pydantic AI forced itself.
 
-    Only the output retries error message reads it.
+    Only the output retries error message reads it. `False` can also mean it isn't known; see
+    `_sends_forced_tool_choice`.
     """
     default_output_modes: dict[str, StructuredOutputMode] = dataclasses.field(
         default_factory=dict[str, StructuredOutputMode]
