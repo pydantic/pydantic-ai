@@ -13,6 +13,7 @@ from .._inline_snapshot import snapshot
 from ..conftest import try_import
 
 with try_import() as imports_successful:
+    from pydantic_evals import Case, Dataset
     from pydantic_evals.evaluators._run_evaluator import run_evaluator
     from pydantic_evals.evaluators.context import EvaluatorContext
     from pydantic_evals.evaluators.evaluator import (
@@ -522,6 +523,7 @@ BOOL_LIKE_FACTORIES = [
 ]
 
 
+# A bool-like value is outside `EvaluationReason`'s declared type, and converting it is what is under test.
 @pytest.mark.parametrize('make_false', BOOL_LIKE_FACTORIES)
 async def test_bool_like_scalar_is_recorded_as_a_bool(make_false: Callable[[], object]):
     value = make_false()
@@ -537,6 +539,27 @@ async def test_bool_like_scalar_is_recorded_as_a_bool(make_false: Callable[[], o
         assert [result.value for result in results] == [False]
         # `0.0 == False`, so the equality above does not tell a score from an assertion.
         assert results[0].value is False
+
+
+@pytest.mark.parametrize('make_false', BOOL_LIKE_FACTORIES)
+async def test_bool_like_false_fails_the_report(make_false: Callable[[], object]):
+    value = make_false()
+
+    @dataclass
+    class Check(Evaluator):
+        def evaluate(self, ctx: EvaluatorContext) -> EvaluatorOutput:
+            return value  # pyright: ignore[reportReturnType]
+
+    async def task(inputs: str) -> str:
+        return inputs
+
+    dataset = Dataset(name='bool-like', cases=[Case(name='case', inputs='x')], evaluators=[Check()])
+    report = await dataset.evaluate(task, progress=False)
+    case = report.cases[0]
+    assert case.assertions['Check'].value is False
+    assert case.scores == {}
+    with pytest.raises(AssertionError):
+        report.assert_passed()
 
 
 async def test_numpy_integer_scalar_stays_a_score():

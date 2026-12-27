@@ -156,7 +156,7 @@ _EVALUATOR_OUTPUT_ADAPTER = TypeAdapter[EvaluatorOutput](
 
 @runtime_checkable
 class _ArrayLike(Protocol):
-    """A NumPy scalar or array, matched by its members so that NumPy is never imported."""
+    """Anything with `ndim` and `item()`, such as a NumPy scalar or array, matched without importing NumPy."""
 
     @property
     def ndim(self) -> int: ...
@@ -175,6 +175,7 @@ def _convert_bool_like(value: _ValueT) -> _ValueT | bool:
     if isinstance(value, EvaluationReason):
         converted = _convert_bool_like(value.value)
         return value if converted is value.value else replace(value, value=converted)
+    # Plain values skip the runtime protocol check.
     if not isinstance(value, (bool, int, float, str)) and isinstance(value, _ArrayLike) and value.ndim == 0:
         item = value.item()
         if isinstance(item, bool):
