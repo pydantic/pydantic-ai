@@ -89,7 +89,7 @@ from pydantic_graph.paths import (
     TransformMarker,
 )
 from pydantic_graph.step import NodeStep, Step, StepContext, StepFunction, StepNode, StreamFunction
-from pydantic_graph.util import TypeOrTypeExpression, get_callable_name, unpack_type_expression
+from pydantic_graph.util import TypeExpression, TypeOrTypeExpression, get_callable_name, unpack_type_expression
 
 # -- TypeVars ----------------------------------------------------------------
 
@@ -1929,7 +1929,7 @@ class GraphBuilder(Generic[StateT, DepsT, GraphInputT, GraphOutputT]):
         decision = self.decision()
         node_types = {d.node_type for d in destinations if isinstance(d, NodeStep)}
         for destination in destinations:
-            source: type[object] = NoneType
+            source: TypeOrTypeExpression[object] = NoneType
             matches: Callable[[object], bool] | None = None
             # A `NodeStep` routes by the node it returns, so its decision only exists for parent-fork finding.
             # Any other step's output goes through the decision, which has to match it.
@@ -1938,7 +1938,8 @@ class GraphBuilder(Generic[StateT, DepsT, GraphInputT, GraphOutputT]):
                     source = destination.node_type
                     matches = self._nearest_type_is(destination.node_type, node_types)
                 elif destination is self.end_node:
-                    source = End
+                    # A step that returns a bare `None`, against its hint, ends the run when `End` is listed first.
+                    source = TypeExpression[End | None] if destination is destinations[0] else End
             decision = decision.branch(self.match(source, matches=matches).to(destination))
         return decision
 

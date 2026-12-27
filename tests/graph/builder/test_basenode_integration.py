@@ -873,3 +873,13 @@ async def test_union_step_with_step_node_member() -> None:
     )
 
     assert await g.build().run() == 'finish 1'
+
+
+async def test_union_step_returning_none_ends_run_when_end_is_listed_first() -> None:
+    async def create(ctx: StepContext[None, None, None]) -> End[int] | UnionFinish:
+        return None  # pyright: ignore[reportReturnType]
+
+    g = GraphBuilder(output_type=object)
+    g.add(g.node(UnionFinish), g.edge_from(g.start_node).to(g.step(create)))
+
+    assert await g.build().run() is None
