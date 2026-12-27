@@ -430,6 +430,43 @@ async def test_span_node_matches_native_sequence_attributes():
 
 
 @pytest.mark.parametrize(
+    'stored,expected,matches',
+    [
+        pytest.param(1, True, False, id='int-vs-true'),
+        pytest.param(True, 1, False, id='bool-vs-int'),
+        pytest.param(0, False, False, id='int-vs-false'),
+        pytest.param(1.0, True, False, id='float-vs-true'),
+        pytest.param('{"v": 1}', {'v': True}, False, id='json-dict'),
+        pytest.param('{"v": [{"w": true}]}', {'v': [{'w': 1}]}, False, id='json-nested'),
+        pytest.param('[true, 2]', [1, 2], False, id='json-list'),
+        pytest.param({'v': 1}, {'v': True}, False, id='native-dict'),
+        pytest.param((1, 2), [True, 2], False, id='tuple-vs-list'),
+        pytest.param((True, 2), (1, 2), False, id='tuple-vs-tuple'),
+        pytest.param({'v': (1, {'w': True})}, {'v': (1, {'w': 1})}, False, id='nested-tuple'),
+        pytest.param(True, True, True, id='bool'),
+        pytest.param(1, 1.0, True, id='int-vs-float'),
+        pytest.param('{"v": 1}', {'v': 1.0}, True, id='json-int-vs-float'),
+        pytest.param((1, True), [1.0, True], True, id='tuple-mixed'),
+    ],
+)
+def test_span_node_attribute_boolean_does_not_match_number(
+    stored: AttributeValue, expected: AttributeValue, matches: bool
+):
+    """Attribute matching is an in-memory comparison: there is no provider request for a cassette to record."""
+    timestamp = datetime(2026, 1, 1, tzinfo=UTC)
+    node = SpanNode(
+        name='span',
+        trace_id=1,
+        span_id=1,
+        parent_span_id=None,
+        start_timestamp=timestamp,
+        end_timestamp=timestamp,
+        attributes={'value': stored},
+    )
+    assert node.matches(SpanQuery(has_attributes={'value': expected})) is matches
+
+
+@pytest.mark.parametrize(
     'attribute_value,expected',
     [
         pytest.param([1, 2], [1, 2], id='flat-sequence'),
