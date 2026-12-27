@@ -295,9 +295,26 @@ async def test_image_of_listed_media_type_is_sent():
             ModelProfile(supported_audio_media_types=frozenset({'audio/wav'})),
             id='audio/x-wav',
         ),
+        pytest.param(
+            BinaryContent(b'aiff', media_type='audio/x-aiff'),
+            ModelProfile(supported_audio_media_types=frozenset({'audio/aiff'})),
+            id='audio/x-aiff',
+        ),
+        pytest.param(
+            AudioUrl('https://example.com/a.aif'),
+            ModelProfile(supported_audio_media_types=frozenset({'audio/aiff'})),
+            id='aif-url',
+        ),
+        pytest.param(
+            BinaryContent(b'mkv', media_type='video/matroska'),
+            ModelProfile(supported_video_media_types=frozenset({'video/x-matroska'})),
+            id='video/matroska',
+        ),
     ],
 )
-async def test_file_of_a_common_alias_is_judged_as_its_media_type(file: BinaryContent, profile: ModelProfile):
+async def test_file_of_a_common_alias_is_judged_as_its_media_type(
+    file: BinaryContent | AudioUrl, profile: ModelProfile
+):
     """`image/jpg` is judged as JPEG: OpenAI, Gemini, xAI and Mistral read it, and Anthropic and Bedrock are sent `image/jpeg`."""
     sent: list[list[ModelMessage]] = []
     agent = agent_with_tool_file(FunctionModel(calls_get_file_then(sent), profile=profile), file)

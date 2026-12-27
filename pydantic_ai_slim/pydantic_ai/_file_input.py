@@ -59,17 +59,17 @@ _MEDIA_TYPE_ALIASES = {
     'audio/x-aiff': 'audio/aiff',
     'video/matroska': 'video/x-matroska',
 }
-"""Spellings in common use, each mapped to the one that profiles and adapters list."""
+"""Spellings in common use, each mapped to its canonical media type, the one that profiles and adapters list."""
 
 
-def registered_media_type(media_type: str) -> str:
-    """`media_type` under its listed spelling when it's one of a few common aliases, such as `image/jpg`."""
+def canonical_media_type(media_type: str) -> str:
+    """The canonical media type for `media_type` when it's one of a few common aliases, such as `image/jpg`."""
     return _MEDIA_TYPE_ALIASES.get(media_type, media_type)
 
 
 def media_type_supported(media_type: str, supported: frozenset[str]) -> bool:
-    """Whether `supported` lists `media_type` as given or under the spelling it's an alias of."""
-    return media_type in supported or registered_media_type(media_type) in supported
+    """Whether `supported` lists `media_type` as given or as its canonical media type."""
+    return media_type in supported or canonical_media_type(media_type) in supported
 
 
 def unsupported_file_input(item: SendableFile, profile: ModelProfile) -> str | None:
@@ -78,7 +78,7 @@ def unsupported_file_input(item: SendableFile, profile: ModelProfile) -> str | N
     A file is judged by its kind's flag, then by its media type when the profile lists the media types it reads
     for that kind (`supported_image_media_types` and the others): one outside the set can't be read. Without a
     set, a file is judged by its kind alone. Documents are judged by media type only for the types
-    `DocumentMediaType` lists. A few common aliases, such as `image/jpg`, also count as the type they're an alias of.
+    `DocumentMediaType` lists. A few common aliases, such as `image/jpg`, count as their canonical media type.
     A URL whose media type can't be inferred, or is of another kind, is judged by kind alone. Binary content
     that is neither an image, audio, video nor a document is left to the model adapter.
     """
@@ -127,7 +127,7 @@ def file_input_feature(item: SendableFile | UploadedFile) -> ModelFeature:
 
 
 def _unsupported_media_type(media_type: str, kind: FileInputKind, supported: frozenset[str]) -> str | None:
-    judged_as = registered_media_type(media_type)
+    judged_as = canonical_media_type(media_type)
     if kind == 'document':
         if judged_as not in KNOWN_DOCUMENT_MEDIA_TYPES:
             return None

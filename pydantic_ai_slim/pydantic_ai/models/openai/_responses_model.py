@@ -56,7 +56,7 @@ from pydantic_core import to_json
 from typing_extensions import TypedDict
 
 from ... import ModelHTTPError, UnexpectedModelBehavior, _utils, usage
-from ..._file_input import NamedToolFiles, registered_media_type, unsupported_file_input
+from ..._file_input import NamedToolFiles, canonical_media_type, unsupported_file_input
 from ..._http import to_httpx2_timeout
 from ..._instrumentation import current_model_request_span
 from ..._run_context import RunContext
@@ -4127,7 +4127,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             supported = profile.get('supported_audio_media_types', _INPUT_AUDIO_MEDIA_TYPES)
             if not profile.get('supports_audio_file_input', True):
                 unsupported = 'audio files'
-            elif registered_media_type(item.media_type) not in supported:
+            elif canonical_media_type(item.media_type) not in supported:
                 unsupported = f'{item.media_type} files'
             else:
                 return
@@ -4188,7 +4188,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         elif isinstance(item, AudioUrl):
             # `input_audio` takes data URLs only. The server's content type can differ from the URL's extension.
             downloaded = await _download_item(item, data_format='base64')
-            media_type = registered_media_type(downloaded['data_type'])
+            media_type = canonical_media_type(downloaded['data_type'])
             if media_type not in _INPUT_AUDIO_MEDIA_TYPES:
                 raise UserError(
                     f'OpenAI Responses cannot read {downloaded["data_type"]} audio, downloaded from an `AudioUrl`.'
@@ -4438,8 +4438,8 @@ def binary_content_to_response_content(
             filename=f'filename.{item.format}',
         )
     elif item.is_audio:
-        # `input_audio` reads the registered media type, such as `audio/wav` for `audio/x-wav`.
-        media_type = registered_media_type(item.media_type)
+        # `input_audio` reads the canonical media type, such as `audio/wav` for `audio/x-wav`.
+        media_type = canonical_media_type(item.media_type)
         return ResponseInputAudioParam(type='input_audio', audio_url=f'data:{media_type};base64,{item.base64}')
     elif item.is_video:
         raise _FeatureUnsupportedNotImplementedError(

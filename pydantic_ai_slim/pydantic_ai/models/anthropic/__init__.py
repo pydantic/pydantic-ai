@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any, Literal, TypeAlias, TypeVar, assert_never
 
 from ... import UnexpectedModelBehavior, _utils, usage
 from ..._context_size import mark_context_input_tokens
-from ..._file_input import file_input_feature, registered_media_type
+from ..._file_input import canonical_media_type, file_input_feature
 from ..._http import to_httpx2_timeout
 from ..._instrumentation import current_model_request_span
 from ..._media_types import guess_media_type
@@ -4443,7 +4443,7 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
             return BetaImageBlockParam(
                 source={
                     'data': base64.b64encode(data).decode(),
-                    'media_type': registered_media_type(media_type),
+                    'media_type': canonical_media_type(media_type),
                     'type': 'base64',
                 },  # pyright: ignore[reportArgumentType]
                 type='image',

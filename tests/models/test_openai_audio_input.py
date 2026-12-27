@@ -247,23 +247,6 @@ def test_audio_alias_listed_in_profile_is_supported(media_type: str):
     assert unsupported_file_input(BinaryContent(b'', media_type='audio/x-m4a'), profile) is None
 
 
-@pytest.mark.parametrize(
-    ('item', 'listed'),
-    [
-        (BinaryContent(b'', media_type='audio/x-aiff'), 'audio/aiff'),
-        (AudioUrl('https://example.com/a.aif'), 'audio/aiff'),
-        (BinaryContent(b'', media_type='video/matroska'), 'video/x-matroska'),
-    ],
-)
-def test_aiff_and_matroska_alias_listed_in_profile_is_supported(item: AudioUrl | BinaryContent, listed: str):
-    """Not a VCR test: a profile check makes no request."""
-
-    profile = ModelProfile(
-        supported_audio_media_types=frozenset({listed}), supported_video_media_types=frozenset({listed})
-    )
-    assert unsupported_file_input(item, profile) is None
-
-
 async def test_openai_responses_uploaded_audio_alias(allow_model_requests: None):
     """Not a VCR test: cassette matching ignores the `input` body, so only the sent kwargs pin the part."""
 
