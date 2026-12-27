@@ -358,6 +358,7 @@ async def test_evaluate_decorator_async_callable_instance():
 
 
 async def test_evaluate_decorator_type_checking_only_hint(tmp_path: Path):
+    """Not a VCR test: the decorator wraps a local function and makes no provider request."""
     # This module's `from __future__ import annotations` would hide the bug, so the function has its own.
     module = tmp_path / 'lazy_task.py'
     module.write_text(

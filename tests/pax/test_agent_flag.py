@@ -220,6 +220,7 @@ def test_import_agent_errors(path: str, error: type[Exception], message: str) ->
 
 
 def test_import_agent_factory_with_type_checking_only_return_hint(fixture_module: Path) -> None:
+    """Not a VCR test: factory resolution is local and makes no model request."""
     (fixture_module / 'clai_agent_flag_lazy.py').write_text(
         lazy_hint_source(
             'from typing import TYPE_CHECKING\n'

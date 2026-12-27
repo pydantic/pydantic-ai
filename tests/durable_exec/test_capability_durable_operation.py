@@ -476,6 +476,7 @@ async def test_capability_operation_is_direct_outside_durable_context() -> None:
 
 
 async def test_capability_operation_type_checking_only_hint(tmp_path: Path) -> None:
+    """Not a VCR test: binding the operation call is local, so there is no provider exchange to record."""
     # This module's `from __future__ import annotations` would hide the bug, so the capability has its own.
     module = tmp_path / 'lazy_capability.py'
     module.write_text(

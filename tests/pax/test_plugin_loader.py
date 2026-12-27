@@ -362,6 +362,7 @@ async def test_add_keeps_settings_the_plugin_saves_while_activating(
 async def test_capability_class_with_type_checking_only_hint(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, body: str
 ) -> None:
+    """Not a VCR test: loading a capability class makes no model request."""
     header = (
         'from dataclasses import dataclass\n'
         'from typing import TYPE_CHECKING\n'
