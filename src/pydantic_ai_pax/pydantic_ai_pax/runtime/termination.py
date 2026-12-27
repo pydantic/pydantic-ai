@@ -135,5 +135,6 @@ if sys.platform != 'win32':  # pragma: no branch
             return exc.args[0] == errno.EIO
         # The signal can come before the terminal's settings stop being readable, when only a poll tells.
         poll = select.poll()
-        poll.register(fd, 0)
+        # macOS reports nothing for an empty mask, not even `POLLHUP`.
+        poll.register(fd, select.POLLHUP)
         return any(event & select.POLLHUP for _, event in poll.poll(0))
