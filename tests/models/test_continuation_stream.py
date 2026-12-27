@@ -1654,7 +1654,7 @@ class _RaisingGetStream(StreamedResponse):
     events: list[ModelResponseStreamEvent] = field(default_factory=list[ModelResponseStreamEvent])
 
     @property
-    def model_name(self) -> str:
+    def model_name(self) -> str:  # pragma: no cover
         return 'raising-get'
 
     @property
