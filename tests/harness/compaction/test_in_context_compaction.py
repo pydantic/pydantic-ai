@@ -720,6 +720,20 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
             attributes['gen_ai.aggregated_usage.output_tokens'],
         ) == (result.usage.input_tokens, result.usage.output_tokens)
 
+    @pytest.mark.skipif(not logfire_installed(), reason='logfire not installed')
+    async def test_an_unused_record_is_on_the_run_span(self, capfire: CaptureLogfire):
+        agent = Agent(FunctionModel(Recorder(record='no record')), capabilities=[InContextCompaction(), Summarize()])
+        agent.instrument = InstrumentationSettings()
+
+        result = await agent.run('next', message_history=history(), compact={'reason': 'threshold'})
+
+        [span] = [span for span in capfire.exporter.exported_spans_as_dict() if span['name'] == 'invoke_agent agent']
+        attributes = span['attributes']
+        assert (
+            attributes['gen_ai.aggregated_usage.input_tokens'],
+            attributes['gen_ai.aggregated_usage.output_tokens'],
+        ) == (result.usage.input_tokens, result.usage.output_tokens)
+
     async def test_manual_raises_a_failed_record_request(self):
         recorder = Recorder(record=ModelAPIError('function', 'overloaded'))
         agent = Agent(FunctionModel(recorder), capabilities=[InContextCompaction(), Summarize()])

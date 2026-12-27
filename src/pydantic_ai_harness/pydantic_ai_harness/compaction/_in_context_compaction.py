@@ -477,7 +477,7 @@ def _count_unused(ctx: RunContext[AgentDepsT], response: ModelResponse) -> None:
     if usage.cost is None:
         with suppress(LookupError):
             usage.cost = response.cost().total_price
-    ctx.usage.incr(usage)
+    record_usage(ctx.usage, usage)
     # An agent run always has usage limits.
     if ctx.usage_limits is not None:  # pragma: no branch
         ctx.usage_limits.check_tokens(ctx.usage)
