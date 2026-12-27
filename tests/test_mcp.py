@@ -1393,6 +1393,8 @@ class TestMCPToolsetIntegration:
                 assert not toolset.is_running
                 await stopped.wait()
                 assert not toolset.client.is_connected()
+                async with toolset:
+                    assert toolset.client.is_connected()
 
     @pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio')
     async def test_second_native_cancel_during_exit_stops_stdio_server(self):

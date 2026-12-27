@@ -15,6 +15,7 @@ from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapp
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
+from types import TracebackType
 from typing import (
     TYPE_CHECKING,
     Annotated,
@@ -1741,7 +1742,8 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         # Shielded so an exit inside a cancelled scope still releases its entry and closes the session.
         with anyio.CancelScope(shield=True):
             # The shield doesn't stop a native `Task.cancel()`. One that lands here would skip the release and
-            # leave the session open, so wait for the lock anyway and raise it after the release.
+            # leave the session open, so wait for the lock anyway and raise it after the release. One that lands
+            # later, in `aclose()`, is up to each exit on the stack to survive.
             cancellation: asyncio.CancelledError | None = None
             while True:
                 try:
@@ -2365,10 +2367,13 @@ async def _enter_client_exiting_in_own_task(client: FastMCPClient[Any], exit_sta
     """
     await client.__aenter__()
 
-    async def close() -> None:
-        await asyncio.shield(asyncio.create_task(client.__aexit__(None, None, None)))  # pyright: ignore[reportUnknownMemberType]
+    async def close(exc_type: type[BaseException] | None, exc: BaseException | None, tb: TracebackType | None) -> None:
+        exiting = asyncio.create_task(client.__aexit__(exc_type, exc, tb))  # pyright: ignore[reportUnknownMemberType]
+        # Unlike awaiting the task, or a shield of it, waiting leaves it running when this task is cancelled.
+        await asyncio.wait((exiting,))
+        exiting.result()
 
-    exit_stack.push_async_callback(close)
+    exit_stack.push_async_exit(close)
 
 
 async def _hold_client(client: FastMCPClient[Any], exit_stack: AsyncExitStack) -> None:
