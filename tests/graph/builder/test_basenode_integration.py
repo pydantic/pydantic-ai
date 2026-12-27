@@ -5,7 +5,7 @@ from __future__ import annotations
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from functools import partial
+from functools import partial, update_wrapper
 from importlib import import_module
 from pathlib import Path
 from typing import Annotated, Any
@@ -770,3 +770,22 @@ async def test_function_step_annotation_error_raises() -> None:
     g = GraphBuilder(output_type=int)
     with pytest.raises(TypeError, match='unsupported operand'):
         g.add(g.edge_from(g.start_node).to(g.step(broken)))
+
+
+class Decorated:
+    def __init__(self, func: Callable[[object], Any]) -> None:
+        update_wrapper(self, func)
+        self.func = func
+
+    async def __call__(self, ctx: object) -> object:
+        return await self.func(ctx)  # pragma: no cover
+
+
+async def test_decorated_callable_step_annotation_error_raises() -> None:
+    async def create(ctx: object) -> CallableStepFinish | 1:  # pyright: ignore[reportGeneralTypeIssues,reportUnknownParameterType]
+        return CallableStepFinish(1)  # pragma: no cover
+
+    g = GraphBuilder(output_type=int)
+    step: Step[None, None, None, Any] = g.step(Decorated(create), node_id='create')  # pyright: ignore[reportUnknownArgumentType]
+    with pytest.raises(TypeError, match='unsupported operand'):
+        g.add(g.edge_from(g.start_node).to(step))

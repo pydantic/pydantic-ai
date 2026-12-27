@@ -227,7 +227,9 @@ node instances and supply their constructor arguments. Connect `g.start_node` ex
 Complete discovery before calling `g.build()`.
 
 A step that is a callable instance or a `functools.partial` needs an explicit outgoing edge,
-even when it returns a `BaseNode`, because no edge is inferred from its return hint.
+even when it returns a `BaseNode`, unless it carries a wrapped function's annotations, as
+`functools.update_wrapper` gives it. Such a step gets an inferred edge, so adding one by hand runs
+the target twice.
 
 ### Nodes in separate modules
 
