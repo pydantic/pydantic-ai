@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING, Literal, TypeAlias
 
 from typing_extensions import TypedDict
 
-from ._http import legacy_httpx
+from ._http import httpx_module
 
 if TYPE_CHECKING:
     # TODO(v3): type `timeout` as `float | httpx2.Timeout`. Without legacy `httpx`, type checkers resolve this
@@ -15,7 +15,7 @@ if TYPE_CHECKING:
 else:
     # Legacy HTTPX is optional: without it no `Timeout` instance can reach `ModelSettings`, so the
     # union member collapses onto the numeric one it already allows.
-    Timeout = legacy_httpx.Timeout if legacy_httpx is not None else float
+    Timeout = httpx_module.Timeout if httpx_module is not None else float
 
 ThinkingEffort: TypeAlias = Literal['minimal', 'low', 'medium', 'high', 'xhigh', 'max']
 """The string effort levels for thinking/reasoning configuration."""

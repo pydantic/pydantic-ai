@@ -105,7 +105,7 @@ from .._http import (
     DEFAULT_MAX_KEEPALIVE_CONNECTIONS,
     ConnectPoolTimeoutCap,
     create_async_httpx2_client as create_async_httpx2_client,
-    legacy_httpx,
+    httpx_module,
 )
 from .._instructions import (
     InstructionValues,
@@ -278,7 +278,7 @@ else:
     # Legacy HTTPX is optional, so this module has to import without it. The annotation then degrades
     # to `object`, dropping static checking of what `create_async_http_client` hands back — the client
     # its caller owns and closes. Calling it without legacy HTTPX still raises (see its body).
-    AsyncClient = legacy_httpx.AsyncClient if legacy_httpx is not None else object
+    AsyncClient = httpx_module.AsyncClient if httpx_module is not None else object
 
 # Set at Vertex AI's documented 500 MiB request payload limit, the largest of OpenAI, Anthropic, the Gemini API and
 # Vertex AI. Files are sent base64-encoded, so the request body is about a third larger than the bytes counted here.

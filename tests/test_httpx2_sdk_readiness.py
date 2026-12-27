@@ -341,25 +341,37 @@ def test_safe_download_works_without_legacy_httpx(httpx_free_run: subprocess.Com
     _assert_stage_passed(httpx_free_run, 'safe_download')
 
 
-# `alias_httpx()` has to run before anything imports `httpx`, which this test process already has.
-_HTTPX_ALIASED_CORE = """
+@pytest.mark.subprocess(reason='`httpx2.alias_httpx()` must run before anything imports `httpx`')
+def test_imports_when_httpx_is_aliased_to_httpx2() -> None:
+    script = """
 import warnings
 
 import httpx2
 
 httpx2.alias_httpx()
 
+from pydantic import BaseModel
+
 from pydantic_ai import _ssrf
 from pydantic_ai._http import warn_if_legacy_httpx_client
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
+from pydantic_ai.settings import ModelSettings
 
 with warnings.catch_warnings():
     warnings.simplefilter('error', PydanticAIDeprecationWarning)
     warn_if_legacy_httpx_client(httpx2.AsyncClient(), consumer='test', stacklevel=1)
-"""
 
-# GitHub Models is the one provider that asserts which client class it rebuilds when it is entered again.
-_HTTPX_ALIASED_GITHUB = """
+
+class Holder(BaseModel, arbitrary_types_allowed=True):
+    settings: ModelSettings
+
+
+timeout = httpx2.Timeout(1)
+assert Holder(settings={'timeout': timeout}).settings.get('timeout') is timeout
+"""
+    # GitHub Models checks the class of the client it rebuilds when it is entered again.
+    if openai_imports_successful():
+        script += """
 import asyncio
 
 from pydantic_ai.providers.github import GitHubProvider
@@ -376,13 +388,6 @@ async def enter_twice():
 
 asyncio.run(enter_twice())
 """
-
-
-@pytest.mark.subprocess(reason='`httpx2.alias_httpx()` must run before anything imports `httpx`')
-def test_imports_when_httpx_is_aliased_to_httpx2() -> None:
-    script = _HTTPX_ALIASED_CORE
-    if openai_imports_successful():
-        script += _HTTPX_ALIASED_GITHUB
     run = subprocess.run([sys.executable, '-c', script], capture_output=True, text=True)
     assert run.returncode == 0, run.stderr
 
