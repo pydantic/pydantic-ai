@@ -2128,10 +2128,14 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             create_params, model_settings = await self._prepare_responses_create(
                 messages, given_settings, model_request_parameters, skip_cut_off=True
             )
-            return await self._create_over_http(create_params, stream, model_settings, model_request_parameters)
+            resent = await self._create_over_http(create_params, stream, model_settings, model_request_parameters)
         except Exception:
             # The caller gets the refusal of the request they made, not the failure of this attempt to recover.
             raise refusal
+        # An Azure content filter refusal comes back as a response rather than an exception.
+        if isinstance(resent, ModelResponse):
+            raise refusal
+        return resent
 
     async def _create_over_http(
         self,
@@ -2179,8 +2183,8 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         either way it rejects the request that continues from it
         (https://github.com/pydantic/pydantic-ai/issues/15816). Whether it did can only be told from its answer, so
         the request goes out as usual, and a rejected one is sent once more, continuing from no cut-off response. If
-        that fails too, the first rejection is raised. The guard is the request's shape, not the error's wording, as
-        for Anthropic's rejected container (`models/anthropic/_containers.py`).
+        the resend is rejected too, the first rejection is raised. The guard is the request's shape, not the error's
+        wording, as for Anthropic's rejected container (`models/anthropic/_containers.py`).
 
         The repeat applies only when the setting is `'auto'`: with a concrete ID, the rejection is raised, even when
         the request continued from a response in the history.

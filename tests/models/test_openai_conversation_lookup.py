@@ -29,6 +29,8 @@ from pydantic_ai import (
     UsageLimitExceeded,
     capture_run_messages,
 )
+from pydantic_ai.models.fallback import FallbackModel
+from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import UsageLimits
 
 from .._inline_snapshot import snapshot
@@ -36,9 +38,10 @@ from ..conftest import IsStr, RequestCapture, message, try_import
 from .test_openai_responses import _failed_response_json, _sse  # pyright: ignore[reportPrivateUsage]
 
 with try_import() as imports_successful:
-    from openai import AsyncOpenAI
+    from openai import AsyncAzureOpenAI, AsyncOpenAI
 
     from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings
+    from pydantic_ai.providers.azure import AzureProvider
     from pydantic_ai.providers.openai import OpenAIProvider
 
 pytestmark = [
@@ -992,6 +995,49 @@ async def test_openai_previous_response_id_auto_raises_the_first_refusal_when_th
 
     assert exc_info.value.status_code == 400
     assert exc_info.value.body == _REFUSALS['not-stored'][1]
+    assert len(transport.bodies) == 3
+
+
+@pytest.mark.vcr(ignore_hosts=['test.openai.azure.com'])
+@pytest.mark.parametrize('mode', ['run', 'stream', 'fallback'])
+async def test_openai_previous_response_id_auto_raises_the_first_refusal_when_azure_filters_the_resend(
+    allow_model_requests: None, mode: str
+):
+    """An Azure content filter refusal of the resend is returned as a response, not raised. The caller still gets the
+    first refusal, so a `FallbackModel` moves on to its next model.
+
+    A mock transport stands in for a cassette: no real provider drops a stream on demand.
+    """
+    content_filter = httpx2.Response(400, json={'error': {'code': 'content_filter', 'message': 'Filtered.'}})
+    transport = _ConversationTransport(
+        turns=[_cut_off_turn('text'), _refusal('not-stored'), content_filter], conversation_items=[]
+    )
+    async with AsyncAzureOpenAI(
+        api_key='test',
+        azure_endpoint='https://test.openai.azure.com',
+        api_version='v1',
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(transport.handle)),
+    ) as azure_client:
+        model = OpenAIResponsesModel('gpt-5', provider=AzureProvider(openai_client=azure_client))
+        settings = OpenAIResponsesModelSettings(openai_previous_response_id='auto')
+        agent = Agent(model, model_settings=settings)
+        with capture_run_messages() as history, pytest.raises(ModelAPIError):
+            async with agent.run_stream('Look up a value') as result:
+                await result.get_output()  # pragma: no cover
+
+        if mode == 'fallback':
+            fallback = FallbackModel(model, TestModel(custom_output_text='fallback'))
+            continued = await agent.run('Continue', message_history=history, model=fallback)
+            assert continued.output == 'fallback'
+        else:
+            with pytest.raises(ModelHTTPError) as exc_info:
+                if mode == 'stream':
+                    async with agent.run_stream('Continue', message_history=history) as result:
+                        await result.get_output()  # pragma: no cover
+                else:
+                    await agent.run('Continue', message_history=history)
+            assert exc_info.value.body == _REFUSALS['not-stored'][1]
+
     assert len(transport.bodies) == 3
 
 
