@@ -964,14 +964,15 @@ class _JsonSchemaTestData:
             return value
 
         # From seed `len(_chars)` on, `_char()` is several characters, which can overshoot `maxLength`. Instead, write
-        # the seed in base `len(_chars)`, lowest digit first, adding that digit to each of the others: seeds get
-        # distinct strings as far as the length allows, and a seed below the base repeats one character, as above.
+        # the seed in base `len(_chars)`, lowest digit first, and shift every other digit by that lowest one: a seed
+        # below the base still repeats one character, and no other seed within the length's range gets the same string.
         rest = self.seed
-        first = rest % len(_chars)
+        lowest = rest % len(_chars)
         chars: list[str] = []
         for index in range(int(max_len) if min_len is None else min_len):
             rest, digit = divmod(rest, len(_chars))
-            chars.append(_chars[(digit + first) % len(_chars) if index else digit])
+            shift = lowest if index else 0
+            chars.append(_chars[(digit + shift) % len(_chars)])
         return ''.join(chars)
 
     def _int_gen(self, schema: dict[str, Any]) -> int:

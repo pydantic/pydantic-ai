@@ -839,16 +839,33 @@ def test_string_length_bounds_at_high_seeds(min_length: int | None, max_length: 
     assert outputs == expected
 
 
-def test_string_length_bounds_keep_seeds_distinct():
+@pytest.mark.parametrize(
+    ('min_length', 'max_length', 'length'),
+    [
+        pytest.param(2, 2, 2, id='fixed'),
+        pytest.param(None, 1, 1, id='max-only'),
+        pytest.param(2, 3, 2, id='range'),
+    ],
+)
+def test_string_length_bounds_keep_seeds_distinct(min_length: int | None, max_length: int, length: int):
     """Every seed gets its own string, as far as the length allows."""
+    code: dict[str, object] = {'type': 'string', 'maxLength': max_length}
+    if min_length is not None:
+        code['minLength'] = min_length
+    schema = {'type': 'object', 'required': ['code'], 'properties': {'code': code}}
+    codes: list[str] = [_JsonSchemaTestData(schema, seed=seed).generate()['code'] for seed in range(94**length)]
+    assert {len(value) for value in codes} == {length}
+    assert len(set(codes)) == 94**length
+
+
+def test_string_length_bounds_that_contradict_each_other():
+    """No string satisfies `minLength` above `maxLength`, so `minLength` wins, at any seed."""
     schema = {
         'type': 'object',
         'required': ['code'],
-        'properties': {'code': {'type': 'string', 'minLength': 2, 'maxLength': 2}},
+        'properties': {'code': {'type': 'string', 'minLength': 3, 'maxLength': 2}},
     }
-    codes: list[str] = [_JsonSchemaTestData(schema, seed=seed).generate()['code'] for seed in range(94 * 94)]
-    assert {len(code) for code in codes} == {2}
-    assert len(set(codes)) == 94 * 94
+    assert _JsonSchemaTestData(schema, seed=94).generate() == snapshot({'code': 'aaaaaa'})
 
 
 def test_chars_wrap():
