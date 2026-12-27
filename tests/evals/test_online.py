@@ -355,57 +355,40 @@ async def test_evaluate_decorator_async_callable_instance():
 
 
 @needs_logfire
-async def test_evaluate_decorator_callable_with_raising_repr(capfire: CaptureLogfire):
-    """A callable exposing both name attributes keeps its default span name without calling `__repr__`."""
+@pytest.mark.parametrize(
+    'name_attributes,expected_name,expected_repr_calls',
+    [
+        ({'__name__': 'named', '__qualname__': 'Outer.named'}, 'Outer.named', 0),
+        ({'__name__': 'named'}, 'named', 0),
+        ({}, 'repr_of_callable', 1),
+    ],
+)
+async def test_evaluate_decorator_default_span_name_calls_repr_only_without_name(
+    capfire: CaptureLogfire, name_attributes: dict[str, str], expected_name: str, expected_repr_calls: int
+):
+    """`__repr__` is the default span name's last resort, so a named callable is never asked for it."""
     config = OnlineEvalConfig(emit_otel_events=False)
-    repr_calls: list[str] = []
+    repr_calls = 0
 
-    class NamedCallable:
-        def __init__(self) -> None:
-            self.__name__ = 'named_callable'
-            self.__qualname__ = 'named_callable_qualname'
-
+    class Double:
         def __call__(self, x: int) -> int:
             return x * 2
 
         def __repr__(self) -> str:
-            repr_calls.append('named_callable')
-            raise RuntimeError('`__repr__` must not be called')
+            nonlocal repr_calls
+            repr_calls += 1
+            return 'repr_of_callable'
 
-    wrapped = config.evaluate(AlwaysTrue())(NamedCallable())
+    func = Double()
+    func.__dict__.update(name_attributes)
+    wrapped = config.evaluate(AlwaysTrue(), target='double')(func)
     assert wrapped(21) == 42
 
     await wait_for_evaluations()
 
-    assert repr_calls == []
+    assert repr_calls == expected_repr_calls
     span_names = [span['name'] for span in capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)]
-    assert any(name.endswith('.named_callable_qualname') for name in span_names), span_names
-
-
-@needs_logfire
-async def test_evaluate_decorator_callable_without_qualname_with_raising_repr(capfire: CaptureLogfire):
-    """A callable exposing only `__name__` falls back to it without calling `__repr__`."""
-    config = OnlineEvalConfig(emit_otel_events=False)
-    repr_calls: list[str] = []
-
-    class NameOnlyCallable:
-        __name__ = 'name_only_callable'
-
-        def __call__(self, x: int) -> int:
-            return x * 2
-
-        def __repr__(self) -> str:
-            repr_calls.append('name_only_callable')
-            raise RuntimeError('`__repr__` must not be called')
-
-    wrapped = config.evaluate(AlwaysTrue())(NameOnlyCallable())
-    assert wrapped(21) == 42
-
-    await wait_for_evaluations()
-
-    assert repr_calls == []
-    span_names = [span['name'] for span in capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)]
-    assert any(name.endswith('.name_only_callable') for name in span_names), span_names
+    assert f'Calling {__name__}.{expected_name}' in span_names, span_names
 
 
 async def test_evaluate_decorator_async_preserves_signature():
