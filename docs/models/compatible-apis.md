@@ -543,7 +543,7 @@ GMI Cloud names models `<vendor>/<model>`, so each model gets the profile of its
 
 ### GreenPT {#greenpt}
 
-For [GreenPT Chat Completions](https://docs.greenpt.ai/get-started), pass `'greenpt'` to [`OpenAICompatibleProvider`][pydantic_ai.providers.openai_compatible.OpenAICompatibleProvider], set `base_url='https://api.greenpt.ai/v1'` and pass the value of `GREENPT_API_KEY` as `api_key`. Use the model ID from that endpoint, such as `'glm-5.3'`, with [`OpenAIChatModel`][pydantic_ai.models.openai.OpenAIChatModel]. The default endpoint runs in the EU. For US inference, use `https://api.us.greenpt.ai/v1` and check [model availability by region](https://docs.greenpt.ai/regions).
+For [GreenPT Chat Completions](https://docs.greenpt.ai/get-started), pass `'greenpt'` to [`OpenAICompatibleProvider`][pydantic_ai.providers.openai_compatible.OpenAICompatibleProvider], set `base_url='https://api.greenpt.ai/v1'` and pass the value of `GREENPT_API_KEY` as `api_key`. Pass a [model ID](https://docs.greenpt.ai/models) such as `'glm-5.4'` or the EU-only snapshot `'deepseek-v4.1-flash-1214'` to [`OpenAIChatModel`][pydantic_ai.models.openai.OpenAIChatModel]. The default endpoint runs in the EU. For US inference, use `https://api.us.greenpt.ai/v1` and check [model availability by region](https://docs.greenpt.ai/regions).
 
 ### Helmcode {#helmcode}
 
