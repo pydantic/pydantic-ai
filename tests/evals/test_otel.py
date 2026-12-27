@@ -264,6 +264,19 @@ async def test_span_node_descendants_order(span_tree: SpanTree):
     )
 
 
+def _span(name: str, span_id: int, parent_span_id: int | None) -> SpanNode:
+    """Build a span that starts at `span_id` seconds."""
+    return SpanNode(
+        name=name,
+        trace_id=1,
+        span_id=span_id,
+        parent_span_id=parent_span_id,
+        start_timestamp=datetime.fromtimestamp(span_id, tz=UTC),
+        end_timestamp=datetime.fromtimestamp(span_id + 1, tz=UTC),
+        attributes={},
+    )
+
+
 async def test_span_node_first_descendant_repeated_name():
     """With a repeated span name, the earlier span in depth-first order is returned first."""
     tree = SpanTree()
@@ -282,19 +295,6 @@ async def test_span_node_descendants_order_with_pruning(span_tree: SpanTree):
     descendants = root_node.find_descendants(lambda _: True, stop_recursing_when={'name_equals': 'child1'})
 
     assert [node.name for node in descendants] == snapshot(['child1', 'child2', 'grandchild3'])
-
-
-def _span(name: str, span_id: int, parent_span_id: int | None) -> SpanNode:
-    """Build a span that starts at `span_id` seconds."""
-    return SpanNode(
-        name=name,
-        trace_id=1,
-        span_id=span_id,
-        parent_span_id=parent_span_id,
-        start_timestamp=datetime.fromtimestamp(span_id, tz=UTC),
-        end_timestamp=datetime.fromtimestamp(span_id + 1, tz=UTC),
-        attributes={},
-    )
 
 
 async def test_span_tree_add_spans_keeps_children_in_start_order():
