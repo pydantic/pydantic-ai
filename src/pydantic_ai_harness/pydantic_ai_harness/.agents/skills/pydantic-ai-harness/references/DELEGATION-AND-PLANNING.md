@@ -623,9 +623,9 @@ Gotchas:
 - Two `Advisor`s with the same `id` merge, a `None` option taking the other instance's value, two
   list `output_type`s or `model_settings` combining, and any other option the later one's. With different `id`s, their
   built `advisor` tools conflict.
-- Durable runs: DBOS records each local consultation under the default `id` (`advisor`; keep it stable once
-  deployed). Under Temporal and Prefect use `local=False`: their activity- or task-local usage doesn't merge
-  back into the run, so local execution is unsupported there.
+- Durable runs: Temporal, DBOS and Prefect record each local consultation with its usage (keep the
+  default `id`, `advisor`, stable once deployed), and that usage counts toward the run's usage and limits.
+  Under Temporal it counts when the activity completes.
 
 ## AdaptiveReasoning
 

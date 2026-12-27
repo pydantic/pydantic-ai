@@ -1412,6 +1412,8 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         await apply_unit_side_effects(ctx, result.side_effects, run_here=run_here)
         value = await self._operation_value(declaration, arguments, result.value, ctx)
         usage_delta = ctx.usage - usage_before
+        # Only a unit that records its usage sets `usage_unit`, so a result recorded without it takes the path it always
+        # took, and no patch marker is needed. The same holds for a tool call's result in `_recorded_tool_result`.
         if result.usage_unit is not None:
             if result.usage_unit != home_of(ctx.usage):
                 _usage_attribution.record_usage(ctx.usage, result.usage_delta)

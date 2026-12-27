@@ -11,6 +11,7 @@ from pydantic_ai.capabilities import AbstractCapability, ValidatedToolArgs
 from pydantic_ai.exceptions import SkipToolExecution
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.advisor import Advisor
 from tests.conftest import try_import
 
@@ -38,7 +39,7 @@ class SkipFlagged(AbstractCapability[None]):
 
 
 async def test_a_flow_retry_counts_max_uses_as_the_original_run_did(prefect_test_server: None) -> None:
-    """The retry returns the consultations' cached results, and counts them, and the skipped call, the same way."""
+    """The retry returns the consultations' cached results, and counts them, their usage and the skipped call the same way."""
     consultations: list[None] = []
 
     def advisor(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -65,10 +66,13 @@ async def test_a_flow_retry_counts_max_uses_as_the_original_run_did(prefect_test
         ],
     )
     outputs: list[str] = []
+    usages: list[RunUsage] = []
 
     @flow(retries=1)
     async def run() -> None:
-        outputs.append((await agent.run('Go.')).output)
+        result = await agent.run('Go.')
+        outputs.append(result.output)
+        usages.append(result.usage)
         if len(outputs) == 1:
             raise RuntimeError('retry after the run')
 
@@ -77,3 +81,5 @@ async def test_a_flow_retry_counts_max_uses_as_the_original_run_did(prefect_test
     assert outputs == [f'skipped | advice | {limit}'] * 2
     # The retry reused the consultation's cached result.
     assert len(consultations) == 1
+    # The two executor requests and the consultation, which the retry counts from the cached result.
+    assert [usage.requests for usage in usages] == [3, 3]

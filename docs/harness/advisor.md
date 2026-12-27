@@ -173,9 +173,9 @@ Two `Advisor` capabilities with the same `id` merge into one:
 
 During streaming, the executor stream pauses while an advisor consultation runs and resumes when the completed advice is available. The local fallback does not splice the advisor model's token deltas into the executor stream.
 
-Native advice is compatible with durable execution because it remains part of the executor model request. Local execution cannot yet preserve the same semantics across every durable backend. Temporal and Prefect can checkpoint the returned advice, but changes to the activity-local or task-local [`RunUsage`][pydantic_ai.usage.RunUsage] do not merge back into the outer run. DBOS checkpoints each local consultation, so workflow replay reuses the recorded advice.
+Native advice is compatible with durable execution because it remains part of the executor model request. A local consultation runs as a durable unit of its own on Temporal, DBOS and Prefect, which records the advice and the usage the consultation added to [`RunUsage`][pydantic_ai.usage.RunUsage], so replay reuses both.
 
-Under Temporal and Prefect, local consultations run and `max_uses` holds, but their usage doesn't count toward the run's usage or its usage limits. Pass `local=False` with a supported provider when consultation usage must count toward the run's usage limits.
+On those three engines that usage counts toward the run's usage and its usage limits, and `max_uses` holds. Under Temporal the parent run sees it when the activity completes, and a consultation that fails adds none. Other engines are not covered by this.
 
 ## API reference
 

@@ -74,12 +74,16 @@ class Spending(AbstractCapability[None]):
             ctx.usage.details = {**ctx.usage.details, 'hand': ctx.usage.details.get('hand', 0) + 1}
 
 
-async def _twice(agent_factory: dict[str, str], usage_type: type[RunUsage] = RunUsage) -> tuple[RunUsage, RunUsage]:
+async def _twice(
+    agent_factory: dict[str, str],
+    usage_type: type[RunUsage] = RunUsage,
+    engines: tuple[type[JournalDurability], type[JournalDurability]] = (UsageJournalDurability, UsageJournalDurability),
+) -> tuple[RunUsage, RunUsage]:
     """Run once, recording the units, and again from the journal."""
     journal: dict[tuple[str, int], object] = {}
     results: list[RunUsage] = []
-    for _ in range(2):
-        capabilities: list[AbstractCapability[None]] = [UsageJournalDurability(journal)]
+    for engine in engines:
+        capabilities: list[AbstractCapability[None]] = [engine(journal)]
         if how := agent_factory.get('operation'):
             capabilities.append(Spending(how=how))
         agent = Agent(FunctionModel(_lead_model), name='usage_lead', deps_type=type(None), capabilities=capabilities)
@@ -128,6 +132,17 @@ async def test_replay_counts_a_call_made_through_the_tool_manager():
 
     assert (first.requests, first.input_tokens) == (3, 102)
     assert replay == first
+
+
+@pytest.mark.parametrize(
+    'recorded', [{'operation': 'delegate'}, {'operation': 'hand'}, {'tool': 'direct'}], ids=['delegate', 'hand', 'tool']
+)
+async def test_results_recorded_without_usage_replay_as_they_did(recorded: dict[str, str]):
+    """`JournalDurability` records results as they were before units recorded their usage."""
+    _, as_before = await _twice(recorded, engines=(JournalDurability, JournalDurability))
+    _, upgraded = await _twice(recorded, engines=(JournalDurability, UsageJournalDurability))
+
+    assert upgraded == as_before
 
 
 async def test_a_usage_subclass_is_left_to_the_unit():

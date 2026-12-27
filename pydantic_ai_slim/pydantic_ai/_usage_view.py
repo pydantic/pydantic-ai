@@ -14,7 +14,6 @@ import uuid
 import weakref
 from copy import deepcopy
 from decimal import Decimal
-from typing import Any
 
 from .usage import RequestUsage, RunUsage
 
@@ -30,12 +29,12 @@ class UsageView(RunUsage):
     parent: RunUsage | None
     spent: RunUsage
 
-    def __init__(self, parent: RunUsage | None = None, **fields: Any):
+    def __init__(self, parent: RunUsage | None = None, *, details: dict[str, int] | None = None, **fields: object):
         # `parent` is `None` only for `dataclasses.replace(view)`, which builds a detached instance from the fields.
         object.__setattr__(self, 'parent', parent)
         object.__setattr__(self, 'spent', RunUsage())
         if parent is None:
-            super().__init__(**fields)
+            super().__init__(details=details, **fields)
         else:
             object.__setattr__(self, '__dict__', parent.__dict__)
 
