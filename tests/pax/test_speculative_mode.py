@@ -719,6 +719,7 @@ class TestWorkspaceMount:
         assert secret.read_text() == ('original' if kept else 'overwritten')
 
     async def test_read_only_workspace_is_mounted_read_only(self, tmp_path: Path) -> None:
+        """Not a VCR test: the mount and the guidance are decided locally, whatever a provider answers."""
         file_system = FileSystem[object](read_only_patterns=[])
         sandbox = speculative_capabilities(SpeculationCounters(), (file_system,))
 
@@ -730,6 +731,7 @@ class TestWorkspaceMount:
         assert 'mounted read-only at its real absolute path' in (instructions[0] or '')
 
     async def test_plan_mode_is_described_as_a_read_only_mount(self, tmp_path: Path) -> None:
+        """Not a VCR test: the mount and the guidance are decided locally, whatever a provider answers."""
         file_system = FileSystem[object](read_only_patterns=[])
         sandbox = speculative_capabilities(SpeculationCounters(), (file_system,))
 
