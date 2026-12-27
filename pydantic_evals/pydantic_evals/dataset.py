@@ -1244,19 +1244,19 @@ async def _run_task_and_evaluators(
             case_span.set_attribute('attributes', scoring_context.attributes)
 
             evaluators = case.evaluators + dataset_evaluators
-            evaluator_outputs: list[EvaluationResult] = []
-            evaluator_failures: list[EvaluatorFailure] = []
+            evaluator_outputs_by_task: Sequence[list[EvaluationResult] | EvaluatorFailure] = []
             if evaluators:
                 evaluator_outputs_by_task = await task_group_gather(
                     [lambda ev=ev: run_evaluator(ev, scoring_context, retry_evaluators) for ev in evaluators]
                 )
-                for outputs in evaluator_outputs_by_task:
-                    if isinstance(outputs, EvaluatorFailure):
-                        evaluator_failures.append(outputs)
-                        continue
-                    evaluator_outputs.extend(outputs)
+            evaluator_failures = [o for o in evaluator_outputs_by_task if isinstance(o, EvaluatorFailure)]
 
-            assertions, scores, labels = _group_evaluator_outputs_by_type(evaluator_outputs)
+            assertions, scores, labels = _group_evaluator_outputs_by_type(
+                [
+                    output if isinstance(output, list) else evaluator._reported_evaluation_names()  # pyright: ignore[reportPrivateUsage]
+                    for evaluator, output in zip(evaluators, evaluator_outputs_by_task, strict=True)
+                ]
+            )
             case_span.set_attribute('assertions', _evaluation_results_adapter.dump_python(assertions))
             case_span.set_attribute('scores', _evaluation_results_adapter.dump_python(scores))
             case_span.set_attribute('labels', _evaluation_results_adapter.dump_python(labels))
@@ -1317,7 +1317,7 @@ _evaluation_results_adapter = TypeAdapter(Mapping[str, EvaluationResult])
 
 
 def _group_evaluator_outputs_by_type(
-    evaluation_results: Sequence[EvaluationResult],
+    evaluator_outputs: Sequence[list[EvaluationResult] | tuple[str, ...]],
 ) -> tuple[
     dict[str, EvaluationResult[bool]],
     dict[str, EvaluationResult[int | float]],
@@ -1326,7 +1326,11 @@ def _group_evaluator_outputs_by_type(
     """Group evaluator outputs by their result type.
 
     Args:
-        evaluation_results: Sequence of evaluation results to group.
+        evaluator_outputs: One entry per evaluator, in evaluator order: its results, or for a failed evaluator
+            the names it holds. Held names are numbered like results, so that a later result with the same name
+            gets the suffix it would have if the failed evaluator had reported them. A custom evaluator holds only
+            its default evaluation name, even if it would have returned a mapping with other names. A failed
+            `StructuredJudge` holds every field it declares, including optional ones.
 
     Returns:
         A tuple of dictionaries mapping evaluator names to their results, grouped by result type:
@@ -1336,20 +1340,22 @@ def _group_evaluator_outputs_by_type(
     scores: dict[str, EvaluationResult[int | float]] = {}
     labels: dict[str, EvaluationResult[str]] = {}
     seen_names = set[str]()
-    for er in evaluation_results:
-        name = er.name
+    results_and_held_names = [item for output in evaluator_outputs for item in output]
+    for item in results_and_held_names:
+        base_name = name = item if isinstance(item, str) else item.name
         # Dedupe repeated names by adding a numeric suffix
-        if name in seen_names:
-            suffix = 2
-            while f'{name}_{suffix}' in seen_names:
-                suffix += 1
-            name = f'{name}_{suffix}'
+        suffix = 1
+        while name in seen_names:
+            suffix += 1
+            name = f'{base_name}_{suffix}'
         seen_names.add(name)
-        if assertion := er.downcast(bool):
+        if isinstance(item, str):
+            continue
+        if assertion := item.downcast(bool):
             assertions[name] = assertion
-        elif score := er.downcast(int, float):
+        elif score := item.downcast(int, float):
             scores[name] = score
-        elif label := er.downcast(str):  # pragma: no branch
+        elif label := item.downcast(str):  # pragma: no branch
             labels[name] = label
     return assertions, scores, labels
 

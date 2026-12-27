@@ -874,6 +874,40 @@ def test_falsy_const_tool_args() -> None:
 
 
 @pytest.mark.parametrize(
+    'schema',
+    [
+        pytest.param(
+            {
+                'type': 'object',
+                'properties': {'from': True, 'to': {'$ref': '#/properties/from'}},
+                'required': ['to'],
+            },
+            id='ref',
+        ),
+        pytest.param(
+            {
+                'type': 'object',
+                'properties': {'from': False, 'to': {'oneOf': [{'$ref': '#/properties/from'}], 'required': ['kind']}},
+                'required': ['to'],
+            },
+            id='one-of-with-required',
+        ),
+    ],
+)
+def test_json_pointer_ref_to_boolean_schema(schema: dict[str, Any]) -> None:
+    """A local JSON-pointer `$ref` to a boolean schema generates the same placeholder as the boolean itself."""
+    calls: list[dict[str, Any]] = []
+
+    def my_tool(**kwargs: Any) -> str:
+        calls.append(kwargs)
+        return 'ok'
+
+    tool = Tool.from_schema(my_tool, name='my_tool', description='d', json_schema=schema)
+    Agent(TestModel(), tools=[tool]).run_sync('hello')
+    assert calls == [{'to': 'a'}]
+
+
+@pytest.mark.parametrize(
     'name,ref,expected',
     [
         pytest.param(

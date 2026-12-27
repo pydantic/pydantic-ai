@@ -1191,6 +1191,16 @@ MCP_POINTER_REF_SCHEMA: dict[str, Any] = {
             },
             id='percent-encoded-slash-in-token',
         ),
+        pytest.param(
+            {'type': 'object', 'properties': {'from': True, 'to': {'$ref': '#/properties/from'}}},
+            {'type': 'object', 'properties': {'from': True, 'to': {}}},
+            id='boolean-true-target',
+        ),
+        pytest.param(
+            {'type': 'object', 'properties': {'from': False, 'to': {'$ref': '#/properties/from'}}},
+            {'type': 'object', 'properties': {'from': False, 'to': {'not': {}}}},
+            id='boolean-false-target',
+        ),
     ],
 )
 def test_inline_defs_resolves_json_pointer_refs(schema: dict[str, Any], expected: dict[str, Any]):
