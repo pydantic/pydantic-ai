@@ -218,8 +218,8 @@ def _json_pointer_path(ref: str) -> str:
     return '.'.join(_unescape_json_pointer_token(token) for token in ref.split('/')[1:])
 
 
-def resolve_json_pointer(schema: JsonSchema, ref: str, *, as_written: bool = False) -> JsonSchema | None:
-    """The schema object a local JSON-pointer `$ref` (RFC 6901) like `#/properties/from` points at, if any.
+def resolve_json_pointer(schema: JsonSchema, ref: str, *, as_written: bool = False) -> _JsonSchemaNode | None:
+    """The schema a local JSON-pointer `$ref` (RFC 6901) like `#/properties/from` points at, if any.
 
     Not every producer collects shared subschemas into `$defs`: `zod-to-json-schema`, which the MCP
     TypeScript SDK uses, points a reused subschema at its first occurrence instead.
@@ -246,7 +246,7 @@ def resolve_json_pointer(schema: JsonSchema, ref: str, *, as_written: bool = Fal
             node = node[index]
         else:
             node = None
-    return node if isinstance(node, dict) else None
+    return node if isinstance(node, dict | bool) else None
 
 
 def definition_key(ref: str, names: Container[str]) -> str:
