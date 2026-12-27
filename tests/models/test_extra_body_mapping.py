@@ -135,6 +135,7 @@ async def anthropic_sampling_rejected(wire: Wire, settings: ModelSettings) -> No
 
 
 async def bedrock_count_tokens(wire: Wire, settings: ModelSettings) -> None:
+    pytest.importorskip('botocore')  # signs the request, and only the `bedrock` extras install it
     client = AsyncAnthropicBedrock(
         aws_access_key='test', aws_secret_key='test', aws_region='us-east-1', http_client=wire.client
     )
