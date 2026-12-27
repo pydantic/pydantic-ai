@@ -848,18 +848,18 @@ def test_string_length_bounds_at_high_seeds(min_length: int | None, max_length: 
     ],
 )
 def test_string_length_bounds_keep_seeds_distinct(min_length: int | None, max_length: int, length: int):
-    """Every seed gets its own string, as far as the length allows."""
+    """Every seed keeps to the bounds, and gets its own string as far as the length allows."""
     code: dict[str, object] = {'type': 'string', 'maxLength': max_length}
     if min_length is not None:
         code['minLength'] = min_length
     schema = {'type': 'object', 'required': ['code'], 'properties': {'code': code}}
-    codes: list[str] = [_JsonSchemaTestData(schema, seed=seed).generate()['code'] for seed in range(94**length)]
+    codes: list[str] = [_JsonSchemaTestData(schema, seed=seed).generate()['code'] for seed in range(94 * 94)]
     assert {len(value) for value in codes} == {length}
-    assert len(set(codes)) == 94**length
+    assert len(set(codes[: 94**length])) == 94**length
 
 
 def test_string_length_bounds_that_contradict_each_other():
-    """No string satisfies `minLength` above `maxLength`, so `minLength` wins, at any seed."""
+    """No string satisfies `minLength` above `maxLength`, so `minLength` wins."""
     schema = {
         'type': 'object',
         'required': ['code'],
