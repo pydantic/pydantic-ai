@@ -79,11 +79,9 @@ from pydantic_ai_pax.runtime.session import (
 from pydantic_ai_pax.runtime.sessions import PersistencePlugin, Sessions
 from pydantic_ai_pax.runtime.tasks import TaskRouter, Tasks
 from pydantic_ai_pax.runtime.write_diffs import SqliteWriteDiffs
-from pydantic_ai_pax.ui.menus.session_browser import SessionBrowser
 from pydantic_ai_pax.ui.prompt.interrupts import Interrupts
 from pydantic_ai_pax.ui.rendering.status import Status
 from tests._timeouts import READINESS_WAIT_TIMEOUT
-from tests.harness.step_persistence._damage import DAMAGES, Damage, damage_step_messages
 from tests.harness.step_persistence._histories import CountingMediaStore, lookup_twice
 from tests.harness.sub_agents._sent import sent_texts
 from tests.pax.test_session_browser import repository
@@ -1821,64 +1819,3 @@ async def test_deleting_a_conversation_deletes_its_delegated_tasks(tmp_path: Pat
             assert list(reopened.records) == [other.id]
     finally:
         sessions.close()
-
-
-async def _killed_session(tmp_path: Path, damage: Damage) -> str:
-    """A session left `running` whose step snapshot can no longer be read; returns its ID."""
-    first = saved_session(tmp_path)
-    await first.prompt('keep the files')
-    store, steps = first.conversations, first.step_store
-    assert store is not None and steps is not None
-    head = await store.save(
-        summary=replace(first.summary, outcome='running', run_id='killed', owner_pid=None), messages=first.messages
-    )
-    await steps.save_snapshot(
-        ContinuableSnapshot(run_id='killed', step_index=2, messages=first.messages, conversation_id=head.id)
-    )
-    damage_step_messages(tmp_path / 'sessions.db', damage)
-    return head.id
-
-
-@pytest.mark.parametrize('damage', DAMAGES)
-async def test_a_killed_session_with_unreadable_steps_resumes_from_the_saved_conversation(
-    tmp_path: Path, damage: Damage
-) -> None:
-    conversation_id = await _killed_session(tmp_path, damage)
-    second = saved_session(tmp_path)
-
-    notice = await second.resume(conversation_id)
-
-    assert 'Its saved steps could not be read, so it continues from the saved conversation.' in notice
-    assert 'keep the files' in str(second.messages)
-    await second.prompt('continue')
-
-
-@pytest.mark.parametrize('damage', DAMAGES)
-async def test_the_browser_previews_a_session_with_unreadable_steps(
-    tmp_path: Path, damage: Damage, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    conversation_id = await _killed_session(tmp_path, damage)
-    session = saved_session(tmp_path)
-    store = session.conversations
-    assert store is not None
-    sessions = Sessions(
-        session=session,
-        store=store,
-        context=CommandContext(
-            settings=Settings(), store=SettingsStore(tmp_path / 'config.db'), apply_setting=lambda _key, _settings: None
-        ),
-    )
-    previews: list[str] = []
-
-    def inspect_preview(browser: SessionBrowser) -> str:
-        previews.append(browser.preview(conversation_id))
-        return ''
-
-    monkeypatch.setattr(SessionBrowser, 'run', inspect_preview)
-    try:
-        assert await sessions.command([]) == ''
-    finally:
-        sessions.close()
-
-    assert 'Unknown effects: none recorded' in previews[0]
-    assert 'keep the files' in previews[0]

@@ -640,26 +640,6 @@ class TestMongoStepStoreStoresEachMessageOnce:
             assert await store.list_snapshots(run_id='r1') == []
         assert any('unparsable' in record.message for record in caplog.records)
 
-    async def test_edited_message_raises_on_latest_and_is_skipped_by_list(
-        self, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        client = _mock_client()
-        store = MongoStepStore(client=client, database='t', media_store=None)
-        first, second = growing_histories(2)
-        await store.save_snapshot(ContinuableSnapshot(run_id='r1', step_index=0, messages=first))
-        await store.save_snapshot(ContinuableSnapshot(run_id='r1', step_index=1, messages=second))
-        messages = client['t']['snapshot_messages']
-        doc = await messages.find_one({'message': {'$regex': 'answer 1'}})
-        assert doc is not None
-        edited = str(doc['message']).replace('answer 1', 'edited')
-        await messages.update_one({'_id': doc['_id']}, {'$set': {'message': edited}})
-
-        with pytest.raises(ValueError, match='stored message digest mismatch'):
-            await store.latest_snapshot(run_id='r1')
-        with caplog.at_level(logging.WARNING):
-            assert [s.messages for s in await store.list_snapshots(run_id='r1')] == [first]
-        assert 'stored message digest mismatch' in caplog.text
-
     async def test_a_stored_message_that_is_not_text_reads_as_missing(self) -> None:
         client = _mock_client()
         store = MongoStepStore(client=client, database='t', media_store=None)

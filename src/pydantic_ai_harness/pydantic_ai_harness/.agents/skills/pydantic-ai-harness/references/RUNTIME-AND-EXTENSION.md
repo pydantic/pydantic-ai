@@ -172,14 +172,13 @@ inline, or `media_store=S3MediaStore(...)` from `pydantic_ai_harness.media`.
 Reading back:
 
 - `continue_run(store, run_id=...)` / `fork_run(...)` return `list[ModelMessage]` from the latest
-  `complete` snapshot, and raise `LookupError` if there is none, or `ValueError` if a stored message doesn't
-  match its SHA-256 key. `fork_run` returns the same data; start it under a new conversation.
+  `complete` snapshot, and raise `LookupError` if there is none. `fork_run` returns the same data; start
+  it under a new conversation.
 - `include_interrupted=True` also considers snapshots taken mid-tool-cycle. Check
   `await store.list_unresolved_tool_effects(run_id=...)` first: a `started` effect with no terminal
   record may or may not have happened.
 - `store.list_runs(parent_run_id=..., conversation_id=...)` is sorted oldest first. `list_events`,
-  `latest_snapshot`, and `recovery.inspect_recovery(store=..., run_id=...)` inspect a run; the last returns
-  `None` for a snapshot the store cannot read.
+  `latest_snapshot`, and `recovery.inspect_recovery(store=..., run_id=...)` inspect a run.
 - In a tool that writes external state, call
   `await annotate_tool_effect(store, ctx, idempotency_key=..., effect_summary=...)` so an orchestrator
   can tell whether a replay is safe.
@@ -249,7 +248,7 @@ store takes the same connection arguments as the matching step store and can sha
   savepoint: a `ConversationConflict` leaves the transaction usable. Postgres holds a history's lock until that
   transaction ends, so keep it short, and after a rollback load the conversation again before saving it.
 - `load`, `branch` and `fork` raise `ValueError` for a stored message that doesn't match its SHA-256 key, in
-  every conversation that shares it; `save` still appends.
+  every conversation that shares it; `save` still appends. The step stores don't check messages on read.
 - `list_conversations(scope=..., limit=...)` lists the most recently saved first.
 - `fork(conversation_id, at=...)` starts a new conversation sharing the kept history. `delete` also removes
   the entries no other conversation's history or branches use on SQLite and Postgres; MongoDB keeps them.

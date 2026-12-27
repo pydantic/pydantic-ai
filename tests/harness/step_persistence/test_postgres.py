@@ -623,22 +623,6 @@ class TestPostgresStepStoreStoresEachMessageOnce:
             assert await store.list_snapshots(run_id='r1') == []
         assert any('unparsable' in record.message for record in caplog.records)
 
-    async def test_edited_message_raises_on_latest_and_is_skipped_by_list(
-        self, pool: SqlitePool, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        store = PostgresStepStore(pool, table='steps', media_store=None)
-        first, second = growing_histories(2)
-        await store.save_snapshot(ContinuableSnapshot(run_id='r1', step_index=0, messages=first))
-        await store.save_snapshot(ContinuableSnapshot(run_id='r1', step_index=1, messages=second))
-        async with pool.acquire() as connection:
-            await connection.execute("UPDATE steps_messages SET message = replace(message, 'answer 1', 'edited')")
-
-        with pytest.raises(ValueError, match='stored message digest mismatch'):
-            await store.latest_snapshot(run_id='r1')
-        with caplog.at_level(logging.WARNING):
-            assert [s.messages for s in await store.list_snapshots(run_id='r1')] == [first]
-        assert 'stored message digest mismatch' in caplog.text
-
     async def test_pruned_snapshots_leave_their_messages(self, pool: SqlitePool) -> None:
         store = PostgresStepStore(pool, table='steps', media_store=None, max_snapshots_per_run=1)
         original = growing_histories(2)[-1]

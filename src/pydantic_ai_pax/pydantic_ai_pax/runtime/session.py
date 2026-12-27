@@ -106,7 +106,6 @@ from pydantic_ai_harness.step_persistence import (
     StepStore,
     ToolEffectRecord,
 )
-from pydantic_ai_harness.step_persistence._messages import unreadable_reason
 from pydantic_ai_harness.step_persistence.conversations import (
     ConversationSummary,
     SavedConversation,
@@ -2772,28 +2771,16 @@ class Session(Generic[DepsT, OutputT]):
         if pending is not None:
             return pending.messages, pending_notice(pending.requests, unattended=unattended), pending
         messages = saved_messages
-        unread = ''
         if summary.outcome == 'running' and summary.run_id and self.step_store:
-            try:
-                snapshot = await self.step_store.latest_snapshot(run_id=summary.run_id, include_interrupted=True)
-            except ValueError as error:
-                # The saved conversation is the record of the turn, so a checkpoint that can't be read only costs
-                # the steps since the last save.
-                logging.getLogger(__name__).warning(
-                    'Could not read the saved steps of run %r: %s', summary.run_id, unreadable_reason(error)
-                )
-                unread = ' Its saved steps could not be read, so it continues from the saved conversation.'
-            else:
-                if snapshot is not None:
-                    messages = snapshot.messages
+            snapshot = await self.step_store.latest_snapshot(run_id=summary.run_id, include_interrupted=True)
+            if snapshot is not None:
+                messages = snapshot.messages
         if summary.outcome in ('running', 'failed', 'cancelled'):
             # A crashed turn's snapshot can end on a response whose calls were already running.
             messages, unknown = await self._close_stopped_calls(
                 messages, run_id=summary.run_id, response_ran=summary.outcome == 'running'
             )
-            notice = (
-                f' Interrupted session: inspect external effects before continuing. No tools were replayed.{unread}'
-            )
+            notice = ' Interrupted session: inspect external effects before continuing. No tools were replayed.'
             if unknown:
                 notice += f' {unknown_outcome_notice(unknown)}'
             return interrupted_history(messages), notice, None

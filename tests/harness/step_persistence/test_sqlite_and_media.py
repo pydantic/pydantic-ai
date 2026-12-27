@@ -1260,63 +1260,6 @@ class TestSqliteStoresEachMessageOnce:
         assert snap is not None
         assert snap.messages == ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(history))
 
-    async def test_edited_message_raises_on_latest_and_is_skipped_by_list(
-        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        db = tmp_path / 'runs.db'
-        store = SqliteStepStore(database=db, media_store=None)
-        first, second = growing_histories(2)
-        await store.save_snapshot(ContinuableSnapshot(run_id='r1', step_index=0, messages=first))
-        await store.save_snapshot(ContinuableSnapshot(run_id='r1', step_index=1, messages=second))
-        with closing(sqlite3.connect(db, isolation_level=None)) as conn:
-            conn.execute("UPDATE snapshot_messages SET message = replace(message, 'answer 1', 'edited')")
-
-        with pytest.raises(ValueError, match='stored message digest mismatch'):
-            await store.latest_snapshot(run_id='r1')
-        with caplog.at_level(logging.WARNING):
-            assert [s.messages for s in await store.list_snapshots(run_id='r1')] == [first]
-        assert 'stored message digest mismatch' in caplog.text
-
-    async def test_compaction_leaves_an_edited_message_as_it_is(
-        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        db = tmp_path / 'runs.db'
-        store = SqliteStepStore(database=db, media_store=None)
-        history: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart(content='q')], instructions='x' * 2000)]
-        await store.save_snapshot(ContinuableSnapshot(run_id='r1', step_index=0, messages=history))
-        _store_instructions_inline(db)
-        with closing(sqlite3.connect(db, isolation_level=None)) as conn:
-            conn.execute("UPDATE snapshot_messages SET message = replace(message, 'xxxx', 'yyyy')")
-            edited = conn.execute('SELECT sha256, message FROM snapshot_messages').fetchall()
-
-        with caplog.at_level(logging.WARNING):
-            assert await store.compact_inline_snapshots() == 0
-        assert 'stored message digest mismatch' in caplog.text
-        with closing(sqlite3.connect(db)) as conn:
-            assert conn.execute('SELECT sha256, message FROM snapshot_messages').fetchall() == edited
-        with pytest.raises(ValueError, match='stored message digest mismatch'):
-            await store.latest_snapshot(run_id='r1')
-
-    async def test_message_stored_with_sorted_keys_still_loads(self, tmp_path: Path) -> None:
-        """Releases before 2.61.0 sorted each message's keys before hashing and storing it."""
-        db = tmp_path / 'runs.db'
-        store = SqliteStepStore(database=db, media_store=None)
-        history = growing_histories(1)[0]
-        await store.save_snapshot(ContinuableSnapshot(run_id='r1', step_index=0, messages=history))
-        with closing(sqlite3.connect(db)) as conn, conn:
-            for sha256, message in conn.execute('SELECT sha256, message FROM snapshot_messages').fetchall():
-                text = json.dumps(json.loads(message), sort_keys=True, separators=(',', ':'))
-                assert text != message
-                key = hashlib.sha256(text.encode()).hexdigest()
-                conn.execute(
-                    'UPDATE snapshot_messages SET sha256 = ?, message = ? WHERE sha256 = ?', (key, text, sha256)
-                )
-                conn.execute('UPDATE snapshot_message_refs SET sha256 = ? WHERE sha256 = ?', (key, sha256))
-
-        snapshot = await store.latest_snapshot(run_id='r1')
-        assert snapshot is not None
-        assert snapshot.messages == history
-
     @pytest.mark.parametrize('backend', ['sqlite', 'file'])
     async def test_tampered_or_missing_instructions_are_rejected(
         self, tmp_path: Path, backend: str, caplog: pytest.LogCaptureFixture
@@ -1381,13 +1324,7 @@ class TestSqliteStoresEachMessageOnce:
             [(msg_sha, msg_json)] = conn.execute('SELECT sha256, message FROM snapshot_messages').fetchall()
             patched = json.loads(msg_json)
             patched['instructions'] = {'__harness_instructions_sha256__': bad_hash}
-            text = json.dumps(patched)
-            key = hashlib.sha256(text.encode()).hexdigest()
-            conn.execute('UPDATE snapshot_messages SET sha256 = ?, message = ? WHERE sha256 = ?', (key, text, msg_sha))
-            conn.execute('UPDATE snapshot_message_refs SET sha256 = ? WHERE sha256 = ?', (key, msg_sha))
-            conn.execute(
-                'UPDATE snapshot_message_instructions SET message_sha256 = ? WHERE message_sha256 = ?', (key, msg_sha)
-            )
+            conn.execute('UPDATE snapshot_messages SET message = ? WHERE sha256 = ?', (json.dumps(patched), msg_sha))
 
         with pytest.raises(ValueError, match='not a string'):
             await store.latest_snapshot(run_id='r1')

@@ -1,9 +1,7 @@
 """Recovery facts, not replay permission. External side effects require reconciliation."""
 
-import logging
 from dataclasses import dataclass
 
-from ._messages import unreadable_reason
 from ._store import StepStore
 from ._types import ContinuableSnapshot, ToolEffectRecord
 
@@ -24,25 +22,11 @@ class RecoveryInspection:
 
 
 async def inspect_recovery(*, store: StepStore, run_id: str) -> RecoveryInspection:
-    """Read store facts without executing tools or rewriting history.
-
-    A snapshot the store can't read, such as one holding a stored message that doesn't match its SHA-256 key,
-    is logged and reported as `None`, so the tool facts are still returned. `continue_run` raises for it.
-    """
+    """Read store facts without executing tools or rewriting history."""
     events = await store.list_events(run_id=run_id)
-    snapshots: list[ContinuableSnapshot | None] = []
-    for include_interrupted in (True, False):
-        try:
-            snapshots.append(await store.latest_snapshot(run_id=run_id, include_interrupted=include_interrupted))
-        except ValueError as error:
-            logging.getLogger(__name__).warning(
-                'Could not read a snapshot of run %r: %s', run_id, unreadable_reason(error)
-            )
-            snapshots.append(None)
-    latest, settled = snapshots
     return RecoveryInspection(
-        latest=latest,
-        settled=settled,
+        latest=await store.latest_snapshot(run_id=run_id, include_interrupted=True),
+        settled=await store.latest_snapshot(run_id=run_id),
         unresolved=tuple(await store.list_unresolved_tool_effects(run_id=run_id)),
         completed_tools=tuple(
             dict.fromkeys(e.tool_name for e in events if e.kind == 'tool_call_completed' and e.tool_name)

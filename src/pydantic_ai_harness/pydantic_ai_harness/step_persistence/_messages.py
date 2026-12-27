@@ -8,7 +8,7 @@ import re
 from collections.abc import Iterable, Mapping
 from typing import NotRequired
 
-from pydantic import TypeAdapter, ValidationError
+from pydantic import TypeAdapter
 from typing_extensions import TypedDict
 
 from pydantic_ai_harness._typeguards import is_object_dict, is_object_list
@@ -111,17 +111,6 @@ def keyed_messages(messages: list[object]) -> list[tuple[str, str]]:
     return keyed
 
 
-def verify_message(sha256: str, text: str) -> None:
-    """Raise `ValueError` unless `text` is the stored message JSON that `sha256` is the key of."""
-    if hashlib.sha256(text.encode()).hexdigest() != sha256:
-        raise ValueError(f'stored message digest mismatch for {sha256}')
-
-
-def unreadable_reason(error: ValueError) -> str:
-    """`error` as a log line can show it: a validation error quotes the stored message, so only its type is named."""
-    return type(error).__name__ if isinstance(error, ValidationError) else str(error)
-
-
 class MessageRefs(TypedDict):
     """What a `PostgresStepStore` or `MongoStepStore` snapshot holds in place of its history."""
 
@@ -167,10 +156,8 @@ def collect_snapshot_refs(messages_texts: Iterable[object]) -> tuple[set[str], s
 
 
 def referenced_history_json(refs: list[str], stored: dict[str, str]) -> str:
-    """The JSON list of the referenced messages; raises `ValueError` when one is missing or fails its digest."""
+    """The JSON list of the referenced messages; raises `ValueError` when one is missing."""
     missing = len({ref for ref in refs if ref not in stored})
     if missing:
         raise ValueError(f'snapshot references {missing} stored message(s) that are missing')
-    for ref in dict.fromkeys(refs):
-        verify_message(ref, stored[ref])
     return '[' + ','.join(stored[ref] for ref in refs) + ']'

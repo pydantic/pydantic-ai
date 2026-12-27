@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 from inline_snapshot import snapshot
+from pydantic import ValidationError
 
 from pydantic_ai import Agent
 from pydantic_ai.conversation import Conversation
@@ -286,8 +287,8 @@ async def test_an_edited_message_leaves_only_its_conversation_out_of_a_search_ov
         await store.load('damaged')
 
 
-async def test_a_conversation_with_an_unparsable_message_is_left_out_of_a_search(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
+async def test_a_search_raises_for_an_unparsable_message(
+    tmp_path: Path,
 ) -> None:
     database = tmp_path / 'chats.db'
     store = SqliteConversationStore(database=database)
@@ -306,7 +307,6 @@ async def test_a_conversation_with_an_unparsable_message_is_left_out_of_a_search
         connection.execute('UPDATE conversation_entries SET sha256 = ? WHERE sha256 = ?', (key, old))
     source = ConversationStoreHistorySource(store, conversation_scope=None)
 
-    with caplog.at_level(logging.WARNING):
-        assert [match.conversation_id for match in await _find(source, 'giraffe')] == ['intact']
-    assert "Leaving conversation 'damaged' out of the search: ValidationError" in caplog.text
-    assert 'files' not in caplog.text
+    for conversation_id in (None, 'damaged'):
+        with pytest.raises(ValidationError):
+            await _find(source, 'giraffe', conversation_id=conversation_id)

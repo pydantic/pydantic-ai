@@ -101,9 +101,6 @@ async def continue_run(store: StepStore, *, run_id: str, include_interrupted: bo
     Raises `LookupError` if no matching snapshot exists for `run_id` -- e.g.
     the run failed before producing a model response, or it crashed
     mid-tool-cycle and only an `interrupted` rescue point exists.
-
-    Raises `ValueError` if the snapshot holds a stored message that doesn't match the SHA-256 key
-    it is stored under.
     """
     snapshot = await store.latest_snapshot(run_id=run_id, include_interrupted=include_interrupted)
     if snapshot is None:
@@ -117,9 +114,6 @@ async def fork_run(store: StepStore, *, run_id: str, include_interrupted: bool =
     Semantically identical to `continue_run` at the data layer; the
     distinction is in how the caller treats the returned history (new
     `run_id`, new lineage entry, branching off prior context).
-
-    Raises the same errors as `continue_run`: `LookupError` for no snapshot, and `ValueError` for a
-    stored message that doesn't match its SHA-256 key.
     """
     return await continue_run(store, run_id=run_id, include_interrupted=include_interrupted)
 

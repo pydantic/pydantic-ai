@@ -121,7 +121,7 @@ These stay out of the record:
 - **Forks.** A message that a fork shares with its source is returned once, under the most recently saved in-scope conversation that holds it. The surrounding messages stay within what that conversation contributes: a fork listed after its source shows only what it added.
 - **Cost.** Each search loads the full history of every conversation in scope, then ranks the newest `max_scanned_messages` (2,000 by default) with the same BM25 as the search over a `HistorySource`, taking conversations from the most recently saved. Set it on the source, not on `ConversationSearch`. When older messages were left out, the tool result says so. Deleted conversations are not searched.
 - **Run ids.** A match names the run that added its message, and `run_id` searches only that run's messages.
-- **Damaged conversations.** A conversation that cannot be read, such as one holding a message that fails its [digest check](../conversation_store/), is left out and a warning is logged, whether the search covers one conversation or all of them.
+- **Damaged messages.** A conversation holding a message that fails its [digest check](../conversation_store/) is left out and a warning is logged, whether the search covers one conversation or all of them.
 
 ## Indexed search
 

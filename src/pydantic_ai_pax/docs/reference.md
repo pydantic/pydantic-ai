@@ -4485,8 +4485,6 @@ Resuming a session whose turn was cut off, as when Pax was killed, closes the
 tool calls that turn may have left running the same way an interrupted turn does:
 each gets a result from its recorded tool effect, or one saying its outcome is
 unknown, and the resume notice names the unknown ones.
-If the saved step checkpoint cannot be read, Pax continues from the saved
-conversation and the notice says so.
 Resuming it again, from any Pax, continues the newest unarchived copy made this
 way that no other Pax runs, rather than copying it again. A fork you made yourself,
 with **Fork** or `/fork`, is never continued in its place.

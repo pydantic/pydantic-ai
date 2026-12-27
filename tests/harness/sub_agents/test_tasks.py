@@ -3,7 +3,6 @@
 import asyncio
 import gc
 import json
-import logging
 import os
 import sys
 import time
@@ -50,7 +49,7 @@ from pydantic_ai.realtime.codec import RealtimeCodecEvent, RealtimeConnection, R
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 from pydantic_ai.workspaces import AuthorityWorkspace, LocalWorkspaceBackend, Workspace
 from pydantic_ai_harness.skills import Skills
-from pydantic_ai_harness.step_persistence import FileStepStore, SqliteStepStore, StepPersistence
+from pydantic_ai_harness.step_persistence import FileStepStore, StepPersistence
 from pydantic_ai_harness.sub_agents import (
     DelegationFinishedEvent,
     DelegationReports,
@@ -70,7 +69,6 @@ from pydantic_ai_harness.sub_agents import (
 )
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.harness.conftest import CountingModel, IsDatetime, IsStr
-from tests.harness.step_persistence._damage import DAMAGES, Damage, damage_step_messages
 from tests.harness.step_persistence._histories import (
     assert_record_less_tool_files_loaded,
     record_less_json,
@@ -3236,46 +3234,3 @@ async def test_report_the_model_answered_is_delivered_even_if_a_later_step_fails
                 await agent.run('next turn', conversation_id='parent')
         assert record.delivered
         assert not owner.reports(conversation_id='parent')
-
-
-@pytest.mark.parametrize('damage', DAMAGES)
-@pytest.mark.parametrize('adopted', ['on open', 'on reconcile'])
-async def test_an_unreadable_step_history_leaves_the_other_tasks_loading(
-    tmp_path: Path, adopted: str, damage: Damage, caplog: pytest.LogCaptureFixture
-) -> None:
-    damaged_id, healthy_id = 'a' * 32, 'b' * 32
-    database = tmp_path / 'steps.db'
-    store = SqliteStepStore(database=database)
-    for task_id, prompt in ((damaged_id, 'keep the files'), (healthy_id, 'count the files')):
-        agent = Agent(TestModel(), capabilities=[StepPersistence(store=store)])
-        await agent.run(prompt, run_id=task_id)
-    damage_step_messages(database, damage)
-
-    directory = tmp_path / 'tasks'
-    directory.mkdir()
-
-    def write_orphans() -> None:
-        for task_id in (damaged_id, healthy_id):
-            data = json.loads(saved_task(task_id, status='running')) | {'run_id': task_id, 'owner_pid': 2**22 + 12345}
-            (directory / f'{task_id}.json').write_text(json.dumps(data))
-
-    if adopted == 'on open':
-        write_orphans()
-    owner = DelegationTasks(directory=directory, step_store=store)
-    child = Agent(TestModel(custom_output_text='child result'), deps_type=object, name='worker')
-    with caplog.at_level(logging.WARNING):
-        async with owner.opened():
-            if adopted == 'on reconcile':
-                write_orphans()
-                await owner.reconcile()
-            damaged, healthy = owner.records[damaged_id], owner.records[healthy_id]
-            assert (damaged.outcome, healthy.outcome) == ('cancelled', 'cancelled')
-            assert damaged.output.endswith("The task's saved step history could not be read.")
-            assert 'could not be read' not in healthy.output
-            assert await saved_history(owner, damaged_id) == []
-            assert await saved_history(owner, healthy_id)
-            with owner.bind():
-                parent = Agent(parent_model(), capabilities=[SubAgents(agents=[SubAgent(child)], agent_folders=None)])
-                assert (await parent.run('go', conversation_id='root')).output == 'parent finished'
-    assert f"delegation task '{damaged_id}': " in caplog.text
-    assert 'files' not in caplog.text

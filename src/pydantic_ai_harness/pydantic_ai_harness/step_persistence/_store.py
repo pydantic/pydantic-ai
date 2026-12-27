@@ -38,7 +38,6 @@ from pydantic_ai_harness.step_persistence._messages import (
     instruction_refs,
     keyed_messages,
     restore_instructions,
-    verify_message,
 )
 from pydantic_ai_harness.step_persistence._types import (
     ContinuableSnapshot,
@@ -447,14 +446,7 @@ def _compact_message(conn: sqlite3.Connection, sha256: str, message: str) -> boo
     The message's key is the hash of its JSON, so the message without its instructions is stored
     under a new key, every snapshot reference moves to it, and the old row is deleted. Returns whether
     the instructions were long enough to store apart.
-
-    A row that fails its digest is left as it is, so compaction never gives edited content a matching key.
     """
-    try:
-        verify_message(sha256, message)
-    except ValueError as error:
-        _logger.warning('Skipping compaction: %s', error)
-        return False
     (extracted,), instructions = extract_instructions([json.loads(message)])
     if not instructions:
         return False
@@ -552,16 +544,16 @@ def _atomically(conn: sqlite3.Connection, *, store_owned: bool, begin: str = 'BE
 
 def _referenced_messages(
     conn: sqlite3.Connection, seqs_sql: str, params: tuple[object, ...]
-) -> dict[int, list[tuple[str, str | None]]]:
-    """Each snapshot's referenced keys and message JSON in order, `None` for a message that is missing."""
-    histories: dict[int, list[tuple[str, str | None]]] = {}
-    for seq, sha256, message in conn.execute(
-        'SELECT r.snapshot_seq, r.sha256, m.message FROM snapshot_message_refs r '
+) -> dict[int, list[str | None]]:
+    """Each snapshot's referenced message JSON in order, `None` for a message that is missing."""
+    histories: dict[int, list[str | None]] = {}
+    for seq, message in conn.execute(
+        'SELECT r.snapshot_seq, m.message FROM snapshot_message_refs r '
         'LEFT JOIN snapshot_messages m ON m.sha256 = r.sha256 '
         f'WHERE r.snapshot_seq IN ({seqs_sql}) ORDER BY r.snapshot_seq, r.position',
         params,
     ):
-        histories.setdefault(seq, []).append((sha256, message))
+        histories.setdefault(seq, []).append(message)
     return histories
 
 
@@ -609,11 +601,11 @@ def _resolve_deltas(
 
 def _snapshot_histories(
     conn: sqlite3.Connection, seqs_sql: str, params: tuple[object, ...]
-) -> tuple[dict[int, list[tuple[str, str | None]]], dict[str, str]]:
+) -> tuple[dict[int, list[str | None]], dict[str, str]]:
     """Each snapshot's full referenced history, and the stored `instructions` it references."""
     instructions: dict[str, str] = {}
 
-    def read(sql: str, values: tuple[object, ...]) -> dict[int, list[tuple[str, str | None]]]:
+    def read(sql: str, values: tuple[object, ...]) -> dict[int, list[str | None]]:
         instructions.update(_referenced_instructions(conn, sql, values))
         return _referenced_messages(conn, sql, values)
 
@@ -717,21 +709,19 @@ def _read_file_instructions(run_dir: Path, refs: set[str], *, skip_unreadable: b
     return stored
 
 
-def _history_json(messages: object, referenced: list[tuple[str, str | None]]) -> object:
+def _history_json(messages: object, referenced: list[str | None]) -> object:
     """Rebuild the JSON list of a snapshot whose history is referenced; return a row written inline as stored.
 
-    Raises `ValueError` when the snapshot's references or messages are incomplete, or a message fails its digest.
+    Raises `ValueError` when the snapshot's references or messages are incomplete.
     """
     # Rows written before messages were stored once hold the JSON list itself.
     if not (isinstance(messages, str) and messages.startswith('{')):
         return messages
     expected = _STORED_MESSAGES_ADAPTER.validate_json(messages)['stored_messages']
-    found = [(sha256, message) for sha256, message in referenced if message is not None]
+    found = [message for message in referenced if message is not None]
     if len(found) != expected:
         raise ValueError(f'snapshot is missing {expected - len(found)} of its {expected} stored message(s)')
-    for sha256, message in found:
-        verify_message(sha256, message)
-    return '[' + ','.join(message for _, message in found) + ']'
+    return '[' + ','.join(found) + ']'
 
 
 def _str_str_dict(value: object) -> dict[str, str]:
@@ -2181,8 +2171,6 @@ class SqliteStepStore:
             await anyio.lowlevel.checkpoint()
             try:
                 step_index, conv_id, parent_id, agent_name, timestamp_iso, state_raw, messages_json_text, key = row
-                if isinstance(messages_json_text, ValueError):
-                    raise messages_json_text
                 if not (
                     isinstance(step_index, int)
                     and isinstance(timestamp_iso, str)
@@ -2231,9 +2219,9 @@ class SqliteStepStore:
             for row in snapshot_rows:
                 try:
                     messages = _history_json(row[6], referenced.get(row[8], []))
-                except ValueError as error:
-                    # `list_snapshots` raises it for this row, so it skips and logs it like any unparsable row.
-                    messages = error
+                except ValueError:
+                    # Kept as stored, so `list_snapshots` skips and logs it like any unparsable row.
+                    messages = row[6]
                 rows.append((*row[:6], messages, row[7]))
         finally:
             self._maybe_close(conn)

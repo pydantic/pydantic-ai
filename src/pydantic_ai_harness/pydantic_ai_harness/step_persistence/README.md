@@ -607,17 +607,6 @@ cannot race on a shared file, and removed with the run directory).
 `PostgresStepStore` and `MongoStepStore` keep them in `{table}_instructions`
 and `snapshot_instructions`.
 
-`SqliteStepStore`, `PostgresStepStore` and `MongoStepStore` also check each message stored once
-against its SHA-256 key on read. After a message row is edited by hand, or corrupted, including on
-purpose to redact it, `latest_snapshot` raises `ValueError` (`stored message digest mismatch for
-<sha256>`) for a snapshot that holds it, without falling back to an older one (so do `continue_run`
-and `fork_run`), and `list_snapshots` skips and logs each such snapshot. `inspect_recovery` reports
-such a snapshot as `None`. To continue, restore the row or start a new run from your own copy of the
-history; saving the same message again keeps the stored row, so it does not repair it.
-`compact_inline_snapshots()` logs a mismatching row and leaves it as it is. History held inline in a
-snapshot row, and externalized media, are not part of this check. A row whose key was changed along
-with it is not detected ([#9208](https://github.com/pydantic/pydantic-ai/issues/9208)).
-
 Databases from earlier releases keep working: their rows hold history and
 instructions inline and still read, and new snapshots store messages and long
 instructions once. For `PostgresStepStore`, upgrading an existing database adds
@@ -877,8 +866,7 @@ an unchanged history is neither re-saved nor re-announced via
 `inspect_recovery(store=..., run_id=...)` (in
 `pydantic_ai_harness.step_persistence.recovery`) returns the newest and settled
 snapshots, unresolved effects, and the names of tools recorded as completed or
-failed. It does not infer that replay is safe. A snapshot the store cannot read, say one holding a damaged
-message, is logged and returned as `None`, so you still get the tool facts.
+failed. It does not infer that replay is safe.
 
 These remain message checkpoints, not graph-state checkpoints; unsettled
 frontiers are saved `interrupted`, off the default read path. `after_run`

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import json
 from collections.abc import Sequence
 from contextvars import ContextVar
@@ -15,7 +16,7 @@ from pydantic_ai.conversation import Conversation
 from pydantic_ai.conversation_store import ConversationDetails, ConversationEntry, ConversationRecord, ConversationStore
 from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter
 from pydantic_ai_harness.media import MediaStore, externalize_media, restore_media
-from pydantic_ai_harness.step_persistence._messages import keyed_messages, verify_message
+from pydantic_ai_harness.step_persistence._messages import keyed_messages
 from pydantic_ai_harness.step_persistence._store import _OBJECT_LIST_ADAPTER  # pyright: ignore[reportPrivateUsage]
 
 _RECORD_ADAPTER: TypeAdapter[ConversationRecord] = TypeAdapter(ConversationRecord)
@@ -68,6 +69,10 @@ async def keyed_entry_messages(
     return keyed_messages(_OBJECT_LIST_ADAPTER.validate_python(payload))
 
 
+class MessageDigestMismatch(ValueError):
+    """A stored message that no longer matches the SHA-256 key it is stored under."""
+
+
 _comparing: ContextVar[bool] = ContextVar('pydantic_ai_harness_conversation_save', default=False)
 
 
@@ -91,10 +96,11 @@ class DigestCheckedStore(ConversationStore):
 async def load_message(text: str, *, sha256: str, media_store: MediaStore | None) -> ModelMessage:
     """The message stored as `text` under `sha256`, with externalized parts read back from `media_store`.
 
-    Raises `ValueError` when `text` doesn't match `sha256`, except while `DigestCheckedStore.save` reads it.
+    Raises `MessageDigestMismatch` when `text` doesn't match `sha256`, except while `DigestCheckedStore.save` reads it.
     """
     if not _comparing.get():
-        verify_message(sha256, text)
+        if hashlib.sha256(text.encode()).hexdigest() != sha256:
+            raise MessageDigestMismatch(f'stored message digest mismatch for {sha256}')
     payload: object = json.loads(text)
     if media_store is not None:
         payload = await restore_media(payload, media_store=media_store)
