@@ -2487,3 +2487,17 @@ def test_imports_without_sniffio():
     code = "import sys; sys.modules['sniffio'] = None\nimport pydantic_evals.online\n"
     env = {key: value for key, value in os.environ.items() if not key.startswith('COVERAGE_')}
     subprocess.run([sys.executable, '-c', code], check=True, env=env)
+
+
+def test_evaluate_with_type_checking_hint_on_pep649():
+    """Decorating a function with a TYPE_CHECKING-only annotation must not raise NameError on Python 3.14+."""
+    code = (
+        'from typing import TYPE_CHECKING\n'
+        'from pydantic_evals.online import evaluate\n'
+        'if TYPE_CHECKING:\n'
+        '    from decimal import Decimal\n'
+        'def task(value: Decimal) -> str:\n'
+        '    return str(value)\n'
+        'assert evaluate()(task)("1.23") == "1.23"\n'
+    )
+    subprocess.run([sys.executable, '-c', code], check=True)

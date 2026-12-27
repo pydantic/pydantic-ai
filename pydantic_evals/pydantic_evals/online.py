@@ -29,6 +29,7 @@ from __future__ import annotations
 import asyncio
 import functools
 import inspect
+import sys
 import threading
 from collections.abc import Awaitable, Callable, Coroutine, Generator, Iterable, Sequence
 from contextlib import contextmanager
@@ -584,7 +585,12 @@ class OnlineEvalConfig:
 
         def decorator(func: Callable[_P, _R]) -> Callable[_P, _R]:
             resolved_target = target if target is not None else func.__name__
-            sig = inspect.signature(func)
+            if sys.version_info >= (3, 14):
+                import annotationlib
+
+                sig = inspect.signature(func, annotation_format=annotationlib.Format.FORWARDREF)
+            else:
+                sig = inspect.signature(func)
             resolved_extract_args = _resolve_extract_args(func, sig, extract_args)
             resolved_msg_template = msg_template if msg_template is not None else _default_call_span_name(func)
             call_span = _CallSpanSpec(
