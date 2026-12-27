@@ -5196,7 +5196,8 @@ def _explicit_media_type(item: FileUrl) -> str | None:
     return media_type
 
 
-# Claude's API and Bedrock: the four common types, and TIFF and HEIC, which they refused under a wrong label too.
+# Claude's API and every Bedrock model: the four common types, and TIFF and HEIC, which the models probed there
+# refused under a wrong label too.
 _CLAUDE_IMAGE_MEDIA_TYPES = KNOWN_IMAGE_MEDIA_TYPES | {'image/tiff', 'image/heic'}
 
 
