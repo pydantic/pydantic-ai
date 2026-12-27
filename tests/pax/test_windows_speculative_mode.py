@@ -17,7 +17,7 @@ from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCall
 from pydantic_ai.models.function import AgentInfo
 from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_pax.runtime.speculation import SpeculationCounters
-from pydantic_ai_pax.runtime.speculative_mode import speculative_capabilities
+from pydantic_ai_pax.runtime.speculative_mode import guidance, speculative_capabilities
 from tests.pax.function_models import streamed
 
 pytestmark = pytest.mark.skipif(sys.platform != 'win32', reason='`WindowsWorkspace` runs only on Windows')
@@ -34,9 +34,11 @@ async def test_pathlib_reaches_the_workspace(tmp_path: Path) -> None:
     (tmp_path / 'notes.txt').write_text('notes')
     calls = iter([ToolCallPart('run_code', {'code': SNIPPET})])
     messages_seen: list[ModelMessage] = []
+    instructions: list[str | None] = []
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         messages_seen[:] = messages
+        instructions.append(info.instructions)
         return ModelResponse(parts=[next(calls, TextPart('done'))])
 
     file_system = FileSystem(read_only_patterns=[])
@@ -47,3 +49,4 @@ async def test_pathlib_reaches_the_workspace(tmp_path: Path) -> None:
     returned = [part.content for message in messages_seen for part in message.parts if isinstance(part, ToolReturnPart)]
     assert returned == ['notes']
     assert (tmp_path / 'copy.txt').read_text() == 'notes'
+    assert guidance('read-write', windows=True).strip() in (instructions[0] or '')
