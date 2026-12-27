@@ -1235,16 +1235,31 @@ def get_function_type_hints(
     return _typing_extra.get_function_type_hints(func, include_keys=include_keys, globalns=globalns)
 
 
+def _renamed_def_ref(ref: str, name_mapping: dict[str, str]) -> str:
+    """Point a `#/$defs/` ref at its def's new name from name_mapping, leaving any other string as it is."""
+    if not ref.startswith('#/$defs/'):
+        return ref
+    name = ref.removeprefix('#/$defs/')
+    return f'#/$defs/{name_mapping.get(name, name)}'
+
+
 def _update_mapped_json_schema_refs(s: dict[str, Any] | bool, name_mapping: dict[str, str]) -> None:
-    """Update $refs in a schema to use the new names from name_mapping."""
+    """Update `$ref`s and `discriminator.mapping` values in a schema to use the new names from name_mapping."""
     if isinstance(s, bool):
         return
     if '$ref' in s:
-        ref = s['$ref']
-        if ref.startswith('#/$defs/'):  # pragma: no branch
-            original_name = ref[8:]  # Remove '#/$defs/'
-            new_name = name_mapping.get(original_name, original_name)
-            s['$ref'] = f'#/$defs/{new_name}'
+        s['$ref'] = _renamed_def_ref(s['$ref'], name_mapping)
+
+    # Pydantic also names a discriminated union's members in its OpenAPI `discriminator.mapping`.
+    discriminator = s.get('discriminator')
+    if is_str_dict(discriminator) and is_str_dict(mapping := discriminator.get('mapping')):
+        s['discriminator'] = {
+            **discriminator,
+            'mapping': {
+                tag: _renamed_def_ref(ref, name_mapping) if isinstance(ref, str) else ref
+                for tag, ref in mapping.items()
+            },
+        }
 
     for subschema in iter_subschemas(s):
         _update_mapped_json_schema_refs(subschema, name_mapping)
@@ -1266,7 +1281,7 @@ def _unique_def_name(name: str, schema: dict[str, Any], all_defs: dict[str, dict
 
 
 def merge_json_schema_defs(schemas: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
-    """Merges the `$defs` from different JSON schemas into a single deduplicated `$defs`, handling name collisions of `$defs` that are not the same, and rewrites `$ref`s to point to the new `$defs`.
+    """Merges the `$defs` from different JSON schemas into a single deduplicated `$defs`, handling name collisions of `$defs` that are not the same, and rewrites `$ref`s and `discriminator.mapping` values to point to the new `$defs`.
 
     Returns a tuple of the rewritten schemas and a dictionary of the new `$defs`.
     """

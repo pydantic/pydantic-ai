@@ -1281,8 +1281,81 @@ def test_merge_json_schema_defs_pattern_properties_property_names():
             {'items': [{'$ref': '#/$defs/Item'}, True, False]},
             {'items': [{'$ref': '#/$defs/SchemaB_Item_1'}, True, False]},
         ),
+        (
+            # The mapping is the only link to the renamed def, so `Wrapper` needs its own copy for it alone.
+            {'discriminator': {'propertyName': 'kind', 'mapping': {'item': '#/$defs/Item'}}},
+            {'discriminator': {'propertyName': 'kind', 'mapping': {'item': '#/$defs/SchemaB_Item_1'}}},
+        ),
+        (
+            {'items': {'discriminator': {'mapping': {'item': '#/$defs/Item'}}}},
+            {'items': {'discriminator': {'mapping': {'item': '#/$defs/SchemaB_Item_1'}}}},
+        ),
+        (
+            {
+                'anyOf': [
+                    {
+                        'oneOf': [{'$ref': '#/$defs/Item'}],
+                        'discriminator': {'propertyName': 'kind', 'mapping': {'item': '#/$defs/Item'}},
+                    },
+                    {'type': 'null'},
+                ]
+            },
+            {
+                'anyOf': [
+                    {
+                        'oneOf': [{'$ref': '#/$defs/SchemaB_Item_1'}],
+                        'discriminator': {'propertyName': 'kind', 'mapping': {'item': '#/$defs/SchemaB_Item_1'}},
+                    },
+                    {'type': 'null'},
+                ]
+            },
+        ),
+        (
+            # Mapping values that aren't `#/$defs/` refs, and a `discriminator` with no mapping of names to refs.
+            {
+                'contains': {'$ref': '#/$defs/Item'},
+                'discriminator': {'mapping': {'name': 'Item', 'url': 'https://example.com/Item.json', 'number': 1}},
+                'not': {'discriminator': {'mapping': ['#/$defs/Item']}},
+                'if': {'discriminator': 'Item'},
+            },
+            {
+                'contains': {'$ref': '#/$defs/SchemaB_Item_1'},
+                'discriminator': {'mapping': {'name': 'Item', 'url': 'https://example.com/Item.json', 'number': 1}},
+                'not': {'discriminator': {'mapping': ['#/$defs/Item']}},
+                'if': {'discriminator': 'Item'},
+            },
+        ),
+        (
+            # Properties that happen to be called `discriminator` or `mapping`, and data that looks like a mapping.
+            {
+                'contains': {'$ref': '#/$defs/Item'},
+                'items': {
+                    'properties': {'discriminator': {'mapping': {'item': '#/$defs/Item'}}, 'mapping': {}},
+                    'default': {'discriminator': {'mapping': {'item': '#/$defs/Item'}}},
+                },
+            },
+            {
+                'contains': {'$ref': '#/$defs/SchemaB_Item_1'},
+                'items': {
+                    'properties': {'discriminator': {'mapping': {'item': '#/$defs/Item'}}, 'mapping': {}},
+                    'default': {'discriminator': {'mapping': {'item': '#/$defs/Item'}}},
+                },
+            },
+        ),
     ],
-    ids=['contains', 'if', 'then', 'else', 'dependentSchemas', 'tuple-items'],
+    ids=[
+        'contains',
+        'if',
+        'then',
+        'else',
+        'dependentSchemas',
+        'tuple-items',
+        'discriminator-mapping',
+        'discriminator-mapping-in-items',
+        'discriminator-mapping-in-union',
+        'discriminator-mapping-not-a-defs-ref',
+        'discriminator-named-property',
+    ],
 )
 def test_merge_json_schema_defs_nested_subschemas(body: dict[str, Any], expected_body: dict[str, Any]):
     """Pin ref rewriting directly, including shared defs that transitively depend on a renamed def."""
