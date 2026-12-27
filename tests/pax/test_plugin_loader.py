@@ -346,6 +346,36 @@ async def test_add_keeps_settings_the_plugin_saves_while_activating(
     assert [plugin.settings for plugin in harness.store.plugins()] == [{'version': 2}]
 
 
+@pytest.mark.parametrize(
+    'name, body',
+    [
+        (
+            'clai_lazy_init',
+            'class Lazy(AbstractCapability[None]):\n'
+            '    def __init__(self, *, limit: Decimal | int = 1) -> None:\n'
+            '        self.limit = limit\n',
+        ),
+        ('clai_lazy_dataclass', '@dataclass\nclass Lazy(AbstractCapability[None]):\n    limit: Decimal | int = 1\n'),
+    ],
+)
+async def test_capability_class_with_type_checking_only_hint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, body: str
+) -> None:
+    # Below 3.14 an unquoted hint is evaluated at definition time, so it has to be a string there.
+    future = '' if sys.version_info >= (3, 14) else 'from __future__ import annotations\n'
+    header = future + (
+        'from dataclasses import dataclass\n'
+        'from typing import TYPE_CHECKING\n'
+        'from pydantic_ai.capabilities import AbstractCapability\n'
+        'if TYPE_CHECKING:\n'
+        '    from decimal import Decimal\n'
+    )
+    site_modules(tmp_path, monkeypatch, **{name: header + body})
+    harness = Harness(tmp_path)
+
+    assert await harness.loader.command(['add', 'lazy', f'{name}:Lazy', '{"limit": 2}']) == 'Added and loaded lazy.'
+
+
 async def test_declared_plugin_and_capability_classes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     package = tmp_path / 'site' / 'clai_extras'
     package.mkdir(parents=True)

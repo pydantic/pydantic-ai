@@ -218,6 +218,22 @@ def test_import_agent_errors(path: str, error: type[Exception], message: str) ->
         import_agent(path)
 
 
+def test_import_agent_factory_with_type_checking_only_return_hint(fixture_module: Path) -> None:
+    # Below 3.14 an unquoted hint is evaluated at definition time, so it has to be a string there.
+    future = '' if sys.version_info >= (3, 14) else 'from __future__ import annotations\n'
+    (fixture_module / 'clai_agent_flag_lazy.py').write_text(
+        future + 'from typing import TYPE_CHECKING\n'
+        'from pydantic_ai import Agent\n'
+        'from pydantic_ai.models.test import TestModel\n'
+        'if TYPE_CHECKING:\n'
+        '    from pydantic_ai.agent import AbstractAgent\n'
+        'def make_agent() -> AbstractAgent:\n'
+        '    return Agent(TestModel())\n'
+    )
+
+    assert isinstance(import_agent('clai_agent_flag_lazy:make_agent').agent, Agent)
+
+
 @pytest.mark.usefixtures('fixture_module')
 def test_import_agent_keeps_the_factory_error_as_the_cause() -> None:
     with pytest.raises(ValueError) as error:

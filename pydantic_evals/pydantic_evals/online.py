@@ -39,7 +39,7 @@ import anyio
 from opentelemetry import trace
 from typing_extensions import ParamSpec, TypeVar
 
-from pydantic_ai._utils import is_async_callable
+from pydantic_ai._utils import get_signature, is_async_callable
 
 from . import _online as _online_internal, _task_run
 from ._online import CallbackSink, EvaluationSink, SinkPayload
@@ -584,7 +584,7 @@ class OnlineEvalConfig:
 
         def decorator(func: Callable[_P, _R]) -> Callable[_P, _R]:
             resolved_target = target if target is not None else func.__name__
-            sig = inspect.signature(func)
+            sig = get_signature(func)
             resolved_extract_args = _resolve_extract_args(func, sig, extract_args)
             resolved_msg_template = msg_template if msg_template is not None else _default_call_span_name(func)
             call_span = _CallSpanSpec(
