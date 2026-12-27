@@ -1203,7 +1203,8 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
         A part's `provider_details` keep only the keys needed to continue the conversation, such as
         Gemini's `thought_signature`; the rest, which can hold retrieval or citation data, is left out of the part's
         metadata. A provider's raw `provider_details['citations']` is among what is dropped. A `CompactionPart`'s go whole,
-        since replay needs its `signature` and `encrypted_content`.
+        since replay needs its `signature` and `encrypted_content`, and so do a Google Interactions native tool part's,
+        since replay needs the raw step.
 
         A response's [`canonical_system`][pydantic_ai.messages.ModelResponse.canonical_system] rides in the
         `providerMetadata` of each part with the response's `provider_name`, and comes back on the loaded response

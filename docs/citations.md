@@ -169,7 +169,7 @@ fields.
   On xAI they go on the last text part at the end of the response, so a streamed answer followed by a tool call gets
   none.
 - The [AG-UI adapter](ui/ag-ui.md) doesn't send citations to the frontend.
-- The [Vercel AI adapter](ui/vercel-ai.md) sends each citation's sources and anchors, but not a part's raw
+- The [Vercel AI adapter](ui/vercel-ai.md) sends citations' sources, including their excerpts, and anchors, but not a part's raw
   `provider_details['citations']`, so a history that goes through the frontend loses those. Keep the history on the
   [server](ui/overview.md#keeping-the-history-on-the-server) to keep them.
 - Citation URLs, titles and excerpts come from the sources themselves, and excerpts can include text from your own
