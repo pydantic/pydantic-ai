@@ -13,6 +13,42 @@ Apply the [prose-only documentation exception](#prose-only-documentation) when t
 Lifecycle: implement → targeted verification → commit → pre-push gate → push → CI → required reviews → metadata → handback → watch until merge or close.
 Apply the exceptions below at each gate.
 
+## Who drives this PR
+
+One agent session drives a PR. Other people and agent sessions can work on the same issue or the same
+files at the same time, and your worktree does not show them.
+
+- Before you open the PR, repeat the search in `initialize-worktree` → "Step 2 — Study" for an open PR
+  that addresses the same issue or changes the same symbols. A PR opened since you started takes the
+  target. When you find one, do not open yours: report both PRs to whoever gave you the task.
+- Read [decisions.md](decisions.md) before you add a change that the PR's issue does not ask for, when a
+  review finds a regression, and before you ask a maintainer to decide something.
+
+A manager is an agent session that started you on this PR and reads your reports. When a manager drives
+you, read "the person driving you" in this skill as the manager, and follow these rules for your whole
+session:
+
+- Report by ending your turn with the report as its last text, unless the manager names another channel.
+- End every turn in one of four states: working, with a background wait on CI or a review; reported a
+  blocker or a decision, and waiting for the manager; reported `AT MERGE BAR <head sha>` or
+  `WAITING ON <what> <head sha>`, and stopped; reported the PR merged or closed, and stopped.
+  A silent idle session on an open PR reads as a stalled one.
+- Report a defect outside the PR's issue to the manager with its repro. The manager decides whether it
+  joins the PR. A flake that fails your CI follows step 2 of "After you push — the loop" instead.
+- Report what blocks you, such as a permission prompt, a rejected push or an ambiguous call. Do not
+  work around it.
+- Report a `CI Review` change request, a person's review that still requests changes on the current
+  head, a douwebot review-body finding that step 4 of "After you push — the loop" settled without a
+  push, and each maintainer decision that step 5 raises.
+- At the merge bar, or on a hold with no work of yours after it, hand off as
+  "After handback — watch until merge or close" says, and stop.
+
+With no manager, you decide what [decisions.md](decisions.md) lets you decide, and you ask the
+maintainer in the PR comment that step 5 of "After you push — the loop" describes.
+
+Pydantic team members: also read `open-source-process/2026-12-04 team PR process.md` in the
+pydantic-ai-notes checkout.
+
 ## Model tiers
 
 Choose by the session's model family, not by the harness.
@@ -729,6 +765,18 @@ coverage gap. Lean toward a surface when it moves public API, concepts and behav
 docs — where a reviewer catches things like an example built on an outdated model. Small diffs are
 cheap to review, so take one when the call is close.
 
+When the choice is delegated to you, pick by the first row that matches:
+
+| The diff | Pick |
+|---|---|
+| changes behavior for inputs that work on main: a public API break, a changed default, a different request for a call that already succeeds on main, or a visible output change | any surface but `none`. When you would pick `none`, ask the maintainer. |
+| is size S and touches only tests, CI config or workflow scripts, unless it changes a workflow's triggers, permissions, secrets or authorization checks | `none` |
+| touches a shared production path, an error class users see, provider response handling, or a trust boundary | `pydanty:review-lite` |
+| anything else | the selection rule in this section |
+
+Additive public API is not a public API break. A wire fix that touches only requests that fail on
+main is not a different request. Skip the pick wherever this section skips the choice.
+
 | Surface | Choose it when |
 |---|---|
 | `pydanty:review-branch` | The diff reaches widely and you want findings fixed rather than only reported. It runs a fixed reviewer roster and pushes remediation commits to the branch. It waits on green CI. |
@@ -796,6 +844,8 @@ maintainers run them, not something this repo can show you.
   fails or is canceled, remove and reapply the label; rerunning the old event is denied.
 - **Afterwards, re-enter the loop.** A hosted surface posts comments that need the same triage as
   any other.
+- A second-opinion run is closed once its findings are triaged: rerun nothing, except a pydanty pass
+  that ended with no verdict, as this section says.
 
 ## Before handing the PR back
 
