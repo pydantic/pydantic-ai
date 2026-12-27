@@ -178,6 +178,10 @@ class WrapUpAtLimits(AbstractCapability[AgentDepsT]):
     def durable_traits(self) -> DurableTraits:
         return DurableTraits(replay_patches=(_LARGEST_STEP_PATCH,))
 
+    def _needs_replay_patch(self, ctx: RunContext[AgentDepsT], patch_id: str) -> bool:
+        # Only `tool_calls_limit` reserves for the largest step, so other runs record no patch marker.
+        return ctx.usage_limits is not None and ctx.usage_limits.tool_calls_limit is not None
+
     def get_ordering(self) -> CapabilityOrdering:
         # Inside the compactions that can make model requests, so a summary charged to the run's usage
         # is counted before this decides whether the request is the last.
@@ -243,7 +247,8 @@ class WrapUpAtLimits(AbstractCapability[AgentDepsT]):
             prompt_tokens = len(self.prompt) // CHARS_PER_TOKEN
             responses = _run_responses(messages, ctx.run_id)
             largest_step = self._record_tool_calls(ctx)
-            if not await replay_patched(ctx, _LARGEST_STEP_PATCH):
+            # Asked only with a `tool_calls_limit`, as in `_needs_replay_patch`.
+            if ctx.usage_limits.tool_calls_limit is not None and not await replay_patched(ctx, _LARGEST_STEP_PATCH):
                 largest_step = 0
             limit = _limit_reached(ctx.usage, ctx.usage_limits, responses, prompt_tokens, largest_step)
             if limit is not None:
