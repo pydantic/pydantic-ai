@@ -523,27 +523,26 @@ class JsonSchemaTransformer(ABC):
         discriminator = node.get('discriminator')
         if not is_str_dict(discriminator) or not is_str_dict(mapping := discriminator.get('mapping')):
             return
-        entries = {tag: ref for tag, ref in mapping.items() if not self._points_at_removed_def(ref, walked, kept_names)}
+        # Resolving in `walked` isn't enough: a root stored under a name we picked can take a removed definition's name.
+        entries = {
+            tag: ref
+            for tag, ref in mapping.items()
+            if not (
+                isinstance(ref, str)
+                and ref.startswith('#/$defs/')
+                and (
+                    (name := definition_key(definition_ref := '#/$defs/' + ref.split('/')[2], self.defs))
+                    not in kept_names
+                    or definition_key(definition_ref, walked.get('$defs', {})) != name
+                    or resolve_json_pointer(walked, ref) is None
+                )
+            )
+        }
         if len(entries) != len(mapping):
             discriminator = {key: value for key, value in discriminator.items() if key != 'mapping'}
             if entries:
                 discriminator['mapping'] = entries
             node['discriminator'] = discriminator
-
-    def _points_at_removed_def(self, ref: object, walked: JsonSchema, kept_names: Container[str]) -> bool:
-        """Whether `ref` points into `$defs`, and `walked` no longer reads it as the definition it named in the input.
-
-        Resolving in `walked` isn't enough: a root stored under a name we picked can take a removed definition's name.
-        """
-        if not isinstance(ref, str) or not ref.startswith('#/$defs/'):
-            return False
-        definition_ref = '#/$defs/' + ref.removeprefix('#/$defs/').split('/')[0]
-        name = definition_key(definition_ref, self.defs)
-        return (
-            name not in kept_names
-            or definition_key(definition_ref, walked.get('$defs', {})) != name
-            or resolve_json_pointer(walked, ref) is None
-        )
 
     def _root_ref_and_key(self, defs: Mapping[str, JsonSchema], handled: JsonSchema) -> tuple[str | None, str]:
         """The root `$ref` the output keeps, if any, and the `$defs` key the walked root goes under.
