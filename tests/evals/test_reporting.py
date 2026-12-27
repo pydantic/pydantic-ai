@@ -1332,6 +1332,18 @@ async def test_evaluation_renderer_diff_with_changed_metadata(sample_report_case
 """)
 
 
+async def test_metadata_diff_distinguishes_none_from_missing_keys(sample_report: EvaluationReport):
+    baseline = replace(sample_report, experiment_metadata={'seed': None, 'temperature': 0.3, 'region': None})
+    report = replace(sample_report, experiment_metadata={'seed': 42, 'temperature': None, 'timeout': None})
+
+    output = report.render(width=150, baseline=baseline)
+
+    assert 'seed: None → 42' in output
+    assert 'temperature: 0.3 → None' in output
+    assert '- region: None' in output
+    assert '+ timeout: None' in output
+
+
 async def test_evaluation_renderer_diff_with_no_metadata(sample_report_case: ReportCase):
     """Test EvaluationRenderer diff table where both reports have the same metadata."""
 

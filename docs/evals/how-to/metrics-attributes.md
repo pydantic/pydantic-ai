@@ -510,6 +510,9 @@ async def main():
     """
 ```
 
+When you compare runs with `report.render(baseline=previous_report)`, the report marks added keys with `+` and removed keys with `-`.
+An explicit `None` counts as a value, so changing a seed from `None` to `42` appears as `seed: None → 42`.
+
 ## Synchronization between Tasks and Experiment Metadata
 
 Experiment metadata is for *recording* configuration, not *configuring* the task.

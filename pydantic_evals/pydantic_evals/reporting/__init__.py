@@ -757,13 +757,13 @@ class EvaluationReport(Generic[InputsT, OutputT, MetadataT]):
         # Collect all keys from both
         all_keys = sorted(set(baseline.experiment_metadata.keys()) | set(self.experiment_metadata.keys()))
         for key in all_keys:
-            baseline_val = baseline.experiment_metadata.get(key)
-            report_val = self.experiment_metadata.get(key)
+            baseline_val = baseline.experiment_metadata.get(key, UNSET)
+            report_val = self.experiment_metadata.get(key, UNSET)
             if baseline_val == report_val:
                 lines_styles.append((f'{key}: {report_val}', 'dim'))
-            elif baseline_val is None:
+            elif baseline_val is UNSET:
                 lines_styles.append((f'+ {key}: {report_val}', 'green'))
-            elif report_val is None:
+            elif report_val is UNSET:
                 lines_styles.append((f'- {key}: {baseline_val}', 'red'))
             else:
                 lines_styles.append((f'{key}: {baseline_val} {_arrow(ascii_only)} {report_val}', 'yellow'))
