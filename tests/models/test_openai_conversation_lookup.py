@@ -37,7 +37,8 @@ with try_import() as imports_successful:
     from openai import AsyncOpenAI
 
     from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings
-    from pydantic_ai.profiles.openai import OpenAIModelProfile
+    from pydantic_ai.profiles.openai import OpenAIModelProfile, openai_model_profile
+    from pydantic_ai.providers.azure import AzureProvider
     from pydantic_ai.providers.openai import OpenAIProvider
 
 pytestmark = [
@@ -770,6 +771,21 @@ _CUT_OFF_ITEMS: dict[str, list[dict[str, Any]]] = {
             'delta': 'Thinking',
         },
     ],
+    'text': [
+        {
+            'type': 'response.output_item.added',
+            'output_index': 0,
+            'item': {'type': 'message', 'id': 'msg_cut', 'role': 'assistant', 'content': [], 'status': 'in_progress'},
+        },
+        {
+            'type': 'response.output_text.delta',
+            'output_index': 0,
+            'item_id': 'msg_cut',
+            'content_index': 0,
+            'delta': 'Partial',
+            'logprobs': [],
+        },
+    ],
     'first-function-call': [
         {
             'type': 'response.output_item.added',
@@ -787,6 +803,15 @@ _CUT_OFF_ITEMS: dict[str, list[dict[str, Any]]] = {
 }
 _RESENT_AFTER_CUT_OFF: dict[str, list[dict[str, Any]]] = {
     'reasoning-summary': [{'role': 'assistant', 'content': IsStr(regex=r'(?s).*Thinking.*')}],
+    'text': [
+        {
+            'role': 'assistant',
+            'id': 'msg_cut',
+            'content': [{'type': 'output_text', 'text': 'Partial', 'annotations': []}],
+            'type': 'message',
+            'status': 'completed',
+        }
+    ],
     'first-function-call': [
         {'name': 'lookup', 'arguments': '{}', 'call_id': 'call_cut', 'type': 'function_call', 'id': 'fc_cut'},
         {
@@ -798,8 +823,28 @@ _RESENT_AFTER_CUT_OFF: dict[str, list[dict[str, Any]]] = {
 }
 
 
+@pytest.mark.parametrize(
+    'provider_sets_it',
+    [True, False],
+    ids=['openai', 'openai-compatible'],
+)
+def test_openai_responses_rejects_cut_off_previous_response_is_set_by_openai_only(provider_sets_it: bool):
+    """`OpenAIProvider` sets the flag; the profile OpenAI-compatible providers share and an Azure client don't."""
+    provider = (
+        OpenAIProvider(api_key='test')
+        if provider_sets_it
+        else AzureProvider(
+            azure_endpoint='https://example.openai.azure.com', api_version='2025-04-01-preview', api_key='test'
+        )
+    )
+    model = OpenAIResponsesModel('gpt-5', provider=provider)
+
+    assert model.profile.get('openai_responses_rejects_cut_off_previous_response', False) is provider_sets_it
+    assert 'openai_responses_rejects_cut_off_previous_response' not in openai_model_profile('gpt-5')
+
+
 @pytest.mark.vcr(ignore_hosts=['api.openai.com'])
-@pytest.mark.parametrize('cut_off', ['reasoning-summary', 'first-function-call'])
+@pytest.mark.parametrize('cut_off', ['reasoning-summary', 'text', 'first-function-call'])
 @pytest.mark.parametrize('after_completed_turn', [False, True], ids=['first-response', 'after-completed-turn'])
 async def test_openai_previous_response_id_auto_skips_cut_off_response(
     allow_model_requests: None, after_completed_turn: bool, cut_off: str
@@ -963,6 +1008,46 @@ async def test_openai_previous_response_id_auto_continues_from_a_response_whose_
         {'type': 'function_call_output', 'call_id': 'call_1', 'output': 'known value'},
         {'role': 'user', 'content': 'Continue'},
     ]
+
+
+@pytest.mark.vcr(ignore_hosts=['api.openai.com'])
+async def test_openai_previous_response_id_auto_continues_from_cut_off_response_with_the_flag_off(
+    allow_model_requests: None,
+):
+    """With `openai_responses_rejects_cut_off_previous_response` off, a cut-off response is continued from.
+
+    A mock transport stands in for a cassette: no real provider drops a stream on demand.
+    """
+    transport = _ConversationTransport(
+        turns=[
+            httpx2.Response(
+                200,
+                stream=_DroppedStream(_lookup_call_events('resp_001', 'call_1', completed=False)),
+                headers={'content-type': 'text/event-stream'},
+            ),
+            httpx2.Response(200, json=_FINAL_MESSAGE_JSON),
+        ],
+        conversation_items=[],
+    )
+    async with transport.openai_client() as openai_client:
+        model = OpenAIResponsesModel(
+            'gpt-5',
+            provider=OpenAIProvider(openai_client=openai_client),
+            profile=OpenAIModelProfile(openai_responses_rejects_cut_off_previous_response=False),
+        )
+        agent = Agent(model, model_settings=OpenAIResponsesModelSettings(openai_previous_response_id='auto'))
+
+        @agent.tool_plain
+        def lookup() -> str:
+            return 'known value'  # pragma: no cover
+
+        with capture_run_messages() as history, pytest.raises(ModelAPIError):
+            async with agent.run_stream('Look up a value') as result:
+                await result.get_output()  # pragma: no cover
+
+        await agent.run('Continue', message_history=history)
+
+    assert transport.bodies[1]['previous_response_id'] == 'resp_001'
 
 
 @pytest.mark.vcr(ignore_hosts=['api.openai.com'])

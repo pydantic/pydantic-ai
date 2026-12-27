@@ -234,6 +234,10 @@ class OpenAIProvider(_OpenAISDKProvider):
                 # OpenAI-compatible endpoints that share it. `OpenAIResponsesModel` turns it off for an Azure OpenAI
                 # client.
                 openai_responses_rejects_cut_off_reasoning=True,
+                # OpenAI rejects the next request chained through some cut-off responses, which it didn't store or
+                # finished with calls the history lacks (https://github.com/pydantic/pydantic-ai/issues/15816). Set
+                # here, and turned off for an Azure client, for the same reason as the key above.
+                openai_responses_rejects_cut_off_previous_response=True,
                 # Background responses are kept only briefly ([your-data guide](https://developers.openai.com/api/docs/guides/your-data),
                 # checked live 2026-12-21 on gpt-5.6-luna and gpt-6.2-sol): past the cutoff the model replays a background
                 # response without item IDs. Set here rather than in `openai_model_profile` because retention is

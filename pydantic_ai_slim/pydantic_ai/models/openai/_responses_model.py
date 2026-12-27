@@ -827,6 +827,10 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         if is_azure_client:
             # Whether Azure rejects an unfinished reasoning item is unverified.
             profile = merge_profile(profile, OpenAIModelProfile(openai_responses_rejects_cut_off_reasoning=False))
+            # Whether Azure rejects continuing from a cut-off response is unverified.
+            profile = merge_profile(
+                profile, OpenAIModelProfile(openai_responses_rejects_cut_off_previous_response=False)
+            )
             # Background retention is unverified on Azure.
             profile = merge_profile(profile, OpenAIModelProfile(openai_responses_background_items_expire=False))
         if is_azure_client or not isinstance(self._provider, OpenAIProvider | BedrockMantleProvider):
@@ -2849,7 +2853,14 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             if isinstance(m, ModelResponse) and self._is_compaction_boundary(m):
                 # Continue from the compaction item instead of restoring the older server-side context.
                 return None, messages, True
-            if isinstance(m, ModelResponse) and self.accepts_server_state(m) and not self._run_was_cut_off(m):
+            if (
+                isinstance(m, ModelResponse)
+                and self.accepts_server_state(m)
+                and not (
+                    self.profile.get('openai_responses_rejects_cut_off_previous_response', False)
+                    and self._run_was_cut_off(m)
+                )
+            ):
                 at_boundary = self._chain_break(
                     m, messages[:index], store, websocket_mode=websocket_mode, chained_instructions=chained_instructions
                 )
