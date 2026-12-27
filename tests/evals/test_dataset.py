@@ -1855,6 +1855,7 @@ async def test_unnamed_cases():
 
 
 def test_add_case_unnamed():
+    """`add_case` makes no model request, so there is nothing to record."""
     dataset = Dataset[TaskInput, TaskOutput, TaskMetadata](
         name='unnamed_cases',
         cases=[Case(inputs=TaskInput(query='What is 1+1?'))],
