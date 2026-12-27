@@ -3981,7 +3981,7 @@ _SEARCH_ERROR = {'error_code': 'unavailable', 'error_message': 'temporary outage
 
 
 def _failed_search_return(
-    *, content: Any = _SEARCH_ERROR, provider_details: Any = _SEARCH_ERROR
+    *, content: str | dict[str, str] = _SEARCH_ERROR, provider_details: dict[str, str] | None = _SEARCH_ERROR
 ) -> NativeToolReturnPart:
     return NativeToolReturnPart(
         tool_name=ToolSearchTool.kind,
@@ -4043,14 +4043,20 @@ def _failed_search_history() -> list[ModelMessage]:
 
 
 def test_client_submitted_failed_native_search_is_dropped() -> None:
-    """A failed search revealed no tool, so sanitizing client history drops its call and return together."""
+    """A failed search revealed no tool, so sanitizing client history drops its call and return together.
+
+    Not a VCR test: sanitizing makes no request.
+    """
     [_, response, _] = sanitize_messages(_failed_search_history(), strip_provider_part_state=True)
 
     assert response.parts == [TextPart(content='The search failed.')]
 
 
 async def test_failed_native_search_translates_to_failed_local_search() -> None:
-    """A model that can't replay the native exchange gets it as a failed local `search_tools` exchange."""
+    """A model that can't replay the native exchange gets it as a failed local `search_tools` exchange.
+
+    Not a VCR test: it pins the translated messages, which a cassette doesn't show.
+    """
     prepared: list[ModelMessage] = []
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
