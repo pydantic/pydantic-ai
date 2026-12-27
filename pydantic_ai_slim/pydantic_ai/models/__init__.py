@@ -5357,7 +5357,11 @@ async def _download_item(  # pyright: ignore[reportUnusedFunction]
     implies. That type is checked as the server's is, so a non-image behind a `.png` URL raises a `UserError` whatever
     type the server gave.
     """
-    _require_download_budget()
+    if _request_download_budget.get() is None:
+        raise RuntimeError(
+            'File URLs must be downloaded within a per-request download budget; '
+            'open one with `_open_request_download_budget()`.'
+        )
     if sends is None or not isinstance(item, ImageUrl):
         return await download_item(item, data_format, type_format)
     content, media_type, declared = await _download_with_media_type(item)
@@ -5372,14 +5376,6 @@ async def _download_item(  # pyright: ignore[reportUnusedFunction]
     elif media_type not in sends:
         media_type = declared or item.media_type
     return _format_download(item, content, media_type, data_format, type_format)
-
-
-def _require_download_budget() -> None:
-    if _request_download_budget.get() is None:
-        raise RuntimeError(
-            'File URLs must be downloaded within a per-request download budget; '
-            'open one with `_open_request_download_budget()`.'
-        )
 
 
 @cache

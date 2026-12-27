@@ -33,14 +33,7 @@ def image_media_type_from_bytes(data: bytes) -> str | None:
     # Classic TIFF and BigTIFF, in either byte order.
     if data.startswith((b'II*\x00', b'MM\x00*', b'II+\x00\x08\x00\x00\x00', b'MM\x00+\x00\x08\x00\x00')):
         return 'image/tiff'
-    return _iso_image_media_type(data)
-
-
-_BMP_DIB_HEADER_SIZES = frozenset(size.to_bytes(4, 'little') for size in (12, 16, 40, 52, 56, 64, 108, 124))
-
-
-def _iso_image_media_type(data: bytes) -> str | None:
-    """The type of a HEIF-family image, from the brands in the `ftyp` box it starts with."""
+    # A HEIF-family image, from the brands in the `ftyp` box it starts with.
     size = int.from_bytes(data[:4], 'big')
     # A real `ftyp` box is a few brands long; text that happens to hold `ftyp` gives a huge size.
     if data[4:8] != b'ftyp' or not 16 <= size <= 1024 or size % 4:
@@ -54,6 +47,9 @@ def _iso_image_media_type(data: bytes) -> str | None:
     if brands & {b'mif1', b'msf1'}:
         return 'image/heif'
     return None
+
+
+_BMP_DIB_HEADER_SIZES = frozenset(size.to_bytes(4, 'little') for size in (12, 16, 40, 52, 56, 64, 108, 124))
 
 
 # The labels under which bytes `image_media_type_from_bytes` doesn't recognize are refused.
@@ -90,14 +86,6 @@ _SVG_START = re.compile(
 )
 
 
-def _is_pass_through_image(data: bytes) -> bool:
-    """Whether `data` is an ICO, JPEG 2000 or SVG image, which Gemini reads even when labelled as another image type."""
-    return (
-        data.startswith((b'\x00\x00\x01\x00', b'\x00\x00\x00\x0cjP  \r\n\x87\n', b'\xff\x4f\xff\x51'))
-        or _SVG_START.match(data[:1024].decode('latin-1')) is not None
-    )
-
-
 def verified_image_media_type(data: bytes, label: str, *, identifier: str, server_type: str | None) -> str:
     """The media type to send the downloaded `data` of an `ImageUrl` as, instead of `label`.
 
@@ -106,7 +94,12 @@ def verified_image_media_type(data: bytes, label: str, *, identifier: str, serve
     """
     if media_type := image_media_type_from_bytes(data):
         return media_type
-    if label.lower() in _SNIFFABLE_LABELS and not _is_pass_through_image(data):
+    # ICO, JPEG 2000 and SVG are images Gemini reads even when labelled as another image type.
+    if (
+        label.lower() in _SNIFFABLE_LABELS
+        and not data.startswith((b'\x00\x00\x01\x00', b'\x00\x00\x00\x0cjP  \r\n\x87\n', b'\xff\x4f\xff\x51'))
+        and _SVG_START.match(data[:1024].decode('latin-1')) is None
+    ):
         given = f'media type {server_type!r}' if server_type else 'no media type'
         raise UserError(
             f'`ImageUrl` with identifier {identifier!r} returned content that is not an image; the server gave {given}.'
