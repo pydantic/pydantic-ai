@@ -19,7 +19,18 @@ from annotated_types import Ge, Gt, Le, Lt, MaxLen, MinLen
 from anyio import Event
 from jsonschema import FormatChecker
 from jsonschema.validators import validator_for
-from pydantic import AnyUrl, BaseModel, Discriminator, EmailStr, Field, SecretStr, Tag, TypeAdapter, ValidationError
+from pydantic import (
+    AnyUrl,
+    BaseModel,
+    Discriminator,
+    EmailStr,
+    Field,
+    SecretStr,
+    Tag,
+    TypeAdapter,
+    ValidationError,
+    create_model,
+)
 from typing_extensions import TypeForm
 
 from pydantic_ai import (
@@ -818,6 +829,132 @@ def test_json_schema_number_generation():
     assert _JsonSchemaTestData({'type': 'number'}).generate() == 0.0
 
 
+@pytest.mark.parametrize(
+    ('min_length', 'max_length', 'expected'),
+    [
+        pytest.param(3, 3, snapshot(['aaa', '~~~', 'aba', 'bcb', '~}~']), id='fixed'),
+        pytest.param(None, 1, snapshot(['a', '~', 'a', 'b', '~']), id='max-only'),
+        pytest.param(2, 3, snapshot(['aa', '~~', 'ab', 'bc', '~}']), id='range'),
+    ],
+)
+def test_string_length_bounds_at_high_seeds(min_length: int | None, max_length: int, expected: list[str]):
+    """Regression test for #18209: from seed `len(_chars)` the character a string is built from is itself two characters."""
+
+    class Currency(BaseModel):
+        code: str = Field(min_length=min_length, max_length=max_length)
+
+    base = len(_chars)
+    outputs = [
+        Agent(TestModel(seed=seed), output_type=Currency).run_sync('currency').output.code
+        for seed in (0, base - 1, base, base + 1, base * base - 1)
+    ]
+    assert outputs == expected
+
+
+@pytest.mark.parametrize(
+    ('min_length', 'max_length', 'length'),
+    [
+        pytest.param(2, 2, 2, id='fixed'),
+        pytest.param(None, 1, 1, id='max-only'),
+        pytest.param(2, 3, 2, id='range'),
+    ],
+)
+def test_string_length_bounds_keep_seeds_distinct(min_length: int | None, max_length: int, length: int):
+    """Every seed keeps to the bounds, and gets its own string as far as the length allows.
+
+    A unit test, as this many seeds are too slow to run through an agent.
+    """
+    code: dict[str, object] = {'type': 'string', 'maxLength': max_length}
+    if min_length is not None:
+        code['minLength'] = min_length
+    schema: dict[str, object] = {'type': 'object', 'required': ['code'], 'properties': {'code': code}}
+    codes: list[str] = [_JsonSchemaTestData(schema, seed=seed).generate()['code'] for seed in range(len(_chars) ** 2)]
+    assert {len(value) for value in codes} == {length}
+    assert len(set(codes[: len(_chars) ** length])) == len(_chars) ** length
+
+
+def test_string_length_bounds_that_contradict_each_other():
+    """No string satisfies `minLength` above `maxLength`, so `minLength` wins."""
+    calls: list[str] = []
+
+    def set_code(code: str) -> str:
+        calls.append(code)
+        return 'ok'
+
+    schema: dict[str, object] = {
+        'type': 'object',
+        'required': ['code'],
+        'properties': {'code': {'type': 'string', 'minLength': 3, 'maxLength': 2}},
+    }
+    tool = Tool.from_schema(set_code, name='set_code', description=None, json_schema=schema)
+    Agent(TestModel(seed=94), tools=[tool]).run_sync('currency')
+
+    assert calls == snapshot(['aaaaaa'])
+
+
+@pytest.mark.parametrize(
+    ('min_length', 'max_length', 'seed', 'expected'),
+    [
+        pytest.param(None, 1, len(_chars), 'a', id='max-length-high-seed'),
+        pytest.param(None, 0, 0, '', id='max-length-zero'),
+        pytest.param(3, None, 0, 'aaa', id='min-length'),
+        pytest.param(0, None, 0, 'a', id='min-length-zero'),
+    ],
+)
+def test_untyped_argument_keeps_to_length_bounds(
+    min_length: int | None, max_length: int | None, seed: int, expected: str
+):
+    """A schema without a `type`, as an `Any` field produces, is filled with a string that fits."""
+
+    class Currency(BaseModel):
+        code: Any = Field(min_length=min_length, max_length=max_length)
+
+    result = Agent(TestModel(seed=seed), output_type=Currency).run_sync('currency')
+    assert result.output.code == expected
+
+
+@pytest.mark.parametrize(
+    'code_schema',
+    [
+        pytest.param({'minLength': 2.5}, id='untyped'),
+        pytest.param({'type': 'string', 'minLength': 2.5}, id='string'),
+    ],
+)
+def test_fractional_min_length_is_rounded_up(code_schema: dict[str, object]):
+    calls: list[str] = []
+
+    def set_code(code: str) -> str:
+        calls.append(code)
+        return 'ok'
+
+    schema: dict[str, object] = {'type': 'object', 'required': ['code'], 'properties': {'code': code_schema}}
+    tool = Tool.from_schema(set_code, name='set_code', description=None, json_schema=schema)
+    Agent(TestModel(), tools=[tool]).run_sync('currency')
+
+    assert calls == ['aaa']
+
+
+@pytest.mark.parametrize(
+    ('annotation', 'seed', 'expected'),
+    [
+        pytest.param(Annotated[str | int, Field(max_length=1)], len(_chars), snapshot('a'), id='union-max-length'),
+        pytest.param(Annotated[str | int, Field(min_length=3)], 0, snapshot('aaa'), id='union-min-length'),
+        pytest.param(Annotated[str, Field(max_length=0)], 0, snapshot(''), id='max-length-zero'),
+        pytest.param(
+            Annotated[str, Field(max_length=1, json_schema_extra={'format': 'email'})],
+            len(_chars),
+            snapshot('a'),
+            id='format-longer-than-max-length',
+        ),
+    ],
+)
+def test_string_length_bounds_reach_every_string(annotation: TypeForm[object], seed: int, expected: str):
+    currency = create_model('Currency', code=(annotation, ...))
+
+    output = Agent(TestModel(seed=seed), output_type=currency).run_sync('currency').output
+    assert output.model_dump() == {'code': expected}
+
+
 def test_chars_wrap():
     class TestModel(BaseModel):
         a: Annotated[set[str], MinLen(4)]
@@ -871,6 +1008,40 @@ def test_falsy_const_tool_args() -> None:
 
     agent.run_sync('hello', model=TestModel())
     assert calls == snapshot([{'empty': '', 'flag': False, 'zero': 0}])
+
+
+@pytest.mark.parametrize(
+    'schema',
+    [
+        pytest.param(
+            {
+                'type': 'object',
+                'properties': {'from': True, 'to': {'$ref': '#/properties/from'}},
+                'required': ['to'],
+            },
+            id='ref',
+        ),
+        pytest.param(
+            {
+                'type': 'object',
+                'properties': {'from': False, 'to': {'oneOf': [{'$ref': '#/properties/from'}], 'required': ['kind']}},
+                'required': ['to'],
+            },
+            id='one-of-with-required',
+        ),
+    ],
+)
+def test_json_pointer_ref_to_boolean_schema(schema: dict[str, Any]) -> None:
+    """A local JSON-pointer `$ref` to a boolean schema generates the same placeholder as the boolean itself."""
+    calls: list[dict[str, Any]] = []
+
+    def my_tool(**kwargs: Any) -> str:
+        calls.append(kwargs)
+        return 'ok'
+
+    tool = Tool.from_schema(my_tool, name='my_tool', description='d', json_schema=schema)
+    Agent(TestModel(), tools=[tool]).run_sync('hello')
+    assert calls == [{'to': 'a'}]
 
 
 @pytest.mark.parametrize(

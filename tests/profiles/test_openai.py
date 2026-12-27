@@ -689,3 +689,15 @@ def test_gpt_oss_schema_transformer_inlines_defs():
         '$defs': {'Value': {'type': 'object', 'properties': {'a': {'type': 'string'}}}},
     }
     assert transformer(nullable_object).walk() == OpenAIJsonSchemaTransformer(nullable_object).walk()
+
+    # A `$ref` to a boolean schema left unwalked isn't dangling, so the `$defs` are still inlined.
+    boolean_target: dict[str, Any] = {
+        'type': 'object',
+        'properties': {
+            'from': True,
+            'a': {'$ref': '#/$defs/A'},
+            'b': {'type': 'string', 'not': {'$ref': '#/properties/from'}},
+        },
+        '$defs': {'A': {'type': 'integer'}},
+    }
+    assert '$defs' not in transformer(boolean_target).walk()
