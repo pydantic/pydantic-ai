@@ -2,9 +2,9 @@
 
 SDK behavior verified 2026-10-20 against boxlite 0.10.7 on macOS (Apple silicon), see
 https://github.com/boxlite-ai/boxlite/tree/main/sdks/python. The points below are what 0.10.7 did, except where one
-names a later version. The `boxlite_live` tests passed on Linux against 0.12.0 and 0.15.0, the ends of the range the
-`boxlite` extra allows, on 2026-12-27; the points they don't cover have not been re-checked there. Re-check these
-before changing acquisition, command, or error handling:
+names a later version. What the `boxlite_live` tests rely on was checked on Linux against 0.12.0 and 0.15.0, the ends
+of the range the `boxlite` extra allows, on 2026-12-27; the other points have not been re-checked there. Re-check
+these before changing acquisition, command, or error handling:
 
 - A process opens one runtime per BoxLite home directory (`~/.boxlite`, or `BOXLITE_HOME`). A second
   process opening the same one fails with a Rust panic, which Python sees as a `BaseException`.
@@ -332,14 +332,16 @@ async def delete(name: str) -> None:
     if (acquiring := _acquiring.get(name)) is not None:
         await acquiring.wait()
     with _marking(_deleting, name):
-        await _remove(runtime(), name)
+        await _finish(_remove(runtime(), name), f'deleting box {name!r}')
 
 
 async def _remove(boxes: _Runtime, name: str) -> None:
-    # Passed to `_finish` as one call, so a cancelled caller, which is the usual reason for a refusal, doesn't end the
-    # retries.
-    async def remove() -> None:
-        deadline = anyio.current_time() + _REMOVE_RETRY_TIMEOUT
+    """Delete box `name`, retrying while BoxLite refuses; quiet if it's gone.
+
+    Callers run it through `_finish`, so that a cancellation, the usual reason for a refusal, doesn't end the retries.
+    """
+    deadline = anyio.current_time() + _REMOVE_RETRY_TIMEOUT
+    with suppress(boxlite.NotFoundError):
         while True:
             try:
                 return await boxes.remove(name, force=True)
@@ -348,9 +350,6 @@ async def _remove(boxes: _Runtime, name: str) -> None:
                 if anyio.current_time() >= deadline:
                     raise
             await anyio.sleep(_REMOVE_RETRY_INTERVAL)
-
-    with suppress(boxlite.NotFoundError):
-        await _finish(remove(), f'deleting box {name!r}')
 
 
 class _StaleHandleError(Exception):
@@ -551,7 +550,7 @@ class BoxLiteSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsDisplay)
                     # retry creates another under a new name. If the deletion fails, the ref stays so its
                     # holder can delete the box later.
                     try:
-                        await _remove(boxes, name)
+                        await _finish(_remove(boxes, name), f'deleting box {name!r}')
                     except boxlite.BoxliteError:
                         logger.warning('Could not delete BoxLite box %s after it failed to start', name, exc_info=True)
                     else:

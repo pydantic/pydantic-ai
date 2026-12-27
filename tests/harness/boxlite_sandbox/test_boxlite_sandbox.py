@@ -335,6 +335,25 @@ async def test_a_creation_cancelled_mid_boot_retries_a_refused_deletion(
     assert fake_boxlite.remove_refusals == 0 and fake_boxlite.boxes == {}
 
 
+async def test_destroy_after_a_cancelled_attach_retries_a_refused_deletion(
+    fake_boxlite: FakeBoxLite, working_dir: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr('pydantic_ai_harness.boxlite_sandbox._backend._REMOVE_RETRY_INTERVAL', 0)
+    created = BoxLiteSandboxBackend(working_dir=working_dir)
+    await created.get_sandbox()
+    assert created.ref is not None
+    fake_boxlite.start_started.clear()
+    fake_boxlite.start_gate = asyncio.Event()
+    attaching = asyncio.create_task(BoxLiteSandboxBackend(ref=created.ref, working_dir=working_dir).get_sandbox())
+    await fake_boxlite.start_started.wait()
+    attaching.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await attaching
+    fake_boxlite.remove_refusals = 2
+    await BoxLiteSandbox[None]().destroy(created.ref)
+    assert fake_boxlite.boxes == {}
+
+
 async def test_a_deletion_refused_for_too_long_fails(
     fake_boxlite: FakeBoxLite, working_dir: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
