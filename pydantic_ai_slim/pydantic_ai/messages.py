@@ -507,6 +507,9 @@ class VideoUrl(FileUrl):
             raise ValueError(
                 f'Could not infer media type from video URL: {self.url}. Explicitly provide a `media_type` instead.'
             )
+        # 3GP holds audio or video, and the shared extension table picks audio.
+        if mime_type == 'audio/3gpp':
+            return 'video/3gpp'
         return mime_type
 
     @property

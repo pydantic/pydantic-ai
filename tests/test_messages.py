@@ -710,11 +710,20 @@ def test_from_data_uri_escaped_plus_and_alnum():
         pytest.param(VideoUrl('foobar.mpeg'), 'video/mpeg', 'mpeg', id='mpeg'),
         pytest.param(VideoUrl('foobar.wmv'), 'video/x-ms-wmv', 'wmv', id='wmv'),
         pytest.param(VideoUrl('foobar.three_gp'), 'video/3gpp', 'three_gp', id='three_gp'),
+        pytest.param(VideoUrl('foobar.3gp'), 'video/3gpp', 'three_gp', id='3gp'),
+        pytest.param(VideoUrl('foobar.3gpp'), 'video/3gpp', 'three_gp', id='3gpp'),
     ],
 )
 def test_video_url_formats(video_url: VideoUrl, media_type: str, format: str):
     assert video_url.media_type == media_type
     assert video_url.format == format
+
+
+@pytest.mark.parametrize('url', ['foobar.3gp', 'foobar.3gpp'])
+def test_3gp_url_media_type_outside_video_url_inference(url: str):
+    """3GP holds audio or video: `AudioUrl` keeps the audio type, and an explicit `media_type` wins."""
+    assert AudioUrl(url).media_type == 'audio/3gpp'
+    assert VideoUrl(url, media_type='audio/3gpp').media_type == 'audio/3gpp'
 
 
 def test_video_url_invalid():

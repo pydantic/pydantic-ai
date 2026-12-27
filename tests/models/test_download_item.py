@@ -466,10 +466,23 @@ def _round_trip(item: ImageUrl) -> ImageUrl:
             'image/jpeg',
             id='header-over-inferred',
         ),
+        pytest.param(
+            # What a history serialized while `.3gp` was inferred as audio loads back.
+            VideoUrl(url='https://93.184.215.14/clip.3gp', media_type='audio/3gpp'),
+            {'content-type': 'video/3gpp'},
+            'video/3gpp',
+            id='round-tripped-3gp-audio-under-specific-header',
+        ),
+        pytest.param(
+            VideoUrl(url='https://93.184.215.14/clip.3gp', media_type='video/3gpp'),
+            {'content-type': 'audio/3gpp'},
+            'video/3gpp',
+            id='explicit-3gp-video-over-specific-header',
+        ),
     ),
 )
 async def test_download_item_media_type_precedence(
-    url: ImageUrl,
+    url: ImageUrl | VideoUrl,
     headers: dict[str, str],
     expected_media_type: str,
     monkeypatch: pytest.MonkeyPatch,
