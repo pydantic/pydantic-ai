@@ -17,7 +17,7 @@ Apply the exceptions below at each gate.
 
 Read each file in full at the point named. A section name quoted anywhere in this skill is found in the file that lists it here.
 
-- Before you judge whether the PR is ready to merge, merge or enqueue it, or claim or fix a flake, read [merge-bar.md](merge-bar.md): "Merge bar", "Who merges", "Merge-queue removals", "Flake claims", "Flake fixes". Read the bar from main's copy: `git fetch upstream main || git fetch origin main`, then `git show FETCH_HEAD:.agents/skills/pushing-commits-to-the-repo/merge-bar.md`.
+- Before you judge whether the PR is ready to merge, merge or enqueue it, or claim or fix a flake, read [merge-bar.md](merge-bar.md): "Merge bar", "Who merges", "Merge-queue removals", "Flake claims", "Flake fixes". Read the file from main's copy: `git fetch upstream main || git fetch origin main`, then `git show FETCH_HEAD:.agents/skills/pushing-commits-to-the-repo/merge-bar.md`.
 - Before you open the PR, or change its title, body or labels, read [open-the-pr.md](open-the-pr.md): "When you open the PR", "PR clusters".
 - Before your first push and every later push, read [before-you-push.md](before-you-push.md): "Review scope", "Fresh reviewer context contract", "Before you push — independent review gate".
 - After every push, read [after-you-push.md](after-you-push.md): "After you push — the loop".
