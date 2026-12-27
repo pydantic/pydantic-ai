@@ -19,7 +19,7 @@ from ..._run_context import RunContext
 from ..._thinking_part import REDACTED_THINKING_PART_IDS, render_replayed_thinking
 from ..._tool_search import _NO_MATCHES_MESSAGE  # pyright: ignore[reportPrivateUsage]
 from ..._unsupported_settings import PREPARE_WARNINGS_SUPPRESSED
-from ..._utils import guard_tool_call_id as _guard_tool_call_id, is_str_dict, is_str_mapping
+from ..._utils import guard_tool_call_id as _guard_tool_call_id, is_body_mapping, is_str_dict, is_str_mapping
 from ..._warnings import PydanticAIDeprecationWarning
 from ...capabilities.abstract import AbstractCapability
 from ...computer_use import COMPUTER_KIND
@@ -1783,7 +1783,7 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         """Drop the sampling settings, warning that the model, or the API version if given, rejects them."""
         dropped = {setting for setting in ANTHROPIC_SAMPLING_PARAMS if setting in model_settings}
         extra_body = model_settings.get('extra_body')
-        if is_str_dict(extra_body):
+        if is_body_mapping(extra_body):
             dropped |= {setting for setting in ANTHROPIC_SAMPLING_PARAMS if setting in extra_body}
             model_settings['extra_body'] = {
                 key: value for key, value in extra_body.items() if key not in ANTHROPIC_SAMPLING_PARAMS
