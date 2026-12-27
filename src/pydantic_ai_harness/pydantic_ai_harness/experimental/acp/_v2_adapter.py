@@ -1,8 +1,8 @@
 """Adapt a Pydantic AI agent to the Agent Client Protocol (ACP) v2 agent interface.
 
 ACP v2 replaces synchronous prompt blocking with receipt-based turns (`session/prompt` returns a
-`PromptResponse(message_id=...)` immediately while foreground work streams `state_update`,
-`agent_message_chunk`, patch-based `tool_call_update`, and first-class `terminal_update` /
+`PromptResponse(message_id=...)` immediately while foreground work streams `user_message`,
+`state_update`, `agent_message_chunk`, patch-based `tool_call_update`, and first-class `terminal_update` /
 `terminal_output_chunk` notifications), and replaces `session/load` with `session/resume` +
 `replay_from`.
 """
@@ -294,7 +294,7 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
     Implements the `acp.experimental.v2.interfaces.Agent` protocol surface:
 
     - Receipt-based `session/prompt` returning `PromptResponse(message_id=...)` immediately while
-      running the turn in the background and streaming `state_update`, `agent_message_chunk`,
+      running the turn in the background and streaming `user_message`, `state_update`, `agent_message_chunk`,
       `agent_thought_chunk`, patch-based `tool_call_update`, and `terminal_update` /
       `terminal_output_chunk` notifications.
     - Tool approvals via v2 `session/request_permission` with a `ToolCallPermissionSubjectVariant`
