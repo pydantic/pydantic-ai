@@ -8,6 +8,9 @@ from typing_extensions import TypedDict
 from ._http import legacy_httpx
 
 if TYPE_CHECKING:
+    # TODO(v3): type `timeout` as `float | httpx2.Timeout`. Without legacy `httpx`, type checkers resolve this
+    # import to `Any`, so `ModelSettings['timeout']` accepts any value (#16378). Before v3, a fix would break code
+    # that passes or reads an `httpx.Timeout`, or make `httpx` a required dependency again.
     from httpx import Timeout
 else:
     # Legacy HTTPX is optional: without it no `Timeout` instance can reach `ModelSettings`, so the
