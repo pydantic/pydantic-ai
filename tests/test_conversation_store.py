@@ -3378,6 +3378,37 @@ async def test_a_rewrite_while_resumed_calls_run_keeps_the_given_message(
         assert record.branches == []
 
 
+class _RedactsFirstPrompt(AbstractCapability[object]):
+    """Rewrites the first prompt in the history when a resumed call is about to run."""
+
+    async def before_tool_execute(
+        self, ctx: RunContext[object], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, object]
+    ) -> dict[str, object]:
+        ctx.messages[0] = dataclasses.replace(ctx.messages[0], parts=[UserPromptPart('[redacted]')])
+        return args
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason='https://github.com/pydantic/pydantic-ai/issues/14932')
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+async def test_a_prompt_rewritten_while_resumed_calls_run_is_stored_once() -> None:
+    """The request has no timestamp and answers no tool call, so nothing says which request the copy is of."""
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('my secret')]),
+        ModelResponse(parts=[ToolCallPart('lookup', {'n': 1}, tool_call_id='new')]),
+    ]
+    store = InMemoryConversationStore()
+    await store.save(Conversation(conversation_id='c', messages=history))
+    agent = _resumed_calls_agent([_RedactsFirstPrompt()])
+
+    await store.save(await agent.run(conversation=await store.load('c')))
+
+    reloaded = await store.load('c')
+    assert reloaded is not None
+    assert [line for line in conversation_view(reloaded.messages) if line.startswith('user-prompt')] == [
+        'user-prompt: my secret'
+    ]
+
+
 @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
 @pytest.mark.parametrize('entry_point', ['run_stream', 'iter'])
 async def test_streamed_and_iterated_resumed_calls_keep_the_given_message(
