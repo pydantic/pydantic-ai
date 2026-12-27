@@ -9729,7 +9729,11 @@ async def sibling_approval_workflow() -> list[str]:
 
 
 async def test_dbos_recovered_call_still_asks_for_approval_set_by_a_sibling_toolset(dbos: DBOS) -> None:
-    """Recovery replays discovery, so the call step has to run the sibling's `prepare` itself."""
+    """Recovery replays discovery, so the call step has to run the sibling's `prepare` itself.
+
+    Not a VCR test: the model is a `FunctionModel`, and what is pinned is DBOS replaying discovery and
+    running the call step.
+    """
     _sibling_crashes.clear()
     workflow_id = f'sibling-approval-{uuid.uuid4()}'
     with SetWorkflowID(workflow_id), pytest.raises(_ProcessCrash):

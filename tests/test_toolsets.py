@@ -3379,10 +3379,14 @@ def test_apply_walks_combined_and_wrapper_toolsets():
 
 
 async def test_combined_toolset_get_tool_for_tool_def_skips_only_prefixed_mcp_servers_without_the_name():
-    """A child is skipped when its prefix rules the name out and listing it would run no user function."""
+    """A child is skipped when its prefix rules the name out and listing it would run no user function.
+
+    Not a VCR test: it counts in-process MCP listings, which no provider recording shows.
+    """
     pytest.importorskip('mcp')
     pytest.importorskip('fastmcp')
     from fastmcp.server import FastMCP
+    from mcp import types as mcp_types
 
     from pydantic_ai.mcp import MCPToolset
 
@@ -3399,7 +3403,7 @@ async def test_combined_toolset_get_tool_for_tool_def_skips_only_prefixed_mcp_se
     def recording(toolset: MCPToolset[None], label: str) -> MCPToolset[None]:
         list_tools = toolset.list_tools
 
-        async def record() -> list[Any]:
+        async def record() -> list[mcp_types.Tool]:
             listed.append(label)
             return await list_tools()
 
@@ -3433,7 +3437,10 @@ async def test_combined_toolset_get_tool_for_tool_def_skips_only_prefixed_mcp_se
 
 
 async def test_combined_toolset_get_tool_for_tool_def_keeps_subclasses_in_charge():
-    """A subclass that overrides `get_tools` may name its tools another way, or decide what there is to call."""
+    """A subclass that overrides `get_tools` may name its tools another way, or decide what there is to call.
+
+    Not a VCR test: it pins how a single tool is rebuilt in-process, which no provider recording shows.
+    """
     pytest.importorskip('mcp')
     pytest.importorskip('fastmcp')
     from fastmcp.server import FastMCP

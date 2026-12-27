@@ -3360,7 +3360,10 @@ async def test_dynamic_unit_resolves_its_own_toolset_when_the_run_context_cannot
 
 
 async def test_combined_prefixed_servers_list_only_the_one_that_owns_the_called_tool() -> None:
-    """A tool-call unit lists the server whose prefix the called tool has; the others only get a handshake."""
+    """A tool-call unit lists the server whose prefix the called tool has; the others only get a handshake.
+
+    Not a VCR test: it counts in-process MCP round trips, which a provider recording does not hold.
+    """
     from pydantic_ai.mcp import MCPToolset
 
     server_a, counts_a = _counting_mcp_server()
@@ -3381,7 +3384,10 @@ async def test_combined_prefixed_servers_list_only_the_one_that_owns_the_called_
 
 
 async def test_combined_prefixed_server_swapped_after_discovery_is_refused() -> None:
-    """The owning server is still listed in the unit, so a tool it changed is refused rather than called."""
+    """The owning server is still listed in the unit, so a tool it changed is refused rather than called.
+
+    Not a VCR test: it swaps an in-process MCP server between two durable units, with no provider request.
+    """
     from pydantic_ai.mcp import MCPToolset
 
     original, _ = _counting_mcp_server()
@@ -3416,7 +3422,10 @@ async def test_combined_prefixed_server_swapped_after_discovery_is_refused() -> 
 
 @pytest.mark.parametrize('sibling', ['prepared', 'filtered'])
 async def test_combined_sibling_that_sets_approval_state_is_listed_in_the_call_unit(sibling: str) -> None:
-    """A copying engine gives the call unit its own `deps`, so the sibling's function has to run there again."""
+    """A copying engine gives the call unit its own `deps`, so the sibling's function has to run there again.
+
+    Not a VCR test: it drives the two durable units directly, with no provider request.
+    """
 
     @dataclass
     class Deps:
