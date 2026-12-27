@@ -21840,7 +21840,7 @@ async def test_replay_of_failed_tool_search_from_another_provider(allow_model_re
             [
                 ResponseOutputMessage(
                     id='output-1',
-                    content=cast(list[Content], [ResponseOutputText(text='done', type='output_text', annotations=[])]),
+                    content=[ResponseOutputText(text='done', type='output_text', annotations=[])],
                     role='assistant',
                     status='completed',
                     type='message',
