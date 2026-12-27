@@ -217,7 +217,7 @@ async def test_missing_working_dir_is_an_error(fake_boxlite: FakeBoxLite, workin
     backend = BoxLiteSandboxBackend(working_dir=working_dir)
     await backend.get_sandbox()
     Path(working_dir).rmdir()
-    with pytest.raises(WorkspaceError, match=f'The working_dir {working_dir!r} or `/bin/sh` is missing'):
+    with pytest.raises(WorkspaceError, match=f'The working_dir {working_dir!r} is missing'):
         await backend.working_dir()
 
 
