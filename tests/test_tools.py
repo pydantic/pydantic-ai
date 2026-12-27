@@ -613,6 +613,87 @@ def test_docstring_auto_field_line_keeps_other_styles(tool: Callable[..., str], 
     assert Tool(tool).tool_def != Tool(tool, docstring_format='sphinx').tool_def
 
 
+def google_docstring_with_field_in_example(q: str) -> str:  # pragma: no cover
+    """Search.
+
+    Args:
+        q: A query, written like
+            :param name: description
+    """
+    return q
+
+
+def test_docstring_auto_nested_field_line_keeps_google_descriptions():
+    """Not a VCR test: style inference runs locally, and a replayed recording would not catch a lost description."""
+    agent = Agent(FunctionModel(get_json_schema))
+    agent.tool_plain(require_parameter_descriptions=True)(google_docstring_with_field_in_example)
+
+    result = agent.run_sync('Hello')
+    json_schema = json.loads(result.output)
+    assert json_schema['description'] == 'Search.'
+    assert json_schema['parameters_json_schema'] == snapshot(
+        {
+            'additionalProperties': False,
+            'properties': {
+                'q': {'description': 'A query, written like\n:param name: description', 'type': 'string'},
+            },
+            'required': ['q'],
+            'type': 'object',
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    'docstring,style,other',
+    [
+        # A field line nested in an example doesn't decide the style.
+        ('S.\n\nArgs:\n    q: A query.\n\nReturns:\n    Text like\n        :param name: d\n', 'google', 'sphinx'),
+        ('S.\n\nParameters\n----------\nq : str\n    Like\n        :param name: d\n', 'numpy', 'sphinx'),
+        ('S.\n\n\tArgs:\n\t\tq: Like\n\t\t\t:param name: d\n\t', 'google', 'sphinx'),
+        ('S.\n\n    Args:\n\tq: Like\n\t    :param name: d\n    ', 'google', 'sphinx'),
+        ('S.\n\nArgs:\n    q: A query.\n\n        .. code-block::\n\n            :param name: d\n', 'google', 'sphinx'),
+        ('S.\n\nExample:\n    :param name: d\n', 'google', 'sphinx'),
+        ('S.\n\nExample:\n    :param name: d', 'google', 'sphinx'),
+        ('S.\n\nNote:\n    Write\n        :param name: d', 'google', 'sphinx'),
+        ('Args:\n        q: Like\n            :param name: d', 'google', 'sphinx'),
+        ('S.\n\nExamples:\n    :param q: d\n', 'google', 'sphinx'),
+        (
+            'S.\n\nArgs:\n    q: A query.\n\nRaises:\n\n    :raises ValueError: d\n',
+            'google',
+            'sphinx',
+        ),
+        # A field line directly under any other Google section header keeps the field's text.
+        ('S.\n\nArgs:\n    :param q: d\n', 'sphinx', 'google'),
+        ('S.\n\nKeyword Args:\n    :param q: d\n', 'sphinx', 'google'),
+        ('S.\n\nOther Parameters:\n    :param q: d\n', 'sphinx', 'google'),
+        ('S.\n\nReturns:\n    :returns: d\n', 'sphinx', 'google'),
+        ('S.\n\nYields:\n    :returns: d\n', 'sphinx', 'google'),
+        ('S.\n\nReceives:\n    :param q: d\n', 'sphinx', 'google'),
+        ('S.\n\nRaises:\n    :raises ValueError: d\n', 'sphinx', 'google'),
+        ('S.\n\nExceptions:\n    :raises ValueError: d\n', 'sphinx', 'google'),
+        ('S.\n\nWarns:\n    :raises UserWarning: d\n', 'sphinx', 'google'),
+        ('S.\n\nWarnings:\n    :param q: d\n', 'sphinx', 'google'),
+        ('S.\n\nAttributes:\n    :ivar q: d\n', 'sphinx', 'google'),
+        # Field lines at the docstring's base indentation.
+        ('S.\n\n    :param q: d\n    ', 'sphinx', 'google'),
+        ('S.\n\n\t:param q: d', 'sphinx', 'google'),
+        ('\n    :param q: d', 'sphinx', 'google'),
+        ('S.\n\n    Args:\n        q: G.\n\n    :param q: d\n    ', 'sphinx', 'google'),
+        # With no section header and nothing else to set the base indentation, the last line is at it.
+        ('S. Write\n\n        :param q: d', 'sphinx', 'google'),
+    ],
+)
+def test_docstring_auto_field_line_indentation(docstring: str, style: DocstringFormat, other: DocstringFormat):
+    """Not a VCR test: the claim is which local parser runs, which no provider response can show."""
+
+    def tool(q: str) -> str:  # pragma: no cover
+        return q
+
+    tool.__doc__ = docstring
+    assert Tool(tool).tool_def == Tool(tool, docstring_format=style).tool_def
+    assert Tool(tool).tool_def != Tool(tool, docstring_format=other).tool_def
+
+
 def numpy_style_docstring(*, foo: int, bar: str) -> str:  # pragma: no cover
     """Numpy style docstring.
 
