@@ -403,7 +403,9 @@ _(To run this example, ensure `asyncio` is imported and add `asyncio.run(main())
 
 ## Returning Nodes
 
-A step can also return a [`BaseNode`][pydantic_graph.basenode.BaseNode] or [`End`][pydantic_graph.basenode.End], and [`g.add()`](../../graph.md#registering-reachable-nodes) infers its outgoing edges from the return annotation. When that annotation is a union, such as `Finish | End[int]`, the step routes by the type it returns. A returned subclass of a `BaseNode` routes to the nearest class listed in the union.
+A step can also return a [`BaseNode`][pydantic_graph.basenode.BaseNode] or [`End`][pydantic_graph.basenode.End], and [`g.add()`](../../graph.md#registering-reachable-nodes) infers its outgoing edges from the return annotation. When that annotation is a union, such as `Finish | End[int]`, the step routes by the type it returns. A returned subclass of a `BaseNode` routes to the nearest class listed in the union. Only `BaseNode` subclasses and `End` are routed for now: `StepNode` and `JoinNode` members of a union aren't yet ([#20514](https://github.com/pydantic/pydantic-ai/issues/20514)).
+
+An `End` that a step returns becomes the graph output as is: unlike an `End` returned by a node, its `data` isn't unwrapped. To output the data itself, return the value rather than `End`, and add the edge to [`g.end_node`][pydantic_graph.graph_builder.GraphBuilder.end_node] yourself.
 
 ## Type Safety
 
