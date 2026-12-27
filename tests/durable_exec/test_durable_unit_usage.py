@@ -156,8 +156,8 @@ async def test_a_usage_subclass_is_left_to_the_unit():
     first, replay = await _twice({'operation': 'delegate', 'tool': 'direct'}, TaggedUsage)
 
     assert (first.requests, first.input_tokens) == (5, 302)
-    # A subclass isn't metered: each operation records the change to the shared object, the other's delegate included,
-    # and the tool call records none.
+    # This pins main's behavior for a subclass, which isn't metered, not the intended result: each operation records the
+    # change to the shared object, the other's delegate included, and the tool call records none.
     assert (replay.requests, replay.input_tokens) == (6, 402)
 
 
