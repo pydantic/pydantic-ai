@@ -143,6 +143,8 @@ prompt-injection-defender = ["stackone-defender>=0.7.3,<0.8 ; python_full_versio
 prompt-injection-defender-ml = [
     "stackone-defender>=0.7.3,<0.8 ; python_full_version >= '3.11'",
     "stackone-defender[onnx]>=0.7.3,<0.8 ; python_full_version >= '3.11' and python_version < '3.15'",
+    # Before lifting: with tokenizers 1.x, stackone-defender 0.9.7 doesn't raise but silently drops to the pattern tier.
+    "tokenizers<1 ; python_full_version >= '3.11' and python_version < '3.15'",
 ]
 github = ["pydantic-ai-slim[mcp]=={{ major }}.{{ minor }}.{{ patch }}{% if distance %}.dev{{ distance }}+{{ commit }}{% endif %}"]
 slack = ["pydantic-ai-slim[mcp]=={{ major }}.{{ minor }}.{{ patch }}{% if distance %}.dev{{ distance }}+{{ commit }}{% endif %}"]
