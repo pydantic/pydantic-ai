@@ -5,6 +5,7 @@ A cassette cannot hold back, reorder or fail single pieces of a write, so these 
 
 from __future__ import annotations
 
+import asyncio
 import os
 import sys
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -21,7 +22,13 @@ from tests.clock_utils import Clock
 
 from .test_agent37_sandbox import Agent37Wire, exec_result, run_locally
 
-pytestmark = pytest.mark.skipif(os.name != 'posix', reason='needs a POSIX host')
+pytestmark = [
+    pytest.mark.skipif(os.name != 'posix', reason='needs a POSIX host'),
+    # `conditional` because a shell script starts the interpreter, where the cost guard does not see it.
+    pytest.mark.subprocess(
+        reason='Exec runs the shipped Python supervisor and its children in a temporary directory', conditional=True
+    ),
+]
 
 PIECE_SIZE = 16 * 1024
 DATA = os.urandom(20 * PIECE_SIZE + 5)
@@ -329,19 +336,21 @@ async def test_cancelled_write_leaves_nothing_even_when_pieces_land_late(
 ) -> None:
     target = instance.root / 'large.bin'
     target.write_text('old')
+    first_landed = anyio.Event()
     batch_open = anyio.Event()
 
     async def hold(command: str) -> httpx2.Response:
-        if len(instance.pieces) == 1:
+        if command == instance.pieces[0]:
             await instance.run(command)
+            first_landed.set()
         if len(instance.pieces) == 8:
             batch_open.set()
-        await anyio.sleep_forever()
-        raise AssertionError('unreachable')
+        return await asyncio.Future[httpx2.Response]()
 
     instance.on_piece = hold
     async with anyio.create_task_group() as group:
         group.start_soon(workspace.write_bytes, 'large.bin', DATA)
+        await first_landed.wait()
         await batch_open.wait()
         group.cancel_scope.cancel()
     for command in instance.pieces:
