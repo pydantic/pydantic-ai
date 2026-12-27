@@ -286,7 +286,7 @@ def infer_obj_name(obj: Any, *, depth: int) -> str | None:
     return None
 
 
-def get_signature(func: Callable[..., object]) -> inspect.Signature:
+def get_signature(func: Callable[..., object], *, follow_wrapped: bool = True) -> inspect.Signature:
     """`inspect.signature(func)`, for callers that don't use the annotations.
 
     On Python 3.14+ `inspect.signature` evaluates annotations, so a hint naming a `TYPE_CHECKING`-only
@@ -297,7 +297,9 @@ def get_signature(func: Callable[..., object]) -> inspect.Signature:
         import annotationlib
 
         try:
-            return inspect.signature(func)
+            return inspect.signature(func, follow_wrapped=follow_wrapped)
         except NameError:
-            return inspect.signature(func, annotation_format=annotationlib.Format.FORWARDREF)
-    return inspect.signature(func)
+            return inspect.signature(
+                func, follow_wrapped=follow_wrapped, annotation_format=annotationlib.Format.FORWARDREF
+            )
+    return inspect.signature(func, follow_wrapped=follow_wrapped)

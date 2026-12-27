@@ -7,6 +7,7 @@ import linecache
 import logging
 import py_compile
 import re
+import runpy
 import sys
 import threading
 import time
@@ -8043,6 +8044,29 @@ async def test_args_validator_positional_only_tool():
     toolset = FunctionToolset([Tool(mixed, takes_ctx=False, args_validator=validate)])
     assert await _run_validated_call(toolset, 'mixed', {'a': 1, 'b': 5, 'rest': [3, 4], 'c': 10}) == 23
     assert received == [(1, 5, (3, 4), 10)]
+
+
+async def test_args_validator_type_checking_only_hint(tmp_path: Path):
+    """A positional-only tool's validator is bound without evaluating its hints. Not a VCR test: it checks internal validator dispatch, which no provider request exercises."""
+    # Below 3.14 an unquoted hint is evaluated at definition time, so it has to be a string there.
+    future = '' if sys.version_info >= (3, 14) else 'from __future__ import annotations\n'
+    module = tmp_path / 'lazy_validator.py'
+    module.write_text(
+        future + 'from typing import TYPE_CHECKING\n'
+        'if TYPE_CHECKING:\n'
+        '    from decimal import Decimal\n'
+        'received: list[int] = []\n'
+        'def validate(ctx, a: int, unit: Decimal | None = None, /) -> None:\n'
+        '    received.append(a)\n'
+    )
+    namespace = runpy.run_path(str(module))
+
+    def double(a: int, /) -> int:
+        return a * 2
+
+    toolset = FunctionToolset([Tool(double, takes_ctx=False, args_validator=namespace['validate'])])
+    assert await _run_validated_call(toolset, 'double', {'a': 2}) == 4
+    assert namespace['received'] == [2]
 
 
 async def test_args_validator_generic_signature_keeps_keyword_arguments():
