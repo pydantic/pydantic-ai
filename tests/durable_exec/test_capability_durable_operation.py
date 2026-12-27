@@ -108,6 +108,7 @@ from ..harness._recording_durability import (
     RecordingDurability as HarnessRecordingDurability,
     SerializedContextDurability,
 )
+from ..lazy_hint_utils import lazy_hint_source
 from ..model_lifecycle_utils import LifecycleTrackingModel
 from ..models.conftest import scale_download_limits, serve_text_files
 from .preamble_text import (
@@ -477,21 +478,21 @@ async def test_capability_operation_is_direct_outside_durable_context() -> None:
 async def test_capability_operation_type_checking_only_hint(tmp_path: Path) -> None:
     # This module's `from __future__ import annotations` would hide the bug, so the capability has its own.
     module = tmp_path / 'lazy_capability.py'
-    # Below 3.14 an unquoted hint is evaluated at definition time, so it has to be a string there.
-    future = '' if sys.version_info >= (3, 14) else 'from __future__ import annotations\n'
     module.write_text(
-        future + 'from typing import TYPE_CHECKING\n'
-        'from pydantic_ai import RunContext\n'
-        'from pydantic_ai.capabilities import AbstractCapability, durable_operation\n'
-        'if TYPE_CHECKING:\n'
-        '    from decimal import Decimal\n'
-        'class Shouting(AbstractCapability[None]):\n'
-        '    shouted: str | None = None\n'
-        "    @durable_operation(name='shout')\n"
-        '    async def shout(self, word: str, unit: Decimal | None = None) -> str:\n'
-        '        return word.upper()\n'
-        '    async def before_run(self, ctx: RunContext[None]) -> None:\n'
-        "        self.shouted = await self.shout('hi')\n"
+        lazy_hint_source(
+            'from typing import TYPE_CHECKING\n'
+            'from pydantic_ai import RunContext\n'
+            'from pydantic_ai.capabilities import AbstractCapability, durable_operation\n'
+            'if TYPE_CHECKING:\n'
+            '    from decimal import Decimal\n'
+            'class Shouting(AbstractCapability[None]):\n'
+            '    shouted: str | None = None\n'
+            "    @durable_operation(name='shout')\n"
+            '    async def shout(self, word: str, unit: Decimal | None = None) -> str:\n'
+            '        return word.upper()\n'
+            '    async def before_run(self, ctx: RunContext[None]) -> None:\n'
+            "        self.shouted = await self.shout('hi')\n"
+        )
     )
     capability = runpy.run_path(str(module))['Shouting']()
 

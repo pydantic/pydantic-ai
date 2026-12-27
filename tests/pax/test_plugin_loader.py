@@ -66,6 +66,7 @@ from pydantic_ai_pax.plugins.keys import KeySlot
 from pydantic_ai_pax.plugins.loader import TURN_NOTICE, PluginLoader
 from pydantic_ai_pax.plugins.menus import SettingsMenu
 from pydantic_ai_pax.plugins.process_plugins import ProcessPlugins, handling
+from tests.lazy_hint_utils import lazy_hint_source
 from tests.pax.home import fake_home
 
 RECORDER = """
@@ -361,16 +362,14 @@ async def test_add_keeps_settings_the_plugin_saves_while_activating(
 async def test_capability_class_with_type_checking_only_hint(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, body: str
 ) -> None:
-    # Below 3.14 an unquoted hint is evaluated at definition time, so it has to be a string there.
-    future = '' if sys.version_info >= (3, 14) else 'from __future__ import annotations\n'
-    header = future + (
+    header = (
         'from dataclasses import dataclass\n'
         'from typing import TYPE_CHECKING\n'
         'from pydantic_ai.capabilities import AbstractCapability\n'
         'if TYPE_CHECKING:\n'
         '    from decimal import Decimal\n'
     )
-    site_modules(tmp_path, monkeypatch, **{name: header + body})
+    site_modules(tmp_path, monkeypatch, **{name: lazy_hint_source(header + body)})
     harness = Harness(tmp_path)
 
     assert await harness.loader.command(['add', 'lazy', f'{name}:Lazy', '{"limit": 2}']) == 'Added and loaded lazy.'
