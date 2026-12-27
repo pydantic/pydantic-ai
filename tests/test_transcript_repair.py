@@ -41,7 +41,7 @@ from pydantic_ai.messages import (
     repair_messages,
 )
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
-from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults
+from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDenied
 from pydantic_ai.usage import RequestUsage
 
 from .conftest import IsDatetime, IsSameStr, IsStr, iter_message_parts, legacy_retry_prompt_part
@@ -737,6 +737,136 @@ async def test_resuming_a_pause_whose_response_repeats_a_call_of_one_tool_fails_
     with pytest.raises(UserError, match=r"repeats tool call IDs \['call_1'\]; call `repair_messages\(\)`"):
         await agent.run(message_history=paused.all_messages())
     assert runs == ['notes']
+    assert len(received) == 1
+
+
+def _shared_call_id_agent(waiting_call_first: bool, runs: list[str]) -> Agent[None, str | DeferredToolRequests]:
+    """An agent whose first response calls a tool that runs and one that needs approval under the same ID."""
+
+    def response_calls(messages: list[ModelMessage]) -> list[ToolCallPart]:
+        if any(isinstance(message, ModelResponse) for message in messages):
+            return []
+        calls = [
+            ToolCallPart('get_data', {}, tool_call_id='call_1'),
+            ToolCallPart('create_file', {}, tool_call_id='call_1'),
+        ]
+        return calls[::-1] if waiting_call_first else calls
+
+    def model_function(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=response_calls(messages) or [TextPart('All done.')])
+
+    async def stream_function(messages: list[ModelMessage], _info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        calls = response_calls(messages)
+        if not calls:
+            yield 'All done.'
+        for index, call in enumerate(calls):
+            yield {index: DeltaToolCall(name=call.tool_name, json_args='{}', tool_call_id=call.tool_call_id)}
+
+    agent = Agent(
+        FunctionModel(model_function, stream_function=stream_function), output_type=[str, DeferredToolRequests]
+    )
+
+    @agent.tool_plain
+    def get_data() -> str:
+        runs.append('get_data')
+        return 'data'
+
+    @agent.tool_plain(requires_approval=True)
+    def create_file() -> str:
+        runs.append('create_file')
+        return 'created'
+
+    return agent
+
+
+@pytest.mark.parametrize(
+    ('approval', 'create_file_runs', 'create_file_return'),
+    [
+        pytest.param(True, ['create_file'], ('create_file', 'success', 'created'), id='approve'),
+        pytest.param(ToolDenied('Not allowed.'), [], ('create_file', 'denied', 'Not allowed.'), id='deny'),
+    ],
+)
+@pytest.mark.parametrize('waiting_call_first', [False, True])
+async def test_deferred_tool_results_answer_the_waiting_call_that_shares_an_id_with_a_finished_call(
+    waiting_call_first: bool,
+    approval: bool | ToolDenied,
+    create_file_runs: list[str],
+    create_file_return: tuple[str, str, str],
+):
+    """The result is keyed by ID alone, so it goes to the call of the tool that has none yet (#18822)."""
+    runs: list[str] = []
+    agent = _shared_call_id_agent(waiting_call_first, runs)
+
+    paused = await agent.run('Do it.')
+    assert isinstance(paused.output, DeferredToolRequests)
+    resumed = await agent.run(
+        message_history=paused.all_messages(),
+        deferred_tool_results=DeferredToolResults(approvals={'call_1': approval}),
+    )
+
+    assert resumed.output == 'All done.'
+    assert runs == ['get_data', *create_file_runs]
+    assert [
+        (part.tool_name, part.outcome, part.content)
+        for part in iter_message_parts(resumed.all_messages(), ModelRequest, ToolReturnPart)
+    ] == [('get_data', 'success', 'data'), create_file_return]
+
+
+@pytest.mark.parametrize('waiting_call_first', [False, True])
+async def test_empty_deferred_tool_results_for_a_shared_call_id_ask_for_the_waiting_call(waiting_call_first: bool):
+    runs: list[str] = []
+    agent = _shared_call_id_agent(waiting_call_first, runs)
+
+    paused = await agent.run('Do it.')
+
+    with pytest.raises(UserError, match='Tool call results need to be provided for all deferred tool calls'):
+        await agent.run(message_history=paused.all_messages(), deferred_tool_results=DeferredToolResults())
+    assert runs == ['get_data']
+
+
+@pytest.mark.parametrize('waiting_call_first', [False, True])
+async def test_run_stream_deferred_tool_results_answer_the_waiting_call_that_shares_an_id(waiting_call_first: bool):
+    runs: list[str] = []
+    agent = _shared_call_id_agent(waiting_call_first, runs)
+
+    async with agent.run_stream('Do it.') as paused:
+        assert isinstance(await paused.get_output(), DeferredToolRequests)
+    async with agent.run_stream(
+        message_history=paused.all_messages(),
+        deferred_tool_results=DeferredToolResults(approvals={'call_1': True}),
+    ) as resumed:
+        assert await resumed.get_output() == 'All done.'
+
+    assert runs == ['get_data', 'create_file']
+
+
+async def test_empty_deferred_tool_results_do_not_drop_a_call_that_shares_an_id_with_a_failed_output_call():
+    """The failed output call's retry doesn't answer the waiting call, so the resume asks for its result."""
+    received: list[list[ModelMessage]] = []
+
+    def model_function(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        received.append(messages)
+        return ModelResponse(
+            parts=[
+                ToolCallPart('create_file', {}, tool_call_id='call_1'),
+                ToolCallPart('final_result', {'wrong': 1}, tool_call_id='call_1'),
+            ]
+        )
+
+    agent = Agent(
+        FunctionModel(model_function),
+        output_type=[ToolOutput(int, name='final_result'), DeferredToolRequests],
+    )
+
+    @agent.tool_plain(requires_approval=True)
+    def create_file() -> str:
+        return 'created'  # pragma: no cover
+
+    paused = await agent.run('Do it.')
+    assert isinstance(paused.output, DeferredToolRequests)
+
+    with pytest.raises(UserError, match='Tool call results need to be provided for all deferred tool calls'):
+        await agent.run(message_history=paused.all_messages(), deferred_tool_results=DeferredToolResults())
     assert len(received) == 1
 
 
