@@ -3845,6 +3845,26 @@ async def test_output_retries_error_leaves_out_forced_tool_choice_when_text_outp
     )
 
 
+async def test_output_retries_error_leaves_out_forced_tool_choice_when_image_output_is_allowed():
+    """With image output allowed, the tool choice isn't forced, so the hint doesn't point at
+    `supports_forced_tool_choice`.
+
+    No provider can be made to return its tool calls as text on demand, so this is a unit test, not a VCR test.
+    """
+    model = FunctionModel(
+        lambda _, __: ModelResponse(parts=[TextPart(TEXT_TOOL_CALLS)]),
+        profile=ModelProfile(supports_image_output=True),
+    )
+    agent = Agent(model, output_type=BinaryImage, retries={'output': 1})
+
+    with pytest.raises(UnexpectedModelBehavior) as exc_info:
+        await agent.run('Draw the weather in Paris.')
+
+    assert str(exc_info.value) == snapshot(
+        "Exceeded maximum output retries (1). The model wrote tool calls as text, so the host may not parse this model's tool-call format."
+    )
+
+
 @pytest.mark.parametrize(
     'text',
     [
@@ -3852,6 +3872,7 @@ async def test_output_retries_error_leaves_out_forced_tool_choice_when_text_outp
         '[]',
         '{"name": "get_weather", "parameters": {"city": "Paris"}}',
         '[{"name": "get_weather"}]',
+        '[{"parameters": {"city": "Paris"}}]',
         '[{"name": "get_weather", "parameters": {}}, "get_time"]',
         '[{"name": "get_weather", "parameters": {"city": "Paris"}',
     ],
