@@ -153,9 +153,12 @@ async def test_a_usage_subclass_is_left_to_the_unit():
     class TaggedUsage(RunUsage):
         pass
 
-    first, _ = await _twice({'operation': 'delegate', 'tool': 'direct'}, TaggedUsage)
+    first, replay = await _twice({'operation': 'delegate', 'tool': 'direct'}, TaggedUsage)
 
     assert (first.requests, first.input_tokens) == (5, 302)
+    # A subclass isn't metered: each operation records the change to the shared object, the other's delegate included,
+    # and the tool call records none.
+    assert (replay.requests, replay.input_tokens) == (6, 402)
 
 
 async def test_replayed_tool_usage_is_checked_against_the_limits():
@@ -178,6 +181,7 @@ async def test_replayed_tool_usage_is_checked_against_the_limits():
 
 
 def test_copies_of_a_view_are_detached_from_the_run():
+    """Not a VCR test: copying a view sends no request."""
     run = RunUsage(requests=1, input_tokens=10, details={'reasoning': 3})
     view = UsageView(run)
 
@@ -195,6 +199,7 @@ def test_copies_of_a_view_are_detached_from_the_run():
 
 
 def test_arithmetic_on_a_view_leaves_the_run_and_the_ledger_alone():
+    """Not a VCR test: arithmetic on usage sends no request."""
     run = RunUsage(details={'reasoning': 3})
     view = UsageView(run)
 
@@ -207,6 +212,7 @@ def test_arithmetic_on_a_view_leaves_the_run_and_the_ledger_alone():
 
 
 def test_replacing_a_view_gives_a_detached_usage():
+    """Not a VCR test: `dataclasses.replace` on a view sends no request."""
     run = RunUsage(requests=1)
     replaced = dataclasses.replace(UsageView(run), requests=4)
     replaced.incr(RunUsage(requests=1))
@@ -216,6 +222,7 @@ def test_replacing_a_view_gives_a_detached_usage():
 
 
 def test_a_token_names_the_root_object():
+    """Not a VCR test: the token is not visible through a run."""
     run = RunUsage()
     assert home_of(run) is None
 
@@ -226,6 +233,7 @@ def test_a_token_names_the_root_object():
 
 
 def test_a_view_records_a_float_written_to_it():
+    """Not a VCR test: no `FunctionModel` run writes a float."""
     run = RunUsage(audio_seconds=2)
     view = UsageView(run)
 

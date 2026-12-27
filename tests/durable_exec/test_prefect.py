@@ -8722,14 +8722,14 @@ async def test_prefect_flow_retry_counts_what_cached_tasks_added_to_the_usage() 
     )
     bodies: list[str] = []
 
-    class Spending(AbstractCapability[Any]):
+    class Spending(AbstractCapability[object]):
         id = 'prefect_spending'
 
-        async def before_run(self, ctx: RunContext[Any]) -> None:
+        async def before_run(self, ctx: RunContext[object]) -> None:
             await asyncio.gather(self.spend(ctx, 1), self.spend(ctx, 2))
 
         @durable_operation('spend')
-        async def spend(self, ctx: RunContext[Any], n: int) -> None:
+        async def spend(self, ctx: RunContext[object], n: int) -> None:
             bodies.append('operation')
             await delegate.run('go', usage=ctx.usage)
 
@@ -8741,7 +8741,7 @@ async def test_prefect_flow_retry_counts_what_cached_tasks_added_to_the_usage() 
     agent = Agent(FunctionModel(lead), name='prefect_usage_retry', capabilities=[Spending(), PrefectDurability()])
 
     @agent.tool
-    async def spend_tool(ctx: RunContext[Any]) -> str:
+    async def spend_tool(ctx: RunContext[object]) -> str:
         bodies.append('tool')
         await delegate.run('go', usage=ctx.usage)
         return 'spent'

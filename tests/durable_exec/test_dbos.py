@@ -11986,14 +11986,14 @@ async def test_dbos_recovery_counts_what_concurrent_operations_added_to_the_usag
         name='dbos_usage_delegate',
     )
 
-    class Spending(AbstractCapability[Any]):
+    class Spending(AbstractCapability[object]):
         id = 'dbos_spending'
 
-        async def before_run(self, ctx: RunContext[Any]) -> None:
+        async def before_run(self, ctx: RunContext[object]) -> None:
             await asyncio.gather(self.spend(ctx, 1), self.spend(ctx, 2))
 
         @durable_operation('spend')
-        async def spend(self, ctx: RunContext[Any], n: int) -> None:
+        async def spend(self, ctx: RunContext[object], n: int) -> None:
             await delegate.run('go', usage=ctx.usage)
             ctx.usage.tool_calls += 1
 
