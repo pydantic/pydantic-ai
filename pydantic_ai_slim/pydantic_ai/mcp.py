@@ -46,6 +46,7 @@ from ._context_size import context_input_tokens
 from ._enqueue import held_part
 from ._genai_prices import fill_response_cost
 from ._http import AsyncHTTPClient, HTTPAuth, HTTPTimeout, legacy_httpx
+from ._model_request_attempts import carried_attempts
 from ._run_context import get_current_run_context, set_current_run_context
 from .direct import model_request
 from .toolsets._capability_owned import CapabilityOwnedToolset, resolve_capability_id
@@ -2606,7 +2607,12 @@ def _build_sampling_handler(toolset: MCPToolset[Any], sampling_model: models.Mod
                 set_current_run_context(run_context),
                 suppress_unsupported_setting_warnings(['stop_sequences'] if stop_sequences is not None else []),
             ):
-                model_response = await model_request(sampling_model, pai_messages, model_settings=model_settings)
+                try:
+                    model_response = await model_request(sampling_model, pai_messages, model_settings=model_settings)
+                except BaseException as error:
+                    if run_context is not None:
+                        _record_failed_sampling_attempts(run_context, error)
+                    raise
             if run_context is not None and reservation is not None:
                 _record_sampling_request(run_context, model_response, reservation)
         return mcp_types.CreateMessageResult(
@@ -2750,12 +2756,32 @@ def _record_sampling_request(
     # With no `await` since the count, so no other run sees the request both reserved and counted.
     reservation.release()
     fill_response_cost(response)
+    _usage_attribution.record_attempts_usage(run_context.usage, response.failed_attempts)
     _usage_attribution.record_usage(run_context.usage, response.usage)
+    _check_sampling_usage(run_context)
+    if (usage_limits := run_context.usage_limits) is not None:
+        usage_limits.check_per_request_input_tokens(context_input_tokens(response))
+
+
+def _record_failed_sampling_attempts(run_context: RunContext[object], error: BaseException) -> None:
+    """Count the attempts a `FallbackModel` sampling model was billed for before `error` ended its request.
+
+    The request itself got no response, so it isn't counted.
+    """
+    if isinstance(error, exceptions.FallbackExceptionGroup):
+        _usage_attribution.record_attempts_usage(run_context.usage, error.attempts)
+        _check_sampling_usage(run_context)
+    else:
+        # A crossed limit doesn't replace an error like a cancellation: the next request is refused instead.
+        _usage_attribution.record_attempts_usage(run_context.usage, carried_attempts(error))
+
+
+def _check_sampling_usage(run_context: RunContext[object]) -> None:
+    """Check the run's token and cost limits after a sampling request's usage is added."""
     if (usage_limits := run_context.usage_limits) is not None:
         usage_limits.check_tokens(run_context.usage)
         # The run warns about a missing cost once it ends, when every response that may carry one is in.
         usage_limits.check_cost(run_context.usage, warn_if_cost_unavailable=False)
-        usage_limits.check_per_request_input_tokens(context_input_tokens(response))
 
 
 def _raise_mcp_tool_error(

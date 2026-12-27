@@ -3469,17 +3469,6 @@ def _split_resume_seed(
     return list(messages), None
 
 
-def _record_attempts_usage(usage: _usage.RunUsage, attempts: Sequence[_messages.ModelRequestAttempt] | None) -> None:
-    """Record the usage of attempts that failed before a response, such as responses a `FallbackModel` rejected.
-
-    Only their tokens and cost are recorded: a failed attempt isn't a response the agent acted on, so it
-    doesn't count as a request towards [`UsageLimits.request_limit`][pydantic_ai.usage.UsageLimits.request_limit].
-    """
-    for attempt in attempts or ():
-        if attempt.usage is not None:
-            _usage_attribution.record_usage(usage, attempt.usage)
-
-
 def _billed_by_request(
     response: _messages.ModelResponse, request_messages: Sequence[_messages.ModelMessage]
 ) -> _messages.ModelResponse:
@@ -3517,7 +3506,7 @@ def _without_described(
 def _record_billed_usage(usage: _usage.RunUsage, billed: _messages.ModelResponse) -> None:
     """Record a response's billed usage, and that of the attempts that failed before it."""
     # Attempts that failed before the response, such as responses a `FallbackModel` rejected, were billed too.
-    _record_attempts_usage(usage, billed.failed_attempts)
+    _usage_attribution.record_attempts_usage(usage, billed.failed_attempts)
     _usage_attribution.record_usage(usage, billed.usage)
 
 
@@ -3953,7 +3942,7 @@ def _record_carried_attempts(
     No response or `FallbackExceptionGroup` lists them, so `wrap_model_request` finds them on the request context.
     """
     if attempts := carried_attempts(error):
-        _record_attempts_usage(ctx.state.usage, attempts)
+        _usage_attribution.record_attempts_usage(ctx.state.usage, attempts)
         request_context._usage_response_ledger.attempts.extend(attempts)  # pyright: ignore[reportPrivateUsage]
 
 
@@ -3971,7 +3960,7 @@ def _record_lazily_opened_attempts(
     if not isinstance(stream, _ContinuationStreamedResponse):
         return
     attempts = stream.open_failure_attempts
-    _record_attempts_usage(ctx.state.usage, attempts)
+    _usage_attribution.record_attempts_usage(ctx.state.usage, attempts)
     request_context._usage_response_ledger.attempts.extend(attempts)  # pyright: ignore[reportPrivateUsage]
 
 
@@ -7076,7 +7065,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         if isinstance(error, exceptions.FallbackExceptionGroup):
             # No response reaches history, but a response a `FallbackModel` rejected was still billed,
             # so it counts towards the run's usage and its token and cost limits.
-            _record_attempts_usage(ctx.state.usage, error.attempts)
+            _usage_attribution.record_attempts_usage(ctx.state.usage, error.attempts)
             # No response carries them either, so `wrap_model_request` finds them on the request context.
             request_context._usage_response_ledger.attempts.extend(error.attempts)  # pyright: ignore[reportPrivateUsage]
         root_capability = ctx.deps.root_capability

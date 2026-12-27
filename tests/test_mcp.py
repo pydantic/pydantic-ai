@@ -77,6 +77,7 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models.concurrency import ConcurrencyLimitedModel
+from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
@@ -2173,6 +2174,142 @@ class TestMCPToolsetIntegration:
                 await agent.run('Hello', usage_limits=UsageLimits(cost_limit=Decimal('0.001')), usage=usage)
         assert sampled == snapshot(['sampled', 'sampled'])
         assert usage.cost == snapshot(Decimal('0.00130'))
+
+    # The in-process server's sampling request goes through the API that MCP SDK v2 deprecates.
+    @pytest.mark.filterwarnings('ignore:The sampling capability is deprecated')
+    @pytest.mark.parametrize(
+        'last_model,total_tokens_limit,expected_outcomes,expected_usage',
+        [
+            pytest.param(
+                'answers',
+                None,
+                ['sampled', 'sampled'],
+                RunUsage(requests=4, input_tokens=240, output_tokens=100, tool_calls=1),
+                id='later-model-answers',
+            ),
+            pytest.param(
+                'answers',
+                100,
+                [
+                    'Exceeded the total_tokens_limit of 100',
+                    'The next request would exceed the total_tokens_limit of 100',
+                ],
+                RunUsage(requests=2, input_tokens=120, output_tokens=50, tool_calls=1),
+                id='later-model-answers-past-the-limit',
+            ),
+            pytest.param(
+                'is rejected',
+                None,
+                ['All models from FallbackModel failed', 'All models from FallbackModel failed'],
+                RunUsage(requests=2, input_tokens=240, output_tokens=100, tool_calls=1),
+                id='every-model-fails',
+            ),
+            pytest.param(
+                'is rejected',
+                100,
+                [
+                    'Exceeded the total_tokens_limit of 100',
+                    'The next request would exceed the total_tokens_limit of 100',
+                ],
+                RunUsage(requests=1, input_tokens=120, output_tokens=50, tool_calls=1),
+                id='every-model-fails-past-the-limit',
+            ),
+            pytest.param(
+                'raises',
+                None,
+                ['boom', 'boom'],
+                RunUsage(requests=2, input_tokens=220, output_tokens=90, tool_calls=1),
+                id='later-model-raises',
+            ),
+        ],
+    )
+    async def test_in_process_sampling_counts_the_attempts_a_fallback_model_moved_on_from(
+        self,
+        last_model: Literal['answers', 'is rejected', 'raises'],
+        total_tokens_limit: int | None,
+        expected_outcomes: list[str],
+        expected_usage: RunUsage,
+    ):
+        """A `FallbackModel` sampling model's failed attempts were billed, so their usage counts in the run's too.
+
+        Not a VCR test: the exact token counts and which attempts fail are set by the `FunctionModel`s.
+        """
+        outcomes: list[str] = []
+        server: FastMCP[None] = FastMCP('sampler')
+
+        @server.tool()
+        async def sample_twice(ctx: Context) -> str:
+            message = mcp_types.SamplingMessage(role='user', content=mcp_types.TextContent(type='text', text='Say hi'))
+            for _ in range(2):
+                try:
+                    # A legacy session's server-initiated sampling request, which the 2026-07-28 protocol deprecates.
+                    await ctx.session.create_message([message], max_tokens=50, related_request_id=ctx.request_id)  # pyright: ignore[reportDeprecated]
+                    outcomes.append('sampled')
+                except McpError as e:
+                    outcomes.append(str(e))
+            return 'done'
+
+        def rejected(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(parts=[TextPart('no')], usage=RequestUsage(input_tokens=100, output_tokens=40))
+
+        def last(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if last_model == 'raises':
+                raise ValueError('boom')
+            text = 'hi' if last_model == 'answers' else 'no'
+            return ModelResponse(parts=[TextPart(text)], usage=RequestUsage(input_tokens=10, output_tokens=5))
+
+        def reject_no(response: ModelResponse) -> bool:
+            return response.parts == [TextPart('no')]
+
+        def call_sampler(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            usage = RequestUsage(input_tokens=10, output_tokens=5)
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('sample_twice', {})], usage=usage)
+            return ModelResponse(parts=[TextPart('done')], usage=usage)
+
+        # Only a legacy session lets the server send a request in the middle of a tool call.
+        toolset = MCPToolset(make_legacy_client(server))
+        toolset.set_sampling_model(FallbackModel(FunctionModel(rejected), FunctionModel(last), fallback_on=reject_no))
+        agent = Agent(FunctionModel(call_sampler), toolsets=[toolset])
+        usage = RunUsage()
+        usage_limits = UsageLimits(total_tokens_limit=total_tokens_limit)
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            with pytest.raises(UsageLimitExceeded) if total_tokens_limit is not None else nullcontext():
+                await agent.run('Hello', usage_limits=usage_limits, usage=usage)
+        assert [expected in outcome for expected, outcome in zip(expected_outcomes, outcomes, strict=True)] == [
+            True,
+            True,
+        ], outcomes
+        assert usage == expected_usage
+
+    # The in-process server's sampling request goes through the API that MCP SDK v2 deprecates.
+    @pytest.mark.filterwarnings('ignore:The sampling capability is deprecated')
+    async def test_in_process_sampling_that_fails_outside_any_run_reaches_the_server(self):
+        """With no run to count it in, a failed sampling request only fails the server's call.
+
+        Not a VCR test: the failure is raised by the `FunctionModel`.
+        """
+        server: FastMCP[None] = FastMCP('sampler')
+
+        @server.tool()
+        async def sample_once(ctx: Context) -> str:
+            message = mcp_types.SamplingMessage(role='user', content=mcp_types.TextContent(type='text', text='Say hi'))
+            try:
+                # A legacy session's server-initiated sampling request, which the 2026-07-28 protocol deprecates.
+                await ctx.session.create_message([message], max_tokens=50, related_request_id=ctx.request_id)  # pyright: ignore[reportDeprecated]
+            except McpError as e:
+                return str(e)
+            raise AssertionError('the sampling request succeeded')  # pragma: no cover
+
+        def sample(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            raise ValueError('boom')
+
+        # Only a legacy session lets the server send a request in the middle of a tool call.
+        toolset = MCPToolset(make_legacy_client(server))
+        toolset.set_sampling_model(FunctionModel(sample))
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            async with toolset:
+                assert 'boom' in str(await toolset.direct_call_tool('sample_once', {}))
 
     # The in-process server's sampling request goes through the API that MCP SDK v2 deprecates.
     @pytest.mark.filterwarnings('ignore:The sampling capability is deprecated')
