@@ -721,7 +721,10 @@ def test_video_url_formats(video_url: VideoUrl, media_type: str, format: str):
 
 @pytest.mark.parametrize('url', ['foobar.3gp', 'foobar.3gpp'])
 def test_3gp_url_media_type_outside_video_url_inference(url: str):
-    """3GP holds audio or video: `AudioUrl` keeps the audio type, and an explicit `media_type` wins."""
+    """3GP holds audio or video: `AudioUrl` keeps the audio type, and an explicit `media_type` wins.
+
+    Not a VCR test: media type inference makes no request, so there is no interaction to record.
+    """
     assert AudioUrl(url).media_type == 'audio/3gpp'
     assert VideoUrl(url, media_type='audio/3gpp').media_type == 'audio/3gpp'
 
