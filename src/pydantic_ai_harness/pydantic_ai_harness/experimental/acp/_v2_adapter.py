@@ -755,6 +755,8 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
             state.current_state = running
             # One update, so a cancel or a resume leaves the client the whole prompt or none of it. It is sent in
             # the step that recorded it for replay, so a replay that holds the prompt starts after this update.
+            # The client sent the prompt, so it isn't split at `MAX_TEXT_UPDATE_BYTES`: the SDK's reader takes a line of
+            # any size, though a client that reads lines into a fixed 64 KiB buffer is dropped.
             await conn.session_update(
                 session_id=state.session_id,
                 update=v2_schema.UserMessageUpdate(message_id=user_message_id, content=prompt),
