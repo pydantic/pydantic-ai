@@ -320,7 +320,10 @@ def test_unresolved_hints_pass_arguments_on_as_given() -> None:
 
 
 def test_a_from_spec_with_an_unreadable_signature_is_refused() -> None:
-    """Only hints that don't resolve pass arguments on as given: a broken `__signature__` still raises."""
+    """Only hints that don't resolve pass arguments on as given: a broken `__signature__` still raises.
+
+    This guards against the signature read being moved inside the fallback that swallows unresolved hints.
+    """
 
     @dataclass
     class _BadSignature(AbstractCapability[Any]):
@@ -328,7 +331,7 @@ def test_a_from_spec_with_an_unreadable_signature_is_refused() -> None:
         def from_spec(cls, flag: bool) -> AbstractCapability[Any]:
             return cls()
 
-    _BadSignature.from_spec.__func__.__signature__ = 'not a signature'
+    _BadSignature.from_spec.__func__.__signature__ = 42
 
-    with pytest.raises(ValueError, match='unexpected object'):
+    with pytest.raises(ValueError, match='unexpected object 42'):
         Agent.from_spec({'capabilities': [{'_BadSignature': True}]}, custom_capability_types=[_BadSignature])
