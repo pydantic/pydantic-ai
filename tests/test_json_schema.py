@@ -9,6 +9,7 @@ from copy import deepcopy
 from typing import Any
 
 import pytest
+from dirty_equals import IsPartialDict
 from jsonschema.validators import validator_for
 from pydantic import BaseModel, create_model
 from typing_extensions import TypeAliasType
@@ -27,7 +28,7 @@ from pydantic_ai.profiles.meta import meta_model_profile
 from pydantic_ai.profiles.openai import OpenAIJsonSchemaTransformer
 
 from ._inline_snapshot import snapshot
-from .conftest import try_import
+from .conftest import RequestCapture, try_import
 
 with try_import() as provider_imports_successful:
     import httpx2
@@ -2164,15 +2165,15 @@ def test_inline_defs_percent_ref_left_in_place_never_binds_to_the_root(monkeypat
 
 
 @pytest.mark.skipif(not provider_imports_successful(), reason='openai not installed')
-async def test_openrouter_recursive_percent_encoded_ref_names_a_definition(allow_model_requests: None) -> None:
+async def test_openrouter_recursive_percent_encoded_ref_names_a_definition(
+    allow_model_requests: None, request_capture: RequestCapture
+) -> None:
     """A tool schema's `$ref` that stays is sent as written, beside a definition under that spelling.
 
     Not a VCR test: the claim is about the outbound body.
     """
-    request_bodies: list[bytes] = []
 
-    def handler(request: httpx2.Request) -> httpx2.Response:
-        request_bodies.append(request.content)
+    def handler(_: httpx2.Request) -> httpx2.Response:
         completion = {
             'id': 'gen-1',
             'object': 'chat.completion',
@@ -2193,19 +2194,25 @@ async def test_openrouter_recursive_percent_encoded_ref_names_a_definition(allow
         api_key='test',
         base_url='https://openrouter.example/api/v1',
         max_retries=0,
-        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
+        http_client=request_capture.http_client(transport=httpx2.MockTransport(handler)),
     ) as client:
         model = OpenRouterModel('qwen/qwen3-coder', provider=OpenRouterProvider(openai_client=client))
         tool = Tool.from_schema(record, name='record', description=None, json_schema=schema)
         await Agent(model, tools=[tool]).run('Record it.')
 
-    assert json.loads(request_bodies[0])['tools'][0]['function']['parameters'] == snapshot(
-        {
-            '$ref': '#/$defs/root',
-            '$defs': {
-                'X Y': node,
-                'X%20Y': node,
-                'root': {'type': 'object', 'properties': {'a': node}},
-            },
-        }
-    )
+    assert request_capture.body('/chat/completions')['tools'] == [
+        IsPartialDict(
+            function=IsPartialDict(
+                parameters=snapshot(
+                    {
+                        '$ref': '#/$defs/root',
+                        '$defs': {
+                            'X Y': node,
+                            'X%20Y': node,
+                            'root': {'type': 'object', 'properties': {'a': node}},
+                        },
+                    }
+                )
+            )
+        )
+    ]
