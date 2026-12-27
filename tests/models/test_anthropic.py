@@ -4465,14 +4465,14 @@ UNRECOGNIZED_BYTES = b'opaque'
             'https://93.184.215.14/logo.png',
             'image/png',
             b'II*\x00\x08\x00\x00\x00',
-            'image/tiff',
+            'image/png',
             id='tiff-bytes-behind-png-url',
         ),
         pytest.param(
             'https://93.184.215.14/logo.png',
             'image/png',
             b'\x00\x00\x00\x10ftypheic\x00\x00\x00\x00',
-            'image/heic',
+            'image/png',
             id='heic-bytes-behind-png-url',
         ),
     ],
@@ -4485,7 +4485,7 @@ async def test_image_url_force_download_media_type(
     media_type: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A force-downloaded image is sent with the type its bytes sniff to.
+    """A force-downloaded image is sent with the type its bytes sniff to, where the model's profile lists it.
 
     The download is mocked, not recorded: it needs an image CDN that serves a type other than its URL's extension,
     which no provider endpoint can be made to record. The Anthropic client is mocked too, because the request has to

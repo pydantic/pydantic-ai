@@ -427,13 +427,8 @@ async def _call_bedrock(
 
 
 _SUPPORTED_IMAGE_FORMATS = ('jpeg', 'png', 'gif', 'webp')
-# The types a downloaded `ImageUrl` is labelled with from its bytes: Converse's `ImageFormat`, which is
-# `_SUPPORTED_IMAGE_FORMATS`, plus TIFF and HEIC. Those two are not in `ImageFormat`: listing them makes such a
-# file raise `Unsupported image format` here, where the probed models refused it under another label too.
-_URL_IMAGE_MEDIA_TYPES = frozenset(f'image/{image_format}' for image_format in _SUPPORTED_IMAGE_FORMATS) | {
-    'image/tiff',
-    'image/heic',
-}
+# The types a downloaded `ImageUrl` is labelled with from its bytes: Converse's `ImageFormat`.
+_URL_IMAGE_MEDIA_TYPES = frozenset(f'image/{image_format}' for image_format in _SUPPORTED_IMAGE_FORMATS)
 _SUPPORTED_VIDEO_FORMATS = ('mkv', 'mov', 'mp4', 'webm', 'flv', 'mpeg', 'mpg', 'wmv', 'three_gp')
 _SUPPORTED_DOCUMENT_FORMATS = ('pdf', 'txt', 'csv', 'doc', 'docx', 'xls', 'xlsx', 'html', 'md')
 _ADAPTIVE_THINKING_SETTING = "bedrock_additional_model_requests_fields={'thinking': {'type': 'adaptive'}}"

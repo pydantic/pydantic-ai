@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any, Literal, TypeAlias, TypeVar, assert_never
 
 from ... import UnexpectedModelBehavior, _utils, usage
 from ..._context_size import mark_context_input_tokens
-from ..._file_input import file_input_feature, registered_media_type
+from ..._file_input import KNOWN_IMAGE_MEDIA_TYPES, file_input_feature, registered_media_type
 from ..._http import to_httpx2_timeout
 from ..._instrumentation import current_model_request_span
 from ..._run_context import RunContext
@@ -392,11 +392,6 @@ __all__ = (
     'text_editor_code_execution_tool_result_content_ta',
     'web_search_tool_result_content_ta',
 )
-
-# The types a downloaded `ImageUrl` is labelled with from its bytes: the SDK's `BetaBase64ImageSourceParam.media_type`,
-# plus TIFF and HEIC. The SDK's type does not list those two, which the probed models refused under another label too:
-# listing them keeps the label true in the refused request.
-_URL_IMAGE_MEDIA_TYPES = frozenset({'image/jpeg', 'image/png', 'image/gif', 'image/webp', 'image/tiff', 'image/heic'})
 
 _CACHE_SETTINGS_KEYS = (
     'anthropic_cache',
@@ -4479,7 +4474,10 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
     async def _map_image_url(self, item: ImageUrl, *, include_citations: bool = False) -> BetaImageBlockParam:
         if item.force_download:
             downloaded = await _download_item(
-                item, data_format='bytes', sends=_URL_IMAGE_MEDIA_TYPES, url_fallback=True
+                item,
+                data_format='bytes',
+                sends=self.profile.get('supported_image_media_types', KNOWN_IMAGE_MEDIA_TYPES),
+                url_fallback=True,
             )
             return self._map_binary_data(  # pyright: ignore[reportReturnType]
                 downloaded['data'], downloaded['data_type'], include_citations=include_citations

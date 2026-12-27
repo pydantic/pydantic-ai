@@ -43,10 +43,16 @@ with try_import() as openai_imports_successful:
     from .test_openai import text_chunk
 
 with try_import() as anthropic_imports_successful:
+    from anthropic.types.beta import BetaTextBlock, BetaUsage
+
     from pydantic_ai.models.anthropic import AnthropicModel
     from pydantic_ai.providers.anthropic import AnthropicProvider
 
-    from .mock_anthropic import MockAnthropic, get_mock_chat_completion_kwargs
+    from .mock_anthropic import (
+        MockAnthropic,
+        completion_message as anthropic_completion,
+        get_mock_chat_completion_kwargs,
+    )
 
 with try_import() as openai_mock_imports_successful:
     from openai.types.chat import ChatCompletionMessage
@@ -889,6 +895,16 @@ async def test_image_url_type_stands_when_the_server_names_none(
             'gif',
             id='explicit-media-type',
         ),
+        pytest.param(
+            ImageUrl(url='https://93.184.215.14/a.png'), b'II*\x00\x08\x00\x00\x00', 'image/png', 'png', id='tiff'
+        ),
+        pytest.param(
+            ImageUrl(url='https://93.184.215.14/a.png'),
+            b'\x00\x00\x00\x10ftypheic\x00\x00\x00\x00',
+            'image/png',
+            'png',
+            id='heic',
+        ),
     ],
 )
 async def test_bedrock_image_url_format_from_bytes(
@@ -940,33 +956,6 @@ async def test_bedrock_image_url_non_image_sent_as_image(
     converse = mocker.patch.object(model.client, 'converse')
 
     with pytest.raises(UserError, match="not an image; the server gave media type 'text/html'"):
-        await Agent(model).run([ImageUrl(url='https://93.184.215.14/a.png')])
-
-    converse.assert_not_called()
-
-
-@pytest.mark.skipif(not bedrock_imports_successful(), reason='bedrock not installed')
-@pytest.mark.parametrize(
-    ('content', 'image_format'),
-    [
-        pytest.param(b'II*\x00\x08\x00\x00\x00', 'tiff', id='tiff'),
-        pytest.param(b'\x00\x00\x00\x10ftypheic\x00\x00\x00\x00', 'heic', id='heic'),
-    ],
-)
-async def test_bedrock_image_url_format_bedrock_refuses(
-    allow_model_requests: None,
-    content: bytes,
-    image_format: str,
-    monkeypatch: pytest.MonkeyPatch,
-    mocker: MockerFixture,
-):
-    """Mocked, since no recording can pair these bytes with this server header, and the error is raised before any request."""
-    _serve(monkeypatch, content, 'image/png')
-    provider = BedrockProvider(region_name='us-east-1', aws_access_key_id='test', aws_secret_access_key='test')
-    model = BedrockConverseModel('us.amazon.nova-lite-v1:0', provider=provider)
-    converse = mocker.patch.object(model.client, 'converse')
-
-    with pytest.raises(UserError, match=f'Unsupported image format: {image_format}'):
         await Agent(model).run([ImageUrl(url='https://93.184.215.14/a.png')])
 
     converse.assert_not_called()
@@ -1029,3 +1018,26 @@ async def test_realtime_seeded_image_keeps_its_label_for_a_type_outside_the_list
 
     assert 'image/png' in sent
     assert 'image/gif' not in sent
+
+
+@pytest.mark.skipif(not anthropic_imports_successful(), reason='anthropic not installed')
+async def test_anthropic_image_url_label_follows_the_profile(
+    allow_model_requests: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A profile that leaves out the type the bytes show keeps the label the URL implies.
+
+    Mocked, since no recording can pair these bytes with this server header and URL.
+    """
+    _serve(monkeypatch, _GIF, 'image/jpeg')
+    response = anthropic_completion([BetaTextBlock(text='ok', type='text')], BetaUsage(input_tokens=1, output_tokens=1))
+    mock_client = MockAnthropic.create_mock(response)
+    model = AnthropicModel(
+        'claude-haiku-5-5',
+        provider=AnthropicProvider(anthropic_client=mock_client),
+        profile={'supported_image_media_types': frozenset({'image/jpeg'})},
+    )
+
+    await Agent(model).run([ImageUrl(url='https://93.184.215.14/photo.jpg', force_download=True)])
+
+    [message] = get_mock_chat_completion_kwargs(mock_client)[0]['messages']
+    assert [block['source']['media_type'] for block in message['content']] == ['image/jpeg']
