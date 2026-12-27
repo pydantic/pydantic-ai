@@ -107,7 +107,7 @@ can't take the file), `RepairToolArguments`, and
 prompt caching (unified `cache=True`).
 
 ```bash
-uv add "pydantic-ai-harness[coder]"   # installs json-repair, and ripgrep (rg) on the agent host
+uv add "pydantic-ai-harness[coder]"   # installs json-repair, and ripgrep (rg) on the agent host where PyPI has a wheel
 ```
 
 ```python
