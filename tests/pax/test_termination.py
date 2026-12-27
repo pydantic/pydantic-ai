@@ -33,6 +33,9 @@ from pydantic_ai_pax.runtime.termination import SHUTDOWN_LIMIT, end_on_signals
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.test_app_edges import inputs
 
+if sys.platform != 'win32':  # pragma: no branch
+    import termios
+
 if sys.platform == 'win32':  # pragma: no cover
     pytest.skip('Pax handles neither signal on Windows', allow_module_level=True)
 
@@ -261,8 +264,6 @@ async def test_the_time_limit_ends_the_process(monkeypatch: pytest.MonkeyPatch) 
 @pytest.mark.slow(reason='starts a real session in a fresh interpreter and waits for it to shut down')
 async def test_closing_the_terminal_during_a_turn_saves_the_reply_and_the_finished_line(tmp_path: Path) -> None:
     """The kernel sends the signal, and every later write to the terminal fails with `EIO`."""
-    import termios
-
     leader, follower = os.openpty()
     termios.tcsetwinsize(follower, (40, 120))
     with (tmp_path / 'stderr').open('w+') as stderr:

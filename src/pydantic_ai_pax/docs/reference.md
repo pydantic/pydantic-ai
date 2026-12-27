@@ -4244,10 +4244,10 @@ was saved in, or when `/update` restarts Pax. `-p`, `--web`, and `acp` print no 
 
 On macOS and Linux, `SIGTERM`, `SIGHUP`, and closing the terminal also end a terminal session cleanly. Pax
 cancels the running turn and saves its partial reply and the output of finished `!` lines, then plugins get
-`on_session_end`. It exits with status 143 for `SIGTERM` and 129 for `SIGHUP`. If this takes longer than 8
-seconds, Pax exits anyway. A `SIGTERM` after the first signal ends it at once; a repeated `SIGHUP` does not,
-because closing one terminal can send several. A `SIGHUP` that is ignored, as under `nohup`, stays ignored.
-Nothing can save the turn when Pax is killed with `SIGKILL`.
+`on_session_end` with `reason='exit'`. It exits with status 143 for `SIGTERM` and 129 for `SIGHUP`. If this
+takes longer than 8 seconds, Pax exits anyway. A `SIGTERM` after the first signal ends it at once; a repeated
+`SIGHUP` does not, because closing one terminal can send several. A `SIGHUP` that is ignored, as under `nohup`,
+stays ignored. Nothing can save the turn when Pax is killed with `SIGKILL`.
 
 From Python, `chat(on_resumable_exit=...)` receives that session's ID and folder.
 

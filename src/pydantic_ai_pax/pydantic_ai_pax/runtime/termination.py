@@ -67,7 +67,8 @@ def end_on_signals() -> Generator[Termination]:
     several, from the kernel and from the shell. On Windows, and outside the main thread, this does nothing.
     """
     termination = Termination()
-    if sys.platform == 'win32':  # pragma: no cover -- Windows has no `SIGHUP`, and nothing there sends `SIGTERM`.
+    # Windows has no `SIGHUP`, and nothing there sends `SIGTERM`.
+    if sys.platform == 'win32':  # pragma: no cover
         yield termination
         return
     if threading.current_thread() is not threading.main_thread():
