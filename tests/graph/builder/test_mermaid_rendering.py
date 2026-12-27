@@ -64,7 +64,7 @@ def test_render_keeps_already_quoted_title(title: str):
     assert g.build().render(title=title).split('\n')[:3] == ['---', f'title: {title}', '---']
 
 
-@pytest.mark.parametrize('title', ['08', '1e5', '0o7', '+.5'])
+@pytest.mark.parametrize('title', ['08', '1e5', '0o7', '+.5', '09_30', '0o7_7', '1_0e5'])
 def test_render_quotes_title_that_mermaid_reads_as_number(title: str):
     g = GraphBuilder()
     g.add_edge(g.start_node, g.end_node)
