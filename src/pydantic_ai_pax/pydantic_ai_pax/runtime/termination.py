@@ -12,6 +12,7 @@ import time
 from collections.abc import Generator
 from contextlib import contextmanager
 from types import FrameType
+from typing import TypeVar
 
 from anyio import CancelScope
 
@@ -20,6 +21,8 @@ from pydantic_ai_pax.ui.prompt.interrupts import wake_on_signals
 
 if sys.platform != 'win32':  # pragma: no branch
     import termios
+
+T = TypeVar('T')
 
 SHUTDOWN_LIMIT = 8.0
 """Seconds from the first signal until the process exits, finished or not.
@@ -57,9 +60,9 @@ class Termination:
         """Why the session ends: a signal ends it as `/exit` does, else `reason`."""
         return reason if self.signum is None else 'exit'
 
-    def reloads(self, requested: bool) -> bool:
-        """Whether `chat` reloads Pax: if `requested`, unless a signal came as the session closed."""
-        return requested and self.signum is None
+    def restarts(self, requested: T) -> T | None:
+        """`requested`, the restart `/reload` or `/update` asked for; `None` if a signal came as the session closed."""
+        return requested if self.signum is None else None
 
 
 @contextmanager

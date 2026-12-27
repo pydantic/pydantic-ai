@@ -329,7 +329,7 @@ async def chat(
                             on_resumable_exit=on_resumable_exit,
                         )
                 assert warming is not None, 'a finished run started warming'
-                if not termination.reloads(last.reload_requested):
+                if not termination.restarts(last.reload_requested):
                     break
                 last.reload_requested = False
                 warming.join()
@@ -359,7 +359,7 @@ async def chat(
                     with transcript.capture(console):
                         console.print('Pax reloaded. Conversation preserved.', style=theme.color(theme.INFO))
                     fresh = True
-            if (relaunch := last.relaunch(web=served)) is not None:
+            if (relaunch := termination.restarts(last.relaunch(web=served))) is not None:
                 raise relaunch
             _report_resumable(last, on_resumable_exit)
 

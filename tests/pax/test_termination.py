@@ -25,10 +25,11 @@ from pydantic_ai.messages import ModelMessage
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStore
 from pydantic_ai_pax import app, chat
+from pydantic_ai_pax.cli.self_update import Updates
 from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import Plugin, SessionEnd
-from pydantic_ai_pax.runtime import termination
+from pydantic_ai_pax.runtime import session_runtime, termination
 from pydantic_ai_pax.runtime.termination import SHUTDOWN_LIMIT, end_on_signals
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.test_app_edges import inputs
@@ -55,6 +56,15 @@ class Ends(Plugin):
             signal.raise_signal(signal.SIGTERM)
         await anyio.lowlevel.checkpoint()
         ENDED.append(event.reason)
+
+
+class Installs(Updates):
+    """Has `/update` install a build at once."""
+
+    async def command(self, args: list[str]) -> str:
+        self.restart_required = True
+        self.relaunch = '/tools/pax'
+        return 'Installed.'
 
 
 @pytest.fixture
@@ -151,13 +161,14 @@ async def test_a_signal_at_the_prompt_ends_the_session(
     assert 'partial reply' in await saved(tmp_path)
 
 
-@pytest.mark.parametrize('last', ['/exit', '/reload'])
+@pytest.mark.parametrize('last', ['/exit', '/reload', '/update now'])
 async def test_a_signal_while_the_session_closes_lets_it_finish(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limits: SimpleQueue[tuple[float, int]], last: str
 ) -> None:
-    """After `/reload`, Pax ends instead of reloading, which could outlast the time limit."""
+    """After `/reload` or `/update`, Pax ends instead of restarting, so `chat` still reports the session to resume."""
     reloads: list[object] = []
     monkeypatch.setattr(app, 'reload_pax', reloads.append)
+    monkeypatch.setattr(session_runtime, 'Updates', Installs)
     with pytest.raises(SystemExit) as exited:
         await run_chat(tmp_path, monkeypatch, last=last)
     assert exited.value.code == 128 + signal.SIGTERM
