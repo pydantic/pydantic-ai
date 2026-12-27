@@ -992,12 +992,14 @@ def _widen_tuple(schema: JsonSchema) -> None:
     elif closed:
         # Gemini rejects an array `Schema` that has a `maxItems` of 0 and no `items`.
         schema['items'] = {}
-    schema.setdefault('minItems', len(prefix_items))
+    length = len(prefix_items)
     if closed:
         max_items = schema.get('maxItems')
-        schema['maxItems'] = len(prefix_items) if max_items is None else min(int(max_items), len(prefix_items))
-    elif items is None:
-        schema.setdefault('maxItems', len(prefix_items))
+        length = length if max_items is None else min(int(max_items), length)
+        schema['maxItems'] = length
+    schema.setdefault('minItems', length)
+    if items is None:
+        schema.setdefault('maxItems', length)
 
 
 def _fold_described_options(schema: JsonSchema) -> None:

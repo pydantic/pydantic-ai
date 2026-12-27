@@ -8244,10 +8244,7 @@ async def test_google_tool_output_cut_off_by_max_tokens(allow_model_requests: No
 async def test_google_null_const_reaches_the_wire(
     allow_model_requests: None, gemini_api_key: str, request_capture: RequestCapture
 ):
-    """A hand-written `{"const": null}` goes out as the `null` type, which Gemini holds the model to.
-
-    Sent as `{}`, it accepted any value: asked for a string like this, the model sent one.
-    """
+    """A hand-written `{"const": null}` goes out as the `null` type, which Gemini holds the model to."""
     provider = GoogleProvider(api_key=gemini_api_key, http_client=request_capture.http_client(timeout=30))
     model = GoogleModel('gemini-3.5-flash-lite', provider=provider)
     received: list[dict[str, Any]] = []

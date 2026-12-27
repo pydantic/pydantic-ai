@@ -494,6 +494,37 @@ def test_schema_handles_boolean_property_schemas() -> None:
     }
 
 
+def test_schema_keeps_a_null_const_and_a_closed_tuple() -> None:
+    # Not a recording: this pins the declaration, which `Schema` validates before a session opens.
+    # An `items: false` with no positions used to fail that validation.
+    schema = rt_google._schema_from_json_schema(  # pyright: ignore[reportPrivateUsage]
+        {
+            'type': 'object',
+            'properties': {
+                'nothing': {'const': None},
+                'pair': {'type': 'array', 'prefixItems': [{'type': 'integer'}, {'type': 'string'}], 'items': False},
+                'empty': {'type': 'array', 'items': False},
+            },
+        }
+    )
+
+    assert schema.properties == {
+        'nothing': genai_types.Schema(type=genai_types.Type.NULL),
+        'pair': genai_types.Schema(
+            type=genai_types.Type.ARRAY,
+            items=genai_types.Schema(
+                any_of=[
+                    genai_types.Schema(type=genai_types.Type.INTEGER),
+                    genai_types.Schema(type=genai_types.Type.STRING),
+                ]
+            ),
+            min_items=2,
+            max_items=2,
+        ),
+        'empty': genai_types.Schema(type=genai_types.Type.ARRAY, items=genai_types.Schema(), min_items=0, max_items=0),
+    }
+
+
 def test_schema_flattens_all_of_instead_of_erasing_it() -> None:
     """`Schema` can't express an intersection; its members merge rather than vanish.
 
