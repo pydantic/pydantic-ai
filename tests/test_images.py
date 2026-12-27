@@ -4389,6 +4389,12 @@ async def test_openai_response_without_image_data(openai_mock_client: AsyncMock)
     assert exc_info.value.body is not None
     assert unrecognized_b64 not in exc_info.value.body
 
+    openai_mock_client.images.generate.return_value = ImagesResponse.model_construct(
+        created=123, data=[Image.model_construct(b64_json=base64.b64encode(b'GIF89a').decode())]
+    )
+    with pytest.raises(UnexpectedModelBehavior, match='recognized image format'):
+        await model.generate('tiny robot')
+
 
 @pytest.mark.skipif(not openai_imports_successful(), reason='OpenAI not installed')
 async def test_openai_image_edit_request(openai_mock_client: AsyncMock):
@@ -5727,6 +5733,7 @@ async def test_cloudflare_invalid_image_overrides(extra_body: object):
         {'result': {'image': 'not base64'}},
         {'result': {'image': ''}},
         {'result': {'image': base64.b64encode(b'not an image').decode()}},
+        {'result': {'image': base64.b64encode(b'GIF89a').decode()}},
     ],
 )
 async def test_cloudflare_malformed_image_response(body: dict[str, object]):

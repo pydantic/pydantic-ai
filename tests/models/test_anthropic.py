@@ -4536,29 +4536,6 @@ async def test_image_url_force_download_unrecognized_bytes_without_url_type(
 
 
 @pytest.mark.vcr(ignore_hosts=['93.184.215.14'])
-async def test_image_url_force_download_non_image_sent_as_image(
-    allow_model_requests: None, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Claude is sent the type the URL implies, so that label is checked even when the server gave a non-image type.
-
-    Not a VCR test: the error is raised before any request.
-    """
-    mock_downloads(
-        monkeypatch,
-        lambda request: httpx2.Response(
-            200, content=UNRECOGNIZED_BYTES, headers={'content-type': 'text/html'}, request=request
-        ),
-    )
-    mock_client = MockAnthropic.create_mock([])
-    m = AnthropicModel('claude-haiku-5-5', provider=AnthropicProvider(anthropic_client=mock_client))
-
-    with pytest.raises(UserError, match="not an image; the server gave media type 'text/html'"):
-        await Agent(m).run([ImageUrl(url='https://93.184.215.14/photo.jpg', force_download=True)])
-
-    assert get_mock_chat_completion_kwargs(mock_client) == []
-
-
-@pytest.mark.vcr(ignore_hosts=['93.184.215.14'])
 @pytest.mark.parametrize(
     ('url', 'explicit_media_type', 'media_type'),
     [

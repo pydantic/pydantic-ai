@@ -46,6 +46,8 @@ with try_import() as anthropic_imports_successful:
     from pydantic_ai.models.anthropic import AnthropicModel
     from pydantic_ai.providers.anthropic import AnthropicProvider
 
+    from .mock_anthropic import MockAnthropic, get_mock_chat_completion_kwargs
+
 with try_import() as bedrock_imports_successful:
     from pydantic_ai.models.bedrock import BedrockConverseModel
     from pydantic_ai.providers.bedrock import BedrockProvider
@@ -770,6 +772,11 @@ async def _gemini_interactions(item: ImageUrl) -> object:
     return await model._map_file(item, Mock())  # pyright: ignore[reportPrivateUsage]
 
 
+async def _gemini_3_interactions(item: ImageUrl) -> object:
+    model = GoogleInteractionsModel('gemini-3.8-flash', provider=GoogleProvider(api_key='test'))
+    return await model._map_file(item, Mock())  # pyright: ignore[reportPrivateUsage]
+
+
 async def _google_images(item: ImageUrl) -> object:
     model = GoogleImageGenerationModel('gemini-3.1-flash-image', provider=GoogleProvider(api_key='test'))
     return await model._map_image_url(item)  # pyright: ignore[reportPrivateUsage]
@@ -808,6 +815,7 @@ _AVIF = b'\x00\x00\x00\x14ftypavif\x00\x00\x00\x00mif1'
         pytest.param(_gemini_2_5, _TIFF, 'image/png', id='gemini-2.5-tiff'),
         pytest.param(_gemini_3, _TIFF, 'image/tiff', id='gemini-3-tiff'),
         pytest.param(_gemini_interactions, _TIFF, 'image/png', id='gemini-interactions'),
+        pytest.param(_gemini_3_interactions, _TIFF, 'image/tiff', id='gemini-3-interactions-tiff'),
         pytest.param(_google_images, _GIF, 'image/png', id='google-images'),
         pytest.param(_xai_images, _GIF, 'image/png', id='xai-images'),
         pytest.param(_cloudflare_images, _GIF, 'image/png', id='cloudflare-images'),
@@ -937,3 +945,24 @@ async def test_bedrock_image_url_format_bedrock_refuses(
         await Agent(model).run([ImageUrl(url='https://93.184.215.14/a.png')])
 
     converse.assert_not_called()
+
+
+@pytest.mark.skipif(not anthropic_imports_successful(), reason='anthropic not installed')
+async def test_anthropic_image_url_non_image_sent_as_image(
+    allow_model_requests: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Claude is sent the type the URL implies, so that label is checked even when the server gave a non-image type.
+
+    Not a VCR test: the error is raised before any request.
+    """
+    mock_downloads(
+        monkeypatch,
+        lambda request: httpx2.Response(200, content=b'opaque', headers={'content-type': 'text/html'}, request=request),
+    )
+    mock_client = MockAnthropic.create_mock([])
+    m = AnthropicModel('claude-haiku-5-5', provider=AnthropicProvider(anthropic_client=mock_client))
+
+    with pytest.raises(UserError, match="not an image; the server gave media type 'text/html'"):
+        await Agent(m).run([ImageUrl(url='https://93.184.215.14/photo.jpg', force_download=True)])
+
+    assert get_mock_chat_completion_kwargs(mock_client) == []
