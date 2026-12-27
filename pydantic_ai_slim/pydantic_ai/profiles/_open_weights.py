@@ -85,7 +85,13 @@ _OPEN_WEIGHT_PROFILES: Final[tuple[tuple[re.Pattern[str], OpenAIModelProfile], .
 
 
 def open_weight_model_profile(model_name: str) -> OpenAIModelProfile | None:
-    """The profile for an open-weight model under a self-hosted server's name for it, or `None` if it isn't listed."""
+    """The profile for an open-weight model under a self-hosted server's name for it, or `None` if it isn't listed.
+
+    A pattern only matches at the start of the name, so a `vendor/model` name never matches: a gateway may remap efforts
+    or content parts, so it may not take what the model's own chat template does. A template-rendering server that names
+    a model by its repo id, such as vLLM, isn't covered yet. A hosted service that uses bare names and lists one of these
+    releases is assumed to follow its template too.
+    """
     model_name = model_name.lower()
     for pattern, profile in _OPEN_WEIGHT_PROFILES:
         if pattern.match(model_name):
