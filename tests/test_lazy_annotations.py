@@ -2,6 +2,8 @@
 
 This module has no `from __future__ import annotations`, which would turn every hint into a string that
 `inspect.signature` never evaluates.
+
+No cassettes: the parameters are counted in process, so a recorded provider exchange would add nothing.
 """
 
 import sys
