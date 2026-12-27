@@ -107,8 +107,10 @@ Four ways out:
 `save` doesn't check the rows it reads to compare, so a finished run's new messages are still saved,
 and it doesn't repair the row. A store of your own that wraps one of these does check them, so its
 `save` can raise when it has to compare against that message. Externalized media is not part of this
-check, and the step stores do not check their messages. This catches hand edits and corruption. It
-is not authentication: anyone who can write the table can also write a matching key.
+check, and the step stores do not check their messages. A Postgres `message` column changed to
+`JSONB` fails every read, and changing it back to `TEXT` does not restore the original text. This
+catches hand edits and corruption. It is not authentication: anyone who can write the table can also
+write a matching key.
 
 Each message's JSON is stored once, keyed by its SHA-256, however many conversations hold it. Binary and text parts
 at or above `media_threshold_bytes` (64 KiB by default) are externalized like step snapshots' (see
