@@ -32,7 +32,7 @@ from pydantic_ai_pax.runtime.termination import SHUTDOWN_LIMIT, end_on_signals
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.test_app_edges import inputs
 
-if sys.platform == 'win32':
+if sys.platform == 'win32':  # pragma: no cover
     pytest.skip('Pax handles neither signal on Windows', allow_module_level=True)
 
 import termios
