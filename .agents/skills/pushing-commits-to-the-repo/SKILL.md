@@ -163,6 +163,8 @@ For [immediate maintainer work](../file-followup-issue/SKILL.md#maintainer-routi
 Use `gh pr create --assignee <maintainer-login>` or `gh pr edit <number> --add-assignee <maintainer-login>`.
 Recover the owner from existing context or the linked issue's maintainer assignee and `pydanty:skip` label.
 
+When the instructions you run under turn bundling on, read [bundle.md](bundle.md) before the first push.
+
 ### Write the title and body
 
 Follow the title and template rules in the root `AGENTS.md`.

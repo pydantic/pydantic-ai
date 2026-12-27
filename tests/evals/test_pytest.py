@@ -199,6 +199,153 @@ def test_eval_mark_supports_direct_task_methods(pytester: pytest.Pytester) -> No
     result.stdout.fnmatch_lines(['*Evaluation Summary: test_uppercase*'])
 
 
+@pytest.mark.parametrize('mark_first', [True, False], ids=['mark-above', 'mark-below'])
+@pytest.mark.parametrize(
+    ('wrapper', 'receiver'),
+    [pytest.param('staticmethod', '', id='static'), pytest.param('classmethod', 'cls, ', id='class')],
+)
+def test_eval_mark_supports_direct_task_static_and_class_methods(
+    pytester: pytest.Pytester, wrapper: str, receiver: str, mark_first: bool
+) -> None:
+    decorators = ['@pytest.mark.eval(dataset)', f'@{wrapper}']
+    if not mark_first:
+        decorators.reverse()
+    method = '\n'.join(
+        [*decorators, f'async def test_uppercase({receiver}text: str) -> str:', '    return text.upper()']
+    )
+    pytester.makepyfile(_with_dataset('class TestUppercase:\n' + textwrap.indent(method, '    ')))
+
+    result = _run(pytester)
+
+    result.assert_outcomes(passed=1)
+    result.stdout.fnmatch_lines(['*Evaluation Summary: test_uppercase*'])
+
+
+def test_eval_mark_direct_task_classmethod_is_bound_to_the_collected_class(pytester: pytest.Pytester) -> None:
+    """An inherited class method task gets the subclass pytest collected, not the class that defines it."""
+    pytester.makepyfile(
+        _with_dataset(
+            """
+            class Uppercase:
+                @classmethod
+                @pytest.mark.eval(dataset)
+                def test_uppercase(cls, text: str) -> str:
+                    assert cls is TestUppercase
+                    return text.upper()
+
+
+            class TestUppercase(Uppercase):
+                pass
+            """
+        )
+    )
+
+    result = _run(pytester)
+
+    result.assert_outcomes(passed=1)
+
+
+@pytest.mark.parametrize(
+    ('wrapper', 'signature'),
+    [
+        pytest.param('staticmethod', '()', id='static-no-parameters'),
+        pytest.param('staticmethod', '(self, text: str)', id='static-parameter-without-default'),
+        pytest.param('classmethod', '(cls)', id='class-no-parameters'),
+        pytest.param('classmethod', '(klass, text: str, suffix: str)', id='class-parameter-without-default'),
+    ],
+)
+def test_eval_mark_rejects_static_and_class_methods_that_are_not_direct_tasks(
+    pytester: pytest.Pytester, wrapper: str, signature: str
+) -> None:
+    pytester.makepyfile(
+        _with_dataset(
+            f"""
+            class TestUppercase:
+                @{wrapper}
+                @pytest.mark.eval(dataset)
+                def test_uppercase{signature}:
+                    return str.upper
+            """
+        )
+    )
+
+    result = _run(pytester)
+
+    assert result.ret != 0
+    assert "`pytest.mark.eval` test 'test_uppercase' must take the case inputs" in _output(result)
+
+
+@pytest.mark.parametrize(
+    ('wrapper', 'receiver'),
+    [pytest.param('staticmethod', '', id='static'), pytest.param('classmethod', 'cls, ', id='class')],
+)
+def test_eval_mark_rejects_parametrized_static_and_class_method_direct_tasks(
+    pytester: pytest.Pytester, wrapper: str, receiver: str
+) -> None:
+    pytester.makepyfile(
+        _with_dataset(
+            f"""
+            class TestUppercase:
+                @{wrapper}
+                @pytest.mark.eval(dataset)
+                @pytest.mark.parametrize('suffix', ['!'])
+                def test_uppercase({receiver}text: str, suffix: str) -> str:
+                    return text.upper() + suffix
+            """
+        )
+    )
+
+    result = _run(pytester)
+
+    assert result.ret != 0
+    assert (
+        '`pytest.mark.eval` can only be combined with `pytest.mark.parametrize` when `task_factory=True`.'
+    ) in _output(result)
+
+
+def test_eval_mark_static_and_class_method_task_factories_and_unmarked_methods(pytester: pytest.Pytester) -> None:
+    """Methods with their own marker are evaluated; unmarked static and class methods of a marked class are not."""
+    pytester.makepyfile(
+        _with_dataset(
+            """
+            @pytest.mark.eval(dataset)
+            class TestUppercase:
+                @staticmethod
+                @pytest.mark.eval(dataset, task_factory=True)
+                def test_static_factory(tmp_path):
+                    def static_factory_task(text: str) -> str:
+                        return text.upper()
+
+                    return static_factory_task
+
+                @classmethod
+                @pytest.mark.eval(dataset, task_factory=True)
+                def test_class_factory(cls, tmp_path):
+                    def class_factory_task(text: str) -> str:
+                        return text.upper()
+
+                    return class_factory_task
+
+                @staticmethod
+                def test_static(tmp_path):
+                    pass
+
+                @classmethod
+                def test_class(cls, tmp_path):
+                    pass
+            """
+        )
+    )
+
+    result = _run(pytester)
+
+    result.assert_outcomes(passed=4)
+    result.stdout.fnmatch_lines(
+        ['*Evaluation Summary: static_factory_task*', '*Evaluation Summary: class_factory_task*']
+    )
+    assert result.stdout.str().count('Evaluation Summary') == 2
+
+
 @pytest.mark.skipif(sys.version_info < (3, 14), reason='an unquoted `TYPE_CHECKING`-only hint needs PEP 649')
 def test_eval_mark_direct_task_with_type_checking_only_hint(pytester: pytest.Pytester) -> None:
     pytester.makepyfile(
