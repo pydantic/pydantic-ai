@@ -11,7 +11,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from functools import cached_property, partial
 from inspect import Parameter, Signature, signature
-from typing import TYPE_CHECKING, Any, Concatenate, Literal, Self, cast, get_args, get_origin
+from typing import TYPE_CHECKING, Any, Concatenate, Literal, Self, Union, cast, get_args, get_origin
 
 from pydantic import ConfigDict, Secret, SecretBytes, SecretStr, TypeAdapter, ValidationError, types as pydantic_types
 from pydantic._internal import _decorators, _generate_schema
@@ -22,6 +22,7 @@ from pydantic.json_schema import GenerateJsonSchema
 from pydantic.plugin._schema_validator import create_schema_validator
 from pydantic_core import SchemaSerializer, SchemaValidator, core_schema, to_json, to_jsonable_python
 from typing_extensions import ParamSpec, TypeIs, TypeVar, get_type_hints
+from typing_inspection.introspection import is_union_origin
 
 from ._griffe import doc_descriptions
 from ._run_context import RunContext
@@ -457,7 +458,7 @@ def function_schema(
 
     # Compute return schema eagerly (before Temporal sandbox where TypeAdapter is too slow)
     return_annotation = type_hints.get('return')
-    return_schema_type = extract_return_schema_type(return_annotation, function)
+    return_schema_type = _tool_return_schema_type(return_annotation, function)
     try:
         return_schema: ObjectJsonSchema = TypeAdapter(return_schema_type).json_schema(
             schema_generator=schema_generator, mode='serialization'
@@ -1269,6 +1270,28 @@ def _validate_single_arg(
         return {name: handler(value)}
     except ValidationError:
         return {name: handler(value[name])}
+
+
+def _tool_return_schema_type(return_annotation: Any, function: Callable[..., Any]) -> Any:
+    """`extract_return_schema_type` for a tool's return schema, which also describes each `ToolReturn[T]` in a union as `T`.
+
+    Durable operations type their recorded results with `extract_return_schema_type` itself, where a `ToolReturn`
+    member of a union has to survive to round-trip.
+    """
+    if is_union_origin(get_origin(return_annotation)):
+        members = get_args(return_annotation)
+        unwrapped = tuple(
+            extract_return_schema_type(member, function) if ToolReturn in (member, get_origin(member)) else member
+            for member in members
+        )
+        if unwrapped != members:
+            # A `Self` taken out of its `ToolReturn` needs resolving too: `TypeAdapter` rejects a bare one.
+            return Union[  # noqa: UP007
+                tuple(
+                    extract_return_schema_type(member, function) if member is Self else member for member in unwrapped
+                )
+            ]
+    return extract_return_schema_type(return_annotation, function)
 
 
 def extract_return_schema_type(return_annotation: Any, function: Callable[..., Any]) -> Any:

@@ -12,6 +12,8 @@ from __future__ import annotations as _annotations
 
 import inspect
 import itertools
+import json
+import re
 import sys
 from collections import defaultdict, deque
 from collections.abc import (
@@ -378,7 +380,9 @@ class Graph(Generic[StateT, DepsT, InputT, OutputT]):
         """Render the graph as a Mermaid diagram string.
 
         Args:
-            title: Optional title for the diagram
+            title: Optional title for the diagram. A title that YAML would not read back as the same string,
+                such as `'Import: Phase 1'` or `'true'`, is quoted. A title already written as a quoted YAML scalar,
+                such as `'"My Graph"'`, is emitted as is, so the quotes are not displayed.
             direction: Optional direction for the diagram layout
 
         Returns:
@@ -2403,6 +2407,42 @@ StateDiagramDirection = Literal['TB', 'LR', 'RL', 'BT']
 - `'BT'`: Bottom to top
 """
 
+_YAML_UNSAFE_TITLE = re.compile(
+    r"""
+    # not allowed in a plain scalar, or changed when read back
+    ^[ ] | [ ]$ | :(?:[ ]|$) | [ ]\# | ^[-?:](?:[ ]|$) | ^[,\[\]{}\#&*!|>'"%@`]
+    | [^\x20-\x7e\xa0-\u2027\u202a-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]
+    # read back as a boolean, null, merge or value key
+    | ^(?:yes|Yes|YES|no|No|NO|true|True|TRUE|false|False|FALSE|on|On|ON|off|Off|OFF|~|null|Null|NULL|<<|=)$
+    # read back as a number
+    | ^[-+]?(?:0b[01_]+|0x[0-9a-fA-F_]+|0[0-7_]+|0|[1-9][0-9_]*(?::[0-5]?[0-9])*)$
+    | ^(?:[-+]?[0-9][0-9_]*\.[0-9_]*(?:[eE][-+][0-9]+)?|\.[0-9][0-9_]*(?:[eE][-+][0-9]+)?)$
+    | ^[-+]?(?:[0-9][0-9_]*(?::[0-5]?[0-9])+\.[0-9_]*|\.(?:inf|Inf|INF))$
+    | ^\.(?:nan|NaN|NAN)$
+    # numbers to Mermaid's YAML 1.2 readers only, such as `08`, `0o7`, `+.5` and `1e5`
+    | ^[-+]?(?:0o[0-7]+|(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][-+]?[0-9]+)?)$
+    # with `_` separators, which Mermaid 11 skips, such as `09_30`
+    | ^(?:[-+]?(?:0o[0-7_]+|[0-9][0-9_]*(?:\.[0-9_]*)?(?:[eE][-+]?[0-9]+)?)|\.[0-9_]+(?:[eE][-+]?[0-9]+)?)(?<!_)$
+    # read back as a date or timestamp
+    | ^[0-9]{4}-[0-9][0-9]-[0-9][0-9]$
+    | ^[0-9]{4}-[0-9][0-9]?-[0-9][0-9]?(?:[Tt]|[ ]+)[0-9][0-9]?:[0-9][0-9]:[0-9][0-9](?:\.[0-9]*)?(?:[ ]*(?:Z|[-+][0-9][0-9]?(?::[0-9][0-9])?))?$
+    """,
+    re.VERBOSE,
+)
+"""Matches a title that PyYAML (YAML 1.1) or Mermaid (YAML 1.2) would not read back unchanged if written unquoted."""
+
+_YAML_QUOTED_TITLE = re.compile(
+    r"""[ ]*(?:
+    "(?:[^"\\]|\\(?:[0abtnvfre "/\\N_LP\t\n]|x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}))*"
+    | '(?:[^']|'')*'
+    )[ ]*""",
+    re.VERBOSE,
+)
+"""Matches a title that is already a quoted YAML scalar, written as it is so that its quotes aren't displayed."""
+
+_YAML_RAW_FORBIDDEN_CHARS = re.compile(r'[\x7f-\x9f\u2028\u2029\ud800-\udfff\ufffe\uffff]')
+"""Matches the characters a JSON string may hold raw but a double-quoted YAML scalar may not."""
+
 NodeKind = Literal['broadcast', 'map', 'join', 'start', 'end', 'step', 'decision']
 
 
@@ -2492,6 +2532,12 @@ class MermaidGraph:
     ):
         lines: list[str] = []
         if title:
+            if not _YAML_QUOTED_TITLE.fullmatch(title) and _YAML_UNSAFE_TITLE.search(title):
+                # A JSON string is a double-quoted YAML scalar, except for characters YAML doesn't allow raw.
+                title = _YAML_RAW_FORBIDDEN_CHARS.sub(
+                    lambda match: f'\\u{ord(match[0]):04x}',
+                    json.dumps(title, ensure_ascii=False),
+                )
             lines = ['---', f'title: {title}', '---']
         lines.append('stateDiagram-v2')
         if direction is not None:
