@@ -16,7 +16,7 @@ import pytest
 
 from pydantic_ai.workspaces import Workspace, WorkspaceError, WorkspaceUnavailableError
 from pydantic_ai_harness import Agent37Sandbox
-from tests.clock_utils import LONG_TIMEOUT
+from tests.clock_utils import Clock
 
 from .test_agent37_sandbox import Agent37Wire, exec_result, run_locally
 
@@ -282,27 +282,36 @@ async def test_failed_cleanup_keeps_the_original_error(instance: Instance, works
 async def test_refused_cleanup_stops_at_its_timeout(
     monkeypatch: pytest.MonkeyPatch, instance: Instance, workspace: Workspace
 ) -> None:
-    """The timeout cuts the first wait short, so the caller gets the write's own error and the pieces stay."""
+    """The timeout cuts the first wait short, so the caller gets the write's own error and the landed piece stays."""
+    clock = Clock()
+    clock.install(monkeypatch)
+    real_sleep = anyio.sleep
     waits: list[float] = []
+    landed = anyio.Event()
 
-    async def wait_for_timeout(seconds: float) -> None:
+    async def pass_the_timeout(seconds: float) -> None:
         waits.append(seconds)
-        if len(waits) == 1:
-            with anyio.move_on_after(LONG_TIMEOUT):
-                await anyio.Event().wait()
+        clock.advance()
+        await real_sleep(seconds)
 
-    async def failing_piece(command: str) -> httpx2.Response:
+    async def fail_after_one_piece(command: str) -> httpx2.Response:
+        if command == instance.pieces[0]:
+            response = await instance.run(command)
+            landed.set()
+            return response
+        await landed.wait()
         return httpx2.Response(500)
 
-    monkeypatch.setattr('pydantic_ai_harness.agent37_sandbox._files.anyio.sleep', wait_for_timeout)
-    monkeypatch.setattr('pydantic_ai_harness.agent37_sandbox._files._SHELL_CLEANUP_TIMEOUT', 0.1)
-    instance.on_piece = failing_piece
+    monkeypatch.setattr('pydantic_ai_harness.agent37_sandbox._files.anyio.sleep', pass_the_timeout)
+    instance.on_piece = fail_after_one_piece
     instance.refuse = lambda command: '.removed' in command
 
     with pytest.raises(WorkspaceError, match='exec request failed'):
         await workspace.write_bytes('large.bin', DATA)
-    assert len(waits) <= 1
-    assert [name for name in instance.files() if name.endswith('.tmp')]
+    assert waits == [0.5]
+    staging, piece = instance.files()
+    assert staging.endswith('.tmp')
+    assert piece == f'{staging}/00000000'
 
 
 @pytest.mark.usefixtures('small_pieces')
