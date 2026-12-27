@@ -617,6 +617,8 @@ ROUTE_CASES: list[tuple[str, str, str, bool]] = [
     ('openrouter', 'OpenRouterProvider', 'x-ai/grok-4.7', False),
     ('openrouter', 'OpenRouterProvider', 'amazon/nova-lite-v1', False),
     ('openrouter', 'OpenRouterProvider', 'perplexity/sonar', False),
+    ('openrouter', 'OpenRouterProvider', 'meta/muse-glimmer-30b', True),
+    ('openrouter', 'OpenRouterProvider', 'meta/muse-spark-1.3', False),
     ('vercel', 'VercelProvider', 'alibaba/qwen3.8-27b', True),
     ('vercel', 'VercelProvider', 'bare-model', True),
     ('vercel', 'VercelProvider', 'anthropic/claude-opus-5-5', False),
