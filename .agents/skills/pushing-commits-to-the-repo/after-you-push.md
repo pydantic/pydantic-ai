@@ -77,7 +77,7 @@ before every push: the merge queue tests the PR against the current target branc
      strip step in `.github/workflows/bots.yml` deletes those files from the reviewer's copy of the head, so douwebot reviews
      their changes from the diff under the base branch's rules, never the PR's own. That review satisfies this requirement
      like any other, because only a write or admin user can apply `douwebot`. `douwebot:review-agent-config` still works,
-     following the authorization contract below, but is no longer needed for these PRs. Apply the `douwebot` label. Do not
+     following the authorization contract in [additional-review.md](additional-review.md), but is no longer needed for these PRs. Apply the `douwebot` label. Do not
      push or touch review threads while the label is present. Require the triggered run to succeed,
      and verify that the PR head still equals the captured SHA after the label is removed.
      Require a clean douwebot approval on that SHA, as the [Merge bar](merge-bar.md#merge-bar) defines it.
