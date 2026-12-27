@@ -16,7 +16,7 @@ from collections.abc import AsyncIterable, AsyncIterator, Callable
 from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
-from typing import Annotated, Any, Literal, Optional, Union, cast
+from typing import Annotated, Any, Literal, Optional, Self, Union, cast
 
 import anyio
 import pydantic_core
@@ -6089,8 +6089,6 @@ def test_return_schema_tool_return_self_in_union():
 
     Not a VCR test: the return schema is built from the annotation before any model request.
     """
-
-    from typing import Self
 
     class Item(BaseModel):
         def find(self) -> ToolReturn[Self] | None:
