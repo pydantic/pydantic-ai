@@ -141,8 +141,6 @@ def map_from_pai_messages(pai_messages: list[messages.ModelMessage]) -> tuple[st
     system_prompt: list[str] = []
     for pai_message in pai_messages:
         if isinstance(pai_message, messages.ModelRequest):
-            if pai_message.instructions is not None:
-                system_prompt.append(pai_message.instructions)
             request_msgs, request_system_prompts = _map_request_history(pai_message)
             system_prompt.extend(request_system_prompts)
             sampling_msgs.extend(request_msgs)
