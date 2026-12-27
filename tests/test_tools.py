@@ -6056,50 +6056,6 @@ def test_return_schema_tool_return_generic():
     assert 'value' in td.return_schema['properties']
 
 
-@pytest.mark.parametrize(
-    'annotation, plain_annotation',
-    [
-        pytest.param(ToolReturn[int] | None, int | None, id='pipe-none'),
-        pytest.param(Optional[ToolReturn[int]], Optional[int], id='optional'),  # noqa: UP045
-        pytest.param(Union[ToolReturn[int], str], Union[int, str], id='union'),  # noqa: UP007
-        pytest.param(ToolReturn[int] | ToolReturn[str], int | str, id='all-members'),
-        pytest.param(ToolReturn | None, Any | None, id='bare-member'),
-    ],
-)
-def test_return_schema_tool_return_in_union(annotation: object, plain_annotation: object):
-    """Each `ToolReturn[T]` member of a union is described as `T`.
-
-    Not a VCR test: the return schema is built from the annotation before any model request.
-    """
-
-    def my_tool() -> None:
-        pass  # pragma: no cover
-
-    def plain_tool() -> None:
-        pass  # pragma: no cover
-
-    my_tool.__annotations__['return'] = annotation
-    plain_tool.__annotations__['return'] = plain_annotation
-
-    assert Tool(my_tool).tool_def.return_schema == Tool(plain_tool).tool_def.return_schema
-
-
-def test_return_schema_tool_return_self_in_union():
-    """`ToolReturn[Self]` in a union is described as the class the method is bound to.
-
-    Not a VCR test: the return schema is built from the annotation before any model request.
-    """
-
-    class Item(BaseModel):
-        def find(self) -> ToolReturn[Self] | None:
-            pass  # pragma: no cover
-
-    def expected() -> Item | None:
-        pass  # pragma: no cover
-
-    assert Tool(Item().find).tool_def.return_schema == Tool(expected).tool_def.return_schema
-
-
 _DESCRIBED = Field(description='d')
 _IntResult = TypeAliasType('_IntResult', ToolReturn[int])
 _OptionalIntResult = TypeAliasType('_OptionalIntResult', ToolReturn[int] | None)
@@ -6110,6 +6066,11 @@ _Result = TypeAliasType('_Result', ToolReturn[_T] | None, type_params=(_T,))
 @pytest.mark.parametrize(
     'annotation, plain_annotation',
     [
+        pytest.param(ToolReturn[int] | None, int | None, id='pipe-none'),
+        pytest.param(Optional[ToolReturn[int]], Optional[int], id='optional'),  # noqa: UP045
+        pytest.param(Union[ToolReturn[int], str], Union[int, str], id='union'),  # noqa: UP007
+        pytest.param(ToolReturn[int] | ToolReturn[str], int | str, id='all-members'),
+        pytest.param(ToolReturn | None, Any | None, id='bare-member'),
         pytest.param(Annotated[ToolReturn[int], 'x'], int, id='annotated'),
         pytest.param(Annotated[ToolReturn[int] | None, 'x'], int | None, id='annotated-union'),
         pytest.param(Optional[Annotated[ToolReturn[int], 'x']], Optional[int], id='annotated-member'),  # noqa: UP045
@@ -6126,8 +6087,10 @@ _Result = TypeAliasType('_Result', ToolReturn[_T] | None, type_params=(_T,))
         pytest.param(Optional[Annotated[_IntResult, 'x']], Optional[int], id='nested'),  # noqa: UP045
     ],
 )
-def test_return_schema_tool_return_behind_annotated_or_alias(annotation: object, plain_annotation: object):
-    """`ToolReturn[T]` behind `Annotated` or a type alias is described as `T`, keeping the `Annotated` metadata.
+def test_return_schema_tool_return_unwrapped(annotation: object, plain_annotation: object):
+    """Each `ToolReturn[T]` in a union, behind `Annotated` or behind a type alias is described as `T`.
+
+    The `Annotated` metadata is kept.
 
     Not a VCR test: the return schema is built from the annotation before any model request.
     """
@@ -6142,6 +6105,43 @@ def test_return_schema_tool_return_behind_annotated_or_alias(annotation: object,
     plain_tool.__annotations__['return'] = plain_annotation
 
     assert Tool(my_tool).tool_def.return_schema == Tool(plain_tool).tool_def.return_schema
+
+
+class _BareSelfItem(BaseModel):
+    def find(self) -> ToolReturn[Self]:
+        raise NotImplementedError  # pragma: no cover
+
+
+class _AnnotatedSelfItem(BaseModel):
+    def find(self) -> Annotated[ToolReturn[Self], 'x']:
+        raise NotImplementedError  # pragma: no cover
+
+
+class _UnionSelfItem(BaseModel):
+    def find(self) -> ToolReturn[Self] | None:
+        raise NotImplementedError  # pragma: no cover
+
+
+@pytest.mark.parametrize(
+    'method, expected_annotation',
+    [
+        pytest.param(_BareSelfItem().find, _BareSelfItem, id='bare'),
+        pytest.param(_AnnotatedSelfItem().find, _AnnotatedSelfItem, id='annotated'),
+        pytest.param(_UnionSelfItem().find, _UnionSelfItem | None, id='union'),
+    ],
+)
+def test_return_schema_tool_return_self(method: Callable[[], object], expected_annotation: object):
+    """`ToolReturn[Self]` is described as the class the method is bound to.
+
+    Not a VCR test: the return schema is built from the annotation before any model request.
+    """
+
+    def expected() -> None:
+        pass  # pragma: no cover
+
+    expected.__annotations__['return'] = expected_annotation
+
+    assert Tool(method).tool_def.return_schema == Tool(expected).tool_def.return_schema
 
 
 @pytest.mark.parametrize(
@@ -6165,38 +6165,6 @@ def test_return_schema_nested_tool_return(annotation: object):
     return_schema = Tool(my_tool).tool_def.return_schema
     assert return_schema is not None
     assert 'return_value' in return_schema['properties']
-
-
-def test_return_schema_tool_return_self():
-    """`ToolReturn[Self]` is described as the class the method is bound to.
-
-    Not a VCR test: the return schema is built from the annotation before any model request.
-    """
-
-    class Item(BaseModel):
-        def find(self) -> ToolReturn[Self]:
-            raise NotImplementedError  # pragma: no cover
-
-    def expected() -> Item:
-        raise NotImplementedError  # pragma: no cover
-
-    assert Tool(Item().find).tool_def.return_schema == Tool(expected).tool_def.return_schema
-
-
-def test_return_schema_annotated_tool_return_self():
-    """`ToolReturn[Self]` behind `Annotated` is described as the class the method is bound to.
-
-    Not a VCR test: the return schema is built from the annotation before any model request.
-    """
-
-    class Item(BaseModel):
-        def find(self) -> Annotated[ToolReturn[Self], 'x']:
-            raise NotImplementedError  # pragma: no cover
-
-    def expected() -> Item:
-        raise NotImplementedError  # pragma: no cover
-
-    assert Tool(Item().find).tool_def.return_schema == Tool(expected).tool_def.return_schema
 
 
 @pytest.mark.skipif(sys.version_info < (3, 12), reason='PEP 695 type alias syntax requires Python 3.12+')
