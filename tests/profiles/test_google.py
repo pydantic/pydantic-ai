@@ -93,10 +93,12 @@ def test_const_preserves_existing_type():
     ],
 )
 def test_const_null(schema: JsonSchema, expected: JsonSchema):
+    """Not a VCR test: these are transformer branches; `test_google_null_const_reaches_the_wire` records one."""
     assert GoogleJsonSchemaTransformer(schema).walk() == expected
 
 
 def test_const_null_makes_an_openapi_union_nullable():
+    """Not a VCR test: these pin the schema Gemini Live declares, which a recorded reply would not check."""
     schema: JsonSchema = {'anyOf': [{'type': 'string'}, {'const': None}]}
     assert GoogleOpenAPISchemaTransformer(schema).walk() == {'type': 'string', 'nullable': True}
 
@@ -138,6 +140,7 @@ _EITHER: JsonSchema = {'anyOf': _POSITIONS}
     ],
 )
 def test_openapi_tuple_length(schema: JsonSchema, expected: JsonSchema):
+    """Not a VCR test: these pin the schema Gemini Live declares, which a recorded reply would not check."""
     assert GoogleOpenAPISchemaTransformer({'type': 'array', **schema}).walk() == {'type': 'array', **expected}
 
 

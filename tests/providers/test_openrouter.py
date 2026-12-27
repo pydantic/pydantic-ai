@@ -1,6 +1,6 @@
 import re
 from copy import deepcopy
-from typing import Any, Literal
+from typing import Literal
 
 import pytest
 from pytest_mock import MockerFixture
@@ -362,7 +362,8 @@ def test_openrouter_model_profile_requires_provider_prefix() -> None:
         ({'anyOf': [{'type': 'string'}, {'const': None}]}, {'type': 'string', 'nullable': True}),
     ],
 )
-def test_openrouter_google_const_null(schema: dict[str, Any], expected: dict[str, Any]):
+def test_openrouter_google_const_null(schema: JsonSchema, expected: JsonSchema):
+    """Not a VCR test: cassettes match on method and URI, so a recording wouldn't check the declared schema."""
     assert _OpenRouterGoogleJsonSchemaTransformer(schema).walk() == expected
 
 
