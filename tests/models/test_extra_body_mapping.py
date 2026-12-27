@@ -190,6 +190,8 @@ class Case:
     send: Send
     extra_body: dict[str, object] = field(default_factory=lambda: {'probe': 'value'})
     absent: tuple[str, ...] = ()
+    added: dict[str, object] = field(default_factory=dict[str, object])
+    """Fields the adapter sends next to `extra_body`, which the mapping mustn't replace."""
     transport: str = 'http'
 
 
@@ -208,7 +210,7 @@ CASES = {
     'openai-batch': Case(openai_batch, transport='batch'),
     'responses-websocket': Case(responses_websocket, transport='websocket'),
     'responses-websocket-background': Case(responses_websocket, extra_body={'background': True}),
-    'chat-profile-fields': Case(chat_profile_fields),
+    'chat-profile-fields': Case(chat_profile_fields, added={'include_reasoning': False}),
     'google-decisions': Case(google_decisions),
     'google-image': Case(google_image),
     'openrouter-decisions': Case(openrouter_decisions),
@@ -226,7 +228,7 @@ async def test_extra_body_is_sent(
 
     assert wire.transports == [case.transport]
     body = wire.bodies[0]
-    expected = {key: value for key, value in case.extra_body.items() if key not in case.absent}
+    expected = {key: value for key, value in case.extra_body.items() if key not in case.absent} | case.added
     assert {key: body.get(key) for key in expected} == expected
     assert not body.keys() & set(case.absent)
     assert source == case.extra_body
