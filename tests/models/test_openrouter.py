@@ -3711,3 +3711,51 @@ def test_openrouter_usage_cost_from_reported_cost(usage: dict[str, Any], cost: D
     )
     request_usage = _map_openrouter_usage(response, 'openrouter', 'https://openrouter.ai/api/v1', 'openai/gpt-4.1')
     assert request_usage.cost == cost
+
+
+@pytest.mark.vcr(ignore_hosts=['openrouter.example'])
+async def test_openrouter_recursive_percent_encoded_ref_names_a_definition(allow_model_requests: None) -> None:
+    """A tool schema's `$ref` that stays is sent as written, beside a definition under that spelling.
+
+    Not a VCR test: the claim is about the outbound body.
+    """
+    request_bodies: list[bytes] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        request_bodies.append(request.content)
+        completion = {
+            'id': 'gen-1',
+            'object': 'chat.completion',
+            'created': 1704067200,
+            'model': 'qwen/qwen3-coder',
+            'provider': 'Qwen',
+            'choices': [{'index': 0, 'finish_reason': 'stop', 'message': {'role': 'assistant', 'content': 'Done.'}}],
+        }
+        return httpx2.Response(200, json=completion)
+
+    def record() -> None:
+        raise NotImplementedError
+
+    node = {'type': 'object', 'properties': {'child': {'$ref': '#/$defs/X%20Y'}}}
+    schema = {'type': 'object', 'properties': {'a': {'$ref': '#/$defs/X%20Y'}}, '$defs': {'X Y': node}}
+
+    async with AsyncOpenAI(
+        api_key='test',
+        base_url='https://openrouter.example/api/v1',
+        max_retries=0,
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
+    ) as client:
+        model = OpenRouterModel('qwen/qwen3-coder', provider=OpenRouterProvider(openai_client=client))
+        tool = Tool.from_schema(record, name='record', description=None, json_schema=schema)
+        await Agent(model, tools=[tool]).run('Record it.')
+
+    assert json.loads(request_bodies[0])['tools'][0]['function']['parameters'] == snapshot(
+        {
+            '$ref': '#/$defs/root',
+            '$defs': {
+                'X Y': node,
+                'X%20Y': node,
+                'root': {'type': 'object', 'properties': {'a': node}},
+            },
+        }
+    )

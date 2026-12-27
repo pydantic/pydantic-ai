@@ -120,6 +120,10 @@ def test_inline_dictionary_defs_escaped_names(name: str, reference: str, encoded
     schema: JsonSchema = {'$ref': reference, '$defs': {name: definition, encoded_name: False}}
     original = deepcopy(schema)
     expected: JsonSchema = {'$ref': reference, '$defs': {name: deepcopy(definition)}} if recursive else definition
+    spelling = reference.removeprefix('#/$defs/')
+    if recursive and '%' in spelling and spelling != name:
+        # A `$ref` that stays and only matches percent-decoded gets the definition under its own spelling too.
+        expected['$defs'][spelling] = deepcopy(definition)
     walker = InlineDefsJsonSchemaTransformer(schema)
     assert walker.walk() == expected
     assert walker.walk() == expected
