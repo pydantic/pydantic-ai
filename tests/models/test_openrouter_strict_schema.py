@@ -1,0 +1,216 @@
+"""OpenRouter routes that inline `$defs` mark a schema strict only when it passes OpenAI's strict check.
+
+A mock transport stands in for a cassette: only the request body is under test.
+"""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+import pytest
+
+from pydantic_ai import ModelRequest
+from pydantic_ai.direct import model_request
+from pydantic_ai.models import ModelRequestParameters
+from pydantic_ai.output import OutputObjectDefinition
+from pydantic_ai.tools import ToolDefinition
+
+from .._inline_snapshot import snapshot
+from ..conftest import try_import
+
+with try_import() as imports_successful:
+    import httpx2
+    from openai import AsyncOpenAI
+
+    from pydantic_ai.models.openrouter import OpenRouterModel
+    from pydantic_ai.providers.openrouter import OpenRouterProvider
+
+pytestmark = pytest.mark.skipif(not imports_successful(), reason='openai not installed')
+
+
+_OPTIONAL_PROPERTY_SCHEMA: dict[str, Any] = {
+    'type': 'object',
+    'properties': {'place': {'$ref': '#/$defs/Place'}},
+    'required': ['place'],
+    '$defs': {
+        'Place': {'type': 'object', 'properties': {'city': {'type': 'string'}, 'unit': {'type': 'string'}}},
+    },
+}
+_STRICT_COMPATIBLE_SCHEMA: dict[str, Any] = {
+    'type': 'object',
+    'title': 'Weather',
+    'properties': {'city': {'type': 'string', 'title': 'City'}},
+    'required': ['city'],
+}
+_RECURSIVE_SCHEMA: dict[str, Any] = {
+    '$ref': '#/$defs/Node',
+    '$defs': {
+        'Node': {
+            'type': 'object',
+            'properties': {'next': {'anyOf': [{'$ref': '#/$defs/Node'}, {'type': 'null'}]}},
+            'required': ['next'],
+        },
+    },
+}
+# The strict check can't read `required: null`, which this route sends as written.
+_NULL_REQUIRED_SCHEMA: dict[str, Any] = {'type': 'object', 'properties': {'city': {'type': 'string'}}, 'required': None}
+
+
+async def _openrouter_request_body(model_name: str, model_request_parameters: ModelRequestParameters) -> dict[str, Any]:
+    bodies: list[dict[str, Any]] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        bodies.append(json.loads(request.content))
+        return httpx2.Response(
+            200,
+            json={
+                'id': 'gen-1',
+                'object': 'chat.completion',
+                'created': 0,
+                'model': model_name,
+                'provider': 'test',
+                'choices': [
+                    {
+                        'index': 0,
+                        'finish_reason': 'stop',
+                        'native_finish_reason': 'stop',
+                        'message': {'role': 'assistant', 'content': '{}'},
+                    }
+                ],
+            },
+        )
+
+    async with AsyncOpenAI(
+        api_key='test',
+        base_url='https://openrouter.example/api/v1',
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
+    ) as client:
+        model = OpenRouterModel(model_name, provider=OpenRouterProvider(openai_client=client))
+        await model_request(
+            model, [ModelRequest.user_text_prompt('hello')], model_request_parameters=model_request_parameters
+        )
+    return bodies[0]
+
+
+@pytest.mark.parametrize(
+    'model_name',
+    ['amazon/ergo-1.0', 'qwen/qwen3.8-flash', 'z-ai/glm-5.3', 'meta-llama/llama-4-maverick'],
+)
+async def test_openrouter_inlined_schema_is_strict_only_when_compatible(
+    allow_model_requests: None, model_name: str
+) -> None:
+    """With `strict=None`, a tool is marked strict only if its inlined schema passes OpenAI's strict check."""
+    body = await _openrouter_request_body(
+        model_name,
+        ModelRequestParameters(
+            function_tools=[
+                ToolDefinition(name='optional', parameters_json_schema=_OPTIONAL_PROPERTY_SCHEMA),
+                ToolDefinition(name='compatible', parameters_json_schema=_STRICT_COMPATIBLE_SCHEMA),
+                ToolDefinition(name='recursive', parameters_json_schema=_RECURSIVE_SCHEMA),
+                ToolDefinition(name='null_required', parameters_json_schema=_NULL_REQUIRED_SCHEMA),
+            ]
+        ),
+    )
+
+    assert [tool['function'] for tool in body['tools']] == snapshot(
+        [
+            {
+                'name': 'optional',
+                'description': '',
+                'parameters': {
+                    'type': 'object',
+                    'properties': {
+                        'place': {
+                            'type': 'object',
+                            'properties': {'city': {'type': 'string'}, 'unit': {'type': 'string'}},
+                        }
+                    },
+                    'required': ['place'],
+                },
+            },
+            {
+                'name': 'compatible',
+                'description': '',
+                'parameters': {
+                    'type': 'object',
+                    'properties': {'city': {'type': 'string'}},
+                    'required': ['city'],
+                    'additionalProperties': False,
+                },
+                'strict': True,
+            },
+            {
+                'name': 'recursive',
+                'description': '',
+                'parameters': {
+                    '$defs': {
+                        'Node': {
+                            'type': 'object',
+                            'properties': {'next': {'anyOf': [{'$ref': '#'}, {'type': 'null'}]}},
+                            'required': ['next'],
+                            'additionalProperties': False,
+                        }
+                    },
+                    'type': 'object',
+                    'properties': {'next': {'anyOf': [{'$ref': '#'}, {'type': 'null'}]}},
+                    'required': ['next'],
+                    'additionalProperties': False,
+                },
+                'strict': True,
+            },
+            {
+                'name': 'null_required',
+                'description': '',
+                'parameters': {'type': 'object', 'properties': {'city': {'type': 'string'}}, 'required': None},
+            },
+        ]
+    )
+
+
+@pytest.mark.parametrize(
+    'schema', [_OPTIONAL_PROPERTY_SCHEMA, _STRICT_COMPATIBLE_SCHEMA], ids=['incompatible', 'compatible']
+)
+@pytest.mark.parametrize('strict', [True, False])
+async def test_openrouter_inlined_schema_keeps_explicit_strict(
+    allow_model_requests: None, strict: bool, schema: dict[str, Any]
+) -> None:
+    """An explicit `strict` is sent as given, with the schema only inlined, never rewritten."""
+    body = await _openrouter_request_body(
+        'amazon/ergo-1.0',
+        ModelRequestParameters(function_tools=[ToolDefinition(name='f', parameters_json_schema=schema, strict=strict)]),
+    )
+
+    inlined = (
+        schema
+        if schema is _STRICT_COMPATIBLE_SCHEMA
+        else {
+            'type': 'object',
+            'properties': {
+                'place': {'type': 'object', 'properties': {'city': {'type': 'string'}, 'unit': {'type': 'string'}}}
+            },
+            'required': ['place'],
+        }
+    )
+    function = body['tools'][0]['function']
+    assert function.get('strict', False) is strict
+    assert function['parameters'] == inlined
+
+
+@pytest.mark.parametrize(
+    'schema', [_OPTIONAL_PROPERTY_SCHEMA, _STRICT_COMPATIBLE_SCHEMA], ids=['incompatible', 'compatible']
+)
+async def test_openrouter_inlined_output_schema_is_strict_only_when_compatible(
+    allow_model_requests: None, schema: dict[str, Any]
+) -> None:
+    """Native output gets the same strict check as tools."""
+    body = await _openrouter_request_body(
+        'qwen/qwen3.5-35b-a3b',
+        ModelRequestParameters(
+            output_mode='native', output_object=OutputObjectDefinition(json_schema=schema, name='weather')
+        ),
+    )
+
+    json_schema = body['response_format']['json_schema']
+    assert json_schema['strict'] is (schema is _STRICT_COMPATIBLE_SCHEMA)
+    assert ('additionalProperties' in json_schema['schema']) is (schema is _STRICT_COMPATIBLE_SCHEMA)
