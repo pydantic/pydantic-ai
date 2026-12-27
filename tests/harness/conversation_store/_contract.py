@@ -186,14 +186,16 @@ class ConversationStoreContract:
         with pytest.raises(ValueError, match='stored message digest mismatch'):
             await backend.store.branch(conversation.conversation_id, at=0, expected_revision=conversation.revision)
 
-        # A save that has to compare with the stored history reads it, as after the conversation was serialized.
+        # A save that has to compare with the stored history, as after the conversation was serialized, keeps working.
         compared = Conversation(
-            messages=conversation.messages,
+            messages=[*conversation.messages, _prompt('once more')],
             conversation_id=conversation.conversation_id,
             revision=conversation.revision,
         )
+        assert await backend.store.save(compared)
         with pytest.raises(ValueError, match='stored message digest mismatch'):
-            await backend.store.save(compared)
+            await backend.store.load(conversation.conversation_id)
+        conversation.revision = compared.revision
 
         # A save that only appends doesn't read the older rows, so the next load is what raises.
         conversation.messages.append(_prompt('and then?'))

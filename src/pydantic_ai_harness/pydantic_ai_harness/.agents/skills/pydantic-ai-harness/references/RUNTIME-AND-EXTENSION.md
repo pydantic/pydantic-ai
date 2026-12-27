@@ -178,7 +178,8 @@ Reading back:
   `await store.list_unresolved_tool_effects(run_id=...)` first: a `started` effect with no terminal
   record may or may not have happened.
 - `store.list_runs(parent_run_id=..., conversation_id=...)` is sorted oldest first. `list_events`,
-  `latest_snapshot`, and `recovery.inspect_recovery(store=..., run_id=...)` inspect a run.
+  `latest_snapshot`, and `recovery.inspect_recovery(store=..., run_id=...)` inspect a run; the last returns
+  `None` for a snapshot the store cannot read.
 - In a tool that writes external state, call
   `await annotate_tool_effect(store, ctx, idempotency_key=..., effect_summary=...)` so an orchestrator
   can tell whether a replay is safe.
@@ -247,7 +248,8 @@ store takes the same connection arguments as the matching step store and can sha
   transaction open on it, so a save commits or rolls back with the application's own writes. A save runs in a
   savepoint: a `ConversationConflict` leaves the transaction usable. Postgres holds a history's lock until that
   transaction ends, so keep it short, and after a rollback load the conversation again before saving it.
-- `load`, `branch` and `fork` raise `ValueError` for a stored message that doesn't match its SHA-256 key.
+- `load`, `branch` and `fork` raise `ValueError` for a stored message that doesn't match its SHA-256 key, in
+  every conversation that shares it; `save` still appends.
 - `list_conversations(scope=..., limit=...)` lists the most recently saved first.
 - `fork(conversation_id, at=...)` starts a new conversation sharing the kept history. `delete` also removes
   the entries no other conversation's history or branches use on SQLite and Postgres; MongoDB keeps them.

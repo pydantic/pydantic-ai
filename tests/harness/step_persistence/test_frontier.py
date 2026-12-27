@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import subprocess
 import sys
 from collections.abc import AsyncIterator, Sequence
@@ -32,8 +33,10 @@ from pydantic_ai_harness.step_persistence import (
     StepEvent,
     StepPersistence,
     ToolEffectRecord,
+    continue_run,
 )
 from pydantic_ai_harness.step_persistence.recovery import inspect_recovery
+from tests.harness.step_persistence._damage import DAMAGES, Damage, damage_step_messages
 
 
 @pytest.mark.parametrize('stream', [False, True])
@@ -248,3 +251,24 @@ async def test_on_run_error_skips_identical_snapshot() -> None:
     assert len(notices) == 1
     assert not any(isinstance(e, SnapshotSavedEvent) for e in frontier_buffer)
     assert any(e.kind == 'run_failed' for e in await store.list_events(run_id='err-frontier'))
+
+
+@pytest.mark.parametrize('damage', DAMAGES)
+async def test_inspect_recovery_keeps_the_tool_facts_past_an_unreadable_snapshot(
+    tmp_path: Path, damage: Damage, caplog: pytest.LogCaptureFixture
+) -> None:
+    database = tmp_path / 'steps.db'
+    store = SqliteStepStore(database=database)
+    history: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart('keep the files')])]
+    await store.save_snapshot(ContinuableSnapshot(run_id='r', step_index=0, messages=history))
+    await store.record_tool_effect(ToolEffectRecord(run_id='r', tool_call_id='t1', tool_name='wipe', status='started'))
+    damage_step_messages(database, damage)
+
+    with caplog.at_level(logging.WARNING):
+        inspected = await inspect_recovery(store=store, run_id='r')
+    assert (inspected.latest, inspected.settled) == (None, None)
+    assert [effect.tool_name for effect in inspected.unresolved] == ['wipe']
+    assert "Could not read a snapshot of run 'r'" in caplog.text
+    assert 'files' not in caplog.text
+    with pytest.raises(ValueError):
+        await continue_run(store, run_id='r')

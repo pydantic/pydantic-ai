@@ -5,11 +5,14 @@ from __future__ import annotations
 import dataclasses
 import json
 from collections.abc import Sequence
+from contextvars import ContextVar
 from typing import Any
 
 from pydantic import TypeAdapter
 
-from pydantic_ai.conversation_store import ConversationDetails, ConversationEntry, ConversationRecord
+from pydantic_ai import AgentRunResult
+from pydantic_ai.conversation import Conversation
+from pydantic_ai.conversation_store import ConversationDetails, ConversationEntry, ConversationRecord, ConversationStore
 from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter
 from pydantic_ai_harness.media import MediaStore, externalize_media, restore_media
 from pydantic_ai_harness.step_persistence._messages import keyed_messages, verify_message
@@ -65,12 +68,33 @@ async def keyed_entry_messages(
     return keyed_messages(_OBJECT_LIST_ADAPTER.validate_python(payload))
 
 
+_comparing: ContextVar[bool] = ContextVar('pydantic_ai_harness_conversation_save', default=False)
+
+
+class DigestCheckedStore(ConversationStore):
+    """Checks a stored message when the store hands it out, not when `save` reads it to compare."""
+
+    async def save(
+        self, conversation: Conversation | AgentRunResult[Any], *, scope: str | None = None
+    ) -> list[ConversationEntry]:
+        """Save as `ConversationStore.save` does, comparing against stored messages without checking their digests.
+
+        A save never returns or rewrites what it reads, so an edited row doesn't lose a finished run's new messages.
+        """
+        token = _comparing.set(True)
+        try:
+            return await super().save(conversation, scope=scope)
+        finally:
+            _comparing.reset(token)
+
+
 async def load_message(text: str, *, sha256: str, media_store: MediaStore | None) -> ModelMessage:
     """The message stored as `text` under `sha256`, with externalized parts read back from `media_store`.
 
-    Raises `ValueError` when `text` doesn't match `sha256`.
+    Raises `ValueError` when `text` doesn't match `sha256`, except while `DigestCheckedStore.save` reads it.
     """
-    verify_message(sha256, text)
+    if not _comparing.get():
+        verify_message(sha256, text)
     payload: object = json.loads(text)
     if media_store is not None:
         payload = await restore_media(payload, media_store=media_store)

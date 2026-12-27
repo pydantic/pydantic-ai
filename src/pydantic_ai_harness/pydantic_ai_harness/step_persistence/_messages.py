@@ -8,7 +8,7 @@ import re
 from collections.abc import Iterable, Mapping
 from typing import NotRequired
 
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 from typing_extensions import TypedDict
 
 from pydantic_ai_harness._typeguards import is_object_dict, is_object_list
@@ -111,14 +111,15 @@ def keyed_messages(messages: list[object]) -> list[tuple[str, str]]:
     return keyed
 
 
-class MessageDigestMismatch(ValueError):
-    """A stored message that no longer matches the SHA-256 key it is stored under."""
-
-
 def verify_message(sha256: str, text: str) -> None:
-    """Raise `MessageDigestMismatch` unless `text` is the stored message JSON that `sha256` is the key of."""
+    """Raise `ValueError` unless `text` is the stored message JSON that `sha256` is the key of."""
     if hashlib.sha256(text.encode()).hexdigest() != sha256:
-        raise MessageDigestMismatch(f'stored message digest mismatch for {sha256}')
+        raise ValueError(f'stored message digest mismatch for {sha256}')
+
+
+def unreadable_reason(error: ValueError) -> str:
+    """`error` as a log line can show it: a validation error quotes the stored message, so only its type is named."""
+    return type(error).__name__ if isinstance(error, ValidationError) else str(error)
 
 
 class MessageRefs(TypedDict):

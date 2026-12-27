@@ -61,7 +61,7 @@ from pydantic_ai_harness._report_delivery import (
 )
 from pydantic_ai_harness._task_report import TaskOutputPart, TaskQuestionPart, make_task_output, make_task_question
 from pydantic_ai_harness.step_persistence import StepPersistence, StepStore
-from pydantic_ai_harness.step_persistence._messages import MessageDigestMismatch
+from pydantic_ai_harness.step_persistence._messages import unreadable_reason
 from pydantic_ai_harness.step_persistence.conversations import process_running
 from pydantic_ai_harness.sub_agents._errors import format_classified_error
 from pydantic_ai_harness.sub_agents._events import DelegationOutcome, bounded_text
@@ -915,10 +915,12 @@ class DelegationTasks:
         if self.step_store is not None:
             try:
                 snapshot = await self.step_store.latest_snapshot(run_id=record.run_id, include_interrupted=True)
-            except MessageDigestMismatch as error:
+            except ValueError as error:
                 # The task keeps the history in its own file, so one damaged row doesn't stop the other tasks loading.
                 logging.getLogger(__name__).warning(
-                    'Could not read the saved step history of delegation task %r: %s', record.id, error
+                    'Could not read the saved step history of delegation task %r: %s',
+                    record.id,
+                    unreadable_reason(error),
                 )
                 unread_history = True
             else:

@@ -15,9 +15,9 @@ from pydantic_ai.conversation_store import (
     ConversationDetails,
     ConversationEntry,
     ConversationRecord,
-    ConversationStore,
 )
 from pydantic_ai_harness.conversation_store._codec import (
+    DigestCheckedStore,
     detail_columns,
     dump_metadata,
     dump_record,
@@ -84,7 +84,7 @@ ORDER BY chain.depth DESC
 """
 
 
-class SqliteConversationStore(ConversationStore):
+class SqliteConversationStore(DigestCheckedStore):
     """A [`ConversationStore`][pydantic_ai.conversation_store.ConversationStore] in a SQLite database.
 
     Pass either `database=` (a path; connections are opened per call) or `connection=` (a

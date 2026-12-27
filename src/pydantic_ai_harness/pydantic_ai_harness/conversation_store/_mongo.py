@@ -16,10 +16,10 @@ from pydantic_ai.conversation_store import (
     ConversationDetails,
     ConversationEntry,
     ConversationRecord,
-    ConversationStore,
 )
 from pydantic_ai_harness._mongo_driver_info import harness_driver_info
 from pydantic_ai_harness.conversation_store._codec import (
+    DigestCheckedStore,
     detail_columns,
     dump_metadata,
     dump_record,
@@ -51,7 +51,7 @@ _ENTRY_DOCUMENT_ADAPTER: TypeAdapter[_EntryDocument] = TypeAdapter(_EntryDocumen
 _ENTRY_DOCUMENTS_ADAPTER: TypeAdapter[list[_EntryDocument]] = TypeAdapter(list[_EntryDocument])
 
 
-class MongoConversationStore(ConversationStore):
+class MongoConversationStore(DigestCheckedStore):
     """A [`ConversationStore`][pydantic_ai.conversation_store.ConversationStore] in MongoDB.
 
     Pass `client=` (a shared `AsyncMongoClient`) or `db_url=` (the store creates and owns its own

@@ -12,9 +12,9 @@ from pydantic_ai.conversation_store import (
     ConversationDetails,
     ConversationEntry,
     ConversationRecord,
-    ConversationStore,
 )
 from pydantic_ai_harness.conversation_store._codec import (
+    DigestCheckedStore,
     detail_columns,
     dump_metadata,
     dump_record,
@@ -36,7 +36,7 @@ from pydantic_ai_harness.step_persistence._store import (
 _FOREIGN_KEY_VIOLATION = '23503'
 
 
-class PostgresConversationStore(ConversationStore):
+class PostgresConversationStore(DigestCheckedStore):
     """A [`ConversationStore`][pydantic_ai.conversation_store.ConversationStore] in PostgreSQL.
 
     Pass either `pool` (a caller-owned asyncpg-compatible pool, like `PostgresStepStore` takes; a

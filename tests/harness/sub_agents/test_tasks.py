@@ -5,12 +5,11 @@ import gc
 import json
 import logging
 import os
-import sqlite3
 import sys
 import time
 import weakref
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callable, Sequence
-from contextlib import asynccontextmanager, closing
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
@@ -71,6 +70,7 @@ from pydantic_ai_harness.sub_agents import (
 )
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.harness.conftest import CountingModel, IsDatetime, IsStr
+from tests.harness.step_persistence._damage import DAMAGES, Damage, damage_step_messages
 from tests.harness.step_persistence._histories import (
     assert_record_less_tool_files_loaded,
     record_less_json,
@@ -3238,9 +3238,10 @@ async def test_report_the_model_answered_is_delivered_even_if_a_later_step_fails
         assert not owner.reports(conversation_id='parent')
 
 
+@pytest.mark.parametrize('damage', DAMAGES)
 @pytest.mark.parametrize('adopted', ['on open', 'on reconcile'])
-async def test_an_edited_step_message_leaves_the_other_tasks_loading(
-    tmp_path: Path, adopted: str, caplog: pytest.LogCaptureFixture
+async def test_an_unreadable_step_history_leaves_the_other_tasks_loading(
+    tmp_path: Path, adopted: str, damage: Damage, caplog: pytest.LogCaptureFixture
 ) -> None:
     damaged_id, healthy_id = 'a' * 32, 'b' * 32
     database = tmp_path / 'steps.db'
@@ -3248,11 +3249,7 @@ async def test_an_edited_step_message_leaves_the_other_tasks_loading(
     for task_id, prompt in ((damaged_id, 'keep the files'), (healthy_id, 'count the files')):
         agent = Agent(TestModel(), capabilities=[StepPersistence(store=store)])
         await agent.run(prompt, run_id=task_id)
-    with closing(sqlite3.connect(database, isolation_level=None)) as connection:
-        keys = connection.execute("SELECT sha256 FROM snapshot_messages WHERE message LIKE '%keep%'").fetchall()
-        connection.executemany(
-            "UPDATE snapshot_messages SET message = replace(message, 'keep', 'drop') WHERE sha256 = ?", keys
-        )
+    damage_step_messages(database, damage)
 
     directory = tmp_path / 'tasks'
     directory.mkdir()
@@ -3280,5 +3277,5 @@ async def test_an_edited_step_message_leaves_the_other_tasks_loading(
             with owner.bind():
                 parent = Agent(parent_model(), capabilities=[SubAgents(agents=[SubAgent(child)], agent_folders=None)])
                 assert (await parent.run('go', conversation_id='root')).output == 'parent finished'
-    assert f"delegation task '{damaged_id}': stored message digest mismatch for " in caplog.text
+    assert f"delegation task '{damaged_id}': " in caplog.text
     assert 'files' not in caplog.text

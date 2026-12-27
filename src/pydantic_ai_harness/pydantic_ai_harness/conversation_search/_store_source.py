@@ -25,7 +25,7 @@ from pydantic_ai_harness.conversation_search._toolset import (
     newest_sections,
     rank_windows,
 )
-from pydantic_ai_harness.step_persistence._messages import MessageDigestMismatch
+from pydantic_ai_harness.step_persistence._messages import unreadable_reason
 
 _logger = logging.getLogger(__name__)
 
@@ -61,7 +61,8 @@ class ConversationStoreHistorySource:
 
     Each search loads the history of every conversation in scope and ranks the newest `max_scanned_messages`
     of them with BM25, as the search over a `HistorySource` does. It covers each conversation's current
-    history, not the branches it has left.
+    history, not the branches it has left. A conversation whose history raises `ValueError` when read, such as
+    one holding a message that fails its digest check, is left out and logged.
     """
 
     def __init__(
@@ -113,10 +114,8 @@ class ConversationStoreHistorySource:
             # `None` for another owner's conversation, as for one the store doesn't have.
             try:
                 entries = await self._store.load_entries(current_id, scope=self._conversation_scope) or []
-            except MessageDigestMismatch as error:
-                if conversation_id is not None:
-                    raise
-                _logger.warning('Leaving conversation %r out of the search: %s', current_id, error)
+            except ValueError as error:
+                _logger.warning('Leaving conversation %r out of the search: %s', current_id, unreadable_reason(error))
                 continue
             messages, first_index = _unclaimed_messages(entries, seen, run_id)
             if messages:
