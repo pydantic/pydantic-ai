@@ -2085,7 +2085,7 @@ def test_unencodable_tool_args_span_attributes(
     """Arguments that aren't UTF-8 are recorded as base64 (`bytes`) or escaped (lone surrogates), not raised."""
 
     def model_function(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        # Explicit usage: estimating it fails on these arguments (https://github.com/pydantic/pydantic-ai/issues/20418).
+        # Explicit usage: estimating it fails on the non-UTF-8 and lone-surrogate arguments (#20418).
         usage = RequestUsage(input_tokens=1, output_tokens=1)
         if len(messages) == 1:
             return ModelResponse(parts=[ToolCallPart('decode_data', {'data': data})], usage=usage)
