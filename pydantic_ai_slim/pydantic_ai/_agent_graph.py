@@ -2264,8 +2264,8 @@ class UserPromptNode(AgentNode[DepsT, NodeRunEndT]):
             # Pending tool calls must be processed before any new ModelRequest, regardless
             # of instructions.  Instructions will be applied by ModelRequestNode.run() on
             # the subsequent request after tool results are collected.
-            # Nothing is appended before these calls run, so start the run's record here, or a tool hook's rewrite
-            # of a given message would be recorded as the message the run was given.
+            # Start the run's record before these calls run, or a tool hook's rewrite of a given message would be
+            # recorded as the message the run was given.
             ctx.state.appended_messages.start(messages)
             return CallToolsNode[DepsT, NodeRunEndT](response)
         if not await _continues_with_a_request(ctx, run_context):
