@@ -2,8 +2,7 @@
 
 Mirrors `tests/test_regex_linearity.py` and `tests/harness/test_regex_linearity.py` using `PackageScan` and
 `linearity_failure`. Calls whose pattern is imported, computed at runtime, or compiled from `bytes` are listed in
-`RUNTIME_PATTERNS`, with built-in string patterns checked through `PATTERN_TABLES`. Pre-existing patterns that still
-fail are listed in `KNOWN_NONLINEAR` as strict xfails, tracked in https://github.com/pydantic/pydantic-ai/issues/17179.
+`RUNTIME_PATTERNS`, with built-in string patterns checked through `PATTERN_TABLES`.
 """
 
 from __future__ import annotations
@@ -49,16 +48,6 @@ RUNTIME_PATTERNS: dict[str, tuple[str, ...]] = {
 }
 """Calls whose pattern is not statically resolved by `PackageScan`, keyed by `<file>::<name>`."""
 
-KNOWN_NONLINEAR: dict[str, str] = {
-    'builtin_plugins/workspaces/backend.py::_SCP_URL#2': 'pre-existing `_SCP_URL` shared-name `scan` check',
-    'models/github_copilot.py::_version': 'pre-existing dotted-version `re.search` pattern',
-    'plugins/git.py::_SCP_URL#2': 'pre-existing `_SCP_URL` shared-name `scan` check',
-    'runtime/eager_timing.py::NESTED_CALL#2': 'pre-existing public `NESTED_CALL` `scan` check',
-    'ui/rendering/command_syntax.py::_LITERAL': 'pre-existing shell comment lookbehind pattern',
-    'ui/rendering/command_syntax.py::_VERSION': 'pre-existing trailing version-suffix pattern',
-}
-"""Pre-existing `pydantic_ai_pax` patterns that still fail `linearity_failure`, tracked in https://github.com/pydantic/pydantic-ai/issues/17179."""
-
 
 @pytest.fixture(scope='module')
 def scan() -> PackageScan:
@@ -66,23 +55,17 @@ def scan() -> PackageScan:
 
 
 def test_scanning_is_linear(scan: PackageScan) -> None:
-    checked = scan.checked_patterns(PATTERN_TABLES)
     failures = {
         label: failure
-        for label, (pattern, flags, method) in checked.items()
+        for label, (pattern, flags, method) in scan.checked_patterns(PATTERN_TABLES).items()
         if (failure := linearity_failure(pattern, flags, method)) is not None
     }
-    # Every known nonlinear pattern must still fail (strict xfail semantics) and no other pattern may fail.
-    assert set(failures) == set(KNOWN_NONLINEAR), {
-        'unexpected': {k: v for k, v in failures.items() if k not in KNOWN_NONLINEAR},
-        'fixed_remove_from_KNOWN_NONLINEAR': sorted(set(KNOWN_NONLINEAR) - set(failures)),
-    }
+    assert failures == {}
 
 
 def test_every_runtime_pattern_says_where_it_comes_from(scan: PackageScan) -> None:
-    """Each unresolved call has an entry in `RUNTIME_PATTERNS`, and every `KNOWN_NONLINEAR` key still exists."""
+    """Each unresolved call has an entry in `RUNTIME_PATTERNS`."""
     assert scan.unresolved() == {location: len(sources) for location, sources in RUNTIME_PATTERNS.items()}
-    assert KNOWN_NONLINEAR.keys() <= scan.checked_patterns(PATTERN_TABLES).keys()
 
 
 def test_re_functions_are_only_called_directly(scan: PackageScan) -> None:

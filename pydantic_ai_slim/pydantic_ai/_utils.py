@@ -642,6 +642,16 @@ async def aclose_all(streams: Iterable[AsyncIterable[Any]]) -> None:
         raise BaseExceptionGroup('Errors closing async iterables', errors)
 
 
+def note_dropped_errors(error: BaseException, action: str, dropped: Iterable[BaseException]) -> None:
+    """Add each of `dropped` to the notes of `error`, the error propagating, as what `action` also raised.
+
+    For cleanup that failed while `error` unwinds and mustn't replace it, such as an `on_deactivate` failing as a run is
+    cancelled: the scope that cancelled the run still catches the cancellation, and its traceback shows the failure.
+    """
+    for failure in dropped:
+        error.add_note(f'{action} also failed: {failure!r}')
+
+
 @dataclass
 class _TemporalGroupsContext(Generic[T]):
     """The iterator `group_by_temporal` groups, with the pending pull its cleanup cancels."""

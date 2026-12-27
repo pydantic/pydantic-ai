@@ -82,7 +82,8 @@ def test_walk_up_stops_at_the_git_root(tmp_path: Path) -> None:
     (repo / '.git').mkdir()
     assert find_project_file(nested) is None, 'a file above the git root is not this project'
     (repo / '.git').rmdir()
-    assert find_project_file(nested) == above
+    assert find_project_file(nested) is None, 'outside a repository a parent folder is not this project (#14979)'
+    assert find_project_file(tmp_path) == above, 'outside a repository the workspace itself still is'
 
     (repo / '.git').write_text('gitdir: elsewhere')
     inside = write(repo, {'thinking': True})
@@ -95,6 +96,7 @@ def test_permission_failures_are_boundaries_not_absences(tmp_path: Path, monkeyp
     repo = tmp_path / 'repo'
     nested = repo / 'src'
     nested.mkdir(parents=True)
+    (tmp_path / '.git').mkdir()
     write(tmp_path, {'thinking': False})
     real_stat = Path.stat
 
@@ -118,7 +120,7 @@ def test_permission_failures_are_boundaries_not_absences(tmp_path: Path, monkeyp
 
 def test_load_layers_between_store_and_flags(tmp_path: Path) -> None:
     path = write(tmp_path, {'thinking': False, 'request_limit': 7, 'colour': 'mauve', 'zeta': 1})
-    project = load_project_settings(tmp_path / 'deeper')
+    project = load_project_settings(tmp_path)
     assert project.path == path
     assert project.overrides == {'display.thinking': False}
     assert project.pending == {'run.request_limit': 7}, 'applied once approved'

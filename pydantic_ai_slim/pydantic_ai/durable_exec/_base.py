@@ -2984,29 +2984,32 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         async def compact_messages_segment(
             compact_context: ModelRequestContext, instructions: str | None
         ) -> ModelResponse:
-            return await operations.compact_messages(
-                ModelCompactMessagesParams(
-                    model_id,
-                    request_context=compact_context,
-                    instructions=instructions,
-                    run_context=ctx,
+            async with self._model_request_dispatch_scope(ctx, active_model):
+                return await operations.compact_messages(
+                    ModelCompactMessagesParams(
+                        model_id,
+                        request_context=compact_context,
+                        instructions=instructions,
+                        run_context=ctx,
+                    )
                 )
-            )
 
         async def count_tokens_segment(count_context: ModelRequestContext) -> RequestUsage:
             if not self._counts_tokens_in_durable_unit():
+                # Replayed as recorded, so no capability is asked for settings in workflow code.
                 return await count_context.model.count_tokens(
                     count_context.messages, count_context.model_settings, count_context.model_request_parameters
                 )
-            counted = await operations.count_tokens(
-                ModelRequestParams(
-                    model_id,
-                    messages=count_context.messages,
-                    model_settings=count_context.model_settings,
-                    model_request_parameters=count_context.model_request_parameters,
-                    run_context=ctx,
+            async with self._model_request_dispatch_scope(ctx, count_context.model):
+                counted = await operations.count_tokens(
+                    ModelRequestParams(
+                        model_id,
+                        messages=count_context.messages,
+                        model_settings=count_context.model_settings,
+                        model_request_parameters=count_context.model_request_parameters,
+                        run_context=ctx,
+                    )
                 )
-            )
             match counted.error:
                 case ('NotImplementedError', message):
                     raise NotImplementedError(message)
@@ -3101,7 +3104,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
 
     @asynccontextmanager
     async def _model_request_dispatch_scope(self, ctx: RunContext[AgentDepsT], model: Model) -> AsyncGenerator[None]:
-        """Entered on the workflow side around dispatching a model request's unit.
+        """Entered on the workflow side around dispatching the unit of a model request, token count or compaction.
 
         An engine whose cache key is computed before its unit runs, like Prefect's, resolves the request's
         `resolve_model_settings` settings here, for the key and for the unit to read back.
@@ -3270,18 +3273,22 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             await model.cancel_suspended_response(params.response)
 
     async def _compact_messages_operation(self, params: ModelCompactMessagesParams) -> ModelResponse:
-        async with self._durable_model_scope(params.model_id, params.run_context) as (model, _):
-            params.request_context.model = model
-            return await model.compact_messages(params.request_context, instructions=params.instructions)
+        async with self._durable_model_scope(params.model_id, params.run_context) as (model, durable_ctx):
+            model_settings = merge_request_settings(
+                params.request_context.model_settings, await self._unit_request_settings(durable_ctx, model)
+            )
+            request_context = replace(params.request_context, model=model, model_settings=model_settings)
+            return await model.compact_messages(request_context, instructions=params.instructions)
 
     async def _count_tokens_operation(self, params: ModelRequestParams) -> CountTokensResult:
         request = next(message for message in reversed(params.messages) if isinstance(message, ModelRequest))
         before = dict(_framework_metadata(request))
-        async with self._durable_model_scope(params.model_id, params.run_context, serving=True) as (model, _):
+        async with self._durable_model_scope(params.model_id, params.run_context, serving=True) as (model, durable_ctx):
+            model_settings = merge_request_settings(
+                params.model_settings, await self._unit_request_settings(durable_ctx, model)
+            )
             try:
-                usage = await model.count_tokens(
-                    params.messages, params.model_settings, params.model_request_parameters
-                )
+                usage = await model.count_tokens(params.messages, model_settings, params.model_request_parameters)
             except NotImplementedError as error:
                 # A provider that serves no token counting raises a `UserError` that is also a `NotImplementedError`:
                 # it's recorded as the `UserError` it's documented as, so it fails the run instead of being retried.

@@ -131,7 +131,7 @@ The tool allows three retries in a row, since CDP mistakes are common and the mo
 | Option | Default | Purpose |
 |---|---|---|
 | `headless` | `True` | Run Chrome without a window. A headed run shares the desktop's clipboard, and the model can paste from it. |
-| `chrome_path` | `None` | The Chrome or Chromium binary. `None` reads `CHROME_PATH`, then searches the usual install locations. Do not use `chrome-headless-shell`, which keeps network prediction on (see [Egress](#egress-and-ssrf)). |
+| `chrome_path` | `None` | The Chrome or Chromium binary. `None` reads `CHROME_PATH`, then searches the usual install locations. Do not use `chrome-headless-shell`, which does not read the guard's profile settings, so it keeps network prediction on (see [Egress](#egress-and-ssrf)). |
 | `chrome_sandbox` | `True` | Run Chrome with its renderer sandbox. Turn it off only where the sandbox cannot start (see [Limitations](#limitations)). |
 | `user_data_dir` | `None` | A Chrome profile directory to use and keep across runs; `None` gives each run a throwaway one (see [Keeping a profile](#keeping-a-profile)). |
 | `extra_args` | `()` | More Chrome flags, added after the ones `CDPBrowser` always passes. Flags it sets itself, such as `--proxy-server`, `--user-data-dir` or `--disable-features`, flags that open pages or leave the profile, such as `--app`, `--incognito` or `--profile-directory`, and anything not starting with `--` raise `UserError`. |
@@ -234,7 +234,9 @@ A kept profile holds whatever the agent signed in to. Anyone who can read the di
 so keep it private to the user the agent runs as.
 
 Chrome runs with extensions and QUIC turned off, since an extension's proxy setting would take precedence over the
-egress guard's, and a saved HTTP/3 destination would be reached with no request for it to check. Each launch resets
+egress guard's, and a saved HTTP/3 destination would be reached with no request for it to check. It always opens the
+`Default` sub-profile, which holds the guard's settings. They stay in the profile after the run, so a Chrome you start
+on it yourself also refuses `file://` pages and links to desktop apps (see [Egress](#egress-and-ssrf)). Each launch resets
 the profile's site settings: permissions and their defaults, remembered approvals to open desktop apps, and the
 pages to open at startup. It also removes, as a best effort, the stores Chrome is known to send requests from
 outside the egress guard: stored service workers (with the sites' offline data and Background Fetch jobs), pending
@@ -283,7 +285,12 @@ connection (DNS rebinding) cannot reach a private address. A connection it refus
 `net::ERR_SOCKS_CONNECTION_FAILED`. The proxy applies the address block alone: Chrome shares one connection between
 requests of different kinds to a host, so the domain lists stay with the guard, which sees each request. It checks
 every name it connects to, whatever `resolved_kinds` holds, and a custom `EgressPolicy.refuse` that admits a private
-address does not reach it over `http` or `https`; set `block_private_addresses=False` for that.
+address does not reach it over `http` or `https`; set `block_private_addresses=False` for that. A policy that only
+limits domains sends `http` and `https` through the proxy too, without the address block.
+
+The guard and the proxies do not see WebRTC and WebTransport connections. Under any policy that enforces something, as
+the default does, pages have no `RTCPeerConnection`, and a WebTransport connection fails, since Chrome does not open one
+through a proxy. With `block_private_addresses=False` and no other rule, both work.
 
 Chrome sends some requests outside any page, where `Fetch` interception does not see them, so `CDPBrowser` turns off
 the features that send them in the Chrome it launches, whatever the policy: FedCM, the Reporting API, Network Error
@@ -293,6 +300,17 @@ turned-off features, such as a FedCM sign-in or a `PaymentRequest` checkout, do 
 off by a profile preference that `chrome-headless-shell` does not read, so there a page's prefetch or prerender can
 reach a host the policy refuses. Use Chrome or Chromium.
 
+Chrome and Chromium open only `http`, `https`, `about`, `blob` and `data` URLs and their own `chrome://` pages, whatever
+the egress policy. A link to a desktop app, such as `mailto:`, or to a `file://` page leads to an error page.
+`chrome-headless-shell` does not read the profile setting behind this either, but it opens no desktop apps.
+
+Chrome keeps this as a blocklist and an allowlist, and an administrator's `URLBlocklist` and `URLAllowlist` policies each
+replace only the list of the same name. Set both on a machine that has either:
+
+- With only `URLBlocklist`, this browser's allowlist still applies, so entries such as `*` or `http://*` no longer block
+  web pages, while an entry naming a host does. Links to desktop apps open unless that list blocks them.
+- With only `URLAllowlist`, every other URL is refused.
+
 What the guard does not cover:
 
 - Speculative connections: Chrome can open a TCP connection to a host the domain lists refuse before the request is
@@ -300,7 +318,6 @@ What the guard does not cover:
 - 103 Early Hints: a permitted server's `103 Early Hints` response can make Chrome send a preload request, or open a
   connection, to a host the policy refuses. The guard does not see it. To block it, enforce egress at the network
   level.
-- Traffic other than HTTP requests and WebSockets: block it with an egress firewall.
 
 Set `allowed_domains` when the agent acts on untrusted input, and run it on a network where these gaps are
 acceptable.

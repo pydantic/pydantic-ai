@@ -1689,7 +1689,9 @@ async def test_a_parallel_input_guard_runs_in_a_unit_of_its_own(absurd: AsyncAbs
     )
     async with running_task_context(absurd) as ctx:
         assert (await agent.run('go')).output == 'done'
-    assert any('.unit-' in name for name in await checkpoints(absurd, ctx.task_id))
+    guard, request = sorted(await checkpoints(absurd, ctx.task_id))
+    assert guard.startswith('guarded__capability__guard.guard.unit-')
+    assert request == 'guarded__model.request'
 
 
 @dataclass
@@ -1722,9 +1724,18 @@ class _AsksReplayPatch(AbstractCapability[None]):
             self.answers.append(await replay_patched(ctx, 'tests:replay_patch'))
 
 
+async def _answer_done(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    """Async, so the run calls it on the event loop.
+
+    A sync function runs on an AnyIO worker thread, whose work item keeps the attempt's copied context until the
+    thread gets round to dropping it. That's after the run has its result, so it can outlast the run (#19288).
+    """
+    return ModelResponse(parts=[TextPart('done')])
+
+
 def _replay_patch_agent(capability: _AsksReplayPatch) -> Agent[None, str]:
     return Agent(
-        FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('done')]), model_name='fn'),
+        FunctionModel(_answer_done, model_name='fn'),
         name='patched',
         deps_type=type(None),
         capabilities=[capability, AbsurdDurability()],

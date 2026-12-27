@@ -20,6 +20,7 @@ from pydantic_ai.tool_manager import ToolManager
 from pydantic_ai.tools import AgentDepsT, ToolSelector, matches_tool_selector
 from pydantic_ai.toolsets.abstract import SchemaValidatorProt, ToolsetTool
 from pydantic_ai.workspaces import UnavailableWorkspace, WorkspaceBackend
+from pydantic_ai.workspaces._host import HostWorkspaceBackend
 from pydantic_ai_harness._code_tools import (
     BLOCKED_CALL_REFUSAL,
     RunEndingError,
@@ -240,6 +241,10 @@ class IPythonCodeModeToolset(WrapperToolset[AgentDepsT]):
 
     _run_kernel: IPythonKernel | None = field(default=None, init=False, repr=False, compare=False)
     _owns_kernel: bool = field(default=False, init=False, repr=False, compare=False)
+    _workspace_dir: str | None = field(default=None, init=False, repr=False, compare=False)
+    """The working directory of the run's host workspace, which a kernel this run owns starts in."""
+    _workspace_env: dict[str, str] | None = field(default=None, init=False, repr=False, compare=False)
+    """The environment the run's host workspace gives its commands, which a kernel this run owns gets."""
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> AbstractToolset[AgentDepsT]:
         """Return a fresh toolset instance for this agent run, so concurrent runs don't share an owned kernel.
@@ -258,6 +263,10 @@ class IPythonCodeModeToolset(WrapperToolset[AgentDepsT]):
         instance's wrapper `for_run` runs at run start. A realtime session whose agent has a workspace
         capability or runs under `override(workspace=...)` carries an explicit `UnavailableWorkspace` and is
         refused here too.
+
+        With a `LocalWorkspace` or `WindowsWorkspace`, the kernel this run owns starts in the workspace's working
+        directory with the environment the workspace gives commands, as `Shell`'s commands do, not the agent
+        process's. A kernel passed in as `kernel` keeps its own `cwd` and `env`.
         """
         if (durability := ctx.durability).active:
             raise UserError(
@@ -300,7 +309,14 @@ class IPythonCodeModeToolset(WrapperToolset[AgentDepsT]):
                 "the model's code would run on the host, outside that workspace. Use it with a local, writable "
                 'workspace or no workspace, or use `CodeMode` to run code in a sandbox.'
             )
-        return replace(self, wrapped=await self.wrapped.for_run(ctx))
+        run_toolset = replace(self, wrapped=await self.wrapped.for_run(ctx))
+        backend = innermost_backend(workspace)
+        if self.kernel is None and isinstance(backend, HostWorkspaceBackend):
+            run_toolset._workspace_dir = await workspace.working_dir()
+            # The base environment the backend merges each command's `env` onto, so model code sees what `Shell`'s
+            # commands see: the host's `PATH`, `HOME` and locale, plus the workspace's own `env`.
+            run_toolset._workspace_env = dict(backend._env)  # pyright: ignore[reportPrivateUsage]
+        return run_toolset
 
     async def for_run_step(self, ctx: RunContext[AgentDepsT]) -> AbstractToolset[AgentDepsT]:
         """Update the wrapped toolset for this step while keeping the run's kernel."""
@@ -319,7 +335,9 @@ class IPythonCodeModeToolset(WrapperToolset[AgentDepsT]):
             raise UserError('`timeout` must be a positive number of seconds, or `None` for no limit')
         await self.wrapped.__aenter__()
         self._owns_kernel = self.kernel is None
-        self._run_kernel = IPythonKernel() if self.kernel is None else self.kernel
+        self._run_kernel = (
+            IPythonKernel(cwd=self._workspace_dir, env=self._workspace_env) if self.kernel is None else self.kernel
+        )
         return self
 
     async def __aexit__(self, *args: Any) -> bool | None:

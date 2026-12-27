@@ -198,11 +198,17 @@ def status_error(
     if status_code == 403 and flags_input(metadata):
         # OpenRouter sends a 403 for flagged input too: a rejected request, not a credentials problem.
         category = ModelRequestRejectedError
+    # OpenRouter forwards the upstream provider's rejection behind a generic message, too:
+    # https://openrouter.ai/docs/api-reference/errors
+    upstream = metadata_raw_error(metadata) if model_id_namespace == 'openrouter' else {}
     if (
         forced_tool_choice
         and category is ModelRequestRejectedError
-        and _model_errors.rejects_forced_tool_choice(
-            status_code, message, reported.get('param') if _utils.is_str_dict(reported) else None
+        and (
+            _model_errors.rejects_forced_tool_choice(
+                status_code, message, reported.get('param') if _utils.is_str_dict(reported) else None
+            )
+            or _model_errors.rejects_forced_tool_choice(status_code, upstream.get('message'), upstream.get('param'))
         )
     ):
         return _HTTPModelFeatureUnsupportedError(
@@ -236,22 +242,27 @@ def flags_input(metadata: object) -> bool:
     return _utils.is_str_dict(metadata) and ('flagged_input' in metadata or 'reasons' in metadata)
 
 
-def metadata_raw_reports_context_window(metadata: object) -> bool:
-    """Whether the upstream error OpenRouter forwards in an error's `metadata.raw` says the context window was exceeded.
+def metadata_raw_error(metadata: object) -> dict[str, str]:
+    """The string fields of the upstream error OpenRouter forwards in an error's `metadata.raw`, empty if there's none.
 
-    OpenRouter puts it there behind a generic message like `Provider returned error`, as plain text or as a JSON
-    `{"error": {...}}` string. Only its message is read: a nested code or type, like a generic `400`, never counts.
+    OpenRouter puts it there behind a generic message like `Provider returned error`, as plain text, which is read as
+    the `message`, or as a JSON `{"error": {...}}` string.
     """
     raw = metadata.get('raw') if _utils.is_str_dict(metadata) else None
     if not isinstance(raw, str):
-        return False
+        return {}
     parsed, _, fields = _model_errors.parse_error_body(raw)
     if parsed is None:
-        message = raw
-    elif _utils.is_str_dict(parsed) and 'error' in parsed:
-        message = fields.get('message')
-    else:
-        return False
+        return {'message': raw}
+    return fields if _utils.is_str_dict(parsed) and 'error' in parsed else {}
+
+
+def metadata_raw_reports_context_window(metadata: object) -> bool:
+    """Whether the upstream error OpenRouter forwards in an error's `metadata.raw` says the context window was exceeded.
+
+    Only its message is read: a nested code or type, like a generic `400`, never counts.
+    """
+    message = metadata_raw_error(metadata).get('message')
     return _model_errors.openai_compatible_category(None, None, None, message) is ModelContextWindowExceededError
 
 

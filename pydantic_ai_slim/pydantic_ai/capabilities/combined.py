@@ -33,7 +33,14 @@ from pydantic_ai._instructions import (
     validate_instruction_id_segment,
 )
 from pydantic_ai._request_settings import merge_request_settings
-from pydantic_ai._utils import aclose_all, await_maybe, gather, replace_no_init, validate_before_model_request_context
+from pydantic_ai._utils import (
+    aclose_all,
+    await_maybe,
+    gather,
+    note_dropped_errors,
+    replace_no_init,
+    validate_before_model_request_context,
+)
 from pydantic_ai.exceptions import ModelRetry, RetryModelRequest, SkipModelRequest, UserError
 from pydantic_ai.messages import (
     AgentStreamEvent,
@@ -74,6 +81,7 @@ from .abstract import (
     WrapOutputValidateHandler,
     _combination_roots,  # pyright: ignore[reportPrivateUsage]
     _compact_history_held,  # pyright: ignore[reportPrivateUsage]
+    _held_inside,  # pyright: ignore[reportPrivateUsage]
     _held_to_ceiling,  # pyright: ignore[reportPrivateUsage]
     _HeldHook,  # pyright: ignore[reportPrivateUsage]
     _LoweredInstructionSource,  # pyright: ignore[reportPrivateUsage]
@@ -874,6 +882,9 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
                 raise ExceptionGroup(
                     '`on_activate` failed, and so did rolling back what it had activated', [error, *rollback_errors]
                 ) from None
+            # A cancellation, or another error that isn't an `Exception`, stays what's raised, with the rollback's
+            # failures in its notes.
+            note_dropped_errors(error, 'Rolling back the activation', rollback_errors)
             raise
         return newly_activated
 
@@ -1664,7 +1675,7 @@ class _HeldHandler:
             )
         # Set before anything can raise or wait, so a concurrent call, or one after an error, is refused too.
         self._called = True
-        hold_added_messages(request_context.messages, self._snapshot, *self._held)
+        hold_added_messages(request_context.messages, self._snapshot, *self._held, inside=self._history.inside)
         self._history.hold_added(request_context.messages)
         _check_instructions_unchanged(self._held, self._instructions, request_context)
         self._sent = request_context
@@ -1694,12 +1705,12 @@ class _HeldHandler:
         Without a call to the handler, which a retry it raises skips, the request's instructions are checked too.
         """
         if self._sent is None:
-            hold_added_messages(request_context.messages, self._snapshot, *self._held)
+            hold_added_messages(request_context.messages, self._snapshot, *self._held, inside=self._history.inside)
             self._history.hold_added(request_context.messages)
             _check_instructions_unchanged(self._held, self._instructions, request_context)
         else:
             messages = self._messages(self._sent)
-            hold_added_messages(messages, self._snapshot, *self._held)
+            hold_added_messages(messages, self._snapshot, *self._held, inside=self._history.inside)
             self._history.hold_added(messages)
 
     def handed_on(self, error: BaseException) -> bool:
@@ -2206,6 +2217,8 @@ class _RunHistory:
     # handler returns, and in `after_run`. A message appended there isn't stored, so it isn't held, but the stored
     # history still holds the messages the hook received there, so a part changed in place in one of those is.
     replaced: bool = False
+    # The run ids of the capabilities it holds, whose own held hooks attribute what they add to themselves.
+    inside: frozenset[str] = frozenset()
 
     @classmethod
     def of(
@@ -2224,7 +2237,7 @@ class _RunHistory:
         history = cap_ctx.messages if history is None else history
         if snapshot is None or messages is None or not _holds_the_same(history, messages):
             snapshot = snapshot_messages(history)
-        return cls(history, snapshot, held)
+        return cls(history, snapshot, held, inside=_held_inside(cap_ctx))
 
     @classmethod
     def held_by(cls, cap_ctx: RunContext[Any], held: tuple[str, Authority] | None) -> _RunHistory | None:
@@ -2240,7 +2253,7 @@ class _RunHistory:
         messages = [message for message in self.history if id(message) not in in_checked]
         if self.replaced:
             messages = [message for message in messages if id(message) in self.snapshot.said]
-        hold_added_messages(messages, self.snapshot, *self.held)
+        hold_added_messages(messages, self.snapshot, *self.held, inside=self.inside)
 
     def snapshot_again(self) -> None:
         """Take the history as it stands now, so what a handler added to it isn't taken for the hook's."""
@@ -2298,9 +2311,11 @@ def _holds_the_same(history: Sequence[ModelMessage], messages: Sequence[ModelMes
 
 @contextmanager
 def _run_hook_held(
-    hook: _RunHook, capability: AbstractCapability[AgentDepsT], cap_ctx: RunContext[AgentDepsT]
+    hook: _RunHook | Literal['prepare_tools'],
+    capability: AbstractCapability[AgentDepsT],
+    cap_ctx: RunContext[AgentDepsT],
 ) -> Generator[_RunHistory | None]:
-    """Around `capability`'s run or node `hook`: hold what it adds to the run's history when it's below `'operator'`.
+    """Around `capability`'s run, node or `prepare_tools` `hook`: hold what it adds to the history below `'operator'`.
 
     `ctx.messages` is the history list itself, so what the hook appends there is stored with the run and sent from then
     on. The whole history is compared, as for the model request hooks: these hooks run between the run's steps, where
@@ -2390,7 +2405,7 @@ class _AttemptEdits:
         in_history = {id(message) for message in self.history.history}
         for each, snapshot in ((messages, self.snapshot), (self.attempt, self.attempt_snapshot)):
             unheld = [message for message in each if id(message) not in in_history]
-            hold_added_messages(unheld, snapshot, *self.history.held)
+            hold_added_messages(unheld, snapshot, *self.history.held, inside=self.history.inside)
 
 
 def _hold_added_to(history: _RunHistory | _AttemptEdits | None) -> None:
@@ -2475,7 +2490,7 @@ async def _request_hook_held(
     instructions = _InstructionsSaid.of(request_context)
 
     def hold_added() -> None:
-        hold_added_messages(request_context.messages, snapshot, *held)
+        hold_added_messages(request_context.messages, snapshot, *held, inside=history.inside)
         history.hold_added(request_context.messages)
 
     try:
@@ -2624,7 +2639,8 @@ async def _prepare_tools_held(
     capability's: the definition gate then offers it as data rather than in the application's voice. Removing a
     definition, its description or its return schema, or lowering its authority, adds nothing; a definition whose text
     it keeps comes back at no more than the authority it was handed at. It's handed copies, so a change it makes in
-    place doesn't reach the definitions a toolset gives again next step.
+    place doesn't reach the definitions a toolset gives again next step. What it adds to the run's history, or changes
+    there in place, is held as from a run hook (`_run_hook_held`).
     """
     held = _held_to_ceiling(cap_ctx, 'prepare_tools')
     if held is None or type(capability).prepare_tools is AbstractCapability.prepare_tools:
@@ -2640,7 +2656,9 @@ async def _prepare_tools_held(
         )
         for tool_def in tool_defs
     ]
-    prepared = await capability.prepare_tools(cap_ctx, handed)
+    # Its `ctx.messages` is the run's history, as a run hook's: the tools are prepared before each request.
+    with _run_hook_held('prepare_tools', capability, cap_ctx):
+        prepared = await capability.prepare_tools(cap_ctx, handed)
     return [
         _kept(tool_def, authorities[tool_def.name])
         if _keeps_text(tool_def, texts.get(tool_def.name))

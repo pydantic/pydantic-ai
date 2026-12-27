@@ -1614,6 +1614,8 @@ def test_codex_headers_titles_and_files(tmp_path: Path, monkeypatch: pytest.Monk
     assert codex_sessions.header(meta_only) is None
     monkeypatch.setenv('CODEX_HOME', str(tmp_path / 'codex'))
     assert codex_sessions.home() == tmp_path / 'codex'
+    monkeypatch.setenv('CODEX_HOME', 'codex')
+    assert codex_sessions.home() == root, 'a relative path is ignored'
 
 
 def test_history_builder_edges(tmp_path: Path) -> None:

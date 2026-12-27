@@ -73,6 +73,7 @@ ci:full	Run the full CI matrix on this PR
 ci:slow	Force standard GitHub runners (bypass Depot)
 cluster:area-docs	Work stream: an agent doc for each review area
 cluster:cache	Work stream: prompt cache retention, expiry and prefix stability
+cluster:ci-speed	Work stream: CI test run time, memory and coverage reliability
 cluster:complexity	Work stream: cognitive complexity refactors under the 15-per-function gate (#10983)
 cluster:concise-docs	Trim harness docs pages and Ruff-format their code and diagram snippets
 cluster:extra-headers	Header-name handling in extra_headers (user-agent, anthropic-beta)

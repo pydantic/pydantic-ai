@@ -137,6 +137,7 @@ with try_import() as openai_imports:
         OpenRouterProvider,
         # OpenRouter installs its own Google transformer; importable so inline_snapshot can name it.
         _OpenRouterGoogleJsonSchemaTransformer,  # pyright: ignore[reportPrivateUsage]
+        _OpenRouterInlineDefsJsonSchemaTransformer,  # pyright: ignore[reportPrivateUsage]
     )
     from pydantic_ai.providers.otari import OtariProvider
     from pydantic_ai.providers.ovhcloud import OVHcloudProvider
@@ -2721,7 +2722,7 @@ def test_openrouter_zai_glm_5_3():
     profile = OpenRouterProvider.model_profile('z-ai/glm-5.3')
     assert _normalize(profile) == snapshot(
         {
-            'json_schema_transformer': InlineDefsJsonSchemaTransformer,
+            'json_schema_transformer': _OpenRouterInlineDefsJsonSchemaTransformer,
             'supports_image_input': False,
             'supports_audio_file_input': False,
             'supports_video_input': False,
@@ -2964,7 +2965,7 @@ def test_openrouter_qwen():
     profile = OpenRouterProvider.model_profile('qwen/qwen3-235b-a22b')
     assert _normalize(profile) == snapshot(
         {
-            'json_schema_transformer': InlineDefsJsonSchemaTransformer,
+            'json_schema_transformer': _OpenRouterInlineDefsJsonSchemaTransformer,
             'supports_video_input': False,
             'ignore_streamed_leading_whitespace': True,
             'openai_chat_thinking_field': 'reasoning',
@@ -3021,7 +3022,7 @@ def test_openrouter_meta_llama():
     profile = OpenRouterProvider.model_profile('meta-llama/llama-3.3-70b-instruct')
     assert _normalize(profile) == snapshot(
         {
-            'json_schema_transformer': InlineDefsJsonSchemaTransformer,
+            'json_schema_transformer': _OpenRouterInlineDefsJsonSchemaTransformer,
             'supports_image_input': False,
             'supports_audio_file_input': False,
             'supports_video_input': False,
@@ -4628,7 +4629,7 @@ def test_openai_compatible_qwen3_next():
     assert {route: _normalize(profile) for route, profile in profiles.items()} == snapshot(
         {
             'openrouter': {
-                'json_schema_transformer': InlineDefsJsonSchemaTransformer,
+                'json_schema_transformer': _OpenRouterInlineDefsJsonSchemaTransformer,
                 'supports_image_input': False,
                 'supports_audio_file_input': False,
                 'supports_video_input': False,
@@ -4652,7 +4653,7 @@ def test_openai_compatible_qwen3_next():
                 'may_tokenize_special_tokens_in_content': True,
             },
             'openrouter-thinking': {
-                'json_schema_transformer': InlineDefsJsonSchemaTransformer,
+                'json_schema_transformer': _OpenRouterInlineDefsJsonSchemaTransformer,
                 'supports_video_input': False,
                 'ignore_streamed_leading_whitespace': True,
                 'needs_json_string_tool_returns': True,

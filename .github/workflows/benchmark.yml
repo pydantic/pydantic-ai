@@ -76,7 +76,7 @@ jobs:
               tests/benchmarks/*|tests/__init__.py|tests/conftest.py|tests/cost_guards.py|tests/gc_isolation.py|tests/main_module_guard.py) return 0 ;;
               # Root fixtures reset event-loop/instrumentation/cache state, share test timeouts and ports, track HTTP/test costs and check cache prefixes and span schemas.
               tests/_inline_snapshot.py|tests/_ports.py|tests/_timeouts.py|tests/cassette_hooks.py|tests/cassette_utils.py|tests/function_model_prefix.py) return 0 ;;
-              tests/import_writer_probe.py|tests/io_reinit_probe.py|tests/manifests.py|tests/span_schema.py) return 0 ;;
+              tests/import_writer_probe.py|tests/io_reinit_probe.py|tests/manifests.py|tests/session_telemetry.py|tests/span_schema.py|tests/worker_coverage.py) return 0 ;;
               # `function_model_prefix.py` imports `ReplayModel` from the harness tests' package.
               tests/harness/__init__.py|tests/harness/_replay_model.py) return 0 ;;
               # Other suites, cassettes and binary assets are not collected or requested by the workloads.
@@ -161,13 +161,25 @@ jobs:
           echo "run_benchmarks=$run_benchmarks" >> "$GITHUB_OUTPUT"
 
   benchmarks:
-    name: Run benchmarks
+    name: Run benchmarks (${{ matrix.shard }})
     needs: classify
     if: always() && !cancelled() && needs.classify.outputs.run_benchmarks != 'false'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
       contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        # CodSpeed combines the shards of one workflow run, and rejects a benchmark that runs in two of them, so
+        # the last shard selects the complement of the others. The 8192-tool keyword searches take most of the time.
+        include:
+          - shard: stable-corpus
+            select: 8192-tools-stable-corpus
+          - shard: changing-corpus
+            select: 8192-tools-changing-corpus
+          - shard: other
+            select: not (8192-tools-stable-corpus or 8192-tools-changing-corpus)
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -191,4 +203,4 @@ jobs:
           # Simulation runs some benchmarks for minutes, past `faulthandler_timeout`. The stack dump it triggers reads
           # the running thread's frames without the GIL, and under Valgrind that read is slow enough to hit a freed
           # frame and segfault the process.
-          run: uv run pytest tests/benchmarks --codspeed -o faulthandler_timeout=0
+          run: uv run pytest tests/benchmarks -k '${{ matrix.select }}' --codspeed -o faulthandler_timeout=0

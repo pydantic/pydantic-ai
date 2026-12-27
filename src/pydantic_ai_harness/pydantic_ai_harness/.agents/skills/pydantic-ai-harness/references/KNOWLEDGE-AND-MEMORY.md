@@ -270,6 +270,24 @@ scanning, ranking and tokenizing apply to a `HistorySource`. With `scope='all'` 
 `SqliteIndexedHistorySource` whose store has no `max_snapshots_per_run`, the instructions also tell the model not to copy events, decisions or one-off details into
 memory, since search can find them; `Memory` then holds lasting facts and preferences.
 
+To search an instrumented agent's past runs in Logfire, with nothing stored locally, use the shipped
+`LogfireHistorySource()` (install `pydantic-ai-harness[logfire]` with `logfire>=5.0.0`; a given `client` is reused
+across queries, the default one is built per query). With no arguments it uses the configuration the instrumentation uses (`logfire.configure()`):
+the project API key from `LOGFIRE_API_KEY` (it needs `project:read_otlp`, plus `project:write_otlp` to also send; a
+write token can't query; the key must belong to the project the agent sends to), the service name, and the deployment
+environment (runs with no environment when none is configured; `environment=[...]` changes it, `[]` searches nothing;
+an environment set only via `OTEL_RESOURCE_ATTRIBUTES` isn't seen, so set it in `configure()`). Or pass `client` (an
+`AsyncLogfireQueryClient` with a read token) and `service_name`. By default agents share runs under the same
+`name` (`'agent'` if unnamed); `agents='all'` or a list of names widens it (list old names after a
+rename). `conversation_ids` (an allowlist; empty searches nothing) narrows further; the model never chooses the scope.
+If the run isn't traced or `include_content=False`, the result starts with a note that it isn't being recorded. A
+custom source can scope itself per run the same way by implementing an async `RunScopedHistorySource.for_run(ctx)`. A Logfire
+key reads its whole project, so the key's project, not the source, is the boundary: use one project per tenant or pass each user's `conversation_ids`. The
+traces need message content (`include_content=True`, the default) and instrumentation version 3 or later. A run's
+span holds its history as it stood at the end, so messages compacted away within a run are not searchable; use
+`StepPersistence` with `SqliteIndexedHistorySource` for agents that compact within a run. Optional:
+`lookback=timedelta(days=30)`, `max_runs=20` (whole conversations read and ranked per search).
+
 Gotchas:
 - `scope` defaults to `'conversation'`. A step store has no per-run store resolver or
   tenant filter: to search one tenant's earlier conversations, give each tenant its own step store and pass
@@ -387,6 +405,9 @@ A host that lets a person invoke a skill (a `/code-review src/app.py` command) r
 with `catalog = await skills.load(LocalWorkspaceBackend('.'))` and sends
 `skill.render(arguments)` as the prompt: `$ARGUMENTS` in the body is substituted, else
 `ARGUMENTS: ...` is appended (indexed forms like `$0` and `$ARGUMENTS[0]` are left as-is).
+`await skill_source(workspace, skill.path)` (from `pydantic_ai_harness.skills`) is the `WorkspaceSource` a run
+gives the skill's file: when its `authority` is below `'operator'`, send the text in a capability part with that source,
+not as the prompt. For a library lowered with `with_authority('none')`, use `source.lowered('none')`.
 `catalog.skipped` lists the `SKILL.md` files and library paths left out as `SkippedSkill(path,
 reason, message)`, `reason` one of `'invalid'`, `'duplicate_name'`, `'not_a_directory'`,
 `'skill_package'`, `'unreadable'`, `'flagged'` (the `scanner=` skip), for the host to show; `load` emits no warnings itself.

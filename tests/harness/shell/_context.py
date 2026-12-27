@@ -76,6 +76,16 @@ class FakeJob:
         return True if self.alive_fn is None else await self.alive_fn()
 
 
+@dataclass(frozen=True, kw_only=True)
+class StoppableFakeJob(FakeJob):
+    """A `StoppableShellJob` double driven by `kill_fn`."""
+
+    kill_fn: Callable[[], Awaitable[None]]
+
+    async def kill(self) -> None:
+        await self.kill_fn()
+
+
 def fake_job(
     *,
     status: Callable[[], Awaitable[tuple[bool, int | None]]],
@@ -87,8 +97,9 @@ def fake_job(
     output_path: str = '/tmp/output.log',
     status_path: str = '/tmp/status.json',
     is_alive: Callable[[], Awaitable[bool]] | None = None,
+    kill: Callable[[], Awaitable[None]] = anyio.lowlevel.checkpoint,
 ) -> BackgroundShellJob:
-    return FakeJob(
+    return StoppableFakeJob(
         job_id=job_id,
         pid=pid,
         launch_tool=launch_tool,
@@ -98,6 +109,7 @@ def fake_job(
         status_path=status_path,
         status_fn=status,
         alive_fn=is_alive,
+        kill_fn=kill,
     )
 
 

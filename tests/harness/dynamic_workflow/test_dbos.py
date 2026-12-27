@@ -66,7 +66,7 @@ def workflow(dbos: DBOS, model_calls: list[str], tool_calls: list[str]) -> Calla
         return 'ok'
 
     # Built outside the event loop: registering a DBOS workflow reads its source.
-    # Alpha's model waits for beta's sub-agent to finish, so the calls must overlap.
+    # Each task's model waits for the other, so the calls must overlap.
     orchestrator = build_orchestrator(DBOSDurability, summarize_model(model_calls), tool=noop_step)
     attempts: list[str] = []
 
@@ -134,7 +134,7 @@ def admin_workflow(dbos: DBOS, model_calls: list[str], tool_calls: list[str]) ->
 
     orchestrator = build_orchestrator(
         DBOSDurability,
-        summarize_model(model_calls, alpha_waits_for_beta=False),
+        summarize_model(model_calls, must_overlap=False),
         script=CATCHING_SCRIPT,
         tool=AdminSteps.noop_step,
     )
@@ -159,7 +159,7 @@ async def test_sub_agent_step_tools_keep_their_role_checks(
 
 @pytest.fixture
 def plain_sub_agents_workflow(dbos: DBOS, model_calls: list[str]) -> Callable[[], Awaitable[str]]:
-    # Only the orchestrator is durable; alpha's model waits for beta, so the calls must overlap.
+    # Only the orchestrator is durable; each task's model waits for the other, so the calls must overlap.
     orchestrator = build_orchestrator(DBOSDurability, summarize_model(model_calls), durable_sub_agents=False)
 
     @DBOS.workflow(name='dynamic_workflow_dbos_plain_sub_agents')
@@ -180,7 +180,7 @@ async def test_sub_agents_without_dbos_durability_run_concurrently_in_a_workflow
 
 @pytest.fixture
 def mixed_catalog_workflow(dbos: DBOS, model_calls: list[str]) -> Callable[[], Awaitable[str]]:
-    # Alpha's model waits for beta's sub-agent to finish, so the calls must overlap.
+    # Each task's model waits for the other, so the calls must overlap.
     model = summarize_model(model_calls)
     durable = Agent(model, name='summarize', tools=[noop], capabilities=[DBOSDurability()])
     plain = Agent(model, name='plain', tools=[noop])
@@ -243,10 +243,8 @@ async def test_two_dbos_delegates_get_units_of_their_own(
 
 @pytest.fixture
 def sequential_workflow(dbos: DBOS, model_calls: list[str]) -> Callable[[], Awaitable[str]]:
-    # Alpha's model doesn't wait for beta, so the calls can run one at a time.
-    orchestrator = build_orchestrator(
-        DBOSDurability, summarize_model(model_calls, alpha_waits_for_beta=False), tool=noop
-    )
+    # The model doesn't wait, so the calls can run one at a time.
+    orchestrator = build_orchestrator(DBOSDurability, summarize_model(model_calls, must_overlap=False), tool=noop)
 
     @DBOS.workflow(name='dynamic_workflow_dbos_sequential')
     async def run() -> str:

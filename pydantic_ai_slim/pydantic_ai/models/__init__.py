@@ -4188,19 +4188,23 @@ class StreamedResponse(ABC):
             async def iterator_with_final_event(
                 iterator: AsyncIterator[ModelResponseStreamEvent],
             ) -> AsyncIterator[ModelResponseStreamEvent]:
-                async for event in iterator:
-                    yield event
-                    if (
-                        final_result_event := _get_final_result_event(event, self.model_request_parameters)
-                    ) is not None:
-                        self.final_result_event = final_result_event
-                        yield final_result_event
-                        break
+                try:
+                    async for event in iterator:
+                        yield event
+                        if (
+                            final_result_event := _get_final_result_event(event, self.model_request_parameters)
+                        ) is not None:
+                            self.final_result_event = final_result_event
+                            yield final_result_event
+                            break
 
-                # If we broke out of the above loop, we need to yield the rest of the events
-                # If we didn't, this will just be a no-op
-                async for event in iterator:
-                    yield event
+                    # If we broke out of the above loop, we need to yield the rest of the events
+                    # If we didn't, this will just be a no-op
+                    async for event in iterator:
+                        yield event
+                finally:
+                    # Each layer closes the one it reads, so leaving the stream early leaves none to the GC (#20143).
+                    await _utils.aclose_if_supported(iterator)
 
             async def iterator_with_part_end(
                 iterator: AsyncIterator[ModelResponseStreamEvent],
@@ -4224,18 +4228,21 @@ class StreamedResponse(ABC):
                         canonical_system=self._part_canonical_system(part),
                     )
 
-                async for event in iterator:
-                    if isinstance(event, PartStartEvent):
-                        event.canonical_system = self._part_canonical_system(event.part)
-                        if last_start_event:
-                            end_event = part_end_event(event.part)
-                            if end_event:
-                                yield end_event
+                try:
+                    async for event in iterator:
+                        if isinstance(event, PartStartEvent):
+                            event.canonical_system = self._part_canonical_system(event.part)
+                            if last_start_event:
+                                end_event = part_end_event(event.part)
+                                if end_event:
+                                    yield end_event
 
-                            event.previous_part_kind = last_start_event.part.part_kind
-                        last_start_event = event
+                                event.previous_part_kind = last_start_event.part.part_kind
+                            last_start_event = event
 
-                    yield event
+                        yield event
+                finally:
+                    await _utils.aclose_if_supported(iterator)
 
                 end_event = part_end_event()
                 if end_event:
@@ -4275,6 +4282,8 @@ class StreamedResponse(ABC):
                     # `_cancelled`), so `get()` keeps `'complete'`.
                     if not self._cancelled:
                         self._finished = True
+                finally:
+                    await _utils.aclose_if_supported(iterator)
 
             events = restore_special_tokens_in_stream(
                 self._provider_events(), self._parts_manager.special_token_restorer
@@ -4290,15 +4299,18 @@ class StreamedResponse(ABC):
         """`iterator`, the provider's events, stamping `_provider_end_ns` as each arrives and when the stream ends."""
         # How long the consumer held the last event before asking for the next one.
         held_ns = 0
-        while True:
-            try:
-                event = await anext(iterator)
-            except StopAsyncIteration:
-                self._provider_end_ns = time.perf_counter_ns() - held_ns
-                return
-            self._provider_end_ns = received_ns = time.perf_counter_ns()
-            yield event
-            held_ns = time.perf_counter_ns() - received_ns
+        try:
+            while True:
+                try:
+                    event = await anext(iterator)
+                except StopAsyncIteration:
+                    self._provider_end_ns = time.perf_counter_ns() - held_ns
+                    return
+                self._provider_end_ns = received_ns = time.perf_counter_ns()
+                yield event
+                held_ns = time.perf_counter_ns() - received_ns
+        finally:
+            await _utils.aclose_if_supported(iterator)
 
     def _part_canonical_system(self, part: ModelResponsePart) -> str | None:
         """The `canonical_system` that applies to `part`: this response's, if `part` is from this response's provider."""
@@ -4359,8 +4371,12 @@ class StreamedResponse(ABC):
 
     async def _provider_events(self) -> AsyncIterator[ModelResponseStreamEvent]:
         """The provider's events, timed, then those of the text they held back as a possible thinking tag."""
-        async for event in self._timed_provider_events(self._get_event_iterator()):
-            yield event
+        events = self._timed_provider_events(self._get_event_iterator())
+        try:
+            async for event in events:
+                yield event
+        finally:
+            await _utils.aclose_if_supported(events)
         for event in self._parts_manager.flush_text_tags():
             yield event
 

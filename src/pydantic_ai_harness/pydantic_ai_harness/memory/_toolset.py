@@ -67,9 +67,6 @@ _READ_TRUNCATION_MARKER = (
 WITHHELD_SNIPPET = '[withheld: an artifact scan flagged this file]'
 
 
-_MEMORY_FRAME = '<pyai:data kind="memory.state" key="">\n\n</pyai:data>'
-"""The frame a `MemoryState` is sent in, without its key, which the snapshot's budget counts."""
-
 _DIGEST_KEY_PREFIX = 'memory:sha256:'
 """What a `MemoryState` key starts with, before a digest of the capability's `id`, when no key can hold the `id`."""
 
@@ -131,7 +128,10 @@ def directory_instruction(capability: Memory[AgentDepsT], store: MemoryStore, sc
 
 def snapshot_content_budget(max_tokens: int, guidance: str | None, key: str) -> int:
     """Characters left for the injected snapshot once the guidance and its frame, with the state `key`, are counted."""
-    return max_tokens * 4 - len(guidance or '') - len(_MEMORY_FRAME) - len(key)
+    # Imported here: `_capability` imports this module.
+    from pydantic_ai_harness.memory._capability import memory_frame_overhead
+
+    return max_tokens * 4 - len(guidance or '') - memory_frame_overhead(key)
 
 
 def run_workspace_directory(store: MemoryStore, scope: str) -> str | None:

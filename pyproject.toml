@@ -109,6 +109,15 @@ pydantic-graph = { workspace = true }
 pydantic-ai-examples = { workspace = true }
 pydantic-ai-harness = { workspace = true }
 pydantic-ai-pax = { workspace = true }
+# The CPU build of PyTorch: PyPI's Linux wheels pull in about 2.6 GB of CUDA packages. `torch` is only a
+# transitive dependency (of `sentence-transformers`), so this source applies through the `torch` entry in
+# `constraint-dependencies` below and needs that entry. Lock-only: published packages keep requiring plain `torch`.
+torch = { index = "pytorch-cpu", marker = "sys_platform == 'linux'" }
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
 
 [tool.uv.workspace]
 members = [
@@ -162,6 +171,7 @@ constraint-dependencies = [
     "aiohttp>=3.14.1",
     "python-multipart>=0.0.31",
     "pyjwt>=2.15.0",
+    # Also what makes the `torch` entry in `tool.uv.sources` apply.
     "torch>=2.13.0",
     # GHSA-x9r9-c232-4q39's affected range ends at 5.8.1, but its fix
     # (huggingface/transformers#48620) first shipped in 5.17.0.

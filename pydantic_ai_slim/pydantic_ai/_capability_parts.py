@@ -365,15 +365,34 @@ def _operator_state_text(
     part: StatePart, form: Literal['full', 'diff', 'json-patch', 'custom'], *, inline_system: bool
 ) -> str:
     """The text of a statement at `'operator'`: its value, with its description first, its change, or a withdrawal."""
-    element_id = f'state:{part.key}' if part.kind == _STATE_KIND else f'{part.kind}:{part.key}'
+    element_id = _state_element_id(part)
     if part.withdrawn:
         return _context_element(element_id, _withdrawal_text(inline_system=inline_system))
     if form == 'full':
-        body = part.text or ''
-        if part.description is not None:
-            body = f'{part.description}\n{body}'
-        return f'{_context_element(element_id, body)}\n{_SUPERSESSION_SENTENCE}'
+        return _operator_full_state_text(part, part.text or '')
     return frame(CONTEXT_DIFF_TAG, f'\n{part.change}\n', id=element_id, format=None if form == 'diff' else form)
+
+
+def _state_element_id(part: StatePart) -> str:
+    """The id of the `<pyai:context>` element a statement at `'operator'` goes in."""
+    return f'state:{part.key}' if part.kind == _STATE_KIND else f'{part.kind}:{part.key}'
+
+
+def _operator_full_state_text(part: StatePart, value: str) -> str:
+    """The text of a full statement of `value` at `'operator'`, with the part's description first."""
+    body = value if part.description is None else f'{part.description}\n{value}'
+    return f'{_context_element(_state_element_id(part), body)}\n{_SUPERSESSION_SENTENCE}'
+
+
+def state_frame_overhead(part: StatePart) -> int:
+    """The characters a full statement of `part` adds around its value: `StatePart.frame_overhead`."""
+    value = part.content if isinstance(part.content, str) else part.content.content
+    if effective_authority(part) == 'operator':
+        return len(_operator_full_state_text(part, value)) - len(value)
+    # As `_render_state_part` frames a full statement: no `change` attribute, whether or not `part` is a withdrawal.
+    open_tag, close_tag = capability_frame_tags(CAPABILITY_DATA_TAG, attrs=_data_frame_attributes(part))
+    line_break = _body_line_break(_content_items(part.content))
+    return len(open_tag) + len(close_tag) + 2 * len(line_break)
 
 
 def _state_statement(key: str, form: Literal['full', 'diff', 'json-patch', 'custom', 'withdrawn']) -> str:

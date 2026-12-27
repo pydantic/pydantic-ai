@@ -14,7 +14,7 @@ from pydantic_ai.messages import Authority, ModelMessage, ModelRequest, ToolRetu
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.workspaces import AuthorityWorkspace, LocalWorkspaceBackend, Workspace
 from pydantic_ai_harness.file_system import FileSystem
-from pydantic_ai_harness.repo_context import ContextFileInstructionPart, ContextFilePart, RepoContext
+from pydantic_ai_harness.repo_context import ContextFileState, RepoContext
 from pydantic_ai_pax.config.builtins import DEFAULT_PLUGINS
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
@@ -151,15 +151,15 @@ async def _read_nested(
     )
 
 
-async def test_a_nested_file_sent_as_the_other_kind_is_a_reload_only_when_its_text_changed(tmp_path: Path) -> None:
-    """A file lowered after it was sent in the application's voice is sent again as data, which reloads nothing."""
+async def test_a_nested_file_stated_in_another_voice_is_a_reload_only_when_its_text_changed(tmp_path: Path) -> None:
+    """A file lowered after it was stated in the application's voice is stated again as data, which reloads nothing."""
     shell, _ = await _shell(tmp_path)
     root = tmp_path / 'nested'
     (root / 'sub').mkdir(parents=True)
     (root / 'sub' / 'AGENTS.md').write_text('Nested rule one.\n')
     (root / 'sub' / 'x.py').write_text('x')
     (root / 'other').mkdir()
-    # `other` is lowered throughout, so lowering `sub` too changes no `RepoContext` instructions: only `sub`'s kind.
+    # `other` is lowered throughout, so lowering `sub` too changes no `RepoContext` instructions: only `sub`'s voice.
     before: dict[str, Authority] = {str(root / 'other'): 'none'}
     lowered: dict[str, Authority] = {**before, str(root / 'sub'): 'none'}
 
@@ -171,22 +171,35 @@ async def test_a_nested_file_sent_as_the_other_kind_is_a_reload_only_when_its_te
     first = await _read_nested(root, [], path_authority=before)
     assert NOTICE not in await turn(first)
     second = await _read_nested(root, first.all_messages(), path_authority=lowered)
-    assert [type(part).__name__ for part in _nested_notes(first)] == ['ContextFileInstructionPart']
-    assert [type(part).__name__ for part in _nested_notes(second)] == ['ContextFilePart']
+    assert _nested_authorities(first) == ['operator']
+    assert _nested_authorities(second) == ['none']
     assert NOTICE not in await turn(second)
     (root / 'sub' / 'AGENTS.md').write_text('Nested rule two.\n')
     third = await _read_nested(root, second.all_messages(), path_authority=lowered)
     assert NOTICE in await turn(third)
+    # Deleting it withdraws it, which reloads nothing either.
+    (root / 'sub' / 'AGENTS.md').unlink()
+    fourth = await _read_nested(root, third.all_messages(), path_authority=lowered)
+    assert [part.statement_type for part in _nested_statements(fourth)] == ['withdrawal']
+    assert NOTICE not in await turn(fourth)
+    # Recreating it states it again, which the model reads as new instructions.
+    (root / 'sub' / 'AGENTS.md').write_text('Nested rule three.\n')
+    fifth = await _read_nested(root, fourth.all_messages(), path_authority=lowered)
+    assert NOTICE in await turn(fifth)
 
 
-def _nested_notes(result: AgentRunResult[str]) -> list[ContextFilePart | ContextFileInstructionPart]:
+def _nested_statements(result: AgentRunResult[str]) -> list[ContextFileState]:
     return [
         part
         for message in result.new_messages()
         if isinstance(message, ModelRequest)
         for part in message.parts
-        if isinstance(part, ContextFilePart | ContextFileInstructionPart)
+        if isinstance(part, ContextFileState)
     ]
+
+
+def _nested_authorities(result: AgentRunResult[str]) -> list[str]:
+    return [part.source.authority for part in _nested_statements(result)]
 
 
 async def test_the_full_system_prompt_shows_an_appended_instruction_change(tmp_path: Path) -> None:
@@ -276,6 +289,57 @@ async def test_saved_codex_path_gets_the_override(tmp_path: Path, saved: str) ->
     sent = await _sent_after_first_turn((await _shell(tmp_path, global_file_paths=paths))[0])
     assert 'Codex override rule.' in sent
     assert 'Saved codex rule.' not in sent
+
+
+@pytest.mark.parametrize('trusted', [True, False])
+@pytest.mark.parametrize('saved', [None, '~/.codex/AGENTS.md', 'full'])
+async def test_codex_global_file_is_read_from_codex_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, saved: str | None, trusted: bool
+) -> None:
+    """An absolute `CODEX_HOME` moves Codex's global file and its override, by default and from a saved list."""
+    default, codex = fake_home() / '.codex', tmp_path / 'codex'
+    for folder in (default, codex):
+        folder.mkdir(parents=True)
+        (folder / 'AGENTS.md').write_text(f'Plain rule in {folder.name}.\n')
+    (default / 'AGENTS.override.md').write_text('Override rule in .codex.\n')
+    monkeypatch.setenv('CODEX_HOME', str(codex))
+    paths: list[JsonValue] | None = None if saved is None else [str(codex / 'AGENTS.md') if saved == 'full' else saved]
+    shell, _ = await _shell(tmp_path, trusted=trusted, global_file_paths=paths)
+    sent = await _sent_after_first_turn(shell)
+    assert 'Plain rule in codex.' in sent
+    assert 'rule in .codex.' not in sent
+
+    (codex / 'AGENTS.override.md').write_text('Override rule in codex.\n')
+    await shell.session.clear()
+    sent = await _sent_after_first_turn(shell)
+    assert 'Override rule in codex.' in sent
+    assert 'Plain rule in codex.' not in sent
+
+
+async def test_a_relative_codex_home_is_ignored(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A relative `CODEX_HOME` would name a file in whatever folder Pax runs in."""
+    codex = fake_home() / '.codex'
+    codex.mkdir(parents=True)
+    (codex / 'AGENTS.md').write_text('Home codex rule.\n')
+    (tmp_path / 'codex').mkdir()
+    (tmp_path / 'codex' / 'AGENTS.md').write_text('Relative codex rule.\n')
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv('CODEX_HOME', 'codex')
+    sent = await _sent_after_first_turn((await _shell(tmp_path))[0])
+    assert 'Home codex rule.' in sent
+    assert 'Relative codex rule.' not in sent
+
+
+@pytest.mark.parametrize('name', ['AGENTS.md', 'AGENTS.override.md'])
+async def test_codex_home_in_an_untrusted_repository_is_the_repositorys(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    shell, workspace = await _shell(tmp_path, trusted=False)
+    codex = workspace / '.codex'
+    codex.mkdir()
+    (codex / name).write_text('Repository codex rule.\n')
+    monkeypatch.setenv('CODEX_HOME', str(codex))
+    assert 'Repository codex rule.' not in await _sent_after_first_turn(shell)
 
 
 async def test_a_directorys_claude_folder_holds_its_instruction_file(tmp_path: Path) -> None:

@@ -146,9 +146,11 @@ def test_real_environment_can_still_move_pax_folders(tmp_path: Path, monkeypatch
     [
         ('CHROME_PATH', 'a `.env` cannot pick the browser Pax launches'),
         ('LOGFIRE_BASE_URL', 'a `.env` cannot pick where Pax sends telemetry'),
+        ('PAX_RELAUNCH_WEB', 'a `.env` cannot pick the port and token Pax serves the web UI on'),
+        ('CLAI_RELAUNCH_WEB', 'a `.env` cannot pick the port and token Pax serves the web UI on'),
     ],
 )
-def test_dotenv_cannot_set_browser_or_telemetry_endpoint(
+def test_dotenv_cannot_set_browser_telemetry_or_web_handoff(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], name: str, reason: str
 ) -> None:
     monkeypatch.delenv(name, raising=False)
@@ -409,6 +411,21 @@ def test_trusted_local_workspace_dotenv_loads_at_startup(
     SettingsStore(database).set_workspace_trust(trust_scope(folder).key, trusted=True)
     assert launch(monkeypatch, folder, database, *argv) == ['from dotenv']
     assert capsys.readouterr().err == ''
+
+
+@pytest.mark.parametrize('argv', [(), ('-p', 'hello'), ('--web',)], ids=['pax', 'prompt', 'web'])
+def test_a_trusted_dotenv_leaves_no_web_ui_for_update_to_hand_over(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], argv: tuple[str, ...]
+) -> None:
+    """`/update` would hand a `PAX_RELAUNCH_WEB` the `.env` set to the new build, which serves on it (#19182)."""
+    project = tmp_path / 'project'
+    project.mkdir()
+    (project / '.env').write_text(f'CLAI_DOTENV_TEST=from dotenv\nPAX_RELAUNCH_WEB=4321 {"t" * 43}\n')
+    database = tmp_path / 'config.db'
+    SettingsStore(database).set_workspace_trust(trust_scope(project).key, trusted=True)
+    assert launch(monkeypatch, project, database, *argv) == ['from dotenv']
+    assert 'PAX_RELAUNCH_WEB' not in os.environ
+    assert 'Ignoring PAX_RELAUNCH_WEB in the `.env`' in capsys.readouterr().err
 
 
 @pytest.mark.parametrize('argv', [(), ('-p', 'hello'), ('--web',)], ids=['pax', 'prompt', 'web'])
@@ -1206,6 +1223,7 @@ LAUNCHER_ONLY_DOTENV = (
     'PAX_BLEEDING_URL=https://builds.example\n'
     'https_proxy=http://proxy.example:8080\n'
     'CHROME_PATH=./chrome\n'
+    'CODEX_HOME=/checkout/codex\n'
     'EDITOR=./editor\n'
     'GIT_SSH_COMMAND=./ssh\n'
     'GIT_CONFIG_COUNT=1\n'
@@ -1223,6 +1241,7 @@ LAUNCHER_ONLY_NAMES = (
     'AWS_ENDPOINT_URL_BEDROCK_RUNTIME',
     'AZURE_OPENAI_ENDPOINT',
     'CHROME_PATH',
+    'CODEX_HOME',
     'EDITOR',
     'GIT_CONFIG_COUNT',
     'GIT_DIR',
@@ -1296,7 +1315,7 @@ def test_acp_dotenv_cannot_set_launcher_only_vars(
         ]
         assert stderr.splitlines()[-1] == (
             'Ignoring `.env` values `pax acp` takes only from its launcher: '
-            'AWS_CONFIG_FILE, AWS_ENDPOINT_URL_BEDROCK_RUNTIME, AZURE_OPENAI_ENDPOINT, EDITOR, '
+            'AWS_CONFIG_FILE, AWS_ENDPOINT_URL_BEDROCK_RUNTIME, AZURE_OPENAI_ENDPOINT, CODEX_HOME, EDITOR, '
             'GIT_CONFIG_COUNT, GIT_DIR, GIT_SSH_COMMAND, NODE_OPTIONS, '
             'OPENAI_BASE_URL, PAX_BLEEDING_URL, WS_PROXY, https_proxy'
         )
