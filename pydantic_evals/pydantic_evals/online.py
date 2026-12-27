@@ -390,7 +390,7 @@ def _default_call_span_name(func: Callable[..., Any]) -> str:
     module_name = getattr(module, '__name__', None)
     if module_name:
         return f'Calling {module_name}.{qualname}'
-    return f'Calling {qualname}'  # pragma: no cover
+    return f'Calling {qualname}'
 
 
 @contextmanager
