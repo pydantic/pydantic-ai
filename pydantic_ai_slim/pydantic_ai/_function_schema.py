@@ -22,6 +22,7 @@ from pydantic.json_schema import GenerateJsonSchema
 from pydantic.plugin._schema_validator import create_schema_validator
 from pydantic_core import SchemaSerializer, SchemaValidator, core_schema, to_json, to_jsonable_python
 from typing_extensions import ParamSpec, TypeIs, TypeVar, get_type_hints
+from typing_inspection.introspection import is_union_origin
 
 from ._griffe import doc_descriptions
 from ._run_context import RunContext
@@ -33,7 +34,6 @@ from ._utils import (
     is_list,
     is_model_like,
     is_str_dict,
-    is_union_origin,
     run_in_executor,
     takes_run_context,
 )
