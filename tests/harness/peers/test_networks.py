@@ -939,6 +939,21 @@ async def test_sqlite_refuses_parent_directory_owned_by_another_user(
     assert not (parent / 'peers.sqlite').exists()
 
 
+async def test_sqlite_accepts_root_owned_parent_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    parent = tmp_path / 'system'
+    parent.mkdir(mode=0o755)
+    real_path_lstat = Path.lstat
+
+    def root_owned_parent(path: Path) -> os.stat_result:
+        result = real_path_lstat(path)
+        owner = 0 if path == parent else result.st_uid
+        return os.stat_result((*result[:4], owner, *result[5:10]))
+
+    monkeypatch.setattr(Path, 'lstat', root_owned_parent)
+    await SqlitePeerNetwork(parent / 'peers.sqlite').register('alice')
+    assert (parent / 'peers.sqlite').is_file()
+
+
 @pytest.mark.parametrize('initialized', [False, True])
 async def test_sqlite_refuses_database_replaced_while_opening(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, initialized: bool
