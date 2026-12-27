@@ -41,7 +41,7 @@ session:
   head, a douwebot review-body finding that step 4 of "After you push — the loop" settled without a
   push, and each maintainer decision that step 5 raises.
 - At the merge bar, or on a hold with no work of yours after it, hand off as
-  "After handback — watch until merge or close" says, and stop.
+  "After handback — watch until merge or close" says.
 
 With no manager, you decide what [decisions.md](decisions.md) lets you decide, and you ask the
 maintainer in the PR comment that step 5 of "After you push — the loop" describes.
