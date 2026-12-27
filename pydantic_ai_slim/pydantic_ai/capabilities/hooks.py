@@ -337,9 +337,13 @@ async def _call_entry(
         if error is deadline.handler_timeout:
             raise
     # Reached when the deadline cancelled the function, or the function itself raised `TimeoutError`.
+    try:
+        func_name = func.__name__
+    except AttributeError:
+        func_name = repr(func)
     raise HookTimeoutError(
         hook_name=hook_name,
-        func_name=getattr(func, '__name__', repr(func)),
+        func_name=func_name,
         timeout=entry.timeout,
     )
 

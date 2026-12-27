@@ -1412,6 +1412,52 @@ class TestHooksCapability:
         assert exc_info.value.hook_name == 'before_model_request'
         assert exc_info.value.func_name == 'slow_sync_hook'
 
+    async def test_timeout_named_hook_skips_repr(self):
+        """A timed-out hook with a `__name__` is reported by it, without calling `repr` on it.
+
+        Not a VCR test: the hook times out before any model request.
+        """
+
+        class SlowHook:
+            __name__ = 'slow_callable'
+
+            async def __call__(self, ctx: RunContext[Any], request_context: ModelRequestContext) -> ModelRequestContext:
+                await anyio.sleep_forever()
+                return request_context  # pragma: no cover
+
+            def __repr__(self) -> str:
+                raise RuntimeError('repr must not be called')  # pragma: no cover
+
+        hooks = Hooks()
+        hooks.on.before_model_request(timeout=0.01)(SlowHook())
+
+        agent = Agent(TestModel(), capabilities=[hooks])
+        with pytest.raises(HookTimeoutError) as exc_info:
+            await agent.run('hello')
+        assert exc_info.value.func_name == 'slow_callable'
+
+    async def test_timeout_hook_without_name(self):
+        """A timed-out hook without a `__name__` is reported by its `repr`.
+
+        Not a VCR test: the hook times out before any model request.
+        """
+
+        class SlowHook:
+            async def __call__(self, ctx: RunContext[Any], request_context: ModelRequestContext) -> ModelRequestContext:
+                await anyio.sleep_forever()
+                return request_context  # pragma: no cover
+
+            def __repr__(self) -> str:
+                return 'SlowHook()'
+
+        hooks = Hooks()
+        hooks.on.before_model_request(timeout=0.01)(SlowHook())
+
+        agent = Agent(TestModel(), capabilities=[hooks])
+        with pytest.raises(HookTimeoutError) as exc_info:
+            await agent.run('hello')
+        assert exc_info.value.func_name == 'SlowHook()'
+
     async def test_wrap_hook_timeout_excludes_handler(self, monkeypatch: pytest.MonkeyPatch):
         """A wrap hook's timeout bounds only its own work, not the model request its handler runs.
 
