@@ -50,7 +50,10 @@ def test_get_callable_name():
 
 
 def test_get_callable_name_does_not_stringify_named_callable():
-    """The `str()` fallback is not evaluated when `__name__` is present."""
+    """The `str()` fallback is not evaluated when `__name__` is present.
+
+    A unit test because this is a local name lookup, which no recorded provider exchange exercises.
+    """
 
     class NamedCallable:
         __name__ = 'named_callable'
@@ -64,6 +67,11 @@ def test_get_callable_name_does_not_stringify_named_callable():
 
 
 def test_get_callable_name_falls_back_to_str():
+    """Without `__name__`, the name is `str()` of the object.
+
+    A unit test because this is a local name lookup, which no recorded provider exchange exercises.
+    """
+
     class Unnamed:
         def __str__(self) -> str:
             return 'unnamed callable'
