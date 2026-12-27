@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import timedelta
 from typing import Literal
 from uuid import uuid4
@@ -147,6 +148,10 @@ async def test_wraps_up_in_workflow_code_and_survives_replay(case: Case, limit: 
     assert replay.replay_failure is None
 
 
+# The id `workflow.patched` records for the change, which a recorded history holds and so must never change.
+_LARGEST_STEP_PATCH = 'pydantic_ai_harness.wrap_up_at_limits.largest_step'
+
+
 # `WorkflowHistory.from_json` parses the payloads' standard Base64 with `protobuf`'s URL-safe decoder, which Python 3.15
 # warns about; it decodes them the same.
 @pytest.mark.filterwarnings('ignore:invalid character .* in URL-safe Base64 data:FutureWarning')
@@ -166,6 +171,20 @@ async def test_histories_recorded_before_the_largest_step_reserve_replay(
     in the other the one the workflow runs itself when `wrapped_up_by` returns a limit.
     """
     history = WorkflowHistory.from_json(workflow_id, (HISTORIES / f'{workflow_id}.json').read_text())
+    # A history regenerated on the current code would wrap up after its first step and record the patch marker, so
+    # this replay would no longer exercise the gate.
+    assert _LARGEST_STEP_PATCH not in [
+        json.loads(event.marker_recorded_event_attributes.details['patch-data'].payloads[0].data)['id']
+        for event in history.events
+        if event.HasField('marker_recorded_event_attributes')
+    ]
+    model_requests = [
+        event.activity_task_scheduled_event_attributes.activity_type.name
+        for event in history.events
+        if event.HasField('activity_task_scheduled_event_attributes')
+        and '__model_request' in event.activity_task_scheduled_event_attributes.activity_type.name
+    ]
+    assert len(model_requests) == 3
     replayer = Replayer(
         workflows=[workflow_cls], plugins=[PydanticAIPlugin()], workflow_runner=UnsandboxedWorkflowRunner()
     )
