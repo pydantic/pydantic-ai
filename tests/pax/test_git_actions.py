@@ -515,7 +515,7 @@ async def test_bare_git_and_gh_reads_never_see_api_keys(
     assert await anyio.to_thread.run_sync(gh_cli.gh_user, 'github.com') == 'sensor-user'
     login = await anyio.to_thread.run_sync(partial(gh_cli.start_login, 'github.com', stopping=lambda: False))
     assert login is not None and not isinstance(login, str)
-    login.cancel()
+    await anyio.to_thread.run_sync(login.cancel)
     lines = _sensor_lines(log)
     assert any(line.startswith('git') for line in lines), lines
     assert any(line.startswith('gh') for line in lines), lines

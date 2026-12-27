@@ -5,7 +5,7 @@ import os
 import stat
 import subprocess
 import threading
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field, replace
 from io import StringIO
@@ -450,7 +450,7 @@ def test_git_helpers_report_failures(repository: Path, tmp_path: Path, monkeypat
         commit_of(repo=repository, ref='', remote=True)
     assert repository_root(repository / '.git' / '..') == repository.resolve()
 
-    def broken(*args: str) -> str:
+    def broken(*args: str, env: Mapping[str, str] | None = None) -> str:
         raise OSError('no git')
 
     monkeypatch.setattr(worktrees, '_git', broken)
