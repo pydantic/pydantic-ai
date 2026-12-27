@@ -329,7 +329,7 @@ def test_a_from_spec_with_an_unreadable_signature_is_refused() -> None:
     class _BadSignature(AbstractCapability[Any]):
         @classmethod
         def from_spec(cls, flag: bool) -> AbstractCapability[Any]:
-            return cls()
+            raise NotImplementedError
 
     _BadSignature.from_spec.__func__.__signature__ = 42
 
