@@ -14,7 +14,8 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Annotated, Any, Literal, TypeAlias, assert_never
 
-from pydantic import Field, GetCoreSchemaHandler, TypeAdapter
+from pydantic import ConfigDict, Field, GetCoreSchemaHandler, TypeAdapter
+from pydantic.dataclasses import dataclass as pydantic_dataclass
 from pydantic_core import core_schema, to_json
 from typing_extensions import TypeIs
 
@@ -366,12 +367,16 @@ class RaisedGuardError:
         return _CARRIED_ERRORS[self.kind](*self.args)
 
 
-@dataclass
+@pydantic_dataclass(config=ConfigDict(ser_json_inf_nan='constants'))
 class RecordedVerdict:
     """What a guard chain's durable operation records: its verdict, or the exception it raised.
 
     `replacement_type` names a replacement's type when it is not plain JSON data, so a replacement
     a JSON transport flattened is rebuilt as the value it replaces, and only then.
+
+    A Pydantic dataclass, so that an engine encoding it without its type, as Temporal's payload
+    converter does with `pydantic_core.to_json`, still leaves out the unset `replacement` and `live`.
+    `inf` and `nan` are written as `to_json` writes them by default.
     """
 
     verdict: GuardrailResult | None = None
