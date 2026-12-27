@@ -1,6 +1,6 @@
 """Choose a point in the conversation to fork into a new independent session."""
 
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from functools import partial
 from typing import TypeVar
 
@@ -96,8 +96,16 @@ def _preview(item: MenuItem, *, total_messages: int) -> str:
     return '\n\n'.join(lines)
 
 
-async def fork_conversation(session: Session[DepsT, OutputT], *, runners: Runners = TERMINAL) -> str:
-    """Pick a fork point, save an independent session up to it, and switch to the new session."""
+async def fork_conversation(
+    session: Session[DepsT, OutputT],
+    *,
+    runners: Runners = TERMINAL,
+    before_fork: Callable[[], Awaitable[None]] | None = None,
+) -> str:
+    """Pick a fork point, save an independent session up to it, and switch to the new session.
+
+    `before_fork` is awaited once a point is picked. Messages it saves are in the original, and in a full fork.
+    """
     if session.conversations is None:
         raise ValueError('Session persistence is not configured')
     messages = session.messages
@@ -107,10 +115,14 @@ async def fork_conversation(session: Session[DepsT, OutputT], *, runners: Runner
     if result.cancelled or result.item is None or not isinstance(result.item.value, ForkPoint):
         return 'No changes.'
     point = result.item.value
+    if before_fork is not None:
+        await before_fork()
+        messages = session.messages
     original = session.summary
-    forked = await session.fork(message_count=point.message_count, title_suffix=' (fork)')
+    count = len(messages) if point.current else point.message_count
+    forked = await session.fork(message_count=count, title_suffix=' (fork)')
     if point.current:
-        detail = f'({_count_label(point.message_count)})'
+        detail = f'({_count_label(count)})'
     elif point.turn > 0:
         detail = f'after turn {point.turn} ({point.message_count} of {len(messages)} messages)'
     else:

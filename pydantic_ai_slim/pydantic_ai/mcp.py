@@ -1784,14 +1784,19 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         `__aexit__`.
         """
         if self.cache_tools and self._cached_tools is not None:
-            return self._cached_tools
+            return list(self._cached_tools)
         async with self._connected():
             generation = self._tools_cache_generation
             tools = await self.client.list_tools()
             # A `list_changed` notification that arrived while the request was in flight makes this list stale.
             if self.cache_tools and generation == self._tools_cache_generation:
                 self._cached_tools = tools
-            return tools
+            return list(tools)
+
+    def _lists_without_user_functions(self) -> bool:
+        # A subclass may override `get_tools`, or a method it calls. Client callbacks, such as `log_handler`,
+        # can run during a listing and are deliberately not counted.
+        return type(self) is MCPToolset
 
     async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
         # A kept tool list is built from as it is, without connecting.
@@ -2133,7 +2138,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
             MCPError: If the server returns an error.
         """
         if self.cache_prompts and self._cached_prompts is not None:
-            return self._cached_prompts
+            return list(self._cached_prompts)
         async with self._connected():
             if not self.capabilities.prompts:
                 return []
@@ -2146,7 +2151,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
             # A `list_changed` notification that arrived while the request was in flight makes this list stale.
             if self.cache_prompts and generation == self._prompts_cache_generation:
                 self._cached_prompts = prompts
-            return prompts
+            return list(prompts)
 
     async def get_prompt(self, name: str, arguments: dict[str, str] | None = None) -> PromptResult:
         """Retrieve a specific prompt from the server, optionally parameterized.
@@ -2190,7 +2195,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
             MCPError: If the server returns an error.
         """
         if self.cache_resources and self._cached_resources is not None:
-            return self._cached_resources
+            return list(self._cached_resources)
         async with self._connected():
             if not self.capabilities.resources:
                 return []
@@ -2203,7 +2208,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
             # A `list_changed` notification that arrived while the request was in flight makes this list stale.
             if self.cache_resources and generation == self._resources_cache_generation:
                 self._cached_resources = resources
-            return resources
+            return list(resources)
 
     async def list_resource_templates(self) -> list[ResourceTemplate]:
         """Retrieve the resource templates currently exposed by the server.

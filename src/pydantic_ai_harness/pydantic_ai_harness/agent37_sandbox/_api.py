@@ -1,7 +1,7 @@
-"""Agent37's control and exec API contracts, checked against the public docs on 2026-12-17.
+"""Agent37's control and exec API contracts, checked against the public docs on 2026-12-26.
 
 Recheck create idempotency and lifecycle at https://www.agent37.com/docs/agents-api/instances/create
-and the exec host, authentication, output cap and timeout at https://www.agent37.com/docs/agents-api/exec.
+and the exec host, authentication, output cap, timeout and the 409 and 503 refusals at https://www.agent37.com/docs/agents-api/exec.
 """
 
 from __future__ import annotations
@@ -31,6 +31,10 @@ _CONTROL_TIMEOUT = 180.0
 _EXEC_TIMEOUT = 915.0  # Agent37 waits up to 900 seconds before returning a 504.
 _OUTPUT_LIMIT = 512 * 1024
 _RESPONSE_LIMIT = 12 * _OUTPUT_LIMIT + 4096  # Two output streams, each with up to 6 JSON bytes per byte of output.
+
+
+class CommandNotStartedError(WorkspaceError):
+    """Agent37 refused to start a command for now, so sending it again is safe."""
 
 
 class Instance(TypedDict):
@@ -121,6 +125,8 @@ class Agent37API:
                     raise WorkspaceUnavailableError('Agent37 requires a funded workspace.')
                 if exec_api and status == 504:
                     raise WorkspaceTimeoutError('Agent37 timed out waiting for the command. It may still be running.')
+                if exec_api and status in (409, 503):
+                    raise CommandNotStartedError('Agent37 did not start the command. Try again in a moment.')
                 response.raise_for_status()
                 return await self._read_body(response)
         finally:
