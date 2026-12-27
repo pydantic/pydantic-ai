@@ -57,7 +57,7 @@ async def run_locally(command: str, directory: Path) -> httpx2.Response:
     """
     script = anyio.Path(directory) / f'{uuid4().hex}.sh'
     await script.write_text(command)
-    result = await Workspace(LocalWorkspaceBackend(directory)).run(['/bin/sh', str(script)])
+    result = await Workspace(LocalWorkspaceBackend(directory)).run(['/bin/sh', str(script)], timeout=LONG_TIMEOUT)
     return exec_result(result.stdout, result.stderr, result.exit_code)
 
 

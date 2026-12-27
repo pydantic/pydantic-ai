@@ -35,6 +35,7 @@ class Instance:
         self.scripts.mkdir()
         self.wire = Agent37Wire()
         self.pieces: list[str] = []
+        self.gone = False
         self.on_piece: Callable[[str], Awaitable[httpx2.Response]] = self.run
 
     async def run(self, command: str) -> httpx2.Response:
@@ -44,6 +45,8 @@ class Instance:
         response = await self.wire.handle(request)
         if request.url.host != 'sandbox.agent37.app':
             return response
+        if self.gone:
+            return httpx2.Response(404)
         command = self.wire.commands()[-1]
         if command.startswith('staging='):
             self.pieces.append(command)
@@ -145,7 +148,7 @@ async def test_undecodable_directory_name(instance: Instance, workspace: Workspa
     ('response', 'error'),
     [
         (exec_result(stderr='No space left on device', exit_code=1), WorkspaceError),
-        (httpx2.Response(503, json={'error': 'try_again'}), WorkspaceError),
+        (httpx2.Response(500, json={'error': 'internal'}), WorkspaceError),
         (httpx2.Response(404, json={'error': 'not_found'}), WorkspaceUnavailableError),
     ],
 )
@@ -172,6 +175,48 @@ async def test_failed_pieces_leave_the_target_alone(
     assert len(instance.pieces) == 8
     assert target.read_text() == 'old'
     assert instance.files() == ['large.bin']
+
+
+@pytest.mark.usefixtures('small_pieces')
+@pytest.mark.parametrize('status', [409, 503])
+@pytest.mark.parametrize('refusals', [5, 6])
+async def test_refused_piece_is_sent_again(
+    monkeypatch: pytest.MonkeyPatch, instance: Instance, workspace: Workspace, status: int, refusals: int
+) -> None:
+    delays: list[float] = []
+    refused = 0
+
+    async def sleep(seconds: float) -> None:
+        delays.append(seconds)
+
+    async def refuse_first_piece(command: str) -> httpx2.Response:
+        nonlocal refused
+        if command == instance.pieces[0] and refused < refusals:
+            refused += 1
+            return httpx2.Response(status, json={'error': 'try_again'})
+        return await instance.run(command)
+
+    monkeypatch.setattr('pydantic_ai_harness.agent37_sandbox._files.anyio.sleep', sleep)
+    instance.on_piece = refuse_first_piece
+    if refusals == 5:
+        await workspace.write_bytes('large.bin', DATA)
+        assert (instance.root / 'large.bin').read_bytes() == DATA
+    else:
+        with pytest.raises(WorkspaceError, match='did not start the command'):
+            await workspace.write_bytes('large.bin', DATA)
+        assert instance.files() == []
+    assert delays == [0.5, 1, 2, 4, 8]
+
+
+@pytest.mark.usefixtures('small_pieces')
+async def test_failed_cleanup_keeps_the_original_error(instance: Instance, workspace: Workspace) -> None:
+    async def lose_instance(command: str) -> httpx2.Response:
+        instance.gone = True
+        return httpx2.Response(500)
+
+    instance.on_piece = lose_instance
+    with pytest.raises(WorkspaceError, match='exec request failed'):
+        await workspace.write_bytes('large.bin', DATA)
 
 
 @pytest.mark.usefixtures('small_pieces')

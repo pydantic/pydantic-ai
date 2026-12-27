@@ -21,13 +21,18 @@ from pydantic_ai.workspaces.workspace import (
     _ShellFilesystem,  # pyright: ignore[reportPrivateUsage]
 )
 
+from ._api import InstanceBusyError
+
 # The shell fallback sends up to this much in two commands, so staging pieces would not be faster.
 _SMALL_WRITE = 96 * 1024
 # Agent37 caps an exec request body at 1 MB (https://www.agent37.com/docs/agents-api/exec). A piece is 917,504
-# characters of base64. Default (gVisor) and VM instances both ran a 900,000-byte command live on 2026-12-27.
+# characters of base64. Pieces of this size ran live on a default (gVisor) instance on 2026-12-26, and a
+# 900,000-byte command on a VM instance.
 _PIECE_SIZE = 672 * 1024
 # An instance runs up to 48 commands at a time and refuses more with a 503: leave most of them to the caller.
 _PARALLEL_PIECES = 8
+# Seconds to wait before sending a refused piece again: other commands may hold the instance's slots for a while.
+_BUSY_DELAYS = (0.5, 1, 2, 4, 8)
 
 
 class Agent37Files(_ShellFilesystem):
@@ -83,14 +88,14 @@ class Agent37Files(_ShellFilesystem):
     async def _send_pieces(self, staging_path: str, path: str, data: bytes) -> None:
         pieces = iter(range(0, len(data), _PIECE_SIZE))
         view = memoryview(data)
-        # A path's undecodable bytes can't go into a JSON request as they are.
+        # Pieces skip the backend's `run`, which would escape a path's undecodable bytes for the JSON request.
         encoded_staging = base64.b64encode(os.fsencode(staging_path)).decode()
 
         async def send() -> None:
             # The senders share one iterator, so only the pieces in flight are held encoded.
             for start in pieces:
                 encoded = base64.b64encode(view[start : start + _PIECE_SIZE]).decode()
-                result = await self._execute(
+                result = await self._send(
                     f'staging=$(printf %s {encoded_staging} | base64 -d); '
                     f'base64 -d > "$staging"/{start // _PIECE_SIZE:08} <<\'EOF\'\n{encoded}\nEOF\n'
                 )
@@ -101,5 +106,14 @@ class Agent37Files(_ShellFilesystem):
                 for _ in range(_PARALLEL_PIECES):
                     senders.start_soon(send)
         except ExceptionGroup as group:
-            # Callers handle the workspace errors themselves, and a dead instance can fail several pieces at once.
+            # A dead instance can fail several pieces at once, and a backend must raise `WorkspaceUnavailableError`
+            # itself for one, not a group. The group stays attached as the cause.
             raise group.exceptions[0] from group
+
+    async def _send(self, command: str) -> CommandResult:
+        for delay in _BUSY_DELAYS:
+            try:
+                return await self._execute(command)
+            except InstanceBusyError:
+                await anyio.sleep(delay)
+        return await self._execute(command)
