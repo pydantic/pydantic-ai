@@ -30,9 +30,14 @@ from ._inline_snapshot import snapshot
 from .conftest import try_import
 
 with try_import() as provider_imports_successful:
+    import httpx2
+    from openai import AsyncOpenAI
+
+    from pydantic_ai.models.openrouter import OpenRouterModel
     from pydantic_ai.providers.anthropic import AnthropicJsonSchemaTransformer
     from pydantic_ai.providers.bedrock import BedrockJsonSchemaTransformer, BedrockProvider
     from pydantic_ai.providers.openrouter import (
+        OpenRouterProvider,
         _OpenRouterGoogleJsonSchemaTransformer,  # pyright: ignore[reportPrivateUsage]
     )
 
@@ -2108,7 +2113,10 @@ _PLAIN_NODE = _recursive_node(_PLAIN_REF)
     ],
 )
 def test_inline_defs_percent_spelled_recursive_ref(schema: JsonSchema, expected: JsonSchema):
-    """A `$ref` that stays is matched by providers as written, so its spelling has to name a definition."""
+    """A `$ref` that stays is matched by providers as written, so its spelling has to name a definition.
+
+    Not a VCR test: a cassette matches on method and URI, so only a direct walk pins the schema.
+    """
     original = deepcopy(schema)
     transformer = InlineDefsJsonSchemaTransformer(schema)
     assert transformer.walk() == expected
@@ -2117,7 +2125,10 @@ def test_inline_defs_percent_spelled_recursive_ref(schema: JsonSchema, expected:
 
 
 def test_inline_defs_percent_spelling_copy_past_the_size_limit(monkeypatch: pytest.MonkeyPatch):
-    """A copy that would pass `MAX_INLINED_SCHEMA_VALUES` is left out rather than raising."""
+    """A copy that would pass `MAX_INLINED_SCHEMA_VALUES` is left out rather than raising.
+
+    Not a VCR test: a cassette matches on method and URI, so only a direct walk pins the schema.
+    """
     schema: JsonSchema = {'$ref': _PERCENT_REF, '$defs': {'X Y': _PERCENT_NODE}}
     # One inlining of the definition counts 6 values, and its copy another 6.
     monkeypatch.setattr('pydantic_ai._json_schema.MAX_INLINED_SCHEMA_VALUES', 11)
@@ -2125,7 +2136,10 @@ def test_inline_defs_percent_spelling_copy_past_the_size_limit(monkeypatch: pyte
 
 
 def test_inline_defs_percent_ref_left_in_place_never_binds_to_the_root(monkeypatch: pytest.MonkeyPatch):
-    """When the definition can't be written out, a root titled with its name moves aside rather than being copied."""
+    """When the definition can't be written out, a root titled with its name moves aside rather than being copied.
+
+    Not a VCR test: a cassette matches on method and URI, so only a direct walk pins the schema.
+    """
     recursive = {'type': 'object', 'properties': {'n': {'$ref': '#/$defs/N'}}}
     schema: JsonSchema = {
         'title': 'X Y',
@@ -2147,3 +2161,51 @@ def test_inline_defs_percent_ref_left_in_place_never_binds_to_the_root(monkeypat
             },
         },
     }
+
+
+@pytest.mark.skipif(not provider_imports_successful(), reason='openai not installed')
+async def test_openrouter_recursive_percent_encoded_ref_names_a_definition(allow_model_requests: None) -> None:
+    """A tool schema's `$ref` that stays is sent as written, beside a definition under that spelling.
+
+    Not a VCR test: the claim is about the outbound body.
+    """
+    request_bodies: list[bytes] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        request_bodies.append(request.content)
+        completion = {
+            'id': 'gen-1',
+            'object': 'chat.completion',
+            'created': 1704067200,
+            'model': 'qwen/qwen3-coder',
+            'provider': 'Qwen',
+            'choices': [{'index': 0, 'finish_reason': 'stop', 'message': {'role': 'assistant', 'content': 'Done.'}}],
+        }
+        return httpx2.Response(200, json=completion)
+
+    def record() -> None:
+        raise NotImplementedError
+
+    node = {'type': 'object', 'properties': {'child': {'$ref': '#/$defs/X%20Y'}}}
+    schema = {'type': 'object', 'properties': {'a': {'$ref': '#/$defs/X%20Y'}}, '$defs': {'X Y': node}}
+
+    async with AsyncOpenAI(
+        api_key='test',
+        base_url='https://openrouter.example/api/v1',
+        max_retries=0,
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
+    ) as client:
+        model = OpenRouterModel('qwen/qwen3-coder', provider=OpenRouterProvider(openai_client=client))
+        tool = Tool.from_schema(record, name='record', description=None, json_schema=schema)
+        await Agent(model, tools=[tool]).run('Record it.')
+
+    assert json.loads(request_bodies[0])['tools'][0]['function']['parameters'] == snapshot(
+        {
+            '$ref': '#/$defs/root',
+            '$defs': {
+                'X Y': node,
+                'X%20Y': node,
+                'root': {'type': 'object', 'properties': {'a': node}},
+            },
+        }
+    )
