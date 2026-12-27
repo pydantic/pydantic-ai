@@ -366,7 +366,10 @@ async def test_evaluate_decorator_async_callable_instance():
 async def test_evaluate_decorator_default_span_name_calls_repr_only_without_name(
     capfire: CaptureLogfire, name_attributes: dict[str, str], expected_name: str, expected_repr_calls: int
 ):
-    """`__repr__` is the default span name's last resort, so a named callable is never asked for it."""
+    """`__repr__` is the default span name's last resort, so a named callable is never asked for it.
+
+    Not a VCR test: it checks the telemetry this process emits, and no provider request is made for a cassette to record.
+    """
     config = OnlineEvalConfig(emit_otel_events=False)
     repr_calls = 0
 
