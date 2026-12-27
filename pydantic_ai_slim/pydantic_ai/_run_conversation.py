@@ -301,17 +301,14 @@ class _HistoryMerge:
                 and original.run_id in (None, message.run_id)
                 and (
                     original.timestamp is not None
-                    or not self._answered_calls(message).isdisjoint(self._answered_calls(original))
+                    or any(
+                        _messages._is_tool_result_part(part)  # pyright: ignore[reportPrivateUsage]
+                        and _messages._is_tool_result_part(other)  # pyright: ignore[reportPrivateUsage]
+                        and (part.tool_call_id, part.tool_name) == (other.tool_call_id, other.tool_name)
+                        for part in message.parts
+                        for other in original.parts
+                    )
                 )
             ):
                 return index, True
         return None, False
-
-    @staticmethod
-    def _answered_calls(message: _messages.ModelMessage) -> set[tuple[str, str | None]]:
-        """The tool calls `message` answers, with a result or a retry."""
-        return {
-            (part.tool_call_id, part.tool_name)
-            for part in message.parts
-            if isinstance(part, _messages.ToolReturnPart | _messages.RetryPromptPart)  # pyright: ignore[reportDeprecated]
-        }
