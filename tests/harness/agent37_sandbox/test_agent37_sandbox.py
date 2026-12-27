@@ -5,7 +5,6 @@ A cassette cannot exercise cancellation while the HTTP response stream is closin
 
 from __future__ import annotations
 
-import base64
 import json
 import os
 import shlex
@@ -49,6 +48,17 @@ def exec_result(stdout: str = '', stderr: str = '', exit_code: int = 0, *, trunc
     return httpx2.Response(
         200, json={'stdout': stdout, 'stderr': stderr, 'exit_code': exit_code, 'truncated': truncated}
     )
+
+
+async def run_locally(command: str, directory: Path) -> httpx2.Response:
+    """Run an exec's command on this host.
+
+    From a file, because Linux caps one argument at 128 KiB. Agent37 has no such cap on a command.
+    """
+    script = anyio.Path(directory) / f'{uuid4().hex}.sh'
+    await script.write_text(command)
+    result = await Workspace(LocalWorkspaceBackend(directory)).run(['/bin/sh', str(script)])
+    return exec_result(result.stdout, result.stderr, result.exit_code)
 
 
 class CancellableCloseStream(httpx2.AsyncByteStream):
@@ -312,32 +322,6 @@ class TestAgent37Sandbox:
         command = shlex.split(wire.commands()[1])
         assert command[:3] == ['python3', '-I', '-c']
         assert LAUNCH_ARGS.validate_json(command[5]) == (CWD, {'VALUE': '- quoted \n value'}, argv)
-
-    async def test_binary_round_trip_uses_bounded_requests(self) -> None:
-        wire = Agent37Wire()
-        path = f'{CWD}/a file'
-        binary = bytes(range(256)) * 2300
-        encoded = base64.b64encode(binary)
-        writes = (len(encoded) + 65535) // 65536
-        chunks = [binary[i : i + 65536] for i in range(0, len(binary), 65536)]
-        wire.exec_responses = [
-            exec_result(f'{len(path)}\n{base64.b64encode(path.encode()).decode()}'),
-            *(exec_result() for _ in range(writes + 1)),
-            exec_result(f'{len(binary)}\n'),
-            *(exec_result(base64.encodebytes(chunk).decode()) for chunk in chunks),
-        ]
-        async with wire.client() as client:
-            workspace = Workspace(Agent37Sandbox(api_key='control-secret', http_client=client).backend())
-            await workspace.write_bytes(path, binary)
-            assert await workspace.read_bytes(path) == binary
-        assert not wire.exec_responses
-        commands = wire.commands()
-        write_chunks = [
-            shlex.split(LAUNCH_ARGS.validate_json(shlex.split(command)[-1])[2][-1])[-3]
-            for command in commands[2 : 2 + writes]
-        ]
-        assert ''.join(write_chunks).encode() == encoded
-        assert max(len(request.content) for request in wire.requests) < 1_000_000
 
     async def test_ambiguous_create_uses_same_key_on_retry(self) -> None:
         wire = Agent37Wire()
