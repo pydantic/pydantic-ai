@@ -1144,7 +1144,8 @@ class SealedB(TypedDict):
 
 @pytest.mark.parametrize('round_trip', [False, True])
 async def test_dump_json_function_args_sends_a_labelled_union_secret_masked(round_trip: bool):
-    """A secret in a `Tag`-labelled union choice is sent masked, with no warning.
+    """A secret in a `Tag`-labelled union choice is sent masked, with no warning, when every choice is labelled and the
+    argument has no other secret.
 
     The choices of such a union aren't searched for secrets, so no serializer is built for the parameter, and the
     JSON form of the dump holds `'**********'`, which is the secret the tool gets. Not a VCR test: no model request
