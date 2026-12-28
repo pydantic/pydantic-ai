@@ -503,6 +503,7 @@ def _seed_date(seed: int) -> str:
 _BoundT = TypeVar('_BoundT', int, float)
 _RECURSIVE_REF = object()
 _MAX_GENERATION_STEPS = 10_000
+_KeyAlternatives = list[list[dict[str, Any]]]
 """Cap on `anyOf`/`oneOf` retry attempts per generation attempt, so a pathological recursive schema fails promptly instead of searching exponentially. First-choice evaluations and linear generation are not counted, so finite schemas with many unions are not capped."""
 
 
@@ -860,9 +861,9 @@ class _JsonSchemaTestData:
     def _rename_keys(self, data: dict[str, Any], properties: dict[str, Any], property_names: object) -> dict[str, Any]:
         """`data` with each rejected additional key renamed if it can be, or dropped if no key is allowed."""
         try:
-            alternatives = self._key_alternatives(property_names)
-        except (KeyError, TypeError, RecursionError):
-            # An unresolvable or cyclic `$ref`.
+            alternatives = self._key_alternatives(property_names, itertools.count(1))
+        except (KeyError, TypeError, RecursionError, _StepBudgetExceeded):
+            # An unresolvable or cyclic `$ref`, or too large to expand: a partial expansion could reject a valid key.
             return data
         keys = self._alternative_keys(alternatives)
         renamed: dict[str, Any] = {}
@@ -872,23 +873,27 @@ class _JsonSchemaTestData:
             ):
                 if not alternatives:
                     continue
+                # With no allowed key left, the rejected one stays, so the object keeps its size.
                 unused = (key for key in keys if key not in data and key not in properties and key not in renamed)
                 name = next(unused, name)
             renamed[name] = value
         return renamed
 
-    def _key_alternatives(self, schema: object) -> list[list[dict[str, Any]]]:
+    def _key_alternatives(self, schema: object, visits: Iterator[int]) -> _KeyAlternatives:
         """`schema` as alternative lists of schemas, where a key has to satisfy every schema of one list.
 
         `oneOf` is read as `anyOf`, so a key is never rejected for satisfying several members.
         """
+        if next(visits) > _MAX_GENERATION_STEPS:
+            raise _StepBudgetExceeded
         if not _utils.is_str_dict(schema):
             return [] if schema is False else [[]]
         alternatives = [[schema]]
         for group in self._key_groups(schema):
-            branches = [branch for member in group for branch in self._key_alternatives(member)]
-            combined = (schemas + branch for schemas in alternatives for branch in branches)
-            alternatives = list(itertools.islice(combined, _MAX_GENERATION_STEPS))
+            branches = [branch for member in group for branch in self._key_alternatives(member, visits)]
+            if len(alternatives) * len(branches) > _MAX_GENERATION_STEPS:
+                raise _StepBudgetExceeded
+            alternatives = [schemas + branch for schemas in alternatives for branch in branches]
         return alternatives
 
     def _key_groups(self, schema: dict[str, Any]) -> list[list[object]]:
@@ -910,7 +915,7 @@ class _JsonSchemaTestData:
             and (max_length is None or len(key) <= max_length)
         )
 
-    def _alternative_keys(self, alternatives: list[list[dict[str, Any]]]) -> Iterator[str]:
+    def _alternative_keys(self, alternatives: _KeyAlternatives) -> Iterator[str]:
         """Keys satisfying one of the `alternatives`, generated as they are asked for."""
         for schemas in alternatives:
             # A generated string can't be made to match a `pattern`.

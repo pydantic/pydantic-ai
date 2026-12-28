@@ -785,7 +785,6 @@ def _mapping_schema(property_names: object, min_properties: int = 0, **defs: obj
         ),
         pytest.param(_mapping_schema({'anyOf': [False, {'maxLength': 5}]}), ['a'], id='anyOf-false-member'),
         pytest.param(_mapping_schema(False), [], id='false'),
-        pytest.param(_mapping_schema(False, 1), [], id='false-minProperties'),
     ],
 )
 def test_json_schema_test_data_property_names_keys_are_valid(schema: dict[str, Any], expected: list[str]):
@@ -793,8 +792,7 @@ def test_json_schema_test_data_property_names_keys_are_valid(schema: dict[str, A
     args = _JsonSchemaTestData(schema).generate()
 
     assert list(args['v']) == expected
-    if 'minProperties' not in schema['properties']['v'] or expected:
-        validator_for(schema)(schema).validate(args)
+    validator_for(schema)(schema).validate(args)
 
 
 @pytest.mark.parametrize(
@@ -833,6 +831,8 @@ def test_json_schema_test_data_property_names_keys_are_valid(schema: dict[str, A
             ['a', 'additionalProperty_1', 'additionalProperty_2'],
             id='keys-exhausted',
         ),
+        # No object satisfies this one; no key is generated.
+        pytest.param(_mapping_schema(False, 1), [], id='false-minProperties'),
         pytest.param(_mapping_schema({'allOf': [{'enum': [1, 'b']}]}), ['b'], id='non-str-enum-value'),
         pytest.param(_mapping_schema({'maxLength': 0}, 2), ['', 'additionalProperty_1'], id='strings-exhausted'),
         pytest.param(
@@ -857,6 +857,31 @@ def test_json_schema_test_data_property_names_keys_are_valid(schema: dict[str, A
 def test_json_schema_test_data_property_names_keeps_key(schema: dict[str, Any], expected: list[str]):
     """Generator-level: pins the key kept when it is allowed, or when no allowed key can be generated."""
     assert list(_JsonSchemaTestData(schema).generate()['v']) == expected
+
+
+@pytest.mark.parametrize(
+    'schema',
+    [
+        pytest.param(
+            _mapping_schema({'allOf': [{'anyOf': [{'const': 'zz'}, {'maxLength': 50}]}] * 3}),
+            id='too-many-combinations',
+        ),
+        pytest.param(
+            _mapping_schema(
+                {'$ref': '#/$defs/A0'},
+                min_properties=0,
+                **{f'A{i}': {'allOf': [{'$ref': f'#/$defs/A{i + 1}'}] * 2} for i in range(8)},
+                A8={'maxLength': 5},
+            ),
+            id='too-many-subschemas',
+        ),
+    ],
+)
+def test_json_schema_test_data_property_names_over_budget(schema: dict[str, Any], monkeypatch: pytest.MonkeyPatch):
+    """Generator-level: a `propertyNames` too large to expand in full keeps the key, which only the limit shows."""
+    monkeypatch.setattr('pydantic_ai.models.test._MAX_GENERATION_STEPS', 5)
+
+    assert list(_JsonSchemaTestData(schema).generate()['v']) == ['additionalProperty']
 
 
 @pytest.mark.parametrize(
