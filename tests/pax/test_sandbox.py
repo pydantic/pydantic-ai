@@ -2850,6 +2850,47 @@ class TestAgent37:
         await provider.delete(ref)
         assert all(client.is_closed for client in wire.clients)
 
+    async def test_key_header_is_scrubbed_from_telemetry(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+        """With HTTP requests traced and content included, the exported key header is redacted."""
+        from pydantic_ai_pax.ui import telemetry
+        from tests.pax.test_logfire import Recorder, close as close_plugin, load_logfire, make_host
+
+        save_key(name='AGENT37_API_KEY', value=AGENT37_KEY)
+        recorder = Recorder()
+        monkeypatch.setattr('pydantic_ai_pax.builtin_plugins.logfire.logfire.configure', recorder.configure)
+        wire = FakeAgent37Wire(home=str(tmp_path / 'home'), working_dir=str(tmp_path / 'workspace'))
+
+        async def handle_async_request(
+            transport: httpx2.AsyncHTTPTransport, request: httpx2.Request
+        ) -> httpx2.Response:
+            del transport
+            return await wire.handle(request)
+
+        monkeypatch.setattr(httpx2.AsyncHTTPTransport, 'handle_async_request', handle_async_request)
+
+        plugin = load_logfire(make_host(httpx=True, include_content=True))
+        await plugin.dispatch(SessionStart(agent=Agent(TestModel())))
+        provider = agent37_provider.Agent37Provider(working_dir=wire.working_dir)
+        try:
+            ref, backend = await provider.create(github=None)
+            telemetry.record('setting {setting} changed', setting='sessions.naming')
+            telemetry.record('key saved', key_name='AGENT37_API_KEY')
+        finally:
+            await close_plugin(plugin)
+        await provider.close(backend)
+        await provider.delete(ref)
+
+        attributes = [dict(span.attributes or {}) for span in recorder.spans()]
+        headers = [
+            a['http.request.header.x-agent37-key'] for a in attributes if 'http.request.header.x-agent37-key' in a
+        ]
+        assert headers
+        assert all(header == ("[Scrubbed due to 'http.request.header.x-agent37-key']",) for header in headers)
+        assert AGENT37_KEY not in json.dumps(attributes, default=str)
+        # The names `keep_names` exempts from scrubbing are still exported.
+        assert [a['setting'] for a in attributes if 'setting' in a] == ['sessions.naming']
+        assert [a['key_name'] for a in attributes if 'key_name' in a] == ['AGENT37_API_KEY']
+
     async def test_a_create_that_never_reaches_agent37_leaves_nothing_behind(
         self, fake_agent37: FakeAgent37Wire
     ) -> None:
