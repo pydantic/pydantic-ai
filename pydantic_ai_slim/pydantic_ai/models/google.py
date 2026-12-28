@@ -1897,6 +1897,7 @@ class GoogleModel(Model[Client]):
 @dataclass
 class _GoogleStreamTextRun:
     part_id: UUID
+    content_part_index: int
     content: str = ''
 
 
@@ -1924,6 +1925,8 @@ class GeminiStreamedResponse(StreamedResponse):
     # Each run of text that becomes one `TextPart` is kept so the grounding citations can be placed on it.
     _text_runs: list[_GoogleStreamTextRun] = field(default_factory=list[_GoogleStreamTextRun], init=False)
     _continue_text_run: bool = field(default=False, init=False)
+    # Grounding segment indexes include non-text provider parts.
+    _content_part_index: int = field(default=0, init=False)
     # Returns to fill from the grounding metadata that arrives on the final chunk: empty file_search returns (see
     # `_fill_empty_file_search_return_content`) and the last web_search return so far (see
     # `_fill_web_search_return_sources`). Each is reserved by `_reserve_part`.
@@ -2126,8 +2129,11 @@ class GeminiStreamedResponse(StreamedResponse):
         # A new request's first text starts a new part, like any text after a non-text part.
         is_text = part.text is not None and not part.thought
         if is_text and (not self._continue_text_run or self._new_request_vendor_part_id is not None):
-            self._text_runs.append(_GoogleStreamTextRun(part_id=uuid4()))
-        # Signature-only parts make no part of their own, so they leave the text run going.
+            self._text_runs.append(_GoogleStreamTextRun(part_id=uuid4(), content_part_index=self._content_part_index))
+            self._content_part_index += 1
+        elif not is_text:
+            self._content_part_index += 1
+        # Signature-only parts make no public part of their own, so they leave the text run going.
         if is_text or not _is_signature_only_part(part):
             self._continue_text_run = is_text
 
@@ -2187,12 +2193,18 @@ class GeminiStreamedResponse(StreamedResponse):
 
     def _map_trailing_grounding(self) -> Iterator[ModelResponseStreamEvent]:
         """Gemini sends the grounding metadata once, on the final chunk, after the text it grounds."""
-        grounding_citations = _map_citations(
-            [Part(text=text_run.content) for text_run in self._text_runs], self._grounding_metadata
-        )
+        parts: list[Part] = []
+        text_runs_by_part_index: dict[int, _GoogleStreamTextRun] = {}
+        for text_run in self._text_runs:
+            while len(parts) <= text_run.content_part_index:
+                parts.append(Part())
+            parts[text_run.content_part_index] = Part(text=text_run.content)
+            text_runs_by_part_index[text_run.content_part_index] = text_run
+        grounding_citations = _map_citations(parts, self._grounding_metadata)
         for index, (citations, citations_details) in grounding_citations.items():
+            text_run = text_runs_by_part_index[index]
             yield from self._parts_manager.handle_text_delta(
-                vendor_part_id=self._text_runs[index].part_id,
+                vendor_part_id=text_run.part_id,
                 content='',
                 provider_name=self.provider_name,
                 provider_details=citations_details,

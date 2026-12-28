@@ -5657,6 +5657,100 @@ async def test_google_stream_grounding_cites_text_after_non_text_part():
     ]
 
 
+async def test_google_stream_grounding_agent_preserves_content_part_index():
+    chunks = [
+        GenerateContentResponse(
+            candidates=[Candidate(content=Content(parts=[Part(text='first')], role='model'))],
+            response_id='response-1',
+        ),
+        GenerateContentResponse(
+            candidates=[
+                Candidate(
+                    content=Content(parts=[Part(inline_data=Blob(data=b'image', mime_type='image/png'))], role='model')
+                )
+            ],
+            response_id='response-1',
+        ),
+        GenerateContentResponse(
+            candidates=[Candidate(content=Content(parts=[Part(text='second')], role='model'))],
+            response_id='response-1',
+        ),
+    ]
+    streamed_response = GeminiStreamedResponse(
+        model_request_parameters=ModelRequestParameters(),
+        _model_name='gemini-test',
+        _provider_name='google',
+        _model_id_namespace='google',
+        _provider_url='',
+        _response=cast(Any, PeekableAsyncStream(_aiter_chunks(chunks))),
+    )
+    _ = [event async for event in streamed_response]
+
+    assert [(text_run.content, text_run.content_part_index) for text_run in streamed_response._text_runs] == [  # pyright: ignore[reportPrivateUsage]
+        ('first', 0),
+        ('second', 2),
+    ]
+    text_parts = [part for part in streamed_response.get().parts if isinstance(part, TextPart)]
+    assert [part.content for part in text_parts] == ['first', 'second']
+
+
+async def test_google_stream_grounding_agent_does_not_drop_ambiguous_segment_citation():
+    chunks = [
+        GenerateContentResponse(
+            candidates=[Candidate(content=Content(parts=[Part(text='repeat')], role='model'))],
+            response_id='response-1',
+        ),
+        GenerateContentResponse(
+            candidates=[
+                Candidate(
+                    content=Content(parts=[Part(inline_data=Blob(data=b'image', mime_type='image/png'))], role='model')
+                )
+            ],
+            response_id='response-1',
+        ),
+        GenerateContentResponse(
+            candidates=[Candidate(content=Content(parts=[Part(text='repeat')], role='model'))],
+            response_id='response-1',
+        ),
+        GenerateContentResponse(
+            candidates=[
+                Candidate(
+                    content=Content(parts=[], role='model'),
+                    grounding_metadata=GroundingMetadata(
+                        grounding_chunks=[GroundingChunk(web=GroundingChunkWeb(uri='https://example.com'))],
+                        grounding_supports=[
+                            GroundingSupport(
+                                grounding_chunk_indices=[0],
+                                segment=Segment(part_index=2, start_index=0, end_index=6, text='repeat'),
+                            )
+                        ],
+                    ),
+                )
+            ],
+            response_id='response-1',
+        ),
+    ]
+    streamed_response = GeminiStreamedResponse(
+        model_request_parameters=ModelRequestParameters(),
+        _model_name='gemini-test',
+        _provider_name='google',
+        _model_id_namespace='google',
+        _provider_url='',
+        _response=cast(Any, PeekableAsyncStream(_aiter_chunks(chunks))),
+    )
+    _ = [event async for event in streamed_response]
+
+    text_parts = [part for part in streamed_response.get().parts if isinstance(part, TextPart)]
+    assert [part.content for part in text_parts] == ['repeat', 'repeat']
+    assert text_parts[0].citations is None
+    assert text_parts[1].citations == [
+        Citation(
+            sources=[WebCitationSource(url='https://example.com')],
+            anchor=ContentCitationAnchor(start=0, end=6),
+        )
+    ]
+
+
 @pytest.mark.vcr()
 @pytest.mark.parametrize('stream', [False, True])
 async def test_google_model_file_search_grounding_gemini_3(
