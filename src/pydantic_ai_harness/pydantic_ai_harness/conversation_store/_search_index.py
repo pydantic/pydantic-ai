@@ -28,6 +28,7 @@ class IndexedStateRow:
     withdrawn: bool
     doc_len: int
     tokens: str
+    unique_tokens: list[str]
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -92,6 +93,7 @@ def index_entry(entry: ConversationEntry) -> IndexedEntryRow:
                         withdrawn=record.withdrawn,
                         doc_len=len(stmt_tokens),
                         tokens=' '.join(stmt_tokens),
+                        unique_tokens=list(dict.fromkeys(stmt_tokens)),
                     )
                 )
         base_tokens = rendered_index_tokens(format_message(replace(message, parts=non_state))) if non_state else ()

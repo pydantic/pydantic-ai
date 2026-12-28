@@ -6,8 +6,8 @@ import json
 import logging
 import sqlite3
 import threading
-from collections.abc import Generator, Sequence
-from contextlib import closing, contextmanager
+from collections.abc import Callable, Generator, Sequence
+from contextlib import AbstractContextManager, closing, contextmanager
 from pathlib import Path
 
 import anyio
@@ -25,12 +25,14 @@ from pydantic_ai_harness._conversation_search_index import (
     MAX_INDEX_CANDIDATES,
     SEARCH_INDEX_VERSION,
     IndexedEntryCandidate,
+    IndexedSearchBackend,
     IndexedSearchResult,
-    LiveStateRow,
+    MatchingStateRow,
+    StateMetadataRow,
     fts5_or_query,
     idf_weights,
     merge_state_into_search_result,
-    resolve_live_state_rows,
+    resolve_matching_state_rows,
 )
 from pydantic_ai_harness.conversation_store._codec import (
     detail_columns,
@@ -40,6 +42,8 @@ from pydantic_ai_harness.conversation_store._codec import (
     load_message,
     load_record,
     missing_entries_error,
+    redact_entries_for_indexing,
+    serialize_entry_messages,
 )
 from pydantic_ai_harness.conversation_store._search_index import IndexedEntryRow, index_entries
 from pydantic_ai_harness.media import MediaStore, SqliteMediaStore
@@ -108,6 +112,7 @@ _SEARCH_SCHEMA = (
     'tokens TEXT NOT NULL, '
     'version INTEGER NOT NULL)',
     'CREATE TABLE IF NOT EXISTS conversation_entry_search_state ('
+    'rowid INTEGER PRIMARY KEY, '
     'entry_id TEXT NOT NULL, '
     'ordinal INTEGER NOT NULL, '
     'record_id TEXT NOT NULL, '
@@ -117,9 +122,14 @@ _SEARCH_SCHEMA = (
     'withdrawn INTEGER NOT NULL, '
     'doc_len INTEGER NOT NULL, '
     'tokens TEXT NOT NULL, '
-    'PRIMARY KEY (entry_id, ordinal))',
+    'UNIQUE (entry_id, ordinal))',
+    'CREATE INDEX IF NOT EXISTS conversation_entry_search_state_key '
+    'ON conversation_entry_search_state (state_kind, state_key)',
     'CREATE VIRTUAL TABLE IF NOT EXISTS conversation_entry_search_fts USING fts5('
     "tokens, content='conversation_entry_search', content_rowid='rowid', "
+    'tokenize="unicode61 remove_diacritics 0 tokenchars \'_\'")',
+    'CREATE VIRTUAL TABLE IF NOT EXISTS conversation_entry_search_state_fts USING fts5('
+    "tokens, content='conversation_entry_search_state', content_rowid='rowid', "
     'tokenize="unicode61 remove_diacritics 0 tokenchars \'_\'")',
     'CREATE TRIGGER IF NOT EXISTS conversation_entry_search_insert '
     'AFTER INSERT ON conversation_entry_search BEGIN '
@@ -132,6 +142,18 @@ _SEARCH_SCHEMA = (
     'CREATE TRIGGER IF NOT EXISTS conversation_entry_search_delete '
     'AFTER DELETE ON conversation_entry_search BEGIN '
     'INSERT INTO conversation_entry_search_fts (conversation_entry_search_fts, rowid, tokens) '
+    "VALUES ('delete', OLD.rowid, OLD.tokens); END",
+    'CREATE TRIGGER IF NOT EXISTS conversation_entry_search_state_insert '
+    'AFTER INSERT ON conversation_entry_search_state BEGIN '
+    'INSERT INTO conversation_entry_search_state_fts (rowid, tokens) VALUES (NEW.rowid, NEW.tokens); END',
+    'CREATE TRIGGER IF NOT EXISTS conversation_entry_search_state_update '
+    'AFTER UPDATE OF tokens ON conversation_entry_search_state BEGIN '
+    'INSERT INTO conversation_entry_search_state_fts (conversation_entry_search_state_fts, rowid, tokens) '
+    "VALUES ('delete', OLD.rowid, OLD.tokens); "
+    'INSERT INTO conversation_entry_search_state_fts (rowid, tokens) VALUES (NEW.rowid, NEW.tokens); END',
+    'CREATE TRIGGER IF NOT EXISTS conversation_entry_search_state_delete '
+    'AFTER DELETE ON conversation_entry_search_state BEGIN '
+    'INSERT INTO conversation_entry_search_state_fts (conversation_entry_search_state_fts, rowid, tokens) '
     "VALUES ('delete', OLD.rowid, OLD.tokens); END",
     # Runs even when a `search_index=False` store deletes from a database another store indexed.
     'CREATE TRIGGER IF NOT EXISTS conversation_entries_search_delete '
@@ -233,6 +255,11 @@ class SqliteConversationStore(ConversationStore):
         self._search_index = search_index
         self._schema_ready = False
         self._lock = threading.Lock()
+        self._search_backend: IndexedSearchBackend | None = (
+            _SqliteSearchBackend(connected=self._connected, store_owned=self._connection is None)
+            if search_index
+            else None
+        )
         if media_store == 'auto':
             media_store = (
                 SqliteMediaStore(database=self._database)
@@ -323,12 +350,21 @@ class SqliteConversationStore(ConversationStore):
         new_entries: Sequence[ConversationEntry] = (),
         expected_revision: str | None,
     ) -> None:
-        # Index before `keyed_entry_messages` externalizes large text parts to `media_store`.
+        # Serialize first so `Field(exclude=True)` fields are omitted before indexing, and index before
+        # `keyed_entry_messages` externalizes large text parts to `media_store`.
+        serialized = (
+            await anyio.to_thread.run_sync(serialize_entry_messages, new_entries)
+            if self._search_index and new_entries
+            else None
+        )
         indexed = (
-            await anyio.to_thread.run_sync(index_entries, new_entries) if self._search_index and new_entries else ()
+            await anyio.to_thread.run_sync(_index_serialized, new_entries, serialized) if serialized is not None else ()
         )
         messages = await keyed_entry_messages(
-            new_entries, media_store=self._media_store, threshold_bytes=self._media_threshold_bytes
+            new_entries,
+            media_store=self._media_store,
+            threshold_bytes=self._media_threshold_bytes,
+            serialized=serialized,
         )
         await anyio.to_thread.run_sync(
             self._sync_write_record, record, new_entries, messages, indexed, expected_revision
@@ -569,7 +605,24 @@ class SqliteConversationStore(ConversationStore):
                     written += 1
         return written
 
-    async def _query_search_index(
+
+def _index_serialized(entries: Sequence[ConversationEntry], serialized: Sequence[object]) -> list[IndexedEntryRow]:
+    return index_entries(redact_entries_for_indexing(entries, serialized))
+
+
+class _SqliteSearchBackend:
+    """`IndexedSearchBackend` for `SqliteConversationStore(search_index=True)`."""
+
+    def __init__(
+        self,
+        *,
+        connected: Callable[[], AbstractContextManager[sqlite3.Connection]],
+        store_owned: bool,
+    ) -> None:
+        self._connected = connected
+        self._store_owned = store_owned
+
+    async def query(
         self,
         query_terms: Sequence[str],
         *,
@@ -577,54 +630,66 @@ class SqliteConversationStore(ConversationStore):
         conversation_id: str | None,
         run_id: str | None,
     ) -> IndexedSearchResult:
-        return await anyio.to_thread.run_sync(
-            self._sync_query_search_index, query_terms, scope, conversation_id, run_id
-        )
+        return await anyio.to_thread.run_sync(self._sync_query, query_terms, scope, conversation_id, run_id)
 
-    def _sync_query_search_index(
+    def _sync_query(
         self,
         query_terms: Sequence[str],
         scope: str | None,
         conversation_id: str | None,
         run_id: str | None,
     ) -> IndexedSearchResult:
-        cte_sql, cte_args = _live_cte(scope, conversation_id)
         multi_terms = list(query_terms) if len(query_terms) > 1 else []
-        with self._connected() as conn, _atomically(conn, store_owned=self._connection is None):
-            indexed_live, total_live, searchable_live, sum_doc_len = _sqlite_index_stats(
-                conn, cte_sql, cte_args, run_id
-            )
-            surviving_state, extra_searchable, extra_doc_len = _sqlite_live_state(
-                conn, cte_sql, cte_args, scope=scope, conversation_id=conversation_id, run_id=run_id
-            )
-            searchable_live += extra_searchable
-            sum_doc_len += extra_doc_len
-            if not query_terms or searchable_live == 0:
-                return IndexedSearchResult(
-                    candidates=[],
-                    indexed_live=indexed_live,
-                    total_live=total_live,
-                    searchable_live=searchable_live,
-                    sum_doc_len=sum_doc_len,
+        with self._connected() as conn, _atomically(conn, store_owned=self._store_owned):
+            _sqlite_materialize_live(conn, scope, conversation_id)
+            try:
+                indexed_live, total_live, searchable_live, sum_doc_len = _sqlite_index_stats(conn, run_id)
+                if not query_terms:
+                    return IndexedSearchResult(
+                        candidates=[],
+                        indexed_live=indexed_live,
+                        total_live=total_live,
+                        searchable_live=searchable_live,
+                        sum_doc_len=sum_doc_len,
+                    )
+                surviving_state, extra_searchable, extra_doc_len, state_truncated = _sqlite_matching_state(
+                    conn, query_terms, scope=scope, conversation_id=conversation_id, run_id=run_id
                 )
-            term_dfs = _sqlite_term_dfs(conn, cte_sql, cte_args, run_id, multi_terms)
-            weighted_terms = idf_weights(multi_terms, term_dfs, searchable_live)
-            rows = (
-                []
-                if multi_terms and not weighted_terms
-                else _sqlite_index_candidates(conn, cte_sql, cte_args, query_terms, run_id, weighted_terms)
-            )
-        truncated = len(rows) > MAX_INDEX_CANDIDATES
+                searchable_live += extra_searchable
+                sum_doc_len += extra_doc_len
+                if searchable_live == 0:
+                    return IndexedSearchResult(
+                        candidates=[],
+                        indexed_live=indexed_live,
+                        total_live=total_live,
+                        searchable_live=searchable_live,
+                        sum_doc_len=sum_doc_len,
+                        candidates_truncated=state_truncated,
+                    )
+                term_dfs = _sqlite_term_dfs(conn, run_id, multi_terms)
+                weighted_terms = idf_weights(multi_terms, term_dfs, searchable_live)
+                rows = (
+                    []
+                    if multi_terms and not weighted_terms
+                    else _sqlite_index_candidates(conn, query_terms, run_id, weighted_terms)
+                )
+            finally:
+                conn.execute('DELETE FROM temp._pai_search_live')
+        base_truncated = len(rows) > MAX_INDEX_CANDIDATES
         rows = rows[:MAX_INDEX_CANDIDATES]
         base_candidates = [
             IndexedEntryCandidate(entry_id=str(entry_id), tokens=str(tokens)) for entry_id, tokens in rows
         ]
         base_term_dfs = dict(zip(multi_terms, term_dfs, strict=True)) if multi_terms else None
-        candidates, merged_term_dfs = merge_state_into_search_result(
+        candidates, merged_term_dfs, truncated = merge_state_into_search_result(
             base_candidates,
             query_terms=query_terms,
             surviving_state=surviving_state,
             base_term_dfs=base_term_dfs,
+            searchable_live=searchable_live,
+            base_truncated=base_truncated,
+            state_truncated=state_truncated,
+            max_candidates=MAX_INDEX_CANDIDATES,
         )
         return IndexedSearchResult(
             candidates=candidates,
@@ -636,7 +701,7 @@ class SqliteConversationStore(ConversationStore):
             candidates_truncated=truncated,
         )
 
-    async def _owning_conversations(
+    async def owning_conversations(
         self,
         entry_ids: Sequence[str],
         *,
@@ -724,29 +789,90 @@ def _sqlite_replace_state_rows(conn: sqlite3.Connection, item: IndexedEntryRow) 
         )
 
 
-def _sqlite_live_state(
+def _sqlite_record_filters(scope: str | None, conversation_id: str | None) -> tuple[str, list[object]]:
+    conditions = ['head_id IS NOT NULL']
+    args: list[object] = []
+    if conversation_id is not None:
+        conditions.append('conversation_id = ?')
+        args.append(conversation_id)
+    if scope is not None:
+        conditions.append('scope = ?')
+        args.append(scope)
+    return ' AND '.join(conditions), args
+
+
+def _sqlite_materialize_live(conn: sqlite3.Connection, scope: str | None, conversation_id: str | None) -> None:
+    """Materialize the live in-scope entry id set once per search in a connection-private temp table."""
+    where_sql, args = _sqlite_record_filters(scope, conversation_id)
+    conn.execute('CREATE TEMP TABLE IF NOT EXISTS _pai_search_live (id TEXT PRIMARY KEY)')
+    conn.execute('DELETE FROM temp._pai_search_live')
+    conn.execute(
+        'INSERT INTO temp._pai_search_live (id) '
+        'WITH RECURSIVE live (id) AS ('
+        f'SELECT head_id FROM conversation_records WHERE {where_sql} '
+        'UNION '
+        'SELECT e.parent_id FROM conversation_entries e JOIN live ON e.id = live.id '
+        'WHERE e.parent_id IS NOT NULL) '
+        'SELECT id FROM live',
+        args,
+    )
+
+
+def _sqlite_matching_state(
     conn: sqlite3.Connection,
-    cte_sql: str,
-    cte_args: Sequence[object],
+    query_terms: Sequence[str],
     *,
     scope: str | None,
     conversation_id: str | None,
     run_id: str | None,
-) -> tuple[dict[str, tuple[int, str, int, str]], int, int]:
-    raw_rows = conn.execute(
-        f'{cte_sql} '
+) -> tuple[dict[str, tuple[int, str, int, str]], int, int, bool]:
+    run_filter = ' AND s.run_id = ?' if run_id is not None else ''
+    match_args: list[object] = [fts5_or_query(query_terms), SEARCH_INDEX_VERSION]
+    if run_id is not None:
+        match_args.append(run_id)
+    match_args.append(MAX_INDEX_CANDIDATES + 1)
+    raw_matches = conn.execute(
         'SELECT st.entry_id, st.ordinal, st.record_id, st.state_kind, st.state_key, '
-        'st.on_change, st.withdrawn, st.doc_len, st.tokens, s.doc_len, s.tokens, s.run_id '
-        'FROM conversation_entry_search_state st '
+        'st.doc_len, st.tokens, s.doc_len, s.tokens '
+        'FROM conversation_entry_search_state_fts '
+        'JOIN conversation_entry_search_state st ON st.rowid = conversation_entry_search_state_fts.rowid '
         'JOIN conversation_entry_search s ON s.entry_id = st.entry_id '
-        'JOIN live ON live.id = st.entry_id '
-        'WHERE s.version = ?',
-        (*cte_args, SEARCH_INDEX_VERSION),
+        'JOIN temp._pai_search_live live ON live.id = st.entry_id '
+        f'WHERE conversation_entry_search_state_fts MATCH ? AND s.version = ?{run_filter} '
+        'ORDER BY s.created_at DESC NULLS LAST, st.entry_id DESC, st.ordinal DESC '
+        'LIMIT ?',
+        match_args,
     ).fetchall()
-    if not raw_rows:
-        return {}, 0, 0
-    state_rows = [
-        LiveStateRow(
+    if not raw_matches:
+        return {}, 0, 0, False
+    state_truncated = len(raw_matches) > MAX_INDEX_CANDIDATES
+    matching_rows = [
+        MatchingStateRow(
+            entry_id=str(r[0]),
+            ordinal=int(r[1]),
+            record_id=str(r[2]),
+            state_kind=str(r[3]),
+            state_key=str(r[4]),
+            doc_len=int(r[5]),
+            tokens=str(r[6]),
+            base_doc_len=int(r[7]),
+            base_tokens=str(r[8]),
+        )
+        for r in raw_matches[:MAX_INDEX_CANDIDATES]
+    ]
+    matching_keys = list(dict.fromkeys((row.state_kind, row.state_key) for row in matching_rows))
+    meta_raw = conn.execute(
+        "WITH keys (kind, key) AS (SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?)) "
+        'SELECT st.entry_id, st.ordinal, st.record_id, st.state_kind, st.state_key, st.on_change, st.withdrawn '
+        'FROM conversation_entry_search_state st '
+        'JOIN keys ON st.state_kind = keys.kind AND st.state_key = keys.key '
+        'JOIN conversation_entry_search s ON s.entry_id = st.entry_id '
+        'JOIN temp._pai_search_live live ON live.id = st.entry_id '
+        'WHERE s.version = ?',
+        (json.dumps([[kind, key] for kind, key in matching_keys]), SEARCH_INDEX_VERSION),
+    ).fetchall()
+    metadata_rows = [
+        StateMetadataRow(
             entry_id=str(r[0]),
             ordinal=int(r[1]),
             record_id=str(r[2]),
@@ -754,65 +880,48 @@ def _sqlite_live_state(
             state_key=str(r[4]),
             on_change='rewrite' if str(r[5]) == 'rewrite' else 'append',
             withdrawn=bool(r[6]),
-            doc_len=int(r[7]),
-            tokens=str(r[8]),
-            base_doc_len=int(r[9]),
-            base_tokens=str(r[10]),
-            run_id=None if r[11] is None else str(r[11]),
         )
-        for r in raw_rows
+        for r in meta_raw
     ]
-    entry_ids = list(dict.fromkeys(row.entry_id for row in state_rows))
-    filters: list[str] = []
-    owner_args: list[object] = [json.dumps(entry_ids)]
-    if scope is not None:
-        filters.append('r.scope = ?')
-        owner_args.append(scope)
-    if conversation_id is not None:
-        filters.append('r.conversation_id = ?')
-        owner_args.append(conversation_id)
-    where = f' WHERE {" AND ".join(filters)}' if filters else ''
+    state_entry_ids = list(dict.fromkeys(row.entry_id for row in metadata_rows))
+    where_sql, owner_args = _sqlite_record_filters(scope, conversation_id)
+    owner_args.append(json.dumps(state_entry_ids))
     owner_rows = conn.execute(
-        'WITH RECURSIVE down (target_id, id, depth) AS ('
-        'SELECT value, value, 0 FROM json_each(?) '
+        'WITH RECURSIVE chain (conversation_id, updated_at, id, depth) AS ('
+        f'SELECT conversation_id, updated_at, head_id, 0 FROM conversation_records WHERE {where_sql} '
         'UNION ALL '
-        'SELECT d.target_id, e.id, d.depth + 1 FROM conversation_entries e JOIN down d ON e.parent_id = d.id) '
-        'SELECT d.target_id, r.conversation_id, d.depth '
-        f'FROM down d JOIN conversation_records r ON r.head_id = d.id{where} '
-        'ORDER BY r.updated_at DESC, r.conversation_id DESC',
+        'SELECT c.conversation_id, c.updated_at, e.parent_id, c.depth + 1 '
+        'FROM conversation_entries e JOIN chain c ON e.id = c.id '
+        'WHERE e.parent_id IS NOT NULL) '
+        'SELECT c.id, c.conversation_id, c.depth '
+        'FROM chain c WHERE c.id IN (SELECT value FROM json_each(?)) '
+        'ORDER BY c.updated_at DESC, c.conversation_id DESC',
         owner_args,
     ).fetchall()
-    entry_owners = [(str(tid), str(cid), int(depth)) for tid, cid, depth in owner_rows]
-    return resolve_live_state_rows(state_rows, entry_owners, run_id=run_id)
+    entry_owners = [(str(eid), str(cid), int(depth)) for eid, cid, depth in owner_rows]
+    surviving, extra_searchable, extra_doc_len = resolve_matching_state_rows(matching_rows, metadata_rows, entry_owners)
+    return surviving, extra_searchable, extra_doc_len, state_truncated
 
 
-def _sqlite_index_stats(
-    conn: sqlite3.Connection,
-    cte_sql: str,
-    cte_args: Sequence[object],
-    run_id: str | None,
-) -> tuple[int, int | None, int, int]:
+def _sqlite_index_stats(conn: sqlite3.Connection, run_id: str | None) -> tuple[int, int | None, int, int]:
     if run_id is None:
         stats_row = conn.execute(
-            f'{cte_sql} '
             'SELECT COUNT(*), '
             'COALESCE(SUM(CASE WHEN s.version = ? THEN 1 ELSE 0 END), 0), '
             'COALESCE(SUM(CASE WHEN s.version = ? AND s.doc_len > 0 THEN 1 ELSE 0 END), 0), '
             'COALESCE(SUM(CASE WHEN s.version = ? THEN s.doc_len ELSE 0 END), 0) '
-            'FROM live LEFT JOIN conversation_entry_search s ON s.entry_id = live.id',
-            (*cte_args, SEARCH_INDEX_VERSION, SEARCH_INDEX_VERSION, SEARCH_INDEX_VERSION),
+            'FROM temp._pai_search_live live LEFT JOIN conversation_entry_search s ON s.entry_id = live.id',
+            (SEARCH_INDEX_VERSION, SEARCH_INDEX_VERSION, SEARCH_INDEX_VERSION),
         ).fetchone()
         return int(stats_row[1]), int(stats_row[0]), int(stats_row[2]), int(stats_row[3])
     stats_row = conn.execute(
-        f'{cte_sql} '
         'SELECT COUNT(*), '
         'COALESCE(SUM(CASE WHEN s.version = ? THEN 1 ELSE 0 END), 0), '
         'COALESCE(SUM(CASE WHEN s.version = ? AND s.run_id = ? THEN 1 ELSE 0 END), 0), '
         'COALESCE(SUM(CASE WHEN s.version = ? AND s.run_id = ? AND s.doc_len > 0 THEN 1 ELSE 0 END), 0), '
         'COALESCE(SUM(CASE WHEN s.version = ? AND s.run_id = ? THEN s.doc_len ELSE 0 END), 0) '
-        'FROM live LEFT JOIN conversation_entry_search s ON s.entry_id = live.id',
+        'FROM temp._pai_search_live live LEFT JOIN conversation_entry_search s ON s.entry_id = live.id',
         (
-            *cte_args,
             SEARCH_INDEX_VERSION,
             SEARCH_INDEX_VERSION,
             run_id,
@@ -829,26 +938,19 @@ def _sqlite_index_stats(
     return indexed_live, total_live, int(stats_row[3]), int(stats_row[4])
 
 
-def _sqlite_term_dfs(
-    conn: sqlite3.Connection,
-    cte_sql: str,
-    cte_args: Sequence[object],
-    run_id: str | None,
-    terms: Sequence[str],
-) -> list[int]:
+def _sqlite_term_dfs(conn: sqlite3.Connection, run_id: str | None, terms: Sequence[str]) -> list[int]:
     """Count in-scope live entries matching each term via the FTS5 index (never scanning non-matching rows)."""
     run_filter = ' AND s.run_id = ?' if run_id is not None else ''
     sql = (
-        f'{cte_sql} '
         'SELECT COUNT(*) '
         'FROM conversation_entry_search_fts '
         'JOIN conversation_entry_search s ON s.rowid = conversation_entry_search_fts.rowid '
-        'JOIN live ON live.id = s.entry_id '
+        'JOIN temp._pai_search_live live ON live.id = s.entry_id '
         f'WHERE conversation_entry_search_fts MATCH ? AND s.version = ?{run_filter}'
     )
     dfs: list[int] = []
     for term in terms:
-        args: list[object] = [*cte_args, fts5_or_query((term,)), SEARCH_INDEX_VERSION]
+        args: list[object] = [fts5_or_query((term,)), SEARCH_INDEX_VERSION]
         if run_id is not None:
             args.append(run_id)
         dfs.append(int(conn.execute(sql, args).fetchone()[0]))
@@ -857,8 +959,6 @@ def _sqlite_term_dfs(
 
 def _sqlite_index_candidates(
     conn: sqlite3.Connection,
-    cte_sql: str,
-    cte_args: Sequence[object],
     query_terms: Sequence[str],
     run_id: str | None,
     weighted_terms: Sequence[tuple[str, float]],
@@ -866,7 +966,7 @@ def _sqlite_index_candidates(
     # Order Stage-1 candidates strictly by in-scope IDF weights (never global FTS5 `bm25()`, which reads
     # corpus statistics across all tenants and could leak cross-tenant term presence via tie-breaking or cutoff).
     run_filter = ' AND s.run_id = ?' if run_id is not None else ''
-    cand_args: list[object] = [*cte_args, fts5_or_query(query_terms), SEARCH_INDEX_VERSION]
+    cand_args: list[object] = [fts5_or_query(query_terms), SEARCH_INDEX_VERSION]
     if run_id is not None:
         cand_args.append(run_id)
     order_prefix = ''
@@ -878,35 +978,15 @@ def _sqlite_index_candidates(
         order_prefix = f'({" + ".join(score_terms)}) DESC, '
     cand_args.append(MAX_INDEX_CANDIDATES + 1)
     return conn.execute(
-        f'{cte_sql} '
         'SELECT s.entry_id, s.tokens '
         'FROM conversation_entry_search_fts '
         'JOIN conversation_entry_search s ON s.rowid = conversation_entry_search_fts.rowid '
-        'JOIN live ON live.id = s.entry_id '
+        'JOIN temp._pai_search_live live ON live.id = s.entry_id '
         f'WHERE conversation_entry_search_fts MATCH ? AND s.version = ?{run_filter} '
         f'ORDER BY {order_prefix}s.created_at DESC NULLS LAST, s.entry_id DESC '
         'LIMIT ?',
         cand_args,
     ).fetchall()
-
-
-def _live_cte(scope: str | None, conversation_id: str | None) -> tuple[str, list[object]]:
-    conditions = ['head_id IS NOT NULL']
-    args: list[object] = []
-    if conversation_id is not None:
-        conditions.append('conversation_id = ?')
-        args.append(conversation_id)
-    if scope is not None:
-        conditions.append('scope = ?')
-        args.append(scope)
-    sql = (
-        'WITH RECURSIVE live (id) AS ('
-        f'SELECT head_id FROM conversation_records WHERE {" AND ".join(conditions)} '
-        'UNION '
-        'SELECT e.parent_id FROM conversation_entries e JOIN live ON e.id = live.id '
-        'WHERE e.parent_id IS NOT NULL)'
-    )
-    return sql, args
 
 
 def _release(conn: sqlite3.Connection, entry_id: str | None) -> None:

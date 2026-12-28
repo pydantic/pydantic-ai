@@ -10,7 +10,7 @@ import math
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Literal, Protocol, runtime_checkable
+from typing import Literal, Protocol
 
 from pydantic_ai._state_parts import StatementRecord, rewritten_record_ids
 from pydantic_ai_harness._history_bm25 import TOKENIZE_RE, Bm25Params, bm25_score, bm25_scores, compute_idf, tokenize
@@ -37,8 +37,23 @@ class IndexedEntryCandidate:
 
 
 @dataclass(frozen=True, kw_only=True)
-class LiveStateRow:
-    """One stored `StatePart` statement belonging to a live in-scope entry."""
+class MatchingStateRow:
+    """One in-scope `StatePart` statement whose tokens matched at least one query term."""
+
+    entry_id: str
+    ordinal: int
+    record_id: str
+    state_kind: str
+    state_key: str
+    doc_len: int
+    tokens: str
+    base_doc_len: int
+    base_tokens: str
+
+
+@dataclass(frozen=True, kw_only=True)
+class StateMetadataRow:
+    """Statement metadata (without tokens) for one live `StatePart` statement of a matching key."""
 
     entry_id: str
     ordinal: int
@@ -47,11 +62,6 @@ class LiveStateRow:
     state_key: str
     on_change: Literal['append', 'rewrite']
     withdrawn: bool
-    doc_len: int
-    tokens: str
-    base_doc_len: int
-    base_tokens: str
-    run_id: str | None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -67,16 +77,10 @@ class IndexedSearchResult:
     candidates_truncated: bool = False
 
 
-@runtime_checkable
-class IndexedConversationStore(Protocol):
-    """Internal seam implemented by `ConversationStore` backends with an opt-in search index."""
+class IndexedSearchBackend(Protocol):
+    """Internal search-index backend implemented by `ConversationStore` stores with `search_index=True`."""
 
-    @property
-    def has_search_index(self) -> bool:
-        """Whether this store maintains and queries a database search index."""
-        ...  # pragma: no cover
-
-    async def _query_search_index(
+    async def query(
         self,
         query_terms: Sequence[str],
         *,
@@ -87,7 +91,7 @@ class IndexedConversationStore(Protocol):
         """Return up to `MAX_INDEX_CANDIDATES` live in-scope entries matching any of `query_terms`, plus stats."""
         ...  # pragma: no cover
 
-    async def _owning_conversations(
+    async def owning_conversations(
         self,
         entry_ids: Sequence[str],
         *,
@@ -95,6 +99,12 @@ class IndexedConversationStore(Protocol):
     ) -> dict[str, list[str]]:
         """Map each `entry_id` to its live in-scope owning conversation ids, newest updated first."""
         ...  # pragma: no cover
+
+
+def search_backend(store: object) -> IndexedSearchBackend | None:
+    """Return `store`'s active `IndexedSearchBackend`, if it has an enabled search index."""
+    backend: IndexedSearchBackend | None = getattr(store, '_search_backend', None)
+    return backend
 
 
 def filter_index_tokens(tokens: Sequence[str]) -> list[str]:
@@ -145,7 +155,7 @@ def idf_weights(keys: Sequence[str], term_dfs: Sequence[int], searchable_live: i
 
 def _replaced_records_by_conversation(
     conv_entries: Mapping[str, list[tuple[int, str]]],
-    by_entry: Mapping[str, list[LiveStateRow]],
+    meta_by_entry: Mapping[str, list[StateMetadataRow]],
 ) -> dict[str, set[str]]:
     replaced_by_conv: dict[str, set[str]] = {}
     for conv_id, positioned in conv_entries.items():
@@ -158,52 +168,42 @@ def _replaced_records_by_conversation(
                 record_id=row.record_id,
             )
             for _, eid in sorted(positioned, key=lambda item: -item[0])
-            for row in sorted(by_entry.get(eid, ()), key=lambda r: r.ordinal)
+            for row in sorted(meta_by_entry.get(eid, ()), key=lambda r: r.ordinal)
         ]
         replaced_by_conv[conv_id] = rewritten_record_ids(records)
     return replaced_by_conv
 
 
-def _group_state_owners(
-    state_rows: Sequence[LiveStateRow],
+def resolve_matching_state_rows(
+    matching_rows: Sequence[MatchingStateRow],
+    metadata_rows: Sequence[StateMetadataRow],
     entry_owners: Sequence[tuple[str, str, int]],
-) -> tuple[dict[str, str], dict[str, list[tuple[int, str]]], dict[str, list[LiveStateRow]]]:
+) -> tuple[dict[str, tuple[int, str, int, str]], int, int]:
+    """Resolve which query-matching `StatePart` rows survive `on_change='rewrite'` in each entry's canonical owner.
+
+    `metadata_rows` carries metadata only (no tokens) for the `(state_kind, state_key)` keys present in
+    `matching_rows`. `entry_owners` lists `(entry_id, conversation_id, depth_from_head)` ordered newest
+    conversation first. Returns `(surviving_by_entry, extra_searchable_live, extra_sum_doc_len)` where
+    `surviving_by_entry` maps each surviving `entry_id` to `(base_doc_len, base_tokens, state_doc_len, state_tokens)`.
+    """
     canonical_owner: dict[str, str] = {}
     conv_entries: dict[str, list[tuple[int, str]]] = {}
     for entry_id, conv_id, depth in entry_owners:
         canonical_owner.setdefault(entry_id, conv_id)
         conv_entries.setdefault(conv_id, []).append((depth, entry_id))
-    by_entry: dict[str, list[LiveStateRow]] = {}
-    for row in state_rows:
-        by_entry.setdefault(row.entry_id, []).append(row)
-    return canonical_owner, conv_entries, by_entry
-
-
-def resolve_live_state_rows(
-    state_rows: Sequence[LiveStateRow],
-    entry_owners: Sequence[tuple[str, str, int]],
-    *,
-    run_id: str | None,
-) -> tuple[dict[str, tuple[int, str, int, str]], int, int]:
-    """Resolve which `StatePart` rows survive `on_change='rewrite'` in each entry's canonical owner conversation.
-
-    `entry_owners` lists `(entry_id, conversation_id, depth_from_head)` ordered newest conversation first.
-    Returns `(surviving_by_entry, extra_searchable_live, extra_sum_doc_len)` where `surviving_by_entry` maps each
-    in-scope `entry_id` with surviving state text to `(base_doc_len, base_tokens, state_doc_len, state_tokens)`.
-    """
-    canonical_owner, conv_entries, by_entry = _group_state_owners(state_rows, entry_owners)
-    replaced_by_conv = _replaced_records_by_conversation(conv_entries, by_entry)
+    meta_by_entry: dict[str, list[StateMetadataRow]] = {}
+    for meta in metadata_rows:
+        meta_by_entry.setdefault(meta.entry_id, []).append(meta)
+    replaced_by_conv = _replaced_records_by_conversation(conv_entries, meta_by_entry)
+    matched_by_entry: dict[str, list[MatchingStateRow]] = {}
+    for row in matching_rows:
+        matched_by_entry.setdefault(row.entry_id, []).append(row)
     surviving: dict[str, tuple[int, str, int, str]] = {}
     extra_searchable = 0
     extra_doc_len = 0
-    for entry_id, rows in by_entry.items():
-        owner = canonical_owner.get(entry_id)
-        if owner is None or (run_id is not None and rows[0].run_id != run_id):
-            continue
-        replaced = replaced_by_conv[owner]
-        kept = [
-            row for row in sorted(rows, key=lambda r: r.ordinal) if row.record_id not in replaced and row.doc_len > 0
-        ]
+    for entry_id, rows in matched_by_entry.items():
+        replaced = replaced_by_conv[canonical_owner[entry_id]]
+        kept = [row for row in sorted(rows, key=lambda r: r.ordinal) if row.record_id not in replaced]
         if not kept:
             continue
         kept_len = sum(row.doc_len for row in kept)
@@ -229,16 +229,43 @@ def _merge_state_term_dfs(
     return merged
 
 
+def _cap_merged_candidates(
+    merged_candidates: list[IndexedEntryCandidate],
+    *,
+    query_terms: Sequence[str],
+    merged_dfs: Mapping[str, int] | None,
+    searchable_live: int,
+    max_candidates: int,
+) -> list[IndexedEntryCandidate]:
+    if len(merged_candidates) <= max_candidates:
+        return merged_candidates
+    if merged_dfs is not None:
+        idf_map = dict(idf_weights(query_terms, [merged_dfs.get(term, 0) for term in query_terms], searchable_live))
+        merged_candidates.sort(
+            key=lambda cand: sum(idf_map[t] for t in set(cand.tokens.split()) if t in idf_map),
+            reverse=True,
+        )
+    return merged_candidates[:max_candidates]
+
+
 def merge_state_into_search_result(
     candidates: list[IndexedEntryCandidate],
     *,
     query_terms: Sequence[str],
     surviving_state: Mapping[str, tuple[int, str, int, str]],
     base_term_dfs: Mapping[str, int] | None,
-) -> tuple[list[IndexedEntryCandidate], dict[str, int] | None]:
-    """Merge surviving `StatePart` tokens into Stage-1 candidates and full-corpus `term_dfs`."""
+    searchable_live: int,
+    base_truncated: bool = False,
+    state_truncated: bool = False,
+    max_candidates: int = MAX_INDEX_CANDIDATES,
+) -> tuple[list[IndexedEntryCandidate], dict[str, int] | None, bool]:
+    """Merge surviving `StatePart` tokens into Stage-1 candidates and full-corpus `term_dfs`, enforcing `max_candidates`."""
     if not surviving_state:
-        return candidates, dict(base_term_dfs) if base_term_dfs is not None else None
+        return (
+            candidates,
+            dict(base_term_dfs) if base_term_dfs is not None else None,
+            base_truncated or state_truncated,
+        )
     term_set = set(query_terms)
     merged_dfs = _merge_state_term_dfs(base_term_dfs, surviving_state, term_set)
     seen_ids = {cand.entry_id for cand in candidates}
@@ -252,11 +279,19 @@ def merge_state_into_search_result(
         for cand in candidates
     ]
     for entry_id, (_, base_tokens, _, state_tokens) in surviving_state.items():
-        if entry_id not in seen_ids and (set(state_tokens.split()) & term_set):
+        if entry_id not in seen_ids:
             merged_candidates.append(
                 IndexedEntryCandidate(entry_id=entry_id, tokens=f'{base_tokens} {state_tokens}'.strip())
             )
-    return merged_candidates, merged_dfs
+    truncated = base_truncated or state_truncated or len(merged_candidates) > max_candidates
+    capped = _cap_merged_candidates(
+        merged_candidates,
+        query_terms=query_terms,
+        merged_dfs=merged_dfs,
+        searchable_live=searchable_live,
+        max_candidates=max_candidates,
+    )
+    return capped, merged_dfs, truncated
 
 
 def rank_indexed_candidates(

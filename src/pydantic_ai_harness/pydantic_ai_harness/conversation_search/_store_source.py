@@ -9,23 +9,25 @@ from __future__ import annotations
 
 import copy
 import inspect
+import logging
 import warnings
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Generic, TypeAlias
 
 import anyio.to_thread
 
-from pydantic_ai._state_parts import drop_rewritten_state
+from pydantic_ai._state_parts import drop_rewritten_state, statement_record
 from pydantic_ai.conversation_store import ConversationEntry, ConversationStore
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import ModelMessage
+from pydantic_ai.messages import ModelMessage, ModelRequest, ModelRequestPart
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai_harness._conversation_search_index import (
-    IndexedConversationStore,
+    IndexedSearchBackend,
     query_tokens,
     rank_indexed_candidates,
     rendered_index_tokens,
+    search_backend,
 )
 from pydantic_ai_harness._history_bm25 import Bm25Params
 from pydantic_ai_harness.conversation_search._source import (
@@ -48,6 +50,8 @@ _Loaded = list[tuple[str, list[ModelMessage], int]]
 
 _ConversationScopeResolver: TypeAlias = Callable[[RunContext[AgentDepsT]], str | Awaitable[str]]
 """Resolves the `ConversationStore` scope for one run from its `RunContext`."""
+
+_logger = logging.getLogger(__name__)
 
 _MAX_STAGE2_CONVERSATIONS = 50
 """Upper bound on conversations loaded in Stage 2 per indexed search, bounding RAM when many hits are rewritten."""
@@ -108,6 +112,16 @@ def _prepare_conversation(entries: list[ConversationEntry], run_id: str | None) 
 
 
 def _message_matches_terms(message: ModelMessage, terms: frozenset[str]) -> bool:
+    if isinstance(message, ModelRequest):
+        non_state: list[ModelRequestPart] = []
+        for part in message.parts:
+            if statement_record(part) is None:
+                non_state.append(part)
+            elif any(token in terms for token in rendered_index_tokens(format_message(ModelRequest(parts=[part])))):
+                return True
+        if not non_state:
+            return False
+        message = replace(message, parts=non_state)
     return any(token in terms for token in rendered_index_tokens(format_message(message)))
 
 
@@ -181,8 +195,6 @@ class ConversationStoreHistorySource(Generic[AgentDepsT]):
         self._store = store
         self._conversation_scope: str | None | _ConversationScopeResolver[AgentDepsT] = conversation_scope
         self._max_scanned_messages = max_scanned_messages
-        # Shared one-element flag so `for_run()` shallow copies still warn only once per source.
-        self._partial_index_warned: list[bool] = [False]
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> RunScope:
         """Resolve a callable `conversation_scope` for this run, failing closed on blank or invalid values."""
@@ -216,9 +228,10 @@ class ConversationStoreHistorySource(Generic[AgentDepsT]):
                 '`ConversationStoreHistorySource` with a callable `conversation_scope` must be bound with '
                 '`await source.for_run(ctx)` before calling `search()`.'
             )
-        if isinstance(self._store, IndexedConversationStore) and self._store.has_search_index:
+        backend = search_backend(self._store)
+        if backend is not None:
             return await self._search_indexed(
-                self._store,
+                backend,
                 query,
                 scope=scope,
                 conversation_id=conversation_id,
@@ -232,7 +245,7 @@ class ConversationStoreHistorySource(Generic[AgentDepsT]):
 
     async def _search_indexed(
         self,
-        indexed_store: IndexedConversationStore,
+        backend: IndexedSearchBackend,
         query: str,
         *,
         scope: str | None,
@@ -242,20 +255,16 @@ class ConversationStoreHistorySource(Generic[AgentDepsT]):
         context_lines: int,
     ) -> HistoryMatches:
         q_terms = query_tokens(query)
-        result = await indexed_store._query_search_index(  # pyright: ignore[reportPrivateUsage]
-            q_terms, scope=scope, conversation_id=conversation_id, run_id=run_id
-        )
+        result = await backend.query(q_terms, scope=scope, conversation_id=conversation_id, run_id=run_id)
         if result.total_live is None or result.indexed_live < result.total_live:
-            if not self._partial_index_warned[0]:
-                self._partial_index_warned[0] = True
-                total_desc = 'all' if result.total_live is None else str(result.total_live)
-                warnings.warn(
-                    f'Search index covers {result.indexed_live} of {total_desc} in-scope messages; '
-                    'falling back to the scan path until `await store.reindex_search()` backfills unindexed entries '
-                    '(entries with corrupt or missing media cannot be backfilled).',
-                    UserWarning,
-                    stacklevel=2,
-                )
+            total_desc = 'all' if result.total_live is None else str(result.total_live)
+            warning_msg = (
+                f'Search index covers {result.indexed_live} of {total_desc} in-scope messages; '
+                'falling back to the scan path until `await store.reindex_search()` backfills unindexed entries '
+                '(entries with corrupt or missing media cannot be backfilled).'
+            )
+            _logger.warning('%s', warning_msg)
+            warnings.warn(warning_msg, UserWarning, stacklevel=2)
             loaded, stopped_early = await self._load(scope, conversation_id, run_id)
             return await anyio.to_thread.run_sync(self._rank, query, loaded, stopped_early, limit, context_lines)
         total_messages = None if result.candidates_truncated else result.total_live
@@ -264,7 +273,7 @@ class ConversationStoreHistorySource(Generic[AgentDepsT]):
         params = Bm25Params(k1=DEFAULT_BM25_K1, b=DEFAULT_BM25_B)
         ranked_ids = await anyio.to_thread.run_sync(rank_indexed_candidates, q_terms, result, params)
         matches, stage2_capped = await self._materialize_matches(
-            indexed_store,
+            backend,
             ranked_ids,
             frozenset(q_terms),
             scope=scope,
@@ -279,7 +288,7 @@ class ConversationStoreHistorySource(Generic[AgentDepsT]):
 
     async def _materialize_matches(
         self,
-        indexed_store: IndexedConversationStore,
+        backend: IndexedSearchBackend,
         ranked_ids: list[str],
         terms: frozenset[str],
         *,
@@ -300,10 +309,10 @@ class ConversationStoreHistorySource(Generic[AgentDepsT]):
             owners = (
                 {entry_id: [conversation_id] for entry_id in batch}
                 if conversation_id is not None
-                else await indexed_store._owning_conversations(batch, scope=scope)  # pyright: ignore[reportPrivateUsage]
+                else await backend.owning_conversations(batch, scope=scope)
             )
             hit_cap = await self._materialize_batch(
-                indexed_store,
+                backend,
                 batch,
                 owners,
                 matches=matches,
@@ -324,7 +333,7 @@ class ConversationStoreHistorySource(Generic[AgentDepsT]):
 
     async def _materialize_batch(
         self,
-        indexed_store: IndexedConversationStore,
+        backend: IndexedSearchBackend,
         batch: Sequence[str],
         owners: dict[str, list[str]],
         *,
@@ -344,7 +353,7 @@ class ConversationStoreHistorySource(Generic[AgentDepsT]):
             if entry_id in shown_entries:
                 continue
             match, hit_cap = await self._match_entry_from_owners(
-                indexed_store,
+                backend,
                 entry_id,
                 owners.get(entry_id, ()),
                 terms=terms,
@@ -366,7 +375,7 @@ class ConversationStoreHistorySource(Generic[AgentDepsT]):
 
     async def _match_entry_from_owners(
         self,
-        indexed_store: IndexedConversationStore,
+        backend: IndexedSearchBackend,
         entry_id: str,
         owner_ids: Sequence[str],
         *,
@@ -389,7 +398,7 @@ class ConversationStoreHistorySource(Generic[AgentDepsT]):
             if prepared is None:
                 continue
             min_start = await self._unclaimed_window_start(
-                indexed_store,
+                backend,
                 prepared,
                 entry_id,
                 conv_id,
@@ -406,7 +415,7 @@ class ConversationStoreHistorySource(Generic[AgentDepsT]):
 
     async def _unclaimed_window_start(
         self,
-        indexed_store: IndexedConversationStore,
+        backend: IndexedSearchBackend,
         prepared: _PreparedConversation,
         entry_id: str,
         conv_id: str,
@@ -421,7 +430,7 @@ class ConversationStoreHistorySource(Generic[AgentDepsT]):
             return 0
         start = max(0, pos - context_lines)
         prefix_ids = prepared.entry_ids[start:pos]
-        prefix_owners = await indexed_store._owning_conversations(prefix_ids, scope=scope)  # pyright: ignore[reportPrivateUsage]
+        prefix_owners = await backend.owning_conversations(prefix_ids, scope=scope)
         for offset, prefix_id in enumerate(prefix_ids):
             newest = prefix_owners.get(prefix_id)
             if newest and newest[0] != conv_id:

@@ -16,6 +16,7 @@ from typing import Literal
 
 import anyio.to_thread
 import pytest
+from pydantic import BaseModel, Field
 
 from pydantic_ai import Agent
 from pydantic_ai.conversation import Conversation
@@ -79,6 +80,24 @@ def _search_model(query: str) -> FunctionModel:
         return ModelResponse(parts=[TextPart('done')])
 
     return FunctionModel(model)
+
+
+def _match_snapshot(hits: HistoryMatches) -> list[tuple[str | None, int | None, list[list[object]]]]:
+    """Extract conversation id, first index, and every part's content for strict scan-vs-index parity checks."""
+    return [
+        (
+            match.conversation_id,
+            match.first_index,
+            [
+                [
+                    (type(part).__name__, getattr(part, 'content', None), getattr(part, 'tool_name', None))
+                    for part in msg.parts
+                ]
+                for msg in match.messages
+            ],
+        )
+        for match in hits
+    ]
 
 
 def _tool_return(messages: list[ModelMessage]) -> str:
@@ -438,9 +457,9 @@ async def test_indexed_matches_scan_parity_on_compaction_tools_and_forks(indexed
     for query in ('compacted_phantom', 'tool_echo_zebra', 'tool_return_zebra', 'older_fork_tail_puffin'):
         indexed_hits = await indexed_source.search(query, conversation_id=None, run_id=None, limit=5, context_lines=2)
         scan_hits = await scan_source.search(query, conversation_id=None, run_id=None, limit=5, context_lines=2)
-        assert [(m.conversation_id, m.first_index, len(m.messages)) for m in indexed_hits] == [
-            (m.conversation_id, m.first_index, len(m.messages)) for m in scan_hits
-        ]
+        assert _match_snapshot(indexed_hits) == _match_snapshot(scan_hits)
+        if query != 'compacted_phantom':
+            assert len(indexed_hits) >= 1
     assert (
         await indexed_source.search('compacted_phantom', conversation_id=None, run_id=None, limit=5, context_lines=0)
         == []
@@ -644,8 +663,11 @@ async def test_reindex_backfill_pagination_partial_coverage_and_racing_delete(
     assert [m.conversation_id for m in partial] == ['legacy-big']
     assert partial.searched_messages == partial.total_messages == 214
 
-    # Second search on the same source does not warn again and still falls back cleanly for `run_id`.
-    partial_run = await source.search('fresh_lynx', conversation_id=None, run_id='r-fresh', limit=5, context_lines=0)
+    # Subsequent searches on the same source still warn and fall back cleanly for `run_id`.
+    with pytest.warns(UserWarning, match=r'reindex_search\(\)'):
+        partial_run = await source.search(
+            'fresh_lynx', conversation_id=None, run_id='r-fresh', limit=5, context_lines=0
+        )
     assert [m.conversation_id for m in partial_run] == ['fresh']
     assert partial_run.searched_messages == 2
 
@@ -939,6 +961,7 @@ async def test_indexed_ranking_isolated_from_other_tenant_terms(indexed_fixture:
             'probe_alpha probe_beta', conversation_id=None, run_id=None, limit=5, context_lines=0
         )
     ]
+    assert set(before) == {'ada-a', 'ada-b'}
 
     # Add many matching messages in bob's scope for only one of the two terms.
     for i in range(5):
@@ -951,6 +974,243 @@ async def test_indexed_ranking_isolated_from_other_tenant_terms(indexed_fixture:
         )
     ]
     assert after == before
+
+
+async def test_indexed_excludes_pydantic_excluded_fields_in_tool_return(indexed_fixture: _IndexedFixture) -> None:
+    """ToolReturnPart Pydantic models with `Field(exclude=True)` must not leak into the search index."""
+
+    class RedactedPayload(BaseModel):
+        public_note: str
+        hidden_secret: str = Field(exclude=True)
+
+    store = indexed_fixture.store
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('run check')]),
+        ModelResponse(parts=[ToolCallPart('inspect', {})]),
+        ModelRequest(
+            parts=[
+                ToolReturnPart(
+                    'inspect',
+                    RedactedPayload(public_note='visible_otter_marker', hidden_secret='classified_unicorn_secret'),
+                )
+            ]
+        ),
+        ModelResponse(parts=[TextPart('done')]),
+    ]
+    await _save(store, 'redacted', messages, scope='ada')
+    source = ConversationStoreHistorySource(store, conversation_scope='ada')
+
+    public_hits = await source.search(
+        'visible_otter_marker', conversation_id=None, run_id=None, limit=5, context_lines=0
+    )
+    assert [m.conversation_id for m in public_hits] == ['redacted']
+    secret_hits = await source.search(
+        'classified_unicorn_secret', conversation_id=None, run_id=None, limit=5, context_lines=0
+    )
+    assert secret_hits == []
+
+
+async def test_indexed_state_part_survives_after_long_prompt(
+    indexed_fixture: _IndexedFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A surviving `StatePart` after a >32 KiB prompt is verified per-component in Stage 2 (not truncated away)."""
+    store = indexed_fixture.store
+    long_prompt = 'padding ' * 5_000  # > 32 KiB
+    messages: list[ModelMessage] = [
+        ModelRequest(
+            parts=[
+                UserPromptPart(long_prompt),
+                StatePart(key='plan', content='surviving_tail_narwhal', source=UserSource(), on_change='rewrite'),
+            ]
+        ),
+        ModelRequest(
+            parts=[
+                UserPromptPart('user_match_fox'),
+                StatePart(key='note', content='unrelated_state_text', source=UserSource(), on_change='append'),
+            ]
+        ),
+        ModelResponse(parts=[TextPart('ok')]),
+    ]
+    await _save(store, 'long-state', messages, scope='ada')
+    source = ConversationStoreHistorySource(store, conversation_scope='ada')
+    hits = await source.search('surviving_tail_narwhal', conversation_id=None, run_id=None, limit=5, context_lines=0)
+    assert [m.conversation_id for m in hits] == ['long-state']
+
+    # Query matching both base text and surviving StatePart on the same entry merges without duplicating candidate.
+    both_hits = await source.search(
+        'padding surviving_tail_narwhal', conversation_id=None, run_id=None, limit=5, context_lines=0
+    )
+    assert [m.conversation_id for m in both_hits] == ['long-state']
+
+    # Entry whose UserPromptPart matches while its StatePart does not still matches in Stage 2.
+    user_hits = await source.search('user_match_fox', conversation_id=None, run_id=None, limit=5, context_lines=0)
+    assert [m.conversation_id for m in user_hits] == ['long-state']
+
+    # Punctuation-only query with run_id returns empty cleanly across both SQLite and Postgres.
+    assert await source.search('!!!', conversation_id=None, run_id='r-none', limit=5, context_lines=0) == []
+
+    # Concurrent rewrite between Stage 1 and Stage 2: Stage 2 drops stale hit whose loaded message no longer matches.
+    real_load = store.load_entries
+
+    async def stale_load(conversation_id: str, *, scope: str | None = None) -> list[ConversationEntry] | None:
+        loaded = await real_load(conversation_id, scope=scope)
+        if loaded is None:
+            return None  # pragma: no cover
+        return [
+            ConversationEntry(
+                id=entry.id,
+                parent_id=entry.parent_id,
+                message=ModelRequest(parts=[UserPromptPart('rewritten_away')]),
+            )
+            for entry in loaded
+        ]
+
+    monkeypatch.setattr(store, 'load_entries', stale_load)
+    assert await source.search('user_match_fox', conversation_id=None, run_id=None, limit=5, context_lines=0) == []
+
+
+async def test_indexed_state_candidate_cap_and_merged_cap(
+    indexed_fixture: _IndexedFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """State-only hits and merged base+state hits enforce `MAX_INDEX_CANDIDATES` and report `total_messages=None`."""
+    store = indexed_fixture.store
+    for i in range(4):
+        await _save(
+            store,
+            f'state-only-{i}',
+            [
+                ModelRequest(
+                    parts=[
+                        StatePart(
+                            key=f'k{i}',
+                            content=f'common_state_token {"rare_state_eagle" if i == 3 else "filler"}',
+                            source=UserSource(),
+                            on_change='append',
+                        )
+                    ]
+                )
+            ],
+            scope='ada',
+        )
+    # Also add 2 base-text entries matching `common_state_token` so merged base+state exceeds cap=2.
+    await _save(store, 'base-a', _turn('common_state_token base_a', 'ok'), scope='ada')
+    await _save(store, 'base-b', _turn('common_state_token base_b', 'ok'), scope='ada')
+
+    source = ConversationStoreHistorySource(store, conversation_scope='ada')
+    monkeypatch.setattr('pydantic_ai_harness.conversation_store._sqlite.MAX_INDEX_CANDIDATES', 2)
+    monkeypatch.setattr('pydantic_ai_harness.conversation_store._postgres.MAX_INDEX_CANDIDATES', 2)
+
+    # Single-term query: merged base (2) + state (2) > 2 -> capped and truncated.
+    single = await source.search('common_state_token', conversation_id=None, run_id=None, limit=10, context_lines=0)
+    assert len(single) == 2
+    assert single.total_messages is None
+
+    # Multi-term query: merged base + state > 2 -> sorted by combined IDF before capping so rare state hit wins.
+    multi = await source.search(
+        'common_state_token rare_state_eagle', conversation_id=None, run_id=None, limit=10, context_lines=0
+    )
+    assert len(multi) == 2
+    assert multi.total_messages is None
+    assert multi[0].conversation_id == 'state-only-3'
+
+    # State-only entry with ONLY a rewritten StatePart (searchable_live becomes 0 after rewrite resolution).
+    await _save(
+        store,
+        'only-rewritten-conv',
+        [
+            ModelRequest(
+                parts=[StatePart(key='solo', content='vanished_solo_ibex', source=UserSource(), on_change='rewrite')]
+            ),
+            ModelRequest(
+                parts=[StatePart(key='solo', content='replaced_solo', source=UserSource(), on_change='rewrite')]
+            ),
+        ],
+        scope='ada',
+    )
+    vanished = await source.search(
+        'vanished_solo_ibex', conversation_id='only-rewritten-conv', run_id=None, limit=5, context_lines=0
+    )
+    assert vanished == []
+
+
+async def test_indexed_state_resolution_bounded_by_query_terms() -> None:
+    """Non-matching `StatePart` rows are never fetched; matching queries only fetch metadata for matching keys."""
+    # Seed a conversation with 40 unrelated StatePart turns + 1 target StatePart + 1 target base turn.
+    messages: list[ModelMessage] = []
+    for i in range(40):
+        messages.append(
+            ModelRequest(
+                parts=[
+                    StatePart(
+                        key=f'unrelated_{i}',
+                        content=f'unrelated_state_noise_{i}',
+                        source=UserSource(),
+                        on_change='rewrite',
+                    )
+                ]
+            )
+        )
+    messages.append(
+        ModelRequest(
+            parts=[StatePart(key='target_key', content='state_needle_osprey', source=UserSource(), on_change='rewrite')]
+        )
+    )
+    messages.extend(_turn('base_needle_falcon', 'ack'))
+
+    # 1. SQLite: trace executed SQL to verify non-matching queries skip state metadata & chain walks completely.
+    conn = sqlite3.connect(':memory:', check_same_thread=False)
+    sqlite_store = SqliteConversationStore(connection=conn, search_index=True)
+    await _save(sqlite_store, 'big-state', messages, scope='ada')
+    sqlite_source = ConversationStoreHistorySource(sqlite_store, conversation_scope='ada')
+
+    traced_sql: list[str] = []
+    conn.set_trace_callback(traced_sql.append)
+    try:
+        base_hits = await sqlite_source.search(
+            'base_needle_falcon', conversation_id=None, run_id=None, limit=5, context_lines=0
+        )
+        assert [m.conversation_id for m in base_hits] == ['big-state']
+        assert not any('st.on_change' in sql for sql in traced_sql)
+        assert not any('chain (conversation_id, updated_at' in sql for sql in traced_sql)
+
+        traced_sql.clear()
+        state_hits = await sqlite_source.search(
+            'state_needle_osprey', conversation_id=None, run_id=None, limit=5, context_lines=0
+        )
+        assert [m.conversation_id for m in state_hits] == ['big-state']
+        meta_queries = [sql for sql in traced_sql if 'st.on_change' in sql]
+        assert len(meta_queries) == 1
+        assert 'target_key' in meta_queries[0]
+        assert 'unrelated_0' not in meta_queries[0]
+        assert len([sql for sql in traced_sql if 'chain (conversation_id, updated_at' in sql]) == 1
+    finally:
+        conn.set_trace_callback(None)
+        conn.close()
+
+    # 2. Postgres (via SqlitePool): verify the same query-bounded behavior on `pool.statements`.
+    pool = SqlitePool()
+    try:
+        pg_store = PostgresConversationStore(pool, table='bounded', search_index=True)
+        await _save(pg_store, 'big-state', messages, scope='ada')
+        pg_source = ConversationStoreHistorySource(pg_store, conversation_scope='ada')
+
+        pool.statements.clear()
+        pg_base_hits = await pg_source.search(
+            'base_needle_falcon', conversation_id=None, run_id=None, limit=5, context_lines=0
+        )
+        assert [m.conversation_id for m in pg_base_hits] == ['big-state']
+        assert not any('st.on_change' in sql for sql in pool.statements)
+        assert not any('chain (conversation_id, updated_at' in sql for sql in pool.statements)
+
+        pool.statements.clear()
+        pg_state_hits = await pg_source.search(
+            'state_needle_osprey', conversation_id=None, run_id=None, limit=5, context_lines=0
+        )
+        assert [m.conversation_id for m in pg_state_hits] == ['big-state']
+        assert len([sql for sql in pool.statements if 'st.on_change' in sql]) == 1
+        assert len([sql for sql in pool.statements if 'chain (conversation_id, updated_at' in sql]) == 1
+    finally:
+        pool.close()
 
 
 async def test_postgres_caller_connection_search_index() -> None:

@@ -93,16 +93,18 @@ at or above `media_threshold_bytes` (64 KiB by default) are externalized like st
   `conversation_messages`, and `conversation_branches`. A save writes its new entries and the record in one
   transaction. Deleting a conversation also deletes the entries and messages no other conversation's history or
   branches use, including the branches it left. Pass `search_index=True` (requires SQLite FTS5) to also maintain
-  `conversation_entry_search` and `conversation_entry_search_fts` for [`ConversationSearch`](../conversation_search/)
-  and backfill existing entries with `await store.reindex_search()`.
+  `conversation_entry_search`, `conversation_entry_search_state`, and their FTS5 virtual tables for
+  [`ConversationSearch`](../conversation_search/) and backfill existing entries with `await store.reindex_search()`.
+  Once those tables and triggers exist in a database, deleting conversations from it requires SQLite compiled with
+  FTS5 even through a `search_index=False` store until the trigger and search tables are dropped.
 - `PostgresConversationStore(pool, table='step_persistence', search_index=False)`, or with `connection=` in place of `pool`: tables `{table}_conv_records`,
   `{table}_conv_entries`, `{table}_conv_messages`, and `{table}_conv_branches`, which don't clash with `PostgresStepStore`'s, so the two
   can share a prefix. Saves and deletes work as for SQLite. A save, branch or fork that continues from
   an entry a concurrent delete is removing raises `ConversationConflict`; a message the delete is removing is written again.
   On a pool, each write sets `READ COMMITTED` itself, so a race with another write raises `ConversationConflict` or
   succeeds even on a pool that defaults to a stricter isolation level, where it would fail with a serialization error.
-  Pass `search_index=True` to also maintain `{table}_conv_entry_search` with a `GIN (tsv)` index (cleaned up via
-  `ON DELETE CASCADE`) and backfill existing entries with `await store.reindex_search()`.
+  Pass `search_index=True` to also maintain `{table}_conv_entry_search` and `{table}_conv_entry_state` with
+  `GIN (tsv)` indexes (cleaned up via `ON DELETE CASCADE`) and backfill existing entries with `await store.reindex_search()`.
 - `MongoConversationStore(client= or db_url=, database=...)`: collections `conversation_records`,
   `conversation_entries`, and `conversation_messages`. The store uses no transactions, so deleting a conversation
   deletes only its record: without one, it can't tell an entry no conversation uses from one a concurrent save or
