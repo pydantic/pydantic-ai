@@ -1451,7 +1451,7 @@ class StreamedRunResultSync(Generic[AgentDepsT, OutputDataT]):
         on each iteration.
 
         Raises [`UserError`][pydantic_ai.exceptions.UserError] when it needs more of a response that was only partly read,
-        because reading it was cancelled or failed, or the `run_stream_sync()` block was left early.
+        because reading it was cancelled or failed.
 
         Args:
             debounce_by: by how much (if at all) to debounce/group the output chunks by. `None` means no debouncing.
@@ -1473,7 +1473,7 @@ class StreamedRunResultSync(Generic[AgentDepsT, OutputDataT]):
             Result validators will NOT be called on the text result if `delta=True`.
 
         Raises [`UserError`][pydantic_ai.exceptions.UserError] when it needs more of a response that was only partly read,
-        because reading it was cancelled or failed, or the `run_stream_sync()` block was left early.
+        because reading it was cancelled or failed.
 
         Args:
             delta: if `True`, yield each chunk of text as it is received, if `False` (default), yield the full text
@@ -1494,7 +1494,7 @@ class StreamedRunResultSync(Generic[AgentDepsT, OutputDataT]):
         provider's terminal event.
 
         Raises [`UserError`][pydantic_ai.exceptions.UserError] when it needs more of a response that was only partly read,
-        because reading it was cancelled or failed, or the `run_stream_sync()` block was left early.
+        because reading it was cancelled or failed.
 
         Args:
             debounce_by: by how much (if at all) to debounce/group the response chunks by. `None` means no debouncing.
@@ -1511,7 +1511,7 @@ class StreamedRunResultSync(Generic[AgentDepsT, OutputDataT]):
         """Stream the whole response, validate and return it.
 
         Raises [`UserError`][pydantic_ai.exceptions.UserError] if the response was only partly read, because reading it
-        was cancelled or failed, or the `run_stream_sync()` block was left early.
+        was cancelled or failed.
         """
         return self._bridge.call(self._streamed_run_result.get_output)
 
