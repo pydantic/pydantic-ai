@@ -520,6 +520,27 @@ If the service returns responses that don't match the OpenAI API, such as tool c
 
 [`OpenAIProvider`][pydantic_ai.providers.openai.OpenAIProvider] also takes a `base_url`, but it's for OpenAI itself, or a transparent proxy to it: it assumes OpenAI's models and features, such as [`system` messages mid-conversation](#mid-conversation-system-messages), and sends OpenAI's encrypted reasoning and compaction items to the endpoint.
 
+### CLōD {#clod}
+
+[CLōD](https://clod.io) serves text, image, and video models through an [OpenAI-compatible Chat Completions API](https://clod.io/docs) at `https://api.clod.io/v1`. Pass your CLōD API key as `api_key`:
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
+
+provider = OpenAICompatibleProvider(
+    'clod',
+    base_url='https://api.clod.io/v1',
+    api_key='your-clod-api-key',
+)
+model = OpenAIChatModel('clod/gpt-oss-120b', provider=provider)
+agent = Agent(model)
+...
+```
+
+CLōD model IDs use the `clod/` prefix, for example `clod/gpt-oss-120b` and `clod/deepseek-v4-pro`. `GET https://api.clod.io/v1/models` [lists the current model IDs](https://clod.io/docs) and does not require an API key.
+
 ### GMI Cloud {#gmi-cloud}
 
 [GMI Cloud](https://www.gmicloud.ai/) serves models from many vendors through an [OpenAI-compatible Chat Completions API](https://docs.gmicloud.ai/inference-engine/api-reference/llm-api-reference) at `https://api.gmi-serving.com/v1`. Pass your [GMI Cloud API key](https://docs.gmicloud.ai/cluster-engine/user-management/api-keys) (`GMI_API_KEY` in their documentation) as `api_key`:
