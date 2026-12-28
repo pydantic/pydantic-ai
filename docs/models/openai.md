@@ -119,6 +119,27 @@ agent = Agent(model)
 
 For Grok deployments on Azure, see [Grok tool schemas](azure.md#grok-tool-schemas) for the `AzureProvider` route and the explicit custom-profile workaround with `OpenAIProvider`.
 
+### Jarbird
+
+[Jarbird](https://jarbird.com) is an OpenRouter-compatible router for `anthropic/*` and `openai/*` text models. Its `chat/completions` endpoint at `https://jarbird.com/api/v1` works with `OpenAIProvider` and `OpenAIChatModel`:
+
+```python {test="skip"}
+import os
+
+from pydantic_ai import Agent
+from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.providers.openai import OpenAIProvider
+
+provider = OpenAIProvider(
+    base_url='https://jarbird.com/api/v1',
+    api_key=os.environ['JARBIRD_API_KEY'],
+)
+model = OpenAIChatModel('anthropic/claude-sonnet-5.6', provider=provider)
+agent = Agent(model)
+```
+
+Jarbird applies a 0% beta markup, capped at OpenRouter list prices, and fails over between relays only before streaming starts. Ordinary relays can see prompts, so for sensitive calls pass `extra_body={'provider': {'zdr': True}}` to pin them to OpenRouter (see [Jarbird safety](https://jarbird.com/safety/)). Disclosure: this example was added by the jarbird-router-ops account, which is affiliated with Jarbird.
+
 ## Image generation
 
 Use [`ImageGenerator`][pydantic_ai.images.ImageGenerator] with an `openai:` image model for direct generation and
