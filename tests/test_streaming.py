@@ -9207,8 +9207,7 @@ async def test_get_output_after_leaving_run_stream_early():
 async def test_get_output_after_break_inside_run_stream():
     agent = Agent(FunctionModel(stream_function=_two_chunk_stream))
     async with agent.run_stream('go') as result:
-        async for _ in result.stream_text(debounce_by=None):
-            break
+        assert await anext(result.stream_text(debounce_by=None)) == 'Hello'
         assert await result.get_output() == 'Hello, world'
     assert await result.get_output() == 'Hello, world'
 
@@ -9323,17 +9322,17 @@ class _ReplayedModel(TestModel):
             yield _StreamedThenFailed(
                 response, model_request_parameters=model_request_parameters, error=ConnectionError('provider broke')
             )
-            return
-        events: bool | list[ModelResponseStreamEvent] = self.replay == 'parts'
-        if self.replay == 'recorded events':
-            events = [
-                PartStartEvent(index=0, part=parts[0]),
-                FinalResultEvent(tool_name=None, tool_call_id=None),
-                PartStartEvent(index=1, part=parts[1]),
-            ]
-        yield models.CompletedStreamedResponse(
-            response, model_request_parameters=model_request_parameters, replay_events=events
-        )
+        else:
+            events: bool | list[ModelResponseStreamEvent] = self.replay == 'parts'
+            if self.replay == 'recorded events':
+                events = [
+                    PartStartEvent(index=0, part=parts[0]),
+                    FinalResultEvent(tool_name=None, tool_call_id=None),
+                    PartStartEvent(index=1, part=parts[1]),
+                ]
+            yield models.CompletedStreamedResponse(
+                response, model_request_parameters=model_request_parameters, replay_events=events
+            )
 
 
 @pytest.mark.parametrize('replay', ['parts', 'nothing'])
@@ -9387,7 +9386,7 @@ async def _read_catching(events: AsyncIterable[AgentStreamEvent], *errors: type[
 
 async def test_run_handler_catching_usage_limit_keeps_the_error():
     async def stream_function(_messages: list[ModelMessage], _info: AgentInfo) -> AsyncIterator[str]:
-        for _ in range(30):
+        while True:
             yield 'word '
 
     async def handler(_ctx: RunContext, events: AsyncIterable[AgentStreamEvent]) -> None:
