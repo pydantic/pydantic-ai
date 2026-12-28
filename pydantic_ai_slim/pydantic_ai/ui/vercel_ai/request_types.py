@@ -18,6 +18,7 @@ from pydantic import (
     Tag,
     model_serializer,
 )
+from pydantic.json_schema import SkipJsonSchema
 
 from ..._utils import is_str_dict
 from ._models import CamelBaseModel
@@ -461,26 +462,17 @@ def _implied_tool_state(part: dict[str, object]) -> str:
     return 'input-streaming'
 
 
-def _part_tag(value: object) -> str | None:
-    """Pick the one `UIMessagePart` model a part is validated against.
-
-    An undiscriminated union reports every member's errors for each invalid part.
-    """
-    kind: object
-    state: object
-    if is_str_dict(value):
-        kind = value.get('type')
-        state = value['state'] if 'state' in value else _implied_tool_state(value)
-    else:
-        kind, state = getattr(value, 'type', None), getattr(value, 'state', None)
-    if not isinstance(kind, str):
-        return None
-    if kind.startswith('data-'):
-        return 'data'
-    if kind == 'dynamic-tool' or kind.startswith('tool-'):
-        family = 'dynamic-tool' if kind == 'dynamic-tool' else 'tool'
-        return f'{family}:{state}' if isinstance(state, str) else family
-    return kind
+def _implied_part_type(part: dict[str, object]) -> str:
+    """The `type` of a part that leaves it out, which only the models with a default `type` allow."""
+    if 'toolName' in part or 'tool_name' in part:
+        return 'dynamic-tool'
+    if 'text' in part:
+        return 'reasoning' if 'id' in part else 'text'
+    if 'sourceId' in part or 'source_id' in part:
+        return 'source-url' if 'url' in part else 'source-document'
+    if 'url' in part:
+        return 'file'
+    return 'step-start'
 
 
 def _member_tag(model: type[BaseUIPart]) -> str:
@@ -492,11 +484,57 @@ def _member_tag(model: type[BaseUIPart]) -> str:
     return f'{model.model_fields["type"].default}'
 
 
+_PART_TAGS: dict[type[object], str] = {model: _member_tag(model) for model in get_args(UIMessagePart)}
+
+_PYTHON_VALUE_TAG = 'python-value'
+"""Tag of the plain `UIMessagePart` union, for values no request body can hold."""
+
+
+def _part_tag(value: object) -> str | None:
+    """Pick the one `UIMessagePart` model a part is validated against.
+
+    An undiscriminated union reports every member's errors for each invalid part.
+    """
+    if is_str_dict(value):
+        return _dict_part_tag(value)
+    if value is None or isinstance(value, str | bytes | int | float | list):
+        return None
+    for cls in type(value).__mro__:
+        if tag := _PART_TAGS.get(cls):
+            return tag
+    # A mapping that isn't a `dict`, or an object read with `from_attributes`.
+    return _PYTHON_VALUE_TAG
+
+
+def _dict_part_tag(value: dict[str, object]) -> str | None:
+    """The tag of a part given as a `dict`, as every part of a request body is."""
+    kind = value['type'] if 'type' in value else _implied_part_type(value)
+    if not isinstance(kind, str):
+        return None
+    # A `(str, Enum)` member formats as its name, not its value.
+    kind = str.__str__(kind)
+    if kind == _PYTHON_VALUE_TAG:
+        return None
+    if kind.startswith('data-'):
+        return 'data'
+    if kind == 'dynamic-tool' or kind.startswith('tool-'):
+        family = 'dynamic-tool' if kind == 'dynamic-tool' else 'tool'
+        state = value['state'] if 'state' in value else _implied_tool_state(value)
+        return f'{family}:{str.__str__(state)}' if isinstance(state, str) else family
+    return kind
+
+
 if TYPE_CHECKING:
     _TaggedUIMessagePart = UIMessagePart
 else:
     _TaggedUIMessagePart = Annotated[
-        Union[tuple(Annotated[model, Tag(_member_tag(model))] for model in get_args(UIMessagePart))],  # noqa: UP007
+        Union[
+            (
+                *(Annotated[model, Tag(tag)] for model, tag in _PART_TAGS.items()),
+                # Left out of the JSON schema, which describes what a request body can hold.
+                Annotated[SkipJsonSchema[UIMessagePart], Tag(_PYTHON_VALUE_TAG)],
+            )
+        ],
         Discriminator(_part_tag),
     ]
 

@@ -7,9 +7,9 @@ import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import KW_ONLY, InitVar, dataclass, field
 from functools import cached_property, partial
-from typing import TYPE_CHECKING, Any, Literal, TypeAlias, assert_never, cast
+from typing import TYPE_CHECKING, Annotated, Any, Literal, TypeAlias, assert_never, cast
 
-from pydantic import TypeAdapter, ValidationError
+from pydantic import Field, TypeAdapter, ValidationError
 
 from pydantic_ai._utils import is_str_dict as _is_str_dict
 
@@ -171,7 +171,7 @@ if TYPE_CHECKING:
 __all__ = ['VercelAIAdapter']
 
 request_data_ta: TypeAdapter[RequestData] = TypeAdapter(RequestData)
-_ui_messages_ta: TypeAdapter[list[UIMessage]] = TypeAdapter(list[UIMessage])
+_ui_messages_ta: TypeAdapter[list[UIMessage]] = TypeAdapter(Annotated[list[UIMessage], Field(fail_fast=True)])
 
 _MEDIA_PREFIX_TO_URL_TYPE: dict[str, type[ImageUrl | AudioUrl | VideoUrl]] = {
     'image': ImageUrl,

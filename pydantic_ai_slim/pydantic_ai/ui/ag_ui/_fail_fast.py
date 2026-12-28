@@ -7,10 +7,12 @@ subclassed, with the same names and fields.
 
 from collections.abc import Mapping
 from types import UnionType
-from typing import Annotated, TypeVar, Union, get_args, get_origin
+from typing import TYPE_CHECKING, Annotated, TypeVar, Union, get_args, get_origin
 
 from ag_ui.core import AssistantMessage, Message, RunAgentInput, ToolMessage, UserMessage
-from pydantic import BaseModel, Field, create_model
+from pydantic import BaseModel, Field, TypeAdapter, create_model
+
+from ..._utils import is_list
 
 _ModelT = TypeVar('_ModelT', bound=BaseModel)
 
@@ -41,21 +43,42 @@ _PUBLIC_MESSAGES: dict[type[BaseModel], type[BaseModel]] = {
     _fail_fast_model(public): public for public in (UserMessage, ToolMessage, AssistantMessage)
 }
 _substitutes = {public: private for private, public in _PUBLIC_MESSAGES.items()}
-_Message = Annotated[
-    Union[tuple(_substitutes.get(member, member) for member in get_args(_message_union))],  # noqa: UP007
-    _discriminator,
-]
+if TYPE_CHECKING:
+    _Message = Message
+else:
+    _Message = Annotated[
+        Union[tuple(_substitutes.get(member, member) for member in get_args(_message_union))],  # noqa: UP007
+        _discriminator,
+    ]
 _FailFastRunAgentInput = _fail_fast_model(RunAgentInput, {'messages': list[_Message]})
 
 
-def _as_public(run_input: RunAgentInput) -> RunAgentInput:
+_messages_ta: TypeAdapter[list[Message]] = TypeAdapter(Annotated[list[_Message], Field(fail_fast=True)])
+_message_instances_ta: TypeAdapter[list[Message]] = TypeAdapter(Annotated[list[Message], Field(fail_fast=True)])
+
+
+def _restore_public_classes(messages: list[Message]) -> None:
     # The subclasses add no fields, so swapping the class back is exact. Left in place, a message would
     # compare unequal to the same message built with the public class.
-    for message in run_input.messages:
+    for message in messages:
         if public := _PUBLIC_MESSAGES.get(type(message)):
             object.__setattr__(message, '__class__', public)
+
+
+def _as_public(run_input: RunAgentInput) -> RunAgentInput:
+    _restore_public_classes(run_input.messages)
     object.__setattr__(run_input, '__class__', RunAgentInput)
     return run_input
+
+
+def validate_messages(value: object) -> list[Message]:
+    """Validate a list of messages, failing fast on each list."""
+    # The subclasses reject an instance of the public class they derive from, which only Python code can pass.
+    if is_list(value) and any(isinstance(item, BaseModel) for item in value):
+        return _message_instances_ta.validate_python(value)
+    messages = _messages_ta.validate_python(value)
+    _restore_public_classes(messages)
+    return messages
 
 
 def validate_run_input_json(body: bytes) -> RunAgentInput:

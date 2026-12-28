@@ -6,8 +6,11 @@ Not VCR tests: request validation makes no model request.
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator
-from typing import NotRequired
+from collections import UserDict
+from collections.abc import Callable, Iterator
+from enum import Enum
+from types import SimpleNamespace
+from typing import NotRequired, get_args
 
 import pytest
 from inline_snapshot import snapshot
@@ -21,14 +24,30 @@ from pydantic_ai.models.test import TestModel
 from .conftest import try_import
 
 with try_import() as imports_successful:
-    from ag_ui.core import AssistantMessage, RunAgentInput, ToolMessage, UserMessage
+    from ag_ui.core import (
+        ActivityMessage,
+        AssistantMessage,
+        RunAgentInput,
+        TextInputContent,
+        ToolMessage,
+        UserMessage,
+    )
     from starlette.requests import Request
 
-    from pydantic_ai.ui.ag_ui import AGUIAdapter
-    from pydantic_ai.ui.ag_ui._fail_fast import _FailFastRunAgentInput  # pyright: ignore[reportPrivateUsage]
+    from pydantic_ai.ui._web.api import ChatRequestExtra
+    from pydantic_ai.ui.ag_ui import AGUIAdapter, _fail_fast
     from pydantic_ai.ui.vercel_ai import VercelAIAdapter
-    from pydantic_ai.ui.vercel_ai._adapter import request_data_ta
-    from pydantic_ai.ui.vercel_ai.request_types import TextUIPart, UIMessage
+    from pydantic_ai.ui.vercel_ai._adapter import (
+        _ui_messages_ta,  # pyright: ignore[reportPrivateUsage]
+        request_data_ta,
+    )
+    from pydantic_ai.ui.vercel_ai.request_types import (
+        DataUIPart,
+        TextUIPart,
+        ToolInputAvailablePart,
+        UIMessage,
+        UIMessagePart,
+    )
 
 pytestmark = pytest.mark.skipif(not imports_successful(), reason='ag-ui-protocol or starlette not installed')
 
@@ -96,14 +115,17 @@ def lists(schema: object) -> Iterator[dict[str, object]]:
             yield from lists(value)
 
 
-@pytest.mark.parametrize('adapter', ['ag-ui', 'vercel-ai'])
-def test_every_list_a_client_sends_fails_fast(adapter: str) -> None:
+@pytest.mark.parametrize('validator', ['ag-ui', 'ag-ui-enqueued', 'vercel-ai', 'vercel-ai-enqueued', 'web-chat'])
+def test_every_list_a_client_sends_fails_fast(validator: str) -> None:
     """A list without `fail_fast` costs one error per invalid item."""
-    if adapter == 'ag-ui':
-        schema = _FailFastRunAgentInput.__pydantic_core_schema__
-    else:
-        schema = request_data_ta.core_schema
-    found = list(lists(schema))
+    schemas = {
+        'ag-ui': lambda: _fail_fast._FailFastRunAgentInput.__pydantic_core_schema__,  # pyright: ignore[reportPrivateUsage]
+        'ag-ui-enqueued': lambda: _fail_fast._messages_ta.core_schema,  # pyright: ignore[reportPrivateUsage]
+        'vercel-ai': lambda: request_data_ta.core_schema,
+        'vercel-ai-enqueued': lambda: _ui_messages_ta.core_schema,
+        'web-chat': lambda: ChatRequestExtra.__pydantic_core_schema__,
+    }
+    found = list(lists(schemas[validator]()))
 
     assert found
     assert [item for item in found if not item.get('fail_fast')] == []
@@ -142,6 +164,9 @@ def test_ag_ui_parsed_request_is_made_of_the_public_classes() -> None:
         pytest.param(vercel_body(1, 2, 3), id='messages'),
         pytest.param(vercel_body({'id': 'm', 'role': 'user', 'parts': [1, 2, 3]}), id='parts'),
         pytest.param(vercel_part(type='hologram'), id='unknown-type'),
+        pytest.param(vercel_part(type=5), id='non-string-type'),
+        # The tag of the choice that validates Python values, which a client must not reach.
+        pytest.param(vercel_part(type='python-value'), id='internal-tag'),
         pytest.param(vercel_part(type='tool-x', toolCallId='c', state=['input-streaming']), id='non-string-state'),
     ],
 )
@@ -182,7 +207,7 @@ def test_vercel_ai_tool_part_without_a_state(fields: dict[str, object], state: s
 
 def test_vercel_ai_rejects_a_part_that_is_not_one_of_the_part_models() -> None:
     with pytest.raises(ValidationError) as exc_info:
-        UIMessage.model_validate({'id': 'm', 'role': 'user', 'parts': [TextUIPart(text='a'), object()]})
+        UIMessage.model_validate({'id': 'm', 'role': 'user', 'parts': [TextUIPart(text='a'), 1]})
 
     assert [error['type'] for error in exc_info.value.errors()] == ['union_tag_not_found']
 
@@ -198,3 +223,112 @@ async def test_error_list_is_replaced_by_a_count_above_ten(count: int) -> None:
         assert [(error['type'], error.get('input')) for error in errors] == [('extra_forbidden', 1)] * 10
     else:
         assert errors == snapshot([{'type': 'too_many_errors', 'loc': [], 'msg': '11 validation errors'}])
+
+
+class _UserDict(UserDict[str, object]):
+    pass
+
+
+class _State(str, Enum):  # noqa: UP042  # `StrEnum` formats as its value, which would hide the case
+    AVAILABLE = 'input-available'
+
+
+@pytest.mark.parametrize(
+    'part',
+    [
+        pytest.param({}, id='empty'),
+        pytest.param({'text': 'a'}, id='text'),
+        pytest.param({'text': 'a', 'id': 'r'}, id='reasoning'),
+        pytest.param({'sourceId': 's', 'url': 'u'}, id='source-url'),
+        pytest.param({'source_id': 's', 'mediaType': 'a/b', 'title': 't'}, id='source-document'),
+        pytest.param({'mediaType': 'a/b', 'url': 'u'}, id='file'),
+        pytest.param({'toolName': 'n', 'toolCallId': 'c'}, id='dynamic-tool'),
+        pytest.param({'tool_name': 'n', 'tool_call_id': 'c', 'input': 1, 'output': 2}, id='dynamic-tool-output'),
+        pytest.param({'type': 'tool-x', 'toolCallId': 'c', 'state': _State.AVAILABLE}, id='enum-state'),
+    ],
+)
+def test_vercel_ai_part_is_read_like_the_plain_union(part: dict[str, object]) -> None:
+    """`type` has a default on most part models, so a part may leave it out."""
+    _assert_same_as_plain_union(part)
+
+
+def _reassigned_state() -> ToolInputAvailablePart:
+    part = ToolInputAvailablePart(type='tool-x', tool_call_id='c')
+    setattr(part, 'state', 'approval-requested')
+    return part
+
+
+def _subclass_with_its_own_type() -> object:
+    class Chart(DataUIPart):
+        type: str = 'chart'
+
+    return Chart(data=1)
+
+
+@pytest.mark.parametrize(
+    'make_part',
+    [
+        pytest.param(_subclass_with_its_own_type, id='subclass-with-its-own-type'),
+        pytest.param(_reassigned_state, id='reassigned-state'),
+        pytest.param(lambda: TextUIPart.model_construct(text='a'), id='model-construct'),
+        pytest.param(lambda: _UserDict(text='a'), id='mapping'),
+    ],
+)
+def test_vercel_ai_python_part_is_read_like_the_plain_union(make_part: Callable[[], object]) -> None:
+    _assert_same_as_plain_union(make_part())
+
+
+@pytest.mark.parametrize(
+    'attributes',
+    [
+        pytest.param({'text': 'a'}, id='text'),
+        pytest.param({'type': 'tool-x', 'tool_call_id': 'c'}, id='tool-without-state'),
+    ],
+)
+def test_vercel_ai_part_read_from_attributes(attributes: dict[str, object]) -> None:
+    _assert_same_as_plain_union(SimpleNamespace(**attributes), from_attributes=True)
+
+
+def _assert_same_as_plain_union(part: object, *, from_attributes: bool = False) -> None:
+    expected = TypeAdapter(UIMessagePart).validate_python(part, from_attributes=from_attributes)
+    message = UIMessage.model_validate({'id': 'm', 'role': 'user', 'parts': [part]}, from_attributes=from_attributes)
+
+    (actual,) = message.parts
+    assert type(actual) is type(expected)
+    assert actual.model_fields_set == expected.model_fields_set
+    assert actual.model_dump(mode='json') == expected.model_dump(mode='json')
+
+
+def test_vercel_ai_message_dumped_without_defaults_loads_again() -> None:
+    message = UIMessage(id='m', role='user', parts=[TextUIPart(text='a')])
+
+    assert UIMessage.model_validate_json(message.model_dump_json(exclude_defaults=True)) == message
+
+
+@pytest.mark.parametrize(
+    'part',
+    [
+        pytest.param({'text': 'a', 'state': 1}, id='bad-state'),
+        pytest.param({f'key{i}': 1 for i in range(3)}, id='unknown-keys'),
+    ],
+)
+async def test_vercel_ai_part_without_a_type_is_validated_against_one_model(part: dict[str, object]) -> None:
+    status, errors = await post(VercelAIAdapter, vercel_part(**part))
+
+    assert status == 422
+    assert {error['loc'][-2] for error in errors} == {'step-start' if 'key0' in part else 'text'}
+
+
+def test_vercel_ai_part_schema_lists_only_the_part_models() -> None:
+    schema = UIMessage.model_json_schema()
+
+    assert len(schema['properties']['parts']['items']['oneOf']) == len(get_args(UIMessagePart))
+
+
+@pytest.mark.parametrize('content', ['hi', TextInputContent(type='text', text='hi')])
+def test_ag_ui_enqueued_messages_accept_message_instances(content: str | TextInputContent) -> None:
+    """A history built in Python can hold message instances in the activity."""
+    message = UserMessage(id='u', content=content if isinstance(content, str) else [content])
+    activity = ActivityMessage(id='a', activity_type='pydantic_ai_enqueued_messages', content={'messages': [message]})
+
+    assert AGUIAdapter.load_messages([activity])

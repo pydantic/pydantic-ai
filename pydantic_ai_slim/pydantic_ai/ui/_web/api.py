@@ -1,9 +1,9 @@
 """API routes for the web chat UI."""
 
 from collections.abc import Mapping, Sequence
-from typing import Literal, TypeVar
+from typing import Annotated, Literal, TypeVar
 
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, Field, ValidationError
 from pydantic.alias_generators import to_camel
 from starlette.applications import Starlette
 from starlette.requests import Request
@@ -75,7 +75,7 @@ class ChatRequestExtra(BaseModel, extra='ignore', alias_generator=to_camel):
 
     model: str | None = None
     """Model ID selected by the user, e.g. 'openai:gpt-5'. Maps to JSON field 'model'."""
-    builtin_tools: list[str] = []
+    builtin_tools: Annotated[list[str], Field(fail_fast=True)] = []
     """Tool IDs selected by the user, e.g. ['web_search', 'code_execution']. Maps to JSON field 'builtinTools'."""
 
 
