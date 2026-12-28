@@ -334,8 +334,9 @@ For `BrowserUse`:
   With `cdp_url`, every call attaches to the same running browser, so calls
   sharing a `cdp_url` are not isolated from each other: they share its cookies,
   logins and tabs. Calls that run at the same time can work in the same tab, and
-  one call can close tabs another opened. Give each concurrent call, and each
-  user, a browser of its own.
+  one call can close tabs another opened. Give each user a `BrowserUse` with a
+  browser of its own. If its calls can overlap, use `session_scope='agent'`,
+  which runs the calls of that one `BrowserUse` one at a time.
 - `'agent'`: one session is kept alive and reused across calls; tabs,
   logins, and page state carry over, and `browse_web` is registered as a
   [sequential tool](../tools-advanced.md#parallel-tool-calls-concurrency) so
