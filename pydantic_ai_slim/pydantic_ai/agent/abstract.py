@@ -2840,7 +2840,7 @@ class _RealtimeSessionResolution(Generic[AgentDepsT]):
 
 def _accepts_message_history(answer_webrtc_offer: Callable[..., Any]) -> bool:
     """Whether a model's `answer_webrtc_offer` takes `message_history`, which was added after models could override it."""
-    parameters = inspect.signature(answer_webrtc_offer).parameters.values()
+    parameters = _utils.get_signature(answer_webrtc_offer).parameters.values()
     return any(p.name == 'message_history' or p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters)
 
 

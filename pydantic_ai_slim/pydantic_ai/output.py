@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import copy
-import inspect
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Generic, Literal, Protocol, TypeGuard, cast, overload
@@ -564,7 +563,7 @@ def _requires_arguments(value: Any) -> bool:
     if not callable(value):
         return False
     try:
-        parameters = inspect.signature(value).parameters.values()
+        parameters = _utils.get_signature(value).parameters.values()
     except (TypeError, ValueError):
         # Some C callables have no introspectable signature; assume the best and let the call speak for itself.
         return False

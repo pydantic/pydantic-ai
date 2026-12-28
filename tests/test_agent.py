@@ -2,6 +2,7 @@ import asyncio
 import inspect
 import json
 import re
+import runpy
 import sys
 import threading
 from collections import defaultdict
@@ -9,6 +10,7 @@ from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callab
 from contextlib import AbstractContextManager, asynccontextmanager, nullcontext
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from pathlib import Path
 from types import FrameType, SimpleNamespace
 from typing import TYPE_CHECKING, Annotated, Any, Final, Generic, Literal, NewType, Optional, Self, TypeVar, Union
 
@@ -117,6 +119,8 @@ from pydantic_graph import End
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.canonical_system_utils import StampedModel
 from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
+
+from .lazy_hint_utils import lazy_hint_source
 
 if TYPE_CHECKING:
     from pydantic_ai.models.openai import OpenAIChatModel
@@ -18352,3 +18356,76 @@ def test_tool_sync_function_returning_coroutine():
 
     result = agent.run_sync('Hello')
     assert result.output == snapshot('tool result value')
+
+
+def test_system_prompt_type_checking_only_hint(tmp_path: Path):
+    """A system prompt function hinted with a `TYPE_CHECKING`-only import runs.
+
+    Not a VCR test: the parameters are counted in process, so there is no provider exchange to record.
+    """
+    module = tmp_path / 'lazy_system_prompt.py'
+    module.write_text(
+        lazy_hint_source(
+            'from typing import TYPE_CHECKING\n'
+            'if TYPE_CHECKING:\n'
+            '    from pydantic_ai import RunContext\n'
+            'def system_prompt(ctx: RunContext) -> str:\n'
+            "    return f'Step {ctx.run_step}.'\n"
+        )
+    )
+    namespace = runpy.run_path(str(module))
+
+    agent = Agent(TestModel())
+    agent.system_prompt(namespace['system_prompt'])
+
+    request = agent.run_sync('Hello').all_messages()[0]
+    assert isinstance(request, ModelRequest)
+    assert [part.content for part in request.parts if isinstance(part, SystemPromptPart)] == ['Step 0.']
+
+
+def test_instructions_type_checking_only_hint(tmp_path: Path):
+    """An instructions function hinted with a `TYPE_CHECKING`-only import runs.
+
+    Not a VCR test: the parameters are counted in process, so there is no provider exchange to record.
+    """
+    module = tmp_path / 'lazy_instructions.py'
+    module.write_text(
+        lazy_hint_source(
+            'from typing import TYPE_CHECKING\n'
+            'if TYPE_CHECKING:\n'
+            '    from pydantic_ai import RunContext\n'
+            'def instructions(ctx: RunContext) -> str:\n'
+            "    return f'Step {ctx.run_step}.'\n"
+        )
+    )
+    namespace = runpy.run_path(str(module))
+
+    agent = Agent(TestModel())
+    agent.instructions(namespace['instructions'])
+
+    request = agent.run_sync('Hello').all_messages()[0]
+    assert isinstance(request, ModelRequest)
+    assert request.instructions == 'Step 1.'
+
+
+def test_output_validator_type_checking_only_hint(tmp_path: Path):
+    """An output validator hinted with a `TYPE_CHECKING`-only import runs.
+
+    Not a VCR test: the parameters are counted in process, so there is no provider exchange to record.
+    """
+    module = tmp_path / 'lazy_output_validator.py'
+    module.write_text(
+        lazy_hint_source(
+            'from typing import TYPE_CHECKING\n'
+            'if TYPE_CHECKING:\n'
+            '    from pydantic_ai import RunContext\n'
+            'def validate(ctx: RunContext, output: str) -> str:\n'
+            "    return f'{output} at step {ctx.run_step}'\n"
+        )
+    )
+    namespace = runpy.run_path(str(module))
+
+    agent = Agent(TestModel(custom_output_text='done'))
+    agent.output_validator(namespace['validate'])
+
+    assert agent.run_sync('Hello').output == 'done at step 1'

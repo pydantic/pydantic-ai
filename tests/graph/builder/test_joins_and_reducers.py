@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import runpy
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -17,6 +19,8 @@ from pydantic_graph.join import (
     reduce_list_append,
     reduce_null,
 )
+
+from ...lazy_hint_utils import lazy_hint_source
 
 
 @dataclass
@@ -496,3 +500,41 @@ async def test_reduce_first_value_keeps_side_effect_of_cancelled_sibling():
     # side-effect line and never recorded. The winner writes only after the event is set, so it
     # always trails the surviving side effect.
     assert state.completed == ['effect-then-suspend', 'winner']
+
+
+async def test_join_reducer_type_checking_only_hint(tmp_path: Path):
+    """A join reducer hinted with `TYPE_CHECKING`-only names runs.
+
+    Not a VCR test: the parameters are counted in process, so there is no provider exchange to record.
+    """
+    module = tmp_path / 'lazy_join_reducer.py'
+    module.write_text(
+        lazy_hint_source(
+            'from typing import TYPE_CHECKING\n'
+            'if TYPE_CHECKING:\n'
+            '    LazyInt = int\n'
+            'def add(current: LazyInt, inputs: LazyInt) -> int:\n'
+            '    return current + inputs\n'
+        )
+    )
+    namespace = runpy.run_path(str(module))
+
+    g = GraphBuilder(output_type=int)
+
+    @g.step
+    async def source(ctx: StepContext[None, None, None]) -> list[int]:
+        return [1, 2]
+
+    @g.step
+    async def process(ctx: StepContext[None, None, int]) -> int:
+        return ctx.inputs
+
+    total = g.join(namespace['add'], initial=0)
+    g.add(
+        g.edge_from(g.start_node).to(source),
+        g.edge_from(source).map().to(process),
+        g.edge_from(process).to(total),
+        g.edge_from(total).to(g.end_node),
+    )
+
+    assert await g.build().run() == 3

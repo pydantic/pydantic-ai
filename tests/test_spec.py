@@ -1,11 +1,13 @@
 """Tests for the shared _spec.py module."""
 
 import functools
+import runpy
 import sys
 import threading
 import warnings
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 from types import ModuleType
 from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Final, Literal, Protocol, Self
 
@@ -25,9 +27,11 @@ from pydantic_ai.capabilities import (
     SetToolMetadata,
     Thinking,
 )
+from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import AgentDepsT
 
 from .conftest import try_import
+from .lazy_hint_utils import lazy_hint_source
 
 with try_import() as jsonschema_imports_successful:
     from jsonschema.validators import validator_for
@@ -1434,3 +1438,34 @@ class TestBuildSchemaTypes:
             get_schema_target=lambda c: my_factory,
         )
         assert len(types) >= 1
+
+
+def test_type_checking_only_hint_from_spec_load(tmp_path: Path):
+    """A `from_spec` with a `TYPE_CHECKING`-only hint gets its argument as given.
+
+    Not a VCR test: the parameters are counted in process, so there is no provider exchange to record.
+    """
+    module = tmp_path / 'lazy_type_checking_only_hint_from_spec_load.py'
+    module.write_text(
+        lazy_hint_source(
+            'from dataclasses import dataclass\n'
+            'from typing import TYPE_CHECKING\n'
+            'if TYPE_CHECKING:\n'
+            '    from decimal import Decimal\n'
+            'from pydantic_ai.capabilities import AbstractCapability\n'
+            'values: list[object] = []\n'
+            '@dataclass\n'
+            'class FromSpec(AbstractCapability[object]):\n'
+            '    @classmethod\n'
+            '    def from_spec(cls, value: Decimal) -> AbstractCapability[object]:\n'
+            '        values.append(value)\n'
+            '        return cls()\n'
+        )
+    )
+    namespace = runpy.run_path(str(module))
+
+    Agent.from_spec(
+        {'capabilities': [{'FromSpec': '1.5'}]}, model=TestModel(), custom_capability_types=[namespace['FromSpec']]
+    )
+
+    assert namespace['values'] == ['1.5']

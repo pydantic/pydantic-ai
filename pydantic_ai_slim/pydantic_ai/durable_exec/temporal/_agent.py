@@ -294,7 +294,9 @@ class TemporalAgent(WrapperAgent[AgentDepsT, OutputDataT]):
             # Pass agent if the function accepts it (backward compat with old 6-arg callables)
             positional_kinds = {inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD}
             n_positional = sum(
-                1 for p in inspect.signature(temporalize_toolset_func).parameters.values() if p.kind in positional_kinds
+                1
+                for p in _utils.get_signature(temporalize_toolset_func).parameters.values()
+                if p.kind in positional_kinds
             )
             if n_positional > 6:
                 args = (*args, self.wrapped)

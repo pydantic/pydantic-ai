@@ -11,9 +11,11 @@ from __future__ import annotations as _annotations
 
 import asyncio
 import json
+import runpy
 from collections.abc import AsyncGenerator, AsyncIterator, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 import anyio
@@ -50,6 +52,7 @@ from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai.usage import UsageLimits
 
 from ..conftest import try_import
+from ..lazy_hint_utils import lazy_hint_source
 from ..realtime_connections import InferredConnection
 from .conftest import (
     REAL_SDP_OFFER,
@@ -1296,3 +1299,29 @@ async def test_azure_hang_up_redacts_echoed_header_value() -> None:
 
     assert exc_info.value.message == "Illegal header value '[redacted]'"
     assert isinstance(exc_info.value.__cause__, httpx2.LocalProtocolError)
+
+
+async def test_answer_webrtc_offer_override_type_checking_only_hint(tmp_path: Path):
+    """An `answer_webrtc_offer` override hinted with a `TYPE_CHECKING`-only import is still given the history.
+
+    Not a VCR test: the parameters are counted in process, so there is no provider exchange to record.
+    """
+    module = tmp_path / 'lazy_answer_webrtc_offer_override.py'
+    module.write_text(
+        lazy_hint_source(
+            'from typing import TYPE_CHECKING, Any\n'
+            'if TYPE_CHECKING:\n'
+            '    from pydantic_ai.realtime import WebRTCAnswer\n'
+            'class LazyHintSignalingModel(_SignalingModel):\n'
+            '    async def answer_webrtc_offer(self, sdp_offer: str, **kwargs: Any) -> WebRTCAnswer:\n'
+            '        return await super().answer_webrtc_offer(sdp_offer, **kwargs)\n'
+        )
+    )
+    namespace = runpy.run_path(str(module), init_globals={'_SignalingModel': _SignalingModel})
+
+    model = namespace['LazyHintSignalingModel']()
+    history = [ModelRequest.user_text_prompt('Earlier')]
+
+    await Agent().realtime(model, message_history=history).answer_webrtc_offer(SAMPLE_SDP_OFFER)
+
+    assert model.message_history

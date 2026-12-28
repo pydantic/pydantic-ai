@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import inspect
 from abc import ABCMeta
 from dataclasses import MISSING, Field, dataclass, fields
 from typing import Any
@@ -80,7 +79,7 @@ class BaseEvaluator(metaclass=_StrictABCMeta):
         still take one by name. An `__init__` that takes `*args`, `**kwargs` or a parameter no field or `InitVar`
         declares may fill any field, so then every field counts.
         """
-        parameters = inspect.signature(type(self)).parameters
+        parameters = _utils.get_signature(type(self)).parameters
         declared = type(self).__dataclass_fields__
         if any(p.kind in (p.VAR_POSITIONAL, p.VAR_KEYWORD) or p.name not in declared for p in parameters.values()):
             return list(fields(self))

@@ -14,18 +14,12 @@ from pydantic_ai.tools import RunContext
 _RUN_CONTEXT_NAME = re.compile(r'(?<!\w)RunContext\b')
 
 
-def takes_context(func: Callable[..., object], *, parameters: Sequence[inspect.Parameter] | None = None) -> bool | None:
+def takes_context(func: Callable[..., object], *, parameters: Sequence[inspect.Parameter]) -> bool | None:
     """Return whether a callback takes `(ctx, value)`, or `None` when either shape is ambiguous.
 
     Callers choose their policy for an unannotated or unresolvable optional-argument signature.
     Only the first annotation is resolved; other annotations may be imported only for typing.
-    Callers that already inspected the signature can reuse its parameters.
     """
-    if parameters is None:
-        try:
-            parameters = tuple(inspect.signature(func).parameters.values())
-        except ValueError:
-            return False
     positional = [
         parameter
         for parameter in parameters

@@ -1,9 +1,11 @@
 from __future__ import annotations as _annotations
 
 import asyncio
+import runpy
 from collections.abc import Awaitable, Generator, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -11,6 +13,7 @@ from pydantic import TypeAdapter
 
 from .._inline_snapshot import snapshot
 from ..conftest import try_import
+from ..lazy_hint_utils import lazy_hint_source
 
 with try_import() as imports_successful:
     from pydantic_evals.evaluators._run_evaluator import run_evaluator
@@ -479,3 +482,32 @@ async def test_run_evaluator_without_an_evaluator_span_leaves_the_current_span_a
         for span in capfire.exporter.exported_spans
         if (span.attributes or {}).get('logfire.span_type') != 'pending_span'
     ] == [('request', StatusCode.UNSET, 0)]
+
+
+def test_evaluator_as_spec_type_checking_only_hint(tmp_path: Path):
+    """`as_spec()` works for a field hinted with a `TYPE_CHECKING`-only import.
+
+    Not a VCR test: the parameters are counted in process, so there is no provider exchange to record.
+    """
+    module = tmp_path / 'lazy_evaluator_as_spec.py'
+    module.write_text(
+        lazy_hint_source(
+            'from dataclasses import dataclass, field\n'
+            'from typing import TYPE_CHECKING\n'
+            'if TYPE_CHECKING:\n'
+            '    from decimal import Decimal\n'
+            'from pydantic_evals.evaluators import Evaluator, EvaluatorContext\n'
+            '@dataclass\n'
+            'class Limit(Evaluator):\n'
+            '    limit: Decimal = field(init=False)\n'
+            '    def __init__(self, limit: Decimal):\n'
+            '        self.limit = limit\n'
+            '    def evaluate(self, ctx: EvaluatorContext) -> bool:\n'
+            '        raise NotImplementedError\n'
+        )
+    )
+    namespace = runpy.run_path(str(module))
+
+    spec = namespace['Limit'](1).as_spec()
+
+    assert spec.arguments == (1,)

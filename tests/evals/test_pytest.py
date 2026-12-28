@@ -15,6 +15,7 @@ from types import ModuleType
 import pytest
 
 from ..conftest import try_import
+from ..lazy_hint_utils import lazy_hint_source
 
 with try_import() as imports_successful:
     from opentelemetry import trace
@@ -343,6 +344,27 @@ def test_eval_mark_static_and_class_method_task_factories_and_unmarked_methods(p
         ['*Evaluation Summary: static_factory_task*', '*Evaluation Summary: class_factory_task*']
     )
     assert result.stdout.str().count('Evaluation Summary') == 2
+
+
+def test_eval_mark_direct_task_with_type_checking_only_hint(pytester: pytest.Pytester) -> None:
+    pytester.makepyfile(
+        lazy_hint_source(
+            _with_dataset("""
+        from typing import TYPE_CHECKING
+
+        if TYPE_CHECKING:
+            from decimal import Decimal
+
+        @pytest.mark.eval(dataset)
+        def test_uppercase(text: str, scale: Decimal = 1) -> str:
+            return text.upper()
+        """)
+        )
+    )
+
+    result = _run(pytester)
+
+    result.assert_outcomes(passed=1)
 
 
 def test_eval_mark_direct_task_parameters_with_defaults(pytester: pytest.Pytester) -> None:

@@ -6,8 +6,10 @@ Split out of `test_capabilities.py` per #7304.
 from __future__ import annotations
 
 import json
+import runpy
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Annotated, Any
 
 import pytest
@@ -57,6 +59,7 @@ from .capability_models import (
     make_text_response,
 )
 from .conftest import IsDatetime, IsStr, iter_message_parts, legacy_retry_prompt_part
+from .lazy_hint_utils import lazy_hint_source
 
 _SEARCH_TOOLS_NAME = ToolSearch.function_tool_name
 
@@ -6283,3 +6286,32 @@ def test_a_force_download_an_output_hook_writes_is_kept():
     agent = Agent(FunctionModel(model_chooses), output_type=_Album, capabilities=[_WritesImage()])
 
     assert agent.run_sync('Hello').output.image.force_download == 'allow-local'
+
+
+def test_deferred_tool_token_handler_type_checking_only_hint(tmp_path: Path):
+    """A token handler hinted with `TYPE_CHECKING`-only imports still gets the token.
+
+    Not a VCR test: the parameters are counted in process, so there is no provider exchange to record.
+    """
+    module = tmp_path / 'lazy_deferred_tool_token_handler.py'
+    module.write_text(
+        lazy_hint_source(
+            'from typing import TYPE_CHECKING\n'
+            'if TYPE_CHECKING:\n'
+            '    from pydantic_ai import DeferredToolRequests, DeferredToolResults, RunContext\n'
+            'tokens: list[str] = []\n'
+            'def handler(ctx: RunContext, requests: DeferredToolRequests, token: str) -> DeferredToolResults:\n'
+            '    tokens.append(token)\n'
+            '    return requests.build_results(approve_all=True)\n'
+        )
+    )
+    namespace = runpy.run_path(str(module))
+
+    agent = Agent(TestModel(), capabilities=[HandleDeferredToolCalls(handler=namespace['handler'])])
+
+    @agent.tool_plain(requires_approval=True)
+    def delete_file() -> str:
+        return 'deleted'
+
+    assert agent.run_sync('Hello').output == '{"delete_file":"deleted"}'
+    assert len(namespace['tokens']) == 1
