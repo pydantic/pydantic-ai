@@ -344,7 +344,7 @@ async def chat(request: Request) -> Response:
     return await VercelAIAdapter.dispatch_request(request, agent=agent)
 ```
 
-This app answers a request whose `Host` names `localhost` or `127.0.0.1`, on any port, and returns a `400` for any other, `[::1]` included.
+This app answers a request whose `Host` names `localhost` or `127.0.0.1`, on any port, and returns a `400` for any other, `[::1]` included. Before Starlette 1.7.0, `TrustedHostMiddleware` can't match a bracketed IPv6 host such as `[::1]`, so open an app bound to `::1` as `localhost`. From 1.7.0, list `'[::1]'` in `allowed_hosts` to accept it.
 
 The adapters apply a few defaults so that the authoritative state stays on your side:
 
