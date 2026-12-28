@@ -100,7 +100,10 @@ def test_bedrock_provider_timeout(env: TestEnv):
 
 
 def test_bedrock_provider_zero_timeout_argument_falls_back(env: TestEnv):
-    """botocore rejects a timeout of 0 at client creation, so `0` keeps falling back."""
+    """botocore rejects a timeout of 0 at client creation, so `0` keeps falling back.
+
+    Not a VCR test: provider construction sends no request, so this pins the botocore client config.
+    """
     env.set('AWS_DEFAULT_REGION', 'us-east-1')
     env.remove('AWS_READ_TIMEOUT')
     env.remove('AWS_CONNECT_TIMEOUT')
