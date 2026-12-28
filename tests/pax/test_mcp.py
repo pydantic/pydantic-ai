@@ -820,6 +820,9 @@ httpx2.alias_httpx()
 
 import pydantic_ai_pax.builtin_plugins.logfire_mcp
 import pydantic_ai_pax.builtin_plugins.posthog
+import pydantic_ai_pax.logfire_oauth
+import pydantic_ai_pax.mcp.client
 """
-    run = subprocess.run([sys.executable, '-c', script], capture_output=True, text=True)
+    env = {name: value for name, value in os.environ.items() if not name.startswith('COVERAGE_')}
+    run = subprocess.run([sys.executable, '-c', script], capture_output=True, text=True, env=env)
     assert run.returncode == 0, run.stderr
