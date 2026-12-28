@@ -1377,6 +1377,18 @@ def copied_data_kinds(text: str) -> list[str]:
     return list(kinds)
 
 
+def copied_tags(text: str, *, registered: bool = False) -> list[str]:
+    """The system-voice tags and data frames that `text` copies, once each.
+
+    With `registered`, a tag registered with `register_tag` that `text` opens or closes counts as a copied data
+    frame too (`registered_lookalike_tags`): only for a capability part's body, as `_body_lookalikes` passes it.
+    """
+    tags = lookalike_tags(text)
+    if registered:
+        tags.extend(tag for tag in registered_lookalike_tags(text) if tag not in tags)
+    return tags
+
+
 @dataclass
 class Lookalikes:
     """What the texts one author wrote in an item copy of the framework's frames, for that author's lookalike note."""
@@ -1393,22 +1405,20 @@ class Lookalikes:
     def __post_init__(self) -> None:
         self._known_kinds = set(self.kinds)
 
-    def add(self, text: str, *, registered: bool = False) -> bool:
-        """Add what `text` copies, and return whether it copies any frame.
+    def add(self, text: str) -> bool:
+        """Add what `text` copies, and return whether it copies any frame."""
+        tags = copied_tags(text)
+        self.record(text, tags)
+        return bool(tags)
 
-        With `registered`, a tag registered with `register_tag` that `text` opens or closes counts as a copied data
-        frame too (`registered_lookalike_tags`): only for a capability part's body, as `_body_lookalikes` passes it.
-        """
-        tags = lookalike_tags(text)
-        if registered:
-            tags.extend(tag for tag in registered_lookalike_tags(text) if tag not in tags)
+    def record(self, text: str, tags: list[str]) -> None:
+        """Add the `tags` that `copied_tags` found in `text`, and the kinds of data its copies name."""
         self.tags.extend(tag for tag in tags if tag not in self.tags)
         if CAPABILITY_DATA_TAG in tags:
             for kind in copied_data_kinds(text):
                 if kind not in self._known_kinds:
                     self._known_kinds.add(kind)
                     self.kinds.append(kind)
-        return bool(tags)
 
     def split_registered(self) -> tuple[Lookalikes, Lookalikes]:
         """These lookalikes without the tags registered with `register_tag`, and those tags alone.
