@@ -228,6 +228,14 @@ pages open. Verified 2026-12-24 against Chromium 159. `test_a_page_opens_no_desk
 hand, with `CDPBrowser`'s `--headless=new`. An administrator's policy for one of the two lists replaces only that list.
 """
 
+EGRESS_PREFERENCES: dict[str, object] = {'net': {'network_prediction_options': 2}, **DESKTOP_APP_BLOCK}
+"""Profile preferences that make a launched Chrome match the egress policy.
+
+`network_prediction_options: 2` turns off network prediction: prefetch and prerender, speculation rules included, and
+Chrome's own predicted preconnects. `DESKTOP_APP_BLOCK` refuses desktop apps. `chrome-headless-shell` ignores the
+preferences.
+"""
+
 
 @dataclass(frozen=True)
 class EgressRequest:

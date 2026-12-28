@@ -214,7 +214,7 @@ from pydantic_ai_harness._browser_egress import (
     BLANK_PAGE as _BLANK_PAGE,
     DEFAULT_ALLOWLIST_REACH as DEFAULT_ALLOWLIST_REACH,
     DEFAULT_RESOLVED_KINDS as DEFAULT_RESOLVED_KINDS,
-    DESKTOP_APP_BLOCK,
+    EGRESS_PREFERENCES as _ENFORCED_POLICY_PREFERENCES,
     EgressPolicy as EgressPolicy,
     EgressRequest as EgressRequest,
     RequestKind as RequestKind,
@@ -486,14 +486,6 @@ promise.
 
 _ENFORCED_POLICY_ARGS = ('--disable-blink-features=FedCm,SharedWorker,WebSocketStream',)
 """Chromium switches a browser the session launches always gets under an enforced policy."""
-
-_ENFORCED_POLICY_PREFERENCES: dict[str, object] = {'net': {'network_prediction_options': 2}, **DESKTOP_APP_BLOCK}
-"""Profile preferences a browser launched with a window gets under an enforced policy.
-
-`network_prediction_options: 2` turns off prefetch and prerender, speculation rules included, which the page script
-cannot remove from every shadow root. `chrome-headless-shell`, which a headless launch runs, takes no profile here and
-ignores the preference.
-"""
 
 _PLAYWRIGHT_BUNDLE = anyio.Path(playwright.__file__).parent / 'driver' / 'package' / 'lib' / 'coreBundle.js'
 _PLAYWRIGHT_FEATURE = re.compile(r'"(\w+)",?')
