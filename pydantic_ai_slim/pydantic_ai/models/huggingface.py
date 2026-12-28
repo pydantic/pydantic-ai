@@ -65,7 +65,7 @@ from . import (
     check_allow_model_requests,
 )
 from ._decode_errors import MapStreamDecodeErrors, map_decode_errors
-from ._tool_choice import resolve_tool_choice
+from ._tool_choice import resolve_tool_choice, unforce_unsupported_tool_choice
 from ._transport_errors import transport_error_message
 
 try:
@@ -420,8 +420,8 @@ class HuggingFaceModel(Model[AsyncInferenceClient]):
             _provider_timestamp=datetime.fromtimestamp(first_chunk.created, tz=UTC),
         )
 
-    @staticmethod
     def _get_tool_choice(
+        self,
         model_settings: HuggingFaceModelSettings,
         model_request_parameters: ModelRequestParameters,
     ) -> tuple[
@@ -432,7 +432,12 @@ class HuggingFaceModel(Model[AsyncInferenceClient]):
 
         Returns a tuple of (tools, tool_choice).
         """
-        resolved_tool_choice = resolve_tool_choice(model_settings, model_request_parameters)
+        resolved_tool_choice = unforce_unsupported_tool_choice(
+            self.model_name,
+            self.profile,
+            model_settings,
+            resolve_tool_choice(model_settings, model_request_parameters),
+        )
         tool_defs = model_request_parameters.declared_tool_defs
 
         tool_choice: Literal['none', 'required', 'auto'] | ChatCompletionInputToolChoiceClass | None

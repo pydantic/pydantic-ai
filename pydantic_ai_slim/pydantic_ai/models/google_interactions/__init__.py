@@ -85,7 +85,7 @@ from .. import (
     check_allow_model_requests,
     get_user_agent,
 )
-from .._tool_choice import resolve_tool_choice
+from .._tool_choice import resolve_tool_choice, unforce_unsupported_tool_choice
 from .._transport_errors import redact_echoed_header_value
 
 try:
@@ -651,7 +651,9 @@ class GoogleInteractionsModel(Model[Client]):
         return config
 
     def _tool_choice(self, settings: ModelSettings, params: ModelRequestParameters) -> gi.ToolChoiceParam:
-        choice = resolve_tool_choice(settings, params)
+        choice = unforce_unsupported_tool_choice(
+            self.model_name, self.profile, settings, resolve_tool_choice(settings, params)
+        )
         modes: dict[Literal['auto', 'none', 'required'], gi.ToolChoiceType] = {
             'auto': 'auto',
             'none': 'none',

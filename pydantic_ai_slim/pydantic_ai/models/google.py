@@ -106,7 +106,7 @@ from . import (
     get_user_agent,
 )
 from ._decode_errors import MapStreamDecodeErrors, map_decode_errors
-from ._tool_choice import ResolvedToolChoice, resolve_tool_choice
+from ._tool_choice import ResolvedToolChoice, resolve_tool_choice, unforce_unsupported_tool_choice
 from ._transport_errors import transport_error_message
 
 try:
@@ -1214,8 +1214,14 @@ class GoogleModel(Model[Client]):
         """
         native_tools, image_config = self._get_native_tools(model_request_parameters)
 
+        resolved_tool_choice = unforce_unsupported_tool_choice(
+            self.model_name,
+            self.profile,
+            model_settings,
+            resolve_tool_choice(model_settings, model_request_parameters),
+        )
         tool_defs, tool_choice_mode, allowed_function_names = _apply_tool_choice(
-            model_request_parameters.declared_tool_defs, resolve_tool_choice(model_settings, model_request_parameters)
+            model_request_parameters.declared_tool_defs, resolved_tool_choice
         )
         computer = _sent_native_computer(model_request_parameters, tool_defs, tool_choice_mode, allowed_function_names)
         if computer is not None:

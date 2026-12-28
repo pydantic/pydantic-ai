@@ -65,7 +65,7 @@ from . import (
     _unprojected_instruction_delta_error,  # pyright: ignore[reportPrivateUsage]
     check_allow_model_requests,
 )
-from ._tool_choice import resolve_tool_choice
+from ._tool_choice import resolve_tool_choice, unforce_unsupported_tool_choice
 from ._transport_errors import transport_error_message
 
 try:
@@ -391,7 +391,12 @@ class CohereModel(Model[AsyncClientV2]):
         restricts to a named subset we filter the tools to that subset and force/allow tool use
         via `tool_choice`, mirroring `MistralModel`.
         """
-        resolved = resolve_tool_choice(model_settings, model_request_parameters)
+        resolved = unforce_unsupported_tool_choice(
+            self.model_name,
+            self.profile,
+            model_settings,
+            resolve_tool_choice(model_settings, model_request_parameters),
+        )
         tool_defs = model_request_parameters.declared_tool_defs
 
         if isinstance(resolved, tuple):

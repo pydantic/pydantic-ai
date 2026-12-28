@@ -41,11 +41,16 @@ def _unforce_when_rejected(
         resolved = resolve(model_settings, model_request_parameters)
         if not model_request_parameters._unforced_tool_choice or is_explicit_forcing(model_settings):  # pyright: ignore[reportPrivateUsage]
             return resolved
-        if isinstance(resolved, tuple):
-            return ('auto', resolved[1])
-        return 'auto' if resolved == 'required' else resolved
+        return _unforced(resolved)
 
     return resolve_unforced
+
+
+def _unforced(resolved: ResolvedToolChoice) -> ResolvedToolChoice:
+    """The same tool choice without the forcing, keeping any restriction to named tools."""
+    if isinstance(resolved, tuple):
+        return ('auto', resolved[1])
+    return 'auto' if resolved == 'required' else resolved
 
 
 @_unforce_when_rejected
@@ -268,3 +273,21 @@ def support_tool_forcing(
             raise ModelFeatureUnsupportedError(model_name, 'tool_choice', message)
         return False
     return explicit_forcing or not disables_thinking
+
+
+def unforce_unsupported_tool_choice(
+    model_name: str,
+    profile: ModelProfile,
+    model_settings: ModelSettings | None,
+    resolved: ResolvedToolChoice,
+) -> ResolvedToolChoice:
+    """Apply `supports_forced_tool_choice` to a resolved tool choice, by the rules of `support_tool_forcing`.
+
+    For adapters that map the resolved choice straight to the wire and apply no thinking restriction.
+    """
+    if not is_forcing(resolved):
+        return resolved
+    unavailable_reason = None if profile.get('supports_forced_tool_choice', True) else FORCING_UNSUPPORTED_REASON
+    if support_tool_forcing(model_name, model_settings, unavailable_reason):
+        return resolved
+    return _unforced(resolved)
