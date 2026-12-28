@@ -1,5 +1,6 @@
 from __future__ import annotations as _annotations
 
+import functools
 import itertools
 import math
 import string
@@ -866,17 +867,18 @@ class _JsonSchemaTestData:
 
     def _rename_keys(self, data: dict[str, Any], properties: dict[str, Any], property_names: object) -> dict[str, Any]:
         """`data` with each rejected additional key renamed if it can be, or dropped if no key is allowed."""
-        one_ofs: list[list[_KeyAlternatives]] = []
         try:
-            alternatives = self._key_alternatives(property_names, itertools.count(1), one_ofs)
+            alternatives = self._key_alternatives(property_names, itertools.count(1))
         except (KeyError, TypeError, _StepBudgetExceeded):
             # An unresolvable `$ref`, or too large to expand, as a cyclic one is: a partial expansion could reject
             # a valid key.
             return data
-        keys = self._replacement_keys(alternatives, one_ofs, len(data))
+        # Overlapping `oneOf` members can rule out every candidate of a huge key space, so only so many are tried.
+        tried = itertools.islice(self._alternative_keys(alternatives), _MAX_GENERATION_STEPS + len(data))
+        keys = (key for key in tried if self._key_allowed(key, property_names, exclusive=True))
         renamed: dict[str, Any] = {}
         for name, value in data.items():
-            if name not in properties and not self._key_allowed(name, alternatives):
+            if name not in properties and not self._key_allowed(name, property_names, exclusive=False):
                 if not alternatives:
                     continue
                 # With no allowed key left, the rejected one stays, so the object keeps its size.
@@ -885,28 +887,10 @@ class _JsonSchemaTestData:
             renamed[name] = value
         return renamed
 
-    def _replacement_keys(
-        self, alternatives: _KeyAlternatives, one_ofs: list[list[_KeyAlternatives]], count: int
-    ) -> Iterator[str]:
-        """Candidates to replace `count` rejected keys with, each fitting only one member of every `oneOf`."""
-        keys = self._alternative_keys(alternatives)
-        if not one_ofs:
-            return keys
-        # Overlapping members can rule out every candidate of a huge key space, so only so many are tried.
-        tried = itertools.islice(keys, _MAX_KEY_SUBSCHEMAS + count)
-        return (key for key in tried if all(sum(self._key_allowed(key, m) for m in ms) <= 1 for ms in one_ofs))
-
-    def _key_allowed(self, key: str, alternatives: _KeyAlternatives) -> bool:
-        """Whether `key` satisfies every schema of one of the `alternatives`."""
-        return any(all(self._key_fits(key, schema) for schema in schemas) for schemas in alternatives)
-
-    def _key_alternatives(
-        self, schema: object, visits: Iterator[int], one_ofs: list[list[_KeyAlternatives]]
-    ) -> _KeyAlternatives:
+    def _key_alternatives(self, schema: object, visits: Iterator[int]) -> _KeyAlternatives:
         """`schema` as alternative lists of schemas, where a key has to satisfy every schema of one list.
 
-        `oneOf` is read as `anyOf`, so a key is never rejected for satisfying several members. The members of
-        each `oneOf` are added to `one_ofs`, so that a replacement key can be held to only one of them.
+        `oneOf` is read as `anyOf`: these are only where candidates come from.
         """
         if next(visits) > _MAX_KEY_SUBSCHEMAS:
             raise _StepBudgetExceeded
@@ -914,21 +898,11 @@ class _JsonSchemaTestData:
             return [] if schema is False else [[]]
         alternatives = [[schema]]
         for group in self._key_groups(schema):
-            exclusive = group is schema.get('oneOf')
-            branches = self._group_alternatives(group, visits, one_ofs, exclusive=exclusive)
+            branches = [branch for member in group for branch in self._key_alternatives(member, visits)]
             if len(alternatives) * len(branches) > _MAX_KEY_SUBSCHEMAS:
                 raise _StepBudgetExceeded
             alternatives = [schemas + branch for schemas in alternatives for branch in branches]
         return alternatives
-
-    def _group_alternatives(
-        self, group: list[object], visits: Iterator[int], one_ofs: list[list[_KeyAlternatives]], *, exclusive: bool
-    ) -> _KeyAlternatives:
-        """The alternatives of every member of `group`, which is noted in `one_ofs` if it is `exclusive`."""
-        members = [self._key_alternatives(member, visits, one_ofs) for member in group]
-        if exclusive:
-            one_ofs.append(members)
-        return [branch for member in members for branch in member]
 
     def _key_groups(self, schema: dict[str, Any]) -> list[list[object]]:
         """The subschema groups of `schema`; a key has to satisfy one member of each."""
@@ -939,14 +913,26 @@ class _JsonSchemaTestData:
             groups.append([self._resolve_ref(ref)])
         return groups
 
-    def _key_fits(self, key: str, schema: dict[str, Any]) -> bool:
-        """Whether `key` satisfies the `const`, `enum` and length bounds of `schema`."""
+    def _key_allowed(self, key: str, schema: object, *, exclusive: bool) -> bool:
+        """Whether `key` satisfies `schema`, as far as its `const`, `enum`, length bounds, composition and `$ref` go.
+
+        With `exclusive`, a `oneOf` has to be satisfied by exactly one member, else by at least one. Call it only on a
+        schema `_key_alternatives` could expand, which bounds the recursion.
+        """
+        if not _utils.is_str_dict(schema):
+            return schema is not False
         min_length, max_length = self._finite_bound(schema, 'minLength'), self._finite_bound(schema, 'maxLength')
+        allowed = functools.partial(self._key_allowed, key, exclusive=exclusive)
+        matches = sum(map(allowed, one_of)) if _utils.is_list(one_of := schema.get('oneOf')) else 1
         return (
             ('const' not in schema or key == schema['const'])
             and (not _utils.is_list(enum := schema.get('enum')) or key in enum)
             and (min_length is None or len(key) >= min_length)
             and (max_length is None or len(key) <= max_length)
+            and (not _utils.is_list(all_of := schema.get('allOf')) or all(map(allowed, all_of)))
+            and (not _utils.is_list(any_of := schema.get('anyOf')) or any(map(allowed, any_of)))
+            and (matches == 1 if exclusive else matches > 0)
+            and (not isinstance(ref := schema.get('$ref'), str) or allowed(self._resolve_ref(ref)))
         )
 
     def _alternative_keys(self, alternatives: _KeyAlternatives) -> Iterator[str]:
@@ -961,7 +947,7 @@ class _JsonSchemaTestData:
         fixed = [[schema['const']] for schema in schemas if 'const' in schema]
         fixed += [enum for schema in schemas if _utils.is_list(enum := schema.get('enum'))]
         for key in fixed[0] if fixed else self._bounded_keys(schemas):
-            if isinstance(key, str) and all(self._key_fits(key, schema) for schema in schemas):
+            if isinstance(key, str) and all(self._key_allowed(key, schema, exclusive=False) for schema in schemas):
                 yield key
 
     def _bounded_keys(self, schemas: list[dict[str, Any]]) -> Iterator[str]:
