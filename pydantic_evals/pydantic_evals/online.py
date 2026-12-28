@@ -367,7 +367,8 @@ def _resolve_extract_args(
         return False
     unknown = [name for name in names if name not in sig.parameters]
     if unknown:
-        raise ValueError(f'extract_args references parameters not in {func.__qualname__}: {sorted(unknown)}')
+        func_name = getattr(func, '__qualname__', None) or _default_target(func)
+        raise ValueError(f'extract_args references parameters not in {func_name}: {sorted(unknown)}')
     return names
 
 
