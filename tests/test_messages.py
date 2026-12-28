@@ -2522,19 +2522,29 @@ def test_tool_return_python_dump_encoded_as_json_keeps_its_files():
     )
 
 
-@pytest.mark.parametrize('content', [{'a': 1, 'b': 2}, [1, 2], 'text'])
+def _any_key(key: object) -> bool:
+    raise AssertionError('a callable selection is never called')  # pragma: no cover
+
+
+@pytest.mark.parametrize(
+    'content, selection',
+    [
+        ({'a': 1, 'b': 2}, _any_key),
+        ([1, 2], _any_key),
+        ({'b': {'c': 1}}, {'b': _any_key}),
+        ([{'c': 1}], {0: _any_key}),
+        ([{'c': 1}], {'__all__': _any_key}),
+        ({'b': [{'c': 1}]}, {'b': {0: _any_key}}),
+    ],
+)
 @pytest.mark.parametrize('argument', ['include', 'exclude'])
-def test_tool_return_callable_content_selection_raises(content: Any, argument: str):
-    """A callable selection of the content raises, rather than dumping the content whole.
+def test_tool_return_callable_content_selection_raises(content: Any, selection: Any, argument: str):
+    """A callable selection raises wherever Pydantic raises for one, rather than being ignored.
 
     Pydantic doesn't support callables in `include` or `exclude`
     ([issue #19057](https://github.com/pydantic/pydantic-ai/issues/19057)).
     """
     message = f'TypeError: `{argument}` argument must be a set or dict.'
-
-    def callable_selection(key: str) -> bool:
-        return key == 'b'
-
     parts: list[tuple[type, Any, str]] = [
         (ToolReturnPart, ToolReturnPart('t', content, 'c'), 'content'),
         (NativeToolReturnPart, NativeToolReturnPart('t', content, 'c'), 'content'),
@@ -2543,15 +2553,41 @@ def test_tool_return_callable_content_selection_raises(content: Any, argument: s
     for part_type, part, field in parts:
         adapter = TypeAdapter[Any](part_type)
         for dump in (adapter.dump_python, adapter.dump_json):
-            kwargs: dict[str, Any] = {argument: {field: callable_selection}}
+            kwargs: dict[str, Any] = {argument: {field: selection}}
             with pytest.raises(PydanticSerializationError, match=re.escape(message)):
                 dump(part, **kwargs)
 
     messages: list[ModelMessage] = [ModelRequest(parts=[ToolReturnPart('t', content, 'c')])]
     for dump in (ModelMessagesTypeAdapter.dump_python, ModelMessagesTypeAdapter.dump_json):
-        kwargs = {argument: {0: {'parts': {0: {'content': callable_selection}}}}}
+        kwargs = {argument: {0: {'parts': {0: {'content': selection}}}}}
         with pytest.raises(PydanticSerializationError, match=re.escape(message)):
             dump(messages, **kwargs)
+
+
+_UNFILTERED_CONTENT: list[Any] = ['text', b'x', 3, True, None, {}, [], {1}]
+_IGNORED_SELECTIONS: list[tuple[Any, str, Any, Any]] = [
+    *[(content, argument, _any_key, content) for content in _UNFILTERED_CONTENT for argument in ('include', 'exclude')],
+    ({'a': 1}, 'include', {'a': _any_key}, {'a': 1}),
+    ({'a': 1}, 'exclude', {'a': _any_key}, {'a': 1}),
+    ({'a': {}}, 'exclude', {'a': _any_key}, {'a': {}}),
+    ({'a': 1}, 'include', {'z': _any_key}, {}),
+    ({'a': 1}, 'exclude', {'z': _any_key}, {'a': 1}),
+]
+
+
+@pytest.mark.parametrize('content, argument, selection, expected', _IGNORED_SELECTIONS)
+def test_tool_return_callable_content_selection_pydantic_ignores(
+    content: Any, argument: str, selection: Any, expected: Any
+):
+    """Where Pydantic ignores a callable selection, so does a tool return."""
+
+    class AnyContent(BaseModel):
+        content: Any
+
+    kwargs: dict[str, Any] = {argument: {'content': selection}}
+
+    assert AnyContent(content=content).model_dump(**kwargs)['content'] == expected
+    assert TypeAdapter(ToolReturnPart).dump_python(ToolReturnPart('t', content, 'c'), **kwargs)['content'] == expected
 
 
 @pytest.mark.parametrize(
