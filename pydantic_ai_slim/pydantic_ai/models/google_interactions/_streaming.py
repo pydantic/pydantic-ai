@@ -189,7 +189,9 @@ class GoogleInteractionsStreamedResponse(StreamedResponse):
     def _map_stop(self, event: gi.StepStop) -> list[ModelResponseStreamEvent]:
         self._flush_content(event.index)
         if event.index in self._arguments:
-            self._steps[event.index]['arguments'] = JSON_OBJECT.validate_json(''.join(self._arguments.pop(event.index)))
+            raw_arguments = ''.join(self._arguments.pop(event.index))
+            if raw_arguments:
+                self._steps[event.index]['arguments'] = JSON_OBJECT.validate_json(raw_arguments)
         step = _STEP.validate_python(self._steps[event.index])
         details = {'google_interactions_step_index': event.index, 'google_interactions_content_index': 0}
         if isinstance(step, gi.ThoughtStep):
@@ -336,8 +338,11 @@ class GoogleInteractionsStreamedResponse(StreamedResponse):
         )
 
     def _map_arguments(self, index: int, delta: gi.ArgumentsDelta) -> Iterable[ModelResponseStreamEvent]:
-        self._arguments.setdefault(index, []).append(delta.arguments or '')
-        if self._steps[index].get('id') in self._server_calls:
+        step = self._steps[index]
+        # Client `FunctionCallStep` arguments stay on `ToolCallPart.args` (`step_metadata` drops `'arguments'`), so
+        # only server-executed and native call steps buffer deltas for `_map_stop` to parse into `self._steps`.
+        if step.get('type') != 'function_call' or step.get('id') in self._server_calls:
+            self._arguments.setdefault(index, []).append(delta.arguments or '')
             return ()
         return self._parts_manager.handle_tool_call_delta_events(
             vendor_part_id=index, args=delta.arguments, provider_name=self.provider_name

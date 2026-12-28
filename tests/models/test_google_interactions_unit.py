@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import base64
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterable, AsyncIterator
 from dataclasses import dataclass, field
 from unittest.mock import AsyncMock, patch
 
@@ -11,10 +11,12 @@ import httpx2
 import pytest
 from pydantic import JsonValue, TypeAdapter
 
+from pydantic_ai import Agent
 from pydantic_ai._context_size import context_input_tokens
 from pydantic_ai._http import DEFAULT_HTTP_TIMEOUT
 from pydantic_ai.direct import model_request, model_request_stream
 from pydantic_ai.exceptions import (
+    IncompleteToolCall,
     ModelAPIError,
     ModelConnectionError,
     ModelHTTPError,
@@ -2815,3 +2817,211 @@ async def test_shared_google_thinking_uses_profile_on_wire(
         if thinking is False
         else snapshot({'thinking_level': 'LOW', 'include_thoughts': True})
     )
+
+
+@pytest.mark.parametrize(
+    ('status', 'delta_args', 'expected_reason', 'expected_args', 'tool_name', 'mcp_servers'),
+    [
+        ('incomplete', '{"title": "cut_o', 'length', '{"title": "cut_o', 'lookup', frozenset[str]()),
+        ('budget_exceeded', '{"title": "cut_o', 'length', '{"title": "cut_o', 'lookup', frozenset[str]()),
+        ('incomplete', '{"title": "cut_o', 'length', '{"title": "cut_o', 'docs:lookup', frozenset({'docs'})),
+        ('requires_action', '{"title": "bad",}', 'tool_call', '{"title": "bad",}', 'lookup', frozenset[str]()),
+        ('requires_action', '', 'tool_call', '', 'lookup', frozenset[str]()),
+        ('requires_action', None, 'tool_call', '', 'lookup', frozenset[str]()),
+    ],
+)
+async def test_stream_client_tool_arguments_preserved_without_premature_json_parse(
+    status: str,
+    delta_args: str | None,
+    expected_reason: str,
+    expected_args: str,
+    tool_name: str,
+    mcp_servers: frozenset[str],
+):
+    """Client FunctionCallStep arguments stream verbatim onto ToolCallPart.args without crashing before completion."""
+    values: list[dict[str, JsonValue]] = [
+        {'event_type': 'interaction.created', 'interaction': {'object': 'interaction', 'model': 'gemini-test'}},
+        {
+            'event_type': 'step.start',
+            'index': 0,
+            'step': {'type': 'function_call', 'id': 'call-1', 'name': tool_name, 'arguments': {}},
+        },
+        {'event_type': 'step.delta', 'index': 0, 'delta': {'type': 'arguments_delta', 'arguments': delta_args}},
+        {'event_type': 'step.stop', 'index': 0},
+        {'event_type': 'interaction.completed', 'interaction': {'status': status}},
+    ]
+    response = GoogleInteractionsStreamedResponse(
+        ModelRequestParameters(),
+        iter_events(values),
+        'gemini-test',
+        'google',
+        'https://example.com',
+        _mcp_server_names=mcp_servers,
+    )
+    async for _ in response:
+        pass
+
+    result = response.get()
+    assert result.finish_reason == expected_reason
+    assert len(result.parts) == 1
+    part = result.parts[0]
+    assert isinstance(part, ToolCallPart)
+    assert part.tool_name == tool_name
+    assert part.args == expected_args
+    assert part.provider_details == {'google_interactions_step_index': 0, 'google_interactions_content_index': 0}
+
+
+async def test_stream_server_mcp_tool_arguments_still_parsed_including_empty_delta():
+    """Server-executed MCP FunctionCallSteps still accumulate and parse JSON arguments (and tolerate empty deltas)."""
+    values: list[dict[str, JsonValue]] = [
+        {'event_type': 'interaction.created', 'interaction': {'object': 'interaction', 'model': 'gemini-test'}},
+        {
+            'event_type': 'step.start',
+            'index': 0,
+            'step': {'type': 'function_call', 'id': 'mcp-1', 'name': 'srv:ping', 'arguments': {}},
+        },
+        {'event_type': 'step.delta', 'index': 0, 'delta': {'type': 'arguments_delta', 'arguments': ''}},
+        {'event_type': 'step.stop', 'index': 0},
+        {
+            'event_type': 'step.start',
+            'index': 1,
+            'step': {'type': 'function_result', 'call_id': 'mcp-1', 'name': 'srv:ping', 'result': 'pong'},
+        },
+        {'event_type': 'step.stop', 'index': 1},
+        {
+            'event_type': 'step.start',
+            'index': 2,
+            'step': {'type': 'function_call', 'id': 'mcp-2', 'name': 'srv:echo', 'arguments': {}},
+        },
+        {'event_type': 'step.delta', 'index': 2, 'delta': {'type': 'arguments_delta', 'arguments': '{"msg":'}},
+        {'event_type': 'step.delta', 'index': 2, 'delta': {'type': 'arguments_delta', 'arguments': '"hi"}'}},
+        {'event_type': 'step.stop', 'index': 2},
+        {
+            'event_type': 'step.start',
+            'index': 3,
+            'step': {'type': 'function_result', 'call_id': 'mcp-2', 'name': 'srv:echo', 'result': 'hi'},
+        },
+        {'event_type': 'step.stop', 'index': 3},
+        {'event_type': 'interaction.completed', 'interaction': {'status': 'completed'}},
+    ]
+    response = GoogleInteractionsStreamedResponse(
+        ModelRequestParameters(),
+        iter_events(values),
+        'gemini-test',
+        'google',
+        'https://example.com',
+        _mcp_server_names=frozenset({'srv'}),
+    )
+    async for _ in response:
+        pass
+
+    parts = response.get().parts
+    assert isinstance(parts[0], NativeToolCallPart)
+    assert parts[0].args == {'action': 'call_tool', 'tool_name': 'ping', 'tool_args': {}}
+    assert isinstance(parts[2], NativeToolCallPart)
+    assert parts[2].args == {'action': 'call_tool', 'tool_name': 'echo', 'tool_args': {'msg': 'hi'}}
+
+
+async def test_agent_stream_truncated_and_malformed_client_tool_arguments(allow_model_requests: None):
+    """Agent streaming raises IncompleteToolCall on length truncation and retries malformed JSON tool arguments."""
+    scripted_sse: list[list[dict[str, JsonValue]]] = [
+        [
+            {
+                'event_type': 'interaction.created',
+                'interaction': {'object': 'interaction', 'model': 'gemini-3.8-flash'},
+            },
+            {
+                'event_type': 'step.start',
+                'index': 0,
+                'step': {'type': 'function_call', 'id': 'c1', 'name': 'get_weather', 'arguments': {}},
+            },
+            {
+                'event_type': 'step.delta',
+                'index': 0,
+                'delta': {'type': 'arguments_delta', 'arguments': '{"city": "Par'},
+            },
+            {'event_type': 'step.stop', 'index': 0},
+            {'event_type': 'interaction.completed', 'interaction': {'id': 'i1', 'status': 'incomplete'}},
+        ],
+        [
+            {
+                'event_type': 'interaction.created',
+                'interaction': {'object': 'interaction', 'model': 'gemini-3.8-flash'},
+            },
+            {
+                'event_type': 'step.start',
+                'index': 0,
+                'step': {'type': 'function_call', 'id': 'c2', 'name': 'get_weather', 'arguments': {}},
+            },
+            {
+                'event_type': 'step.delta',
+                'index': 0,
+                'delta': {'type': 'arguments_delta', 'arguments': '{"city": "Paris",}'},
+            },
+            {'event_type': 'step.stop', 'index': 0},
+            {'event_type': 'interaction.completed', 'interaction': {'id': 'i2', 'status': 'requires_action'}},
+        ],
+        [
+            {
+                'event_type': 'interaction.created',
+                'interaction': {'object': 'interaction', 'model': 'gemini-3.8-flash'},
+            },
+            {
+                'event_type': 'step.start',
+                'index': 0,
+                'step': {'type': 'function_call', 'id': 'c3', 'name': 'get_weather', 'arguments': {}},
+            },
+            {
+                'event_type': 'step.delta',
+                'index': 0,
+                'delta': {'type': 'arguments_delta', 'arguments': '{"city": "Paris"}'},
+            },
+            {'event_type': 'step.stop', 'index': 0},
+            {'event_type': 'interaction.completed', 'interaction': {'id': 'i3', 'status': 'requires_action'}},
+        ],
+        [
+            {
+                'event_type': 'interaction.created',
+                'interaction': {'object': 'interaction', 'model': 'gemini-3.8-flash'},
+            },
+            {'event_type': 'step.start', 'index': 0, 'step': {'type': 'model_output'}},
+            {'event_type': 'step.delta', 'index': 0, 'delta': {'type': 'text', 'text': 'Sunny in Paris'}},
+            {'event_type': 'step.stop', 'index': 0},
+            {'event_type': 'interaction.completed', 'interaction': {'id': 'i4', 'status': 'completed'}},
+        ],
+    ]
+
+    def handle(_request: httpx2.Request) -> httpx2.Response:
+        events = scripted_sse.pop(0)
+        body = b''.join(f'data: {json.dumps(ev)}\n\n'.encode() for ev in events)
+        return httpx2.Response(200, content=body, headers={'content-type': 'text/event-stream'})
+
+    model = GoogleInteractionsModel(
+        'gemini-3.8-flash',
+        provider=GoogleProvider(
+            api_key='test-key', http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handle))
+        ),
+    )
+    agent = Agent(model)
+
+    @agent.tool_plain
+    def get_weather(city: str) -> str:
+        return f'20C in {city}'
+
+    async def _noop_stream_handler(_ctx: object, events: AsyncIterable[object]) -> None:
+        async for _ in events:
+            pass
+
+    with pytest.raises(IncompleteToolCall):
+        await agent.run('Weather in Paris?', event_stream_handler=_noop_stream_handler)
+
+    res = await agent.run('Weather in Paris?', event_stream_handler=_noop_stream_handler)
+    assert res.output == 'Sunny in Paris'
+    retried_parts = [
+        part
+        for msg in res.all_messages()
+        if isinstance(msg, ModelRequest)
+        for part in msg.parts
+        if isinstance(part, ToolReturnPart) and part.outcome == 'retried'
+    ]
+    assert len(retried_parts) == 1
