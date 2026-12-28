@@ -66,7 +66,8 @@ def _with_parts(response: ModelResponse) -> ModelResponse:
     A replayed stream with no parts yields no events, so its error would read as a failure to open the stream, which
     `ModelFallback` starts over from, though output already went out. It isn't an empty text part, because the response
     stays in the message history, and that would go back to a provider as an empty text block, which some APIs reject.
-    The OpenAI, Anthropic, Google and Bedrock models send nothing for an empty thinking part.
+    By default the OpenAI, Anthropic, Google and Bedrock models send nothing for an empty thinking part. A chat model
+    that sends thinking back in a field of its own sends that field empty.
     """
     return response if response.parts else replace(response, parts=[ThinkingPart('')])
 
