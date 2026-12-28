@@ -3755,7 +3755,8 @@ async def _run_prompt(
                     status.context_estimated = False
                     break
             if not renderer.rendered_text or not isinstance(result.output, str):
-                console.print(str(result.output), markup=False)
+                output = str(result.output).replace('\r\n', '\n')
+                console.print(terminal_plain_text(output), markup=False)
                 console.print()
             return TurnEnd(
                 text=turn_text if turn_text is not None else (text or ''), outcome='completed', result=result
@@ -3779,7 +3780,8 @@ async def _run_prompt(
                 )
                 console.print()
                 return TurnEnd(text=turn_text if turn_text is not None else (text or ''), outcome='failed', error=exc)
-            console.print(f'{type(exc).__name__}: {error_message(exc)}', style=theme.color(theme.ERROR), markup=False)
+            message = terminal_plain_text(error_message(exc).replace('\r\n', '\n'))
+            console.print(f'{type(exc).__name__}: {message}', style=theme.color(theme.ERROR), markup=False)
             console.print(
                 'Turn failed. Retained history may include partial progress. External tool side effects may already have occurred.',
                 style=theme.color(theme.MUTED),

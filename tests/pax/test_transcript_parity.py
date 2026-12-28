@@ -94,6 +94,8 @@ COMPARED: dict[str, Compared] = {
     'text': Compared('the prompt, answer, thinking or tool result the entry shows'),
     'name': Compared('the tool the card names'),
     'args': Compared('the arguments the card shows'),
+    'shown_args': Compared('the arguments the card shows before the call has a result'),
+    'shown_name': Compared('the tool name the card shows before the call has a result'),
     'state': Compared("the card's outcome"),
     'exit_code': Compared("a `shell` command's exit code, saved in its return metadata"),
     'diffs': Compared(

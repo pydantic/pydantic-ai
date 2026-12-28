@@ -27,6 +27,15 @@ from pydantic_ai_pax.ui.terminal_osc import scan_terminal_controls
 
 # Rich does not recognize OSC commands and renders their payload as text.
 _OSC = re.compile(r'\x1b\]([^\x07\x1b]*)(?:\x07|\x1b\\)')
+_C1 = re.compile(r'[\x80-\x9f]')
+_CONTROL_SEQUENCE = re.compile(
+    rf'(?P<keep>\x1b\[[0-9:;]*m)|{_OSC.pattern}'
+    # A sequence that something else cuts off: drop its start, so it cannot join what follows.
+    r'|\x1b(?:\[[0-?]*[ -/]*|[ -/]*)(?=[^ -~])'
+    # Any other complete CSI or escape sequence, and the start of a malformed OSC. A CSI or nF sequence still being
+    # written matches nothing here, and `scan_terminal_controls` holds back an unfinished OSC.
+    r'|\x1b(?:\[[0-?]*[ -/]*[@-~]|[ -/]+[0-~]|[0-Z\\-~])'
+)
 PREVIEW, DROP = '\ufdd2', '\ufdd3'
 """Marks in a Markdown part's stream: what follows `PREVIEW` shows until `DROP` removes it.
 
@@ -50,9 +59,14 @@ def replay_osc(match: re.Match[str]) -> str:
 
 
 def _strip_terminal_controls(text: str) -> str:
-    """Drop terminal-only DCS/CSI/OSC controls while keeping safe OSC 8 hyperlinks."""
+    """Drop terminal controls, keeping SGR styles and safe OSC 8 hyperlinks."""
     _, content, tail = scan_terminal_controls(text)
-    return _OSC.sub(replay_osc, content) + tail
+    # Drop control sequences first, so a C1 character can't join two halves.
+    content = _CONTROL_SEQUENCE.sub(
+        lambda match: match['keep'] or (replay_osc(osc) if (osc := _OSC.fullmatch(match[0])) else ''),
+        content,
+    )
+    return _C1.sub('', content) + _C1.sub('', tail)
 
 
 @dataclass(frozen=True, kw_only=True)
