@@ -752,6 +752,17 @@ class OpenAIModelProfile(ModelProfile, total=False):
     OpenAI should; for another server that accepts the item, pass
     `profile=OpenAIModelProfile(openai_responses_rejects_cut_off_reasoning=False)`."""
 
+    openai_responses_rejects_cut_off_previous_response: bool
+    """Whether the Responses API can refuse a request that continues from a response whose stream was cut off.
+    Default: `False`.
+
+    When enabled, `OpenAIResponsesModel` sends a request refused with a 400 once more, without continuing from any
+    cut-off response, if `openai_previous_response_id='auto'` continued from one. This doesn't apply to background
+    responses or over a WebSocket. `OpenAIProvider` enables it, and `OpenAIResponsesModel` turns it off for an Azure
+    OpenAI client. `openai_model_profile` leaves it off, because the refusal is unverified on the OpenAI-compatible
+    endpoints that share that profile. `OpenAIProvider(base_url=...)` keeps the flag, as a proxy to OpenAI should; to
+    raise the refusal instead, pass `profile=OpenAIModelProfile(openai_responses_rejects_cut_off_previous_response=False)`."""
+
     openai_responses_background_items_expire: bool
     """Whether the API deletes a background response's stored items soon after it completes.
     Default: `False`.

@@ -826,6 +826,10 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         if is_azure_client:
             # Whether Azure rejects an unfinished reasoning item is unverified.
             profile = merge_profile(profile, OpenAIModelProfile(openai_responses_rejects_cut_off_reasoning=False))
+            # Whether Azure refuses to continue from a cut-off response is unverified.
+            profile = merge_profile(
+                profile, OpenAIModelProfile(openai_responses_rejects_cut_off_previous_response=False)
+            )
             # Background retention is unverified on Azure.
             profile = merge_profile(profile, OpenAIModelProfile(openai_responses_background_items_expire=False))
         if is_azure_client or not isinstance(self._provider, OpenAIProvider | BedrockMantleProvider):
@@ -2119,8 +2123,10 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         except ModelHTTPError as error:
             # A 400 is the only status observed for a response the API won't continue from, see
             # https://github.com/pydantic/pydantic-ai/issues/15816.
-            if error.status_code != 400 or not self._continued_from_cut_off_response(
-                messages, given_settings, create_params
+            if (
+                error.status_code != 400
+                or not self.profile.get('openai_responses_rejects_cut_off_previous_response', False)
+                or not self._continued_from_cut_off_response(messages, given_settings, create_params)
             ):
                 raise
             refusal = error

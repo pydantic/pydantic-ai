@@ -375,6 +375,25 @@ def test_openai_responses_rejects_cut_off_reasoning():
     assert not resolved(AsyncAzureOpenAI(api_key='x', azure_endpoint='https://x.openai.azure.com', api_version='x'))
 
 
+def test_openai_responses_rejects_cut_off_previous_response():
+    """OpenAI-only, as the refusal is unverified on the endpoints that share the OpenAI profile."""
+    profile = openai_model_profile('gpt-5.6-luna')
+    assert profile.get('openai_responses_rejects_cut_off_previous_response', False) is False
+    provider_profile = OpenAIProvider.model_profile('gpt-5.6-luna')
+    assert provider_profile is not None
+    assert provider_profile.get('openai_responses_rejects_cut_off_previous_response', False) is True
+    azure_profile = AzureProvider.model_profile('gpt-5.6-luna')
+    assert azure_profile is not None
+    assert azure_profile.get('openai_responses_rejects_cut_off_previous_response', False) is False
+
+    def resolved(client: AsyncOpenAI) -> bool:
+        model = OpenAIResponsesModel('gpt-5.6-luna', provider=OpenAIProvider(openai_client=client))
+        return bool(model.profile.get('openai_responses_rejects_cut_off_previous_response'))
+
+    assert resolved(AsyncOpenAI(api_key='x', base_url='https://proxy.example.com/v1'))
+    assert not resolved(AsyncAzureOpenAI(api_key='x', azure_endpoint='https://x.openai.azure.com', api_version='x'))
+
+
 def test_openai_responses_background_items_expire():
     """OpenAI-only, as background retention is unverified on the endpoints that share the OpenAI profile."""
     profile = openai_model_profile('gpt-5.6-luna')

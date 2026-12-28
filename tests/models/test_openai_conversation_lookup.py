@@ -42,7 +42,9 @@ with try_import() as imports_successful:
     from openai import AsyncAzureOpenAI, AsyncOpenAI
 
     from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings
+    from pydantic_ai.profiles.openai import OpenAIModelProfile
     from pydantic_ai.providers.azure import AzureProvider
+    from pydantic_ai.providers.ollama import OllamaProvider
     from pydantic_ai.providers.openai import OpenAIProvider
 
 pytestmark = [
@@ -1014,7 +1016,8 @@ async def test_openai_previous_response_id_auto_raises_the_first_refusal_when_th
 async def test_openai_previous_response_id_auto_raises_the_first_refusal_when_azure_filters_the_resend(
     allow_model_requests: None, mode: str
 ):
-    """An Azure content filter refusal of the resend is returned as a response, not raised. The caller still gets the
+    """With the resend turned on for Azure, an Azure content filter refusal of the resend is returned as a response,
+    not raised. The caller still gets the
     first refusal, so a `FallbackModel` moves on to its next model.
 
     A mock transport stands in for a cassette: no real provider drops a stream on demand.
@@ -1029,7 +1032,11 @@ async def test_openai_previous_response_id_auto_raises_the_first_refusal_when_az
         api_version='v1',
         http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(transport.handle)),
     ) as azure_client:
-        model = OpenAIResponsesModel('gpt-5', provider=AzureProvider(openai_client=azure_client))
+        model = OpenAIResponsesModel(
+            'gpt-5',
+            provider=AzureProvider(openai_client=azure_client),
+            profile=OpenAIModelProfile(openai_responses_rejects_cut_off_previous_response=True),
+        )
         settings = OpenAIResponsesModelSettings(openai_previous_response_id='auto')
         agent = Agent(model, model_settings=settings)
         with capture_run_messages() as history, pytest.raises(ModelAPIError):
@@ -1050,6 +1057,53 @@ async def test_openai_previous_response_id_auto_raises_the_first_refusal_when_az
             assert exc_info.value.body == _REFUSALS['not-stored'][1]
 
     assert len(transport.bodies) == 3
+
+
+@pytest.mark.vcr(ignore_hosts=['test.openai.azure.com', 'compatible.example.com'])
+@pytest.mark.parametrize('fallback', [False, True], ids=['run', 'fallback'])
+@pytest.mark.parametrize('endpoint', ['azure', 'compatible'])
+async def test_openai_previous_response_id_auto_does_not_resend_outside_openai(
+    allow_model_requests: None, endpoint: str, fallback: bool
+):
+    """The refusal is only known to happen on OpenAI, so elsewhere it is raised after one request, and a
+    `FallbackModel` moves on to its next model.
+
+    A mock transport stands in for a cassette: no real provider drops a stream on demand.
+    """
+    transport = _ConversationTransport(turns=[_cut_off_turn('text'), _refusal('not-stored')], conversation_items=[])
+    http_client = httpx2.AsyncClient(transport=httpx2.MockTransport(transport.handle))
+    openai_client = (
+        AsyncAzureOpenAI(
+            api_key='test',
+            azure_endpoint='https://test.openai.azure.com',
+            api_version='v1',
+            http_client=http_client,
+        )
+        if endpoint == 'azure'
+        else AsyncOpenAI(api_key='test', base_url='https://compatible.example.com/v1', http_client=http_client)
+    )
+    async with openai_client:
+        provider = (
+            AzureProvider(openai_client=openai_client)
+            if isinstance(openai_client, AsyncAzureOpenAI)
+            else OllamaProvider(openai_client=openai_client)
+        )
+        model = OpenAIResponsesModel('gpt-5', provider=provider)
+        agent = Agent(model, model_settings=OpenAIResponsesModelSettings(openai_previous_response_id='auto'))
+        with capture_run_messages() as history, pytest.raises(ModelAPIError):
+            async with agent.run_stream('Look up a value') as result:
+                await result.get_output()
+
+        if fallback:
+            fallback_model = FallbackModel(model, TestModel(custom_output_text='fallback'))
+            continued = await agent.run('Continue', message_history=history, model=fallback_model)
+            assert continued.output == 'fallback'
+        else:
+            with pytest.raises(ModelHTTPError) as exc_info:
+                await agent.run('Continue', message_history=history)
+            assert exc_info.value.body == _REFUSALS['not-stored'][1]
+
+    assert len(transport.bodies) == 2
 
 
 @pytest.mark.vcr(ignore_hosts=['api.openai.com'])
