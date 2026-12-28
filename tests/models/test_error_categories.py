@@ -2937,8 +2937,7 @@ async def test_http_provider_error_category(allow_model_requests: None, provider
         with pytest.raises(ModelAPIError) as exc_info:
             if case.stream:
                 # The error arrives before the first output part, while the stream is being opened.
-                async with agent.run_stream('hello'):
-                    pass
+                await agent.run_stream('hello').__aenter__()
             else:
                 await agent.run('hello')
 
@@ -4393,8 +4392,7 @@ async def test_echoed_credential_redacted(
     agent = Agent(model(handler))
     with pytest.raises(ModelHTTPError) as exc_info:
         if stream:
-            async with agent.run_stream('hello'):
-                pass
+            await agent.run_stream('hello').__aenter__()
         else:
             await agent.run('hello')
 
@@ -4432,8 +4430,7 @@ async def test_echoed_credential_redacted_in_statusless_stream_error(
     """A stream error with a string code carries no HTTP status, and its message is redacted too."""
     agent = Agent(model(handler))
     with pytest.raises(ModelAuthenticationError) as exc_info:
-        async with agent.run_stream('hello'):
-            pass
+        await agent.run_stream('hello').__aenter__()
 
     error = exc_info.value
     assert error.message == message
