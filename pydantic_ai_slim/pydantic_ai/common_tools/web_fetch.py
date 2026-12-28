@@ -262,8 +262,10 @@ def _format_json(text: str, max_length: int | None) -> str:
         content.write('```json\n')
         for chunk in json.JSONEncoder(indent=2, ensure_ascii=False).iterencode(parsed):
             # UTF-8 can't encode a lone surrogate, so `backslashreplace` writes its `\uXXXX` escape. `DEL` is
-            # ASCII, so it needs its own `replace`.
-            content.write(chunk.replace('\x7f', r'\u007f').encode('utf-8', 'backslashreplace').decode())
+            # ASCII, so it needs its own `replace`. Other ASCII chunks skip the round trip.
+            if not chunk.isascii() or '\x7f' in chunk:
+                chunk = chunk.replace('\x7f', r'\u007f').encode('utf-8', 'backslashreplace').decode()
+            content.write(chunk)
             if content.tell() > limit and not chunk.endswith((' ', '\n')):
                 return text if max_length is None else content.getvalue()
         content.write('\n```')
