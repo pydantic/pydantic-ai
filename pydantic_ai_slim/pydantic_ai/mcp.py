@@ -1068,7 +1068,9 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
     """
 
     include_return_schema: bool | None
-    """Whether to include each tool's `outputSchema` in the schema sent to the model.
+    """Whether to include each tool's [`return_schema`][pydantic_ai.tools.ToolDefinition.return_schema] in the tool definition sent to the model.
+
+    It's the tool's `outputSchema`, without the `{"result": ...}` wrapper that a call's result also loses.
 
     When `None` (the default), defaults to `False` unless the
     [`IncludeToolReturnSchemas`][pydantic_ai.capabilities.IncludeToolReturnSchemas] capability is
