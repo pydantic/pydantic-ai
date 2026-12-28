@@ -99,6 +99,29 @@ def test_bedrock_provider_timeout(env: TestEnv):
     assert config.connect_timeout == 1  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
 
 
+def test_bedrock_provider_explicit_timeout_arguments_win_over_env(env: TestEnv):
+    env.set('AWS_DEFAULT_REGION', 'us-east-1')
+    env.set('AWS_READ_TIMEOUT', '1')
+    env.set('AWS_CONNECT_TIMEOUT', '1')
+    provider = BedrockProvider(aws_read_timeout=5, aws_connect_timeout=7)
+
+    config = cast(BedrockRuntimeClient, provider.client).meta.config
+    assert config.read_timeout == 5  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+    assert config.connect_timeout == 7  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+
+
+def test_bedrock_provider_zero_timeout_not_silently_replaced(env: TestEnv):
+    env.set('AWS_DEFAULT_REGION', 'us-east-1')
+    env.set('AWS_READ_TIMEOUT', '120')
+    env.set('AWS_CONNECT_TIMEOUT', '120')
+
+    # `0` is forwarded to botocore, which rejects it, instead of being replaced by the values above.
+    with pytest.raises(ValueError):
+        BedrockProvider(aws_read_timeout=0)
+    with pytest.raises(ValueError):
+        BedrockProvider(aws_connect_timeout=0)
+
+
 def test_bedrock_provider_model_profile(env: TestEnv, mocker: MockerFixture):
     env.set('AWS_DEFAULT_REGION', 'us-east-1')
     provider = BedrockProvider()

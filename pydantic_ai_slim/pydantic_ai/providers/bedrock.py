@@ -986,8 +986,12 @@ class BedrockProvider(Provider[BaseClient]):
         if bedrock_client is not None:
             self._client = bedrock_client
         else:
-            read_timeout = aws_read_timeout or float(os.getenv('AWS_READ_TIMEOUT', 300))
-            connect_timeout = aws_connect_timeout or float(os.getenv('AWS_CONNECT_TIMEOUT', 60))
+            read_timeout = (
+                aws_read_timeout if aws_read_timeout is not None else float(os.getenv('AWS_READ_TIMEOUT', 300))
+            )
+            connect_timeout = (
+                aws_connect_timeout if aws_connect_timeout is not None else float(os.getenv('AWS_CONNECT_TIMEOUT', 60))
+            )
             config: dict[str, Any] = {
                 'read_timeout': read_timeout,
                 'connect_timeout': connect_timeout,
