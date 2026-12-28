@@ -356,13 +356,25 @@ def _target_schema_types(name: str, cls: type[Any], target: Callable[..., object
 
     # Keyword form: needed for keyword-only or multiple parameters, or a sole parameter accepting an object. When the
     # schema may not describe every parameter, it's published for any parameter, so a keyword can set each one.
+    # Positional-only parameters cannot be passed as keywords, so leave them out of the keyword form and skip it
+    # entirely when none can be passed or a required parameter is positional-only.
+    positional_only_params = {
+        p.name
+        for p in inspect.signature(target).parameters.values()
+        if p.kind is p.POSITIONAL_ONLY and p.name in type_hints
+    }
+    keyword_type_hints = {k: v for k, v in type_hints.items() if k not in positional_only_params}
     if (
-        (per_parameter and type_hints)
-        or len(type_hints) > 1
-        or keyword_only_params
-        or object_rejecting_type is not None
+        keyword_type_hints
+        and not (required_type_hints.keys() & positional_only_params)
+        and (
+            (per_parameter and keyword_type_hints)
+            or len(type_hints) > 1
+            or keyword_only_params
+            or object_rejecting_type is not None
+        )
     ):
-        params_td = _make_typed_dict('spec_params', name, type_hints)
+        params_td = _make_typed_dict('spec_params', name, keyword_type_hints)
         schema_types.append(_make_typed_dict('spec', name, {name: params_td}))
 
     return schema_types

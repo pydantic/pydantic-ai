@@ -1434,3 +1434,70 @@ class TestBuildSchemaTypes:
             get_schema_target=lambda c: my_factory,
         )
         assert len(types) >= 1
+
+    def test_positional_only_params_omitted_from_keyword_form(self):
+        """Positional-only parameters cannot be loaded via the keyword form (#20670)."""
+        from dataclasses import dataclass
+
+        from pydantic_ai import Agent, AgentSpec
+        from pydantic_ai.capabilities import AbstractCapability
+
+        @dataclass(init=False)
+        class AllOptionalPosOnly(AbstractCapability[None]):
+            def __init__(self, hook: int = 0, n: int = 0, /) -> None:
+                self.hook, self.n = hook, n
+
+        @dataclass(init=False)
+        class MixedOptionalPosOnly(AbstractCapability[None]):
+            def __init__(self, a: int = 0, /, b: int = 0) -> None:
+                self.a, self.b = a, b
+
+        @dataclass(init=False)
+        class RequiredPosOnlyWithOptionalKw(AbstractCapability[None]):
+            def __init__(self, a: int, /, b: int = 0) -> None:
+                self.a, self.b = a, b
+
+        @dataclass(init=False)
+        class AllPosOnlyWithRequired(AbstractCapability[None]):
+            def __init__(self, a: int, b: int = 0, /) -> None:
+                self.a, self.b = a, b
+
+        def init_target(cls: type[Any]) -> Any:
+            return cls.__init__
+
+        all_opt_schemas = [
+            TypeAdapter(t).json_schema()
+            for t in build_schema_types({'Cap': AllOptionalPosOnly}, get_schema_target=init_target)
+        ]
+        assert all_opt_schemas == [{'const': 'Cap', 'type': 'string'}]
+
+        mixed_schemas = [
+            TypeAdapter(t).json_schema()
+            for t in build_schema_types({'Cap': MixedOptionalPosOnly}, get_schema_target=init_target)
+        ]
+        assert mixed_schemas[0] == {'const': 'Cap', 'type': 'string'}
+        assert list(mixed_schemas[1]['$defs']['spec_params_Cap']['properties'].keys()) == ['b']
+
+        req_mixed_schemas = [
+            TypeAdapter(t).json_schema()
+            for t in build_schema_types({'Cap': RequiredPosOnlyWithOptionalKw}, get_schema_target=init_target)
+        ]
+        assert len(req_mixed_schemas) == 1
+        assert req_mixed_schemas[0]['properties'] == {'Cap': {'title': 'Cap', 'type': 'integer'}}
+
+        all_pos_req_schemas = [
+            TypeAdapter(t).json_schema()
+            for t in build_schema_types({'Cap': AllPosOnlyWithRequired}, get_schema_target=init_target)
+        ]
+        assert len(all_pos_req_schemas) == 1
+        assert all_pos_req_schemas[0]['properties'] == {'Cap': {'title': 'Cap', 'type': 'integer'}}
+
+        # End-to-end check: AgentSpec schema matches what Agent.from_spec can load
+        schema = AgentSpec.model_json_schema_with_capabilities([AllOptionalPosOnly, MixedOptionalPosOnly])
+        assert 'spec_params_AllOptionalPosOnly' not in schema['$defs']
+        assert list(schema['$defs']['spec_params_MixedOptionalPosOnly']['properties'].keys()) == ['b']
+        agent = Agent.from_spec(
+            {'model': 'test', 'capabilities': ['AllOptionalPosOnly', {'MixedOptionalPosOnly': {'b': 5}}]},
+            custom_capability_types=[AllOptionalPosOnly, MixedOptionalPosOnly],
+        )
+        assert agent is not None
