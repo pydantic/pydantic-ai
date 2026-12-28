@@ -127,6 +127,7 @@ LOW_SPEED_WORKFLOWS = (
     'actions-lockfile.yml',
     'after-ci.yml',
     'ci.yml',
+    'live-service-images-daily.yml',
     'pax-web.yml',
     'pr-review-checks.yml',
     'pr-review-gates.yml',
