@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import argparse
 import io
+import json
 import os
-import warnings
 from collections.abc import Callable
 from pathlib import Path
 
@@ -18,7 +18,7 @@ from termflow.tui.menu import Menu, MenuResult
 from pydantic_ai_pax.cli import cli, headless
 from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.credential_store import save_credentials
-from pydantic_ai_pax.config.managed import _valid_defaults  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai_pax.config.managed import load_managed_settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore, StoredAccount
 from pydantic_ai_pax.models import connections
@@ -244,10 +244,11 @@ def test_worktree_cleanup_lines(
     assert f'{SHOWN}. Branch kept.' in capsys.readouterr().out
 
 
-def test_managed_settings_warning() -> None:
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter('always')
-        _valid_defaults({RAW: 1}, path=Path('managed.json'))
+def test_managed_settings_warning(tmp_path: Path) -> None:
+    path = tmp_path / 'managed-settings.json'
+    path.write_text(json.dumps({'defaults': {RAW: 1}}))
+    with pytest.warns(UserWarning) as caught:
+        load_managed_settings(path)
     assert f'ignoring defaults.{SHOWN}: ' in str(caught[0].message)
 
 
