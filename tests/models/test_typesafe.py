@@ -2769,6 +2769,15 @@ async def test_streaming_gives_the_whole_answer_as_one_event(allow_model_request
     assert response.usage == RequestUsage(input_tokens=10, cost=Decimal('4.2E-7'))
 
 
+async def test_a_streamed_answer_is_still_there_after_leaving_the_block_unread(allow_model_requests: None):
+    """The answer's one event is read before the block opens, so leaving the block loses none of it."""
+    jev = mock_model(lambda _: answers(response={'type': 'noul', 'noul': 0.9}))
+    agent = Agent(jev, output_type=bool, instructions='Is this fine?')
+    async with agent.run_stream('anything') as stream:
+        pass
+    assert await stream.get_output() is True
+
+
 async def test_a_streamed_fallback_takes_the_proposed_step(allow_model_requests: None):
     jev = mock_model(lambda _: tool_answers('refund', 0.95))
     agent = Agent(FallbackModel(jev, TestModel()), output_type=Ticket, tools=[refund])
