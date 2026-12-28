@@ -557,11 +557,12 @@ class TestEnv:
         self.envars: dict[str, str | None] = {}
 
     def set(self, name: str, value: str) -> None:
-        self.envars[name] = os.getenv(name)
+        self.envars.setdefault(name, os.getenv(name))
         os.environ[name] = value
 
     def remove(self, name: str) -> None:
-        self.envars[name] = os.environ.pop(name, None)
+        self.envars.setdefault(name, os.getenv(name))
+        os.environ.pop(name, None)
 
     def reset(self) -> None:
         for name, value in self.envars.items():

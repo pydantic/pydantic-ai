@@ -762,3 +762,39 @@ def test_configure_deprecated_model_warning_filters_skips_when_recording() -> No
 
     conftest._configure_deprecated_model_warning_filters(make_config('none'))  # pyright: ignore[reportPrivateUsage]
     assert lines == [('filterwarnings', line) for line in conftest.deprecated_model_warning_filters('none')]
+
+
+def test_test_env_preserves_original_value_across_multiple_updates(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`TestEnv` keeps the initial value of a variable when modified multiple times before `reset()`."""
+    unset_var = 'PYDANTIC_AI_TEST_ENV_UNSET_VAR'
+    existing_var = 'PYDANTIC_AI_TEST_ENV_EXISTING_VAR'
+    monkeypatch.delenv(unset_var, raising=False)
+    monkeypatch.setenv(existing_var, 'original')
+
+    # Unset variable: set then remove must leave it unset after reset().
+    env = conftest.TestEnv()
+    env.set(unset_var, 'temp')
+    env.remove(unset_var)
+    env.reset()
+    assert unset_var not in os.environ
+
+    # Unset variable: remove then set must leave it unset after reset().
+    env = conftest.TestEnv()
+    env.remove(unset_var)
+    env.set(unset_var, 'temp')
+    env.reset()
+    assert unset_var not in os.environ
+
+    # Existing variable: set twice must restore the original value after reset().
+    env = conftest.TestEnv()
+    env.set(existing_var, 'first')
+    env.set(existing_var, 'second')
+    env.reset()
+    assert os.environ[existing_var] == 'original'
+
+    # Existing variable: remove then set must restore the original value after reset().
+    env = conftest.TestEnv()
+    env.remove(existing_var)
+    env.set(existing_var, 'replacement')
+    env.reset()
+    assert os.environ[existing_var] == 'original'
