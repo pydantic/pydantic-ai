@@ -1044,7 +1044,7 @@ async def test_durability_counts_the_usage_of_an_operation_in_flight_with_other_
     assert await _replay_operation_usage(history) == expected_without_patch
 
 
-def _never_counts(durability: TemporalDurability[Any]) -> bool:
+def _never_counts(durability: TemporalDurability[None]) -> bool:
     return False
 
 
