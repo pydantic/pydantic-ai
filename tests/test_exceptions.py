@@ -1,6 +1,7 @@
 """Tests for exception classes."""
 
 import pickle
+import threading
 import traceback
 from collections.abc import Callable
 from copy import copy
@@ -357,68 +358,48 @@ def _cached_response() -> ModelResponse:
     return ModelResponse(parts=[TextPart('cached')], model_name='cache')
 
 
-class _NoArgumentModelSkip(SkipModelRequest):
-    def __init__(self):
-        super().__init__(_cached_response())
-
-
-class _KeywordModelSkip(SkipModelRequest):
-    def __init__(self, *, reason: str = 'default'):
-        self.reason = reason
-        super().__init__(_cached_response())
-
-
-class _NoArgumentValidationSkip(SkipToolValidation):
-    def __init__(self):
-        super().__init__({'query': 'cached'})
-
-
-class _KeywordValidationSkip(SkipToolValidation):
-    def __init__(self, *, reason: str = 'default'):
-        self.reason = reason
-        super().__init__({'query': 'cached'})
-
-
-class _NoArgumentExecutionSkip(SkipToolExecution):
-    def __init__(self):
-        super().__init__('blocked')
-
-
-class _KeywordExecutionSkip(SkipToolExecution):
-    def __init__(self, *, reason: str = 'default'):
-        self.reason = reason
-        super().__init__('blocked')
-
-
 class _SlottedExecutionSkip(SkipToolExecution):
     __slots__ = ('reason',)
 
+
+class _LockedModelSkip(SkipModelRequest):
+    __slots__ = ('lock',)
+
+    def __init__(self):
+        super().__init__(_cached_response())
+        self.lock = threading.Lock()
+
+
+class _LockedValidationSkip(SkipToolValidation):
+    __slots__ = ('lock',)
+
+    def __init__(self):
+        super().__init__({'query': 'cached'})
+        self.lock = threading.Lock()
+
+
+class _LockedExecutionSkip(SkipToolExecution):
+    __slots__ = ('lock',)
+
     def __init__(self):
         super().__init__('blocked')
-        self.reason = 'default'
+        self.lock = threading.Lock()
 
 
 @pytest.mark.parametrize(
     'make_error',
     [
         pytest.param(lambda: SkipModelRequest(_cached_response()), id='SkipModelRequest'),
-        pytest.param(_NoArgumentModelSkip, id='SkipModelRequest-no-argument-subclass'),
-        pytest.param(lambda: _KeywordModelSkip(reason='custom'), id='SkipModelRequest-keyword-subclass'),
         pytest.param(lambda: SkipToolValidation({'query': {'terms': ['a', 'b'], 'limit': 2}}), id='SkipToolValidation'),
-        pytest.param(_NoArgumentValidationSkip, id='SkipToolValidation-no-argument-subclass'),
-        pytest.param(lambda: _KeywordValidationSkip(reason='custom'), id='SkipToolValidation-keyword-subclass'),
         pytest.param(
             lambda: SkipToolExecution(ToolReturn({'rows': [1, 2]}, metadata={'source': 'cache'})),
             id='SkipToolExecution',
         ),
-        pytest.param(_NoArgumentExecutionSkip, id='SkipToolExecution-no-argument-subclass'),
-        pytest.param(lambda: _KeywordExecutionSkip(reason='custom'), id='SkipToolExecution-keyword-subclass'),
     ],
 )
 def test_skip_exceptions_keep_their_payload(make_error: Callable[[], Exception]):
     """Durable engines pickle what a hook raised, so a recovered run must get the same payload back.
 
-    A subclass may have its own constructor, so it has to be rebuilt without calling one.
     Unlike `test_exceptions_pickle_round_trip`, this also covers `copy` and pins `args` and `__notes__`.
     No model request is involved, so no cassette applies.
     """
@@ -432,19 +413,30 @@ def test_skip_exceptions_keep_their_payload(make_error: Callable[[], Exception])
         assert str(restored) == str(exc)
 
 
-@pytest.mark.parametrize('changed_reason', [None, 'changed'])
-def test_skip_exception_subclass_keeps_slot_values(changed_reason: str | None):
-    """A slot value lives outside `__dict__`, and may differ from what the constructor set."""
-    exc = _SlottedExecutionSkip()
-    if changed_reason is not None:
-        exc.reason = changed_reason
-        exc.add_note('added by a hook')
+def test_skip_exception_subclass_keeps_slot_values():
+    """A slot value of a subclass that inherits the constructor lives outside `__dict__`."""
+    exc = _SlottedExecutionSkip('blocked')
+    exc.reason = 'custom'
+    exc.add_note('added by a hook')
 
     for restored in (copy(exc), *(pickle.loads(pickle.dumps(exc, protocol)) for protocol in (0, 2, 5))):
         assert type(restored) is _SlottedExecutionSkip
         assert restored.reason == exc.reason
         assert restored.result == exc.result
         assert vars(restored) == vars(exc)
+
+
+@pytest.mark.parametrize('error_type', [_LockedModelSkip, _LockedValidationSkip, _LockedExecutionSkip])
+def test_skip_exception_subclass_constructor_recreates_slot_values(
+    error_type: type[_LockedModelSkip | _LockedValidationSkip | _LockedExecutionSkip],
+):
+    """A subclass constructor may put an unpicklable value in a slot, so the slot must not be saved."""
+    exc = error_type()
+
+    for restored in (copy(exc), *(pickle.loads(pickle.dumps(exc, protocol)) for protocol in (0, 2, 5))):
+        assert type(restored) is error_type
+        with restored.lock:
+            assert restored.lock.locked()
 
 
 @pytest.mark.parametrize(

@@ -263,7 +263,11 @@ class SkipModelRequest(Exception):
         self.response = response
         super().__init__()
 
-    __reduce__ = _reduce_without_init
+    def __reduce__(self) -> str | tuple[Any, ...]:
+        # A subclass with its own constructor is rebuilt by calling it, the `BaseException` default.
+        if type(self).__init__ is not SkipModelRequest.__init__:
+            return super().__reduce__()
+        return _reduce_without_init(self)
 
 
 class RetryModelRequest(Exception):
@@ -330,7 +334,11 @@ class SkipToolValidation(Exception):
         self.validated_args = validated_args
         super().__init__()
 
-    __reduce__ = _reduce_without_init
+    def __reduce__(self) -> str | tuple[Any, ...]:
+        # A subclass with its own constructor is rebuilt by calling it, the `BaseException` default.
+        if type(self).__init__ is not SkipToolValidation.__init__:
+            return super().__reduce__()
+        return _reduce_without_init(self)
 
 
 class SkipToolExecution(Exception):
@@ -345,7 +353,11 @@ class SkipToolExecution(Exception):
         self.result = result
         super().__init__()
 
-    __reduce__ = _reduce_without_init
+    def __reduce__(self) -> str | tuple[Any, ...]:
+        # A subclass with its own constructor is rebuilt by calling it, the `BaseException` default.
+        if type(self).__init__ is not SkipToolExecution.__init__:
+            return super().__reduce__()
+        return _reduce_without_init(self)
 
 
 class UserError(RuntimeError):
