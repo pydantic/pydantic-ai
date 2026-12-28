@@ -2851,11 +2851,15 @@ class TestAgent37:
         assert all(client.is_closed for client in wire.clients)
 
     async def test_key_header_is_scrubbed_from_telemetry(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-        """With HTTP requests traced and content included, the exported key header is redacted."""
+        """With HTTP requests traced and content included, the exported key header is redacted.
+
+        OTel's header capture variable adds a second attribute for the header, its name spelled with underscores.
+        """
         from pydantic_ai_pax.ui import telemetry
         from tests.pax.test_logfire import Recorder, close as close_plugin, load_logfire, make_host
 
         save_key(name='AGENT37_API_KEY', value=AGENT37_KEY)
+        monkeypatch.setenv('OTEL_INSTRUMENTATION_HTTP_CAPTURE_HEADERS_CLIENT_REQUEST', 'X-Agent37-Key')
         recorder = Recorder()
         monkeypatch.setattr('pydantic_ai_pax.builtin_plugins.logfire.logfire.configure', recorder.configure)
         wire = FakeAgent37Wire(home=str(tmp_path / 'home'), working_dir=str(tmp_path / 'workspace'))
@@ -2881,11 +2885,10 @@ class TestAgent37:
         await provider.delete(ref)
 
         attributes = [dict(span.attributes or {}) for span in recorder.spans()]
-        headers = [
-            a['http.request.header.x-agent37-key'] for a in attributes if 'http.request.header.x-agent37-key' in a
-        ]
-        assert headers
-        assert all(header == ("[Scrubbed due to 'http.request.header.x-agent37-key']",) for header in headers)
+        for name in ('http.request.header.x-agent37-key', 'http.request.header.x_agent37_key'):
+            headers = [a[name] for a in attributes if name in a]
+            assert headers
+            assert all(header == (f"[Scrubbed due to '{name}']",) for header in headers)
         assert AGENT37_KEY not in json.dumps(attributes, default=str)
         # The names `keep_names` exempts from scrubbing are still exported.
         assert [a['setting'] for a in attributes if 'setting' in a] == ['sessions.naming']
