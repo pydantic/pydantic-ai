@@ -793,7 +793,7 @@ def unavailable_workspace(
     ref = latest_workspace_ref(messages)
     if ref is None or ref.provider == local_workspace_provider():
         return None
-    if any(supplier.supplies(messages) for supplier in _conversation_workspaces(plugins)):
+    if _conversation_supplies(plugins, messages):
         return None
     return ref if unreachable_workspace(plugins, messages) is None else None
 
