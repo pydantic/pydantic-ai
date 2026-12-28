@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import re
+import shutil
 import threading
 from collections.abc import Generator, Sequence
 from contextlib import contextmanager, nullcontext
@@ -1569,7 +1570,8 @@ def test_escaped_characters_render_distinctly_from_literal_text(tmp_path: Path) 
     assert reversed_text(cr_literal_rows[0]) == ''
 
 
-async def test_cross_repo_session_delete_removes_checkpoint_ref(tmp_path: Path) -> None:
+@pytest.mark.parametrize('layout', ['checkout', 'removed-worktree-of-bare'])
+async def test_cross_repo_session_delete_removes_checkpoint_ref(tmp_path: Path, layout: str) -> None:
     """Deleting a saved session from another repo removes `refs/pax/reviews/<id>` in the deleted session's repo."""
     repo_a = tmp_path / 'repo_a'
     repo_b = tmp_path / 'repo_b'
@@ -1579,6 +1581,14 @@ async def test_cross_repo_session_delete_removes_checkpoint_ref(tmp_path: Path) 
         (repo / 'a.py').write_text('x = 1\n')
         git(repo, 'add', '.')
         git(repo, 'commit', '-q', '-m', 'init')
+
+    # Where `refs/pax/reviews/` lives, which outlasts a removed worktree.
+    refs_b = repo_b
+    if layout == 'removed-worktree-of-bare':
+        refs_b = tmp_path / 'bare.git'
+        git(repo_b, 'clone', '-q', '--bare', str(repo_b), str(refs_b))
+        repo_b = tmp_path / 'linked'
+        git(tmp_path / 'repo_b', '--git-dir', str(refs_b), 'worktree', 'add', '-q', '-b', 'task', str(repo_b))
 
     store = SettingsStore(tmp_path / 'settings.db')
     # Session saved in repo_b with a review checkpoint ref in repo_b.
@@ -1604,6 +1614,8 @@ async def test_cross_repo_session_delete_removes_checkpoint_ref(tmp_path: Path) 
         assert git(repo_b, 'for-each-ref', checkpoint_ref(saved_b_id)).strip()
     finally:
         await shell_b.close('exit')
+    if refs_b != repo_b:
+        shutil.rmtree(repo_b)
 
     # Now open a shell in repo_a and delete repo_b's saved session.
     shell_a = create_shell(
@@ -1622,7 +1634,7 @@ async def test_cross_repo_session_delete_removes_checkpoint_ref(tmp_path: Path) 
     try:
         await shell_a.loader.load_all()
         await shell_a.sessions.delete(saved_b_id)
-        assert git(repo_b, 'for-each-ref', checkpoint_ref(saved_b_id)).strip() == ''
+        assert git(refs_b, 'for-each-ref', checkpoint_ref(saved_b_id)).strip() == ''
     finally:
         await shell_a.close('exit')
 
