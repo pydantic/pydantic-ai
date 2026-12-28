@@ -2889,7 +2889,20 @@ class TestAgent37:
             headers = [a[name] for a in attributes if name in a]
             assert headers
             assert all(header == (f"[Scrubbed due to '{name}']",) for header in headers)
-        assert AGENT37_KEY not in json.dumps(attributes, default=str)
+        serialized = json.dumps(
+            [
+                {
+                    'name': span.name,
+                    'attributes': dict(span.attributes or {}),
+                    'events': [
+                        {'name': event.name, 'attributes': dict(event.attributes or {})} for event in span.events
+                    ],
+                }
+                for span in recorder.spans()
+            ],
+            default=str,
+        )
+        assert AGENT37_KEY not in serialized
         # The names `keep_names` exempts from scrubbing are still exported.
         assert [a['setting'] for a in attributes if 'setting' in a] == ['sessions.naming']
         assert [a['key_name'] for a in attributes if 'key_name' in a] == ['AGENT37_API_KEY']

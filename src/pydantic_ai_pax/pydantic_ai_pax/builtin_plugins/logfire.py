@@ -186,9 +186,9 @@ class LogfirePlugin(Plugin[LogfireSettings]):
                 # UI events and handled errors name settings, keys, plugins, and events, such as `sessions.naming`,
                 # `OPENAI_API_KEY`, or `SessionEnd`, that look like secrets. The callback only keeps those names, and
                 # only on Pax's own records, so everything else is scrubbed as usual.
-                # The pattern covers the whole names HTTPX instrumentation gives the attribute for Agent37's key header,
-                # which the default patterns miss: with underscores when
-                # `OTEL_INSTRUMENTATION_HTTP_CAPTURE_HEADERS_CLIENT_REQUEST` names it. Anchored, so no other text matches.
+                # The default patterns miss Agent37's key header. With `OTEL_INSTRUMENTATION_HTTP_CAPTURE_HEADERS_CLIENT_REQUEST`
+                # naming it, HTTPX instrumentation exports it under both hyphen and underscore spellings.
+                # The anchored pattern matches only the whole attribute name, so no other text matches.
                 scrubbing=logfire.ScrubbingOptions(
                     callback=telemetry.keep_names,
                     extra_patterns=[r'^http\.request\.header\.x[-_]agent37[-_]key\Z'],
