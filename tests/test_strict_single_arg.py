@@ -21,7 +21,8 @@ class Launch(BaseModel):
 calls: list[date] = []
 
 
-def record_launch(launch: Launch) -> str:  # pragma: no cover -- the call is always refused, so the body never runs
+# The call is always refused, so the body never runs.
+def record_launch(launch: Launch) -> str:  # pragma: no cover
     calls.append(launch.when)
     return 'ran'
 
@@ -34,7 +35,10 @@ def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
 
 
 async def test_strict_single_model_argument_refuses_a_date_given_as_a_string():
-    """Refusing it keeps `on_tool_validate_error` hooks seeing the refusal, and keeps recorded durable runs replaying as they recorded."""
+    """Refusing it keeps `on_tool_validate_error` hooks seeing the refusal, and keeps recorded durable runs replaying as they recorded.
+
+    Not a VCR test: the refusal happens while the tool arguments are validated, and no provider response affects it.
+    """
     calls.clear()
     result = await Agent(FunctionModel(respond), tools=[record_launch]).run('go')
 
