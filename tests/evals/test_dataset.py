@@ -4,6 +4,7 @@ import asyncio
 import inspect
 import json
 import math
+import operator
 import threading
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -3387,3 +3388,23 @@ def test_to_file_roundtrip_duration_evaluators(capfire: CaptureLogfire, tmp_path
     assert {name: result.value for name, result in case.assertions.items()} == snapshot(
         {'MaxDuration': True, 'MaxDuration_2': True, 'bounded': True, 'nested_too_slow': False}
     )
+
+
+async def test_evaluate_unnamed_callable_task():
+    """`Dataset.evaluate()` falls back to the callable's type name for tasks without `__name__`."""
+    dataset = Dataset[int, int, None](name='example', cases=[Case(inputs=3)])
+
+    report = await dataset.evaluate(operator.attrgetter('real'), progress=False)
+    assert report.name == 'attrgetter'
+    assert len(report.cases) == 1
+    assert report.cases[0].output == 3
+
+    named_report = await dataset.evaluate(operator.attrgetter('real'), task_name='named', progress=False)
+    assert named_report.name == 'named'
+    assert len(named_report.cases) == 1
+    assert named_report.cases[0].output == 3
+
+    partial_report = await dataset.evaluate(partial(operator.attrgetter('real')), progress=False)
+    assert partial_report.name == 'attrgetter'
+    assert len(partial_report.cases) == 1
+    assert partial_report.cases[0].output == 3

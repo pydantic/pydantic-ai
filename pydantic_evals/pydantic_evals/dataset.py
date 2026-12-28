@@ -172,6 +172,17 @@ class Case(Generic[InputsT, OutputT, MetadataT]):
         self.evaluators = [as_evaluator(evaluator) for evaluator in evaluators]
 
 
+def _get_task_name(task: Callable[..., Any]) -> str:
+    """Get a stable name for an evaluation task, falling back to its type name when unnamed."""
+    try:
+        return get_unwrapped_task_name(task)
+    except AttributeError:
+        unwrapped = task.func if isinstance(task, functools.partial) else getattr(task, '__wrapped__', None)
+        if unwrapped is not None:
+            return _get_task_name(unwrapped)
+        return type(task).__name__
+
+
 class Dataset(BaseModel, Generic[InputsT, OutputT, MetadataT], extra='forbid', arbitrary_types_allowed=True):
     """A dataset of test [cases][pydantic_evals.Case].
 
@@ -330,7 +341,7 @@ class Dataset(BaseModel, Generic[InputsT, OutputT, MetadataT], extra='forbid', a
         """
         _check_evaluate_arguments(repeat, max_concurrency, task_timeout)
 
-        task_name = task_name or get_unwrapped_task_name(task)
+        task_name = task_name or _get_task_name(task)
         name = name or task_name
 
         tasks_to_run = self._build_tasks_to_run(repeat)
@@ -1041,7 +1052,7 @@ async def _run_task(
         token = _task_run.CURRENT_TASK_RUN.set(task_run_)
         try:
             with (
-                logfire_span('execute {task}', task=get_unwrapped_task_name(task)) as task_span,
+                logfire_span('execute {task}', task=_get_task_name(task)) as task_span,
                 context_subtree() as span_tree_,
             ):
                 t0 = time.perf_counter()
@@ -1208,7 +1219,7 @@ async def _run_task_and_evaluators(
     span_id: str | None = None
     with logfire_span(
         'case: {case_name}',
-        task_name=get_unwrapped_task_name(task),
+        task_name=_get_task_name(task),
         case_name=report_case_name,
         inputs=case.inputs,
         metadata=case.metadata,
