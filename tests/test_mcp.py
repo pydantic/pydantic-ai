@@ -151,7 +151,7 @@ with try_import() as imports_successful:
     from pydantic import TypeAdapter
 
     from pydantic_ai import _mcp_compat
-    from pydantic_ai._mcp_compat import wire_name
+    from pydantic_ai._mcp_compat import mcp_validated_field, wire_name
 
     # A server that registers no `logging/setLevel` handler: the SDK's own high-level server, whose name differs per generation.
     if _mcp_compat.MCP_SDK_V2:
@@ -2998,7 +2998,10 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
 
         toolset = MCPToolset(server)
         async with toolset:
-            listed = {tool.name: tool.output_schema for tool in await toolset.list_tools()}
+            listed = {
+                tool.name: mcp_validated_field(tool, 'output_schema', TypeAdapter(dict[str, Any]))
+                for tool in await toolset.list_tools()
+            }
             tools = await toolset.get_tools(run_context)
             results = {name: await toolset.direct_call_tool(name, {}) for name in tools}
 
@@ -3044,7 +3047,10 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
 
         toolset = MCPToolset(server)
         async with toolset:
-            listed = {tool.name: tool.output_schema for tool in await toolset.list_tools()}
+            listed = {
+                tool.name: mcp_validated_field(tool, 'output_schema', TypeAdapter(dict[str, Any]))
+                for tool in await toolset.list_tools()
+            }
             tools = await toolset.get_tools(run_context)
             # A result with only the `result` key is unwrapped, even though this schema also allows other keys.
             assert await toolset.direct_call_tool('fields', {}) == 1
@@ -3056,8 +3062,8 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
     @pytest.mark.parametrize(
         'result_schema',
         [
-            {'type': 'object', 'properties': {'other': {'$ref': '#'}}},
-            {'type': 'object', 'properties': {'name': {'type': 'string'}, 'other': {'$ref': '#/properties/result'}}},
+            {'$ref': '#'},
+            {'type': 'object', 'properties': {'other': {'$ref': '#/properties/result'}}},
             True,
         ],
     )
