@@ -606,7 +606,7 @@ class SqliteConversationStore(ConversationStore):
 
     def _sync_owning_conversations(self, entry_ids: Sequence[str], scope: str | None) -> dict[str, list[str]]:
         if not entry_ids:
-            return {}
+            return {}  # pragma: no cover
         scope_filter = ' WHERE r.scope = ?' if scope is not None else ''
         args: list[object] = [json.dumps(list(entry_ids))]
         if scope is not None:

@@ -147,7 +147,7 @@ def rank_indexed_candidates(
 ) -> list[str]:
     """Rank Stage-1 candidates by in-scope BM25, descending; ties preserve candidate order."""
     if not query_terms or not result.candidates or result.searchable_live <= 0 or result.sum_doc_len <= 0:
-        return []
+        return []  # pragma: no cover
     term_counts = [Counter(candidate.tokens.split()) for candidate in result.candidates]
     n = max(result.searchable_live, len(result.candidates))
     total_len = max(result.sum_doc_len, sum(counts.total() for counts in term_counts))

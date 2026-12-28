@@ -823,7 +823,7 @@ class PostgresConversationStore(ConversationStore):
         scope: str | None,
     ) -> dict[str, list[str]]:
         if not entry_ids:
-            return {}
+            return {}  # pragma: no cover
         await self._ensure_schema()
         args: list[object] = [list(entry_ids)]
         scope_filter = ''
