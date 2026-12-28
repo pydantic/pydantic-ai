@@ -926,14 +926,20 @@ def _crash_on_second_pass(value: str) -> str:
     return value.upper()
 
 
-def rejecting_alias_kwargs(
-    name: Annotated[str, AfterValidator(_reject_second_pass), Field(alias='userName')] = 'unset', **filters: int
+def rejecting_swapped_aliases(
+    a: Annotated[str, AfterValidator(_reject_second_pass), Field(alias='b')], b: Annotated[str, Field(alias='a')]
 ) -> None:
     pass
 
 
-def crashing_alias_kwargs(
-    name: Annotated[str, AfterValidator(_crash_on_second_pass), Field(alias='userName')] = 'unset', **filters: int
+def crashing_swapped_aliases(
+    a: Annotated[str, AfterValidator(_crash_on_second_pass), Field(alias='b')], b: Annotated[str, Field(alias='a')]
+) -> None:
+    pass
+
+
+def doubled_swapped_aliases(
+    a: Annotated[int, AfterValidator(_double), Field(alias='b')], b: Annotated[int, Field(alias='a')]
 ) -> None:
     pass
 
@@ -946,9 +952,8 @@ class Unserializable(BaseModel):
         raise RuntimeError('cannot serialize')
 
 
-def unserializable_alias_kwargs(
-    item: Annotated[Unserializable, Field(alias='theItem', default_factory=lambda: Unserializable(name='unset'))],
-    **filters: Any,
+def unserializable_swapped_aliases(
+    a: Annotated[Unserializable, Field(alias='b')], b: Annotated[Unserializable, Field(alias='a')]
 ) -> None:
     pass
 
@@ -968,22 +973,26 @@ def recording_alias_kwargs(
 
 
 @pytest.mark.parametrize(
-    'function,model_args,default',
+    'function,model_args,expected',
     [
-        pytest.param(rejecting_alias_kwargs, {'userName': 'ada'}, {'name': 'unset'}, id='second-pass-rejects'),
-        pytest.param(crashing_alias_kwargs, {'userName': 'ada'}, {'name': 'unset'}, id='second-pass-crashes'),
-        pytest.param(doubled_default_alias_kwargs, {'maxItems': 3}, {'limit': 10}, id='second-pass-changes-value'),
+        pytest.param(
+            rejecting_swapped_aliases, {'b': 'ada', 'a': 'bo'}, {'a': 'BO', 'b': 'ADA'}, id='second-pass-rejects'
+        ),
+        pytest.param(
+            crashing_swapped_aliases, {'b': 'ada', 'a': 'bo'}, {'a': 'BO', 'b': 'ADA'}, id='second-pass-crashes'
+        ),
+        pytest.param(doubled_swapped_aliases, {'b': 3, 'a': 5}, {'a': 10, 'b': 5}, id='second-pass-changes-value'),
     ],
 )
 async def test_revalidate_function_call_keeps_the_alias_reading_it_cannot_correct(
-    function: Callable[..., None], model_args: dict[str, Any], default: dict[str, Any]
+    function: Callable[..., None], model_args: dict[str, Any], expected: dict[str, Any]
 ):
     """Reading by name runs the user's validators again, so its value is taken only when it dumps back as sent.
 
     Not a VCR test: no model request is involved.
     """
     _, revalidated = await _revalidate_after_json(function, model_args)
-    assert revalidated == default
+    assert revalidated == expected
 
 
 async def test_revalidate_function_call_keeps_the_alias_reading_when_a_serializer_fails():
@@ -991,15 +1000,15 @@ async def test_revalidate_function_call_keeps_the_alias_reading_when_a_serialize
 
     Not a VCR test: no model request is involved.
     """
-    toolset = FunctionToolset[None]([unserializable_alias_kwargs])
+    toolset = FunctionToolset[None]([unserializable_swapped_aliases])
     ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
-    tool = (await toolset.get_tools(ctx))['unserializable_alias_kwargs']
+    tool = (await toolset.get_tools(ctx))['unserializable_swapped_aliases']
 
     params = ToolsetCallToolParams(
-        'unserializable_alias_kwargs', tool_args={'item': {'name': 'Ada'}}, ctx=ctx, tool=tool
+        'unserializable_swapped_aliases', tool_args={'a': {'name': 'Ada'}, 'b': {'name': 'Bo'}}, ctx=ctx, tool=tool
     )
     revalidated = await revalidate_function_call(toolset, params, engine_spec=SPEC)
-    assert revalidated.tool_args == {'item': Unserializable(name='unset')}
+    assert revalidated.tool_args == {'a': Unserializable(name='Bo'), 'b': Unserializable(name='Ada')}
 
 
 async def test_revalidate_function_call_runs_validators_once_when_the_alias_reading_is_right():
