@@ -2522,6 +2522,64 @@ def test_tool_return_python_dump_encoded_as_json_keeps_its_files():
     )
 
 
+@pytest.mark.parametrize('content', [{'a': 1, 'b': 2}, [1, 2], 'text'])
+@pytest.mark.parametrize('argument', ['include', 'exclude'])
+def test_tool_return_callable_content_selection_raises(content: Any, argument: str):
+    """A callable selection of the content raises, rather than dumping the content whole.
+
+    Pydantic doesn't support callables in `include` or `exclude`
+    ([issue #19057](https://github.com/pydantic/pydantic-ai/issues/19057)).
+    """
+    message = f'TypeError: `{argument}` argument must be a set or dict.'
+
+    def callable_selection(key: str) -> bool:
+        return key == 'b'
+
+    parts: list[tuple[type, Any, str]] = [
+        (ToolReturnPart, ToolReturnPart('t', content, 'c'), 'content'),
+        (NativeToolReturnPart, NativeToolReturnPart('t', content, 'c'), 'content'),
+        (ToolReturn, ToolReturn(content), 'return_value'),
+    ]
+    for part_type, part, field in parts:
+        adapter = TypeAdapter[Any](part_type)
+        for dump in (adapter.dump_python, adapter.dump_json):
+            kwargs: dict[str, Any] = {argument: {field: callable_selection}}
+            with pytest.raises(PydanticSerializationError, match=re.escape(message)):
+                dump(part, **kwargs)
+
+    messages: list[ModelMessage] = [ModelRequest(parts=[ToolReturnPart('t', content, 'c')])]
+    for dump in (ModelMessagesTypeAdapter.dump_python, ModelMessagesTypeAdapter.dump_json):
+        kwargs = {argument: {0: {'parts': {0: {'content': callable_selection}}}}}
+        with pytest.raises(PydanticSerializationError, match=re.escape(message)):
+            dump(messages, **kwargs)
+
+
+@pytest.mark.parametrize(
+    'argument, selection, expected',
+    [
+        ('include', {'b'}, {'b': {'c': 1, 'd': 2}}),
+        ('include', {'b': {'c'}}, {'b': {'c': 1}}),
+        ('include', ..., {'a': 1, 'b': {'c': 1, 'd': 2}}),
+        ('include', None, {'a': 1, 'b': {'c': 1, 'd': 2}}),
+        ('exclude', {'b'}, {'a': 1}),
+        ('exclude', {'b': {'c'}}, {'a': 1, 'b': {'d': 2}}),
+        ('exclude', ..., '<absent>'),
+        ('exclude', None, {'a': 1, 'b': {'c': 1, 'd': 2}}),
+    ],
+)
+def test_tool_return_content_selection(argument: str, selection: Any, expected: Any):
+    part = ToolReturnPart('t', {'a': 1, 'b': {'c': 1, 'd': 2}}, 'c')
+    messages: list[ModelMessage] = [ModelRequest(parts=[part])]
+
+    direct_kwargs: dict[str, Any] = {argument: {'content': selection}}
+    history_kwargs: dict[str, Any] = {argument: {0: {'parts': {0: {'content': selection}}}}}
+    direct = TypeAdapter(ToolReturnPart).dump_python(part, **direct_kwargs)
+    history = ModelMessagesTypeAdapter.dump_python(messages, **history_kwargs)
+
+    assert direct.get('content', '<absent>') == expected
+    assert history[0].get('parts', [{}])[0].get('content', '<absent>') == expected
+
+
 @pytest.mark.parametrize('url_type', [ImageUrl, AudioUrl, VideoUrl, DocumentUrl])
 def test_extensionless_url_media_type_serializes_null_and_round_trips(
     url_type: type[ImageUrl | AudioUrl | VideoUrl | DocumentUrl],

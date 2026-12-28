@@ -1455,6 +1455,11 @@ class _RecordsContentFiles:
         record = _content_file_record.get()
         if record is None or info.field_name != self._content_field:
             return handler(value)
+        # Pydantic rejects a callable selection, but serializing the content's recursive union swallows that
+        # error and dumps the content whole, so reject it here.
+        for argument, selection in (('include', info.include), ('exclude', info.exclude)):
+            if callable(selection):
+                raise TypeError(f'`{argument}` argument must be a set or dict.')
         record.needed = not isinstance(value, str | int | float | bool | None)
         outer_digests = _dumped_file_digests.get()
         token = _dumped_file_digests.set(record.digests)
