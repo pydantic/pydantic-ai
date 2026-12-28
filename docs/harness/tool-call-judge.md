@@ -209,7 +209,7 @@ With `defer_loading=True` on its own, `ToolCallJudge` does nothing until the mod
 
 ## Durable execution
 
-Inside a durable workflow or flow (Temporal, DBOS, Prefect) the judgement is a durable operation. It is checkpointed under the name `<agent>__capability__<id>.judge`, so a replay reuses the recorded verdict instead of asking the model again: the same call is allowed or blocked the same way every time, and the judge is billed once.
+Inside a durable workflow or flow (Temporal, DBOS, Prefect) the judgement is a durable operation. It is checkpointed under the name `<agent>__capability__<id>.judge`, so a replay reuses the recorded verdict instead of asking the model again, and the judge is billed once. On DBOS in parallel mode, the default, a run resumed after a crash can mix up these steps between parallel tool calls, so set `parallel_execution_mode='sequential'` ([Parallel Tool Execution](dbos.md#parallel-tool-execution)).
 
 A judgement that passes `timeout` is recorded the same way. The durable operation returns the timeout instead of raising it, so the engine does not retry the judgement with a fresh deadline, and a replay reuses the recorded timeout instead of asking the model again.
 

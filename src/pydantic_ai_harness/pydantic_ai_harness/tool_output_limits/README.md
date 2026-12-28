@@ -454,7 +454,7 @@ built-in prompt entirely. The `summary_prompt` template on the capability must c
 With a durable-execution capability attached, spill writes and built-in model summarization are
 journaled capability operations: a replay reuses the recorded handle, fallback, or summary instead
 of writing or summarizing again. `ToolOutputLimits` carries the stable default
-`id='tool_output_limits'`, so durable recovery works without configuration.
+`id='tool_output_limits'`, so it needs no `id` of your own. On DBOS in parallel mode, the default, a run resumed after a crash can mix up these steps between parallel tool calls, so set `parallel_execution_mode='sequential'` ([Parallel Tool Execution](https://pydantic.dev/docs/ai/harness/dbos/#parallel-tool-execution)).
 
 Three details matter when choosing a band and store under durability. The output being spilled or
 summarized is part of the journaled operation input, so on an engine that runs operations on a

@@ -179,6 +179,7 @@ Inside a durable workflow or flow (Temporal, DBOS, Prefect), classification with
 does the semantic warmup, because the ML classifier can't load in workflow code.
 A replay reuses the recorded verdict. `on_detection` and the span run from the
 hook, so a replay repeats them.
+On DBOS in parallel mode, the default, a run resumed after a crash can mix up these steps between parallel tool calls, so set `parallel_execution_mode='sequential'` ([Parallel Tool Execution](https://pydantic.dev/docs/ai/harness/dbos/#parallel-tool-execution)).
 With distributed workers, as on Temporal, the `warmup` activity may load the
 model on a different worker from the one that later runs `classify`, which then
 loads it before classifying when the defense blocks, and on first use otherwise. To

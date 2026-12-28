@@ -318,7 +318,7 @@ Each review's model usage is added to the outer run's usage and respects its usa
 
 ## Durable execution
 
-Inside a durable workflow or flow (Temporal, DBOS, Prefect) each review is a durable operation. It is checkpointed under the name `<agent>__capability__<id>.review`, so a replay reuses the recorded answer instead of asking the model again: a call approved on the first execution is approved on every replay, and the reviewer is billed once.
+Inside a durable workflow or flow (Temporal, DBOS, Prefect) each review is a durable operation. It is checkpointed under the name `<agent>__capability__<id>.review`, so a replay reuses the recorded answer instead of asking the model again, and the reviewer is billed once. On DBOS in parallel mode, the default, a run resumed after a crash can mix up the reviews of an `ApprovalReviewer` used as `Permissions(review=...)` between parallel tool calls, so set `parallel_execution_mode='sequential'` ([Parallel Tool Execution](https://pydantic.dev/docs/ai/harness/dbos/#parallel-tool-execution)).
 
 A review that passes `timeout` is recorded the same way. The durable operation returns the timeout instead of raising it, so the engine does not retry the review with a fresh deadline, and a replay reuses the recorded timeout instead of asking the model again.
 
