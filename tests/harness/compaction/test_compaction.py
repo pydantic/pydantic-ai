@@ -23,7 +23,7 @@ import pytest
 from dirty_equals import IsStr
 from inline_snapshot import snapshot
 from opentelemetry import metrics as otel_metrics, trace as otel_trace
-from opentelemetry.metrics import NoOpMeterProvider
+from opentelemetry.metrics import NoOpMeter, NoOpMeterProvider
 from opentelemetry.metrics._internal import _ProxyMeterProvider  # pyright: ignore[reportPrivateUsage]
 from opentelemetry.trace import NoOpTracer, NoOpTracerProvider, ProxyTracerProvider, Tracer, get_tracer
 from pydantic import Field, JsonValue, TypeAdapter
@@ -230,6 +230,7 @@ with try_import() as bedrock_imports:
     from pydantic_ai.models.bedrock import BedrockModelSettings
 
 try:
+    from logfire._internal.metrics import ProxyMeterProvider as LogfireProxyMeterProvider
     from logfire.testing import CaptureLogfire
 
     logfire_installed = True
@@ -5030,7 +5031,16 @@ class TestCompactionSpan:
 
     @pytest.mark.parametrize(
         'summarizer_telemetry',
-        ['unset_providers', 'metrics_only', 'spans_only', 'unsampled', 'second_instrumentation'],
+        [
+            'unset_providers',
+            'metrics_only',
+            'logfire_metrics_only',
+            'logfire_without_metrics',
+            'unrecognized_instrument',
+            'spans_only',
+            'unsampled',
+            'second_instrumentation',
+        ],
     )
     async def test_usage_the_summarizer_did_not_report_stays_on_the_run(
         self, summarizer_telemetry: str, monkeypatch: pytest.MonkeyPatch
@@ -5052,6 +5062,23 @@ class TestCompactionSpan:
                 settings=InstrumentationSettings(tracer_provider=tracers, meter_provider=meters), id=id
             )
 
+        logfire_meters = LogfireProxyMeterProvider  # pyright: ignore[reportPossiblyUnboundVariable]
+
+        class UnrecognizedMeter(NoOpMeter):
+            def create_histogram(self, *args: object, **kwargs: object) -> otel_metrics.Histogram:
+                return UnrecognizedHistogram('unrecognized')
+
+        class UnrecognizedHistogram(otel_metrics.Histogram):
+            def __init__(self, name: str) -> None:
+                pass
+
+            def record(self, *args: object, **kwargs: object) -> None:
+                pass
+
+        class UnrecognizedMeterProvider(NoOpMeterProvider):
+            def get_meter(self, *args: object, **kwargs: object) -> otel_metrics.Meter:
+                return UnrecognizedMeter('unrecognized')
+
         # Its spans go to the same exporter, from a provider of its own: settings with an equal tracer are merged.
         own_tracer_provider = TracerProvider()
         own_tracer_provider.add_span_processor(SimpleSpanProcessor(exporter))
@@ -5059,6 +5086,11 @@ class TestCompactionSpan:
             # What OpenTelemetry hands out until a provider is set.
             'unset_providers': instrumentation(ProxyTracerProvider(), _ProxyMeterProvider()),
             'metrics_only': instrumentation(no_spans, meter_provider),
+            # Logfire wraps every instrument in a proxy, whether or not it exports metrics.
+            'logfire_metrics_only': instrumentation(no_spans, logfire_meters(meter_provider)),
+            'logfire_without_metrics': instrumentation(no_spans, logfire_meters(no_metrics)),
+            # Such as a proxy whose private attribute was renamed: the run reports the usage rather than losing it.
+            'unrecognized_instrument': instrumentation(no_spans, UnrecognizedMeterProvider()),
             'spans_only': instrumentation(own_tracer_provider, no_metrics),
             'unsampled': instrumentation(TracerProvider(sampler=ALWAYS_OFF), meter_provider),
             # Runs next to the one inherited from the run, which does record.
@@ -5209,10 +5241,12 @@ class TestCompactionSpan:
             ],
         )
 
-        await agent.run('next', message_history=[_user('q'), _assistant(_LONG_REPLY)])
+        result = await agent.run('next', message_history=[_user('q'), _assistant(_LONG_REPLY)])
 
         # 1,000 input tokens at $2.50 per million, for the run's own request only.
         assert _chat_costs(capfire) == {'summarizing_compaction': None, 'outer': 0.0025}
+        # The run's usage does price the summary at its own model's rate, so its cost is more than the spans add up to.
+        assert result.usage.cost == Decimal('0.005')
 
     def test_unreported_usage_is_private_in_json(self) -> None:
         """A result that leaves nothing out doesn't mention it, no schema does, and a durable result keeps it.

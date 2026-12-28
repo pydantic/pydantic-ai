@@ -15,7 +15,7 @@ from urllib.parse import urlparse
 
 from opentelemetry import context as otel_context
 from opentelemetry.baggage import get_baggage, remove_baggage
-from opentelemetry.metrics import Histogram, NoOpHistogram
+from opentelemetry.metrics import Histogram
 from opentelemetry.trace import (
     INVALID_SPAN,
     NoOpTracer,
@@ -1697,13 +1697,18 @@ def set_provider_request_id(span: Span, error: BaseException) -> None:
 
 
 def _is_exported(histogram: Histogram) -> bool:
-    """Whether a measurement on `histogram` reaches a meter provider, rather than a no-op or a proxy without one."""
+    """Whether a measurement on `histogram` reaches the OpenTelemetry SDK, rather than a no-op or a proxy without one.
+
+    `False` for an instrument it doesn't recognize: the run then reports the usage too, and usage counted twice is
+    easier to notice than usage that goes missing.
+    """
     instrument: object = histogram
     # OpenTelemetry's and Logfire's proxies hold the instrument of the provider that was set, once there is one, and
     # one can hold the other.
     while attribute := next((name for name in ('_real_instrument', '_instrument') if hasattr(instrument, name)), None):
         instrument = getattr(instrument, attribute)
-    return instrument is not None and not isinstance(instrument, NoOpHistogram)
+    # By module, as neither the SDK nor Logfire is a dependency.
+    return any(cls.__module__.startswith('opentelemetry.sdk.metrics.') for cls in type(instrument).__mro__)
 
 
 def _note_metered(settings: InstrumentationSettings) -> None:
