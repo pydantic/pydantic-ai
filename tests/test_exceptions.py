@@ -3,6 +3,7 @@
 import pickle
 import traceback
 from collections.abc import Callable
+from copy import copy
 from typing import Any
 
 import httpx2
@@ -42,6 +43,9 @@ from pydantic_ai.exceptions import (
     OutputRetriesExceeded,
     OutputTokenLimitExceeded,
     RunCancelled,
+    SkipModelRequest,
+    SkipToolExecution,
+    SkipToolValidation,
     ToolFailedError,
     ToolRetriesExceeded,
     ToolRetryError,
@@ -49,7 +53,7 @@ from pydantic_ai.exceptions import (
     UsageLimitExceeded,
     UserError,
 )
-from pydantic_ai.messages import RetryFeedbackPart, RetryInfo, ToolReturnPart
+from pydantic_ai.messages import ModelResponse, RetryFeedbackPart, RetryInfo, TextPart, ToolReturn, ToolReturnPart
 
 from ._inline_snapshot import snapshot
 from .conftest import legacy_retry_prompt_part
@@ -347,6 +351,50 @@ def test_exceptions_pickle_round_trip(exc_factory: Callable[[], Exception], chec
     assert str(restored) == str(exc)
     for attr, expected in check_attrs.items():
         assert getattr(restored, attr) == expected
+
+
+def _pickle_round_trip(exc: Exception) -> Exception:
+    return pickle.loads(pickle.dumps(exc))
+
+
+@pytest.mark.parametrize(
+    'make_error,attr',
+    [
+        pytest.param(
+            lambda: SkipModelRequest(ModelResponse(parts=[TextPart('cached')], model_name='cache')),
+            'response',
+            id='SkipModelRequest',
+        ),
+        pytest.param(
+            lambda: SkipToolValidation({'query': {'terms': ['a', 'b'], 'limit': 2}}),
+            'validated_args',
+            id='SkipToolValidation',
+        ),
+        pytest.param(
+            lambda: SkipToolExecution(ToolReturn({'rows': [1, 2]}, metadata={'source': 'cache'})),
+            'result',
+            id='SkipToolExecution',
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    'round_trip',
+    [pytest.param(copy, id='copy'), pytest.param(_pickle_round_trip, id='pickle')],
+)
+def test_skip_exceptions_keep_their_payload(
+    make_error: Callable[[], Exception], attr: str, round_trip: Callable[[Exception], Exception]
+):
+    """Durable engines pickle what a hook raised, so a recovered run must get the same payload back."""
+    exc = make_error()
+    exc.add_note('added by a hook')
+
+    restored = round_trip(exc)
+
+    assert type(restored) is type(exc)
+    assert getattr(restored, attr) == getattr(exc, attr)
+    assert restored.args == exc.args
+    assert str(restored) == str(exc)
+    assert restored.__notes__ == ['added by a hook']
 
 
 @pytest.mark.parametrize(
