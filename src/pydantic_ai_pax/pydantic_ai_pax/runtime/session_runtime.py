@@ -158,14 +158,12 @@ from pydantic_ai_pax.runtime.session import (
     StockAgent,
     agent_capabilities,
     attach_conversation_workspace,
-    conversation_supplies,
     current_session_id,
-    latest_workspace_ref,
-    local_workspace_provider,
     runs_unwrapped,
     shell_line_workspace,
     shell_line_workspace_name,
     supplies_workspace,
+    unavailable_workspace,
     unknown_outcome_notice,
     unreachable_workspace,
     wrapped_shell_line_workspace,
@@ -2701,10 +2699,15 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             return await self._command(text)
         return await self._prompt(text, batch=batch)
 
-    def shell_workspace_label(self) -> tuple[str, bool]:
-        """`(workspace_name, is_local)` for the composer's shell-mode hint, matching `_shell_line`'s routing."""
+    def shell_workspace_label(self) -> tuple[str, bool | None]:
+        """`(workspace_name, is_local)` for the composer's shell-mode hint, matching `_shell_line`'s routing.
+
+        `is_local` is `None` when `_shell_line` would refuse the line.
+        """
         run_level = (*self.plugins, *self.loader.run_capabilities())
         configured = (*(agent_capabilities(self.session.agent) or ()), *run_level)
+        if (ref := unavailable_workspace(configured, self.session.messages)) is not None:
+            return f'the {ref.provider!r} sandbox', None
         folder = folder_pax_picked(Path(self.session.workspace), agent_folder=self.session.agent_folder)
         if name := shell_line_workspace_name(
             configured,
@@ -2803,15 +2806,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             await attach_conversation_workspace(configured, session.messages)
             with session.shell_line_scope():
                 place = shell_line_workspace(configured, session.messages)
-            supplier = unreachable_workspace(configured, session.messages)
-            ref = latest_workspace_ref(session.messages)
-            # A conversation that worked off this machine, such as in a sandbox whose plugin is not loaded.
-            if (
-                supplier is None
-                and ref is not None
-                and ref.provider != local_workspace_provider()
-                and not conversation_supplies(configured, session.messages)
-            ):
+            if (ref := unavailable_workspace(configured, session.messages)) is not None:
                 raise UserError(
                     f"This conversation's commands run in a {ref.provider!r} sandbox, which isn't available. "
                     'Nothing ran.'
@@ -2828,7 +2823,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
                         run_level=run_level,
                     )
                 )
-            if place is None and supplier is not None:
+            if place is None and (supplier := unreachable_workspace(configured, session.messages)) is not None:
                 # Off this machine, such as an `SSHWorkspace`: Pax asks the agent for it, as the next run would.
                 place = await session.agent_shell_line_workspace(run_level, supplier)
         except Exception as exc:  # noqa: BLE001 -- a refused line, or a sandbox that cannot be opened, as when deleted, must not end the shell.
