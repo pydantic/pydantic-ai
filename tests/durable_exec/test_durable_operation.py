@@ -13,7 +13,16 @@ from unittest.mock import AsyncMock
 
 import pytest
 from inline_snapshot import snapshot
-from pydantic import AfterValidator, BaseModel, Field, TypeAdapter, ValidationError
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    TypeAdapter,
+    ValidationError,
+    computed_field,
+    model_validator,
+)
 from pydantic_core import PydanticCustomError, to_json
 
 from pydantic_ai import (
@@ -57,6 +66,7 @@ from pydantic_ai.durable_exec._base import (
     _await_pending_event_dispatch,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.durable_exec._codec import JSON_CODEC
+from pydantic_ai.durable_exec._engine_support import revalidate_function_args
 from pydantic_ai.durable_exec._operation import (
     CacheIdentity,
     CapabilityOperationId,
@@ -3872,10 +3882,8 @@ def _known_type_once(value: str) -> str:
     return value.upper()
 
 
-def _type_error_once(value: str) -> str:
-    if value.isupper():
-        raise TypeError('already normalized')
-    return value.upper()
+def _raise_type_error(value: str) -> str:
+    raise TypeError('already normalized')
 
 
 def _mismatched_type_once(value: str) -> str:
@@ -3989,7 +3997,7 @@ async def test_error_read_by_name_does_not_chain_the_alias_reading() -> None:
 
     def book(
         guest: Annotated[str, Field(alias='guestName')],
-        text: Annotated[str, Field(alias='textName'), AfterValidator(_type_error_once)],
+        text: Annotated[str, Field(alias='textName'), AfterValidator(_raise_type_error)],
     ) -> str:
         return text  # pragma: no cover
 
@@ -4004,14 +4012,56 @@ async def test_error_read_by_name_does_not_chain_the_alias_reading() -> None:
     assert exc_info.value.__context__ is None
 
 
-class _Shout(AbstractCapability[Any]):
+class _Priced(BaseModel):
+    """A model that rejects its computed field as an extra input, and a name it already normalized."""
+
+    model_config = ConfigDict(extra='forbid')
+
+    name: str
+
+    @computed_field
+    @property
+    def label(self) -> str:
+        return self.name  # pragma: no cover
+
+    @model_validator(mode='after')
+    def normalize(self) -> _Priced:
+        if self.name.isupper():
+            raise ValueError('already normalized')
+        return self  # pragma: no cover
+
+
+async def test_revalidation_error_after_leaving_out_computed_fields_holds_no_input() -> None:
+    """Not a VCR test: no model request is involved. The arguments rejected for a computed field are validated
+    again without it, and that validation fails too."""
+
+    def note(item: _Priced, count: int) -> str:
+        return item.name  # pragma: no cover
+
+    toolset = FunctionToolset[None]([note])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['note']
+
+    with pytest.raises(ValidationError) as exc_info:
+        revalidate_function_args(
+            toolset,
+            tool,
+            {'item': {'name': 'SECRET', 'label': 'secret'}, 'count': 1},
+            drop_rejected_computed_fields=True,
+        )
+
+    _assert_holds_no_input(exc_info.value)
+    assert [(detail['type'], detail['loc']) for detail in exc_info.value.errors()] == [('value_error', ('item',))]
+
+
+class _Shout(AbstractCapability[object]):
     id = 'shout'
 
     @durable_operation('shout')
-    async def shout(self, ctx: RunContext[Any], text: Annotated[str, AfterValidator(_upper_once)]) -> str:
+    async def shout(self, ctx: RunContext[object], text: Annotated[str, AfterValidator(_upper_once)]) -> str:
         return text  # pragma: no cover
 
-    async def before_run(self, ctx: RunContext[Any]) -> None:
+    async def before_run(self, ctx: RunContext[object]) -> None:
         await self.shout(ctx, 'secret words')
 
 
