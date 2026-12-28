@@ -13,7 +13,8 @@ from termflow.tui.menu import MenuResult
 
 from pydantic_ai import Agent
 from pydantic_ai.models import override_allow_model_requests
-from pydantic_ai.models.openai import OpenAIResponsesModel
+from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
+from pydantic_ai.providers.deepseek import DeepSeekProvider
 from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai_pax.models.custom_params import expand_params, parse_pair
 from pydantic_ai_pax.models.model_options import model_options, validate_model_options
@@ -38,6 +39,7 @@ from tests.pax.menu_script import Script, make_context, pick
         ('anthropic:claude-fable-5-1', 'anthropic_effort', 'temperature'),
         ('anthropic:claude-sonnet-4-5', 'anthropic_thinking_budget', 'anthropic_effort'),
         ('google:gemini-3-pro', 'custom_params', 'openai_reasoning_effort'),
+        ('deepseek:deepseek-flash', 'deepseek_reasoning_effort', 'openai_reasoning_effort'),
         ('openai:gpt-4o', 'temperature', 'openai_reasoning_effort'),
     ],
 )
@@ -76,10 +78,37 @@ def test_anthropic_effort_and_budget() -> None:
 
 
 @pytest.mark.parametrize(
+    'model',
+    [
+        'deepseek:deepseek-flash',
+        'deepseek:deepseek-v4-pro',
+        'deepseek:deepseek-v4.1-flash',
+        'orcarouter:deepseek/deepseek-v4.1-flash',
+    ],
+)
+def test_deepseek_effort(model: str) -> None:
+    assert model_options(model=model)['deepseek_reasoning_effort'] == ('none', 'low', 'high', 'max')
+
+
+@pytest.mark.parametrize(
+    'model',
+    [
+        'deepseek:deepseek-chat',
+        'deepseek:deepseek-reasoner',
+        'openrouter:deepseek/deepseek-flash',
+        'openai:gpt-6',
+    ],
+)
+def test_deepseek_effort_absent(model: str) -> None:
+    assert 'deepseek_reasoning_effort' not in model_options(model=model)
+
+
+@pytest.mark.parametrize(
     ('model', 'values', 'error'),
     [
         ('openai:gpt-5', {'openai_reasoning_effort': 'max'}, 'choose'),
         ('openai-chat:gpt-5.6', {'openai_reasoning_context': 'all_turns'}, 'not supported'),
+        ('deepseek:deepseek-reasoner', {'deepseek_reasoning_effort': 'high'}, 'not supported'),
         ('anthropic:claude-sonnet-4-5', {'anthropic_thinking_budget': 2048}, 'before setting'),
         ('anthropic:claude-sonnet-4-5', {'anthropic_thinking_mode': 'enabled', 'max_tokens': 10000}, 'less than'),
         ('anthropic:claude-sonnet-4-5', {'anthropic_thinking_mode': 'enabled', 'temperature': 0.5}, 'temperature'),
@@ -97,6 +126,43 @@ def test_anthropic_effort_and_budget() -> None:
 def test_invalid_combinations(model: str, values: dict[str, JsonValue], error: str) -> None:
     with pytest.raises(ValueError, match=error):
         validate_model_options(model=model, form=model_settings_from_json(values))
+
+
+def test_deepseek_settings_conversion() -> None:
+    assert model_settings_from_json({'deepseek_reasoning_effort': 'max'}).to_model_settings() == {
+        'extra_body': {'reasoning_effort': 'max'}
+    }
+    assert model_settings_from_json(
+        {'deepseek_reasoning_effort': 'max', 'custom_params': {'reasoning_effort': 'low'}}
+    ).to_model_settings() == {'extra_body': {'reasoning_effort': 'low'}}
+
+
+async def test_saved_deepseek_effort_reaches_chat_body(tmp_path: Path) -> None:
+    context, _ = make_context(tmp_path)
+    name = 'deepseek:deepseek-flash'
+    context.store.save_model_settings(name, {'deepseek_reasoning_effort': 'high'})
+    bodies: list[dict[str, JsonValue]] = []
+    adapter = TypeAdapter(dict[str, JsonValue])
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        bodies.append(adapter.validate_json(request.content))
+        return httpx.Response(
+            200,
+            json={
+                'id': 'chatcmpl-1',
+                'object': 'chat.completion',
+                'created': 0,
+                'model': 'deepseek-flash',
+                'choices': [{'index': 0, 'message': {'role': 'assistant', 'content': 'done'}, 'finish_reason': 'stop'}],
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        model = OpenAIChatModel('deepseek-flash', provider=DeepSeekProvider(api_key='test', http_client=client))
+        with override_allow_model_requests(True):
+            result = await Agent(model).run('hello', model_settings=context.model_settings(name))
+    assert result.output == 'done'
+    assert bodies[0]['reasoning_effort'] == 'high'
 
 
 def test_native_settings_conversion() -> None:

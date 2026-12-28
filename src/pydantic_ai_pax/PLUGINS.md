@@ -3770,6 +3770,12 @@ with an effort override. A proxy that needs `chat_template_kwargs` instead of
 this native shape still needs custom parameters. Custom parameters win over the
 generated body on conflict.
 
+DeepSeek Flash and V4 models expose **Reasoning Effort (DeepSeek)**
+(`deepseek_reasoning_effort`) with `none`, `low`, `high`, and `max`; `none`
+turns thinking off. It sends DeepSeek's native `reasoning_effort` body field on
+`deepseek:` and Chat Completions routes. `/effort` uses this control. Custom
+parameters win over the generated body on conflict.
+
 Open `custom_params` for Code Puppy-style **Custom Params**. Enter adds or edits
 `key = value`; editing the key renames it, and clearing the text removes the pair. Esc goes back.
 Dotted keys nest in the request body's `extra_body`, for example:

@@ -37,6 +37,7 @@ BODY_PATHS: dict[str, tuple[str, ...]] = {
     'openai_user': ('user',),
     'openai_truncation': ('truncation',),
     'glm_reasoning_effort': ('reasoning_effort',),
+    'deepseek_reasoning_effort': ('reasoning_effort',),
     'anthropic_metadata': ('metadata',),
     'anthropic_thinking': ('thinking',),
     'anthropic_thinking_display': ('thinking.display',),

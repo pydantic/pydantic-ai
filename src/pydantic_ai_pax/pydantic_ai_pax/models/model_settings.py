@@ -43,6 +43,12 @@ GlmReasoningEffort = Literal['none', 'minimal', 'low', 'medium', 'high', 'xhigh'
 GLM_REASONING_EFFORTS: tuple[GlmReasoningEffort, ...] = get_args(GlmReasoningEffort)
 """Supported GLM reasoning effort choices, derived from `GlmReasoningEffort`."""
 
+DeepSeekReasoningEffort = Literal['none', 'low', 'high', 'max']
+"""DeepSeek reasoning effort levels (Flash and V4 models)."""
+
+DEEPSEEK_REASONING_EFFORTS: tuple[DeepSeekReasoningEffort, ...] = get_args(DeepSeekReasoningEffort)
+"""Supported DeepSeek reasoning effort choices, derived from `DeepSeekReasoningEffort`."""
+
 _CODEX_SERVICE_TIERS: dict[CodexSpeed, Literal['default', 'priority', 'ultrafast']] = {
     'standard': 'default',
     'fast': 'priority',
@@ -165,6 +171,9 @@ class ModelSettingsForm(BaseModel):
     glm_reasoning_effort: GlmReasoningEffort | None = Field(
         default=None, description='GLM chain-of-thought effort (GLM-5.2 and newer).'
     )
+    deepseek_reasoning_effort: DeepSeekReasoningEffort | None = Field(
+        default=None, description='DeepSeek reasoning effort (Flash and V4 models; none turns thinking off).'
+    )
 
     context_window: int | None = Field(
         default=None,
@@ -237,6 +246,7 @@ class ModelSettingsForm(BaseModel):
         settings.update(self._openai_settings())
         settings.update(self._anthropic_settings())
         body = self._glm_body()
+        body.update(self._deepseek_body())
         if self.custom_params:
             body.update(expand_params(pairs=self.custom_params))
         if body:
@@ -339,6 +349,12 @@ class ModelSettingsForm(BaseModel):
         if self.glm_reasoning_effort is not None and self.glm_thinking != 'disabled':
             body['reasoning_effort'] = self.glm_reasoning_effort
         return body
+
+    def _deepseek_body(self) -> dict[str, JsonValue]:
+        """DeepSeek's native `reasoning_effort` field."""
+        if self.deepseek_reasoning_effort is None:
+            return {}
+        return {'reasoning_effort': self.deepseek_reasoning_effort}
 
 
 def with_codex_speed(saved: Mapping[str, JsonValue], speed: CodexSpeed | None) -> dict[str, JsonValue]:

@@ -29,6 +29,9 @@ from pydantic_ai_pax.ui.menus.model_menu import ModelSettingsSource
         ('anthropic:claude-sonnet-4-6', 'anthropic_effort', ('low', 'medium', 'high', 'max')),
         ('anthropic:claude-opus-4-6', 'anthropic_effort', ('low', 'medium', 'high', 'max')),
         ('vllm:glm-5.3', 'glm_reasoning_effort', ('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max')),
+        ('deepseek:deepseek-flash', 'deepseek_reasoning_effort', ('none', 'low', 'high', 'max')),
+        ('orcarouter:deepseek/deepseek-v4.1-flash', 'deepseek_reasoning_effort', ('none', 'low', 'high', 'max')),
+        ('deepseek:deepseek-reasoner', None, ()),
         ('test', None, ()),
         ('google-gla:gemini-3-pro-preview', None, ()),
     ],
@@ -218,6 +221,13 @@ async def test_effort_for_supplied_model_instance(
         # Azure runs on Chat Completions, which reads the top-level `reasoning_effort`.
         ('azure:gpt-6', 'openai_reasoning_effort', {'reasoning_effort': 'low'}, {'reasoning_effort': 'low'}, True),
         (
+            'deepseek:deepseek-flash',
+            'deepseek_reasoning_effort',
+            {'reasoning_effort': 'low'},
+            {'reasoning_effort': 'low'},
+            True,
+        ),
+        (
             'azure:gpt-6',
             'openai_reasoning_effort',
             {'reasoning.effort': 'low'},
@@ -238,7 +248,7 @@ async def test_effort_custom_parameter_precedence(
     tmp_path: Path, model: str, key: str, custom: dict[str, JsonValue], body: dict[str, JsonValue], conflict: bool
 ) -> None:
     store = SettingsStore(tmp_path / 'config.db')
-    saved: dict[str, JsonValue] = {key: 'medium', 'custom_params': custom}
+    saved: dict[str, JsonValue] = {key: 'low', 'custom_params': custom}
     store.save_model_settings(model, saved)
     shell = create_shell(
         Agent(TestModel()),

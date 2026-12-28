@@ -4,9 +4,11 @@ import re
 
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.profiles.anthropic import anthropic_model_profile
+from pydantic_ai.profiles.deepseek import deepseek_model_profile
 from pydantic_ai.profiles.openai import openai_model_profile
 from pydantic_ai_pax.models.custom_params import CHAT_COMPLETIONS_PROVIDERS
 from pydantic_ai_pax.models.model_settings import (
+    DEEPSEEK_REASONING_EFFORTS,
     GLM_REASONING_EFFORTS,
     ModelSettingsForm,
     claude_defaults,
@@ -47,6 +49,7 @@ def model_options(*, model: str) -> dict[str, tuple[str, ...]]:
     if takes_key(provider):
         options['api_key'] = ()
     options.update(_glm_options(name=name))
+    options.update(_deepseek_options(provider=provider, name=name))
     return options
 
 
@@ -82,11 +85,26 @@ def _glm_options(*, name: str) -> dict[str, tuple[str, ...]]:
     return options
 
 
+_DEEPSEEK_PROVIDERS = ('deepseek', *CHAT_COMPLETIONS_PROVIDERS)
+"""Routes that send DeepSeek's Chat Completions `reasoning_effort` body field."""
+
+
+def _deepseek_options(*, provider: str, name: str) -> dict[str, tuple[str, ...]]:
+    if provider not in _DEEPSEEK_PROVIDERS:
+        return {}
+    profile = deepseek_model_profile(name) or {}
+    flash_alias = provider == 'deepseek' and name == 'deepseek-flash'
+    supports_thinking = profile.get('supports_thinking', False) or flash_alias
+    if not supports_thinking or profile.get('thinking_always_enabled', False):
+        return {}
+    return {'deepseek_reasoning_effort': DEEPSEEK_REASONING_EFFORTS}
+
+
 def effort_control(*, model: str) -> tuple[str, tuple[str, ...]] | None:
     """The native reasoning effort setting key and its supported choices for `model`, or `None`."""
     options = model_options(model=model)
-    # GLM's native effort wins over a control offered by its OpenAI-compatible transport.
-    for key in ('glm_reasoning_effort', 'anthropic_effort', 'openai_reasoning_effort'):
+    # Provider-native effort wins over a control offered by its OpenAI-compatible transport.
+    for key in ('glm_reasoning_effort', 'deepseek_reasoning_effort', 'anthropic_effort', 'openai_reasoning_effort'):
         if key in options:
             return key, options[key]
     return None

@@ -206,6 +206,7 @@ def setting_label(key: str) -> str:
         'glm_thinking': 'Thinking (GLM)',
         'glm_clear_thinking': 'Clear Thinking (GLM)',
         'glm_reasoning_effort': 'Reasoning Effort (GLM)',
+        'deepseek_reasoning_effort': 'Reasoning Effort (DeepSeek)',
     }
     return labels.get(key, key.removeprefix('openai_').removeprefix('anthropic_').replace('_', ' ').title())
 
