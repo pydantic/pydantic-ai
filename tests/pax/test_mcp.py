@@ -809,3 +809,17 @@ async def test_a_large_log_moves_aside_when_its_server_starts(tmp_path: Path) ->
     assert previous.read_text().startswith('y' * 1_000_001), '`/mcp tools` starts the server too'
     await servers.remove('broken')
     assert not log.exists() and not previous.exists()
+
+
+@pytest.mark.subprocess(reason='`httpx2.alias_httpx()` must run before anything imports `httpx`')
+def test_sign_in_auth_imports_when_httpx_is_aliased_to_httpx2() -> None:
+    script = """
+import httpx2
+
+httpx2.alias_httpx()
+
+import pydantic_ai_pax.builtin_plugins.logfire_mcp
+import pydantic_ai_pax.builtin_plugins.posthog
+"""
+    run = subprocess.run([sys.executable, '-c', script], capture_output=True, text=True)
+    assert run.returncode == 0, run.stderr
