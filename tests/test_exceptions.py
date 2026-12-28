@@ -903,6 +903,28 @@ def test_model_errors_pickled_before_categories_unpickle_with_defaults(monkeypat
     assert restored_api.in_stream is False
 
 
+def test_pickle_of_unredacted_error_keeps_message():
+    """An error with nothing redacted rebuilds its message from `body`, from earlier state or a round trip."""
+    error = ModelHTTPError(404, 'my-model', {'message': 'no such model'}, suggested_model_id='other', hint='A hint.')
+    from_earlier_state = ModelHTTPError(404, 'my-model', {'message': 'no such model'})
+    from_earlier_state.__setstate__(
+        {
+            'body': {'message': 'no such model'},
+            'provider_error_code': None,
+            'provider_error_type': None,
+            'retry_after': None,
+            'in_stream': False,
+            'headers': None,
+            'suggested_model_id': 'other',
+            'hint': 'A hint.',
+        }
+    )
+
+    for restored in (from_earlier_state, pickle.loads(pickle.dumps(error))):
+        assert restored.message == error.message
+        assert restored.args == error.args
+
+
 class _StatefulConnectionError(ModelConnectionError):
     extra: int | None = None
 

@@ -12,7 +12,6 @@ patch it into the client, as neither can be recorded.
 
 from __future__ import annotations as _annotations
 
-import base64
 import binascii
 import json
 import pickle
@@ -4511,29 +4510,8 @@ async def test_redacted_message_survives_pickling(allow_model_requests: None, st
     assert restored.body == error.body
 
 
-# `pickle.dumps(error, protocol=4)` of the error below, taken before `ModelHTTPError` could carry a redacted message.
-_EARLIER_PICKLE = b'fCQE8000000001t7I1lFVQzG3V_#uuE@gOQWpH$9Z*Fsxj1En2WMynfR8&w!a&m8Sl#`TAlmUzgZFwziZ)9a`lzo(p2W@3@b75y?l#C5-Zy<AZV`w04Z)9a`lyiraQj~p^D2xPRZ)ACtXatNCaB^>UX=G(`UuAM~Z*pH_Z)9bZPK*<9a&LBNWMy(+WpZ+Fa$j_LaAlNEj0<vQbaHuLVP<q?a+FSt32AO$b98cLVQrL&j0b3CVPs`;bCgbu5_5HDXJvDAWn^D%Z)9a`Uuk5Nj0JCWXk~Jgj09+DZgiB42SFfcX>N2blyzb*'
-
-
-@pytest.mark.parametrize(
-    'earlier_pickle',
-    [
-        pytest.param(base64.b85decode(_EARLIER_PICKLE), id='earlier-pickle'),
-        pytest.param(None, id='round-trip'),
-    ],
-)
-def test_pickle_of_unredacted_error_keeps_message(earlier_pickle: bytes | None):
-    """An error with nothing redacted rebuilds its message from `body`."""
-    error = ModelHTTPError(404, 'my-model', {'message': 'no such model'}, suggested_model_id='other', hint='A hint.')
-
-    restored = pickle.loads(pickle.dumps(error) if earlier_pickle is None else earlier_pickle)
-
-    assert restored.message == error.message
-    assert restored.args == error.args
-
-
-# `encode_model_error(error)` of the error in `test_pickle_of_unredacted_error_keeps_message`, taken before the record
-# could carry a redacted message. An older worker's record has this shape, and an older worker reads this shape.
+# `encode_model_error(error)` of the error in `test_durable_record_of_unredacted_error_is_unchanged`, taken before the
+# record could carry a redacted message. An older worker's record has this shape, and an older worker reads this shape.
 _EARLIER_STATE: dict[str, object] = {
     'body': {'message': 'no such model'},
     'provider_error_code': None,
