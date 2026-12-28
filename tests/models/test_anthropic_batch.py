@@ -13,8 +13,9 @@ from typing import Any
 import pytest
 from inline_snapshot import snapshot
 
-from pydantic_ai import Agent, ModelRequest, ModelResponse, TextPart, UserPromptPart
+from pydantic_ai import Agent, ModelRequest, ModelResponse, RequestUsage, TextPart, ToolCallPart, UserPromptPart
 from pydantic_ai.capabilities import BatchModelRequests, NativeTool
+from pydantic_ai.direct import model_request, model_request_batch
 from pydantic_ai.exceptions import (
     ModelAPIError,
     ModelAuthenticationError,
@@ -40,6 +41,7 @@ from pydantic_ai.tools import ToolDefinition
 
 from ..batch_utils import UNRUN_MESSAGES
 from ..conftest import try_import
+from .conftest import anthropic_2023_06_01_client
 
 with try_import() as imports_successful:
     import httpx2
@@ -208,6 +210,18 @@ async def test_anthropic_batch_group_is_the_credential_the_client_sends() -> Non
     )
 
 
+async def test_anthropic_batch_group_follows_the_http_client_headers() -> None:
+    async def group(**headers: str) -> str:
+        client = AsyncAnthropic(api_key='placeholder', http_client=httpx2.AsyncClient(headers=headers))
+        model = AnthropicModel('claude-sonnet-4-5', provider=AnthropicProvider(anthropic_client=client))
+        return (await model.batch_encode(_request())).group
+
+    first = await group(**{'x-routing': 'a'})
+    assert first != await group(**{'x-routing': 'b'})
+    assert first == await group(**{'X-Routing': 'a'})
+    assert first != await group()
+
+
 async def test_anthropic_batch_refuses_a_different_registered_client(allow_model_requests: None) -> None:
     first = AnthropicModel('claude-sonnet-4-5', provider=AnthropicProvider(api_key='first-key'))
     second = AnthropicModel('claude-sonnet-4-5', provider=AnthropicProvider(api_key='second-key'))
@@ -255,8 +269,8 @@ async def test_anthropic_batch_ignores_max_retries() -> None:
 
 
 async def test_anthropic_batch_preserves_supported_settings() -> None:
-
-    model = AnthropicModel('claude-sonnet-4-5', provider=AnthropicProvider(api_key='test'))
+    provider = AnthropicProvider(anthropic_client=anthropic_2023_06_01_client('test'))
+    model = AnthropicModel('claude-sonnet-4-5', provider=provider)
     request = await model.batch_encode(
         BatchRequest(
             custom_id='item',
@@ -267,6 +281,7 @@ async def test_anthropic_batch_preserves_supported_settings() -> None:
                 anthropic_service_tier='standard_only',
                 anthropic_cache=True,
                 anthropic_cache_diagnostics=True,
+                anthropic_inference_geo='us',
                 extra_body={'temperature': 0.5},
             ),
             model_request_parameters=ModelRequestParameters(
@@ -280,8 +295,9 @@ async def test_anthropic_batch_preserves_supported_settings() -> None:
     assert body['metadata'] == {'user_id': 'user'}
     assert body['service_tier'] == 'standard_only'
     assert body['diagnostics'] == {'previous_message_id': None}
+    assert body['inference_geo'] == 'us'
     assert body['temperature'] == 0.5
-    assert body['system'][0]['text'] == 'Answer briefly'
+    assert body['system'][-1]['text'] == 'Answer briefly'
     assert body['tools'][0]['name'] == 'weather'
 
 
@@ -357,8 +373,8 @@ class _FakeBatchAPI:
     replies: list[dict[str, Any]] = field(default_factory=list[dict[str, Any]])
     status: str = 'ended'
     message: dict[str, Any] = field(default_factory=lambda: _message([{'type': 'text', 'text': 'Hi!'}]))
-    created: list[tuple[list[dict[str, Any]], str | None]] = field(
-        default_factory=list[tuple[list[dict[str, Any]], str | None]]
+    created: list[tuple[list[dict[str, Any]], list[str]]] = field(
+        default_factory=list[tuple[list[dict[str, Any]], list[str]]]
     )
     raw_creates: list[bytes] = field(default_factory=list[bytes])
     sent: list[dict[str, Any]] = field(default_factory=list[dict[str, Any]])
@@ -376,7 +392,9 @@ class _FakeBatchAPI:
         if path == '/v1/messages/batches':
             self.raw_creates.append(request.read())
             items = json.loads(request.read())['requests']
-            self.created.append((items, request.headers.get('anthropic-beta')))
+            # Before anthropic 2.9.0, the SDK adds `message-batches-2024-09-24` to every batch create.
+            betas = request.headers.get('anthropic-beta', '').split(',')
+            self.created.append((items, [b for b in betas if b not in ('', 'message-batches-2024-09-24')]))
             if self.replies:
                 reply = {'type': 'succeeded', 'message': self.replies[len(self.created) - 1]}
                 self.results.append({item['custom_id']: reply for item in items})
@@ -396,8 +414,11 @@ def _fake_model(api: _FakeBatchAPI, model_name: str = 'claude-sonnet-4-5') -> An
     return AnthropicModel(model_name, provider=AnthropicProvider(anthropic_client=client))
 
 
-def _errored(error_type: str, message: str) -> BatchResult:
-    error = {'type': 'error', 'error': {'type': error_type, 'message': message}, 'request_id': 'req_1'}
+def _errored(error_type: str, message: str, *, details: dict[str, str] | None = None) -> BatchResult:
+    inner: dict[str, object] = {'type': error_type, 'message': message}
+    if details is not None:
+        inner['details'] = details
+    error = {'type': 'error', 'error': inner, 'request_id': 'req_1'}
     return BatchResult(custom_id='item', status='errored', body=json.dumps({'type': 'errored', 'error': error}))
 
 
@@ -417,11 +438,17 @@ def _errored(error_type: str, message: str) -> BatchResult:
             ModelQuotaExceededError,
             400,
         ),
+        (
+            'invalid_request_error',
+            'You have reached your specified API usage limits. You will regain access on 2026-12-01 at 00:00 UTC.',
+            ModelQuotaExceededError,
+            400,
+        ),
         ('authentication_error', 'invalid x-api-key', ModelAuthenticationError, 401),
         ('billing_error', 'Billing issue.', ModelQuotaExceededError, 402),
         ('permission_error', 'Not allowed.', ModelAuthenticationError, 403),
         ('not_found_error', 'Not found.', ModelNotFoundError, 404),
-        ('request_too_large', 'Request too large.', ModelHTTPError, 413),
+        ('request_too_large', 'Request too large.', ModelRequestRejectedError, 413),
         ('rate_limit_error', 'Rate limited.', ModelRateLimitError, 429),
         ('api_error', 'Internal server error.', ModelServerError, 500),
         ('timeout_error', 'Timed out.', ModelServerError, 504),
@@ -438,10 +465,23 @@ def test_anthropic_batch_errors_raise_the_category_of_the_same_error_outside_a_b
         model.batch_decode(_errored(error_type, message), _request())
     error = exc_info.value
     assert isinstance(error, ModelHTTPError)
-    if error_class is ModelHTTPError:
-        assert type(error) is ModelHTTPError
     assert (error.status_code, error.provider_error_type) == (status_code, error_type)
     assert error.body == {'type': 'error', 'error': {'type': error_type, 'message': message}, 'request_id': 'req_1'}
+
+
+def test_anthropic_batch_spend_cap_raises_quota_exceeded() -> None:
+    """An errored result's `details.error_code` reaches the classifier, so the tier spend cap isn't a rate limit."""
+    model = AnthropicModel('claude-sonnet-4-5', provider=AnthropicProvider(api_key='test-key'))
+    result = _errored(
+        'rate_limit_error',
+        'You have reached your API usage limits.',
+        details={'error_code': 'enforced_spend_limit_reached'},
+    )
+    with pytest.raises(ModelQuotaExceededError) as exc_info:
+        model.batch_decode(result, _request())
+    error = exc_info.value
+    assert isinstance(error, ModelHTTPError)
+    assert (error.status_code, error.provider_error_type) == (429, 'rate_limit_error')
 
 
 def test_anthropic_batch_error_suggests_a_known_model_for_an_unknown_one() -> None:
@@ -499,6 +539,88 @@ async def test_anthropic_batch_results_read_every_result_type(allow_model_reques
     for status in ('canceled', 'expired'):
         with pytest.raises(ModelAPIError, match=UNRUN_MESSAGES[status]):
             model.batch_decode(results[status], requests[status])
+
+
+async def test_anthropic_batch_result_reports_inference_geo(allow_model_requests: None) -> None:
+    """A batched request that set `anthropic_inference_geo` reports where it ran, as it would outside a batch.
+
+    Anthropic echoes `usage.inference_geo` on every result, so a request without the setting doesn't report it.
+    """
+    message = _message(
+        [{'type': 'text', 'text': 'Hi!'}], usage={'input_tokens': 10, 'output_tokens': 5, 'inference_geo': 'us'}
+    )
+    api = _FakeBatchAPI(
+        results=[{'set': {'type': 'succeeded', 'message': message}, 'unset': {'type': 'succeeded', 'message': message}}]
+    )
+    model = _fake_model(api)
+    requests = {
+        'set': _request('set', AnthropicModelSettings(anthropic_inference_geo='us')),
+        'unset': _request('unset'),
+    }
+    batch = await model.batch_create([await model.batch_encode(request) for request in requests.values()])
+    results = {result.custom_id: result for result in await model.batch_results(await model.batch_status(batch))}
+
+    reported = model.batch_decode(results['set'], requests['set']).provider_details
+    assert reported is not None
+    assert reported['inference_geo'] == 'us'
+    unreported = model.batch_decode(results['unset'], requests['unset']).provider_details
+    assert unreported is not None
+    assert 'inference_geo' not in unreported
+
+
+async def test_anthropic_batch_schema_enforcement_failure_keeps_the_other_responses(allow_model_requests: None) -> None:
+    """A batched `schema_enforcement_failed` result is read as the same message is outside a batch.
+
+    The SDK's stop-reason literal doesn't list it, so validating the result would fail the whole batch. A fake API,
+    because the test needs one successful and one failed result with the same nested content in one batch.
+    """
+    content: list[dict[str, Any]] = [
+        {'type': 'text', 'text': '{"x": 1}'},
+        {'type': 'tool_use', 'id': 'toolu_1', 'name': 'lookup', 'input': {'value': 'x'}},
+    ]
+    usage = {
+        'input_tokens': 10,
+        'output_tokens': 5,
+        'cache_read_input_tokens': 3,
+        'cache_creation': {'ephemeral_5m_input_tokens': 2, 'ephemeral_1h_input_tokens': 0},
+        'server_tool_use': {'web_search_requests': 1, 'web_fetch_requests': 0},
+    }
+    good = _message(content, stop_reason='tool_use', usage=usage)
+    failed = _message(content, stop_reason='schema_enforcement_failed', usage=usage)
+    api = _FakeBatchAPI(
+        results=[{'good': {'type': 'succeeded', 'message': good}, 'failed': {'type': 'succeeded', 'message': failed}}],
+        message=failed,
+    )
+    model = _fake_model(api)
+
+    responses = await model_request_batch(
+        model,
+        [_request('good'), _request('failed')],
+        poll_interval=timedelta(milliseconds=1),
+        max_poll_interval=timedelta(milliseconds=1),
+    )
+    good_response, failed_response = responses
+    assert isinstance(good_response, ModelResponse)
+    assert isinstance(failed_response, ModelResponse)
+    live = await model_request(model, [ModelRequest.user_text_prompt('hello')], model_settings={'max_tokens': 1024})
+
+    assert good_response.parts == snapshot(
+        [TextPart(content='{"x": 1}'), ToolCallPart(tool_name='lookup', args={'value': 'x'}, tool_call_id='toolu_1')]
+    )
+    assert good_response.finish_reason == 'tool_call'
+    assert failed_response.parts == live.parts == []
+    assert failed_response.finish_reason == live.finish_reason == 'error'
+    assert failed_response.provider_details == {**(live.provider_details or {}), 'processing': 'batch'}
+    assert failed_response.usage == good_response.usage == live.usage
+    assert failed_response.usage == snapshot(
+        RequestUsage(
+            details={'input_tokens': 10, 'output_tokens': 5, 'cache_read_input_tokens': 3, 'web_search_requests': 1},
+            input_tokens=13,
+            cache_read_tokens=3,
+            web_searches=1,
+            output_tokens=5,
+        )
+    )
 
 
 async def test_anthropic_batch_status_of_an_unknown_status_keeps_waiting(allow_model_requests: None) -> None:
@@ -592,8 +714,8 @@ async def test_anthropic_batches_are_grouped_by_beta_flags(allow_model_requests:
         (custom_ids, betas)
         for custom_ids, betas in ((tuple(r['custom_id'] for r in items), b) for items, b in api.created)
     ] == [
-        (('plain',), 'message-batches-2024-09-24'),
-        (('beta',), 'interleaved-thinking-2025-05-14,message-batches-2024-09-24'),
+        (('plain',), []),
+        (('beta',), ['interleaved-thinking-2025-05-14']),
     ]
 
 
@@ -615,10 +737,7 @@ async def test_anthropic_batch_is_created_with_the_client_default_betas(
         [await model.batch_encode(_request('beta', AnthropicModelSettings(anthropic_betas=['b-setting'])))]
     )
 
-    assert [betas for _, betas in api.created] == [
-        'b-client,message-batches-2024-09-24',
-        'b-client,b-setting,message-batches-2024-09-24',
-    ]
+    assert [betas for _, betas in api.created] == [['b-client'], ['b-client', 'b-setting']]
 
 
 async def test_anthropic_batch_request_is_the_request_sent_outside_a_batch(allow_model_requests: None) -> None:

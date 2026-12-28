@@ -10,9 +10,12 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import itertools
+import time
 from collections.abc import AsyncIterable, Sequence
 from dataclasses import dataclass, replace
 from datetime import timedelta
+from types import SimpleNamespace
 from typing import Any
 
 import anyio
@@ -23,6 +26,7 @@ from pydantic_ai import (
     Agent,
     AgentRunResultEvent,
     AgentStreamEvent,
+    Conversation,
     ModelRequest,
     NativeOutput,
     PendingModelResponse,
@@ -594,6 +598,30 @@ async def test_a_streamed_run_can_end_pending_and_be_collected_later() -> None:
     assert (len(wrapped.created), wrapped.canceled) == (1, [])
 
 
+async def test_the_status_check_throttle_does_not_depend_on_a_coarse_monotonic_clock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """On Windows `time.monotonic()` ticks every ~15.6ms, so two readings within one tick are equal.
+
+    A throttle on that clock skipped the next status check under a 1ms `poll_interval`, and the run stayed pending.
+    """
+    frozen = SimpleNamespace(monotonic=itertools.repeat(0.0).__next__, perf_counter=time.perf_counter)
+    monkeypatch.setattr('pydantic_ai.models._batch_model.time', frozen)
+    wrapped = SlowBatchTestModel(pending_checks=1)
+    agent = Agent(
+        wrapped, output_type=[str, PendingModelResponse], capabilities=[BatchModelRequests(**FAST_BATCH_SETTINGS)]
+    )
+    async with agent.run_stream('Hello') as result:
+        assert isinstance(await result.get_output(), PendingModelResponse)
+        history = result.all_messages()
+
+    async with agent.run_stream(message_history=history) as result:
+        assert isinstance(await result.get_output(), PendingModelResponse)
+        history = result.all_messages()
+    async with agent.run_stream(message_history=history) as result:
+        assert await result.get_output() == 'success (no tool calls)'
+
+
 async def test_model_request_batch_returns_responses_and_errors_in_request_order() -> None:
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         prompt = messages[-1].parts[-1]
@@ -813,6 +841,51 @@ async def test_a_failed_submission_reaches_every_request_in_the_batch() -> None:
     results = await asyncio.gather(agent.run('one'), agent.run('two'), return_exceptions=True)
 
     assert [type(result).__name__ for result in results] == ['ModelHTTPError', 'ModelHTTPError']
+    # Each run gets its own error, so the conversation a failed run attaches isn't another run's.
+    first, second = results
+    assert isinstance(first, ModelHTTPError) and isinstance(second, ModelHTTPError)
+    assert first is not second
+    assert (first.status_code, first.body, str(first)) == (second.status_code, second.body, str(second))
+    assert [_prompt_of(error.conversation) for error in (first, second)] == ['one', 'two']
+
+
+async def test_a_failed_submission_whose_error_cant_be_copied_still_reaches_every_request() -> None:
+    class _CodedError(ModelAPIError):
+        def __init__(self, code: int) -> None:
+            super().__init__('test', f'batch creation failed with {code}')
+
+    error = _CodedError(7)
+
+    class FailingBatchModel(TestModel):
+        async def batch_create(self, requests: Sequence[EncodedBatchRequest]) -> Batch:
+            raise error
+
+    agent = Agent(FailingBatchModel(), capabilities=[BatchModelRequests(**FAST_POLLING, max_requests=2, max_wait=None)])
+    results = await asyncio.gather(agent.run('one'), agent.run('two'), return_exceptions=True)
+
+    assert results == [error, error]
+
+
+async def test_a_failed_submission_that_isnt_a_run_error_reaches_every_request_as_is() -> None:
+    error = RuntimeError('batch creation failed')
+
+    class FailingBatchModel(TestModel):
+        async def batch_create(self, requests: Sequence[EncodedBatchRequest]) -> Batch:
+            raise error
+
+    agent = Agent(FailingBatchModel(), capabilities=[BatchModelRequests(**FAST_POLLING, max_requests=2, max_wait=None)])
+    results = await asyncio.gather(agent.run('one'), agent.run('two'), return_exceptions=True)
+
+    assert results == [error, error]
+
+
+def _prompt_of(conversation: Conversation | None) -> object:
+    assert conversation is not None
+    request = conversation.messages[0]
+    assert isinstance(request, ModelRequest)
+    part = request.parts[0]
+    assert isinstance(part, UserPromptPart)
+    return part.content
 
 
 async def test_identical_requests_get_distinct_ids_in_a_batch() -> None:

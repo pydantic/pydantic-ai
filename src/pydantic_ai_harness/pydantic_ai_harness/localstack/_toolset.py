@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import shlex
 import shutil
+import site
 import subprocess
 import tempfile
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -15,7 +16,7 @@ from typing import IO, Annotated, Any, Self
 
 import anyio
 import anyio.to_thread
-import httpx
+import httpx2
 from pydantic import Field
 
 from pydantic_ai import RunContext
@@ -24,6 +25,7 @@ from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, ToolsetTool
 from pydantic_ai_harness._durable import RetryRequest, raise_retry
 from pydantic_ai_harness._output import truncate_tail
+from pydantic_ai_harness._plan_mode_markers import DENIED_IN_PLAN_MODE_METADATA_KEY
 from pydantic_ai_harness.localstack._container import (
     HEALTH_PATH,
     LocalStackContainer,
@@ -115,7 +117,8 @@ class LocalStackToolset(FunctionToolset[AgentDepsT]):
     Commands are executed as an argument vector (no shell), so shell operators
     and redirection in the command string have no effect. Each command runs with
     stdin closed and with its own empty AWS config and credentials files in place
-    of `~/.aws/config` and `~/.aws/credentials`.
+    of `~/.aws/config` and `~/.aws/credentials`, and with that directory as its
+    home, so the CLI doesn't load the user's `~/.aws/cli/alias`.
 
     `LocalStack` passes `operations` so that each command and health check runs
     as one of its durable operations, whose result durable execution records
@@ -180,7 +183,7 @@ class LocalStackToolset(FunctionToolset[AgentDepsT]):
         self._entered_count = 0
         self._operations = operations
 
-        self.add_function(self.aws_cli, name='aws_cli')
+        self.add_function(self.aws_cli, name='aws_cli', metadata={DENIED_IN_PLAN_MODE_METADATA_KEY: 'AWS CLI commands'})
         self.add_function(self.localstack_health, name='localstack_health')
 
     @cached_property
@@ -297,8 +300,8 @@ class LocalStackToolset(FunctionToolset[AgentDepsT]):
         """
         try:
             tokens = shlex.split(command)
-        except ValueError as e:
-            raise ModelRetry(f'Could not parse the AWS CLI command: {e}') from e
+        except ValueError as exc:
+            raise ModelRetry(f'Could not parse the AWS CLI command: {exc}') from exc
         if tokens and tokens[0] == 'aws':
             tokens = tokens[1:]
         if not tokens:
@@ -366,8 +369,23 @@ class LocalStackToolset(FunctionToolset[AgentDepsT]):
         The config and credentials files point into `config_dir`, so the CLI never
         falls back to `~/.aws/config` and `~/.aws/credentials`, where `aws configure`
         would read or overwrite the real AWS settings of the user running the agent.
+        The home directory points there too, so the CLI doesn't read the user's `~/.aws/cli/alias`,
+        whose `!` aliases run a shell command. A `pip --user` install, or an asdf or mise shim, keeps
+        finding its files in the real home directory through variables the CLI never reads the alias
+        file from. A shim still misses a version set only in `~/.tool-versions` unless the working
+        directory is under the home directory.
         """
         env = {key: value for key, value in os.environ.items() if not key.startswith('AWS_')}
+        home = os.path.expanduser('~')
+        env.setdefault('PYTHONUSERBASE', site.getuserbase())
+        env.setdefault('ASDF_DATA_DIR', os.path.join(home, '.asdf'))
+        data_home = env.get('XDG_DATA_HOME') or os.path.join(home, '.local', 'share')
+        config_home = env.get('XDG_CONFIG_HOME') or os.path.join(home, '.config')
+        env.setdefault('MISE_DATA_DIR', os.path.join(data_home, 'mise'))
+        env.setdefault('MISE_CONFIG_DIR', os.path.join(config_home, 'mise'))
+        env['HOME'] = config_dir
+        # Where Windows looks for the home directory.
+        env['USERPROFILE'] = config_dir
         env['AWS_CONFIG_FILE'] = os.path.join(config_dir, 'config')
         env['AWS_SHARED_CREDENTIALS_FILE'] = os.path.join(config_dir, 'credentials')
         env['AWS_ACCESS_KEY_ID'] = self._access_key_id
@@ -426,7 +444,7 @@ class LocalStackToolset(FunctionToolset[AgentDepsT]):
                 Path(work_dir, 'stderr').open('w+b') as stderr_file,
             ):
                 try:
-                    proc = await anyio.open_process(
+                    process = await anyio.open_process(
                         argv,
                         env=self._build_env(work_dir),
                         stdin=subprocess.DEVNULL,
@@ -442,14 +460,14 @@ class LocalStackToolset(FunctionToolset[AgentDepsT]):
                 try:
                     try:
                         with anyio.fail_after(timeout):
-                            await proc.wait()
+                            await process.wait()
                     except TimeoutError:
-                        proc.kill()
+                        process.kill()
                         with anyio.CancelScope(shield=True):
-                            await proc.wait()
+                            await process.wait()
                         return f'[command timed out after {timeout}s]'
                 finally:
-                    await proc.aclose()
+                    await process.aclose()
 
                 stdout, stderr = await anyio.to_thread.run_sync(
                     lambda: (
@@ -468,7 +486,7 @@ class LocalStackToolset(FunctionToolset[AgentDepsT]):
             parts.append(f'[stderr]\n{stderr}')
         output = '\n'.join(parts) if parts else '(no output)'
 
-        exit_code = proc.returncode
+        exit_code = process.returncode
         if exit_code:
             output = f'{output}\n[exit code: {exit_code}]'
         return truncate_tail(output, self._max_output_chars)
@@ -486,10 +504,10 @@ class LocalStackToolset(FunctionToolset[AgentDepsT]):
             return await self._operations.localstack_health(self._endpoint_url)
         url = self._endpoint_url.rstrip('/') + HEALTH_PATH
         try:
-            async with httpx.AsyncClient(timeout=self._default_timeout) as client:
+            async with httpx2.AsyncClient(timeout=self._default_timeout) as client:
                 response = await client.get(url)
-        except httpx.HTTPError as e:
-            return truncate_tail(f'[error: could not reach LocalStack at {url}: {e}]', self._max_output_chars)
+        except httpx2.HTTPError as exc:
+            return truncate_tail(f'[error: could not reach LocalStack at {url}: {exc}]', self._max_output_chars)
         if response.status_code != 200:
             return f'[error: LocalStack health check returned HTTP {response.status_code}]'
         return truncate_tail(response.text, self._max_output_chars)

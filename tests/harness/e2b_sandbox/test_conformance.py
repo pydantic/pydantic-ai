@@ -1,12 +1,13 @@
 """Pydantic AI's workspace backend conformance suite, run against `E2BSandboxBackend`.
 
-`TestFakeE2BSandboxBackend` runs everywhere, over the fake E2B SDK in host mode, where
+`TestFakeE2BSandboxBackend` runs on POSIX hosts, over the fake E2B SDK in host mode, where
 commands and file operations act on a temporary host directory. `TestLiveE2BSandboxBackend`
 runs the same rules against a real sandbox and is gated like `test_e2b_live.py`.
 """
 
 from __future__ import annotations
 
+import os
 from collections.abc import Awaitable, Callable, Iterator
 from pathlib import Path
 
@@ -16,6 +17,7 @@ from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
 from pydantic_ai.workspaces.conformance import WorkspaceBackendSuite
 from pydantic_ai_harness.e2b_sandbox import E2BSandboxBackend
 
+from .._startup_spans import StartupSpanCases
 from .fake_e2b import FakeE2B
 
 
@@ -29,7 +31,8 @@ async def _kill(backend: WorkspaceBackend) -> None:
     await sandbox.kill()
 
 
-class TestFakeE2BSandboxBackend(WorkspaceBackendSuite):
+@pytest.mark.skipif(os.name != 'posix', reason='needs a POSIX host')
+class TestFakeE2BSandboxBackend(WorkspaceBackendSuite, StartupSpanCases):
     @pytest.fixture
     def backend(self, fake_e2b: FakeE2B, tmp_path: Path) -> E2BSandboxBackend:
         # Resolved so the working directory `pwd -P` reports matches it on hosts whose temp

@@ -2,8 +2,26 @@ from functools import partial
 from typing import Any
 from unittest.mock import Mock
 
-from pydantic_ai import RunContext
-from pydantic_ai._function_schema import takes_ctx as _takes_ctx
+from pydantic_ai import ImageUrl, RunContext
+from pydantic_ai._function_schema import function_schema, takes_ctx as _takes_ctx
+from pydantic_ai.tools import GenerateToolJsonSchema
+
+
+def test_trusted_arguments_keep_file_url_force_download():
+    """Arguments the application supplies, like a durable capability operation's, keep a file's `force_download`.
+
+    A unit test: only what the model chooses, such as function tool arguments and output values, resets it,
+    which `test_tools.py`, `test_agent_output_schemas.py` and `test_capability_output_hooks.py` cover.
+    """
+
+    def show(image: ImageUrl, caption: str) -> str: ...  # pragma: no cover
+
+    schema = function_schema(show, GenerateToolJsonSchema, resets_file_url_force_download=False)
+    args = {'image': {'url': 'https://example.com/image.png', 'force_download': 'allow-local'}, 'caption': 'A'}
+    assert schema.validator.validate_python(args) == {
+        'image': ImageUrl('https://example.com/image.png', force_download='allow-local'),
+        'caption': 'A',
+    }
 
 
 def test_regular_function_with_ctx():

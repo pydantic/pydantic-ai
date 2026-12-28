@@ -1,5 +1,12 @@
 """Run selected tools as background asyncio tasks with async result delivery."""
 
-from ._capability import BackgroundTools
+from .._background_completion import BackgroundToolResultPart
+from ._capability import BackgroundCallCompletion, BackgroundTools, RunningCall, RunningCalls
 
-__all__ = ['BackgroundTools']
+__all__ = [
+    'BackgroundCallCompletion',
+    'BackgroundToolResultPart',
+    'BackgroundTools',
+    'RunningCall',
+    'RunningCalls',
+]

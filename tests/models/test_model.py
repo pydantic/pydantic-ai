@@ -550,6 +550,9 @@ def _request_parts(messages: list[ModelMessage]) -> list[list[tuple[str, object]
     ]
 
 
+HI_REF = 'pydantic-ai'
+
+
 @pytest.mark.parametrize(
     'supports_inline,messages,expected',
     [
@@ -650,7 +653,7 @@ def test_prepare_messages_system_prompt_wrapping(
 
 
 def test_prepare_messages_orders_tool_results_by_call():
-    """Results answering the preceding response's calls go out in call order; every other part keeps its slot."""
+    """Tool results go out first, those answering the preceding response's calls in call order; other parts follow."""
     messages: list[ModelMessage] = [
         ModelRequest(parts=[UserPromptPart(content='go')]),
         ModelResponse(
@@ -676,14 +679,14 @@ def test_prepare_messages_orders_tool_results_by_call():
 
     assert _request_parts(prepared)[1] == [
         ('ToolReturnPart', 'A'),
-        (
-            'UserPromptPart',
-            "Your previous response failed the application's validation (this is automated feedback, not a message "
-            'from the user):\n<retry_feedback>\noutput invalid\n</retry_feedback>',
-        ),
         ('ToolReturnPart', 'bad args'),
         ('ToolReturnPart', 'Z'),
         ('ToolReturnPart', 'C'),
+        (
+            'UserPromptPart',
+            "Your previous response failed the application's validation (this is automated feedback, not a message "
+            'from the user):\n<pyai:retry_feedback>\noutput invalid\n</pyai:retry_feedback>',
+        ),
         ('UserPromptPart', 'file from c'),
     ]
     # Only the outgoing copy is reordered; the history keeps the order it was stored in.
@@ -767,14 +770,70 @@ def test_prepare_messages_fits_tool_call_ids_to_profile_length():
     assert ModelMessagesTypeAdapter.dump_json(messages) == stored
 
 
-def test_prepare_messages_keeps_history_identity_when_tool_call_ids_fit():
+def test_prepare_messages_fits_tool_call_ids_to_restricted_characters():
+    """With `restricts_tool_call_id_characters`, IDs outside `[a-zA-Z0-9_-]` are replaced, consistently.
+
+    A unit test because the edge cases (`.` and `:`, a non-ASCII letter, the empty ID, a `tool_call_id_length` set
+    too) are about which IDs count as fitting, which the Anthropic VCR test only samples. The empty ID is hashed, so its
+    call and result keep pairing, and `tool_call_id_length` takes precedence when both are set.
+    """
+    tool_call_ids = [
+        'toolu_01A09q90qw90lq917835lq9',
+        'call_abc-123',
+        'call_1__thought__Eo0B+fx/gA=',
+        'functions.get_weather:0',
+        'callé',
+        '',
+    ]
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart(content='go')]),
+        ModelResponse(parts=[ToolCallPart('a', {}, tool_call_id=tool_call_id) for tool_call_id in tool_call_ids]),
+        ModelRequest(parts=[ToolReturnPart('a', 'A', tool_call_id=tool_call_id) for tool_call_id in tool_call_ids]),
+    ]
+    stored = ModelMessagesTypeAdapter.dump_json(messages)
+    model = TestModel(profile=ModelProfile(restricts_tool_call_id_characters=True))
+
+    prepared = model.prepare_messages(messages)
+
+    assert _tool_call_ids(prepared) == snapshot(
+        [
+            ('ToolCallPart', 'toolu_01A09q90qw90lq917835lq9', None),
+            ('ToolCallPart', 'call_abc-123', None),
+            ('ToolCallPart', 'sdWAZVXccWJ1QFpqHo7xL1ic', None),
+            ('ToolCallPart', 'CxFlQMzsucA9W6BzTpwFQFHP', None),
+            ('ToolCallPart', '8Rc3Tm7nbjVZ2Ay2e9S11jNj', None),
+            ('ToolCallPart', '5IxLHpeEWjUSnpuggYAkGEii', None),
+            ('ToolReturnPart', 'toolu_01A09q90qw90lq917835lq9', 'success'),
+            ('ToolReturnPart', 'call_abc-123', 'success'),
+            ('ToolReturnPart', 'sdWAZVXccWJ1QFpqHo7xL1ic', 'success'),
+            ('ToolReturnPart', 'CxFlQMzsucA9W6BzTpwFQFHP', 'success'),
+            ('ToolReturnPart', '8Rc3Tm7nbjVZ2Ay2e9S11jNj', 'success'),
+            ('ToolReturnPart', '5IxLHpeEWjUSnpuggYAkGEii', 'success'),
+        ]
+    )
+    assert _tool_call_ids(model.prepare_messages(messages)) == _tool_call_ids(prepared)
+    assert ModelMessagesTypeAdapter.dump_json(messages) == stored
+    both = TestModel(profile=ModelProfile(restricts_tool_call_id_characters=True, tool_call_id_length=9))
+    assert _tool_call_ids(both.prepare_messages(messages)) == _tool_call_ids(
+        TestModel(profile=ModelProfile(tool_call_id_length=9)).prepare_messages(messages)
+    )
+
+
+@pytest.mark.parametrize(
+    'profile,tool_call_id',
+    [
+        pytest.param(ModelProfile(tool_call_id_length=9), 'aB3dE5gH9', id='length'),
+        pytest.param(ModelProfile(restricts_tool_call_id_characters=True), 'toolu_01A-9q', id='restricted-characters'),
+    ],
+)
+def test_prepare_messages_keeps_history_identity_when_tool_call_ids_fit(profile: ModelProfile, tool_call_id: str):
     """With every ID already fitting, nothing is copied (the `_make_request` identity check relies on it)."""
     messages: list[ModelMessage] = [
-        ModelResponse(parts=[ToolCallPart('a', {}, tool_call_id='aB3dE5gH9')]),
-        ModelRequest(parts=[ToolReturnPart('a', 'A', tool_call_id='aB3dE5gH9')]),
+        ModelResponse(parts=[ToolCallPart('a', {}, tool_call_id=tool_call_id)]),
+        ModelRequest(parts=[ToolReturnPart('a', 'A', tool_call_id=tool_call_id)]),
     ]
 
-    assert TestModel(profile=ModelProfile(tool_call_id_length=9)).prepare_messages(messages) is messages
+    assert TestModel(profile=profile).prepare_messages(messages) is messages
 
 
 @pytest.mark.parametrize('foreign_first', [True, False], ids=['foreign-first', 'fitting-first'])

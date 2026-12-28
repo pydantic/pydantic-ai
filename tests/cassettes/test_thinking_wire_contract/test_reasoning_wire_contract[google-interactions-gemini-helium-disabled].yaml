@@ -1,0 +1,78 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: https://generativelanguage.googleapis.com/v1beta/interactions
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "226"
+      content-type:
+      - application/json
+      host:
+      - generativelanguage.googleapis.com
+    body:
+      type: json
+      content:
+        model: gemini-helium
+        generation_config:
+          thinking_level: minimal
+          thinking_summaries: none
+        store: false
+        input:
+        - type: user_input
+          content:
+          - type: text
+            text: What is 2+2? Reply with just the number.
+  response:
+    status: 200
+    headers:
+      alt-svc:
+      - h3=":443"; ma=2592000,h3-29=":443"; ma=2592000
+      content-type:
+      - application/json
+      server-timing:
+      - gfet4t7; dur=3630
+      transfer-encoding:
+      - chunked
+      vary:
+      - Origin
+      - X-Origin
+      - Referer
+    body:
+      type: json
+      content:
+        status: completed
+        usage:
+          total_tokens: 49
+          total_input_tokens: 47
+          input_tokens_by_modality:
+          - modality: text
+            tokens: 47
+          total_cached_tokens: 0
+          total_output_tokens: 2
+          output_tokens_by_modality:
+          - modality: text
+            tokens: 2
+          total_tool_use_tokens: 0
+          total_thought_tokens: 0
+          initial_input_tokens: 47
+        created: 2026-12-18T21:33:49Z
+        updated: 2026-12-18T21:33:49Z
+        service_tier: standard
+        steps:
+        - signature: >-
+            EqYBCqMBAVjVB3sA3CZozO0ntlNqqam6Zf02sfe4VdFFM9kzOdtGDIKDnZSKU+Q/9g233yyBmqH43ddSEaAvRZjnWEhKhvuwl9OwBtqJKNiJYh0LPCZUeb6B3mRZdahLDTglFaHXtmxhuD3tnIfoQ2A3KlRwPmRuXPAewnCQfmJ5Wpo4XMsNjz7I0AypZbt3So9ZwqQSFAP6IkTufAxuRjFAPwX0ffDn4g==
+          type: thought
+        - content:
+          - text: "4"
+            type: text
+          type: model_output
+        object: interaction
+        model: gemini-helium
+  recorded_at: 2026-12-18T21:33:49.604685+00:00

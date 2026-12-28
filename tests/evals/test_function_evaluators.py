@@ -485,7 +485,7 @@ def test_load_errors():
         [
             "Failed to instantiate evaluator 'exact_match' for dataset: an evaluator function only takes the `evaluation_name` and `version` arguments by name",
             "Failed to instantiate evaluator 'exact_match' for dataset: exact_match() got an unexpected keyword argument 'name'",
-            "Evaluator 'output_length' is not in the provided `custom_evaluator_types`. Valid choices: ['exact_match', 'Equals', 'EqualsExpected', 'Contains', 'IsInstance', 'MaxDuration', 'LLMJudge', 'HasMatchingSpan', 'ToolCorrectness', 'TrajectoryMatch', 'ArgumentCorrectness', 'MaxToolCalls', 'MaxModelRequests', 'GEval']. If you are trying to use a custom evaluator, you must include it in the `custom_evaluator_types` argument.",
+            "Evaluator 'output_length' is not in the provided `custom_evaluator_types`. Valid choices: ['exact_match', 'Equals', 'EqualsExpected', 'Contains', 'IsInstance', 'MaxDuration', 'LLMJudge', 'StructuredJudge', 'HasMatchingSpan', 'ToolCorrectness', 'TrajectoryMatch', 'ArgumentCorrectness', 'MaxToolCalls', 'MaxModelRequests', 'GEval']. If you are trying to use a custom evaluator, you must include it in the `custom_evaluator_types` argument.",
         ]
     )
 
@@ -635,6 +635,12 @@ async def test_non_coroutine_awaitable():
             )
         ]
     )
+
+
+def test_partial_callable_instance_evaluator_name():
+    """An evaluator is named by its own rule, not by the one for tasks."""
+    evaluator = FunctionEvaluator(partial(AsyncCallable()))
+    assert evaluator.get_default_evaluation_name() == 'partial'
 
 
 def test_evaluate_sync():

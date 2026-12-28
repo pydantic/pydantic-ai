@@ -19,7 +19,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.workspaces import LocalWorkspaceBackend
 from pydantic_ai_harness.coder import Coder
-from pydantic_ai_harness.filesystem import FileSystem
+from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.repair_tool_arguments import RepairToolArguments
 from tests.conftest import IsStr
 
@@ -102,7 +102,9 @@ class TestRepairToolArguments:
             for part in message.parts
         )
 
-    @pytest.mark.parametrize('arguments', ['{"path": "hello.txt",}', '{"path": "hello.txt"}', 'not JSON'])
+    @pytest.mark.parametrize(
+        'arguments', ['{"path": "hello.txt",}', '{"path": "hello.txt"}', 'not JSON', '{"path": ' + '1' * 5_000 + '}']
+    )
     async def test_invalid_schema_still_retries(
         self, capabilities: list[AbstractCapability[object]], tmp_path: Path, arguments: str
     ) -> None:

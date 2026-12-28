@@ -1,4 +1,4 @@
-"""Tests for `BubblewrapWorkspace` and the `BubblewrapSandbox` capability.
+"""Tests for `BubblewrapWorkspace` and the `BubblewrappedWorkspace` capability.
 
 Most use a fake `bwrap` that records its arguments, so they run anywhere; the last class needs a working `bwrap`.
 """
@@ -18,6 +18,7 @@ from pathlib import Path
 
 import anyio
 import pytest
+from inline_snapshot import snapshot
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import LocalWorkspace
@@ -35,11 +36,17 @@ from pydantic_ai.workspaces import (
     WorkspaceUnavailableError,
 )
 from pydantic_ai.workspaces.workspace import workspace_layers
-from pydantic_ai_harness.bubblewrap_sandbox import BubblewrapSandbox, BubblewrapWorkspace
+from pydantic_ai_harness import BubblewrappedWorkspace
+from pydantic_ai_harness.bubblewrap_sandbox import (
+    BubblewrappedWorkspace as SubmoduleBubblewrappedWorkspace,
+    BubblewrapWorkspace,
+)
 from pydantic_ai_harness.bubblewrap_sandbox._seccomp import NETWORK_FILTER_BASE64
 from pydantic_ai_harness.ssh_workspace import SSHWorkspace, SSHWorkspaceBackend
+from tests.conftest import Instrumented
 
-from .._fake_remote_tools import BWRAP_WORKS, FakeRemoteTools, install_fake_remote_tools
+from .. import _fake_remote_tools
+from .._fake_remote_tools import FakeRemoteTools, install_fake_remote_tools, require_bwrap
 
 pytestmark = [
     pytest.mark.anyio,
@@ -82,16 +89,68 @@ async def test_commands_run_in_bwrap_on_the_wrapped_host(tools: FakeRemoteTools,
     shell = await workspace.run('printf "%s" "$GREETING"', shell=True, env={'GREETING': 'hi'})
 
     assert (argv.exit_code, argv.stdout, shell.stdout) == (0, 'a b', 'hi')
+    # The value reaches the sandbox through `bwrap`'s environment, not its command line, which `ps` shows every user.
+    renames = (
+        'sh -c __pydantic_ai_value_0=$__PYDANTIC_AI_BWRAP_ENV_0; unset __PYDANTIC_AI_BWRAP_ENV_0; '
+        '__pydantic_ai_env=/usr/bin/env; [ -x "$__pydantic_ai_env" ] || __pydantic_ai_env=env; '
+        'exec "$__pydantic_ai_env" "GREETING=$__pydantic_ai_value_0" "$@" sh'
+    )
     assert tools.bwrap_calls == [
-        f'{_sandbox_args(working_dir)} --tmpfs /secrets --chdir {working_dir} --setenv GREETING hi -- '
-        'sh -c exec "$@" sh printf %s a b',
-        f'{_sandbox_args(working_dir)} --tmpfs /secrets --chdir {working_dir} --setenv GREETING hi -- '
-        'sh -c printf "%s" "$GREETING"',
+        f'{_sandbox_args(working_dir)} --tmpfs /secrets --chdir {working_dir} -- '
+        f'{renames} sh -c exec "$@" sh printf %s a b',
+        f'{_sandbox_args(working_dir)} --tmpfs /secrets --chdir {working_dir} -- '
+        f'{renames} sh -c printf "%s" "$GREETING"',
     ]
     # Without its own session, the command stays in the backend's process group, so a timeout or
     # cancellation that kills the group reaches its foreground descendants (`TestRealBubblewrap` checks
     # that on a host with `bwrap`).
     assert all('--new-session' not in call.split() for call in tools.bwrap_calls)
+
+
+async def test_a_command_is_one_span_recording_the_command_the_tool_gave(
+    tools: FakeRemoteTools, tmp_path: Path, instrumented: Instrumented
+) -> None:
+    """The sandboxed `cwd` check nests under the tool's call, which records the command the tool gave, not the
+    `bwrap` argv that carries `env`."""
+    (tmp_path / 'src').mkdir()
+    instrumentation, exporter = instrumented(True)
+    agent = Agent(TestModel(call_tools=['list_files']), capabilities=[instrumentation])
+
+    @agent.tool
+    async def list_files(ctx: RunContext[object]) -> int:
+        return (await ctx.workspace.run(['ls'], cwd='src', env={'TOKEN': 'secret-token'})).exit_code
+
+    await agent.run('go', workspace=BubblewrapWorkspace(Workspace(LocalWorkspaceBackend(tmp_path))))
+
+    # The sandboxed check that `cwd` is a directory, then the command: both inside the one call.
+    assert len(tools.bwrap_calls) == 2
+    spans = [span for span in exporter.get_finished_spans() if span.name.startswith('workspace ')]
+    assert [
+        (span.name, {key: (span.attributes or {})[key] for key in ('process.command_args', 'process.exit.code')})
+        for span in spans
+    ] == snapshot([('workspace run', {'process.command_args': ('ls',), 'process.exit.code': 0})])
+    assert all('secret-token' not in str(span.attributes) for span in exporter.get_finished_spans())
+
+
+async def test_a_file_call_records_the_path_the_sandbox_read(
+    tools: FakeRemoteTools, tmp_path: Path, instrumented: Instrumented
+) -> None:
+    """File calls go through the sandbox's own workspace, and still record the full path it read."""
+    del tools
+    (tmp_path / 'f.txt').write_text('hi')
+    instrumentation, exporter = instrumented(True)
+    agent = Agent(TestModel(call_tools=['read']), capabilities=[instrumentation])
+
+    @agent.tool
+    async def read(ctx: RunContext[object]) -> str:
+        return (await ctx.workspace.read_bytes('f.txt')).decode()
+
+    await agent.run('go', workspace=BubblewrapWorkspace(Workspace(LocalWorkspaceBackend(tmp_path))))
+
+    spans = [span for span in exporter.get_finished_spans() if span.name.startswith('workspace ')]
+    assert [(span.name, (span.attributes or {}).get('file.path')) for span in spans] == [
+        ('workspace read_bytes', str(tmp_path / 'f.txt'))
+    ]
 
 
 class _FailedHome:
@@ -129,6 +188,37 @@ async def test_the_call_env_reaches_only_the_sandboxed_command(tools: FakeRemote
     assert result.stdout.startswith(str(impostor))
     assert not (impostor / 'escaped').exists()
     assert len(tools.bwrap_calls) == 1
+    assert str(impostor) not in tools.bwrap_calls[0]
+
+
+async def test_a_name_the_shell_keeps_read_only_reaches_the_command(tools: FakeRemoteTools, tmp_path: Path) -> None:
+    """The values go through `env`, not shell assignments, which bash refuses for its read-only `UID`."""
+    workspace = BubblewrapWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)))
+
+    result = await workspace.run(['sh', '-c', 'env | grep -E "^(UID|__PYDANTIC)" | sort'], env={'UID': '1000'})
+
+    assert (result.exit_code, result.stdout) == (0, 'UID=1000\n')
+
+
+async def test_clearenv_is_refused_with_a_call_env(tools: FakeRemoteTools, tmp_path: Path) -> None:
+    """`--clearenv` would drop the call's `env`, which reaches the sandbox through `bwrap`'s environment."""
+    workspace = BubblewrapWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)), bwrap_args=['--clearenv'])
+
+    with pytest.raises(UserError, match="`bwrap_args` includes '--clearenv'"):
+        await workspace.run(['true'], env={'TOKEN': 'x'})
+    assert tools.bwrap_calls == []
+
+    assert (await workspace.run(['true'])).exit_code == 0
+
+
+async def test_an_invalid_env_name_is_refused(tools: FakeRemoteTools, tmp_path: Path) -> None:
+    workspace = BubblewrapWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)))
+
+    with pytest.raises(ValueError, match="invalid environment variable name: 'A-B'"):
+        await workspace.run(['true'], env={'A-B': 'x'})
+    with pytest.raises(ValueError, match='are reserved'):
+        await workspace.run(['true'], env={'__PYDANTIC_AI_BWRAP_ENV_0': 'x'})
+    assert tools.bwrap_calls == []
 
 
 async def test_an_inherited_path_entry_inside_the_working_dir_is_skipped(
@@ -210,14 +300,23 @@ async def test_shell_startup_files_inside_the_working_dir_are_mounted_read_only(
     assert (home / '.tcshrc').read_text() == 'source ~/.cshrc\n'
     assert (home / '.zshenv').read_text() == ''
     assert (home / '.pam_environment').read_text() == ''
+    assert (home / '.bashrc.d').is_dir()
+    assert (home / '.cargo' / 'env').read_text() == ''
+    assert (home / '.local' / 'bin' / 'env').read_text() == ''
     assert (home / '.config' / 'fish').is_dir()
     mounts = ' '.join(
         [
             f'--ro-bind {home}/.bashrc {home}/.bashrc',
+            f'--ro-bind {home}/.bashrc.d {home}/.bashrc.d',
+            f'--bind {home}/.cargo {home}/.cargo',
+            f'--ro-bind {home}/.cargo/env {home}/.cargo/env',
             # A mount point can't be renamed, so a command can't move `~/.config` aside to plant its own.
             f'--bind {home}/.config {home}/.config',
             f'--ro-bind {home}/.config/fish {home}/.config/fish',
             f'--ro-bind {home}/.cshrc {home}/.cshrc',
+            f'--bind {home}/.local {home}/.local',
+            f'--bind {home}/.local/bin {home}/.local/bin',
+            f'--ro-bind {home}/.local/bin/env {home}/.local/bin/env',
             f'--ro-bind {home}/.pam_environment {home}/.pam_environment',
             f'--ro-bind {home}/.ssh {home}/.ssh',
             f'--ro-bind {home}/.tcshrc {home}/.tcshrc',
@@ -616,11 +715,11 @@ async def test_invalid_commands_and_arguments_are_rejected(tmp_path: Path) -> No
     with pytest.raises(TypeError, match='bwrap_args must be a sequence'):
         BubblewrapWorkspace(wrapped, bwrap_args='--share-net')
     with pytest.raises(TypeError, match='requires shell=True'):
-        await workspace.run('true')
+        await workspace.run('true', cwd='missing')
     with pytest.raises(TypeError, match='cannot be combined with shell=True'):
-        await workspace.run(['true'], shell=True)
+        await workspace.run(['true'], shell=True, cwd='missing')
     with pytest.raises(ValueError, match='must not be empty'):
-        await workspace.run([])
+        await workspace.run([], cwd='.')
     with pytest.raises(ValueError, match='timeout'):
         await workspace.run(['true'], timeout=0)
 
@@ -656,9 +755,12 @@ async def test_bubblewrap_around_ssh_sandboxes_commands_on_the_remote_host(
 
 
 async def test_capability_wraps_the_ssh_workspace(tools: FakeRemoteTools, tmp_path: Path) -> None:
+    assert BubblewrappedWorkspace is SubmoduleBubblewrappedWorkspace
     agent = Agent(
         TestModel(call_tools=['probe']),
-        capabilities=[BubblewrapSandbox(SSHWorkspace('box', working_dir=str(tmp_path)), network=True)],
+        capabilities=[
+            BubblewrappedWorkspace(SSHWorkspace('box', working_dir=str(tmp_path)), allow_internet_access=True)
+        ],
     )
 
     @agent.tool
@@ -675,7 +777,7 @@ async def test_capability_wraps_the_ssh_workspace(tools: FakeRemoteTools, tmp_pa
 
 
 async def test_capability_keeps_the_wrapped_policy_and_declines_foreign_refs(tmp_path: Path) -> None:
-    agent = Agent(TestModel(), capabilities=[BubblewrapSandbox(LocalWorkspace(tmp_path, read_only=True))])
+    agent = Agent(TestModel(), capabilities=[BubblewrappedWorkspace(LocalWorkspace(tmp_path, read_only=True))])
 
     result = await agent.run('go')
 
@@ -684,8 +786,28 @@ async def test_capability_keeps_the_wrapped_policy_and_declines_foreign_refs(tmp
         await agent.run('go', workspace=WorkspaceRef(provider='local', id=str(tmp_path / 'elsewhere')))
 
 
-@pytest.mark.skipif(not BWRAP_WORKS, reason='needs a working `bwrap` (Linux with user namespaces)')
-class TestRealBubblewrap:  # pragma: no cover - CI hosts may not have bubblewrap
+@pytest.mark.parametrize(
+    ('works', 'require_live', 'outcome'),
+    [(True, '1', None), (False, '', pytest.skip.Exception), (False, '1', pytest.fail.Exception)],
+)
+def test_require_bwrap_fails_only_where_ci_needs_it(
+    monkeypatch: pytest.MonkeyPatch, works: bool, require_live: str, outcome: type[BaseException] | None
+) -> None:
+    """Without `bwrap` the real-sandbox tests skip, unless `BWRAP_REQUIRE_LIVE` is set, where they must fail."""
+    monkeypatch.setattr(_fake_remote_tools, 'BWRAP_WORKS', works)
+    monkeypatch.setenv('BWRAP_REQUIRE_LIVE', require_live)
+    if outcome is None:
+        require_bwrap()
+    else:
+        with pytest.raises(outcome, match='needs a working `bwrap`'):
+            require_bwrap()
+
+
+class TestRealBubblewrap:  # pragma: lax no cover - CI hosts may not have bubblewrap
+    @pytest.fixture(autouse=True)
+    def _require_bwrap(self) -> None:
+        require_bwrap()
+
     @pytest.fixture
     def host_dir(self) -> Iterator[Path]:
         """A host directory outside `/tmp`, which the sandbox replaces with its own, so only the read-only root guards it."""
@@ -846,7 +968,8 @@ class TestRealBubblewrap:  # pragma: no cover - CI hosts may not have bubblewrap
                         while True:
                             try:
                                 state = status.read_text(encoding='utf-8').rsplit(')', 1)[1].split()[0]
-                            except FileNotFoundError:
+                            # Reaped before the open, or between the open and the read, which then fails with ESRCH.
+                            except (FileNotFoundError, ProcessLookupError):
                                 break
                             if state == 'Z':
                                 break

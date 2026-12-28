@@ -18,6 +18,10 @@
 
 ::: pydantic_ai.providers.openai_compatible
 
+::: pydantic_ai.providers.claude_agent
+    options:
+      inherited_members: true
+
 ::: pydantic_ai.providers.openai_codex
     options:
       inherited_members: true
@@ -33,6 +37,10 @@
 ::: pydantic_ai.providers.xai
 
 ::: pydantic_ai.providers.elevenlabs
+
+::: pydantic_ai.providers.deepgram
+
+::: pydantic_ai.providers.fishaudio
 
 ::: pydantic_ai.providers.deepseek
 
@@ -88,6 +96,8 @@
 
 ::: pydantic_ai.providers.nebius.NebiusProvider
 
+::: pydantic_ai.providers.otari.OtariProvider
+
 ::: pydantic_ai.providers.ovhcloud.OVHcloudProvider
 
 ::: pydantic_ai.providers.crusoe.CrusoeProvider
@@ -96,10 +106,14 @@
 
 ::: pydantic_ai.providers.sambanova.SambaNovaProvider
 
+::: pydantic_ai.providers.stav.StavProvider
+
 ::: pydantic_ai.providers.snowflake.SnowflakeProvider
 
 ::: pydantic_ai.providers.typesafe.TypeSafeProvider
 
 ::: pydantic_ai.providers.system_one.SystemOneProvider
+
+::: pydantic_ai.providers.cloudflare.CloudflareProvider
 
 ::: pydantic_ai.providers.zai.ZaiProvider

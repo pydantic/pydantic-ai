@@ -12,11 +12,12 @@ import threading
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 import anyio
 import httpx
 import pytest
-from sprites import AsyncSprite
+from sprites import AsyncSprite, AsyncSpritesClient
 from sprites.exceptions import (
     APIError,
     AuthenticationError,
@@ -51,9 +52,12 @@ from pydantic_ai.workspaces import (
 )
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.sprites_sandbox import SpritesSandbox, SpritesSandboxBackend, _backend
+from tests.conftest import Instrumented
 
 from .conftest import live_token
 from .fake_sprites import FakeExecSocket, SpriteTransport
+
+pytestmark = pytest.mark.skipif(os.name != 'posix', reason='needs a POSIX host')
 
 
 def context(conversation: str = 'chat') -> RunContext[None]:
@@ -121,6 +125,7 @@ class TestSpritesSandbox:
         ('kwargs', 'message'),
         [
             ({'working_dir': 'relative'}, "working_dir must be an absolute POSIX path or None, got 'relative'."),
+            ({'desktop': (0, 0)}, '`desktop` must be a `(width, height)` of at least 1 pixel each, got (0, 0).'),
             (
                 {'defer_loading': True},
                 '`SpritesSandbox` does not support `defer_loading=True`: '
@@ -264,6 +269,30 @@ class TestSpritesSandbox:
         first, second = await asyncio.gather(attached.run(['cat', 'note.txt']), attached.exists(note))
         assert (first.stdout, second) == ('hi', True)
         assert (len(transport.clients), transport.close_calls) == (2, 2)
+
+    async def test_only_the_first_operation_of_a_rebuilt_backend_is_traced_as_attaching(
+        self, transport: SpriteTransport, instrumented: Instrumented
+    ) -> None:
+        """A backend that opens a client per operation attaches once; later operations rebuild the handle locally."""
+        owner = SpritesSandboxBackend()
+        await owner.get_sandbox()
+        # What a Temporal activity does: rebuild the backend from the ref and run several operations.
+        backend = SpritesSandbox[None]().get_workspace(context(), ref=owner.ref)
+        instrumentation, exporter = instrumented(False)
+        agent = Agent(TestModel(call_tools=['twice']), deps_type=type(None), capabilities=[instrumentation])
+
+        @agent.tool
+        async def twice(ctx: RunContext[None]) -> str:
+            await ctx.workspace.run(['true'])
+            await ctx.workspace.run(['true'])
+            return 'done'
+
+        await agent.run('go', workspace=backend)
+        assert [span.name for span in exporter.get_finished_spans() if span.name.startswith('workspace ')] == [
+            'workspace attach',
+            'workspace run',
+            'workspace run',
+        ]
 
     async def test_operations_on_one_backend_look_the_sprite_up_once(self, transport: SpriteTransport) -> None:
         owner = SpritesSandboxBackend()
@@ -543,22 +572,93 @@ class TestSpritesSandbox:
         assert transport.created == [sprite.name]
         assert await backend.get_sandbox() is sprite
 
-    async def test_lost_create_reply_before_lookup_visible_preserves_cleanup_ref(
+    async def test_lost_create_reply_keeps_the_cleanup_ref_and_the_next_attempt_finds_the_sprite(
         self, transport: SpriteTransport
     ) -> None:
         backend = SpritesSandboxBackend()
         transport.create_error_after_commit = NetworkError('lost reply')
-        transport.get_error_once = NotFoundError('not visible yet')
+        transport.get_error_once = NetworkError('lookup lost too')
         with pytest.raises(NetworkError, match='lost reply'):
             await backend.get_sandbox()
         [name] = transport.created
         assert backend.ref == WorkspaceRef(provider='sprites', id=name)
-        # A 404 while the created Sprite becomes visible is a transport failure, not a missing Sprite.
-        transport.get_error_once = NotFoundError('still not visible')
-        with pytest.raises(NetworkError, match='may still be becoming visible'):
-            await backend.get_sandbox()
+        # Sending the create again is refused with a 409, and the lookup that follows finds the Sprite.
         assert (await backend.get_sandbox()).name == name
         assert transport.created == [name]
+
+    async def test_refused_create_whose_name_is_not_found_is_unavailable(self, transport: SpriteTransport) -> None:
+        backend = SpritesSandboxBackend()
+        transport.create_error_after_commit = NetworkError('lost reply')
+        transport.get_error = NotFoundError('gone')
+        with pytest.raises(NetworkError, match='lost reply'):
+            await backend.get_sandbox()
+        # As with boxd: a 409 for a name nothing can be found under is a refusal, not a transient failure.
+        with pytest.raises(WorkspaceUnavailableError, match='status 409'):
+            await backend.get_sandbox()
+
+    async def test_create_lost_before_it_reached_sprites_is_sent_again(self, transport: SpriteTransport) -> None:
+        backend = SpritesSandboxBackend()
+        transport.create_error = NetworkError('lost request')
+        with pytest.raises(NetworkError, match='lost request'):
+            await backend.get_sandbox()
+        assert backend.ref is not None
+        transport.create_error = None
+        assert (await backend.get_sandbox()).name == backend.ref.id
+        assert transport.created == [backend.ref.id]
+
+    async def test_lost_create_whose_lookup_also_fails_reports_the_create_error(
+        self, transport: SpriteTransport
+    ) -> None:
+        backend = SpritesSandboxBackend()
+        transport.create_error = NetworkError('lost request')
+        transport.get_error = NetworkError('lookup lost too')
+        with pytest.raises(NetworkError, match='lost request'):
+            await backend.get_sandbox()
+        assert backend.ref is not None
+
+    async def test_stalled_create_sent_again_reports_a_creation_timeout(
+        self, transport: SpriteTransport, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        backend = SpritesSandboxBackend()
+        transport.create_error = NetworkError('lost request')
+        with pytest.raises(NetworkError):
+            await backend.get_sandbox()
+        transport.create_error = None
+        monkeypatch.setattr('pydantic_ai_harness.sprites_sandbox._backend._ACQUIRE_TIMEOUT', 0.05)
+        transport.release_create = asyncio.Event()
+        with pytest.raises(TimeoutError, match='Sprite creation did not complete'):
+            await backend.get_sandbox()
+
+    async def test_cancelled_create_sent_again_still_records_the_sprite(self, transport: SpriteTransport) -> None:
+        backend = SpritesSandboxBackend()
+        transport.create_error = NetworkError('lost request')
+        with pytest.raises(NetworkError):
+            await backend.get_sandbox()
+        transport.create_error = None
+        transport.release_create = asyncio.Event()
+        task = asyncio.create_task(backend.get_sandbox())
+        await transport.create_started.wait()
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+        transport.release_create.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert backend.ref is not None
+        assert transport.created == [backend.ref.id]
+        assert (await backend.get_sandbox()).name == backend.ref.id
+
+    async def test_create_sent_again_and_refused_otherwise_is_reported(self, transport: SpriteTransport) -> None:
+        backend = SpritesSandboxBackend()
+        transport.create_error = NetworkError('lost request')
+        with pytest.raises(NetworkError):
+            await backend.get_sandbox()
+        transport.create_error = refused = SpriteError('Failed create sprite (status 400): unknown runtime')
+        with pytest.raises(WorkspaceUnavailableError) as caught:
+            await backend.get_sandbox()
+        assert type(caught.value) is WorkspaceUnavailableError
+        assert caught.value.__cause__ is refused
+        assert str(caught.value) == f'Could not start Sprites sandbox: {refused}'
 
     async def test_auth_error_reports_safe_reason_without_token(self, transport: SpriteTransport) -> None:
         secret = 'secret-sprite-token-123'
@@ -594,7 +694,7 @@ class TestSpritesSandbox:
         assert ('connection' if attach else 'creation') in str(caught.value)
         assert transport.execs == []
 
-    async def test_run_deadline_starts_once_the_sprite_is_acquired(
+    async def test_only_the_handshake_bound_applies_while_the_exec_socket_opens(
         self, transport: SpriteTransport, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         transport.names.add('remote')
@@ -617,7 +717,9 @@ class TestSpritesSandbox:
         backend = SpritesSandboxBackend(ref=WorkspaceRef(provider='sprites', id='remote'))
 
         assert (await backend.run(['echo', 'ok'], timeout=60)).stdout == 'ok\n'
-        assert deadlines[-1] >= acquired_at[0] + 60
+        # Only the handshake's bound, taken after acquisition, applies; the command's 60 s start once the socket opens.
+        handshake_timeout = _backend._HANDSHAKE_TIMEOUT  # pyright: ignore[reportPrivateUsage]
+        assert acquired_at[0] + handshake_timeout <= deadlines[-1] < acquired_at[0] + 60
 
     async def test_a_created_sprite_gets_its_working_directory(self, transport: SpriteTransport) -> None:
         directory = transport.root / 'new' / 'nested'
@@ -656,7 +758,7 @@ class TestSpritesSandbox:
         assert not (transport.root / 'ran').exists()
         # Confirmed from `/` only after the command failed, not before every command.
         failed, check = transport.execs
-        assert failed.query['cmd'][5:] == ['touch', 'ran']
+        assert failed.query['cmd'][6:] == ['touch', 'ran']
         assert (check.query['cmd'][-3:], check.query['dir']) == (['test', '-d', str(directory)], ['/'])
 
     async def test_the_working_directory_check_stays_within_the_command_timeout(
@@ -848,6 +950,42 @@ class TestSpritesSandbox:
         with pytest.raises(WorkspaceUnavailableError, match=sprite.name):
             await backend.run(['echo', 'ok'])
 
+    async def test_a_deletion_the_control_plane_shows_late_is_unavailable(
+        self, transport: SpriteTransport, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # The deletion kills the command, wrapper and all, while the control plane still lists the Sprite
+        # for one more lookup, as the live suite saw on 2026-11-25 and 2026-11-30.
+        monkeypatch.setattr('pydantic_ai_harness.sprites_sandbox._backend._DELETION_POLL_INTERVAL', 0)
+        backend = SpritesSandboxBackend()
+        sprite = await backend.get_sandbox()
+        get = transport.get
+
+        async def lagging_get(client: AsyncSpritesClient, name: str) -> AsyncSprite:
+            found = await get(client, name)
+            transport.names.discard(name)
+            return found
+
+        monkeypatch.setattr(transport, 'get', lagging_get)
+
+        with pytest.raises(WorkspaceUnavailableError, match=sprite.name):
+            await backend.run('kill -9 0', shell=True)
+
+    async def test_a_killed_wrapper_with_a_live_sprite_returns_its_exit(
+        self, transport: SpriteTransport, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Killing its own process group also kills the wrapper, so the Sprite is looked up until the wait ends.
+        monkeypatch.setattr('pydantic_ai_harness.sprites_sandbox._backend._DELETION_WAIT', 0.05)
+        monkeypatch.setattr('pydantic_ai_harness.sprites_sandbox._backend._DELETION_POLL_INTERVAL', 0.01)
+        backend = SpritesSandboxBackend()
+        await backend.get_sandbox()
+        gets = transport.gets
+
+        result = await backend.run('kill -9 0', shell=True)
+
+        # The fake reports the killing signal as `-9 % 256`.
+        assert result.exit_code == -9 % 256
+        assert transport.gets - gets > 1
+
     async def test_deletion_check_ends_by_the_command_deadline(
         self, transport: SpriteTransport, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -868,6 +1006,31 @@ class TestSpritesSandbox:
         assert len(deadlines) == 1
         assert deadlines[0] < anyio.current_time() + 60
 
+    async def test_a_killed_wrapper_is_looked_up_only_until_the_command_deadline(
+        self, transport: SpriteTransport, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Longer than the command's timeout, so only the command's deadline can end the lookups.
+        monkeypatch.setattr('pydantic_ai_harness.sprites_sandbox._backend._DELETION_WAIT', 3600)
+        monkeypatch.setattr('pydantic_ai_harness.sprites_sandbox._backend._DELETION_POLL_INTERVAL', 0.01)
+        backend = SpritesSandboxBackend()
+        await backend.get_sandbox()
+        deadlines: list[float] = []
+        get = transport.get
+
+        async def observed_get(client: AsyncSpritesClient, name: str) -> AsyncSprite:
+            deadlines.append(anyio.current_effective_deadline())
+            return await get(client, name)
+
+        monkeypatch.setattr(transport, 'get', observed_get)
+        start = anyio.current_time()
+
+        result = await backend.run('kill -9 0', shell=True, timeout=0.2)
+
+        assert result.exit_code == -9 % 256
+        assert len(deadlines) > 1
+        # Every lookup was cancelled by the command's own deadline, not by `_DELETION_WAIT`.
+        assert max(deadlines) < start + 60
+
     async def test_sigkill_with_live_sprite_returns_exit(self, transport: SpriteTransport) -> None:
         backend = SpritesSandboxBackend()
         transport.exit_override = 137
@@ -887,13 +1050,45 @@ class TestSpritesSandbox:
         # Three attempts for the command; with no socket opened there is no stderr capture to read back.
         assert (transport.connects, transport.execs) == (3, [])
 
-    async def test_timeout_during_a_stalled_handshake_reads_no_capture(self, transport: SpriteTransport) -> None:
+    async def test_the_command_timeout_starts_once_the_exec_socket_is_open(
+        self, transport: SpriteTransport, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        connect = transport.connect
+        wait = WSCommand.wait
+        connected_at: list[float] = []
+        deadlines: list[float] = []
+
+        async def observed_connect(url: str, **kwargs: object) -> FakeExecSocket:
+            socket = await connect(url, **kwargs)
+            connected_at.append(anyio.current_time())
+            return socket
+
+        async def observed_wait(command: WSCommand) -> int:
+            deadlines.append(anyio.current_effective_deadline())
+            return await wait(command)
+
+        backend = SpritesSandboxBackend()
+        await backend.get_sandbox()
+        monkeypatch.setattr('sprites.websocket.connect', observed_connect)
+        monkeypatch.setattr(WSCommand, 'wait', observed_wait)
+        transport.exec_latency = 0.5
+
+        # The deadline is compared rather than raced: a short `timeout` would also bound the fake exec socket's
+        # local subprocess.
+        assert (await backend.run(['echo', 'ok'], timeout=60)).stdout == 'ok\n'
+        # The 60 s count from when the socket opened, so the handshake used none of them.
+        assert connected_at[0] + 60 <= deadlines[0] <= anyio.current_time() + 60
+
+    async def test_a_stalled_handshake_fails_after_its_retries(
+        self, transport: SpriteTransport, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr('pydantic_ai_harness.sprites_sandbox._backend._HANDSHAKE_TIMEOUT', 0.05)
         backend = SpritesSandboxBackend()
         await backend.get_sandbox()
         transport.exec_latency = 5
-        with pytest.raises(WorkspaceTimeoutError):
+        with pytest.raises(NetworkError, match='handshake'):
             await backend.run(['true'], timeout=0.3)
-        assert (transport.connects, transport.execs) == (1, [])
+        assert (transport.connects, transport.execs) == (3, [])
 
     async def test_exec_handshake_retries_when_command_cannot_have_started(self, transport: SpriteTransport) -> None:
         backend = SpritesSandboxBackend()
@@ -942,7 +1137,7 @@ class TestSpritesSandbox:
         assert make.query['dir'] == ['/']
         # The wrapper ends both streams with a marker; the fake conformance suite checks separation.
         assert socket.query['cmd'][:2] == ['sh', '-c']
-        assert socket.query['cmd'][5:] == ['echo', 'a b']
+        assert socket.query['cmd'][6:] == ['echo', 'a b']
         assert socket.query['dir'] == [str(transport.root)]
         # Without it a non-TTY command outlives a closed socket by 10 seconds.
         assert socket.query['max_run_after_disconnect'] == ['1s']
@@ -961,6 +1156,20 @@ class TestSpritesSandbox:
         )
         assert (result.exit_code, result.stdout, result.stderr) == (124, '/bin/sh base command', 'error')
 
+    @pytest.mark.parametrize('env', [{}, {'A': '1'}], ids=['no-env', 'env'])
+    async def test_argv_named_like_a_shell_builtin_runs_the_program(
+        self, transport: SpriteTransport, env: dict[str, str]
+    ) -> None:
+        """The wrapper's `sh` must not resolve `argv[0]` as a builtin; only a real `sh` shows that, not a recording."""
+        backend = SpritesSandboxBackend()
+        # `/bin/echo` prints the backslash as is; dash's builtin `echo` would turn `\n` into a newline.
+        assert (await backend.run(['echo', 'a\\nb'], env=env)).stdout == 'a\\nb\n'
+        # No `cd` or `exit` program is on `PATH`, so both exit 127, and `exit` leaves the wrapper to report stderr.
+        assert (await backend.run(['cd', '/'], env=env)).exit_code == 127
+        result = await backend.run(['exit', '3'], env=env)
+        assert result.exit_code == 127
+        assert 'exit' in result.stderr
+
     async def test_env_is_added_to_the_sprite_environment(
         self, transport: SpriteTransport, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -968,6 +1177,42 @@ class TestSpritesSandbox:
         monkeypatch.setenv('SPRITE_OWN', 'kept')
         result = await SpritesSandboxBackend().run(['env'], env={'-i': 'option-like'})
         assert {'SPRITE_OWN=kept', '-i=option-like'} <= set(result.stdout.splitlines())
+
+    async def test_env_values_stay_out_of_the_exec_url(self, transport: SpriteTransport) -> None:
+        """Proxies and request logs record the exec URL, so the values travel as stdin data instead."""
+        backend = SpritesSandbox[None](env={'TOKEN': 'backend-secret'}).get_workspace(context(), ref=None)
+        assert isinstance(backend, SpritesSandboxBackend)
+
+        result = await backend.run(['sh', '-c', 'printf "%s|%s" "$TOKEN" "$KEY"'], env={'KEY': "call-secret's"})
+
+        assert result.stdout == "backend-secret|call-secret's"
+        assert transport.execs
+        assert not any('secret' in unquote(socket.query_url) for socket in transport.execs)
+        assert any(b'call-secret' in data for data in transport.stdin_data)
+
+    @pytest.mark.parametrize(
+        'value',
+        ['$(touch pwned)', '`touch pwned`', '$HOME', "it's", 'a\nb', 'trailing\n', 'trailing ', ' "x" \\ ; *'],
+    )
+    async def test_env_values_reach_the_command_as_written(self, transport: SpriteTransport, value: str) -> None:
+        """The wrapper `eval`s the words on stdin, so only their quoting keeps a value from running as shell code."""
+        result = await SpritesSandboxBackend().run(['sh', '-c', 'printf %s "$KEY"'], env={'KEY': value})
+
+        assert (result.exit_code, result.stdout, result.stderr) == (0, value, '')
+        assert not (transport.root / 'pwned').exists()
+
+    async def test_a_command_whose_env_does_not_arrive_does_not_run(self, transport: SpriteTransport) -> None:
+        """A Sprite that stops delivering stdin data must not run the command without its environment."""
+        transport.drop_stdin_data = True
+
+        result = await SpritesSandboxBackend().run(['touch', 'ran'], env={'KEY': 'value'})
+
+        assert result.exit_code == 125
+        assert (result.stdout, result.stderr) == (
+            '',
+            'the environment of the command did not arrive on stdin, so it did not run\n',
+        )
+        assert not (transport.root / 'ran').exists()
 
     @pytest.mark.parametrize(
         'command,env',
@@ -1190,6 +1435,35 @@ class TestSpritesSandbox:
         assert not Path(socket.query['cmd'][4]).exists()
         assert (await backend.run('echo oops >&2', shell=True)).stderr == 'oops\n'
 
+    async def test_a_cancelled_command_removes_its_stderr_file_over_a_slow_exec(
+        self, transport: SpriteTransport, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        running = tmp_path / 'running'
+        backend = SpritesSandboxBackend()
+        await backend.get_sandbox()
+        # Deadlines read the event loop's clock: the read-back's handshake moves it on instead of taking that long.
+        loop = asyncio.get_running_loop()
+        real_loop_time = loop.time
+        skipped = 0.0
+        monkeypatch.setattr(loop, 'time', lambda: real_loop_time() + skipped)
+        connect = transport.connect
+
+        async def slow_connect(url: str, **kwargs: object) -> FakeExecSocket:
+            nonlocal skipped
+            if transport.execs:
+                # Only the exec that reads the capture back is slow: more than the default stop grace, less than the
+                # handshake timeout.
+                skipped += 5
+            return await connect(url, **kwargs)
+
+        monkeypatch.setattr('sprites.websocket.connect', slow_connect)
+        async with anyio.create_task_group() as group:
+            group.start_soon(backend.run, ['sh', '-c', f'echo secret >&2; : > {running}; exec sleep 30'])
+            while not running.exists():  # real-wait: the command runs in a real subprocess, which sets no event
+                await anyio.sleep(0.01)
+            group.cancel_scope.cancel()
+        assert not Path(transport.execs[0].query['cmd'][4]).exists()
+
     @pytest.mark.parametrize('timeout', [0, -1, float('inf'), '5'])
     async def test_invalid_timeout(self, transport: SpriteTransport, timeout: object) -> None:
         with pytest.raises(ValueError, match=r'^timeout must be a positive finite number or None, got '):
@@ -1253,10 +1527,13 @@ async def test_trio_is_refused_before_any_sprites_call(transport: SpriteTranspor
 def test_agent_spec_schema_publishes_the_spec_expressible_fields() -> None:
     definitions = AgentSpec.model_json_schema_with_capabilities([SpritesSandbox])['$defs']
     assert sorted(definitions['spec_params_SpritesSandbox']['properties']) == [
+        'authority',
         'defer_loading',
         'description',
+        'desktop',
         'env',
         'id',
+        'path_authority',
         'runtime',
         'working_dir',
     ]
@@ -1269,5 +1546,6 @@ def test_from_spec_forwards_the_spec_fields() -> None:
         'working_dir': '/work',
         'env': {'FOO': 'bar'},
         'runtime': 'python',
+        'desktop': (1440, 900),
     }
     assert SpritesSandbox[None].from_spec(**spec_fields) == SpritesSandbox[None](**spec_fields)

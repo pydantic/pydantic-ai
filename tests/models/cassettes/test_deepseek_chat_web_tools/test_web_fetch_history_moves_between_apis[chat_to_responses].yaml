@@ -1,0 +1,212 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: https://api.deepseek.com/chat/completions
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "249"
+      content-type:
+      - application/json
+      host:
+      - api.deepseek.com
+    body:
+      type: json
+      content:
+        model: deepseek-flash
+        stream: false
+        messages:
+        - role: user
+          content: >-
+            Read https://httpbin.org/json using the URL reading tool. Reply only READY,
+            without quoting the page.
+        reasoning_effort: none
+        tools:
+        - type: deepseek_read_url
+  response:
+    status: 200
+    headers:
+      access-control-allow-credentials:
+      - "true"
+      content-type:
+      - application/json
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+      transfer-encoding:
+      - chunked
+      vary:
+      - >-
+        accept-encoding,origin, access-control-request-method,
+        access-control-request-headers
+    body:
+      type: json
+      content:
+        id: 7488a703-2936-428e-ae2b-55a9a9930463
+        object: chat.completion
+        created: 1796135161
+        model: deepseek-flash
+        choices:
+        - index: 0
+          message:
+            role: assistant
+            content: READY
+            server_tool_calls:
+            - index: 0
+              calls:
+              - index: 0
+                id: srvtoolu_rl_00_738d2e7a081c49a28f0ee31c2ed1eb6f
+                type: deepseek_read_url
+                kind: read_link
+                action:
+                  type: read_link
+                  url: https://httpbin.org/json
+                status: completed
+                page:
+                  url: https://httpbin.org/json
+                  title: ""
+                  published_at: null
+                signature: >-
+                  U2mDWNCZi879kfuEsFxrFy+vKttLsmPWm28tDLI7vUfzEclu3rJ4oBP7cDIPD9JIfzKyCrRpiOlTGpU4+am0ts4GBGCMRwoRqd/YtVaWCLqAvUJIeeG0b9pdzXCSLmxG3LM9c/lry6qM1BNMtjb5mc6doJvruVuu5GVrr7DoID45qW/WbOuWA4G1NVMkeK4rB3vYuxRswDSMU450RrStvr1vllmsRScxdZixVWjnL39A7zzRu2fBiI3S7xrKxbCUmJ/o9LNnroyUHISwnWvRQw1ZDmjOtB/k+6SsYNjEHIdw0ktxcoYEsaQyMihvX6gF0mFT3Me+J2HLdhVQ93jNu4Zw9oODUSEhGMB1tszWLTcHNsgiDWZekGiXVuc6TC/WjDpUXXmNJr33NimNjyZmmzm1sagXgj6gX4Qbm7o32hji1u2K07/8m2Muk0hAPvHMrDfCDWtzEucxVrrVu4nY1tQ4l/gLWuEzydmHPHKHPjzzwz45jyaiygiLBrHThXLr+zoplvNoHfm9y5wXMWtRXACG5Ic5XzrNvZCmwdQEF4wBtg2ofD2ACxwwnvI3r+ZGNP7s/WFLYjvdfE1BWou1XoVuUnofritUqXJABu223gnS2cP8XXWDoxEot0osfBFzEiLhzYe5SgS/KP9PY4Vp0y3HcBSVPr1MtlRKuJiaT9N8iKnb6m88q2msatk5GxosAhdFipieUon6O/Br29U+yk3eWx0sJAcufHAchpy1oTHSx6RyTdNED3FwS5u5nUQb1RIqPgKO4J16jh7aVyKxMQ==
+          logprobs: null
+          finish_reason: stop
+        usage:
+          prompt_tokens: 220
+          completion_tokens: 2
+          total_tokens: 222
+          prompt_tokens_details:
+            cached_tokens: 0
+          prompt_cache_hit_tokens: 0
+          prompt_cache_miss_tokens: 220
+          server_tool_use:
+            tool_search: 0
+            tool_fetch: 1
+            tool_image_search: 0
+        system_fingerprint: bc19ba97cbe016479903222bb1578db6
+  recorded_at: 2026-12-01T14:26:01.829336+00:00
+- request:
+    method: POST
+    uri: https://api.deepseek.com/responses
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "1424"
+      content-type:
+      - application/json
+      host:
+      - api.deepseek.com
+    body:
+      type: json
+      content:
+        model: deepseek-flash
+        stream: false
+        input:
+        - role: user
+          content: >-
+            Read https://httpbin.org/json using the URL reading tool. Reply only READY,
+            without quoting the page.
+        - type: web_search_call
+          id: srvtoolu_rl_00_738d2e7a081c49a28f0ee31c2ed1eb6f
+          kind: read_link
+          status: completed
+          action:
+            type: open_page
+            url: https://httpbin.org/json
+          page:
+            url: https://httpbin.org/json
+            title: ""
+            published_at: null
+          signature: >-
+            U2mDWNCZi879kfuEsFxrFy+vKttLsmPWm28tDLI7vUfzEclu3rJ4oBP7cDIPD9JIfzKyCrRpiOlTGpU4+am0ts4GBGCMRwoRqd/YtVaWCLqAvUJIeeG0b9pdzXCSLmxG3LM9c/lry6qM1BNMtjb5mc6doJvruVuu5GVrr7DoID45qW/WbOuWA4G1NVMkeK4rB3vYuxRswDSMU450RrStvr1vllmsRScxdZixVWjnL39A7zzRu2fBiI3S7xrKxbCUmJ/o9LNnroyUHISwnWvRQw1ZDmjOtB/k+6SsYNjEHIdw0ktxcoYEsaQyMihvX6gF0mFT3Me+J2HLdhVQ93jNu4Zw9oODUSEhGMB1tszWLTcHNsgiDWZekGiXVuc6TC/WjDpUXXmNJr33NimNjyZmmzm1sagXgj6gX4Qbm7o32hji1u2K07/8m2Muk0hAPvHMrDfCDWtzEucxVrrVu4nY1tQ4l/gLWuEzydmHPHKHPjzzwz45jyaiygiLBrHThXLr+zoplvNoHfm9y5wXMWtRXACG5Ic5XzrNvZCmwdQEF4wBtg2ofD2ACxwwnvI3r+ZGNP7s/WFLYjvdfE1BWou1XoVuUnofritUqXJABu223gnS2cP8XXWDoxEot0osfBFzEiLhzYe5SgS/KP9PY4Vp0y3HcBSVPr1MtlRKuJiaT9N8iKnb6m88q2msatk5GxosAhdFipieUon6O/Br29U+yk3eWx0sJAcufHAchpy1oTHSx6RyTdNED3FwS5u5nUQb1RIqPgKO4J16jh7aVyKxMQ==
+        - role: assistant
+          content: READY
+        - role: user
+          content: What is the exact title of the first slide in the slideshow from that JSON page?
+        reasoning:
+          effort: none
+  response:
+    status: 200
+    headers:
+      access-control-allow-credentials:
+      - "true"
+      content-type:
+      - application/json
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+      transfer-encoding:
+      - chunked
+      vary:
+      - >-
+        accept-encoding,origin, access-control-request-method,
+        access-control-request-headers
+    body:
+      type: json
+      content:
+        id: eae586da-abbb-4b5e-a7b7-f36f9921478e
+        object: response
+        created_at: 1796135162
+        status: completed
+        background: false
+        completed_at: 1796135162
+        content_filters: null
+        error: null
+        frequency_penalty: 0.0
+        incomplete_details: null
+        instructions: null
+        max_output_tokens: null
+        max_tool_calls: null
+        model: deepseek-flash
+        moderation: null
+        output:
+        - type: message
+          id: 44e2c11a-3c5d-4ef3-8710-05d8421f2944
+          status: completed
+          content:
+          - type: output_text
+            annotations: []
+            logprobs: []
+            text: The first slide's title is "Wake up to WonderWidgets!"
+          phase: final_answer
+          role: assistant
+        parallel_tool_calls: true
+        presence_penalty: 0.0
+        previous_response_id: null
+        prompt_cache_key: null
+        prompt_cache_retention: null
+        reasoning:
+          effort: none
+          summary: null
+        safety_identifier: null
+        service_tier: default
+        store: false
+        temperature: 1.0
+        text:
+          format:
+            type: text
+          verbosity: null
+        tool_choice: auto
+        tools: []
+        top_logprobs: 0
+        top_p: 1.0
+        truncation: disabled
+        usage:
+          input_tokens: 217
+          input_tokens_details:
+            cached_tokens: 0
+          output_tokens: 14
+          output_tokens_details:
+            reasoning_tokens: 0
+          total_tokens: 231
+        user: null
+        metadata: {}
+  recorded_at: 2026-12-01T14:26:02.739519+00:00

@@ -10,7 +10,6 @@ Recorded once against the live API with `--record-mode=rewrite`, then replayed o
 
 from __future__ import annotations as _annotations
 
-import asyncio
 import io
 import json
 import os
@@ -280,7 +279,7 @@ async def test_proactive_audio_on_the_default_client(
     assert isinstance(part, SpeechPart) and part.transcript
 
 
-@pytest.mark.parametrize('model_name', [_MODEL, 'gemini-3.8-live'])
+@pytest.mark.parametrize('model_name', [_MODEL, 'gemini-3.8-live', 'gemini-4-live'])
 async def test_image_then_typed_question(
     gemini_ws_cassette: tuple[Provider[Any], RealtimeCassette], assets_path: Path, model_name: str
 ) -> None:
@@ -315,7 +314,7 @@ async def test_image_then_typed_question(
     assert 'kiwi' in (response.parts[0].transcript or '').lower()
 
 
-@pytest.mark.parametrize('model_name', [_MODEL, 'gemini-3.8-live'])
+@pytest.mark.parametrize('model_name', [_MODEL, 'gemini-3.8-live', 'gemini-4-live'])
 async def test_image_then_spoken_question(
     gemini_ws_cassette: tuple[Provider[Any], RealtimeCassette], assets_path: Path, model_name: str
 ) -> None:
@@ -383,14 +382,16 @@ async def test_web_search_turn(gemini_ws_cassette: tuple[Provider[Any], Realtime
     )
 
 
-async def test_text_context_waits_for_next_turn(gemini_ws_cassette: tuple[Provider[Any], RealtimeCassette]) -> None:
+async def test_text_context_waits_for_next_turn(
+    gemini_ws_cassette: tuple[Provider[Any], RealtimeCassette], realtime_recording: bool
+) -> None:
     provider, _ = gemini_ws_cassette
     model = GoogleRealtimeModel(_MODEL, provider=provider)
     agent = Agent(instructions='Answer in one short sentence.')
 
     async with agent.realtime(model).session() as session:
         await session.send('The visitor is called Ada.', respond=False)
-        await asyncio.sleep(1)
+        await anyio.sleep(1 if realtime_recording else 0)
         assert not [message for message in session.new_messages() if isinstance(message, ModelResponse)]
         await session.send('What is the visitor called?')
         with anyio.fail_after(30):
@@ -539,7 +540,7 @@ async def test_tool_call_round(gemini_ws_cassette: tuple[Provider[Any], Realtime
     assert session.usage.total_tokens == final.usage.total_tokens
 
 
-@pytest.mark.parametrize('model_name', [_MODEL, 'gemini-3.8-live'])
+@pytest.mark.parametrize('model_name', [_MODEL, 'gemini-3.8-live', 'gemini-4-live'])
 async def test_tool_exception_still_answers_the_call(
     gemini_ws_cassette: tuple[Provider[Any], RealtimeCassette], model_name: str
 ) -> None:
@@ -592,7 +593,13 @@ async def test_tool_exception_still_answers_the_call(
 
 @pytest.mark.parametrize(
     ('model_name', 'async_tool_calls'),
-    [('gemini-3.1-flash-live-preview', False), ('gemini-3.8-live', False), ('gemini-3.8-live', True)],
+    [
+        ('gemini-3.1-flash-live-preview', False),
+        ('gemini-3.8-live', False),
+        ('gemini-3.8-live', True),
+        ('gemini-4-live', False),
+        ('gemini-4-live', True),
+    ],
 )
 async def test_tool_result_image(
     gemini_ws_cassette: tuple[Provider[Any], RealtimeCassette],
@@ -1049,15 +1056,18 @@ def test_profile_allow_seeding() -> None:
         supports_audio_output=True,
         supports_session_seeding=True,
         supports_system_messages=False,
+        supports_context_input=True,
         supports_webrtc=False,
         supports_seeding_images=True,
         supports_seeding_audio=False,
+        supports_appending_voice_instructions=False,
         supports_thinking=True,  # native-audio and 3.x Live models take a thinking config
         # The session's choice, via the `async_tool_calls` setting, which is off by default.
         async_tool_call_mode='optional',
         supports_async_tool_calls=True,  # deprecated, derived from `async_tool_call_mode`
         # Gemini Live renders an opted-in return schema natively (the declaration's `response`).
         supports_tool_return_schema=True,
+        supports_tool_updates=False,
         # Search grounding only: Live models reject or silently ignore code execution and URL context.
         supported_native_tools=frozenset({WebSearchTool}),
         # Gemini Live never reports user speech start/end; a UI must key off interruption events.

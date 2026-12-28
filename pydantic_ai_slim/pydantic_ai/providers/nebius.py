@@ -1,9 +1,11 @@
 from __future__ import annotations as _annotations
 
-import os
 from typing import overload
 
+from pydantic import SecretStr
+
 from pydantic_ai import ModelProfile
+from pydantic_ai._utils import secret_value
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.profiles import merge_profile
 from pydantic_ai.profiles._special_tokens import special_token_route_profile
@@ -34,13 +36,15 @@ else:
 class NebiusProvider(_OpenAISDKProvider):
     """Provider for Nebius AI Studio API."""
 
+    credential_env_vars = ('NEBIUS_API_KEY',)
+
     @property
     def name(self) -> str:
         return 'nebius'
 
     @property
     def base_url(self) -> str:
-        return 'https://api.studio.nebius.com/v1'
+        return self._base_url
 
     @property
     def client(self) -> AsyncOpenAI:
@@ -77,13 +81,15 @@ class NebiusProvider(_OpenAISDKProvider):
         )
 
     @overload
-    def __init__(self) -> None: ...
+    def __init__(self, *, base_url: str | None = None) -> None: ...
 
     @overload
-    def __init__(self, *, api_key: str) -> None: ...
+    def __init__(self, *, api_key: str | SecretStr, base_url: str | None = None) -> None: ...
 
     @overload
-    def __init__(self, *, api_key: str, http_client: _OpenAIHTTPClient) -> None: ...
+    def __init__(
+        self, *, api_key: str | SecretStr, base_url: str | None = None, http_client: _OpenAIHTTPClient
+    ) -> None: ...
 
     @overload
     def __init__(self, *, openai_client: AsyncOpenAI | None = None) -> None: ...
@@ -91,17 +97,21 @@ class NebiusProvider(_OpenAISDKProvider):
     def __init__(
         self,
         *,
-        api_key: str | None = None,
+        api_key: str | SecretStr | None = None,
+        base_url: str | None = None,
         openai_client: AsyncOpenAI | None = None,
         http_client: _OpenAIHTTPClient | None = None,
     ) -> None:
-        api_key = api_key or os.getenv('NEBIUS_API_KEY')
+        api_key = secret_value(api_key)
+        api_key = api_key or self.credential_from_env()
         if not api_key and openai_client is None:
             raise UserError(
                 'Set the `NEBIUS_API_KEY` environment variable or pass it via '
                 '`NebiusProvider(api_key=...)` to use the Nebius AI Studio provider.'
             )
 
+        assert openai_client is None or base_url is None, 'Cannot provide both `openai_client` and `base_url`'
+        self._base_url = base_url or 'https://api.studio.nebius.com/v1'
         if openai_client is not None:
             self._client = openai_client
         else:

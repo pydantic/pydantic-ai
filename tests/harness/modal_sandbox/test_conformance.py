@@ -1,12 +1,13 @@
 """Pydantic AI's workspace backend conformance suite, run against `ModalSandboxBackend`.
 
-`TestFakeModalSandboxBackend` runs everywhere, over the fake Modal SDK in host mode, where
+`TestFakeModalSandboxBackend` runs on POSIX hosts, over the fake Modal SDK in host mode, where
 commands and file operations act on a temporary host directory. `TestLiveModalSandboxBackend`
 runs the same rules against a real sandbox and is gated like `test_modal_live.py` (see `conftest.py`).
 """
 
 from __future__ import annotations
 
+import os
 from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
 
@@ -16,6 +17,7 @@ from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
 from pydantic_ai.workspaces.conformance import WorkspaceBackendSuite
 from pydantic_ai_harness.modal_sandbox import ModalSandboxBackend
 
+from .._startup_spans import StartupSpanCases
 from .conftest import LIVE_IDLE_TIMEOUT, LIVE_SANDBOX_TIMEOUT, skip_or_fail_live_tier
 from .fake_modal import FakeModal
 
@@ -30,7 +32,8 @@ async def _terminate(backend: WorkspaceBackend) -> None:
     await sandbox.terminate.aio()
 
 
-class TestFakeModalSandboxBackend(WorkspaceBackendSuite):
+@pytest.mark.skipif(os.name != 'posix', reason='needs a POSIX host')
+class TestFakeModalSandboxBackend(WorkspaceBackendSuite, StartupSpanCases):
     @pytest.fixture
     def backend(self, fake_modal: FakeModal, tmp_path: Path) -> ModalSandboxBackend:
         # Resolved so the working directory `pwd -P` reports matches it on hosts whose temp

@@ -4,29 +4,45 @@ import errno
 import hashlib
 import posixpath
 import shlex
-from collections.abc import Sequence
-from dataclasses import dataclass
+import sys
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import NoReturn
 
-from pydantic_ai.capabilities import AbstractCapability
+import anyio.to_thread
+
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    LocalWorkspace,
+    WindowsWorkspace,
+    WrapperCapability,
+)
 from pydantic_ai.exceptions import ToolFailed, UserError
-from pydantic_ai.messages import ModelMessage, ModelResponse
+from pydantic_ai.messages import Authority, ModelMessage, ModelResponse
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.workspaces import (
+    AuthorityWorkspace,
     FileEntry,
+    LocalWorkspaceBackend,
     SupportsCommands,
+    SupportsRealpath,
     UnavailableWorkspace,
     Workspace,
     WorkspaceBackend,
     WorkspaceError,
+    WorkspacePaths,
     WorkspaceReadOnlyError,
     WorkspaceRef,
     WorkspaceTimeoutError,
     WorkspaceUnavailableError,
     WrapperWorkspace,
 )
+from pydantic_ai.workspaces._authority_paths import authority_layer, is_within
 from pydantic_ai.workspaces.unavailable import NO_WORKSPACE
+from pydantic_ai.workspaces.workspace import workspace_layers
+from pydantic_ai_harness._private_dir import restrict_private_dir
+from pydantic_ai_harness.bubblewrap_sandbox._workspace import BubblewrapWorkspace
 
 READ_ONLY_FAILURE = 'The workspace is read-only; the change was refused.'
 """What the model sees when a tool's mutation reaches a read-only workspace."""
@@ -89,6 +105,15 @@ def innermost_backend(workspace: Workspace) -> WorkspaceBackend:
     return current
 
 
+def confines_commands(workspace: Workspace) -> bool:
+    """Whether a layer of `workspace` runs its commands in a sandbox on the backend's host, like `BubblewrapWorkspace`.
+
+    Such a workspace reports its backend's ref, `local` over this machine, but code the agent process imports
+    runs outside the sandbox.
+    """
+    return any(issubclass(layer, BubblewrapWorkspace) for layer in workspace_layers(workspace))
+
+
 def is_unattached(workspace: Workspace) -> bool:
     """Whether `workspace` is core's placeholder for a run with no workspace.
 
@@ -97,13 +122,22 @@ def is_unattached(workspace: Workspace) -> bool:
     return innermost_backend(workspace) is NO_WORKSPACE
 
 
+_LOCAL_CAPABILITIES = {'local': 'LocalWorkspace', 'windows': 'WindowsWorkspace'}
+"""The capability for a host workspace's ref provider, which takes the ref's directory."""
+
+HOST_PROVIDERS = frozenset(_LOCAL_CAPABILITIES)
+"""The workspace providers that name this machine: `LocalWorkspace`'s and `WindowsWorkspace`'s."""
+
 _PROVIDER_CAPABILITIES = {
+    'agent37': 'Agent37Sandbox()',
     'modal': 'ModalSandbox()',
     'e2b': 'E2BSandbox()',
     'render': 'RenderSandbox()',
     'sprites': 'SpritesSandbox()',
     'daytona': 'DaytonaSandbox()',
     'boxd': 'BoxdSandbox()',
+    'bedrock-agentcore': 'BedrockAgentCoreSandbox()',
+    'kubernetes': 'KubernetesSandbox(warm_pool=...)',
     'opensandbox': 'OpenSandbox()',
 }
 """The capability that provides each first-party provider's workspaces, to name in an error."""
@@ -127,8 +161,8 @@ def require_workspace(workspace: Workspace, owner: str, messages: Sequence[Model
     if isinstance(backend, UnavailableWorkspace) and not is_unattached(workspace):
         raise UserError(f'`{owner}` cannot use this workspace: {backend.reason}')
     if not workspace.attached and (ref := _history_ref(messages)) is not None:
-        if ref.provider == 'local':
-            example = f' (such as `LocalWorkspace({ref.id!r})`)'
+        if (local := _LOCAL_CAPABILITIES.get(ref.provider)) is not None:
+            example = f' (such as `{local}({ref.id!r})`)'
         elif (capability := _PROVIDER_CAPABILITIES.get(ref.provider)) is not None:
             example = f' (such as `{capability}`)'
         else:
@@ -139,10 +173,11 @@ def require_workspace(workspace: Workspace, owner: str, messages: Sequence[Model
             f'{example} to continue there, or pass `workspace=` to the run.'
         )
     if not workspace.attached:
+        local = 'WindowsWorkspace' if sys.platform == 'win32' else 'LocalWorkspace'
         raise UserError(
             f'`{owner}` needs a workspace, but none is attached to this run. '
-            "Add `LocalWorkspace('.')` (this machine; `from pydantic_ai.capabilities import LocalWorkspace`, "
-            'or `- LocalWorkspace: .` in an agent spec) or a sandbox capability such as `ModalSandbox()` '
+            f"Add `{local}('.')` (this machine; `from pydantic_ai.capabilities import {local}`, "
+            f'or `- {local}: .` in an agent spec) or a sandbox capability such as `ModalSandbox()` '
             "to the agent's capabilities, or pass `workspace=` to the run. "
             'See https://pydantic.dev/docs/ai/workspace/'
         )
@@ -157,10 +192,101 @@ class RequireWorkspace(AbstractCapability[AgentDepsT]):
     the harness the developer added.
     """
 
+    _telemetry_internal = True
+
     owner: str
 
     async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
         require_workspace(ctx.workspace, self.owner, ctx.messages)
+
+
+def _host_workspace(working_dir: str | Path) -> LocalWorkspace[AgentDepsT]:
+    """This machine's workspace capability at `working_dir`."""
+    if sys.platform == 'win32':
+        return WindowsWorkspace[AgentDepsT](working_dir, id=None)
+    return LocalWorkspace[AgentDepsT](working_dir, id=None)
+
+
+@dataclass
+class WorkingDirWorkspace(AbstractCapability[AgentDepsT]):
+    """This machine's workspace at the `working_dir` given to `owner`, which fails a run that has another workspace.
+
+    A delegated run may also use a directory inside `working_dir`, as `SubAgents`' `working_directory` selects.
+
+    Placed before `owner` in a combined capability, like `RequireWorkspace`. It has no `id`, so it neither replaces
+    nor is replaced by another workspace capability, and capabilities given the same directory share it.
+    """
+
+    owner: str
+    working_dir: str | Path
+    _workspace: LocalWorkspace[AgentDepsT] = field(init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        self._workspace = _host_workspace(self.working_dir)
+        self.working_dir = self._workspace.working_dir
+
+    def get_workspace(self, ctx: RunContext[AgentDepsT], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
+        return self._workspace.get_workspace(ctx, ref=ref)
+
+    async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
+        require_workspace(ctx.workspace, self.owner, ctx.messages)
+        if (other := self._other_workspace(ctx)) is not None:
+            raise UserError(
+                f'`{self.owner}(working_dir={str(self.working_dir)!r})` brings its own workspace, so the run '
+                f'cannot also use {other}. Pass the directory once: drop `working_dir`, or the other workspace.'
+            )
+
+    def _other_workspace(self, ctx: RunContext[AgentDepsT]) -> str | None:
+        """Name what else supplies the run a workspace, whichever of them was selected, or `None`."""
+        leaves: list[AbstractCapability[AgentDepsT]] = []
+        assert ctx.root_capability is not None, 'A run always has its root capability.'
+        ctx.root_capability.apply(leaves.append)
+        for leaf in leaves:
+            if isinstance(leaf, WrapperCapability) and (leaf := _single_wrapped(leaf)) is None:
+                continue
+            if isinstance(leaf, WorkingDirWorkspace):
+                if leaf.working_dir != self.working_dir:
+                    return f'`{leaf.owner}(working_dir={str(leaf.working_dir)!r})`'
+            elif leaf.get_workspace(ctx, ref=None) is not None:
+                return f'`{type(leaf).__name__}`'
+        own = self._workspace.get_workspace(ctx, ref=None)
+        assert own is not None  # a local workspace always has a backend
+        if not self._takes(ctx.workspace.ref, own.ref):
+            return f'the workspace passed with `workspace=` ({ctx.workspace.ref!r})'
+        return None
+
+    @staticmethod
+    def _takes(ref: WorkspaceRef | None, own: WorkspaceRef | None) -> bool:
+        """Whether a run may use `ref`: its own workspace or, delegated, a directory inside it (`working_directory`)."""
+        from pydantic_ai_harness.sub_agents._toolset import delegation_depth  # imports this module
+
+        return ref == own or (
+            delegation_depth() > 1
+            and ref is not None
+            and own is not None
+            and ref.provider == own.provider
+            and Path(ref.id).is_relative_to(own.id)
+        )
+
+
+def _single_wrapped(wrapper: WrapperCapability[AgentDepsT]) -> AbstractCapability[AgentDepsT] | None:
+    """The single capability `wrapper` wraps, which `apply` doesn't visit; `None` for a group, whose parts it visits."""
+    inner: AbstractCapability[AgentDepsT] = wrapper
+    while isinstance(inner, WrapperCapability):
+        inner = inner.wrapped
+    parts: list[AbstractCapability[AgentDepsT]] = []
+    inner.apply(parts.append)
+    return inner if len(parts) == 1 and parts[0] is inner else None
+
+
+def working_dir_workspace(
+    owner: str, working_dir: str | Path | None
+) -> tuple[WorkingDirWorkspace[AgentDepsT] | None, str | Path | None]:
+    """The `WorkingDirWorkspace` for `owner`'s `working_dir` (or `None`), and the directory it pins, for copies."""
+    if working_dir is None:
+        return None, None
+    workspace = WorkingDirWorkspace[AgentDepsT](owner, working_dir)
+    return workspace, workspace.working_dir
 
 
 def secondary_workspace(value: WorkspaceBackend | None, owner: str) -> Workspace | None:
@@ -188,6 +314,32 @@ def in_working_dir(path: str) -> bool:
     return not posixpath.isabs(normalized) and normalized.split('/', 1)[0] != '..'
 
 
+def is_inside_dir(paths: WorkspacePaths, path: str, directory: str) -> bool:
+    """Whether `path` is strictly inside `directory` under `paths` semantics."""
+    norm_path = paths.normcase(paths.normpath(path))
+    norm_dir = paths.normcase(paths.normpath(directory))
+    return norm_path != norm_dir and is_within(norm_path, norm_dir, sep=paths.sep)
+
+
+def resolves_symlinks(workspace: Workspace) -> bool:
+    """Whether `workspace.realpath` follows symlinks, rather than only normalizing the path as text."""
+    return isinstance(innermost_backend(workspace), (SupportsRealpath, SupportsCommands))
+
+
+async def resolve_contained(workspace: Workspace, directory: str, path: str) -> str | None:
+    """Where `path`, relative to `directory`, leads with every symlink followed, or `None` when that is outside it.
+
+    Only a check on a workspace that `resolves_symlinks`.
+    """
+    root = await workspace.realpath(directory)
+    # Joined, not normalized: `link/..` climbs from the link's target, as it would in a shell.
+    target = await workspace.realpath(workspace.paths.join(directory, path))
+    # A resolution that stopped at its symlink limit still holds a link, so resolving it again moves it.
+    if not is_inside_dir(workspace.paths, target, root) or await workspace.realpath(target) != target:
+        return None
+    return target
+
+
 METADATA_DIR = '.pydantic-ai-harness'
 """The directory, below a workspace's working directory, that holds files harness capabilities keep for themselves."""
 
@@ -201,32 +353,57 @@ async def metadata_dir(workspace: Workspace, name: str, *, temp_fallback: bool =
     argument's fault, so a retry cannot fix it. So does a symlink in place of either directory, or a
     dangling `.gitignore`: it could lead outside the working directory.
 
-    With `temp_fallback`, a working directory the workspace user cannot write to (a root-owned `/app`
-    in a container that runs as `nobody`, or a read-only mount) gets the directory from
+    With `temp_fallback`, a working directory the workspace user cannot write to on a POSIX workspace
+    (a root-owned `/app` in a container that runs as `nobody`, or a read-only mount) gets the directory from
     `_temp_metadata_dir` instead. That runs a command, so only callers that already need commands
     pass it; the directory is outside the working directory, so `FileSystem` tools cannot read it.
     """
+    join = workspace.paths.join
     working_dir = await workspace.working_dir()
-    root = posixpath.join(working_dir, METADATA_DIR)
-    directory = posixpath.join(root, name)
-    gitignore = posixpath.join(root, '.gitignore')
-    real_root = posixpath.join(await workspace.realpath(working_dir), METADATA_DIR)
-    if await workspace.realpath(directory) != posixpath.join(real_root, name):
+    root = join(working_dir, METADATA_DIR)
+    directory = join(root, name)
+    gitignore = join(root, '.gitignore')
+    real_root = join(await workspace.realpath(working_dir), METADATA_DIR)
+    if await workspace.realpath(directory) != join(real_root, name):
         raise WorkspaceError(f'`{METADATA_DIR}/{name}` in the workspace is a symlink, so it is not used.')
     try:
         await workspace.make_dir(directory)
         if not await workspace.exists(gitignore):
             # A dangling symlink reads as missing; writing it would create its target.
-            if await workspace.realpath(gitignore) != posixpath.join(real_root, '.gitignore'):
+            if await workspace.realpath(gitignore) != join(real_root, '.gitignore'):
                 raise WorkspaceError(f'`{METADATA_DIR}/.gitignore` in the workspace is a symlink, so it is not used.')
             await workspace.write_text(gitignore, '*\n')
     except WorkspaceError:
         raise
     except OSError as error:
-        if temp_fallback and (isinstance(error, PermissionError) or error.errno == errno.EROFS):
+        # The temp directory is found with a POSIX shell script.
+        posix = workspace.platform == 'posix'
+        if temp_fallback and posix and (isinstance(error, PermissionError) or error.errno == errno.EROFS):
             return await _temp_metadata_dir(workspace, real_root, name, error)
         raise WorkspaceError(f'Cannot create `{METADATA_DIR}/{name}` in the workspace: {error.strerror}') from error
     return directory
+
+
+async def restrict_metadata_dir(workspace: Workspace, file: Sequence[str] = ()) -> None:
+    """On a `LocalWorkspaceBackend`, make the `.pydantic-ai-harness` directory owner-only (`0700`).
+
+    With `file`, the parts of a path below it, also create that file `0600` when it does not exist, before its
+    bytes are written; no file's mode is changed afterwards. Refuses a directory that another user
+    owns, with `PermissionError`. Other backends are left alone. This is host I/O the workspace's filesystem
+    operations cannot express, so call it only from code a durable engine runs as a unit, such as a
+    `durable_operation`, never from workflow code. A wrapper such as a sandbox does not confine it, which is why
+    it follows no symlink and writes no data.
+    """
+    if not isinstance(workspace.backend, LocalWorkspaceBackend):
+        return
+    directory = Path(await workspace.working_dir()) / METADATA_DIR
+
+    def restrict() -> None:
+        # Deleted while a store still has it cached: create it again, owner-only from the start.
+        directory.mkdir(mode=0o700, exist_ok=True)
+        restrict_private_dir(directory, 'Harness metadata directory', 'use it', file)
+
+    await anyio.to_thread.run_sync(restrict)
 
 
 _TEMP_METADATA_DIR_SCRIPT = """umask 077
@@ -253,3 +430,13 @@ async def _temp_metadata_dir(workspace: Workspace, real_root: str, name: str, er
             'or a private directory for it in the temp directory.'
         ) from error
     return result.stdout
+
+
+def authority_workspace(
+    backend: WorkspaceBackend | None, authority: Authority | Mapping[str, Authority]
+) -> WorkspaceBackend | None:
+    """`backend` in an `AuthorityWorkspace` when a workspace capability's `authority` asks for one."""
+    if backend is None or authority_layer(authority) == ('operator', {}):
+        return backend
+    workspace = backend if isinstance(backend, Workspace) else Workspace(backend)
+    return AuthorityWorkspace(workspace, authority=authority)

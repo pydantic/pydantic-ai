@@ -520,6 +520,14 @@ def _scheduled_activity_count(history: WorkflowHistory) -> int:
     return len([e for e in history.events if e.HasField('activity_task_scheduled_event_attributes')])
 
 
+def scheduled_activity_types(history: WorkflowHistory) -> list[str]:
+    return [
+        event.activity_task_scheduled_event_attributes.activity_type.name
+        for event in history.events
+        if event.HasField('activity_task_scheduled_event_attributes')
+    ]
+
+
 @dataclass(kw_only=True)
 class DurableCheckpointEvent(CapabilityEvent, namespace='durability_test', name='checkpoint'):
     """A capability event for the durability tests.
@@ -534,6 +542,10 @@ class DurableCheckpointEvent(CapabilityEvent, namespace='durability_test', name=
 
 @dataclass(kw_only=True)
 class DurableUnserializableEvent(CapabilityEvent, namespace='durability_test', name='unserializable'):
-    """A capability event whose payload can't cross an activity boundary."""
+    """A capability event whose payload can't cross an activity boundary.
 
-    blob: Any
+    Its field is annotated with a builtin: a workflow sandbox that doesn't import this module can't resolve a name
+    such as `Any` from it, and every durable unit result decoded in that sandbox includes the registered events.
+    """
+
+    blob: object

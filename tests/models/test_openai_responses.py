@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import hashlib
 import hmac
 import json
@@ -12,6 +13,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Literal, cast
 
 import httpx2
@@ -67,12 +69,24 @@ from pydantic_ai import (
     capture_run_messages,
 )
 from pydantic_ai.agent import Agent
-from pydantic_ai.capabilities import AbstractCapability, NativeTool, ProcessHistory
-from pydantic_ai.direct import model_request as direct_model_request
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    CompactionModelRequest,
+    CompactionRequest,
+    CompactionResult,
+    NativeTool,
+    ProcessHistory,
+)
+from pydantic_ai.direct import (
+    model_request as direct_model_request,
+    model_request_stream as direct_model_request_stream,
+)
 from pydantic_ai.exceptions import (
     ContentFilterError,
+    IncompleteToolCall,
     ModelAPIError,
     ModelContextWindowExceededError,
+    ModelEmptyResponseError,
     ModelHTTPError,
     ModelRateLimitError,
     ModelRequestRejectedError,
@@ -93,11 +107,13 @@ from pydantic_ai.messages import (
 from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
 from pydantic_ai.models._continuation import merge_responses
 from pydantic_ai.models.fallback import FallbackModel
+from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.native_tools import CodeExecutionTool, FileSearchTool, ImageAspectRatio, MCPServerTool, WebSearchTool
 from pydantic_ai.native_tools._tool_search import ToolSearchTool
 from pydantic_ai.output import NativeOutput, PromptedOutput, TextOutput, ToolOutput
-from pydantic_ai.profiles import merge_profile
+from pydantic_ai.profiles import CompactionInstructionsMode, ModelProfile, merge_profile
 from pydantic_ai.profiles.openai import OpenAIModelProfile, openai_model_profile
 from pydantic_ai.settings import ThinkingLevel, ToolOrOutput
 from pydantic_ai.tools import ToolDefinition
@@ -160,18 +176,20 @@ with try_import() as imports_successful:
     from openai.types.responses.response_refusal_done_event import ResponseRefusalDoneEvent
     from openai.types.responses.response_status import ResponseStatus
     from openai.types.responses.response_usage import ResponseUsage
+    from openai.types.responses.tool_param import Mcp
 
     from pydantic_ai.models.anthropic import AnthropicModel, AnthropicModelSettings
     from pydantic_ai.models.openai import (
         OpenAIResponsesModel,
         OpenAIResponsesModelSettings,
-        _resolve_openai_image_generation_size,  # pyright: ignore[reportPrivateUsage]
-        _response_error_type,  # pyright: ignore[reportPrivateUsage]
     )
+    from pydantic_ai.models.openai._errors import response_error_type
+    from pydantic_ai.models.openai._native_tools import resolve_openai_image_generation_size
     from pydantic_ai.models.openai_codex import OpenAICodexModel
     from pydantic_ai.providers.anthropic import AnthropicProvider
     from pydantic_ai.providers.azure import AzureProvider
     from pydantic_ai.providers.openai import OpenAIProvider
+    from pydantic_ai.providers.openai_chatgpt import OpenAIChatGPTProvider
     from pydantic_ai.providers.openai_codex import OpenAICodexProvider
     from pydantic_ai.providers.openrouter import OpenRouterProvider
 
@@ -358,6 +376,36 @@ def test_openai_citations_kept_with_logprobs():
     assert part.provider_details.keys() == {'citations', 'logprobs'}
 
 
+@pytest.mark.parametrize('stream', [False, True], ids=['non-streaming', 'streaming'])
+async def test_openai_responses_unsupported_output_item_warns(
+    allow_model_requests: None, openai_api_key: str, stream: bool
+):
+    """An `mcp_approval_request` warns the same way with and without streaming, instead of being dropped silently."""
+    model = OpenAIResponsesModel('gpt-5.4', provider=OpenAIProvider(api_key=openai_api_key))
+    # The setting's type lists only some tools, but any Responses tool sent through it reaches the API.
+    settings = OpenAIResponsesModelSettings(
+        openai_native_tools=[
+            Mcp(  # pyright: ignore[reportArgumentType]
+                type='mcp',
+                server_label='deepwiki',
+                server_url='https://mcp.deepwiki.com/mcp',
+                require_approval='always',
+            )
+        ]
+    )
+    messages: list[ModelMessage] = [
+        ModelRequest.user_text_prompt('Use deepwiki to say what the pydantic/pydantic-ai repo is about.')
+    ]
+
+    with pytest.warns(UserWarning, match=r'Handling of this item type is not yet implemented.*mcp_approval_request'):
+        if stream:
+            async with direct_model_request_stream(model, messages, model_settings=settings) as streamed:
+                async for _ in streamed:
+                    pass
+        else:
+            await direct_model_request(model, messages, model_settings=settings)
+
+
 async def test_openai_response_with_null_text_and_citation(allow_model_requests: None):
     """Unit test: no recorded answer has citations on null text."""
     output_text = ResponseOutputText.model_construct(
@@ -432,6 +480,72 @@ async def test_openai_responses_model_simple_response(allow_model_requests: None
     agent = Agent(model=model)
     result = await agent.run('What is the capital of France?')
     assert result.output == snapshot('The capital of France is Paris.')
+
+
+@pytest.mark.parametrize('stream', [False, True])
+async def test_openai_responses_tool_output_cut_off_by_max_tokens(
+    allow_model_requests: None, openai_api_key: str, stream: bool
+):
+    """Output tool arguments the token limit cut off raise right away instead of re-prompting the model with the same limit."""
+    model = OpenAIResponsesModel('gpt-5.4-mini', provider=OpenAIProvider(api_key=openai_api_key))
+
+    class City(BaseModel):
+        name: str
+        country: str
+
+    class Cities(BaseModel):
+        cities: list[City]
+
+    agent = Agent(model, output_type=ToolOutput(Cities), model_settings=OpenAIResponsesModelSettings(max_tokens=40))
+    prompt = 'List the 20 largest cities in the world.'
+
+    with pytest.raises(
+        IncompleteToolCall,
+        match=r'Model token limit \(40\) exceeded while generating a tool call, resulting in incomplete arguments\.',
+    ):
+        if stream:
+            async with agent.run_stream(prompt) as result:
+                await result.get_output()
+        else:
+            await agent.run(prompt)
+
+
+@pytest.mark.parametrize('stream', [False, True])
+async def test_openai_responses_function_tool_call_cut_off_by_max_tokens(
+    allow_model_requests: None, openai_api_key: str, stream: bool
+):
+    """Function tool arguments the token limit cut off raise right away instead of re-prompting the model with the same limit."""
+    model = OpenAIResponsesModel('gpt-5.4-mini', provider=OpenAIProvider(api_key=openai_api_key))
+
+    class City(BaseModel):
+        name: str
+        country: str
+
+    agent = Agent(model, model_settings=OpenAIResponsesModelSettings(max_tokens=40), retries=3)
+
+    @agent.tool_plain
+    def save_cities(cities: list[City]) -> str:
+        """Save a list of cities."""
+        raise NotImplementedError
+
+    prompt = 'Save the 20 largest cities in the world with the `save_cities` tool.'
+
+    with (
+        capture_run_messages() as messages,
+        pytest.raises(
+            IncompleteToolCall,
+            match=r'Model token limit \(40\) exceeded while generating a tool call, resulting in incomplete arguments\.',
+        ),
+    ):
+        if stream:
+            # The cut-off call is the response's last part, so `run_stream()` raises as it's entered.
+            async with agent.run_stream(prompt):
+                pass
+        else:
+            await agent.run(prompt)
+
+    # The model was asked once: none of the three retries was spent re-prompting it.
+    assert len([message for message in messages if isinstance(message, ModelResponse)]) == 1
 
 
 async def test_tool_availability_delta_uses_additional_tools(allow_model_requests: None):
@@ -1075,6 +1189,41 @@ async def test_openai_responses_gpt_5_6_minimal_thinking_uses_low_effort(
 
 
 @pytest.mark.vcr(additional_matchers=['body'])
+async def test_openai_responses_gpt_5_4_minimal_thinking_uses_low_effort(
+    allow_model_requests: None, openai_api_key: str, vcr: Cassette
+):
+    """VCR test: unified minimal thinking falls back to `low` on GPT-5.4, which rejects `minimal`.
+
+    OpenAI's API answers `reasoning.effort='minimal'` on gpt-5.4 with a 400 listing `none`, `low`, `medium`,
+    `high` and `xhigh`. A successful request and the body assertion prove Pydantic AI sends `'low'` instead.
+    """
+    model = OpenAIResponsesModel('gpt-5.4', provider=OpenAIProvider(api_key=openai_api_key))
+    agent = Agent(model=model, model_settings=OpenAIResponsesModelSettings(thinking='minimal'))
+
+    result = await agent.run('What is the capital of France? Answer in one word.')
+
+    assert result.output == snapshot('Paris')
+    assert single_request_body(vcr)['reasoning'] == snapshot({'effort': 'low', 'context': 'all_turns'})
+
+
+@pytest.mark.vcr(additional_matchers=['body'])
+async def test_openai_responses_tool_name_outside_charset_hint(allow_model_requests: None, openai_api_key: str):
+    """The Responses API rejects a dotted tool name with a 400; the error hints at the tool and how to rename it."""
+    model = OpenAIResponsesModel('gpt-6.1-terra', provider=OpenAIProvider(api_key=openai_api_key))
+    agent = Agent(model, tools=[Tool(lambda: 'ok', name='admin.tools.list')])
+    with pytest.raises(ModelHTTPError) as exc_info:
+        await agent.run('Call the tool.')
+
+    assert isinstance(exc_info.value, ModelRequestRejectedError)
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.hint == (
+        'This API only accepts letters, digits, `_` and `-` in a tool name, which rules out '
+        "'admin.tools.list'. Rename a tool with `name=` where it is defined or with `.renamed()` on its toolset, "
+        'or change the prefix that adds the characters'
+    )
+
+
+@pytest.mark.vcr(additional_matchers=['body'])
 @pytest.mark.parametrize(
     'model_name,thinking,expected_effort',
     [
@@ -1195,7 +1344,7 @@ async def test_parallel_tool_calls_not_sent_without_tools(allow_model_requests: 
 
 
 async def test_openai_responses_tool_choice_list_unsupported_raises_error(allow_model_requests: None) -> None:
-    """Tuple-resolved forcing must consult `_support_tool_forcing` in the Responses tuple branch too.
+    """Tuple-resolved forcing must consult `support_openai_tool_forcing` in the Responses tuple branch too.
 
     Same regression as the Chat-side test — a list[str] `tool_choice` resolved to `('required', {names})`
     used to be sent without checking the model profile.
@@ -1275,27 +1424,27 @@ def test_openai_responses_image_generation_tool_aspect_ratio_mapping(
     expected_size: Literal['1024x1024', '1024x1536', '1536x1024'],
 ) -> None:
     tool = ImageGenerationTool(aspect_ratio=aspect_ratio, size=explicit_size)
-    assert _resolve_openai_image_generation_size(tool) == expected_size
+    assert resolve_openai_image_generation_size(tool) == expected_size
 
 
 def test_openai_responses_image_generation_tool_aspect_ratio_invalid() -> None:
     tool = ImageGenerationTool(aspect_ratio='16:9')
 
     with pytest.raises(UserError, match='OpenAI image generation only supports `aspect_ratio` values'):
-        _resolve_openai_image_generation_size(tool)
+        resolve_openai_image_generation_size(tool)
 
 
 def test_openai_responses_image_generation_tool_aspect_ratio_conflicts_with_size() -> None:
     tool = ImageGenerationTool(aspect_ratio='1:1', size='1536x1024')
 
     with pytest.raises(UserError, match='cannot combine `aspect_ratio` with a conflicting `size`'):
-        _resolve_openai_image_generation_size(tool)
+        resolve_openai_image_generation_size(tool)
 
 
 def test_openai_responses_image_generation_tool_unsupported_size_raises_error() -> None:
     tool = ImageGenerationTool(size='2K')
     with pytest.raises(UserError, match='OpenAI image generation only supports `size` values'):
-        _resolve_openai_image_generation_size(tool)
+        resolve_openai_image_generation_size(tool)
 
 
 async def test_openai_responses_image_generation_tool_options(allow_model_requests: None) -> None:
@@ -1648,7 +1797,7 @@ async def test_openai_responses_audio_as_binary_content_input(
     m = OpenAIResponsesModel('gpt-4o', provider=OpenAIProvider(api_key=openai_api_key))
     agent = Agent(m)
 
-    with pytest.raises(NotImplementedError):
+    with pytest.raises(UserError, match=r"OpenAI Responses model 'gpt-4o' cannot read audio files\."):
         await agent.run(['Whose name is mentioned in the audio?', audio_content])
 
 
@@ -1848,6 +1997,7 @@ async def test_openai_responses_stream_function_call_args_from_done_event(
                     id='fc_1',
                     provider_name='openai',
                 ),
+                canonical_system='openai',
             ),
             PartDeltaEvent(
                 index=0,
@@ -1862,6 +2012,7 @@ async def test_openai_responses_stream_function_call_args_from_done_event(
                     id='fc_1',
                     provider_name='openai',
                 ),
+                canonical_system='openai',
             ),
         ]
     )
@@ -1986,6 +2137,7 @@ async def test_openai_responses_stream_parallel_function_call_args(allow_model_r
                     id='fc_done',
                     provider_name='openai',
                 ),
+                canonical_system='openai',
             ),
             PartDeltaEvent(
                 index=0,
@@ -2001,6 +2153,7 @@ async def test_openai_responses_stream_parallel_function_call_args(allow_model_r
                     provider_name='openai',
                 ),
                 next_part_kind='tool-call',
+                canonical_system='openai',
             ),
             PartStartEvent(
                 index=1,
@@ -2008,6 +2161,7 @@ async def test_openai_responses_stream_parallel_function_call_args(allow_model_r
                     tool_name='lookup', args='', tool_call_id='call_fc_delta', id='fc_delta', provider_name='openai'
                 ),
                 previous_part_kind='tool-call',
+                canonical_system='openai',
             ),
             PartDeltaEvent(
                 index=1,
@@ -2026,6 +2180,7 @@ async def test_openai_responses_stream_parallel_function_call_args(allow_model_r
                     id='fc_delta',
                     provider_name='openai',
                 ),
+                canonical_system='openai',
             ),
         ]
     )
@@ -2133,6 +2288,7 @@ async def test_openai_responses_stream_function_call_done_keeps_disagreeing_stre
                     provider_name='openai',
                     provider_details={'namespace': 'weather'},
                 ),
+                canonical_system='openai',
             )
         ]
     )
@@ -2237,6 +2393,7 @@ async def test_openai_responses_stream_function_call_output_done_without_added(a
                     id='fc_1',
                     provider_name='openai',
                 ),
+                canonical_system='openai',
             ),
             PartEndEvent(
                 index=0,
@@ -2247,6 +2404,7 @@ async def test_openai_responses_stream_function_call_output_done_without_added(a
                     id='fc_1',
                     provider_name='openai',
                 ),
+                canonical_system='openai',
             ),
         ]
     )
@@ -3845,6 +4003,7 @@ async def test_openai_responses_model_web_search_tool_stream(allow_model_request
                     signature='gAAAAABoydMADQ6HaJB8mYQXlwd-4MrCfzmKqMHXUnSAXWV3huK1UrU1h3Do3pbK4bcD4BAvNiHTH-Pn27MGZDP_53IhKj_vB0egVf6Z_Y2uFPtzmyasYtTzrTkGSfAMR0xfI4wJk99aatk3UyLPNE7EO_vWYzN6CSX5ifJNNcmY3ArW1A7XnmsnMSBys05PsWqLMHZOUFuBvM2W37QUW6QOfBXZy0TamoO5UknNUfZb_TwvSnMEDpa-lXyDn4VuzfxreEGVHGdSyz5oLN0nBr3KwHIfxMRZIf9gi9-hKCnxX7i-ZktNIfTgd_WEmNKlaPO-qjKHPlO_XPKbEfpBdMv5b2P9BIC20ZG3m6qnEc4OqafWZa1iC2szi4eKOEa6neh2ltVLsLS3MlurF4sO-EHQT4O9t-zJ-738mZsOgjsI9rTrLm_aTAJrntSSWRLcP6PI6_ILHyeAl_aN4svtnwQJZhv4_Qf62q70SZQ5fSfqoqfO1YHLcXq6Op99iH3CfAhOjH-NcgThFLpT4-VLYABl8wiWBTsWzdndZoPmvMLEOaEGJOcM6_922FC0Q-fUio3psm_pLcElaG-XIkyn4oNuk6OJQonFE-Bm6WS_1I9sMF0ncSD4gH1Ey-5y2Ayxi3Kb3XWjFvs1RKW17KFXj8sthF3vY5WHUeRKA14WtN-cHsi4lXBFYJmn2FiD3CmV-_4ErzXH8sIMJrDDsqfCoiSbHwih25INTTIj7KAPL2QtIpU6A8zbzQIK-GOKqb0n4wGeOIyf7J4C2-5jhmlF2a6HUApFXZsRcD8e3X1WqSjdTdnRu_0GzDuHhPghRQJ3DHfGwDvoZy6UK55zb2MaxpNyMHT149sMwUWkCVg0BruxnOUfziuURWhT-VJWzv5mr3Z765TFB1PfHJhznKPFiZN0MTStVtqKQlOe8nkwLevCgZY4oT1Mysg7YJhcWtkquKILXe-y6luJBHzUy_aFAgFliUbcrOhkoBk5olAbSz8Y4sSz5vWugYA1kwlIofnRm4sPcvoIXgUD_SGGI3QNsQyRWQEhf7G5mNRrxmLhZZLXAcBAzkw10nEjRfew2Fri7bdvyzJ1OS_af9fHmeqCZG5ievKIX6keUkIYQo_qm4FQFkXZSl9lMHsUSF-di4F6ws31vM0zVLMmH52u12Z3SZhvAFzIV5Vtyt_IfrMV3ANMqVF4SmS4k2qUlv1KuPQVgqGCVHvfeE1oSyYgYF6oFX8ThXNB79wxvi4Oo8fWEZLzZMFH9QEr2c7sOWHYWk-wUMP1auXTQNExEVz22pBxueZGZhRyLdpcA12v8o6vJkVuBj-2eR8GRI7P6InJdQAO9TIBhM7NtJU2NUpeP_84js3RTBVktqBT74nWPaHIddGMSfW2aGmFJovvshhxGMLtN_6XMh4wRKW0IE_-Rfbhk8_-xHKI5McYI048N_TMYOS8KqPPAmGVklRGqPZ5xXMNvQEVweThDTYTo3NoAsS0fN2yMmSwrjRYBHsgYMtil4pd6ddp8dvF_XSJUkW0nF8t6ciI_k47sug3gyw4usqspWxY9Hwbzb4OFzzrgtO_7Ll6lFFFUx2oHy8AO9sJ97Y3Fg6luuew7ZRDzA_4XMrT7mNW6YuT-o2DunaZw-jvQezNHjPN2WhaTS7fkisyhFSFTMBYE-H4psfj_sizutv-LjwbumTcX2mnYE9SZhVr8dL0c7sgwHP1831RxTSSl3ql_obE3ICDooyuM8PYE56Jx0HOOGbEeJd3w91SzNHPG_3SQfXszrZlw4BGWrEUHBbtVY2ZEnsyGNAx6vKO8lz9D-6yZ618foDJSH-Ilk56a5rhr0beWjSd9mYMsr3zpVz6HcpTLYGEgHfPxpT2eaYaC1H_znw7y1eMKamwudYmtz_azX5LrOtwc0p-pXH-kdoNe248pSz9qsmHcXA41fuj2weKQNrmBcghwtfM95B060tnmebJ_B_KkLXL4cNF-hZqi0wAHrHYrZ_WM0Dy90AFH-b7iiWuWz5M1EhZXo179iEdybM-1PgccFJ0zvOqODl7FNxSgWVyNS1k9R42aZx2PzFAfAbBtJ-KVMhUayAvGLNmi35EAT0G6FK65VBEe7A6zPFqzrrAiG8dy3Z0I0253WzIblHPNMpmxI_ca5tIx3u8Za6Nu9rx8mi0CY2jsRSKnqb7RZvLuB78Uj32lb_9jbq5_gL9_y7Bt7U7i7FospyqMFzEYQLvdyrtfNrfY0rB4zr4Mo0tDn_4YOD_d_nP5axUh9_ruqXZ_d3eVdNmlITjQZj8ALe1EfidP8a-Dl62t6STVv8d2y8v9-jy3J7wReLJbJ6gDDnygJllY7NrIVXSjR45FXiCDnpaRonu--I_0b_LRJFOoJUJX0S9YMaXAkKyHSEj-UWjiuk8cIBNcXxwlxnqqNMezvvV113MAOEbfHygDnphzjzZQxteAVbSy0ucGDR2FPi30d6z51NxGnXNS_sM7wnjBMNp4Li0hhttOp6PgvDKPSMAcgUtKLFKE8iWQAvERoUVxw5Et20hNTNXf_0sXOyh0bF0URPGDxSYz9uZI6-nlwVlo1aobdEnn7STSq2_tuTDIrQyfBGZzhv8OB0H3cj9mBs=',
                     provider_name='openai',
                 ),
+                canonical_system='openai',
             ),
             PartEndEvent(
                 index=0,
@@ -3855,6 +4014,7 @@ async def test_openai_responses_model_web_search_tool_stream(allow_model_request
                     provider_name='openai',
                 ),
                 next_part_kind='builtin-tool-call',
+                canonical_system='openai',
             ),
             PartStartEvent(
                 index=1,
@@ -3865,6 +4025,7 @@ async def test_openai_responses_model_web_search_tool_stream(allow_model_request
                     provider_name='openai',
                 ),
                 previous_part_kind='thinking',
+                canonical_system='openai',
             ),
             PartDeltaEvent(
                 index=1,
@@ -3883,6 +4044,7 @@ async def test_openai_responses_model_web_search_tool_stream(allow_model_request
                     provider_name='openai',
                 ),
                 next_part_kind='builtin-tool-return',
+                canonical_system='openai',
             ),
             PartStartEvent(
                 index=2,
@@ -3894,6 +4056,7 @@ async def test_openai_responses_model_web_search_tool_stream(allow_model_request
                     provider_name='openai',
                 ),
                 previous_part_kind='builtin-tool-call',
+                canonical_system='openai',
             ),
             PartStartEvent(
                 index=3,
@@ -3904,6 +4067,7 @@ async def test_openai_responses_model_web_search_tool_stream(allow_model_request
                     provider_name='openai',
                 ),
                 previous_part_kind='builtin-tool-return',
+                canonical_system='openai',
             ),
             PartEndEvent(
                 index=3,
@@ -3914,6 +4078,7 @@ async def test_openai_responses_model_web_search_tool_stream(allow_model_request
                     provider_name='openai',
                 ),
                 next_part_kind='text',
+                canonical_system='openai',
             ),
             PartStartEvent(
                 index=4,
@@ -3923,6 +4088,7 @@ async def test_openai_responses_model_web_search_tool_stream(allow_model_request
                     provider_name='openai',
                 ),
                 previous_part_kind='thinking',
+                canonical_system='openai',
             ),
             FinalResultEvent(tool_name=None, tool_call_id=None),
             PartDeltaEvent(
@@ -4104,6 +4270,7 @@ async def test_openai_responses_model_web_search_tool_stream(allow_model_request
                     id='msg_00a60507bf41223d0068c9d30b055481a0b0ee28a021919c94',
                     provider_name='openai',
                 ),
+                canonical_system='openai',
             ),
         ]
     )
@@ -4351,6 +4518,7 @@ async def test_tool_output(allow_model_requests: None, openai_api_key: str):
                         tool_name='final_result',
                         args='{"city":"Mexico City","country":"Mexico"}',
                         tool_call_id='call_iFBd0zULhSZRR908DfH73VwN',
+                        tool_kind='output',
                         id='fc_68477f0c91cc819e8024e7e633f0f09401dc81d4bc91f560',
                         provider_name='openai',
                     )
@@ -4384,6 +4552,7 @@ async def test_tool_output(allow_model_requests: None, openai_api_key: str):
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id='call_iFBd0zULhSZRR908DfH73VwN',
+                        tool_kind='output',
                         timestamp=IsDatetime(),
                     )
                 ],
@@ -5248,7 +5417,7 @@ async def test_response_scoped_tool_call_id_from_other_endpoint(allow_model_requ
     model = OpenAIResponsesModel(
         'gpt-5.6-sol',
         provider=OpenAIProvider(openai_client=mock_client),
-        profile=OpenAIModelProfile(openai_responses_tool_call_ids_are_response_scoped=True),
+        profile=OpenAIModelProfile(tool_call_ids_are_response_scoped=True),
     )
 
     await model.request(history, None, ModelRequestParameters())
@@ -5335,7 +5504,7 @@ async def test_response_scoped_tool_call_id_with_previous_response(allow_model_r
     model = OpenAIResponsesModel(
         'gpt-5.6-sol',
         provider=OpenAIProvider(openai_client=mock_client),
-        profile=OpenAIModelProfile(openai_responses_tool_call_ids_are_response_scoped=True),
+        profile=OpenAIModelProfile(tool_call_ids_are_response_scoped=True),
     )
 
     await model.request(
@@ -5519,18 +5688,6 @@ async def test_openai_previous_response_id_auto_broken_by_compaction(openai_api_
         pytest.param(
             'openai-codex',
             None,
-            'summary',
-            True,
-            {
-                'previous_response_id': 'resp_old',
-                'input': [{'role': 'user', 'content': 'after compaction'}],
-                'prompt_cache_options': {'comparison_response_id': 'resp_old'},
-            },
-            id='foreign-summary-unrenderable',
-        ),
-        pytest.param(
-            'openai-codex',
-            None,
             'empty',
             True,
             {
@@ -5597,7 +5754,7 @@ async def test_compatible_compaction_stops_previous_response_chaining(
     previous_id: Literal['auto', 'resp_seed'],
     compaction_provider: Literal['openai', 'openai-codex', 'azure'],
     compaction_provider_url: str | None,
-    payload: Literal['encrypted', 'summary', 'empty'],
+    payload: Literal['encrypted', 'empty'],
     marked: bool,
     expected: dict[str, object],
 ):
@@ -5617,9 +5774,8 @@ async def test_compatible_compaction_stops_previous_response_chaining(
             parts=[
                 CompactionPart(
                     id='cmp_1',
-                    content='summary' if payload == 'summary' else None,
+                    encrypted_content='encrypted' if payload == 'encrypted' else None,
                     provider_name=compaction_provider,
-                    provider_details={'encrypted_content': 'encrypted'} if payload == 'encrypted' else None,
                 )
             ],
             provider_name=compaction_provider,
@@ -6870,6 +7026,128 @@ async def test_openai_responses_web_search_usage_reported_count(
     assert result.usage.details['web_search_requests'] == reported == actions['search']
 
 
+async def test_openai_responses_web_search_usage_prefers_reported_count(allow_model_requests: None):
+    """OpenAI's reported `tool_usage.web_search.num_requests` wins over counting `search` actions.
+
+    The recording in `test_openai_responses_web_search_usage_reported_count` can't tell the two apart, as it reports as
+    many searches as it has `search` actions, so this mocked response makes them differ. It's built the way the SDK
+    builds a response, since `tool_usage` is an extra field on older SDKs and a typed one on newer SDKs.
+    """
+    raw_response: dict[str, object] = {
+        'id': 'resp_001',
+        'object': 'response',
+        'created_at': 1704067200,
+        'model': 'gpt-4o',
+        'status': 'completed',
+        'parallel_tool_calls': True,
+        'tool_choice': 'auto',
+        'tools': [],
+        'output': [
+            {
+                'id': 'web-search-1',
+                'type': 'web_search_call',
+                'status': 'completed',
+                'action': {'type': 'search', 'query': 'pydantic'},
+            },
+            {
+                'id': 'msg_001',
+                'type': 'message',
+                'role': 'assistant',
+                'status': 'completed',
+                'content': [{'type': 'output_text', 'text': 'done', 'annotations': []}],
+            },
+        ],
+        'tool_usage': {'web_search': {'num_requests': 7}},
+    }
+    response = construct_type(type_=resp.Response, value=raw_response)
+    assert isinstance(response, resp.Response)
+    model = OpenAIResponsesModel(
+        'gpt-4o', provider=OpenAIProvider(openai_client=MockOpenAIResponses.create_mock(response))
+    )
+
+    result = await Agent(model).run('What is pydantic?')
+
+    assert result.usage == snapshot(
+        RunUsage(
+            details={'web_search_requests': 7}, web_searches=7, unmeasured_requests=1, cost=Decimal('0.07'), requests=1
+        )
+    )
+
+
+@pytest.mark.parametrize('stream', [False, True])
+async def test_openai_responses_web_search_call_without_action(allow_model_requests: None, stream: bool):
+    """A `web_search_call` item without `action` isn't counted as a billed search, and doesn't fail the run.
+
+    OpenAI can return completed `web_search_call` items without `action`
+    (https://github.com/openai/openai-openapi/issues/572), which the SDK builds with `action=None`.
+    Mocked because no recording has such an item.
+
+    Test for https://github.com/pydantic/pydantic-ai/issues/13259
+    """
+    search = ResponseFunctionWebSearch.model_construct(id='web-search-1', status='completed', type='web_search_call')
+    message = ResponseOutputMessage(
+        id='msg_001',
+        content=[ResponseOutputText(text='done', type='output_text', annotations=[])],
+        role='assistant',
+        status='completed',
+        type='message',
+    )
+    response = resp.Response(
+        id='resp_001',
+        model='gpt-4o',
+        object='response',
+        created_at=1704067200,
+        output=[search, message],
+        parallel_tool_calls=True,
+        tool_choice='auto',
+        tools=[],
+        usage=ResponseUsage.model_construct(input_tokens=100, output_tokens=10, total_tokens=110),
+    )
+
+    if stream:
+        mock_client = MockOpenAIResponses.create_mock_stream(
+            [
+                resp.ResponseCreatedEvent(
+                    response=response.model_copy(update={'status': 'in_progress', 'output': [], 'usage': None}),
+                    type='response.created',
+                    sequence_number=0,
+                ),
+                resp.ResponseOutputItemAddedEvent(
+                    item=message.model_copy(update={'content': [], 'status': 'in_progress'}),
+                    output_index=1,
+                    type='response.output_item.added',
+                    sequence_number=1,
+                ),
+                resp.ResponseTextDeltaEvent(
+                    content_index=0,
+                    delta='done',
+                    item_id='msg_001',
+                    output_index=1,
+                    type='response.output_text.delta',
+                    sequence_number=2,
+                    logprobs=[],
+                ),
+                resp.ResponseCompletedEvent(response=response, type='response.completed', sequence_number=3),
+            ]
+        )
+        agent = Agent(OpenAIResponsesModel('gpt-4o', provider=OpenAIProvider(openai_client=mock_client)))
+        async with agent.run_stream('What is pydantic?') as result:
+            assert await result.get_output() == 'done'
+        usage = result.usage
+    else:
+        mock_client = MockOpenAIResponses.create_mock(response)
+        agent = Agent(OpenAIResponsesModel('gpt-4o', provider=OpenAIProvider(openai_client=mock_client)))
+        run_result = await agent.run('What is pydantic?')
+        assert run_result.output == 'done'
+        usage = run_result.usage
+
+    assert usage == snapshot(
+        RunUsage(
+            details={'reasoning_tokens': 0}, output_tokens=10, input_tokens=100, cost=Decimal('0.00035'), requests=1
+        )
+    )
+
+
 async def test_openai_responses_model_thinking_part(allow_model_requests: None, openai_api_key: str):
     m = OpenAIResponsesModel('gpt-5', provider=OpenAIProvider(api_key=openai_api_key))
     settings = OpenAIResponsesModelSettings(openai_reasoning_effort='high', openai_reasoning_summary='detailed')
@@ -7488,6 +7766,83 @@ async def test_openai_responses_thinking_without_summary(allow_model_requests: N
 
 
 @pytest.mark.parametrize(
+    ('response_provider', 'provider_url', 'part_provider', 'signature', 'expected'),
+    [
+        pytest.param(
+            'openai-codex',
+            'https://chatgpt.com/backend-api/codex',
+            'openai-codex',
+            'enc',
+            {'summary': [], 'encrypted_content': 'enc', 'type': 'reasoning'},
+            id='other-endpoint',
+        ),
+        pytest.param(
+            'openai',
+            'https://example-gateway.test/v1',
+            'openai',
+            'enc',
+            {'summary': [], 'encrypted_content': 'enc', 'type': 'reasoning'},
+            id='other-endpoint-same-provider',
+        ),
+        pytest.param(
+            'openai',
+            'https://api.openai.com/v1',
+            'openai',
+            'enc',
+            {'id': 'rs_x', 'summary': [], 'encrypted_content': 'enc', 'type': 'reasoning'},
+            id='same-endpoint',
+        ),
+        pytest.param(
+            None,
+            None,
+            'openai',
+            None,
+            {
+                'id': 'rs_x',
+                'summary': [{'text': 'thought', 'type': 'summary_text'}],
+                'encrypted_content': None,
+                'type': 'reasoning',
+            },
+            id='response-without-provider',
+        ),
+    ],
+)
+async def test_openai_responses_encrypted_reasoning_id_only_to_same_endpoint(
+    allow_model_requests: None,
+    response_provider: str | None,
+    provider_url: str | None,
+    part_provider: str,
+    signature: str | None,
+    expected: dict[str, object],
+):
+    """Reasoning is sent back with the ID it was recorded under only when it's from this provider and endpoint.
+
+    Not a VCR test: the history has to come from another endpoint (or from none), which one recording can't produce,
+    and the cassette matcher ignores the request body, so the reasoning item's `id` is pinned directly.
+    """
+    model = OpenAIResponsesModel('gpt-5', provider=OpenAIProvider(openai_client=MockOpenAIResponses.create_mock([])))
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart(content='What is 2+2?')]),
+        ModelResponse(
+            parts=[
+                ThinkingPart(
+                    content='' if signature else 'thought', id='rs_x', signature=signature, provider_name=part_provider
+                ),
+                TextPart(content='4', id='msg_x', provider_name=part_provider),
+            ],
+            provider_name=response_provider,
+            provider_url=provider_url,
+        ),
+    ]
+    _, openai_messages = await model._map_messages(  # type: ignore[reportPrivateUsage]
+        messages,
+        model_settings=cast(OpenAIResponsesModelSettings, model.settings or {}),
+        model_request_parameters=ModelRequestParameters(),
+    )
+    assert [m for m in openai_messages if m.get('type') == 'reasoning'] == [expected]
+
+
+@pytest.mark.parametrize(
     ('thinking_part', 'expected_input'),
     [
         pytest.param(
@@ -8067,6 +8422,7 @@ async def test_openai_responses_thinking_with_code_execution_tool_stream(
                 part=ThinkingPart(
                     content='', id='rs_68c3509b2ee0819eba32735182d275ad0f2d670b80edc507', provider_name='openai'
                 ),
+                canonical_system='openai',
             ),
             PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta='**Calcul')),
             PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta='ating')),
@@ -8182,6 +8538,7 @@ I\
                     provider_name='openai',
                 ),
                 next_part_kind='builtin-tool-call',
+                canonical_system='openai',
             ),
             PartStartEvent(
                 index=1,
@@ -8191,6 +8548,7 @@ I\
                     provider_name='openai',
                 ),
                 previous_part_kind='thinking',
+                canonical_system='openai',
             ),
             PartDeltaEvent(
                 index=1,
@@ -8298,6 +8656,7 @@ I\
                     provider_name='openai',
                 ),
                 next_part_kind='builtin-tool-return',
+                canonical_system='openai',
             ),
             PartStartEvent(
                 index=2,
@@ -8309,6 +8668,7 @@ I\
                     provider_name='openai',
                 ),
                 previous_part_kind='builtin-tool-call',
+                canonical_system='openai',
             ),
             PartStartEvent(
                 index=3,
@@ -8318,6 +8678,7 @@ I\
                     provider_name='openai',
                 ),
                 previous_part_kind='builtin-tool-return',
+                canonical_system='openai',
             ),
             PartDeltaEvent(
                 index=3,
@@ -8413,6 +8774,7 @@ I\
                     provider_name='openai',
                 ),
                 next_part_kind='builtin-tool-return',
+                canonical_system='openai',
             ),
             PartStartEvent(
                 index=4,
@@ -8424,6 +8786,7 @@ I\
                     provider_name='openai',
                 ),
                 previous_part_kind='builtin-tool-call',
+                canonical_system='openai',
             ),
             PartStartEvent(
                 index=5,
@@ -8433,6 +8796,7 @@ I\
                     provider_name='openai',
                 ),
                 previous_part_kind='builtin-tool-return',
+                canonical_system='openai',
             ),
             PartDeltaEvent(
                 index=5,
@@ -8462,6 +8826,7 @@ I\
                     provider_name='openai',
                 ),
                 next_part_kind='builtin-tool-return',
+                canonical_system='openai',
             ),
             PartStartEvent(
                 index=6,
@@ -8473,6 +8838,7 @@ I\
                     provider_name='openai',
                 ),
                 previous_part_kind='builtin-tool-call',
+                canonical_system='openai',
             ),
             PartStartEvent(
                 index=7,
@@ -8480,6 +8846,7 @@ I\
                     content='123', id='msg_68c350a75ddc819ea5406470460be7850f2d670b80edc507', provider_name='openai'
                 ),
                 previous_part_kind='builtin-tool-return',
+                canonical_system='openai',
             ),
             FinalResultEvent(tool_name=None, tool_call_id=None),
             PartDeltaEvent(
@@ -9348,6 +9715,7 @@ I\
                     id='msg_68c350a75ddc819ea5406470460be7850f2d670b80edc507',
                     provider_name='openai',
                 ),
+                canonical_system='openai',
             ),
         ]
     )
@@ -9919,6 +10287,7 @@ async def test_openai_responses_code_execution_return_image_stream(allow_model_r
                     signature=IsStr(),
                     provider_name='openai',
                 ),
+                canonical_system='openai',
             ),
             PartEndEvent(
                 index=0,
@@ -9929,6 +10298,7 @@ async def test_openai_responses_code_execution_return_image_stream(allow_model_r
                     provider_name='openai',
                 ),
                 next_part_kind='builtin-tool-call',
+                canonical_system='openai',
             ),
             PartStartEvent(
                 index=1,
@@ -9938,6 +10308,7 @@ async def test_openai_responses_code_execution_return_image_stream(allow_model_r
                     provider_name='openai',
                 ),
                 previous_part_kind='thinking',
+                canonical_system='openai',
             ),
             PartDeltaEvent(
                 index=1,
@@ -11233,6 +11604,7 @@ async def test_openai_responses_code_execution_return_image_stream(allow_model_r
                     provider_name='openai',
                 ),
                 next_part_kind='file',
+                canonical_system='openai',
             ),
             PartStartEvent(
                 index=2,
@@ -11253,6 +11625,7 @@ async def test_openai_responses_code_execution_return_image_stream(allow_model_r
                     provider_name='openai',
                 ),
                 previous_part_kind='file',
+                canonical_system='openai',
             ),
             PartStartEvent(
                 index=4,
@@ -11260,6 +11633,7 @@ async def test_openai_responses_code_execution_return_image_stream(allow_model_r
                     content='Here', id='msg_06c1a26fd89d07f20068dd937ecbd48197bd91dc501bd4a4d4', provider_name='openai'
                 ),
                 previous_part_kind='builtin-tool-return',
+                canonical_system='openai',
             ),
             PartDeltaEvent(index=4, delta=TextPartDelta(content_delta=IsStr())),
             PartDeltaEvent(index=4, delta=TextPartDelta(content_delta=' the')),
@@ -11305,6 +11679,7 @@ async def test_openai_responses_code_execution_return_image_stream(allow_model_r
                 part=TextPart(
                     content=IsStr(), id='msg_06c1a26fd89d07f20068dd937ecbd48197bd91dc501bd4a4d4', provider_name='openai'
                 ),
+                canonical_system='openai',
             ),
         ]
     )
@@ -11559,6 +11934,7 @@ async def test_openai_responses_image_generation_stream(allow_model_requests: No
                     signature=IsStr(),
                     provider_name='openai',
                 ),
+                canonical_system='openai',
             ),
             PartEndEvent(
                 index=0,
@@ -11569,6 +11945,7 @@ async def test_openai_responses_image_generation_stream(allow_model_requests: No
                     provider_name='openai',
                 ),
                 next_part_kind='builtin-tool-call',
+                canonical_system='openai',
             ),
             PartStartEvent(
                 index=1,
@@ -11578,6 +11955,7 @@ async def test_openai_responses_image_generation_stream(allow_model_requests: No
                     provider_name='openai',
                 ),
                 previous_part_kind='thinking',
+                canonical_system='openai',
             ),
             PartEndEvent(
                 index=1,
@@ -11587,6 +11965,7 @@ async def test_openai_responses_image_generation_stream(allow_model_requests: No
                     provider_name='openai',
                 ),
                 next_part_kind='file',
+                canonical_system='openai',
             ),
             PartStartEvent(
                 index=2,
@@ -11621,6 +12000,7 @@ async def test_openai_responses_image_generation_stream(allow_model_requests: No
                     provider_name='openai',
                 ),
                 previous_part_kind='file',
+                canonical_system='openai',
             ),
         ]
     )
@@ -11973,6 +12353,7 @@ async def test_openai_responses_image_generation_with_tool_output(allow_model_re
                         tool_name='final_result',
                         args='{"species":"Axolotl","name":"Axie"}',
                         tool_call_id='call_eE7MHM5WMJnMt5srV69NmBJk',
+                        tool_kind='output',
                         id='fc_0360827931d9421b0068dd83918a8c81a08a765e558fd5e071',
                         provider_name='openai',
                     ),
@@ -12006,6 +12387,7 @@ async def test_openai_responses_image_generation_with_tool_output(allow_model_re
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id='call_eE7MHM5WMJnMt5srV69NmBJk',
+                        tool_kind='output',
                         timestamp=IsDatetime(),
                     )
                 ],
@@ -12608,6 +12990,11 @@ async def test_openai_responses_history_with_combined_tool_call_id(allow_model_r
 
     agent = Agent(m, output_type=ToolOutput(CityLocation))
 
+    # The agent has the tool the history calls, so no removal is recorded.
+    @agent.tool_plain
+    def get_user_country() -> str:
+        return 'Mexico'  # pragma: no cover
+
     messages = [
         ModelRequest(
             parts=[
@@ -12667,6 +13054,7 @@ async def test_openai_responses_history_with_combined_tool_call_id(allow_model_r
                         tool_name='final_result',
                         args='{"city":"Mexico City","country":"Mexico"}',
                         tool_call_id='call_LIXPi261Xx3dGYzlDsOoyHGk',
+                        tool_kind='output',
                         id='fc_001fd29e2d5573f70068ece2ecc140819c97ca83bd4647a717',
                         provider_name='openai',
                     ),
@@ -12700,6 +13088,7 @@ async def test_openai_responses_history_with_combined_tool_call_id(allow_model_r
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id='call_LIXPi261Xx3dGYzlDsOoyHGk',
+                        tool_kind='output',
                         timestamp=IsDatetime(),
                     )
                 ],
@@ -13337,6 +13726,7 @@ View this search on DeepWiki: https://deepwiki.com/search/what-is-the-pydanticpy
                     tool_call_id='mcpl_00b9cc7a23d047270068faa0e29804819fb060cec0408ffbcd',
                     provider_name='openai',
                 ),
+                canonical_system='openai',
             ),
             PartStartEvent(
                 index=1,
@@ -13390,6 +13780,7 @@ View this search on DeepWiki: https://deepwiki.com/search/what-is-the-pydanticpy
                     provider_name='openai',
                 ),
                 previous_part_kind='builtin-tool-call',
+                canonical_system='openai',
             ),
             PartStartEvent(
                 index=3,
@@ -13399,6 +13790,7 @@ View this search on DeepWiki: https://deepwiki.com/search/what-is-the-pydanticpy
                     provider_name='openai',
                 ),
                 previous_part_kind='thinking',
+                canonical_system='openai',
             ),
             PartDeltaEvent(
                 index=3,
@@ -13507,6 +13899,7 @@ View this search on DeepWiki: https://deepwiki.com/search/what-is-the-pydanticpy
                     provider_name='openai',
                 ),
                 previous_part_kind='builtin-tool-call',
+                canonical_system='openai',
             ),
         ]
     )
@@ -14401,7 +14794,7 @@ async def test_openai_responses_raw_cot_stream_openrouter(allow_model_requests: 
                     input_tokens=78,
                     output_tokens=37,
                     output_reasoning_tokens=22,
-                    details={'is_byok': 0, 'reasoning_tokens': 22},
+                    details={'reasoning_tokens': 22},
                     cost=IsDecimal(gt=0),
                 ),
                 model_name='openai/gpt-oss-20b',
@@ -15010,7 +15403,7 @@ async def test_openai_responses_model_file_search_tool(tmp_path: Path, allow_mod
 def test_map_file_search_tool_call():
     from openai.types.responses.response_file_search_tool_call import ResponseFileSearchToolCall
 
-    from pydantic_ai.models.openai import _map_file_search_tool_call  # pyright: ignore[reportPrivateUsage]
+    from pydantic_ai.models.openai._native_tools import map_file_search_tool_call
 
     item = ResponseFileSearchToolCall.model_validate(
         {
@@ -15029,7 +15422,7 @@ def test_map_file_search_tool_call():
         }
     )
 
-    call_part, return_part = _map_file_search_tool_call(item, 'openai')
+    call_part, return_part = map_file_search_tool_call(item, 'openai')
     assert (call_part, return_part) == snapshot(
         (
             NativeToolCallPart(
@@ -15182,6 +15575,7 @@ async def test_openai_responses_model_file_search_tool_stream(
                         id='fs_006dcb10dc68b990006931d758d64c819b8936fb07f31c09d4',
                         provider_name='openai',
                     ),
+                    canonical_system='openai',
                 ),
                 PartDeltaEvent(
                     index=0,
@@ -15200,6 +15594,7 @@ async def test_openai_responses_model_file_search_tool_stream(
                         provider_name='openai',
                     ),
                     next_part_kind='builtin-tool-return',
+                    canonical_system='openai',
                 ),
                 PartStartEvent(
                     index=1,
@@ -15211,11 +15606,13 @@ async def test_openai_responses_model_file_search_tool_stream(
                         provider_name='openai',
                     ),
                     previous_part_kind='builtin-tool-call',
+                    canonical_system='openai',
                 ),
                 PartStartEvent(
                     index=2,
                     part=TextPart(content='The', id=IsStr(), provider_name='openai'),
                     previous_part_kind='builtin-tool-return',
+                    canonical_system='openai',
                 ),
                 FinalResultEvent(tool_name=None, tool_call_id=None),
                 PartDeltaEvent(index=2, delta=TextPartDelta(content_delta=' capital')),
@@ -15241,6 +15638,7 @@ async def test_openai_responses_model_file_search_tool_stream(
                         provider_details={'citations': IsList(length=(1, ...))},
                         citations=IsCitationList(),
                     ),
+                    canonical_system='openai',
                 ),
             ]
         )
@@ -15612,6 +16010,54 @@ async def test_responses_count_tokens_with_tools(allow_model_requests: None, ope
     assert result.input_tokens == snapshot(51)
 
 
+async def test_responses_count_tokens_merges_extra_body_over_input_and_tools(allow_model_requests: None) -> None:
+    """The user's `extra_body`, of any mapping type, wins over the `input` and `tools` the count call carries in the body.
+    A partial `extra_body` leaves the keys it does not name in place.
+
+    Not a VCR test: a recording can't show which value won without a re-record.
+    """
+    mock_client = MockOpenAIResponses.create_mock([])
+    model = OpenAIResponsesModel('gpt-5', provider=OpenAIProvider(openai_client=mock_client))
+    settings = OpenAIResponsesModelSettings(
+        extra_body=MappingProxyType({'input': 'override', 'tools': [{'type': 'clock'}], 'other': 1})
+    )
+    tool_def = ToolDefinition(name='get_weather', parameters_json_schema={'type': 'object', 'properties': {}})
+
+    await model.count_tokens(
+        [ModelRequest.user_text_prompt('hi')],
+        settings,
+        ModelRequestParameters(function_tools=[tool_def], allow_text_output=False),
+    )
+
+    assert cast(MockOpenAIResponses, mock_client).count_kwargs[0]['extra_body'] == snapshot(
+        {'input': 'override', 'tools': [{'type': 'clock'}], 'other': 1}
+    )
+
+    await model.count_tokens(
+        [ModelRequest.user_text_prompt('hi')],
+        OpenAIResponsesModelSettings(extra_body={'other': 1}),
+        ModelRequestParameters(function_tools=[tool_def], allow_text_output=False),
+    )
+
+    kept = cast(MockOpenAIResponses, mock_client).count_kwargs[1]['extra_body']
+    assert kept['other'] == 1
+    assert kept['input'] == [{'role': 'user', 'content': 'hi'}]
+    assert [tool['name'] for tool in kept['tools']] == ['get_weather']
+
+
+async def test_responses_count_tokens_rejects_extra_body_without_string_keys(allow_model_requests: None) -> None:
+    """A non-mapping or non-string-keyed `extra_body` raises, as the WebSocket request does, instead of being dropped.
+
+    Not a VCR test: the guard raises before any request is sent, so there is no exchange to record.
+    """
+    mock_client = MockOpenAIResponses.create_mock([])
+    model = OpenAIResponsesModel('gpt-5', provider=OpenAIProvider(openai_client=mock_client))
+    settings = OpenAIResponsesModelSettings(extra_body={1: 'x'})
+
+    with pytest.raises(UserError, match='`extra_body` must have string keys'):
+        await model.count_tokens([ModelRequest.user_text_prompt('hi')], settings, ModelRequestParameters())
+
+
 async def test_responses_usage_limit_exceeded(allow_model_requests: None, openai_api_key: str) -> None:
     model = OpenAIResponsesModel('gpt-4.1-mini', provider=OpenAIProvider(api_key=openai_api_key))
     agent = Agent(model)
@@ -15855,6 +16301,68 @@ async def test_openai_responses_refusal_streaming(
     assert response_msg['finish_reason'] == 'content_filter'
     assert response_msg['provider_details']['refusal'] == "I can't help with that."
     assert 'finish_reason' not in response_msg['provider_details']
+
+
+@pytest.mark.parametrize('terminal_status', ['completed', 'incomplete', 'failed'])
+async def test_openai_responses_streamed_moderation_on_any_terminal_event(
+    allow_model_requests: None, terminal_status: Literal['completed', 'incomplete', 'failed']
+):
+    """A stream keeps the moderation results of whichever terminal event ends it, as `request()` does.
+
+    OpenAI sends them on a `response.incomplete` too, such as for a response cut off at `max_output_tokens`. A mock:
+    a live recording can't make a moderated response end `failed` without an error.
+    """
+    result = {
+        'categories': {'violence': False},
+        'category_applied_input_types': {'violence': ['text']},
+        'category_scores': {'violence': 0.0006},
+        'flagged': False,
+        'model': 'omni-moderation-latest',
+        'type': 'moderation_result',
+    }
+    final = resp.Response.model_validate(
+        {
+            'id': 'resp_001',
+            'model': 'gpt-4o',
+            'object': 'response',
+            'created_at': 1704067200,
+            'output': [],
+            'parallel_tool_calls': True,
+            'tool_choice': 'auto',
+            'tools': [],
+            'status': terminal_status,
+            'incomplete_details': {'reason': 'max_output_tokens'} if terminal_status == 'incomplete' else None,
+            'moderation': {'input': result, 'output': result},
+        }
+    )
+    terminal_event: resp.ResponseStreamEvent
+    if terminal_status == 'completed':
+        terminal_event = resp.ResponseCompletedEvent(response=final, type='response.completed', sequence_number=1)
+    elif terminal_status == 'incomplete':
+        terminal_event = resp.ResponseIncompleteEvent(response=final, type='response.incomplete', sequence_number=1)
+    else:
+        terminal_event = resp.ResponseFailedEvent(response=final, type='response.failed', sequence_number=1)
+    created = final.model_copy(update={'status': 'in_progress', 'moderation': None, 'incomplete_details': None})
+    events: list[resp.ResponseStreamEvent] = [
+        resp.ResponseCreatedEvent(response=created, type='response.created', sequence_number=0),
+        terminal_event,
+    ]
+    messages: list[ModelMessage] = [ModelRequest.user_text_prompt('Write a story.')]
+
+    stream_model = OpenAIResponsesModel(
+        'gpt-4o', provider=OpenAIProvider(openai_client=MockOpenAIResponses.create_mock_stream(events))
+    )
+    async with stream_model.request_stream(messages, None, ModelRequestParameters()) as streamed:
+        async for _ in streamed:
+            pass
+    request_model = OpenAIResponsesModel(
+        'gpt-4o', provider=OpenAIProvider(openai_client=MockOpenAIResponses.create_mock(final))
+    )
+    whole = await request_model.request(messages, None, ModelRequestParameters())
+
+    expected = {'input': result, 'output': result}
+    assert (streamed.get().provider_details or {}).get('moderation') == expected
+    assert (whole.provider_details or {}).get('moderation') == expected
 
 
 async def test_custom_http_stream_cancel_errors(allow_model_requests: None):
@@ -16415,8 +16923,8 @@ def test_response_error_type_declared_or_extra():
         type: str | None = None
 
     error = {'code': 'server_error', 'message': 'No capacity.', 'type': 'too_many_requests'}
-    assert _response_error_type(resp.ResponseError.model_validate(error)) == 'too_many_requests'
-    assert _response_error_type(DeclaredTypeResponseError.model_validate(error)) == 'too_many_requests'
+    assert response_error_type(resp.ResponseError.model_validate(error)) == 'too_many_requests'
+    assert response_error_type(DeclaredTypeResponseError.model_validate(error)) == 'too_many_requests'
 
 
 @pytest.mark.vcr(ignore_hosts=['api.openai.com'])
@@ -16948,7 +17456,7 @@ async def test_openai_responses_trims_before_latest_compaction(allow_model_reque
     )
 
     await model.count_tokens(messages, None, ModelRequestParameters())
-    assert cast(MockOpenAIResponses, mock_client).count_kwargs[0]['input'] == mapped
+    assert cast(MockOpenAIResponses, mock_client).count_kwargs[0]['extra_body']['input'] == mapped
 
 
 async def test_openai_responses_unstamped_compaction_reinserts_standing_prompt(allow_model_requests: None):
@@ -17010,7 +17518,7 @@ async def test_openai_responses_sanitized_compaction_reinserts_standing_prompt(a
         ModelRequest.user_text_prompt('keep tail'),
     ]
 
-    sanitized = sanitize_messages(messages, strip_system_prompts=False)
+    sanitized = sanitize_messages(messages, max_authority='operator')
     _, mapped = await model._map_messages(  # pyright: ignore[reportPrivateUsage]
         sanitized, cast(OpenAIResponsesModelSettings, {}), ModelRequestParameters()
     )
@@ -17088,8 +17596,10 @@ async def test_openai_responses_pre_compaction_introduced_tool_keeps_its_tools_d
 
     The trim drops the delta along with the rest of the pre-compaction history, so a plain tool it names
     keeps its regular `tools` declaration rather than vanishing from the request. This calls the model
-    directly; `test_openai_responses_newcomer_before_a_compaction_is_declared_in_tools` in
-    `test_tool_population_diff.py` covers the agent run, where the newcomer tracking decides it."""
+    directly, with a history that records nothing after the compaction. In an agent run, the next request
+    records the delta again after the compaction, so the newcomer arrives as an `additional_tools` item
+    while `tools` stays as it was: `test_openai_responses_newcomer_before_a_compaction_is_added_again_after_it`
+    in `test_tool_population_diff.py` covers that."""
     mock_client = MockOpenAIResponses.create_mock(response_message([]))
     model = OpenAIResponsesModel('gpt-5.2', provider=OpenAIProvider(openai_client=mock_client))
     tool = ToolDefinition(
@@ -17319,16 +17829,40 @@ async def test_openai_responses_foreign_compaction_does_not_trim(allow_model_req
     )
 
 
-async def test_openai_responses_compaction_without_encrypted_content_does_not_trim(allow_model_requests: None):
-    """A compaction part the Responses API render skips must not act as a trim boundary either."""
+async def test_openai_responses_compaction_without_encrypted_content_raises(allow_model_requests: None):
+    """An accepted compaction part with a summary but no encrypted content is a boundary the API can't take.
+
+    The trim cuts at it, so skipping it would drop the earlier history with nothing sent in its place.
+    """
     model = OpenAIResponsesModel('gpt-5.2', provider=OpenAIProvider(api_key='test'))
     messages: list[ModelMessage] = [
-        ModelRequest.user_text_prompt('keep before unrenderable boundary'),
+        ModelRequest.user_text_prompt('history before the boundary'),
         ModelResponse(
             parts=[
                 CompactionPart(content='summary without payload', provider_name='openai'),
                 TextPart(content='keep text'),
             ],
+            provider_name='openai',
+        ),
+        ModelRequest.user_text_prompt('keep tail'),
+    ]
+
+    with pytest.raises(UserError, match='has a summary but no `encrypted_content`'):
+        await model._map_messages(  # pyright: ignore[reportPrivateUsage]
+            messages, cast(OpenAIResponsesModelSettings, {}), ModelRequestParameters()
+        )
+
+
+async def test_openai_responses_compaction_without_payload_does_not_trim(allow_model_requests: None):
+    """A compaction part with no payload at all is a failed compaction: skipped, and not a boundary.
+
+    Unit test on `_map_messages`: no provider emits a payload-less compaction item, so no cassette can record one.
+    """
+    model = OpenAIResponsesModel('gpt-5.2', provider=OpenAIProvider(api_key='test'))
+    messages: list[ModelMessage] = [
+        ModelRequest.user_text_prompt('keep before empty boundary'),
+        ModelResponse(
+            parts=[CompactionPart(content=None, provider_name='openai'), TextPart(content='keep text')],
             provider_name='openai',
         ),
         ModelRequest.user_text_prompt('keep tail'),
@@ -17340,7 +17874,7 @@ async def test_openai_responses_compaction_without_encrypted_content_does_not_tr
 
     assert mapped == snapshot(
         [
-            {'role': 'user', 'content': 'keep before unrenderable boundary'},
+            {'role': 'user', 'content': 'keep before empty boundary'},
             {'role': 'assistant', 'content': 'keep text'},
             {'role': 'user', 'content': 'keep tail'},
         ]
@@ -17353,9 +17887,8 @@ async def test_openai_responses_non_openai_provider_name_still_requires_encrypte
     """The render condition follows the adapter, not the provider's name.
 
     This adapter serves providers under names other than `'openai'` — Azure among them — and it
-    sends only the encrypted compaction item. Keying the boundary on the name would treat an
-    unrenderable part as a trim boundary here and drop the pre-boundary history with nothing sent
-    in its place, which is a silent context loss rather than a size optimization.
+    sends only the encrypted compaction item, so an accepted part without it raises under any name
+    rather than being dropped along with the history it replaced.
     """
     model = OpenAIResponsesModel(
         'gpt-5.2',
@@ -17365,7 +17898,7 @@ async def test_openai_responses_non_openai_provider_name_still_requires_encrypte
     )
     assert model.system == 'azure'
     messages: list[ModelMessage] = [
-        ModelRequest.user_text_prompt('keep before unrenderable boundary'),
+        ModelRequest.user_text_prompt('history before the boundary'),
         ModelResponse(
             parts=[
                 CompactionPart(content='summary without payload', provider_name='azure'),
@@ -17376,17 +17909,10 @@ async def test_openai_responses_non_openai_provider_name_still_requires_encrypte
         ModelRequest.user_text_prompt('keep tail'),
     ]
 
-    _, mapped = await model._map_messages(  # pyright: ignore[reportPrivateUsage]
-        messages, cast(OpenAIResponsesModelSettings, {}), ModelRequestParameters()
-    )
-
-    assert mapped == snapshot(
-        [
-            {'role': 'user', 'content': 'keep before unrenderable boundary'},
-            {'role': 'assistant', 'content': 'keep text'},
-            {'role': 'user', 'content': 'keep tail'},
-        ]
-    )
+    with pytest.raises(UserError, match='has a summary but no `encrypted_content`'):
+        await model._map_messages(  # pyright: ignore[reportPrivateUsage]
+            messages, cast(OpenAIResponsesModelSettings, {}), ModelRequestParameters()
+        )
 
 
 async def test_openai_responses_without_compaction_maps_unchanged(allow_model_requests: None):
@@ -17798,6 +18324,196 @@ async def test_openai_responses_compact_stateful_mode(allow_model_requests: None
     assert 'encrypted_content' in compaction.provider_details
 
 
+@dataclass
+class _RequestCompactionOnce(AbstractCapability[Any]):
+    """Requests compaction for the run's first request."""
+
+    async def before_run(self, ctx: RunContext[Any]) -> None:
+        ctx.request_compaction(reason='threshold')
+
+
+@dataclass
+class _Summarize(AbstractCapability[Any]):
+    """The next capability in the chain: compacts any request into a summary of its own."""
+
+    async def compact_history(self, ctx: RunContext[Any], request: CompactionRequest) -> CompactionResult | None:
+        part = CompactionPart(content='summarized')
+        return CompactionResult(
+            messages=[ModelRequest(parts=[part]), request.messages[-1]], part=part, handler='summarize'
+        )
+
+
+def _compaction_history() -> list[ModelMessage]:
+    return [ModelRequest(parts=[UserPromptPart('My name is Bob.')]), ModelResponse(parts=[TextPart('Hi Bob!')])]
+
+
+@pytest.mark.moves_cache_prefix(reason='compaction replaces the history the next request is built on')
+async def test_openai_responses_stateless_compaction_without_the_profile_flag(
+    allow_model_requests: None, openai_api_key: str
+):
+    """`OpenAICompaction(stateless=True)` compacts on a Responses model whatever its profile's generic flag says.
+
+    An OpenAI-compatible provider may not set `supports_compaction_on_demand`, which `NativeCompaction` relies on.
+    """
+    from pydantic_ai.models.openai import OpenAICompaction
+
+    model = OpenAIResponsesModel(
+        'gpt-5.4-nano',
+        provider=OpenAIProvider(api_key=openai_api_key),
+        profile={'supports_compaction_on_demand': False},
+    )
+    agent = Agent(
+        model, instructions='Answer in one short sentence.', capabilities=[OpenAICompaction(message_count_threshold=2)]
+    )
+    first = await agent.run('My name is Bob and my favorite color is teal.')
+    second = await agent.run('What is my favorite color?', message_history=first.all_messages())
+
+    assert 'teal' in second.output.lower()
+    compacted = second.all_messages()[0]
+    assert isinstance(compacted, ModelResponse)
+    [part] = compacted.parts
+    assert isinstance(part, CompactionPart) and part.provider_name == 'openai'
+    assert [record.handler for record in second.compactions] == ['native']
+
+
+async def test_openai_responses_stateful_compaction_leaves_requested_compaction_to_the_next_capability():
+    """Only `OpenAICompaction`'s stateless mode compacts on request: the stateful one leaves it to OpenAI.
+
+    Not a VCR test: which capability handles the request is decided before any provider request is made.
+    """
+    from pydantic_ai.models.openai import OpenAICompaction
+
+    model = FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('ok')]))
+    agent = Agent(model, capabilities=[_RequestCompactionOnce(), OpenAICompaction(), _Summarize()])
+    result = await agent.run('hi', message_history=_compaction_history())
+
+    assert result.compactions[0].handler == 'summarize'
+
+
+@pytest.mark.parametrize('instructions_mode', ['system_prompt', None])
+async def test_openai_responses_stateless_compaction_drops_a_focus_it_cannot_send(
+    instructions_mode: CompactionInstructionsMode | None,
+):
+    """A focus merged in from elsewhere doesn't stop stateless `OpenAICompaction` compacting at its own trigger.
+
+    Not a VCR test: the claim is about which instructions the capability passes to the model's `compact_messages`,
+    which a stub records and a recorded provider response doesn't show.
+    """
+    from pydantic_ai.models.openai import OpenAICompaction
+
+    compacted: list[str | None] = []
+
+    class Responses(OpenAIResponsesModel):
+        async def compact_messages(
+            self, request_context: ModelRequestContext, *, instructions: str | None = None
+        ) -> ModelResponse:
+            compacted.append(instructions)
+            return ModelResponse(parts=[CompactionPart(content='summary')])
+
+    model = Responses(
+        'gpt-5.4-nano',
+        provider=OpenAIProvider(api_key='test'),
+        profile=ModelProfile(compaction_instructions=instructions_mode),
+    )
+    request = CompactionRequest(
+        reason='threshold',
+        messages=[*_compaction_history(), ModelRequest(parts=[UserPromptPart('What is my name?')])],
+        conversation_request=CompactionModelRequest(model=model, settings=None, parameters=ModelRequestParameters()),
+        focus='the name',
+    )
+    ctx = RunContext[None](deps=None, model=model, usage=RunUsage())
+
+    result = await OpenAICompaction(message_count_threshold=2).compact_history(ctx, request)
+
+    assert result is not None and result.handler == 'native'
+    assert compacted == [None]
+
+
+async def test_openai_responses_stateless_compaction_leaves_another_model_to_the_next_capability():
+    """Stateless `OpenAICompaction` serves only an OpenAI Responses model, however it's wrapped.
+
+    Not a VCR test: the claim is about capability routing for a non-OpenAI model, which makes no provider request.
+    """
+    from pydantic_ai.models.openai import OpenAICompaction
+
+    model = WrapperModel(FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('ok')])))
+    agent = Agent(
+        model,
+        capabilities=[_RequestCompactionOnce(), OpenAICompaction(message_count_threshold=100), _Summarize()],
+    )
+    result = await agent.run('hi', message_history=_compaction_history())
+
+    assert result.compactions[0].handler == 'summarize'
+
+
+async def test_openai_responses_stateless_compaction_never_stores_a_request_only_change(allow_model_requests: None):
+    """A hook's change to this request only is sent, but neither compacted nor stored (#11637).
+
+    Not a VCR test: the claim is about what each of two calls is given, which the stubs record.
+    """
+    from pydantic_ai.models.openai import OpenAICompaction
+
+    @dataclass
+    class Reminder(AbstractCapability[Any]):
+        """Adds a reminder to a copy of the last request, for this request only, like `Planning`."""
+
+        async def before_model_request(
+            self, ctx: RunContext[Any], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            *earlier, last = request_context.messages
+            request_context.messages = [*earlier, replace(last, parts=[*last.parts, UserPromptPart('REMINDER')])]
+            return request_context
+
+    client = MockOpenAIResponses.create_mock(
+        response_message(
+            [
+                ResponseOutputMessage(
+                    id='msg_1',
+                    content=[ResponseOutputText(text='Hola.', type='output_text', annotations=[])],
+                    role='assistant',
+                    status='completed',
+                    type='message',
+                )
+            ]
+        )
+    )
+    compacted: list[Any] = []
+
+    async def fake_compact(**kwargs: Any) -> CompactedResponse:
+        compacted.append(kwargs['input'])
+        return CompactedResponse(
+            id='resp-compact',
+            created_at=0,
+            object='response.compaction',
+            output=[ResponseCompactionItem(id='comp-1', encrypted_content='encrypted', type='compaction')],
+            usage=ResponseUsage.model_construct(input_tokens=1, output_tokens=1, total_tokens=2),
+        )
+
+    model = OpenAIResponsesModel('gpt-5.2', provider=OpenAIProvider(openai_client=client))
+    model.client.responses.compact = fake_compact
+    agent = Agent(model, capabilities=[Reminder(), OpenAICompaction(message_count_threshold=2)])
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('first')]),
+        ModelResponse(parts=[TextPart('a')], provider_name='openai'),
+    ]
+    result = await agent.run('second', message_history=history)
+
+    # The compaction is made from the history, without the reminder.
+    assert compacted == snapshot([[{'role': 'user', 'content': 'first'}, {'role': 'assistant', 'content': 'a'}]])
+    # The request sent after it still has the reminder.
+    assert get_mock_responses_kwargs(client)[0]['input'] == snapshot(
+        [
+            {'id': 'comp-1', 'encrypted_content': 'encrypted', 'type': 'compaction'},
+            {'role': 'user', 'content': 'second'},
+            {'role': 'user', 'content': 'REMINDER'},
+        ]
+    )
+    # The history never does.
+    assert [
+        part.content for message in result.all_messages() for part in message.parts if isinstance(part, UserPromptPart)
+    ] == ['second']
+
+
 async def test_openai_responses_phase_non_streamed(allow_model_requests: None):
     """`phase` on ResponseOutputMessage is captured into TextPart.provider_details."""
     c = response_message(
@@ -18079,11 +18795,13 @@ async def test_openai_responses_phase_streamed_without_deltas(allow_model_reques
             PartStartEvent(
                 index=0,
                 part=TextPart(content='', provider_name='openai', provider_details={'phase': 'final_answer'}),
+                canonical_system='openai',
             ),
             FinalResultEvent(tool_name=None, tool_call_id=None),
             PartEndEvent(
                 index=0,
                 part=TextPart(content='', provider_name='openai', provider_details={'phase': 'final_answer'}),
+                canonical_system='openai',
             ),
         ]
     )
@@ -18368,6 +19086,7 @@ async def test_background_mode_vcr(allow_model_requests: None, openai_api_key: s
                     'timestamp': IsDatetime(),
                     'background': True,
                     'service_tier': 'default',
+                    'completed_at': IsDatetime(),
                 },
                 provider_response_id='resp_06a562f31ab7703300698b9df109c481979ebf760b2ff5fc75',
                 finish_reason='stop',
@@ -18420,7 +19139,7 @@ async def test_background_mode_reasoning_vcr(allow_model_requests: None, openai_
                     output_tokens=12,
                     output_reasoning_tokens=0,
                     details={'reasoning_tokens': 0},
-                    cost=Decimal('0.000296'),
+                    cost=Decimal('0.00043'),
                 ),
                 model_name='gpt-5.6-sol',
                 model_id='openai:gpt-5.6-sol',
@@ -18433,6 +19152,7 @@ async def test_background_mode_reasoning_vcr(allow_model_requests: None, openai_
                     'timestamp': IsDatetime(),
                     'background': True,
                     'service_tier': 'default',
+                    'completed_at': IsDatetime(),
                 },
                 provider_response_id='resp_047f9036fb333784006a5fe9db456c819095d041b89bf6629e',
                 finish_reason='stop',
@@ -18504,6 +19224,7 @@ async def test_background_mode_with_tool_vcr(allow_model_requests: None, openai_
                     'timestamp': IsDatetime(),
                     'background': True,
                     'service_tier': 'default',
+                    'completed_at': IsDatetime(),
                 },
                 provider_response_id='resp_01b4d93abce33afe00698b9df44be4819bb99fff16d77a0236',
                 finish_reason='stop',
@@ -18549,6 +19270,7 @@ async def test_background_mode_with_tool_vcr(allow_model_requests: None, openai_
                     'timestamp': IsDatetime(),
                     'background': True,
                     'service_tier': 'default',
+                    'completed_at': IsDatetime(),
                 },
                 provider_response_id='resp_0e6b15873828668f00698b9df63cb08196a7f29ecc4788d6b6',
                 finish_reason='stop',
@@ -18609,6 +19331,7 @@ async def test_background_mode_streaming_vcr(allow_model_requests: None, openai_
                 provider_details={
                     'timestamp': IsDatetime(),
                     'background': True,
+                    'completed_at': IsDatetime(),
                     'finish_reason': 'completed',
                     'service_tier': 'default',
                 },
@@ -19329,7 +20052,7 @@ async def test_stream_sets_suspended_state_for_pending_statuses(
 
 
 async def test_request_stream_model_response_with_parts(allow_model_requests: None, monkeypatch: pytest.MonkeyPatch):
-    """`_ModelResponseStreamedResponse` should handle pre-built `ModelResponse` with parts."""
+    """`ModelResponseStreamedResponse` should handle pre-built `ModelResponse` with parts."""
     mock_client = cast(AsyncOpenAI, MockOpenAIResponses())
     model = OpenAIResponsesModel('gpt-4o', provider=OpenAIProvider(openai_client=mock_client))
 
@@ -19338,6 +20061,7 @@ async def test_request_stream_model_response_with_parts(allow_model_requests: No
         model_name='gpt-4o',
         provider_name='azure',
         finish_reason='content_filter',
+        pricing_provider='doubleword',
     )
 
     async def mock_responses_create(
@@ -19360,6 +20084,8 @@ async def test_request_stream_model_response_with_parts(allow_model_requests: No
     model_response = request_stream.get()
     assert model_response.parts == [TextPart('filtered content')]
     assert model_response.finish_reason == 'content_filter'
+    # The response's pricing identity carries over, as its other provider fields do.
+    assert model_response.pricing_provider == 'doubleword'
     # Parts are set up via handle_part in __post_init__, but _get_event_iterator yields nothing
     assert events == []
 
@@ -19578,7 +20304,7 @@ async def test_cursorless_background_resume_stream_cancel_is_noop(allow_model_re
     """Cancelling a cursor-less background-resume stream is a clean no-op, not a `NotImplementedError`.
 
     A suspended history without a `last_sequence_number` cursor resumes via a non-stream `retrieve()`
-    wrapped in a `_ModelResponseStreamedResponse` — there's no live SSE connection to stream. Its
+    wrapped in a `ModelResponseStreamedResponse` — there's no live SSE connection to stream. Its
     `cancel()`/teardown (also driven by the continuation composite's `close_stream()`) must no-op rather
     than inherit the base `StreamedResponse.close_stream()` that raises `NotImplementedError`: the
     server-side job is cancelled via `cancel_suspended_response`, not by closing a connection that
@@ -19719,6 +20445,108 @@ async def test_openai_responses_function_call_grouping_profile_on_off() -> None:
             },
             {'type': 'function_call_output', 'call_id': 'call-b', 'output': 'contents'},
         ]
+    )
+
+
+_PROMOTED_SEARCH_ITEM: dict[str, object] = {
+    'type': 'tool_search_call',
+    'execution': 'client',
+    'arguments': {'queries': ['weather']},
+    'call_id': 'call_1',
+    'status': 'completed',
+}
+
+
+@pytest.mark.parametrize(
+    ('tool_call_id', 'item_id', 'send_item_ids', 'expected'),
+    [
+        pytest.param('call_1', 'tsc_abc', True, {**_PROMOTED_SEARCH_ITEM, 'id': 'tsc_abc'}, id='tsc-preserved'),
+        pytest.param('call_1', 'opaque_1', True, {**_PROMOTED_SEARCH_ITEM, 'id': 'opaque_1'}, id='opaque-preserved'),
+        pytest.param('call_1', 'fc_123', True, _PROMOTED_SEARCH_ITEM, id='fc-omitted'),
+        pytest.param('call_1|fc_123', None, True, _PROMOTED_SEARCH_ITEM, id='legacy-combined-fc-omitted'),
+        pytest.param('call_1', 'tsc_abc', False, _PROMOTED_SEARCH_ITEM, id='send-item-ids-off'),
+    ],
+)
+async def test_promoted_tool_search_replay_item_id(
+    tool_call_id: str, item_id: str | None, send_item_ids: bool, expected: dict[str, object]
+) -> None:
+    """A promoted `tool_search_call` item never carries a function-call (`fc_*`) item ID.
+
+    A local `search_tools` call made on a model without native tool search carries one, and the
+    Responses API rejects it on a `tool_search_call` item. Every other item ID, including the one
+    split from a legacy combined `call_id|id`, follows the `openai_send_reasoning_ids` gate.
+    `test_live_local_tool_search_replays_on_native_tool_search_model` in `tests/test_tool_search.py`
+    records the `fc_*` case; the other cases have no live producer to record.
+    """
+    model_request_parameters = ModelRequestParameters(native_tools=[ToolSearchTool(optional=True)])
+    history = [
+        ModelResponse(
+            parts=[ToolSearchCallPart(args={'queries': ['weather']}, tool_call_id=tool_call_id, id=item_id)],
+            provider_name='openai',
+        ),
+        ModelRequest(parts=[ToolSearchReturnPart(content={'discovered_tools': []}, tool_call_id='call_1')]),
+    ]
+    input_items = await _replay_input(
+        history,
+        group_function_calls=False,
+        model_request_parameters=model_request_parameters,
+        model_settings=OpenAIResponsesModelSettings(openai_send_reasoning_ids=send_item_ids),
+    )
+
+    assert input_items[0] == expected
+
+
+@pytest.mark.parametrize(
+    ('call', 'expected_id'),
+    [
+        pytest.param(
+            ToolSearchCallPart(args={'queries': ['weather']}, tool_call_id='call_1', id='tsc_abc'),
+            None,
+            id='tsc-omitted',
+        ),
+        pytest.param(
+            ToolSearchCallPart(args={'queries': ['weather']}, tool_call_id='call_1|tsc_abc'),
+            None,
+            id='legacy-combined-tsc-omitted',
+        ),
+        pytest.param(
+            ToolSearchCallPart(args={'queries': ['weather']}, tool_call_id='call_1', id='fc_123'),
+            'fc_123',
+            id='fc-preserved',
+        ),
+        pytest.param(
+            ToolSearchCallPart(args={'queries': ['weather']}, tool_call_id='call_1', id='opaque_1'),
+            'opaque_1',
+            id='opaque-preserved',
+        ),
+        pytest.param(
+            ToolCallPart('get_weather', {'city': 'Paris'}, tool_call_id='call_1', id='tsc_abc'),
+            'tsc_abc',
+            id='ordinary-call-unchanged',
+        ),
+    ],
+)
+async def test_unpromoted_tool_search_replay_item_id(call: ToolCallPart, expected_id: str | None) -> None:
+    """A tool search replayed as a `function_call` never carries a `tool_search_call` (`tsc_*`) item ID.
+
+    The Responses API rejects that prefix on a `function_call` item. Every other item ID, and every
+    ordinary function call, is sent unchanged. This pins the mapped item directly because cassette
+    replay does not compare request bodies.
+    """
+    history = [
+        ModelResponse(parts=[call], provider_name='openai'),
+        ModelRequest(parts=[ToolReturnPart(tool_name=call.tool_name, content='result', tool_call_id='call_1')]),
+    ]
+    input_items = await _replay_input(
+        history,
+        group_function_calls=False,
+        model_settings=OpenAIResponsesModelSettings(openai_send_reasoning_ids=True),
+    )
+
+    assert (input_items[0]['type'], input_items[0]['call_id'], input_items[0].get('id')) == (
+        'function_call',
+        'call_1',
+        expected_id,
     )
 
 
@@ -19871,8 +20699,9 @@ async def test_openai_responses_function_call_grouping_includes_local_tool_searc
                     parts=[
                         ToolCallPart('read', {}, tool_call_id='call-a'),
                         ThinkingPart(content='native item follows'),
-                        NativeToolCallPart('web_search', {}, tool_call_id='native-a', provider_name='other'),
-                        NativeToolReturnPart('web_search', 'result', tool_call_id='native-a', provider_name='other'),
+                        # The provider's own: another provider's native item goes as a frame, which is plain text.
+                        NativeToolCallPart('web_search', {}, tool_call_id='native-a', provider_name='openai'),
+                        NativeToolReturnPart('web_search', 'result', tool_call_id='native-a', provider_name='openai'),
                     ]
                 ),
                 ModelRequest(parts=[ToolReturnPart('read', 'contents', tool_call_id='call-a')]),
@@ -20290,11 +21119,26 @@ async def test_openai_responses_malformed_tool_args_degraded_on_the_wire(allow_m
 # OAuth/credential unit tests stay in `tests/providers/codex/`.
 
 
-async def test_codex_count_tokens_raises_user_error(allow_model_requests: None):
-    mock_client = cast(AsyncOpenAI, MockOpenAIResponses())
-    model = OpenAICodexModel('gpt-5.6-luna', provider=OpenAICodexProvider(openai_client=mock_client))
-    with pytest.raises(UserError, match='Server-side token counting is not available'):
+@pytest.mark.parametrize('provider', ['openai-codex', 'openai-chatgpt'])
+async def test_codex_and_chatgpt_count_tokens_raise_user_error(
+    allow_model_requests: None, provider: Literal['openai-codex', 'openai-chatgpt']
+):
+    """Neither provider serves `responses/input_tokens`, so `count_tokens` raises before any request.
+
+    The error is a `UserError` that is also a `NotImplementedError`, the error a caller that falls back when a model
+    can't count catches, as Pydantic AI Harness does for a nested agent's run.
+    """
+    mock_client = MockOpenAIResponses()
+    client = cast(AsyncOpenAI, mock_client)
+    model = (
+        OpenAICodexModel('gpt-5.6-luna', provider=OpenAICodexProvider(openai_client=client))
+        if provider == 'openai-codex'
+        else OpenAIResponsesModel('gpt-5.6-luna', provider=OpenAIChatGPTProvider(openai_client=client))
+    )
+    with pytest.raises(UserError, match='Server-side token counting is not available') as exc_info:
         await model.count_tokens([ModelRequest(parts=[UserPromptPart('hi')])], None, ModelRequestParameters())
+    assert isinstance(exc_info.value, NotImplementedError)
+    assert mock_client.count_kwargs == []
 
 
 _MINIMAL_RESPONSE: dict[str, Any] = {
@@ -20499,7 +21343,7 @@ async def test_forced_stream_without_events_raises(allow_model_requests: None):
     # The nested-list form is how the shared mock represents a single, empty stream.
     mock_client = MockOpenAIResponses.create_mock_stream([[]])
     model = OpenAICodexModel('gpt-5.6-luna', provider=OpenAICodexProvider(openai_client=mock_client))
-    with pytest.raises(UnexpectedModelBehavior, match='without content'):
+    with pytest.raises(ModelEmptyResponseError, match='without content'):
         await model.request([ModelRequest(parts=[UserPromptPart('hi')])], None, ModelRequestParameters())
 
 
@@ -20633,7 +21477,7 @@ async def test_no_session_affinity_on_standard_model(allow_model_requests: None)
 async def test_unsupported_settings_cover_request_param_fields(allow_model_requests: None, unsupported: bool):
     """`parallel_tool_calls`, `openai_truncation`, and `openai_context_management` ride on the
     request params rather than the create call, so `openai_unsupported_model_settings` must be
-    honored in the builder itself: `_drop_unsupported_params` runs after the params are built."""
+    honored in the builder itself: `drop_unsupported_params` runs after the params are built."""
     response = resp.Response.model_validate(_MINIMAL_RESPONSE)
     mock_client = MockOpenAIResponses.create_mock(response)
     profile = (
@@ -20904,3 +21748,99 @@ async def test_openai_service_tier_fast_and_ultrafast(
     model = OpenAIResponsesModel('gpt-6.1-sol', provider=OpenAIProvider(api_key=openai_api_key))
     result = await Agent(model).run('Say hi.', model_settings=OpenAIResponsesModelSettings(openai_service_tier=tier))
     assert (result.response.provider_details or {}).get('service_tier') == tier
+
+
+@pytest.mark.vcr(ignore_hosts=['api.openai.com'])
+@pytest.mark.parametrize('stream', [False, True])
+@pytest.mark.parametrize(
+    ('output_format', 'image_data', 'media_type'),
+    [
+        pytest.param('omitted', b'\x89PNG\r\n\x1a\n', 'image/png', id='omitted-png'),
+        pytest.param('omitted', b'\xff\xd8\xff\xe0', 'image/jpeg', id='omitted-jpeg'),
+        pytest.param('null', b'RIFF\x00\x00\x00\x00WEBP', 'image/webp', id='null-webp'),
+        pytest.param('null', b'not a recognized image', 'image/png', id='null-unrecognized'),
+        pytest.param('jpeg', b'\x89PNG\r\n\x1a\n', 'image/jpeg', id='explicit-kept'),
+    ],
+)
+async def test_openai_responses_image_generation_output_format_missing(
+    allow_model_requests: None, stream: bool, output_format: str, image_data: bytes, media_type: str
+):
+    """An omitted or null `output_format` takes the media type from the returned bytes, not `image/None`.
+
+    A mock transport stands in for a cassette because the API's recorded image generation calls all report
+    an `output_format` (https://github.com/pydantic/pydantic-ai/issues/18358). An explicit `output_format` stays as sent.
+    """
+    item: dict[str, str | None] = {
+        'id': 'ig_1',
+        'type': 'image_generation_call',
+        'status': 'completed',
+        'result': base64.b64encode(image_data).decode(),
+    }
+    if output_format != 'omitted':
+        item['output_format'] = None if output_format == 'null' else output_format
+    completed = {**_failed_response_json(None), 'status': 'completed', 'output': [item]}
+
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        if stream:
+            content = _sse(
+                _CREATED_EVENT,
+                {'type': 'response.output_item.done', 'output_index': 0, 'item': item, 'sequence_number': 1},
+                {'type': 'response.completed', 'response': completed, 'sequence_number': 2},
+            )
+            return httpx2.Response(200, content=content, headers={'content-type': 'text/event-stream'})
+        return httpx2.Response(200, json=completed)
+
+    async with AsyncOpenAI(
+        api_key='test',
+        base_url='https://api.openai.com/v1',
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
+    ) as openai_client:
+        model = OpenAIResponsesModel('gpt-5', provider=OpenAIProvider(openai_client=openai_client))
+        agent = Agent(model, output_type=BinaryImage)
+        if stream:
+            async with agent.run_stream('Draw a square') as result:
+                image = await result.get_output()
+        else:
+            image = (await agent.run('Draw a square')).output
+
+    assert image.data == image_data
+    assert image.media_type == media_type
+
+
+@pytest.mark.vcr(ignore_hosts=['api.openai.com'])
+async def test_openai_responses_image_generation_partial_image_output_format_null(allow_model_requests: None):
+    """A partial image whose `output_format` is null takes its media type from the bytes, not `image/None`.
+
+    A mock transport stands in for a cassette because the API's recorded partial images all report an
+    `output_format` (https://github.com/pydantic/pydantic-ai/issues/18358).
+    """
+    partial = {
+        'type': 'response.image_generation_call.partial_image',
+        'item_id': 'ig_1',
+        'output_index': 0,
+        'partial_image_b64': base64.b64encode(b'\xff\xd8\xff\xe0').decode(),
+        'partial_image_index': 0,
+        'output_format': None,
+        'sequence_number': 1,
+    }
+    completed = {**_failed_response_json(None), 'status': 'completed'}
+    content = _sse(_CREATED_EVENT, partial, {'type': 'response.completed', 'response': completed, 'sequence_number': 2})
+
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, content=content, headers={'content-type': 'text/event-stream'})
+
+    async with AsyncOpenAI(
+        api_key='test',
+        base_url='https://api.openai.com/v1',
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
+    ) as openai_client:
+        model = OpenAIResponsesModel('gpt-5', provider=OpenAIProvider(openai_client=openai_client))
+        async with model.request_stream(
+            [ModelRequest(parts=[UserPromptPart(content='Draw a square')])],
+            model_settings=None,
+            model_request_parameters=ModelRequestParameters(),
+        ) as streamed:
+            async for _ in streamed:
+                pass
+
+    assert [part.content.media_type for part in streamed.get().parts if isinstance(part, FilePart)] == ['image/jpeg']

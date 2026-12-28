@@ -2,9 +2,7 @@ from __future__ import annotations as _annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from decimal import Decimal
-from math import isfinite
-from typing import Annotated, ClassVar, Literal, assert_never, cast
+from typing import Annotated, ClassVar, Literal, cast
 
 import httpx2
 from pydantic import Field, TypeAdapter, ValidationError
@@ -17,21 +15,15 @@ from ..providers import Provider
 from ..providers.system_one import SystemOneProvider
 from ..settings import ModelSettings
 from ..usage import RequestUsage
+from ._transport_errors import redact_echoed_header_value
 from .decision import (
-    ChoiceAnswer,
-    ChoiceQuestion,
     DecisionAnswer,
     DecisionModel,
     DecisionModelSettings,
     DecisionQuestion,
     DecisionRequest,
     DecisionResponse,
-    NoulAnswer,
-    NoulQuestion,
-    ScoreAnswer,
-    ScoreQuestion,
-    _probability_bounds,  # pyright: ignore[reportPrivateUsage]
-    _score_fits,  # pyright: ignore[reportPrivateUsage]
+    _answer_fits,  # pyright: ignore[reportPrivateUsage]
     _wire,  # pyright: ignore[reportPrivateUsage]
 )
 
@@ -43,12 +35,6 @@ __all__ = (
 
 SystemOneModelName = str
 """The name the API serves a model under, such as `clm-latest`."""
-
-# How far an unrounded probability or score may be from the exact value, on top of display rounding. Jev rounds
-# what it sends to two decimals, but a server such as vLLM sends a softmax and its expected level unrounded, with
-# all their float digits, and computed in float32 or float64: their sum is one, and the score their mean, only
-# within that arithmetic's error, which float32 puts near 1e-7. A wrong answer is off by far more than this.
-_FLOAT_TOLERANCE = Decimal('1e-6')
 
 
 class SystemOneModelSettings(DecisionModelSettings, total=False):
@@ -144,13 +130,16 @@ class SystemOneModel(DecisionModel[httpx2.AsyncClient]):
         """Send one request to the `/v1/systemone` endpoint."""
         if request.images:
             raise UserError('System One does not support image input.')
-        body, questions = self._request_body(request, model_settings)
+        body, questions = _request_body(self._model_name, request, model_settings)
         http_request = self._build_request(body, model_settings)
         try:
             response = await self.client.send(http_request)
         except httpx2.TransportError as e:
             raise _model_errors.connection_error(
-                self._model_name, f'{type(e).__name__}: {e}', e, timeout=isinstance(e, httpx2.TimeoutException)
+                self._model_name,
+                redact_echoed_header_value(f'{type(e).__name__}: {e}'),
+                e,
+                timeout=isinstance(e, httpx2.TimeoutException),
             ) from e
 
         if response.is_error:
@@ -166,45 +155,12 @@ class SystemOneModel(DecisionModel[httpx2.AsyncClient]):
             parsed = _response_adapter.validate_json(response.content)
         except ValidationError as e:
             raise UnexpectedModelBehavior(f'Invalid response from the System One API: {e}', response.text) from e
-        if parsed.answers.keys() != questions.keys():
-            raise UnexpectedModelBehavior(
-                'Invalid response from the System One API: answer names do not match the questions', response.text
-            )
-        for name, question in questions.items():
-            answer = parsed.answers[name]
-            if not _answer_fits(question, answer):
-                raise UnexpectedModelBehavior(
-                    f'Invalid response from the System One API: answer {name!r} does not match its question: {answer!r}',
-                    response.text,
-                )
+        _check_answers(parsed.answers, questions, response.text)
         return DecisionResponse(
             answers=parsed.answers,
             model_name=parsed.model,
             usage=RequestUsage(input_tokens=parsed.usage.input_tokens, output_tokens=parsed.usage.output_tokens),
         )
-
-    def _request_body(
-        self, request: DecisionRequest, model_settings: DecisionModelSettings
-    ) -> tuple[dict[str, object], dict[str, DecisionQuestion]]:
-        """The JSON body to send, and the questions it asks, which an `extra_body` can override."""
-        body: dict[str, object] = {
-            'state': request.state,
-            'model': self._model_name,
-            'questions': {name: _wire(question) for name, question in request.questions.items()},
-        }
-        if (temperature := model_settings.get('temperature')) is not None:
-            body['temperature'] = temperature
-        if (extra_body := model_settings.get('extra_body')) is not None:
-            if not isinstance(extra_body, Mapping):
-                raise UserError(f'`extra_body` must be a mapping to send it to the System One API; got {extra_body!r}.')
-            body.update(cast('Mapping[str, object]', extra_body))
-        questions = request.questions
-        if extra_body is not None and 'questions' in extra_body:
-            try:
-                questions = _questions_adapter.validate_python(body['questions'])
-            except ValidationError as e:
-                raise UserError(f'Cannot validate the `extra_body.questions` override: {e}') from e
-        return body, questions
 
     def _build_request(self, body: dict[str, object], model_settings: DecisionModelSettings) -> httpx2.Request:
         timeout = model_settings.get('timeout')
@@ -225,56 +181,6 @@ class SystemOneModel(DecisionModel[httpx2.AsyncClient]):
             raise UserError(f'Could not send this request to the System One API: {e}') from e
 
 
-def _answer_fits(question: DecisionQuestion, answer: DecisionAnswer) -> bool:
-    """Whether the API's `answer` is a valid answer to `question`."""
-    match question:
-        case NoulQuestion():
-            return isinstance(answer, NoulAnswer) and isfinite(answer.noul) and 0 <= answer.noul <= 1
-        case ChoiceQuestion():
-            return (
-                isinstance(answer, ChoiceAnswer)
-                and answer.choice in question.criteria
-                and answer.probabilities.keys() == question.criteria.keys()
-                and _probabilities_fit(answer)
-            )
-        case ScoreQuestion():
-            return isinstance(answer, ScoreAnswer) and _score_answer_fits(question, answer)
-        case _:
-            assert_never(question)
-
-
-def _probabilities_fit(answer: ChoiceAnswer | ScoreAnswer) -> bool:
-    """Whether an answer's confidence and probabilities are probabilities, and its probabilities sum to one."""
-    probabilities = answer.probabilities.values()
-    # Jev displays probabilities to two decimal places, so each may differ by half a unit, which also
-    # covers the float error of a backend that sends them unrounded.
-    return (
-        isfinite(answer.confidence)
-        and 0 <= answer.confidence <= 1
-        and all(isfinite(p) and 0 <= p <= 1 for p in probabilities)
-        and abs(sum(probabilities) - 1) <= 1e-6 + len(answer.probabilities) * 0.005
-    )
-
-
-def _score_answer_fits(question: ScoreQuestion, answer: ScoreAnswer) -> bool:
-    """Whether a score answer rates the rubric's levels, and its score is one its probabilities could produce."""
-    levels = set(range(len(question.criteria)))
-    if not (
-        answer.probabilities.keys() == levels
-        and (not answer.legend or answer.legend.keys() == levels)
-        and isfinite(answer.score)
-        and 0 <= answer.score <= len(question.criteria) - 1
-        and _probabilities_fit(answer)
-    ):
-        return False
-    # A displayed score and its probabilities may each be rounded, or carry float error. Check
-    # whether any distribution within their intervals could produce that score, using at least
-    # Jev's two decimals and never less than the float tolerance.
-    probabilities_by_level: list[float] = [answer.probabilities[level] for level in range(len(question.criteria))]
-    lower, upper = _probability_bounds(probabilities_by_level, float_tolerance=_FLOAT_TOLERANCE)
-    return _score_fits(lower, upper, answer.score, float_tolerance=_FLOAT_TOLERANCE)
-
-
 @dataclass(kw_only=True)
 class _Usage:
     input_tokens: Annotated[int, Field(ge=0)] = 0
@@ -292,6 +198,56 @@ class _SystemOneResponse:
 
 _response_adapter = TypeAdapter(_SystemOneResponse)
 _questions_adapter = TypeAdapter(dict[str, Annotated[DecisionQuestion, Field(discriminator='type')]])
+
+
+def _request_body(
+    model_name: str,
+    request: DecisionRequest,
+    model_settings: DecisionModelSettings,
+    *,
+    api_name: str = 'the System One API',
+    include_temperature: bool = True,
+) -> tuple[dict[str, object], dict[str, DecisionQuestion]]:
+    """The JSON body to send, and the questions it asks, which an `extra_body` can override."""
+    body: dict[str, object] = {
+        'state': request.state,
+        'model': model_name,
+        'questions': {name: _wire(question) for name, question in request.questions.items()},
+    }
+    if include_temperature and (temperature := model_settings.get('temperature')) is not None:
+        body['temperature'] = temperature
+    if (extra_body := model_settings.get('extra_body')) is not None:
+        if not isinstance(extra_body, Mapping):
+            raise UserError(f'`extra_body` must be a mapping to send it to {api_name}; got {extra_body!r}.')
+        body.update(cast('Mapping[str, object]', extra_body))
+    questions = request.questions
+    if extra_body is not None and 'questions' in extra_body:
+        try:
+            questions = _questions_adapter.validate_python(body['questions'])
+        except ValidationError as e:
+            raise UserError(f'Cannot validate the `extra_body.questions` override: {e}') from e
+    return body, questions
+
+
+def _check_answers(
+    answers: Mapping[str, DecisionAnswer],
+    questions: Mapping[str, DecisionQuestion],
+    response_text: str,
+    *,
+    api_name: str = 'the System One API',
+) -> None:
+    """Raise `UnexpectedModelBehavior` unless every question has one answer, and of its kind."""
+    if answers.keys() != questions.keys():
+        raise UnexpectedModelBehavior(
+            f'Invalid response from {api_name}: answer names do not match the questions', response_text
+        )
+    for name, question in questions.items():
+        answer = answers[name]
+        if not _answer_fits(question, answer):
+            raise UnexpectedModelBehavior(
+                f'Invalid response from {api_name}: answer {name!r} does not match its question: {answer!r}',
+                response_text,
+            )
 
 
 def _error_body(response: httpx2.Response) -> object:

@@ -1715,6 +1715,49 @@ def test_live_abandoned_calls_owe_nothing() -> None:
     run_clean(LiveSimulation(), scenario)
 
 
+def test_eleven_realtime_reply_to_an_interjection_abandons_the_calls_before_it() -> None:
+    """Eleven Realtime gives up on a finished response's calls once it replies to what the user typed after them (#13180).
+
+    Their results never reach the model, so the reply to the interjection ends the exchange, though the calls still run.
+    """
+
+    def scenario(sim: OpenAISimulation) -> None:
+        sim.send_text()
+        sim.call_tool()
+        sim.send_text()
+        sim.finish()
+        assert sim.turn_completes == []
+        sim.finish()
+        assert sim.tools.pending()
+        assert len(sim.turn_completes) == 1
+        # Its result still goes out, asking for no reply; the next turn's reply gives up on nothing more.
+        sim.finish_tool()
+        sim.send_text()
+        sim.finish()
+        assert len(sim.turn_completes) == 2
+
+    run_clean(OpenAISimulation(openai=OpenAIOptions(turn_detection='manual', dialect='elevenlabs')), scenario)
+
+
+def test_eleven_realtime_response_with_nothing_new_from_the_user_abandons_no_call() -> None:
+    """Eleven Realtime gives up on a finished response's calls only once the user says something after them.
+
+    A response it starts with nothing new from the user gives up on none: their results are still owed a reply.
+    """
+
+    def scenario(sim: OpenAISimulation) -> None:
+        sim.send_text()
+        call_id = sim.call_tool()
+        sim.finish()
+        sim.create_response()
+        assert sim.truth.tool_calls[call_id].abandoned_by is None
+        sim.finish()
+        sim.finish_tool()
+        sim.finish()
+
+    run_clean(OpenAISimulation(openai=OpenAIOptions(turn_detection='manual', dialect='elevenlabs')), scenario)
+
+
 def test_live_abandoned_call_still_running_doesnt_hold_the_exchange_open() -> None:
     """A tool call whose backend gave up still runs, but its result gets no reply: the exchange ends with the reply.
 
@@ -2831,6 +2874,34 @@ def test_live_delegation_decided_during_a_tool_round_opens_once_the_round_settle
     run_clean(LiveSimulation(), scenario)
 
 
+def test_live_text_typed_during_a_tool_round_is_delegated_once_the_round_settles() -> None:
+    """Text typed while a tool round waits for its results is delegated only once the round settles, as a delegation
+    the model decides on is.
+
+    Live works on one delegation at a time. (The simulated server used to open the text's delegation at once, which
+    could call a tool and fail before the round's answer, ending the wait for the text's reply and the round's answer
+    with neither spoken.)
+    """
+
+    def scenario(sim: LiveSimulation) -> None:
+        sim.speak(deliver=False)
+        sim.delegate(deliver=False)
+        sim.deliver()
+        sim.backend_call(deliver=False)
+        sim.backend_finish(deliver=False)
+        sim.send_text()
+        sim.wait_for_reply()
+        assert sim.server.running_delegation() is None
+        sim.deliver()
+        sim.finish_tool()
+        sim.backend_finish(deliver=False)
+        sim.backend_call(deliver=False)
+        sim.backend_finish(status='failed', deliver=False)
+        sim.settle()
+
+    run_clean(LiveSimulation(), scenario)
+
+
 def test_scenario_a_provider_reply_before_our_item_is_added_is_not_ours() -> None:
     """SIM-24, for a request with an item of its own: a server VAD reply that starts before the server adds our
     item can't be the one our `response.create` asks for, metadata echoed or not."""
@@ -3268,6 +3339,68 @@ def test_elevenlabs_agents_parallel_tool_calls_are_one_response() -> None:
         sim.report_usage()
 
     run_clean(ElevenLabsAgentsSimulation(), scenario)
+
+
+# --- Fish Audio Agents ------------------------------------------------------------------------------
+
+with try_import() as fishaudio_imports_successful:
+    from ._fishaudio_agents import FishAudioAgentsMachine, FishAudioAgentsOptions, FishAudioAgentsSimulation
+
+
+@pytest.mark.skipif(not fishaudio_imports_successful(), reason='livekit not installed')
+@pytest.mark.slow(reason='explores 50 randomized sessions of up to 25 steps against the Fish Audio simulator')
+def test_exploration_fishaudio_agents() -> None:
+    test_exploration(FishAudioAgentsMachine)
+
+
+@pytest.mark.skipif(not fishaudio_imports_successful(), reason='livekit not installed')
+def test_baseline_fishaudio_agents_conversation() -> None:
+    def scenario(sim: FishAudioAgentsSimulation) -> None:
+        sim.send_text()
+        sim.call_tool()
+        sim.wait_for_reply()
+        sim.finish_tool()
+        sim.speak(chunks=2)
+        sim.finish()
+        sim.send_audio()
+        sim.user_says()
+        sim.speak()
+        sim.finish()
+        sim.settle()
+
+    run_clean(FishAudioAgentsSimulation(), scenario)
+
+
+@pytest.mark.skipif(not fishaudio_imports_successful(), reason='livekit not installed')
+def test_fishaudio_agents_text_only_and_parallel_tools() -> None:
+    def scenario(sim: FishAudioAgentsSimulation) -> None:
+        sim.send_text()
+        sim.call_tool(count=2)
+        sim.advance_time(0.1)
+        sim.finish_tool(call=0)
+        sim.finish_tool(call=0)
+        sim.speak()
+        sim.finish()
+        sim.settle()
+
+    run_clean(FishAudioAgentsSimulation(fishaudio=FishAudioAgentsOptions(text_only=True)), scenario)
+
+
+@pytest.mark.skipif(not fishaudio_imports_successful(), reason='livekit not installed')
+def test_fishaudio_agents_interrupt_and_drop() -> None:
+    def scenario(sim: FishAudioAgentsSimulation) -> None:
+        sim.send_text()
+        sim.speak(chunks=2)
+        sim.interrupt(mode='cancel')
+        sim.deliver()
+        sim.send_text()
+        sim.speak()
+        sim.user_says()
+        sim.speak()
+        sim.drop()
+        sim.settle()
+
+    run_clean(FishAudioAgentsSimulation(), scenario)
 
 
 def test_scenario_vertex_cut_off_reply_is_taken_for_the_text_that_cut_it() -> None:

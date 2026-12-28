@@ -2,21 +2,26 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
+from pydantic_ai import RunContext
 from pydantic_ai.agent.abstract import AbstractAgent
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities import AbstractCapability, DurableTraits
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness.dynamic_workflow._toolset import (
     DynamicWorkflowToolset,
     WorkflowAgent,
+    WorkflowCallScheduler,
     WorkflowResourceLimits,
     index_workflow_agents,
     validate_workflow_settings,
 )
+
+if TYPE_CHECKING:
+    from pydantic_monty import AsyncMontyRemote
 
 
 @dataclass(kw_only=True)
@@ -52,7 +57,7 @@ class DynamicWorkflow(AbstractCapability[AgentDepsT]):
 
     Read at construction only; later mutation of the passed sequence is ignored. A raw agent is
     shorthand for `WorkflowAgent(agent)`, using the agent's own `name` and `description`; use a
-    `WorkflowAgent` entry for a per-use-site override. Use `reveal()` to add a sub-agent after
+    `WorkflowAgent` entry for a per-use-site override. Use `reveal_permanently()` to add a sub-agent after
     construction.
     """
 
@@ -102,9 +107,28 @@ class DynamicWorkflow(AbstractCapability[AgentDepsT]):
 
     `None` applies a 256 MB backstop with no execution-time cap; `'unlimited'` removes all limits;
     a `WorkflowResourceLimits` mapping is merged onto the backstop, overriding only the caps it
-    names. There is no default `max_duration_secs`: Monty's timer bounds in-sandbox execution time
+    names. There is no default `max_duration_seconds`: Monty's timer bounds in-sandbox execution time
     and time awaiting sub-agents does not count against it, so set one only to guard a pure-CPU
     `while True` loop.
+    """
+
+    call_scheduler: Callable[[RunContext[AgentDepsT]], WorkflowCallScheduler] | None = None
+    """Creates a `WorkflowCallScheduler` for each `run_workflow` call, to decide when its sub-agent calls start.
+
+    `None` starts each call as soon as the script makes it. A durable engine integration can use a
+    scheduler to hold the calls back until the script waits on them, then register them in the
+    order the script made them before starting them together. When a sub-agent runs under
+    `DBOSDurability`, the calls already run one at a time in that order, and the factory is not called.
+    """
+
+    monty_sandbox: str | Callable[[], AsyncMontyRemote | Awaitable[AsyncMontyRemote]] | None = field(
+        default=None, repr=False
+    )
+    """Where the orchestration script runs: an `http://`, `https://`, `ws://`, or `wss://` URL of the server root, with no path, query, or fragment, which connects without a key, or a sync or async function that returns a `pydantic_monty.AsyncMontyRemote`, such as `logfire.agent_sandboxes`, called for each `run_workflow` call. Unset, scripts run locally.
+
+    Sub-agents and print output stay in your process. A URL's pool gets a per-turn transport deadline of
+    `max_duration_seconds` plus 10 seconds, or none without one; a pool from a function uses its own
+    `request_timeout`. Time spent awaiting sub-agents counts toward neither.
     """
 
     @classmethod
@@ -112,8 +136,14 @@ class DynamicWorkflow(AbstractCapability[AgentDepsT]):
         # Not spec-serializable: `agents` holds live Agent objects, not YAML-expressible config.
         return None
 
+    def durable_traits(self) -> DurableTraits:
+        # Sub-agent calls run alongside each other.
+        return DurableTraits(runs_concurrent_work=True)
+
     def __post_init__(self) -> None:
-        validate_workflow_settings(max_agent_calls=self.max_agent_calls, resource_limits=self.resource_limits)
+        validate_workflow_settings(
+            max_agent_calls=self.max_agent_calls, resource_limits=self.resource_limits, monty_sandbox=self.monty_sandbox
+        )
         catalog = [self._normalize_workflow_agent(entry) for entry in self.agents]
         index_workflow_agents(catalog)
         self._catalog = catalog
@@ -126,14 +156,14 @@ class DynamicWorkflow(AbstractCapability[AgentDepsT]):
             return entry
         return WorkflowAgent(agent=entry)
 
-    def reveal(self, agent: AbstractAgent[AgentDepsT, object] | WorkflowAgent[AgentDepsT]) -> None:
+    def reveal_permanently(self, agent: AbstractAgent[AgentDepsT, object] | WorkflowAgent[AgentDepsT]) -> None:
         """Reveal a sub-agent on the next model step.
 
         The sub-agent is announced to the model on the next step and becomes callable then; the
         `run_workflow` description stays frozen at the agents present when the run started. Reveal
         is append-only: a revealed sub-agent cannot be removed for the rest of the run. Its resolved
         name must be a valid, unique sandbox function name, or this raises `UserError` at the call
-        site. If one `DynamicWorkflow` instance is shared across concurrent runs, `reveal()` reaches
+        site. If one `DynamicWorkflow` instance is shared across concurrent runs, `reveal_permanently()` reaches
         all in-flight runs and joins the baseline catalog for runs that start afterwards.
         """
         entry = self._normalize_workflow_agent(agent)
@@ -143,7 +173,7 @@ class DynamicWorkflow(AbstractCapability[AgentDepsT]):
     def get_toolset(self) -> DynamicWorkflowToolset[AgentDepsT]:
         """Provide the orchestration toolset to the agent."""
         return DynamicWorkflowToolset(
-            # Toolsets keep this same list object; `reveal()` appends to it so in-flight
+            # Toolsets keep this same list object; `reveal_permanently()` appends to it so in-flight
             # toolsets can fold in the new sub-agent on the next step.
             agents=self._catalog,
             tool_name=self.tool_name,
@@ -153,6 +183,8 @@ class DynamicWorkflow(AbstractCapability[AgentDepsT]):
             inherit_model=self.inherit_model,
             sub_agent_usage_limits=self.sub_agent_usage_limits,
             resource_limits=self.resource_limits,
+            call_scheduler=self.call_scheduler,
+            monty_sandbox=self.monty_sandbox,
             toolset_id=self.id,
             owning_capability=self,
         )

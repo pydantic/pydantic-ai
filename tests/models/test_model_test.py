@@ -4,17 +4,38 @@ from __future__ import annotations as _annotations
 
 import asyncio
 import dataclasses
+import json
 import re
-from datetime import UTC
+from collections.abc import Callable, Iterator
+from datetime import UTC, date, datetime, time, timedelta
+from decimal import Decimal
+from enum import Enum
+from ipaddress import IPv4Address, IPv6Address
 from typing import Annotated, Any, Literal
+from uuid import UUID
 
 import pytest
 from annotated_types import Ge, Gt, Le, Lt, MaxLen, MinLen
 from anyio import Event
-from pydantic import BaseModel, Discriminator, Field, Tag
+from jsonschema import FormatChecker
+from jsonschema.validators import validator_for
+from pydantic import (
+    AnyUrl,
+    BaseModel,
+    Discriminator,
+    EmailStr,
+    Field,
+    SecretStr,
+    Tag,
+    TypeAdapter,
+    ValidationError,
+    create_model,
+)
+from typing_extensions import TypeForm
 
 from pydantic_ai import (
     Agent,
+    AgentRunResultEvent,
     AudioUrl,
     BinaryContent,
     ImageUrl,
@@ -33,10 +54,13 @@ from pydantic_ai import (
     UserPromptPart,
     VideoUrl,
 )
+from pydantic_ai._json_schema import JsonSchema
+from pydantic_ai._json_schema_keywords import Subschema, iter_subschemas
 from pydantic_ai.exceptions import UnexpectedModelBehavior, UserError
 from pydantic_ai.messages import ToolAvailabilityDeltaPart
 from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.models.test import TestModel, _chars, _JsonSchemaTestData  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai.output import OutputSpec
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.usage import RequestUsage, RunUsage
 
@@ -154,7 +178,7 @@ async def test_delta_part_without_native_profile_still_raises() -> None:
     messages: list[Any] = [
         ModelRequest(parts=[ToolAvailabilityDeltaPart(tools_added=['hidden'])]),
     ]
-    with pytest.raises(UserError, match=r'Call `model.prepare_messages\(messages\)` first'):
+    with pytest.raises(UserError, match=r'call `model.prepare_messages\(messages\)` first'):
         await model.request(messages, None, ModelRequestParameters())
 
 
@@ -176,6 +200,34 @@ def test_custom_output_text():
     agent = Agent(output_type=tuple[str, str])
     with pytest.raises(AssertionError, match=re.escape('Plain response not allowed, but `custom_output_text` is set.')):
         agent.run_sync('x', model=TestModel(custom_output_text='custom'))
+
+
+class _TextOrStructured(BaseModel):
+    a: int
+
+
+TEXT_ALLOWING_OUTPUT_TYPES: dict[str, OutputSpec[str | _TextOrStructured]] = {
+    'text-first': [str, _TextOrStructured],
+    'text-last': [_TextOrStructured, str],
+    'pipe-union': str | _TextOrStructured,
+}
+
+
+@pytest.mark.parametrize('output_type', TEXT_ALLOWING_OUTPUT_TYPES.values(), ids=TEXT_ALLOWING_OUTPUT_TYPES.keys())
+def test_custom_output_text_text_allowing_union(output_type: OutputSpec[str | _TextOrStructured]):
+    """Regression test for https://github.com/pydantic/pydantic-ai/issues/17700: an output type that also
+    accepts text reaches `TestModel` as `output_mode='tool'` with `allow_text_output=True`, so
+    `custom_output_text` is a valid response."""
+    agent = Agent(TestModel(custom_output_text='custom'), output_type=output_type)
+    assert agent.run_sync('x').output == 'custom'
+
+
+@pytest.mark.parametrize('output_type', TEXT_ALLOWING_OUTPUT_TYPES.values(), ids=TEXT_ALLOWING_OUTPUT_TYPES.keys())
+async def test_custom_output_text_text_allowing_union_stream(output_type: OutputSpec[str | _TextOrStructured]):
+    """The same output types stream `custom_output_text` as their final output."""
+    agent = Agent(TestModel(custom_output_text='custom'), output_type=output_type)
+    async with agent.run_stream('x') as result:
+        assert await result.get_output() == 'custom'
 
 
 def test_custom_output_args():
@@ -201,6 +253,7 @@ def test_custom_output_args():
                         tool_name='final_result',
                         args={'response': ['a', 'b']},
                         tool_call_id='pyd_ai_tool_call_id__final_result',
+                        tool_kind='output',
                     )
                 ],
                 usage=RequestUsage(input_tokens=51, output_tokens=7),
@@ -217,6 +270,7 @@ def test_custom_output_args():
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id='pyd_ai_tool_call_id__final_result',
+                        tool_kind='output',
                         timestamp=IsNow(tz=UTC),
                     )
                 ],
@@ -255,6 +309,7 @@ def test_custom_output_args_model():
                         tool_name='final_result',
                         args={'foo': 'a', 'bar': 1},
                         tool_call_id='pyd_ai_tool_call_id__final_result',
+                        tool_kind='output',
                     )
                 ],
                 usage=RequestUsage(input_tokens=51, output_tokens=6),
@@ -271,6 +326,7 @@ def test_custom_output_args_model():
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id='pyd_ai_tool_call_id__final_result',
+                        tool_kind='output',
                         timestamp=IsNow(tz=UTC),
                     )
                 ],
@@ -305,6 +361,7 @@ def test_output_type():
                         tool_name='final_result',
                         args={'response': ['a', 'a']},
                         tool_call_id='pyd_ai_tool_call_id__final_result',
+                        tool_kind='output',
                     )
                 ],
                 usage=RequestUsage(input_tokens=51, output_tokens=7),
@@ -321,6 +378,7 @@ def test_output_type():
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id='pyd_ai_tool_call_id__final_result',
+                        tool_kind='output',
                         timestamp=IsNow(tz=UTC),
                     )
                 ],
@@ -565,6 +623,127 @@ def test_json_schema_test_data_additional():
     TestModel.model_validate(data)
 
 
+def test_json_schema_test_data_min_properties():
+    """Properties added for `minProperties` get numbered names, so many of them take linear time and memory.
+
+    A name a property already has is skipped, and a closed object gets only the properties it lists.
+    """
+    data = _JsonSchemaTestData({'type': 'object', 'minProperties': 1000}).generate()
+    assert len(data) == 1000
+    assert max(map(len, data)) == len('additionalProperty_1000')
+
+    schema: JsonSchema = {
+        'type': 'object',
+        'properties': {'additionalProperty_1': {'type': 'integer'}},
+        'required': ['additionalProperty_1'],
+        'minProperties': 2,
+    }
+    assert list(_JsonSchemaTestData(schema).generate()) == ['additionalProperty_1', 'additionalProperty_2']
+
+    closed: JsonSchema = {
+        'type': 'object',
+        'properties': {'a': {'type': 'integer'}},
+        'additionalProperties': False,
+        'minProperties': 2,
+    }
+    assert list(_JsonSchemaTestData(closed).generate()) == ['a']
+
+
+def test_json_schema_test_data_min_properties_property_names():
+    """Generator-level: pins the exact keys the `minProperties` fill adds, which a VCR test would not assert.
+
+    The public-API path is covered by `test_testmodel_output_dict_literal_minlen_propertynames_valid`.
+    """
+    schema: JsonSchema = {
+        'type': 'object',
+        'minProperties': 2,
+        'propertyNames': {'enum': ['r', 'b']},
+        'additionalProperties': {'type': 'integer'},
+    }
+    assert _JsonSchemaTestData(schema).generate() == {'r': 0, 'b': 0}
+
+
+def test_json_schema_test_data_min_properties_property_names_exhausted():
+    """`propertyNames` with fewer keys than `minProperties` stops at the last key it can generate.
+
+    Generator-level: through the public API this run only exhausts retries, so the stopping behavior itself
+    is pinned here rather than in a VCR test.
+    """
+    schema: JsonSchema = {
+        'type': 'object',
+        'minProperties': 2,
+        'propertyNames': {'enum': ['r']},
+        'additionalProperties': {'type': 'integer'},
+    }
+    assert _JsonSchemaTestData(schema).generate() == {'r': 0}
+
+
+def test_json_schema_test_data_property_names_single_add_uses_declared_keys():
+    """The single-add path skips keys declared properties already use, and stops when none is left.
+
+    Generator-level: pins which key this call site picks when declared properties occupy enum options; a
+    public-API/VCR test would only assert validity, not the pick.
+    """
+    exhausted: JsonSchema = {
+        'type': 'object',
+        'required': ['r'],
+        'properties': {'r': {'type': 'integer'}},
+        'propertyNames': {'enum': ['r']},
+        'additionalProperties': {'type': 'integer'},
+    }
+    assert _JsonSchemaTestData(exhausted).generate() == {'r': 0}
+
+    optional_taken: JsonSchema = {
+        'type': 'object',
+        'properties': {'r': {'type': 'integer'}},
+        'propertyNames': {'enum': ['r', 'b']},
+        'additionalProperties': {'type': 'integer'},
+    }
+    assert _JsonSchemaTestData(optional_taken).generate() == {'b': 0}
+
+
+def test_json_schema_test_data_property_names_const_and_legacy_fallback():
+    """A `const` key schema generates its key; schemas outside enum/const/format keep the legacy key.
+
+    Generator-level: pins the exact keys for the `const` kind and the scope boundary (unresolvable or
+    non-dict `$ref`, non-str `$ref`, and a `pattern` schema), which a VCR test would not assert; these
+    hand-written schemas cannot come from a Pydantic dict type.
+    """
+    const_schema: JsonSchema = {
+        'type': 'object',
+        'minProperties': 2,
+        'propertyNames': {'const': 'r'},
+        'additionalProperties': {'type': 'integer'},
+    }
+    assert _JsonSchemaTestData(const_schema).generate() == {'r': 0}
+
+    legacy_cases: list[JsonSchema] = [
+        {
+            'type': 'object',
+            'propertyNames': {'type': 'string', 'pattern': '^ad'},
+            'additionalProperties': {'type': 'integer'},
+        },
+        {
+            'type': 'object',
+            'propertyNames': {'$ref': '#/nowhere'},
+            'additionalProperties': {'type': 'integer'},
+        },
+        {
+            'type': 'object',
+            'propertyNames': {'$ref': '#/$defs/Key'},
+            'additionalProperties': {'type': 'integer'},
+            '$defs': {'Key': True},
+        },
+        {
+            'type': 'object',
+            'propertyNames': {'$ref': 123},
+            'additionalProperties': {'type': 'integer'},
+        },
+    ]
+    for schema in legacy_cases:
+        assert _JsonSchemaTestData(schema).generate() == {'additionalProperty': 0}
+
+
 def test_json_schema_test_data_equal_inclusive_bounds():
     class TestModel(BaseModel):
         my_int_eq: Annotated[int, Ge(7), Le(7)]
@@ -594,10 +773,14 @@ def test_json_schema_test_data_narrow_exclusive_bounds():
     )
 
 
-def test_gen_unknown_type():
-    """A hand-written tool schema can name a `type` no Pydantic model emits, so this calls the generator directly."""
-    with pytest.raises(NotImplementedError, match='Unknown type: foo'):
-        _JsonSchemaTestData({'type': 'foo'}).generate()
+@pytest.mark.parametrize('type_', ['foo', []])
+def test_gen_unknown_type(type_: str | list[str]):
+    """A hand-written tool schema can name a `type` no Pydantic model emits, so this calls the generator directly.
+
+    An empty `type` list names no type to generate from.
+    """
+    with pytest.raises(NotImplementedError, match=re.escape(f'Unknown type: {type_}')):
+        _JsonSchemaTestData({'type': type_}).generate()
 
 
 def test_json_schema_number_uses_strictest_bounds():
@@ -610,6 +793,19 @@ def test_json_schema_number_uses_strictest_bounds():
         data = _JsonSchemaTestData(json_schema, seed=seed).generate()
         TestModel.model_validate(data)
     assert _JsonSchemaTestData(json_schema).generate() == snapshot({'lower': 0.75, 'upper': 0.0})
+
+
+def test_int_uses_strictest_bounds():
+    class MyOutput(BaseModel):
+        lower: Annotated[int, Field(ge=0, gt=5)]
+        upper: Annotated[int, Field(le=10, lt=-5)]
+        both: Annotated[int, Field(ge=0, gt=5, le=100, lt=20)]
+
+    agent = Agent(output_type=MyOutput)
+    outputs = [agent.run_sync('hello', model=TestModel(seed=seed)).output for seed in range(3)]
+    assert [(output.lower, output.upper, output.both) for output in outputs] == snapshot(
+        [(6, -6, 6), (7, -7, 7), (8, -8, 8)]
+    )
 
 
 def test_narrow_exclusive_bounds_tool_args():
@@ -631,6 +827,132 @@ def test_json_schema_number_generation():
     assert _JsonSchemaTestData({'type': 'number', 'exclusiveMinimum': 0}).generate() == 1.0
     assert _JsonSchemaTestData({'type': 'number', 'exclusiveMaximum': 0}).generate() == -1.0
     assert _JsonSchemaTestData({'type': 'number'}).generate() == 0.0
+
+
+@pytest.mark.parametrize(
+    ('min_length', 'max_length', 'expected'),
+    [
+        pytest.param(3, 3, snapshot(['aaa', '~~~', 'aba', 'bcb', '~}~']), id='fixed'),
+        pytest.param(None, 1, snapshot(['a', '~', 'a', 'b', '~']), id='max-only'),
+        pytest.param(2, 3, snapshot(['aa', '~~', 'ab', 'bc', '~}']), id='range'),
+    ],
+)
+def test_string_length_bounds_at_high_seeds(min_length: int | None, max_length: int, expected: list[str]):
+    """Regression test for #18209: from seed `len(_chars)` the character a string is built from is itself two characters."""
+
+    class Currency(BaseModel):
+        code: str = Field(min_length=min_length, max_length=max_length)
+
+    base = len(_chars)
+    outputs = [
+        Agent(TestModel(seed=seed), output_type=Currency).run_sync('currency').output.code
+        for seed in (0, base - 1, base, base + 1, base * base - 1)
+    ]
+    assert outputs == expected
+
+
+@pytest.mark.parametrize(
+    ('min_length', 'max_length', 'length'),
+    [
+        pytest.param(2, 2, 2, id='fixed'),
+        pytest.param(None, 1, 1, id='max-only'),
+        pytest.param(2, 3, 2, id='range'),
+    ],
+)
+def test_string_length_bounds_keep_seeds_distinct(min_length: int | None, max_length: int, length: int):
+    """Every seed keeps to the bounds, and gets its own string as far as the length allows.
+
+    A unit test, as this many seeds are too slow to run through an agent.
+    """
+    code: dict[str, object] = {'type': 'string', 'maxLength': max_length}
+    if min_length is not None:
+        code['minLength'] = min_length
+    schema: dict[str, object] = {'type': 'object', 'required': ['code'], 'properties': {'code': code}}
+    codes: list[str] = [_JsonSchemaTestData(schema, seed=seed).generate()['code'] for seed in range(len(_chars) ** 2)]
+    assert {len(value) for value in codes} == {length}
+    assert len(set(codes[: len(_chars) ** length])) == len(_chars) ** length
+
+
+def test_string_length_bounds_that_contradict_each_other():
+    """No string satisfies `minLength` above `maxLength`, so `minLength` wins."""
+    calls: list[str] = []
+
+    def set_code(code: str) -> str:
+        calls.append(code)
+        return 'ok'
+
+    schema: dict[str, object] = {
+        'type': 'object',
+        'required': ['code'],
+        'properties': {'code': {'type': 'string', 'minLength': 3, 'maxLength': 2}},
+    }
+    tool = Tool.from_schema(set_code, name='set_code', description=None, json_schema=schema)
+    Agent(TestModel(seed=94), tools=[tool]).run_sync('currency')
+
+    assert calls == snapshot(['aaaaaa'])
+
+
+@pytest.mark.parametrize(
+    ('min_length', 'max_length', 'seed', 'expected'),
+    [
+        pytest.param(None, 1, len(_chars), 'a', id='max-length-high-seed'),
+        pytest.param(None, 0, 0, '', id='max-length-zero'),
+        pytest.param(3, None, 0, 'aaa', id='min-length'),
+        pytest.param(0, None, 0, 'a', id='min-length-zero'),
+    ],
+)
+def test_untyped_argument_keeps_to_length_bounds(
+    min_length: int | None, max_length: int | None, seed: int, expected: str
+):
+    """A schema without a `type`, as an `Any` field produces, is filled with a string that fits."""
+
+    class Currency(BaseModel):
+        code: Any = Field(min_length=min_length, max_length=max_length)
+
+    result = Agent(TestModel(seed=seed), output_type=Currency).run_sync('currency')
+    assert result.output.code == expected
+
+
+@pytest.mark.parametrize(
+    'code_schema',
+    [
+        pytest.param({'minLength': 2.5}, id='untyped'),
+        pytest.param({'type': 'string', 'minLength': 2.5}, id='string'),
+    ],
+)
+def test_fractional_min_length_is_rounded_up(code_schema: dict[str, object]):
+    calls: list[str] = []
+
+    def set_code(code: str) -> str:
+        calls.append(code)
+        return 'ok'
+
+    schema: dict[str, object] = {'type': 'object', 'required': ['code'], 'properties': {'code': code_schema}}
+    tool = Tool.from_schema(set_code, name='set_code', description=None, json_schema=schema)
+    Agent(TestModel(), tools=[tool]).run_sync('currency')
+
+    assert calls == ['aaa']
+
+
+@pytest.mark.parametrize(
+    ('annotation', 'seed', 'expected'),
+    [
+        pytest.param(Annotated[str | int, Field(max_length=1)], len(_chars), snapshot('a'), id='union-max-length'),
+        pytest.param(Annotated[str | int, Field(min_length=3)], 0, snapshot('aaa'), id='union-min-length'),
+        pytest.param(Annotated[str, Field(max_length=0)], 0, snapshot(''), id='max-length-zero'),
+        pytest.param(
+            Annotated[str, Field(max_length=1, json_schema_extra={'format': 'email'})],
+            len(_chars),
+            snapshot('a'),
+            id='format-longer-than-max-length',
+        ),
+    ],
+)
+def test_string_length_bounds_reach_every_string(annotation: TypeForm[object], seed: int, expected: str):
+    currency = create_model('Currency', code=(annotation, ...))
+
+    output = Agent(TestModel(seed=seed), output_type=currency).run_sync('currency').output
+    assert output.model_dump() == {'code': expected}
 
 
 def test_chars_wrap():
@@ -688,7 +1010,58 @@ def test_falsy_const_tool_args() -> None:
     assert calls == snapshot([{'empty': '', 'flag': False, 'zero': 0}])
 
 
-def test_json_pointer_ref_tool_args() -> None:
+@pytest.mark.parametrize(
+    'schema',
+    [
+        pytest.param(
+            {
+                'type': 'object',
+                'properties': {'from': True, 'to': {'$ref': '#/properties/from'}},
+                'required': ['to'],
+            },
+            id='ref',
+        ),
+        pytest.param(
+            {
+                'type': 'object',
+                'properties': {'from': False, 'to': {'oneOf': [{'$ref': '#/properties/from'}], 'required': ['kind']}},
+                'required': ['to'],
+            },
+            id='one-of-with-required',
+        ),
+    ],
+)
+def test_json_pointer_ref_to_boolean_schema(schema: dict[str, Any]) -> None:
+    """A local JSON-pointer `$ref` to a boolean schema generates the same placeholder as the boolean itself."""
+    calls: list[dict[str, Any]] = []
+
+    def my_tool(**kwargs: Any) -> str:
+        calls.append(kwargs)
+        return 'ok'
+
+    tool = Tool.from_schema(my_tool, name='my_tool', description='d', json_schema=schema)
+    Agent(TestModel(), tools=[tool]).run_sync('hello')
+    assert calls == [{'to': 'a'}]
+
+
+@pytest.mark.parametrize(
+    'name,ref,expected',
+    [
+        pytest.param(
+            'from',
+            '#/properties/from',
+            snapshot([{'from': {'street': 'a', 'city': 'a'}, 'to': {'street': 'a', 'city': 'a'}}]),
+            id='plain',
+        ),
+        pytest.param(
+            'from address',
+            '#/properties/from%20address',
+            snapshot([{'from address': {'street': 'a', 'city': 'a'}, 'to': {'street': 'a', 'city': 'a'}}]),
+            id='percent-encoded',
+        ),
+    ],
+)
+def test_json_pointer_ref_tool_args(name: str, ref: str, expected: list[dict[str, dict[str, str]]]) -> None:
     """A local JSON-pointer `$ref` is followed like a `$defs` one when generating tool arguments.
 
     The MCP TypeScript SDK sends this shape for a zod v3 tool `{ from: Address, to: Address }`: the reused
@@ -712,14 +1085,202 @@ def test_json_pointer_ref_tool_args() -> None:
         description=None,
         json_schema={
             'type': 'object',
-            'properties': {'from': address, 'to': {'$ref': '#/properties/from'}},
-            'required': ['from', 'to'],
+            'properties': {name: address, 'to': {'$ref': ref}},
+            'required': [name, 'to'],
             'additionalProperties': False,
         },
     )
 
     Agent(TestModel(), tools=[tool]).run_sync('hello')
-    assert calls == snapshot([{'from': {'street': 'a', 'city': 'a'}, 'to': {'street': 'a', 'city': 'a'}}])
+    assert calls == expected
+
+
+@pytest.mark.parametrize(
+    'schema,expected',
+    [
+        pytest.param(
+            {
+                'type': 'object',
+                'properties': {'v': {'$ref': '#/$defs/Pet'}},
+                'required': ['v'],
+                '$defs': {
+                    'Pet': {
+                        'properties': {'petType': {'type': 'string'}},
+                        'required': ['petType'],
+                        'discriminator': {'propertyName': 'petType'},
+                        'oneOf': [{'$ref': '#/$defs/Cat'}],
+                    },
+                    'Cat': {
+                        'allOf': [
+                            {'$ref': '#/$defs/Pet'},
+                            {'type': 'object', 'properties': {'meow': {'type': 'boolean'}}},
+                        ]
+                    },
+                },
+            },
+            snapshot({'v': {'petType': 'a'}}),
+            id='subtype-merges-parent-reached-by-ref',
+        ),
+        pytest.param(
+            {
+                '$ref': '#/$defs/A',
+                '$defs': {
+                    'A': {
+                        'type': 'object',
+                        'properties': {'p': {'type': 'integer'}},
+                        'required': ['p'],
+                        'anyOf': [{'allOf': [{'$ref': '#/$defs/A'}]}],
+                    }
+                },
+            },
+            snapshot({'p': 0}),
+            id='self-referencing-any-of',
+        ),
+        pytest.param(
+            {
+                'type': 'object',
+                'properties': {'v': {'allOf': [{'$ref': '#/$defs/%41'}]}},
+                'required': ['v'],
+                '$defs': {
+                    'A': {
+                        'type': 'object',
+                        'properties': {'n': {'allOf': [{'$ref': '#/$defs/A'}]}},
+                        'required': ['n'],
+                    }
+                },
+            },
+            snapshot({'v': 'a'}),
+            id='encoded-member-into-self-requiring-definition',
+        ),
+        pytest.param(
+            {
+                'type': 'object',
+                'properties': {'v': {'allOf': [{'$ref': '#/$defs/%41'}]}},
+                'required': ['v'],
+                '$defs': {
+                    'A': {
+                        'type': 'object',
+                        'properties': {'n': {'$ref': '#/$defs/missing'}},
+                        'required': ['n'],
+                    }
+                },
+            },
+            snapshot({'v': 'a'}),
+            id='encoded-member-into-dangling-ref',
+        ),
+        pytest.param(
+            {
+                'type': 'object',
+                'properties': {'v': {'allOf': [{'$ref': '#/$defs/%41'}]}},
+                'required': ['v'],
+                '$defs': {'A': {'type': 'file'}},
+            },
+            snapshot({'v': 'a'}),
+            id='encoded-member-into-unknown-type',
+        ),
+        pytest.param(
+            {
+                'type': 'object',
+                'properties': {'v': {'allOf': [{'$ref': '#/$defs/%41'}]}},
+                'required': ['v'],
+                '$defs': {
+                    'A': {'type': 'object', 'properties': {'p': {'type': 'integer'}}, 'required': ['p']},
+                },
+            },
+            snapshot({'v': {'p': 0}}),
+            id='encoded-member-resolves',
+        ),
+        pytest.param(
+            {
+                'type': 'object',
+                'properties': {
+                    'tags': {'type': 'array', 'items': {'type': 'string'}, 'uniqueItems': True, 'minItems': 1},
+                    'v': {'allOf': [{'$ref': '#/$defs/%41'}]},
+                },
+                'required': ['tags', 'v'],
+                '$defs': {'A': {'type': 'file'}},
+            },
+            snapshot({'tags': ['a'], 'v': 'b'}),
+            id='seed-restored-before-fallback',
+        ),
+        pytest.param(
+            {
+                'type': 'object',
+                'properties': {'v': {'allOf': [{'$ref': '#/$defs/a%FFb'}]}},
+                'required': ['v'],
+                '$defs': {
+                    'a%FFb': {
+                        'type': 'array',
+                        'items': {'allOf': [{'$ref': '#/%24defs/a%FFb'}]},
+                        'minItems': 1,
+                    }
+                },
+            },
+            snapshot({'v': ['a']}),
+            id='encoded-cycle',
+        ),
+        pytest.param(
+            {
+                'type': 'object',
+                'properties': {'v': {'allOf': [{'$ref': '#/$defs/a%20b'}]}},
+                'required': ['v'],
+                '$defs': {
+                    'a b': {
+                        'type': 'object',
+                        'properties': {'p': {'allOf': [{'$ref': '#/$defs/a%20b'}]}},
+                        'required': ['p'],
+                    }
+                },
+            },
+            snapshot({'v': 'a'}),
+            id='encoded-self-referencing-all-of',
+        ),
+        pytest.param(
+            {
+                'type': 'object',
+                'allOf': [{'$ref': '#/$defs/Base'}],
+                'properties': {
+                    'child': {'$ref': '#/$defs/Base'},
+                    'other': {'allOf': [{'$ref': '#/$defs/Base'}]},
+                },
+                'required': ['child', 'other'],
+                '$defs': {
+                    'Base': {
+                        'type': 'object',
+                        'properties': {'id': {'type': 'integer'}},
+                        'required': ['id'],
+                    }
+                },
+            },
+            snapshot({'id': 0, 'child': {'id': 0}, 'other': {'id': 0}}),
+            id='definition-merged-and-referenced',
+        ),
+        pytest.param(
+            {
+                'type': 'object',
+                'properties': {'v': {'allOf': [{'$ref': '#/$defs/B'}]}},
+                'required': ['v'],
+                '$defs': {
+                    'B': {'allOf': [{'type': 'object', 'properties': {'x': {'type': 'string'}}, 'required': ['x']}]}
+                },
+            },
+            snapshot({'v': {'x': 'a'}}),
+            id='nested-all-of-in-definition',
+        ),
+    ],
+)
+def test_json_schema_test_data_output(schema: JsonSchema, expected: dict[str, Any]) -> None:
+    """Generated values for schemas that complete on `main` stay what `main` generates, unless a decoded `$ref` resolves.
+
+    A `$ref` that resolves only once its `%XX` escapes are decoded can lead into a cycle, a dangling `$ref` or a
+    definition that cannot generate. Generation then reads every `$ref` as written, which is `main`'s reading, so
+    these schemas keep `main`'s values: an `allOf` member whose `$ref` `main` could not resolve is skipped, and a
+    subtype that merges a parent reached by `$ref` keeps the parent's properties. Where the decoded reading
+    generates, the member merges.
+
+    Unit test: generation is exercised directly, since no recorded request is involved and a tool run would only add the agent loop around the same call.
+    """
+    assert _JsonSchemaTestData(schema).generate() == expected
 
 
 def test_list_form_items_tool_args() -> None:
@@ -796,6 +1357,91 @@ def test_boolean_schema_tool_args() -> None:
     assert calls == snapshot([{'anything': 'a', 'pair': ['a', 0]}])
 
 
+def test_int_hand_written_bounds_tool_args() -> None:
+    """Integer arguments are integers inside the unusual bounds a hand-written tool schema can carry.
+
+    Pydantic never emits a fractional, infinite, null or draft-4 boolean bound for an `int` field.
+    """
+    calls: list[dict[str, Any]] = []
+
+    def bounded_tool(**kwargs: Any) -> str:
+        calls.append(kwargs)
+        return 'ok'
+
+    properties = {
+        'collapsed': {'type': 'integer', 'minimum': 1, 'maximum': 1, 'exclusiveMinimum': 0.5},
+        'narrow': {'type': 'integer', 'minimum': 0, 'maximum': 1, 'exclusiveMinimum': 0.5},
+        'exclusive': {'type': 'integer', 'exclusiveMinimum': 0.5},
+        'inclusive_lower': {'type': 'integer', 'minimum': 2.5},
+        'inclusive_upper': {'type': 'integer', 'maximum': -2.5},
+        'unbounded': {'type': 'integer', 'minimum': 0, 'maximum': float('inf')},
+        'null_bound': {'type': 'integer', 'minimum': None, 'maximum': 3},
+        'draft4_exclusive': {'type': 'integer', 'minimum': -5, 'maximum': 0, 'exclusiveMinimum': False},
+        'huge': {'type': 'integer', 'minimum': 0, 'maximum': 10**400},
+    }
+    schema = {'type': 'object', 'properties': properties, 'required': list(properties)}
+    tool = Tool.from_schema(
+        bounded_tool, name='bounded_tool', description='Takes bounded integers.', json_schema=schema
+    )
+    Agent(TestModel(), tools=[tool]).run_sync('hello')
+    assert calls == snapshot(
+        [
+            {
+                'collapsed': 1,
+                'narrow': 1,
+                'exclusive': 1,
+                'inclusive_lower': 3,
+                'inclusive_upper': -3,
+                'unbounded': 0,
+                'null_bound': 3,
+                'draft4_exclusive': -5,
+                'huge': 0,
+            }
+        ]
+    )
+
+
+@pytest.mark.parametrize(
+    'seed,expected',
+    [
+        (0, snapshot({'nullable': 'a', 'null_first': None, 'multi': 3, 'list': [0], 'obj': {'x': False}})),
+        (1, snapshot({'nullable': None, 'null_first': 'b', 'multi': 'bb', 'list': None, 'obj': None})),
+    ],
+)
+def test_tool_type_list_args(seed: int, expected: dict[str, object]) -> None:
+    """The seed picks one member of a JSON Schema `type` list, as it picks an `anyOf` member.
+
+    The picked type keeps the sibling keywords (`minimum`, `minLength`, `items`, `properties`), and type lists
+    nested under `items` and an object property are generated the same way. `TestModel` makes no provider
+    request, so there is nothing to record.
+    """
+    calls: list[dict[str, object]] = []
+
+    def lookup(**kwargs: object) -> str:
+        calls.append(kwargs)
+        return 'ok'
+
+    schema: dict[str, object] = {
+        'type': 'object',
+        'properties': {
+            'nullable': {'type': ['string', 'null']},
+            'null_first': {'type': ['null', 'string']},
+            'multi': {'type': ['integer', 'string'], 'minimum': 3, 'minLength': 2},
+            'list': {'type': ['array', 'null'], 'minItems': 1, 'items': {'type': ['integer', 'null']}},
+            'obj': {
+                'type': ['object', 'null'],
+                'properties': {'x': {'type': ['boolean', 'null']}},
+                'required': ['x'],
+            },
+        },
+        'required': ['nullable', 'null_first', 'multi', 'list', 'obj'],
+    }
+    tool = Tool.from_schema(lookup, name='lookup', description='Look something up.', json_schema=schema)
+    Agent(TestModel(seed=seed), tools=[tool]).run_sync('hello')
+
+    assert calls == [expected]
+
+
 @pytest.mark.parametrize(
     'content',
     [
@@ -813,7 +1459,7 @@ def test_different_content_input(content: AudioUrl | VideoUrl | ImageUrl | Binar
 
 
 def test_int_inclusive_upper_bound_reachable():
-    """Plain inclusive integer ranges include their ceiling without changing other ranges."""
+    """Plain inclusive integer ranges reach their ceiling, and the ranges here with an exclusive key don't."""
 
     class MyOutput(BaseModel):
         integer: Annotated[int, Field(ge=2, le=5)]
@@ -834,7 +1480,7 @@ def test_int_inclusive_upper_bound_reachable():
             output.number,
         )
         for output in outputs
-    ] == snapshot([(2, 2, 2, 2, 2.0), (3, 3, 3, 3, 3.0), (4, 4, 4, 4, 4.0), (5, 5, 2, 2, 2.0)])
+    ] == snapshot([(2, 2, 2, 2, 2.0), (3, 3, 3, 3, 3.0), (4, 4, 4, 2, 4.0), (5, 5, 2, 3, 2.0)])
 
     def generated_values(minimum: float, maximum: float, seeds: list[int]) -> list[Any]:
         schema = {
@@ -844,8 +1490,8 @@ def test_int_inclusive_upper_bound_reachable():
         }
         return [_JsonSchemaTestData(schema, seed=seed).generate()['value'] for seed in seeds]
 
-    assert generated_values(2.5, 5.5, list(range(4))) == [2.5, 3.5, 4.5, 2.5]
-    assert generated_values(2.0, 5.5, list(range(5))) == [2.0, 3.0, 4.0, 5.0, 2.5]
+    assert generated_values(2.5, 5.5, list(range(4))) == [3, 4, 5, 3]
+    assert generated_values(2.0, 5.5, list(range(5))) == [2, 3, 4, 5, 2]
     assert generated_values(0.0, 1e20, [10**20]) == [10**20]
 
 
@@ -1003,3 +1649,618 @@ def test_structured_dict_oneof_beside_type():
     result = agent.run_sync('hello')
 
     assert result.output == snapshot({'a': 0})
+
+
+def _get_city(city: str, country: str) -> str:
+    return f'{city}, {country}'
+
+
+def _get_weather(city: str, days: int) -> str:
+    return f'sunny in {city} for {days} days'
+
+
+class _City(BaseModel):
+    city: str
+    country: str
+
+
+@dataclasses.dataclass(frozen=True)
+class UsageCase:
+    id: str
+    response_usages: list[RequestUsage]
+    total: RunUsage
+    tools: tuple[Callable[..., str], ...] = ()
+    output_type: type[str] | type[_City] = str
+    custom_output_text: str | None = None
+
+
+USAGE_CASES = [
+    UsageCase(
+        id='text',
+        response_usages=snapshot([RequestUsage(input_tokens=51, output_tokens=4)]),
+        total=snapshot(RunUsage(input_tokens=51, output_tokens=4, requests=1)),
+    ),
+    UsageCase(
+        id='one_tool',
+        tools=(_get_city,),
+        response_usages=snapshot(
+            [RequestUsage(input_tokens=51, output_tokens=7), RequestUsage(input_tokens=53, output_tokens=12)]
+        ),
+        total=snapshot(RunUsage(input_tokens=104, output_tokens=19, requests=2, tool_calls=1)),
+    ),
+    UsageCase(
+        id='two_tools',
+        tools=(_get_city, _get_weather),
+        response_usages=snapshot(
+            [RequestUsage(input_tokens=51, output_tokens=13), RequestUsage(input_tokens=59, output_tokens=25)]
+        ),
+        total=snapshot(RunUsage(input_tokens=110, output_tokens=38, requests=2, tool_calls=2)),
+    ),
+    UsageCase(
+        id='output_tool',
+        output_type=_City,
+        response_usages=snapshot([RequestUsage(input_tokens=51, output_tokens=7)]),
+        total=snapshot(RunUsage(input_tokens=51, output_tokens=7, requests=1)),
+    ),
+    UsageCase(
+        id='text_with_delimiters',
+        custom_output_text='Paris, France.',
+        response_usages=snapshot([RequestUsage(input_tokens=51, output_tokens=3)]),
+        total=snapshot(RunUsage(input_tokens=51, output_tokens=3, requests=1)),
+    ),
+]
+
+
+@pytest.mark.parametrize('case', [pytest.param(case, id=case.id) for case in USAGE_CASES])
+async def test_usage_consistent_across_run_modes(case: UsageCase):
+    """Regression test for #11854: streamed `TestModel` usage equals `run()` usage, per response and in total."""
+    agent = Agent(TestModel(custom_output_text=case.custom_output_text), output_type=case.output_type, tools=case.tools)
+    usages: dict[str, tuple[list[RequestUsage], RunUsage]] = {}
+
+    run_result = await agent.run('hello')
+    usages['run'] = ([m.usage for m in run_result.all_messages() if isinstance(m, ModelResponse)], run_result.usage)
+
+    async with agent.run_stream('hello') as stream_result:
+        await stream_result.get_output()
+    usages['run_stream'] = (
+        [m.usage for m in stream_result.all_messages() if isinstance(m, ModelResponse)],
+        stream_result.usage,
+    )
+
+    async with agent.run_stream_events('hello') as event_stream:
+        async for event in event_stream:
+            if isinstance(event, AgentRunResultEvent):
+                usages['run_stream_events'] = (
+                    [m.usage for m in event.result.all_messages() if isinstance(m, ModelResponse)],
+                    event.result.usage,
+                )
+
+    async with agent.iter('hello') as agent_run:
+        async for node in agent_run:
+            if Agent.is_model_request_node(node):
+                async with node.stream(agent_run.ctx) as request_stream:
+                    async for _ in request_stream:
+                        pass
+    assert agent_run.result is not None
+    usages['iter_node_stream'] = (
+        [m.usage for m in agent_run.result.all_messages() if isinstance(m, ModelResponse)],
+        agent_run.result.usage,
+    )
+
+    run_response_usages, run_total = usages['run']
+    assert run_response_usages == case.response_usages
+    assert run_total == case.total
+    assert usages == dict.fromkeys(['run', 'run_stream', 'run_stream_events', 'iter_node_stream'], usages['run'])
+
+
+class _Inner(BaseModel):
+    x: int
+
+
+class _Tree(BaseModel):
+    children: list[_Tree] = []
+
+
+class _Color(Enum):
+    RED = 'r'
+    BLUE = 'b'
+
+
+TEST_MODEL_TYPES: dict[str, TypeForm[object]] = {
+    'int': int,
+    'int_multiple_of': Annotated[int, Field(multiple_of=7)],
+    'int_multiple_of_bounded': Annotated[int, Field(multiple_of=7, ge=10, le=30)],
+    'int_exclusive_bounds': Annotated[int, Field(gt=3, lt=6)],
+    'float_multiple_of': Annotated[float, Field(multiple_of=0.5, gt=1)],
+    'float_exclusive_bounds': Annotated[float, Field(gt=0.1, lt=0.2)],
+    'decimal': Decimal,
+    'str_length': Annotated[str, Field(min_length=2, max_length=3)],
+    'str_pattern': Annotated[str, Field(pattern=r'^\d{3}$')],
+    'email': EmailStr,
+    'url': AnyUrl,
+    'uuid': UUID,
+    'datetime': datetime,
+    'date': date,
+    'time': time,
+    'timedelta': timedelta,
+    'ipv4': IPv4Address,
+    'ipv6': IPv6Address,
+    'bytes': bytes,
+    'secret': SecretStr,
+    'dict_min_length': Annotated[dict[str, int], Field(min_length=2)],
+    'dict_max_length_0': Annotated[dict[str, int], Field(max_length=0)],
+    'list_length': Annotated[list[int], Field(min_length=2, max_length=3)],
+    'set': set[int],
+    'frozenset_min_length': Annotated[frozenset[int], Field(min_length=2)],
+    'tuple': tuple[int, str],
+    'tuple_variadic': tuple[int, ...],
+    'literal': Literal['a', 'b'],
+    'enum': _Color,
+    'optional': int | None,
+    'union': int | str,
+    'model': _Inner,
+    'recursive_model': _Tree,
+    'list_of_models': list[_Inner],
+    'bool': bool,
+    'none': None,
+}
+"""Field types whose Pydantic schemas `TestModel` has to generate valid arguments for."""
+
+_LEAF: JsonSchema = {'type': 'string', 'minLength': 1}
+
+TEST_MODEL_SCHEMAS: dict[str, JsonSchema] = {
+    'allOf': {'allOf': [{'type': 'integer', 'minimum': 3}]},
+    'allOf-ref': {'allOf': [{'$ref': '#/$defs/Leaf'}], 'description': 'A leaf'},
+    'allOf-properties': {'allOf': [{'type': 'object', 'properties': {'a': _LEAF}, 'required': ['a']}]},
+    'allOf-boolean': {'allOf': [True, {'type': 'integer'}]},
+    'allOf-ref-to-boolean': {'allOf': [{'$ref': '#/$defs/Flag'}, {'type': 'integer'}]},
+    'allOf-ref-to-ref': {'type': 'string', 'allOf': [{'$ref': '#/$defs/Alias'}]},
+    'allOf-anyOf': {'type': 'string', 'allOf': [{'anyOf': [{'type': 'string'}, {'type': 'integer'}]}]},
+    'allOf-repeated-bound': {'allOf': [{'type': 'integer', 'minimum': -10}, {'type': 'integer', 'minimum': 0}]},
+    'allOf-repeated-property': {
+        'allOf': [
+            {'type': 'object', 'properties': {'a': {'type': 'integer', 'minimum': -10}}, 'required': ['a']},
+            {'properties': {'a': {'type': 'integer', 'minimum': 0}}},
+        ]
+    },
+    'minProperties': {'type': 'object', 'minProperties': 1},
+    'minProperties-optional': {'type': 'object', 'properties': {'a': _LEAF}, 'minProperties': 1},
+    'minProperties-declared-name': {
+        'type': 'object',
+        'properties': {'additionalProperty_1': {'$ref': '#/$defs/Count'}},
+        'minProperties': 1,
+    },
+    'maxProperties': {'type': 'object', 'additionalProperties': True, 'maxProperties': 0},
+    'multipleOf-within-exclusive': {'type': 'integer', 'multipleOf': 5, 'exclusiveMinimum': 5, 'exclusiveMaximum': 11},
+    'multipleOf-below-maximum': {'type': 'integer', 'multipleOf': 5, 'maximum': 8},
+    'multipleOf-fractional-integer': {'type': 'integer', 'multipleOf': 2.5, 'minimum': 0, 'maximum': 10},
+    'multipleOf-fractional-integer-off-the-adjacent-multiples': {
+        'type': 'integer',
+        'multipleOf': 1.5,
+        'minimum': 1,
+        'maximum': 4,
+    },
+    'multipleOf-integer-too-large-for-a-float': {'type': 'integer', 'multipleOf': 3, 'minimum': 10**400},
+    'multipleOf-fractional-number': {'type': 'number', 'multipleOf': 0.5, 'minimum': 0.3},
+    'format-longer-than-maxLength': {'type': 'string', 'format': 'uri', 'maxLength': 3},
+    'not': {'type': 'string', 'not': {'const': 'a'}},
+}
+"""Hand-written schemas Pydantic doesn't generate, for the keywords `TestModel` handles."""
+
+_TEST_MODEL_DEFS: JsonSchema = {
+    'Leaf': _LEAF,
+    'Flag': True,
+    'Alias': {'$ref': '#/$defs/TwoCharacters'},
+    'TwoCharacters': {'minLength': 2},
+    'Count': {'type': 'integer'},
+}
+"""Definitions beside `TEST_MODEL_SCHEMAS`."""
+
+UNSUPPORTED_KEYWORDS = {
+    'pattern': 'Generating a string that matches a regular expression needs a regex-inverting dependency.',
+    'not': 'Only the schema itself drives generation, so a value can match what `not` rejects.',
+}
+"""Keywords `TestModel` doesn't generate for, so a schema using one can get an argument it rejects."""
+
+PYDANTIC_STRICTER = {
+    'decimal': "`Decimal`'s schema accepts any string, so `TestModel` can generate one that isn't a number.",
+}
+"""Types whose schema accepts an argument their Pydantic validation rejects, which an entry expects."""
+
+_FORMATS = FormatChecker(formats=('date', 'email', 'ipv4', 'ipv6', 'uuid'))
+"""The formats `jsonschema` checks with the standard library alone, so the result doesn't depend on what's installed."""
+
+
+def _arguments_schema(field: JsonSchema, defs: JsonSchema) -> JsonSchema:
+    """A tool's arguments schema, with `field` as its one required property."""
+    return {'type': 'object', 'properties': {'field': field}, 'required': ['field'], '$defs': defs}
+
+
+def _test_model_schemas() -> Iterator[tuple[str, JsonSchema, TypeAdapter[object] | None]]:
+    for name, field_type in TEST_MODEL_TYPES.items():
+        adapter = TypeAdapter[object](field_type)
+        field_schema = adapter.json_schema()
+        defs = field_schema.pop('$defs', {})
+        yield name, _arguments_schema(field_schema, defs), adapter
+    for name, field_schema in TEST_MODEL_SCHEMAS.items():
+        yield name, _arguments_schema(field_schema, _TEST_MODEL_DEFS), None
+
+
+def _keywords(schema: Subschema) -> Iterator[str]:
+    """Every keyword in `schema` and its subschemas."""
+    if isinstance(schema, dict):
+        yield from schema
+        for subschema in iter_subschemas(schema):
+            yield from _keywords(subschema)
+
+
+class _RecursiveSchemaNode(BaseModel):
+    name: str
+    children: list[_RecursiveSchemaNode]
+
+
+class _RecursiveSchemaOptionalNode(BaseModel):
+    name: str
+    parent: _RecursiveSchemaOptionalNode | None
+
+
+class _RecursiveSchemaMappingNode(BaseModel):
+    name: str
+    children: dict[str, _RecursiveSchemaMappingNode]
+
+
+class _RecursiveSchemaLeaf(BaseModel):
+    name: str
+
+
+class _RecursiveSchemaBranch(BaseModel):
+    name: str
+    child: _RecursiveSchemaBranch | _RecursiveSchemaLeaf
+
+
+def test_recursive_schema_tool_args():
+    generated_nodes: list[_RecursiveSchemaNode] = []
+
+    def plant(left: _RecursiveSchemaNode, right: _RecursiveSchemaNode) -> str:
+        generated_nodes.extend((left, right))
+        return f'{len(left.children)}:{len(right.children)}'
+
+    result = Agent(TestModel(), tools=[plant]).run_sync('hello')
+
+    assert result.output == snapshot('{"plant":"0:0"}')
+    assert generated_nodes == [
+        _RecursiveSchemaNode(name='a', children=[]),
+        _RecursiveSchemaNode(name='a', children=[]),
+    ]
+
+
+def test_recursive_schema_structured_output():
+    result = Agent(TestModel(), output_type=_RecursiveSchemaOptionalNode).run_sync('hello')
+
+    assert result.output == _RecursiveSchemaOptionalNode(name='a', parent=None)
+
+
+def test_recursive_schema_additional_properties():
+    generated_nodes: list[_RecursiveSchemaMappingNode] = []
+
+    def inspect(node: _RecursiveSchemaMappingNode) -> None:
+        generated_nodes.append(node)
+
+    Agent(TestModel(), tools=[inspect]).run_sync('hello')
+
+    assert generated_nodes == [_RecursiveSchemaMappingNode(name='a', children={})]
+
+
+def test_recursive_schema_union():
+    result = Agent(TestModel(), output_type=_RecursiveSchemaBranch).run_sync('hello')
+
+    assert result.output == _RecursiveSchemaBranch(name='a', child=_RecursiveSchemaLeaf(name='a'))
+
+
+class _RecursiveDiscriminatedLeaf(BaseModel):
+    kind: Literal['leaf'] = 'leaf'
+    name: str
+
+
+class _RecursiveDiscriminatedBranch(BaseModel):
+    kind: Literal['branch'] = 'branch'
+    child: Annotated[_RecursiveDiscriminatedBranch | _RecursiveDiscriminatedLeaf, Field(discriminator='kind')]
+
+
+class _RecursiveDiscriminatedRoot(BaseModel):
+    node: Annotated[_RecursiveDiscriminatedBranch | _RecursiveDiscriminatedLeaf, Field(discriminator='kind')]
+
+
+def test_recursive_discriminated_union_schema():
+    result = Agent(TestModel(), output_type=_RecursiveDiscriminatedRoot).run_sync('hello')
+
+    assert result.output == _RecursiveDiscriminatedRoot(
+        node=_RecursiveDiscriminatedBranch(
+            child=_RecursiveDiscriminatedLeaf(name='a'),
+        )
+    )
+
+
+class _RecursiveRequiredSelf(BaseModel):
+    a: _RecursiveRequiredSelf
+
+
+class _RecursiveAnyOfFallback(BaseModel):
+    x: _RecursiveRequiredSelf | str
+
+
+def test_recursive_schema_any_of_fallback_when_required_key_is_unproductive():
+    result = Agent(TestModel(), output_type=_RecursiveAnyOfFallback).run_sync('hello')
+
+    assert result.output == _RecursiveAnyOfFallback(x='a')
+
+
+def test_recursive_schema_generation_step_budget(monkeypatch: pytest.MonkeyPatch):
+    """Drive the private generator directly: this hand-written `$defs` cycle has no typed-model equivalent, no
+    request is involved, and an agent run would only wrap the same call in retries."""
+    monkeypatch.setattr('pydantic_ai.models.test._MAX_GENERATION_STEPS', 5)
+    defs = {f'D{i}': {'anyOf': [{'$ref': f'#/$defs/D{(i + 1) % 6}'} for _ in range(3)]} for i in range(6)}
+    with pytest.raises(UserError, match='within 5 steps'):
+        _JsonSchemaTestData({'$defs': defs, '$ref': '#/$defs/D0'}).generate()
+
+
+def test_recursive_schema_generation_stops_at_unproductive_branches():
+    """Drive the private generator directly: these hand-written schemas pin raw generator results (sentinel
+    propagation as `UserError`, valid empty containers) that no request is involved in producing."""
+    recursive_any_of: JsonSchema = {
+        '$defs': {'Node': {'anyOf': [{'$ref': '#/$defs/Node'}]}},
+        '$ref': '#/$defs/Node',
+    }
+    with pytest.raises(UserError, match='no finite instance'):
+        _JsonSchemaTestData(recursive_any_of).generate()
+
+    recursive_min_properties: JsonSchema = {
+        '$defs': {
+            'Node': {
+                'type': 'object',
+                'minProperties': 1,
+                'additionalProperties': {'$ref': '#/$defs/Node'},
+            }
+        },
+        '$ref': '#/$defs/Node',
+    }
+    with pytest.raises(UserError, match='no finite instance'):
+        _JsonSchemaTestData(recursive_min_properties).generate()
+
+    recursive_prefix_items: JsonSchema = {
+        '$defs': {'Node': {'type': 'array', 'prefixItems': [{'$ref': '#/$defs/Node'}]}},
+        '$ref': '#/$defs/Node',
+    }
+    assert _JsonSchemaTestData(recursive_prefix_items).generate() == []
+
+    recursive_prefix_min_items: JsonSchema = {
+        '$defs': {'Node': {'type': 'array', 'prefixItems': [{'$ref': '#/$defs/Node'}], 'minItems': 1}},
+        '$ref': '#/$defs/Node',
+    }
+    with pytest.raises(UserError, match='no finite instance'):
+        _JsonSchemaTestData(recursive_prefix_min_items).generate()
+
+    recursive_min_items: JsonSchema = {
+        '$defs': {'Node': {'type': 'array', 'minItems': 1, 'items': {'$ref': '#/$defs/Node'}}},
+        '$ref': '#/$defs/Node',
+    }
+    with pytest.raises(UserError, match='no finite instance'):
+        _JsonSchemaTestData(recursive_min_items).generate()
+
+    # An unproductive prefix slot ends the array there; the `items` value must not spill into it.
+    prefix_then_items: JsonSchema = {
+        '$defs': {
+            'N': {
+                'type': 'object',
+                'required': ['a'],
+                'properties': {'a': {'$ref': '#/$defs/N'}},
+            }
+        },
+        'type': 'array',
+        'prefixItems': [{'$ref': '#/$defs/N'}],
+        'items': {'type': 'integer'},
+    }
+    assert _JsonSchemaTestData(prefix_then_items).generate() == []
+
+    # Every `oneOf` member is unproductive, so generation ends with no finite instance.
+    recursive_one_of: JsonSchema = {
+        '$defs': {
+            'Node': {
+                'type': 'object',
+                'required': ['a'],
+                'properties': {'a': {'$ref': '#/$defs/Node'}},
+            }
+        },
+        'oneOf': [{'$ref': '#/$defs/Node'}],
+    }
+    with pytest.raises(UserError, match='no finite instance'):
+        _JsonSchemaTestData(recursive_one_of).generate()
+
+    # The `propertyNames` filler is recursive too, so `minProperties` cannot be reached through it either.
+    recursive_property_names: JsonSchema = {
+        '$defs': {
+            'Node': {
+                'type': 'object',
+                'propertyNames': {'enum': ['a', 'b']},
+                'additionalProperties': {'$ref': '#/$defs/Node'},
+                'minProperties': 1,
+            }
+        },
+        '$ref': '#/$defs/Node',
+    }
+    with pytest.raises(UserError, match='no finite instance'):
+        _JsonSchemaTestData(recursive_property_names).generate()
+
+
+def test_percent_encoded_ref_cycle_falls_back_to_as_written_reading():
+    """Drive the private generator directly: the percent-encoded `$defs` name is a hand-written schema shape with
+    no typed-model equivalent, and no request is involved in pinning the fallback reading.
+
+    The decoded reading resolves `#/$defs/y%20z` to the cyclic `y z` definition, so generation stops at the
+    recursive sentinel; the as-written retry then finds no `y%20z` member and its `KeyError` is final, as on
+    `main`. Without the retry the sentinel would surface as a `UserError` instead.
+    """
+    schema: JsonSchema = {
+        '$defs': {'y z': {'$ref': '#/$defs/y%20z'}},
+        '$ref': '#/$defs/y%20z',
+    }
+    with pytest.raises(KeyError, match=r'y%20z'):
+        _JsonSchemaTestData(schema).generate()
+
+
+@pytest.mark.parametrize(
+    'items',
+    [
+        pytest.param({'type': 'integer'}, id='plain'),
+        pytest.param({'anyOf': [{'type': 'integer'}, {'type': 'string'}]}, id='anyOf'),
+    ],
+)
+def test_generation_step_budget_does_not_cap_finite_schemas(monkeypatch: pytest.MonkeyPatch, items: JsonSchema):
+    """Drive the private generator directly: pinning the budget against first-choice evaluations needs a patched
+    limit and a shrunk input, which no agent run can express; no request is involved."""
+    monkeypatch.setattr('pydantic_ai.models.test._MAX_GENERATION_STEPS', 5)
+    schema: JsonSchema = {'type': 'array', 'items': items, 'minItems': 6}
+    generated = _JsonSchemaTestData(schema).generate()
+
+    assert len(generated) == 6
+
+
+@pytest.mark.parametrize(
+    ('output_type', 'expected'),
+    [
+        pytest.param(dict[_Color, int], {_Color.RED: 0}, id='enum'),
+        pytest.param(dict[Literal['r', 'b'], int], {'r': 0}, id='literal'),
+        pytest.param(dict[UUID, int], {UUID(int=0): 0}, id='uuid'),
+    ],
+)
+def test_testmodel_output_dict_propertynames_valid(output_type: TypeForm[object], expected: object):
+    result = Agent(TestModel(), output_type=output_type).run_sync('hello')
+    assert result.output == expected
+
+
+def test_testmodel_output_dict_literal_minlen_propertynames_valid():
+    result = Agent(TestModel(), output_type=Annotated[dict[Literal['r', 'b'], int], MinLen(2)]).run_sync('hello')
+    assert result.output == {'r': 0, 'b': 0}
+
+
+def test_testmodel_tool_argument_dict_enum_propertynames_valid():
+    calls: list[dict[_Color, int]] = []
+
+    def paint(counts: dict[_Color, int]) -> None:
+        calls.append(counts)
+
+    Agent(TestModel(), tools=[paint]).run_sync('hello')
+    assert calls == [{_Color.RED: 0}]
+
+
+@pytest.mark.parametrize(
+    ('name', 'schema', 'adapter'), [pytest.param(*case, id=case[0]) for case in _test_model_schemas()]
+)
+def test_test_model_arguments_validate(name: str, schema: JsonSchema, adapter: TypeAdapter[object] | None):
+    """`TestModel`'s arguments for each seed validate against their schema, and against the Pydantic type behind it.
+
+    A schema using an `UNSUPPORTED_KEYWORDS` keyword, or a `PYDANTIC_STRICTER` type, is expected to get an invalid
+    argument for some seed, so the entry has to go once `TestModel` generates valid ones.
+    """
+    invalid: dict[int, list[str]] = {}
+    for seed in range(3):
+        arguments = _JsonSchemaTestData(schema, seed).generate()
+        errors = [
+            error.message for error in validator_for(schema)(schema, format_checker=_FORMATS).iter_errors(arguments)
+        ]
+        if adapter is not None:
+            try:
+                # Tool arguments arrive as JSON, so they're validated in JSON mode.
+                adapter.validate_json(json.dumps(arguments['field']))
+            except ValidationError as e:
+                errors.extend(error['msg'] for error in e.errors())
+        if errors:
+            invalid[seed] = errors
+    if expected := sorted(UNSUPPORTED_KEYWORDS.keys() & set(_keywords(schema))) or PYDANTIC_STRICTER.get(name):
+        assert invalid, f'`TestModel` now generates valid arguments for `{name}`: remove the entry for {expected}'
+    else:
+        assert not invalid, f'`TestModel` generates invalid arguments for `{name}`: {invalid}'
+
+
+@pytest.mark.parametrize(
+    'schema',
+    [
+        pytest.param(_arguments_schema({'allOf': [{'$ref': '#/$defs/Missing'}]}, {}), id='allOf-missing-ref'),
+        pytest.param(
+            _arguments_schema({'$ref': '#/$defs/Loop'}, {'Loop': {'allOf': [{'$ref': '#/$defs/Loop'}]}}),
+            id='allOf-cycle',
+        ),
+        pytest.param(
+            _arguments_schema({'type': 'number', 'multipleOf': 3e-308, 'minimum': 1e10}, {}), id='multipleOf-overflows'
+        ),
+        pytest.param(_arguments_schema({'type': 'string', 'allOf': True}, {}), id='allOf-not-a-list'),
+        pytest.param(
+            _arguments_schema({'type': 'string', 'allOf': [{'allOf': None}]}, {}), id='nested-allOf-not-a-list'
+        ),
+        pytest.param(_arguments_schema({'type': 'string', 'allOf': [{'$ref': 5}]}, {}), id='allOf-ref-not-a-string'),
+        pytest.param(
+            {**_arguments_schema({'type': 'string', 'allOf': [{'$ref': '#/$defs/Leaf'}]}, {}), '$defs': []},
+            id='defs-not-an-object',
+        ),
+        pytest.param(
+            _arguments_schema({'type': 'string', 'allOf': [{'properties': 5, 'required': 5}]}, {}),
+            id='allOf-member-properties-not-an-object',
+        ),
+        pytest.param(_arguments_schema({'type': 'string', 'format': ['email']}, {}), id='format-not-a-string'),
+        pytest.param(
+            _arguments_schema({'type': 'string', 'format': 'email', 'maxLength': '3'}, {}),
+            id='format-length-not-a-number',
+        ),
+        pytest.param(_arguments_schema({'type': 'object', 'minProperties': '1'}, {}), id='minProperties-not-a-number'),
+        pytest.param(
+            _arguments_schema({'type': 'object', 'additionalProperties': True, 'maxProperties': '0'}, {}),
+            id='maxProperties-not-a-number',
+        ),
+        pytest.param(
+            _arguments_schema({'type': 'integer', 'multipleOf': 2.5, 'minimum': 10**400}, {}),
+            id='multipleOf-fractional-step-for-an-integer-too-large-for-a-float',
+        ),
+        pytest.param(
+            _arguments_schema({'type': 'integer', 'multipleOf': float('inf'), 'minimum': 1}, {}),
+            id='multipleOf-infinite',
+        ),
+        pytest.param(
+            _arguments_schema(
+                {'$ref': '#/$defs/Filter'},
+                {
+                    'Filter': {
+                        'type': 'object',
+                        'properties': {
+                            'and': {'type': 'array', 'items': {'$ref': '#/$defs/Filter'}},
+                            'eq': {'type': 'string'},
+                        },
+                        'minProperties': 1,
+                    }
+                },
+            ),
+            id='minProperties-recursive',
+        ),
+    ],
+)
+def test_test_model_generates_for_schemas_it_cant_satisfy(schema: JsonSchema):
+    """`TestModel` still generates arguments where `allOf`, `multipleOf`, `format` or an object size bound can't be
+    honored, as it did when it ignored them, rather than raising."""
+    assert 'field' in _JsonSchemaTestData(schema).generate()
+
+
+@pytest.mark.parametrize(
+    ('fmt', 'seed', 'expected'),
+    [
+        pytest.param('uuid', -1, 'ffffffff-ffff-ffff-ffff-ffffffffffff', id='uuid-negative'),
+        pytest.param('duration', -1, 'PT1S', id='duration-negative'),
+        pytest.param('date', 10**7, '9405-01-28', id='date-past-9999'),
+        pytest.param('date-time', -(10**7), '4641-12-04T00:00:00Z', id='date-time-before-year-1'),
+    ],
+)
+def test_test_model_generates_a_format_for_any_seed(fmt: str, seed: int, expected: str):
+    """A seed outside what a format holds, like a negative UUID or a date past 9999, still gets a value of it.
+
+    `jsonschema` checks neither `duration` nor `date-time` without extra packages, so the values are pinned here.
+    """
+    schema = _arguments_schema({'type': 'string', 'format': fmt}, {})
+    assert _JsonSchemaTestData(schema, seed=seed).generate() == {'field': expected}

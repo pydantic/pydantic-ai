@@ -97,7 +97,7 @@ class TestEmbeddingModel(EmbeddingModel):
         dimensions = settings.get('dimensions') or self._dimensions
 
         return EmbeddingResult(
-            embeddings=[[1.0] * dimensions] * len(inputs),
+            embeddings=[[1.0] * dimensions for _ in inputs],
             inputs=inputs,
             input_type=input_type,
             usage=RequestUsage(input_tokens=sum(_estimate_tokens(text) for text in inputs)),

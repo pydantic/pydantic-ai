@@ -2,12 +2,14 @@
 
 from __future__ import annotations as _annotations
 
-from collections.abc import Mapping
-from typing import Protocol, cast
+import re
+import sys
+from collections.abc import Iterator, Mapping, Set as AbstractSet
+from typing import TYPE_CHECKING, Protocol, cast
 
 import pydantic_core
 
-from ._utils import is_str_dict
+from ._utils import TOOL_NAME_SANITIZER, is_str_dict
 from .exceptions import (
     ModelAPIError,
     ModelAuthenticationError,
@@ -25,8 +27,16 @@ from .exceptions import (
     TransportPhase,
 )
 
+if TYPE_CHECKING:
+    from .tools import ToolDefinition
+
 HTTPErrorCategory = type[
-    ModelRateLimitError | ModelQuotaExceededError | ModelUnavailableError | ModelServerError | ModelRequestRejectedError
+    ModelRateLimitError
+    | ModelQuotaExceededError
+    | ModelUnavailableError
+    | ModelServerError
+    | ModelTimeoutError
+    | ModelRequestRejectedError
 ]
 """An error category an HTTP error can belong to; see `ModelHTTPError.for_category`."""
 
@@ -44,14 +54,17 @@ def http_status_category(status_code: int, message: object = None) -> HTTPErrorC
     """The error category an HTTP status code implies on its own, without the provider's error code.
 
     A 503 whose `message` says the provider is overloaded is a `ModelOverloadedError`; any other 503 is only
-    unavailable. A 400 or 422 is a `ModelRequestRejectedError`, unless the caller found a more specific category in
-    the provider's own error code or message first.
+    unavailable. A 400, 413 or 422 is a `ModelRequestRejectedError`, unless the caller found a more specific category
+    in the provider's own error code or message first. A 408 is the provider timing out the attempt, so a
+    `ModelTimeoutError`.
     """
+    if status_code == 408:
+        return ModelTimeoutError
     if status_code in (401, 403):
         return ModelAuthenticationError
     if status_code == 404:
         return ModelNotFoundError
-    if status_code in (400, 422):
+    if status_code in (400, 413, 422):
         return ModelRequestRejectedError
     if status_code == 402:
         return ModelQuotaExceededError
@@ -73,10 +86,13 @@ _QUOTA_CODES = (
     'organization_spend_limit_exceeded',
     'project_spend_limit_exceeded',
     'organization_usage_limit_exceeded',
+    'usage_limit_reached',
 )
 """OpenAI error codes that say the account's quota, credits or spend limit is exhausted, rather than a rate limit.
 
 OpenAI sends them with a 429, like a rate limit; see https://developers.openai.com/api/docs/guides/error-codes.
+`usage_limit_reached` is the error `type` a ChatGPT subscription's backend sends when the plan's usage window is used
+up, with a `resets_at` in the body.
 """
 
 _OPENAI_COMPATIBLE_STATUSES: dict[str, int] = {
@@ -93,8 +109,13 @@ _OPENAI_COMPATIBLE_STATUSES: dict[str, int] = {
 }
 """The HTTP status OpenAI-compatible APIs use for an error, by its `code` or `type`, for errors that come without one."""
 
-_CONTEXT_WINDOW_MESSAGES = ('maximum context length', 'reduce the length of the messages')
-"""How OpenAI-compatible APIs that send no `context_length_exceeded` code (OpenRouter, vLLM, Groq) word an overflow."""
+_CONTEXT_WINDOW_MESSAGES = (
+    'maximum context length',
+    'reduce the length of the messages',
+    'exceeded max context length',
+)
+"""How OpenAI-compatible APIs that send no `context_length_exceeded` code word an overflow
+(OpenRouter, vLLM, Groq, Ollama Cloud)."""
 
 
 def openai_compatible_status(code: str | None, error_type: str | None) -> int | None:
@@ -107,6 +128,29 @@ def openai_compatible_status(code: str | None, error_type: str | None) -> int | 
         # Gateways like OpenRouter send the HTTP status itself as the `code`.
         return int(code)
     return None
+
+
+def rejects_forced_tool_choice(status_code: int | None, message: object, param: object = None) -> bool:
+    """Whether an OpenAI-compatible 400 says it rejects the request's `tool_choice`, e.g. one that only accepts `"auto"`.
+
+    That's an error whose `param` is `tool_choice`, or whose message names `tool_choice` as something it only
+    supports, or doesn't support, so a rejection that merely quotes the request isn't taken for one. The caller must
+    know the request sent a forced `tool_choice`, or the rejection could be of anything else about it.
+    """
+    if status_code != 400:
+        return False
+    if param == 'tool_choice':
+        return True
+    return (
+        isinstance(message, str) and 'tool_choice' in message.lower() and _SUPPORTED_OR_ONLY.search(message) is not None
+    )
+
+
+_SUPPORTED_OR_ONLY = re.compile(r'\bsupport|\bonly\b', re.IGNORECASE)
+"""What a message naming `tool_choice` also says to reject it, like Meta's `only "auto" is supported for tool_choice`.
+
+Meta's is the only real provider message this has been checked against. A provider that rejects a forced `tool_choice`
+in other words, without a `param`, isn't recognized; add its wording here, with a test, once it's seen."""
 
 
 def openai_compatible_category(
@@ -128,6 +172,97 @@ def openai_compatible_category(
     if code == 'invalid_api_key':
         return ModelAuthenticationError
     return http_status_category(status_code, message) if status_code is not None else None
+
+
+def openai_compatible_status_error(
+    model_name: str,
+    *,
+    status_code: int,
+    body: object,
+    code: str | None,
+    error_type: str | None,
+    message: object,
+    headers: Mapping[str, str],
+) -> ModelHTTPError:
+    """The error for an OpenAI-compatible API's error status, in the category its `code`, `type` and message name."""
+    return ModelHTTPError.for_category(
+        openai_compatible_category(status_code, code, error_type, message),
+        status_code=status_code,
+        model_name=model_name,
+        body=body,
+        headers=headers,
+        provider_error_code=code,
+        provider_error_type=error_type,
+    )
+
+
+def openai_error_fields(error: Mapping[str, object]) -> tuple[str | None, str | None]:
+    """The `code` and `type` of an OpenAI-compatible API's error object, as `openai` reads them."""
+    code, error_type = error.get('code'), error.get('type')
+    return str(code) if code is not None else None, error_type if isinstance(error_type, str) else None
+
+
+def openai_error_message(error: Mapping[str, object], text: str) -> str:
+    """The message to classify an error status by, as `openai` classifies its own.
+
+    That's the error object's `message`, or the whole response `text` when the error object has no string `message`.
+    """
+    message = error.get('message')
+    return message if isinstance(message, str) else text
+
+
+def parse_error_body(text: str | None) -> tuple[object, object, dict[str, str]]:
+    """Read an error response body that no SDK read, the way the provider SDKs read one.
+
+    Returns `text` parsed as JSON, or `None` when it isn't JSON; its `error` value, which OpenAI-compatible and Google
+    APIs send as `{"error": {...}}`, or the parsed object itself when it has no `error`, or `None` when it isn't an
+    object; and the string fields of that error object.
+    """
+    try:
+        parsed: object = pydantic_core.from_json(text) if text else None
+    except ValueError:
+        parsed = None
+    error = parsed.get('error', parsed) if is_str_dict(parsed) else None
+    fields = {key: value for key, value in error.items() if isinstance(value, str)} if is_str_dict(error) else {}
+    return parsed, error, fields
+
+
+class MultiValueHeaders(Protocol):
+    """Response headers that can repeat a name, like `websockets`' `Headers`."""
+
+    def __iter__(self) -> Iterator[str]: ...
+
+    def get_all(self, key: str) -> list[str]: ...
+
+
+def joined_headers(headers: MultiValueHeaders) -> dict[str, str]:
+    """`headers` as a `dict`, with a repeated header's values joined as `httpx` joins them.
+
+    `dict()` of `websockets`' `Headers` raises `MultipleValuesError` on a repeated header, like two `Set-Cookie` lines.
+    """
+    return {name: ', '.join(headers.get_all(name)) for name in headers}
+
+
+def openai_compatible_response_error(
+    model_name: str, status_code: int, body: str | None, headers: Mapping[str, str]
+) -> ModelHTTPError:
+    """The error for an OpenAI-compatible error response that no SDK read, like a rejected WebSocket upgrade.
+
+    It gets the category, error code and error type the SDK's error for the same response gets, and keeps `body` as
+    the response text. A status below 400 isn't an error response, so it gets no category.
+    """
+    _, _, fields = parse_error_body(body)
+    code, error_type = fields.get('code'), fields.get('type')
+    category = openai_compatible_category(status_code, code, error_type, fields.get('message', body))
+    return ModelHTTPError.for_category(
+        category if status_code >= 400 else None,
+        status_code=status_code,
+        model_name=model_name,
+        body=body,
+        headers=headers,
+        provider_error_code=code,
+        provider_error_type=error_type,
+    )
 
 
 _ZAI_QUOTA_CODES = frozenset(
@@ -257,6 +392,37 @@ def google_status_category(status: str | None, message: object, body: object) ->
             return None
 
 
+def google_status_error(
+    model_name: str,
+    *,
+    status_code: int,
+    status: str | None,
+    message: str | None,
+    body: object,
+    headers: Mapping[str, str] | None,
+    suggested_model_id: str | None = None,
+    hint: str | None = None,
+    in_stream: bool = False,
+) -> ModelHTTPError:
+    """The error for a Google API error response, in the category its `status` and `body`'s details name.
+
+    Its `retry_after` falls back to the body's `google.rpc.RetryInfo`.
+    """
+    error = ModelHTTPError.for_category(
+        google_status_category(status, message, body) or http_status_category(status_code, message),
+        status_code=status_code,
+        model_name=model_name,
+        body=body,
+        headers=headers,
+        suggested_model_id=suggested_model_id,
+        hint=hint,
+        provider_error_code=status,
+        in_stream=in_stream,
+    )
+    error.retry_after = google_retry_after(error)
+    return error
+
+
 _BEDROCK_CONTEXT_WINDOW_MESSAGES = ('input is too long', 'input tokens exceeded', 'prompt is too long')
 """Bedrock reports a context window overflow as a `ValidationException`, identifiable only by its message."""
 
@@ -271,6 +437,8 @@ def bedrock_code_category(code: str | None, message: object) -> HTTPErrorCategor
         case 'modelstreamerrorexception':
             # The model failed while streaming its response; Bedrock says to retry the request.
             return ModelServerError
+        case 'modeltimeoutexception':
+            return ModelTimeoutError
         case 'serviceunavailableexception' | 'modelnotreadyexception':
             return ModelOverloadedError if says_overloaded(message) else ModelUnavailableError
         case 'mpagreementbeingcreated':
@@ -294,6 +462,74 @@ def bedrock_code_category(code: str | None, message: object) -> HTTPErrorCategor
             return ModelNotFoundError
         case _:
             return None
+
+
+_TOOL_DEFINITION_NAME_FIELD = re.compile(r'\btools[\[.]\d+\]?(?:\.(?:function|custom|member|toolSpec))*\.name\b')
+"""A provider message field path that names a tool definition's `name`.
+
+OpenAI Chat sends `tools[0].function.name`, OpenAI Responses `tools[0].name`, Anthropic `tools.0.custom.name`, and
+Bedrock Converse `toolConfig.tools.1.member.toolSpec.name`, each pinned by a recorded 400 in the provider tests.
+Only those recorded wrapper segments are allowed between the tool index and `name`, so a name in message history
+(`messages[1].tool_calls[0].function.name`), a tool schema property (`tools[0].function.parameters.properties.name`,
+Anthropic's `tools.0.input_schema.properties.name`), or a `tool_choice` never matches.
+"""
+
+
+def invalid_tool_name_hint(
+    status_code: int,
+    message: object,
+    tool_defs: Mapping[str, ToolDefinition] | None,
+    url_derived_toolset_ids: AbstractSet[str] | None = None,
+) -> str | None:
+    """A hint naming a request's tools whose names a provider rejected as outside `[a-zA-Z0-9_-]`, if it did.
+
+    `message` is the provider's error message and `tool_defs` the request's tool definitions. The hint names each
+    offending tool, its `toolset_id` when set, and how to rename it. It's `None` unless the status is 400, the
+    message points at a tool definition's name field, and a tool in the request has such a name. Toolset ids
+    derived from an MCP server's URL are never named: they identify a private endpoint, like everywhere else the
+    library masks them.
+    """
+    if status_code != 400 or not isinstance(message, str) or not _TOOL_DEFINITION_NAME_FIELD.search(message):
+        return None
+    url_derived_ids = url_derived_toolset_ids or frozenset()
+    invalid = [tool_def for tool_def in (tool_defs or {}).values() if TOOL_NAME_SANITIZER.search(tool_def.name)]
+    if not invalid:
+        return None
+    # A `toolset_id` is user-chosen, except the framework's own role ids (`<agent>`, `<output>`), which name no
+    # toolset the user registered, and ids derived from an MCP server's URL, which name a private endpoint.
+    shown = ', '.join(
+        f'{tool_def.name!r}'
+        + (
+            f' (toolset {toolset_id!r})'
+            if (toolset_id := tool_def.toolset_id)
+            and not toolset_id.startswith('<')
+            and toolset_id not in url_derived_ids
+            else ''
+        )
+        for tool_def in invalid[:5]
+    )
+    more = f' and {len(invalid) - 5} more' if len(invalid) > 5 else ''
+    return (
+        f'This API only accepts letters, digits, `_` and `-` in a tool name, which rules out {shown}{more}. '
+        'Rename a tool with `name=` where it is defined or with `.renamed()` on its toolset, or change the prefix '
+        'that adds the characters'
+    )
+
+
+BEDROCK_STREAM_EXCEPTION_STATUS_CODES: dict[str, int] = {
+    'throttlingexception': 429,
+    'serviceunavailableexception': 503,
+    'internalserverexception': 500,
+    'validationexception': 400,
+    'modelstreamerrorexception': 424,
+    'modeltimeoutexception': 408,
+}
+"""The HTTP status Bedrock documents for each exception event in a response stream, by its lowercased code.
+
+See https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_ConverseStreamOutput.html and
+https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_ResponseStream.html. A
+`modelStreamErrorException` also has an `originalStatusCode`, but botocore leaves it out of the error it raises.
+"""
 
 
 def stream_error(model_name: str, message: str, body: object) -> ModelAPIError:
@@ -378,6 +614,51 @@ def connection_error(model_name: str, message: str, error: BaseException, *, tim
     return error_class(model_name=model_name, message=message, phase=transport_phase(error))
 
 
+def bedrock_credential_error(model_name: str, error: Exception) -> ModelConnectionError:
+    """A `ModelConnectionError` for a botocore `error` retrieving AWS credentials, with a fixed message.
+
+    botocore refreshes temporary credentials while it signs a request. Its message can hold a credential command's
+    stderr or the metadata endpoint's response body, so it's only on `__cause__`.
+    """
+    message = f'Failed to retrieve AWS credentials (`{type(error).__name__}`)'
+    return connection_error(model_name, message, error, timeout=False)
+
+
+def google_credential_error(model_name: str, error: Exception, *, permanent: bool) -> ModelAPIError:
+    """The `ModelAPIError` for a google-auth `error` refreshing Google credentials, with a fixed message.
+
+    google-auth refreshes credentials while `google.genai` builds a request. Its message can hold the token
+    endpoint's response data or a credential executable's output, so it's only on `__cause__`.
+
+    The caller classifies with `isinstance` against google-auth's types, which this module needn't import:
+    a transport failure, a `RefreshError` google-auth marks `retryable` (its token-endpoint client sets
+    that from the status and body), or a `RefreshError` caused by a transport failure (Compute Engine
+    credentials wrap a metadata-server outage that way, without marking it retryable), is a
+    `ModelConnectionError`, which waiting may fix. Any other `RefreshError` — a revoked refresh token, a
+    missing token file, an unflagged IAM impersonation failure — is a `ModelAuthenticationError`, which
+    `FallbackModel` still falls back on but transient-error retries do not retry.
+    """
+    message = f'Failed to retrieve Google credentials (`{type(error).__name__}`)'
+    if permanent:
+        return ModelAuthenticationError(model_name=model_name, message=message)
+    return connection_error(model_name, message, error, timeout=False)
+
+
+def aws_credential_retrieval_errors() -> tuple[type[Exception], ...]:
+    """The botocore errors that `bedrock_credential_error` maps, or none while botocore isn't imported.
+
+    `TokenRetrievalError` isn't one: botocore does not tell a dead SSO login from a transient sso-oidc failure.
+
+    This runs in `except` clauses on the event loop, so it never imports botocore for the first time: that reads from
+    disk. Nothing is lost, as no botocore error can exist before `botocore.exceptions` is imported.
+    """
+    if sys.modules.get('botocore.exceptions') is None:
+        return ()
+    from botocore.exceptions import CredentialRetrievalError, MetadataRetrievalError
+
+    return (CredentialRetrievalError, MetadataRetrievalError)
+
+
 class HTTPStatusResponse(Protocol):
     """The parts of an `httpx` or `httpx2` response that `transport_status_error` reads."""
 
@@ -391,28 +672,61 @@ class HTTPStatusResponse(Protocol):
     def content(self) -> bytes: ...
 
 
-def transport_status_error(model_name: str, response: HTTPStatusResponse) -> ModelHTTPError:
-    """The `ModelHTTPError` for an error status the HTTP transport raised before the provider SDK saw the response.
+def transport_error_body(response: HTTPStatusResponse) -> tuple[object, dict[str, object], str]:
+    """Read the body of an error status the HTTP transport raised before the provider SDK saw the response.
 
     A retrying transport's `validate_response` raises `HTTPStatusError` for a status it retries, and re-raises it
     once it runs out of attempts. Most SDKs let that exception through unchanged, and `anthropic` and `groq` wrap it
     in their connection error, though the provider did respond.
+
+    Returns the body, parsed as JSON, or its text when it isn't JSON or is `null`, or `None` when it's empty or the
+    transport closed the response without reading it; the error object in it, which most APIs wrap as
+    `{"error": {...}}`, or the body itself when it holds no `error`, or `{}` when it isn't an object; and the body's
+    text.
     """
     try:
         content = response.content
     except RuntimeError:  # `ResponseNotRead`: the transport closed the response without reading its body.
         content = b''
     text = content.decode(errors='replace')
-    body: object = None
-    if content:
-        try:
-            body = pydantic_core.from_json(content)
-        except ValueError:
-            body = text
+    parsed, error, _ = parse_error_body(text)
+    return parsed if parsed is not None else text or None, error if is_str_dict(error) else {}, text
+
+
+def transport_status_error(model_name: str, response: HTTPStatusResponse) -> ModelHTTPError:
+    """The `ModelHTTPError` for an error status the HTTP transport raised, by its status and body text alone.
+
+    See `transport_error_body` for when the transport raises it.
+    """
+    body, _, text = transport_error_body(response)
     return ModelHTTPError.for_category(
         http_status_category(response.status_code, text),
         status_code=response.status_code,
         model_name=model_name,
+        body=body,
+        headers=dict(response.headers),
+    )
+
+
+def google_transport_error_fields(response: HTTPStatusResponse) -> tuple[object, str | None, str]:
+    """The body, Google API `status` and message of an error status the HTTP transport raised.
+
+    They're read as `google.genai` reads them, which takes the text of a body that isn't JSON as the message. See
+    `transport_error_body` for when the transport raises it.
+    """
+    body, error, text = transport_error_body(response)
+    status, message = error.get('status'), error.get('message')
+    return body, status if isinstance(status, str) else None, message if isinstance(message, str) else text
+
+
+def google_transport_status_error(model_name: str, response: HTTPStatusResponse) -> ModelHTTPError:
+    """The `google_status_error` for an error status the HTTP transport raised, from `google_transport_error_fields`."""
+    body, status, message = google_transport_error_fields(response)
+    return google_status_error(
+        model_name,
+        status_code=response.status_code,
+        status=status,
+        message=message,
         body=body,
         headers=dict(response.headers),
     )

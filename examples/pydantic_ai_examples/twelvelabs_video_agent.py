@@ -41,7 +41,7 @@ class Deps:
 
 
 video_agent = Agent(
-    'openai:gpt-5-mini',
+    'openai:gpt-6.1-terra',
     instructions=(
         'You help users understand a video. '
         'Use the `analyze_video` tool to ask the video-understanding model questions, '

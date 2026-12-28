@@ -9,8 +9,10 @@ import pytest
 from pydantic_graph import GraphBuilder, StepContext
 from pydantic_graph.exceptions import GraphValidationError
 from pydantic_graph.graph_builder import GraphBuildingError
+from pydantic_graph.id_types import NodeID
 from pydantic_graph.join import reduce_list_append, reduce_sum
 from pydantic_graph.node import Fork
+from pydantic_graph.step import Step
 
 
 @dataclass
@@ -269,6 +271,95 @@ async def test_duplicate_node_ids_error():
         )
 
 
+@pytest.mark.parametrize('explicit_id', ['decision', None])
+async def test_generated_decision_id_skips_step_id(explicit_id: str | None):
+    """A step named `decision`, by `node_id` or by function name, keeps that ID, and the unnamed decision is renamed."""
+    g = GraphBuilder(input_type=int, output_type=int)
+
+    async def decision(ctx: StepContext[None, None, int]) -> int:
+        return ctx.inputs + 1
+
+    step = g.step(decision, node_id=explicit_id)
+    route = g.decision().branch(g.match(int).to(g.end_node))
+    g.add_edge(g.start_node, step)
+    g.add_edge(step, route)
+    graph = g.build()
+
+    assert set(graph.nodes) == {'__start__', '__end__', 'decision', 'decision_2'}
+    assert isinstance(graph.nodes[NodeID('decision')], Step)
+    assert await graph.run(inputs=41) == 42
+
+
+async def test_generated_fork_id_skips_step_id():
+    g = GraphBuilder(input_type=int, output_type=list[int])
+
+    @g.step(node_id='broadcast')
+    async def increment(ctx: StepContext[None, None, int]) -> int:
+        return ctx.inputs + 1
+
+    collect = g.join(reduce_list_append, initial_factory=list[int])
+    g.add_edge(g.start_node, increment)
+    g.add(g.edge_from(increment).broadcast(lambda b: [b.to(collect), b.to(collect)]))
+    g.add_edge(collect, g.end_node)
+    graph = g.build()
+
+    assert isinstance(graph.nodes[NodeID('broadcast')], Step)
+    assert isinstance(graph.nodes[NodeID('broadcast_2')], Fork)
+    assert await graph.run(inputs=1) == [2, 2]
+
+
+async def test_generated_ids_skip_each_other():
+    """The suffixed ID of a repeated name can be the name of another unnamed node."""
+    g = GraphBuilder(input_type=int, output_type=int)
+
+    def agg(current: int, inputs: int) -> int:
+        return current + inputs
+
+    def agg_2(current: int, inputs: int) -> int:
+        return current + inputs * 10
+
+    first = g.join(agg, initial=0)
+    second = g.join(agg_2, initial=0)
+    third = g.join(agg, initial=0)
+    total = g.join(reduce_sum, initial=0, node_id='total')
+
+    g.add(g.edge_from(g.start_node).to(first, second, third))
+    g.add_edge(first, total)
+    g.add_edge(second, total)
+    g.add_edge(third, total)
+    g.add_edge(total, g.end_node)
+    graph = g.build()
+
+    assert graph.nodes[NodeID('agg')] is first
+    assert graph.nodes[NodeID('agg_2')] is second
+    assert graph.nodes[NodeID('agg_3')] is third
+    assert await graph.run(inputs=1) == 12
+
+
+async def test_added_broadcast_fork_id_skips_step_id():
+    g = GraphBuilder(input_type=int, output_type=list[int])
+
+    @g.step
+    async def a(ctx: StepContext[None, None, int]) -> int:
+        return ctx.inputs + 1
+
+    @g.step(node_id='a_broadcast_fork')
+    async def b(ctx: StepContext[None, None, int]) -> int:
+        return ctx.inputs + 10
+
+    collect = g.join(reduce_list_append, initial_factory=list[int])
+    g.add_edge(g.start_node, a)
+    g.add_edge(a, b)
+    g.add_edge(a, collect)
+    g.add_edge(b, collect)
+    g.add_edge(collect, g.end_node)
+    graph = g.build()
+
+    assert isinstance(graph.nodes[NodeID('a_broadcast_fork')], Step)
+    assert isinstance(graph.nodes[NodeID('a_broadcast_fork_2')], Fork)
+    assert sorted(await graph.run(inputs=1)) == [2, 12]
+
+
 async def test_multiple_destinations_creates_broadcast_fork():
     """Test that using .to() with multiple arguments creates a broadcast fork."""
     g = GraphBuilder(state_type=SimpleState, output_type=list[int])
@@ -298,6 +389,16 @@ async def test_multiple_destinations_creates_broadcast_fork():
     # Verify a broadcast fork was created
     broadcast_forks = [node for node in graph.nodes.values() if isinstance(node, Fork) and not node.is_map]
     assert len(broadcast_forks) > 0, 'Expected a broadcast fork to be created'
+    # Without a collision, generated IDs take no suffix
+    assert set(graph.nodes) == {
+        '__start__',
+        '__end__',
+        'source',
+        'dest_a',
+        'dest_b',
+        'broadcast',
+        'reduce_list_append',
+    }
 
     result = await graph.run(state=SimpleState())
     assert sorted(result) == [20, 30]
@@ -325,6 +426,31 @@ async def test_join_without_dominating_fork_error():
         match='For every Join J in the graph, there must be a Fork F between the StartNode and J satisfying',
     ):
         g.build()
+
+
+async def test_unreachable_join_without_dominating_fork_error():
+    """Test that a join no start node reaches, looping with one other step, raises GraphBuildingError."""
+    g = GraphBuilder(output_type=int, input_type=int)
+
+    @g.step
+    async def source(ctx: StepContext[None, None, int]) -> int:
+        return ctx.inputs  # pragma: no cover
+
+    @g.step
+    async def orphan(ctx: StepContext[None, None, int]) -> int:
+        return ctx.inputs  # pragma: no cover
+
+    join_sum = g.join(reduce_sum, initial=0, node_id='join_sum')
+
+    g.add(
+        g.edge_from(g.start_node).to(source),
+        g.edge_from(source).to(g.end_node),
+        g.edge_from(orphan).to(join_sum),
+        g.edge_from(join_sum).to(orphan),
+    )
+
+    with pytest.raises(GraphBuildingError, match="Join 'join_sum' in this graph has no dominating fork"):
+        g.build(validate_graph_structure=False)
 
 
 async def test_validation_no_edges_from_start():

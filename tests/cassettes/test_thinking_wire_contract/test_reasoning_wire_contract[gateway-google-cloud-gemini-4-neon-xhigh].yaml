@@ -1,0 +1,88 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: >-
+      https://gateway.pydantic.info/proxy/google-vertex/v1beta1/publishers/google/models/gemini-4-neon:generateContent
+    headers:
+      accept:
+      - "*/*"
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "224"
+      content-type:
+      - application/json
+      host:
+      - gateway.pydantic.info
+    body:
+      type: json
+      content:
+        contents:
+        - parts:
+          - text: What is 2+2? Reply with just the number.
+          role: user
+        generationConfig:
+          responseModalities:
+          - TEXT
+          thinkingConfig:
+            include_thoughts: true
+            thinking_level: XHIGH
+  response:
+    status: 200
+    headers:
+      alt-svc:
+      - h3=":443"; ma=2592000
+      content-type:
+      - application/json; charset=UTF-8
+      logfire-ai-gateway-cost:
+      - 0.001296USD
+      pydantic-ai-gateway-active-provider:
+      - google-vertex
+      pydantic-ai-gateway-price-estimate:
+      - 0.0013USD
+      strict-transport-security:
+      - max-age=63072000
+      transfer-encoding:
+      - chunked
+      vary:
+      - Origin,X-Origin,Referer
+    body:
+      type: json
+      content:
+        candidates:
+        - content:
+            role: model
+            parts:
+            - text: |+
+                **My Cogitations on the Sum of Two and Two**
+
+                Right, so the request is fundamentally straightforward, yet it necessitates a very precise adherence to a rather strict output format. My initial and most immediate thought, of course, is to process the arithmetic itself. The core query presented is a simple addition: "the sum of 2 + 2." For someone as well-versed in numerical operations as myself, this presents no intellectual challenge whatsoever. The calculation is instantaneous and unambiguous.
+
+                However, the critical element here isn't the arithmetic, but the explicit constraint placed upon my response. The directive is starkly clear: "Reply with just the number." This isn't an invitation for explanation, justification, or any form of conversational preamble. It demands a singular, unadorned output.
+
+                Therefore, my thinking process bifurcates: first, execute the calculation, which yields '4'; second, ensure the final presentation strictly conforms to the stated requirement. My internal protocol dictates that any deviation, however minor, from such explicit instructions would constitute a failure to accurately address the user's request. Thus, the entire focus shifts to isolating the numerical result and presenting *only* that. No surrounding text, no metadata, no confirmation of understanding. Just the answer, as specified. My final output, therefore, must be the bare, unadorned numerical value.
+
+              thought: true
+            - text: "4"
+              thoughtSignature: >-
+                AY89a194xrgj8A+79RPw18FyaQi0322SkiCHFFUZXLG8A/9x8Q/0evzKQepzjAl0Ro0hgyijkEC8LiPc6cteqAvDmaH0AAHV2GpkZZq3TjKAjH4UqaJkPY91t8JtCaaUmBBoz/yUud7a8Tg0PIgfR1gdfZDUhZihn86gxGTFZ+SbE5eBDMAA2ETEfQa0+fz+fxAvIvSvw8/97gPvqrBT9p9RNhZRDmxiMIaRPm/Rezqol8NFDkYJUv3FnLcs1aR0SPNGJaRxle2ZqhTce3ZCsxX+WzjxyZ8tkew1ak06Gh4FRdDIcOq10Nuq/eqe4Gig9O9WFb3kn/eavi3vCVjKdyJn4+CCfdmbeiMI/S0crDEVJx10PLpSijYLWcCn9la1BgGluBQp5eaP6wKk4VW5J02jwH8NpcwdJfDAUFvR9lZ/EL0RpGs5zEBK3sw9uaMGTMg0MoT/Q0lzJ/mgCiqYv0oxZurE3ZVw21fKwmjKKdTzsbSaP/tsuIbGdADv2Mk0c6CHeYT0
+          finishReason: STOP
+        usageMetadata:
+          promptTokenCount: 47
+          candidatesTokenCount: 2
+          totalTokenCount: 124
+          trafficType: ON_DEMAND
+          promptTokensDetails:
+          - modality: TEXT
+            tokenCount: 47
+          candidatesTokensDetails:
+          - modality: TEXT
+            tokenCount: 2
+          thoughtsTokenCount: 75
+        modelVersion: gemini-4-neon
+        createTime: 2026-12-03T04:51:14.831320Z
+        responseId: QvUQa9jeMv6gmPUP96CXoQk
+  recorded_at: 2026-12-03T04:51:18.718767+00:00

@@ -1,0 +1,137 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: >-
+      https://bedrock-runtime.us-east-1.amazonaws.com/model/mistral.mistral-large-3-675b-instruct/converse
+    headers:
+      amz-sdk-invocation-id:
+      - e2e30e5b-dc83-4d79-b0f9-a4453a251359
+      amz-sdk-request:
+      - attempt=1
+      content-length:
+      - "356"
+      content-type:
+      - application/json
+    body:
+      type: json
+      content:
+        messages:
+        - role: user
+          content:
+          - text: Get the temperatures and report them.
+        system: []
+        inferenceConfig:
+          temperature: 0.0
+        toolConfig:
+          tools:
+          - toolSpec:
+              name: get_temperatures
+              inputSchema:
+                json:
+                  additionalProperties: false
+                  properties: {}
+                  type: object
+              description: Get the temperatures.
+  response:
+    status: 200
+    headers:
+      content-type:
+      - application/json
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        metrics:
+          latencyMs: 265
+        output:
+          message:
+            content:
+            - toolUse:
+                input: {}
+                name: get_temperatures
+                toolUseId: tooluse_Mobt8oCaEzT4vrQiMEppFr
+            role: assistant
+        stopReason: tool_use
+        usage:
+          inputTokens: 59
+          outputTokens: 8
+          serverToolUsage: {}
+          totalTokens: 67
+  recorded_at: 2026-12-17T16:27:31.912448+00:00
+- request:
+    method: POST
+    uri: >-
+      https://bedrock-runtime.us-east-1.amazonaws.com/model/mistral.mistral-large-3-675b-instruct/converse
+    headers:
+      amz-sdk-invocation-id:
+      - e854da1e-e3be-4a6b-92f6-c3c15777a504
+      amz-sdk-request:
+      - attempt=1
+      content-length:
+      - "647"
+      content-type:
+      - application/json
+    body:
+      type: json
+      content:
+        messages:
+        - role: user
+          content:
+          - text: Get the temperatures and report them.
+        - role: assistant
+          content:
+          - toolUse:
+              toolUseId: UhNdiw4XO
+              name: get_temperatures
+              input: {}
+        - role: user
+          content:
+          - toolResult:
+              toolUseId: UhNdiw4XO
+              content:
+              - json:
+                  return_value: 21
+              - json:
+                  return_value: 23
+              status: success
+        system: []
+        inferenceConfig:
+          temperature: 0.0
+        toolConfig:
+          tools:
+          - toolSpec:
+              name: get_temperatures
+              inputSchema:
+                json:
+                  additionalProperties: false
+                  properties: {}
+                  type: object
+              description: Get the temperatures.
+  response:
+    status: 200
+    headers:
+      content-type:
+      - application/json
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        metrics:
+          latencyMs: 443
+        output:
+          message:
+            content:
+            - text: >-
+                The current temperatures are **21°C** and **23°C**. Is there anything else
+                you'd like to know or do?
+            role: assistant
+        stopReason: end_turn
+        usage:
+          inputTokens: 83
+          outputTokens: 28
+          serverToolUsage: {}
+          totalTokens: 111
+  recorded_at: 2026-12-17T16:27:32.489432+00:00

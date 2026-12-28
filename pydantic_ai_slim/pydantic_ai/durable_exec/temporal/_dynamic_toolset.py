@@ -23,7 +23,7 @@ from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets._dynamic import DynamicToolset
 
 from ._activity_execution import execute_activity
-from ._run_context import TemporalRunContext, deserialize_run_context
+from ._run_context import TemporalRunContext, activity_run_context
 from ._toolset import (
     CallToolParams,
     GetToolsParams,
@@ -54,8 +54,8 @@ def temporalize_dynamic_toolset(
 
     async def get_tools_activity(params: GetToolsParams, deps: AgentDepsT) -> DynamicToolsResult:
         async with heartbeating():
-            ctx = deserialize_run_context(run_context_type, params.serialized_run_context, deps=deps, agent=agent)
-            return await get_dynamic_tools(toolset, ctx)
+            with activity_run_context(run_context_type, params.serialized_run_context, deps=deps, agent=agent) as ctx:
+                return await get_dynamic_tools(toolset, ctx)
 
     get_tools_activity.__annotations__['deps'] = deps_type
     registered_get_tools = activity.defn(name=f'{activity_name_prefix}__dynamic_toolset__{toolset.id}__get_tools')(
@@ -64,8 +64,8 @@ def temporalize_dynamic_toolset(
 
     async def call_tool_activity(params: CallToolParams, deps: AgentDepsT) -> CallToolResult:
         async with heartbeating():
-            ctx = deserialize_run_context(run_context_type, params.serialized_run_context, deps=deps, agent=agent)
-            return await wrap_tool_call_result(call_dynamic_tool(toolset, params.name, params.tool_args, ctx))
+            with activity_run_context(run_context_type, params.serialized_run_context, deps=deps, agent=agent) as ctx:
+                return await wrap_tool_call_result(call_dynamic_tool(toolset, params.name, params.tool_args, ctx))
 
     call_tool_activity.__annotations__['deps'] = deps_type
     registered_call_tool = activity.defn(name=f'{activity_name_prefix}__dynamic_toolset__{toolset.id}__call_tool')(
@@ -74,10 +74,10 @@ def temporalize_dynamic_toolset(
 
     async def validate_args_activity(params: CallToolParams, deps: AgentDepsT) -> CallToolResult:
         async with heartbeating():
-            ctx = deserialize_run_context(run_context_type, params.serialized_run_context, deps=deps, agent=agent)
-            return await wrap_tool_call_result(
-                validate_dynamic_tool_args(toolset, params.name, params.tool_args, ctx, tool_def=params.tool_def)
-            )
+            with activity_run_context(run_context_type, params.serialized_run_context, deps=deps, agent=agent) as ctx:
+                return await wrap_tool_call_result(
+                    validate_dynamic_tool_args(toolset, params.name, params.tool_args, ctx, tool_def=params.tool_def)
+                )
 
     validate_args_activity.__annotations__['deps'] = deps_type
     registered_validate_args = activity.defn(
@@ -158,7 +158,8 @@ def temporalize_dynamic_toolset(
         if config is False:
             raise UserError(
                 f'Temporal activity config for dynamic toolset tool {name!r} has been explicitly set to `False` '
-                '(activity disabled), but dynamic-toolset tools cannot run inside the workflow: resolving the '
+                '(activity disabled by `durable=False`, its Temporal metadata or `tool_activity_config`), but '
+                'dynamic-toolset tools cannot run inside the workflow: resolving the '
                 'toolset and calling the tool may perform I/O. Remove the opt-out, or move the tool to a static '
                 '`FunctionToolset` (async tools there may opt out of activities).'
             )
@@ -175,6 +176,8 @@ def temporalize_dynamic_toolset(
         # on the resolved toolset that `for_run` hands the run); the construction-time
         # factory itself has nothing to enter.
         lifecycle='enter-never',
+        # Activities get a deserialized `RunContext`, so each resolves its own toolset.
+        units_share_run_context=False,
         durable_registrations=[registered_get_tools, registered_call_tool, registered_validate_args],
         durable_config=activity_config,
     )

@@ -4,11 +4,28 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from pydantic_ai._agent_graph import ModelRequestNode
-from pydantic_ai._enqueue import deliver_asap_messages, run_queue, stamped_messages
+from pydantic_ai._agent_graph import (
+    ModelRequestNode,
+    mark_deferred_pause,
+    with_unload_withdrawals,
+)
+from pydantic_ai._appended_messages import append_to_history
+from pydantic_ai._enqueue import (
+    CapabilityLoadRecord,
+    PendingMessage,
+    all_already_held,
+    deliver_asap_messages,
+    resumes_suspended_response,
+    run_queue,
+    skip_already_held,
+    stamped_messages,
+)
+from pydantic_ai._history_mirroring import keep_mirroring
+from pydantic_ai._utils import now_utc
 from pydantic_ai.capabilities.abstract import AbstractCapability, CapabilityOrdering
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import EnqueuedMessagesEvent, ModelRequest
+from pydantic_ai.messages import CapabilityLoadDeltaPart, EnqueuedMessagesEvent, ModelRequest, ToolAvailabilityDeltaPart
+from pydantic_ai.output import PendingModelResponse
 from pydantic_ai.tools import DeferredToolRequests, RunContext
 from pydantic_graph import End
 
@@ -35,6 +52,8 @@ class PendingMessageDrainCapability(AbstractCapability[Any]):
     hook has had a chance to redirect an apparent [`End`][pydantic_graph.End].
     """
 
+    _telemetry_internal = True
+
     def get_ordering(self) -> CapabilityOrdering:
         return CapabilityOrdering(position='outermost')
 
@@ -46,6 +65,26 @@ class PendingMessageDrainCapability(AbstractCapability[Any]):
         # A realtime session drains the queue itself, at its own turn boundaries.
         # Measured against this class, so a subclass that adds its own hooks still warns.
         return self._realtime_uncalled_hooks_overriding(PendingMessageDrainCapability)
+
+    @property
+    def _has_process_history(self) -> bool:
+        return True  # `_process_history_step` drains the queue ahead of every processor.
+
+    async def _process_history_step(
+        self, ctx: RunContext[Any], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        """Drain `'asap'` messages already queued, so every capability's `process_history` sees them.
+
+        This capability is outermost, so its step runs first. Otherwise content a processor redacts or rewrites
+        would reach the model, and the stored history, unprocessed, as it's delivered after the history pass.
+        Content enqueued after this, by a processor, is drained in `before_model_request`.
+        """
+        if resumes_suspended_response(request_context):
+            return request_context
+        previous = request_context.messages
+        request_context = deliver_asap_messages(ctx, request_context)
+        keep_mirroring(previous, request_context)
+        return request_context
 
     async def before_model_request(
         self,
@@ -63,14 +102,66 @@ class PendingMessageDrainCapability(AbstractCapability[Any]):
 
         Emits one [`EnqueuedMessagesEvent`][pydantic_ai.messages.EnqueuedMessagesEvent] per drained
         [`enqueue`][pydantic_ai.tools.RunContext.enqueue] call, in enqueue order, describing the
-        messages exactly as delivered here.
+        messages exactly as delivered here. Not when the request resumes a suspended response, where the
+        messages wait for the next request.
         """
+        if resumes_suspended_response(request_context):
+            return request_context
         return deliver_asap_messages(ctx, request_context)
 
 
-def drain_pending_messages_at_end(
+def _record_at_pause(ctx: RunContext[Any], recorded: list[PendingMessage]) -> None:
+    """Append what was queued to the history of a run pausing for deferred tools, marked as part of the pause.
+
+    Resuming the history then pauses again rather than sending the recorded content to the model.
+    """
+    for pending in recorded:
+        pending_messages = stamped_messages(
+            pending, fallback_run_id=ctx.run_id, fallback_conversation_id=ctx.conversation_id
+        )
+        for message in pending_messages:
+            assert isinstance(message, ModelRequest)  # `drain_at_pause` leaves a queued response queued.
+            mark_deferred_pause(message)
+        append_to_history(ctx, *pending_messages)
+        ctx._emit_event(  # pyright: ignore[reportPrivateUsage]
+            EnqueuedMessagesEvent(enqueue_id=pending.enqueue_id, messages=tuple(pending_messages))
+        )
+
+
+def _record_capability_unloads_at_end(
+    ctx: RunContext[Any], records: list[CapabilityLoadRecord], *, pause: bool
+) -> None:
+    """Append the capability unloads queued during the step to the history of a run that ends, or pauses for deferred tools.
+
+    A queued unload is otherwise lost with the closed queue, and a later or resumed run would call the capability's
+    tools again, or load it again after a revocation. Recorded as the request that follows a model's would be, marked
+    as part of the pause if `pause`, with the withdrawal of the instructions it takes out of scope. Queued loads
+    aren't: they only reach history on the next model request, which an ended run never makes.
+    """
+    unloads = [
+        record
+        for record in records
+        if (isinstance(record, CapabilityLoadDeltaPart) and record.unloaded)
+        or (isinstance(record, ToolAvailabilityDeltaPart) and record.tools_removed)
+    ]
+    if not unloads:
+        return
+    request = ModelRequest(
+        parts=with_unload_withdrawals(ctx.messages, unloads),
+        run_id=ctx.run_id,
+        conversation_id=ctx.conversation_id,
+        timestamp=now_utc(),
+    )
+    if pause:
+        mark_deferred_pause(request)
+    append_to_history(ctx, request)
+
+
+async def drain_pending_messages_at_end(
     ctx: RunContext[Any],
     result: _agent_graph.AgentNode[Any, Any] | End[FinalResult[Any]],
+    *,
+    can_continue: bool = True,
 ) -> _agent_graph.AgentNode[Any, Any] | End[FinalResult[Any]]:
     """Drain pending messages after all capability hooks if the agent would terminate.
 
@@ -84,39 +175,76 @@ def drain_pending_messages_at_end(
     The last resulting request becomes the redirect
     [`ModelRequestNode`][pydantic_ai._agent_graph.ModelRequestNode]'s request; any
     earlier ones are appended to `ctx.messages` so they appear in history before the
-    redirect. When the run pauses for deferred tools and the step's own request ends the
-    history, every resulting message is appended to `ctx.messages` instead and the run ends,
-    unless a queued message is a `ModelResponse`. Emits one [`EnqueuedMessagesEvent`][pydantic_ai.messages.EnqueuedMessagesEvent]
-    per drained [`enqueue`][pydantic_ai.tools.RunContext.enqueue] call, in enqueue order.
+    redirect. A pause always ends the run: when it pauses for deferred tools, every resulting
+    message is appended to `ctx.messages` instead, unless a queued message is a `ModelResponse` or an
+    interrupted `ModelRequest`;
+    then, and at a [`PendingModelResponse`][pydantic_ai.output.PendingModelResponse] pause, the
+    messages stay queued, readable on [`AgentRun.pending_messages`][pydantic_ai.run.AgentRun.pending_messages].
+    They stay queued too when the run can't continue (not `can_continue`), as when `run_stream()` already handed
+    its output to the caller: they aren't delivered or recorded in history, and `run_stream()` doesn't expose them
+    yet (#19683).
+    Emits one [`EnqueuedMessagesEvent`][pydantic_ai.messages.EnqueuedMessagesEvent] per drained
+    [`enqueue`][pydantic_ai.tools.RunContext.enqueue] call, in enqueue order.
+
+    Content the history the run started from already holds (`skip_already_held`) doesn't continue the run. When that's
+    all the final drain took, the run ends, unless it's a durable run recorded before that change
+    (`SKIP_ALREADY_HELD_AT_END_PATCH`), which redirects with it as it did.
     """
     if not isinstance(result, End):
         return result
 
-    # A run pausing for deferred tools hands control back to the caller, so queued messages are recorded
-    # instead of redirecting it, as long as the step's own request ends the history: after a response
-    # whose calls all deferred, a request would read as interrupting those calls on resume.
-    if isinstance(result.data.output, DeferredToolRequests) and isinstance(ctx.messages[-1], ModelRequest):
-        recorded = run_queue(ctx).drain_at_pause()
-        if recorded is not None:
-            for pending in recorded:
-                pending_messages = stamped_messages(
-                    pending, fallback_run_id=ctx.run_id, fallback_conversation_id=ctx.conversation_id
-                )
-                ctx.messages.extend(pending_messages)
-                ctx._emit_event(  # pyright: ignore[reportPrivateUsage]
-                    EnqueuedMessagesEvent(enqueue_id=pending.enqueue_id, messages=tuple(pending_messages))
-                )
-            return result
+    # A pause hands control back to the caller and must stand: turning it into another model turn would
+    # skip an approval or abandon a provider job. At a deferred-tool pause, queued requests are recorded
+    # after the paused history, marked as part of the pause, so resuming it without `deferred_tool_results`
+    # pauses again rather than closing the paused calls. A queued `ModelResponse` would read as the paused
+    # response, and an interrupted request would close the paused calls, so then the messages stay queued,
+    # as they do at a `PendingModelResponse` pause, whose history must end on the pending response.
+    # Either way the queue is closed, so `enqueue` raises once the run has ended.
+    if isinstance(result.data.output, PendingModelResponse):
+        run_queue(ctx).close()
+        return result
+    if isinstance(result.data.output, DeferredToolRequests):
+        queue = run_queue(ctx)
+        recorded = skip_already_held(ctx, queue.drain_at_pause() or [])
+        _record_capability_unloads_at_end(ctx, queue.pop_capability_loads(), pause=True)
+        _record_at_pause(ctx, recorded)
+        return result
+
+    queue = run_queue(ctx)
+    if not can_continue:
+        # The redirect would never run, so the messages stay queued rather than being lost. The run ends.
+        queue.close()
+        _record_capability_unloads_at_end(ctx, queue.pop_capability_loads(), pause=False)
+        return result
 
     # Pi-mono parity: drain `'asap'` first so anything that arrived during the
     # final step (e.g. a background task completing while the model produced
     # its final response) gets delivered before `'when_idle'` messages, and the
     # agent gets another turn rather than terminating with the message lost.
-    leftover_asap, when_idle = run_queue(ctx).drain_at_end()
-    if not leftover_asap and not when_idle:
-        return result
+    while True:
+        leftover_asap, when_idle = queue.drain_at_end()
+        drained = [*leftover_asap, *when_idle]
+        if not drained:
+            # `drain_at_end` closed the queue under its lock, so nothing enqueued from another thread is stranded.
+            # Such as from a tool the model called next to its output tool: the run ends, so it's recorded now.
+            _record_capability_unloads_at_end(ctx, queue.pop_capability_loads(), pause=False)
+            return result
+        if all_already_held(ctx, drained):
+            from pydantic_ai.durable_exec._base import SKIP_ALREADY_HELD_AT_END_PATCH
+            from pydantic_ai.durable_exec._patches import replay_patched
 
-    drained = [*leftover_asap, *when_idle]
+            if not await replay_patched(ctx, SKIP_ALREADY_HELD_AT_END_PATCH):
+                # A durable run recorded before this skip redirected with it, so its next recorded unit is that request.
+                return _redirect_with(ctx, drained)
+        # What the history already held doesn't continue the run: drain again, until something does or the queue is
+        # closed empty.
+        kept = [*skip_already_held(ctx, leftover_asap), *skip_already_held(ctx, when_idle)]
+        if kept:
+            return _redirect_with(ctx, kept)
+
+
+def _redirect_with(ctx: RunContext[Any], drained: list[PendingMessage]) -> ModelRequestNode[Any, Any]:
+    """Record the drained messages and give the run another model request with the last of them."""
     stamped = [
         (
             pending,
@@ -141,7 +269,7 @@ def drain_pending_messages_at_end(
     for pending, pending_messages in stamped:
         for message in pending_messages:
             if message is not final:
-                ctx.messages.append(message)
+                append_to_history(ctx, message)
         ctx._emit_event(  # pyright: ignore[reportPrivateUsage]
             EnqueuedMessagesEvent(enqueue_id=pending.enqueue_id, messages=tuple(pending_messages))
         )

@@ -1,4 +1,4 @@
-"""Run one PR review check with read-only OpenCode tools inside its step and time budget."""
+"""Run one PR review check with read-only OpenCode, or Vibe, tools inside its step and time budget."""
 
 from __future__ import annotations
 
@@ -7,37 +7,63 @@ import os
 import re
 import secrets
 import shutil
+import signal
 import subprocess
-import tempfile
-import threading
 import time
 import urllib.request
 from collections import Counter
 from collections.abc import Mapping
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 from urllib.parse import quote
 
-from douwebot_opencode_result import final_text
-from douwebot_opencode_run import MODEL, check_symlinks, read_only_config
-from publish_pr_review_checks import CheckResult, ReviewFinding, Severity
-from pydantic import BaseModel, Field, TypeAdapter, ValidationError
-from pr_review_checks import HUNK, INSTRUCTION_DIRECTORIES, ReviewCheck, changed_files, check_named, select
+from douwebot_opencode_result import rejection_reason, unfenced
+from douwebot_opencode_run import (
+    RESTART_ERRORS,
+    TOOLS,
+    AnswerInvalid,
+    AnswerRejected,
+    Attempt,
+    Usage,
+    attempt_span_fields,
+    check_symlinks,
+    cli_runner,
+    correction_runner,
+    export_spans,
+    final_text_for,
+    interrupt,
+    otlp_span,
+    run_with_fallback,
+)
+from pr_review_checks import (
+    AREA_LABELER,
+    HUNK,
+    INSTRUCTION_DIRECTORIES,
+    ReviewCheck,
+    changed_files,
+    check_named,
+    select_checks,
+)
+from publish_pr_review_checks import AreaClaim, CheckResult, ReviewFinding, Severity
+from pydantic import BaseModel, Field, ValidationError
+from review_areas import AREA_IDS, AREAS, prompt_table
 
 PROMPTS = Path('.github/pr-review-checks/prompts')
 REVIEW_CONTEXT = Path('.github/.review-context')
 MAX_FINDINGS = 20
+MAX_CLAIMS = 2 * len(AREAS)
 # The instruction layer an agent could load from the head checkout. Their changes stay reviewable in the diffs.
 INSTRUCTION_NAMES = frozenset({'AGENTS.md', 'CLAUDE.md', 'CLAUDE.local.md', 'THREAT_MODEL.md', '.mcp.json'})
-LOGFIRE_URL = 'https://logfire-api.pydantic.dev'
 _TSV_ESCAPES: dict[str, str] = {'\\': '\\', 't': '\t', 'n': '\n', 'r': '\r'}
 # Slack reads `<url|label>`, `<!channel>` and entities in webhook text as formatting, so model text arrives escaped.
 _SLACK_ESCAPES = str.maketrans({'&': '&amp;', '<': '&lt;', '>': '&gt;'})
 PRIVATE_REPORT_LIMIT = 3000
-
-_EVENT = TypeAdapter(dict[str, object])
-_TOKENS = TypeAdapter(dict[str, float | dict[str, float]])
+# The correction turn's message. The rejection names only validation error types and a parse position, never answer
+# text.
+CORRECTION = (
+    '{rejection}. Return the same review as only one JSON object that matches the schema in the first message. '
+    'Write no other text.'
+)
 
 
 class ModelResult(BaseModel):
@@ -45,18 +71,10 @@ class ModelResult(BaseModel):
 
     outcome: Literal['COMPLETE', 'INCOMPLETE']
     findings: list[ReviewFinding] = Field(max_length=MAX_FINDINGS)
+    # Unbounded here so a stray entry can't fail any check's answer; the labeler keeps at most MAX_CLAIMS known ids.
+    areas: list[AreaClaim] = Field(default_factory=list[AreaClaim])
     coverage: str
     private_report: str
-
-
-@dataclass
-class Usage:
-    """Steps and tokens the stream reported, and whether the runner stopped it at its time budget."""
-
-    steps: int = 0
-    tokens: int = 0
-    stopped: bool = False
-    seconds: int = 0
 
 
 def strip_instructions(head: Path) -> None:
@@ -136,9 +154,12 @@ def _annotated_diff(repository: Path, base: str, head: str, path: str) -> str:
     return '\n'.join(lines) + '\n'
 
 
-def build_prompt(check: ReviewCheck, context: Path, workspace: Path, *, pr_number: int, repository: str) -> str:
-    """Fill the shared prompt with this check's fragment and limits."""
+def build_prompt(
+    check: ReviewCheck, context: Path, workspace: Path, *, pr_number: int, repository: str, cli: str
+) -> str:
+    """Fill the shared prompt with this check's fragment and limits, and the tools `cli` gives the reviewer."""
     values = {
+        '{tools}': TOOLS[cli],
         '{check_title}': check.title,
         '{check_scope}': check.scope,
         '{pr_number}': str(pr_number),
@@ -150,6 +171,7 @@ def build_prompt(check: ReviewCheck, context: Path, workspace: Path, *, pr_numbe
             (workspace / PROMPTS / f'{name}.md').read_text(encoding='utf-8').strip()
             for name in (['security'] if check.security_rubric else []) + [check.name]
         ),
+        '{areas}': prompt_table(),
         '{schema}': json.dumps(ModelResult.model_json_schema(), separators=(',', ':')),
     }
     prompt = (workspace / PROMPTS / 'shared.md').read_text(encoding='utf-8')
@@ -158,58 +180,42 @@ def build_prompt(check: ReviewCheck, context: Path, workspace: Path, *, pr_numbe
     return prompt
 
 
-def step_tokens(line: str) -> int | None:
-    """Return the tokens a `step_finish` event reports, or None for any other event."""
+# A finding that says a Python file doesn't parse. Models on the review chain have quoted text that isn't in the file,
+# such as `mat'...'` for `match=f'...'`, and reported it as a syntax error.
+SYNTAX_ERROR_CLAIM = re.compile(
+    r'\bsyntax\s*error\b|\binvalid\s+(python\s+)?syntax\b|\bis\s+(not\s+valid|invalid)\s+python\b', re.I
+)
+
+
+def misquoted_match(finding: ReviewFinding, head: Path | None) -> bool:
+    """Verify the specific `mat` misquote against the reported line, not just a mention of SyntaxError."""
+    if (
+        head is None
+        or finding.side != 'RIGHT'
+        or not finding.path.endswith('.py')
+        or not SYNTAX_ERROR_CLAIM.search(finding.body)
+    ):
+        return False
+    quote = re.search(r"""\bmat(['"])""", finding.body)
+    if not quote:
+        return False
+    file = head / finding.path
     try:
-        event = _EVENT.validate_json(line)
-        if event.get('type') != 'step_finish':
-            return None
-        part = _EVENT.validate_python(event.get('part'))
-        tokens = _TOKENS.validate_python(part.get('tokens', {}))
-    except ValidationError:
-        # A validation error repeats its input, a stream line can hold model text, and job logs are public.
-        raise ValueError('OpenCode wrote an invalid stream event') from None
-    total = 0.0
-    for value in tokens.values():
-        total += sum(value.values()) if isinstance(value, dict) else value
-    return int(total)
-
-
-def run_opencode(
-    command: list[str], prompt: str, *, cwd: Path, env: dict[str, str], output: Path, minutes: int
-) -> Usage:
-    """Stream the event log to `output`, counting steps and tokens, and stop the run at its time budget."""
-    usage = Usage()
-    started = time.monotonic()
-    with subprocess.Popen(
-        command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, cwd=cwd, env=env, encoding='utf-8'
-    ) as process:
-
-        def stop() -> None:
-            usage.stopped = True
-            process.kill()
-
-        timer = threading.Timer(minutes * 60, stop)
-        timer.start()
-        try:
-            assert process.stdin is not None and process.stdout is not None
-            process.stdin.write(prompt)
-            process.stdin.close()
-            with output.open('w', encoding='utf-8') as log:
-                for line in process.stdout:
-                    log.write(line)
-                    tokens = step_tokens(line) if line.strip() else None
-                    if tokens is None:
-                        continue
-                    usage.steps += 1
-                    usage.tokens += tokens
-            process.wait()
-        finally:
-            timer.cancel()
-    usage.seconds = round(time.monotonic() - started)
-    if not usage.stopped and process.returncode:
-        raise subprocess.CalledProcessError(process.returncode, command)
-    return usage
+        if not file.is_file() or file.resolve() != file.absolute():
+            return False
+        source = file.read_bytes()
+        line = source.split(b'\n')[finding.line - 1].decode()
+        if (
+            not line.lstrip().startswith('with pytest.raises(')
+            or f', match=f{quote[1]}' not in line
+            or quote[0] in line
+        ):
+            return False
+        # Compile without executing. Parsing alone accepts e.g. a repeated keyword argument.
+        compile(source, finding.path, 'exec', dont_inherit=True)
+    except (IndexError, OSError, RuntimeError, SyntaxError, ValueError):
+        return False
+    return True
 
 
 def check_result(
@@ -219,33 +225,44 @@ def check_result(
     usage: Usage,
     *,
     changed: Mapping[str, frozenset[tuple[str, int]]],
+    head: Path | None = None,
 ) -> tuple[CheckResult, str]:
     """Validate the model's result; a spent budget is an incomplete review, never a crash."""
     outcome: Literal['COMPLETE', 'INCOMPLETE'] = 'INCOMPLETE'
     findings: list[ReviewFinding] = []
     dropped: Counter[Severity] = Counter()
     private_report = ''
+    areas: list[AreaClaim] = []
     at_step_budget = usage.steps >= check.max_steps
     if usage.stopped:
         coverage = f'Review stopped at its time budget of {check.max_minutes} minutes.'
     else:
+        text: str | None = None
         try:
-            result = ModelResult.model_validate_json(final_text(stream))
-        except (ValueError, ValidationError):
+            text = final_text_for(usage.cli, stream)
+            result = ModelResult.model_validate_json(unfenced(text))
+        except (ValueError, ValidationError) as error:
             if not at_step_budget:
+                # Only an answer read from a well-formed stream failed the schema; anything else rejects the stream.
+                rejected = AnswerRejected if text is None else AnswerInvalid
                 # The error would repeat the answer, private report included, into the public job log.
-                raise ValueError('The review answer does not match its schema') from None
+                raise rejected(f'The review answer was rejected: {rejection_reason(error)}') from None
             coverage = f'Review stopped at its step budget of {check.max_steps}.'
         else:
             # The result artifact is public, and a finding on a line the pull request did not change can describe a
             # weakness it did not add. A finding on a file outside this check is misplaced. Only the severity of
             # either leaves this job, so the publisher can fail a blocking one.
-            for finding in result.findings:
-                if finding.path in files and (finding.side, finding.line) in changed.get(finding.path, frozenset()):
-                    findings.append(finding)
-                else:
+            # The labeler reports areas, never findings.
+            for finding in [] if check.name == AREA_LABELER.name else result.findings:
+                if finding.path not in files or (finding.side, finding.line) not in changed.get(
+                    finding.path, frozenset()
+                ):
                     dropped[finding.severity] += 1
+                elif check.name != 'tests-and-dependencies' or not misquoted_match(finding, head):
+                    findings.append(finding)
             coverage, private_report = result.coverage, result.private_report
+            if check.name == AREA_LABELER.name:
+                areas, private_report = [c for c in result.areas if c.area in AREA_IDS][:MAX_CLAIMS], ''
             # OpenCode withdraws the tools at the step budget, so a review that reached it may have stopped short.
             if at_step_budget:
                 coverage = f'Review reached its step budget of {check.max_steps}. {coverage}'
@@ -261,6 +278,7 @@ def check_result(
         steps=usage.steps,
         tokens=usage.tokens,
         seconds=usage.seconds,
+        areas=areas,
     ), private_report
 
 
@@ -278,103 +296,103 @@ def report_privately(webhook: str, check: str, pr_number: int, repository: str, 
         pass
 
 
-def export_span(endpoint: str, token: str, result: CheckResult, attributes: Mapping[str, str], started: int) -> None:
-    """Send one span per review to Logfire: OpenCode's own spans carry no model, token or step counts."""
-    values = {
-        **attributes,
-        'pr_review_checks.outcome': result.outcome,
-        'pr_review_checks.findings': len(result.findings),
-        'pr_review_checks.steps': result.steps,
-        'pr_review_checks.tokens': result.tokens,
-        'pr_review_checks.seconds': result.seconds,
-    }
-    span = {
-        'traceId': secrets.token_hex(16),
-        'spanId': secrets.token_hex(8),
-        'name': f'PR Review Check {result.check}',
-        'kind': 1,
-        'startTimeUnixNano': str(started),
-        'endTimeUnixNano': str(time.time_ns()),
-        'attributes': [
-            {'key': key, 'value': {'intValue': str(value)} if isinstance(value, int) else {'stringValue': value}}
-            for key, value in values.items()
-        ],
-    }
-    resource = {'attributes': [{'key': 'service.name', 'value': {'stringValue': 'pr-review-checks'}}]}
-    body = {'resourceSpans': [{'resource': resource, 'scopeSpans': [{'scope': {'name': __name__}, 'spans': [span]}]}]}
-    request = urllib.request.Request(
-        f'{endpoint}/v1/traces',
-        data=json.dumps(body).encode(),
-        headers={'Content-Type': 'application/json', 'Authorization': token},
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=30):
-            pass
-    except OSError as error:
-        print(f'::warning::Could not export the review span: {error}')
-
-
 def main() -> None:
     """Review one check and write its publishable result for the publisher job."""
     env = os.environ
     check = check_named(env['CHECK'])
     pr_number = int(env['PR_NUMBER'])
     repository = env['GITHUB_REPOSITORY']
-    workspace = Path(env['GITHUB_WORKSPACE']).resolve(strict=True)
     runner_temp = Path(env['RUNNER_TEMP'])
-    head = workspace / 'pr-head'
-    changes = changed_files(head, env['BASE_SHA'], env['HEAD_SHA'])
-    files = select(changes)[check.name]
-    strip_instructions(head)
-    check_symlinks(workspace, skip_pr_head=True)
-    check_symlinks(head)
-    context = write_context(check.name, files, workspace, base=env['BASE_SHA'], head=env['HEAD_SHA'])
-    prompt = build_prompt(check, context, workspace, pr_number=pr_number, repository=repository)
-    api_key = env['OPENCODE_API_KEY']
-    if not api_key:
-        raise ValueError('OPENCODE_API_KEY is empty')
-    token = env.get('LOGFIRE_TOKEN', '')
-    endpoint = (env.get('LOGFIRE_URL') or LOGFIRE_URL).rstrip('/')
+    # These attributes tie OpenCode's own telemetry, and the runner's span, to this review.
     attributes = {
         'pr_review_checks.check': check.name,
         'github.repository': repository,
         'github.pr_number': str(pr_number),
         'github.head_sha': env['HEAD_SHA'],
         'github.run_id': env['GITHUB_RUN_ID'],
+        'github.run_attempt': env['GITHUB_RUN_ATTEMPT'],
     }
+    # Actions cancels a step with SIGINT to its entry process, which the Review step `exec`s into this script, then
+    # SIGTERM 7.5 s later, and kills it 2.5 s after that. The first raises `KeyboardInterrupt`, so the `finally` below
+    # exports the review's span, and the rest cannot cut that export short.
+    for signum in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(signum, interrupt)
     started = time.time_ns()
-    stream = runner_temp / f'pr-review-checks-{check.name}.ndjson'
-    with tempfile.TemporaryDirectory(dir=runner_temp, prefix='pr-review-checks-opencode-') as temp:
-        temp_root = Path(temp)
-        config_dir = temp_root / 'config' / 'opencode'
-        config_dir.mkdir(parents=True)
-        (config_dir / 'opencode.json').write_text(
-            json.dumps(read_only_config(agent='reviewer', steps=check.max_steps)), encoding='utf-8'
-        )
-        opencode_env = {
-            'HOME': str(temp_root),
-            'PATH': env['PATH'],
-            'XDG_CONFIG_HOME': str(temp_root / 'config'),
-            'XDG_DATA_HOME': str(temp_root / 'data'),
-            'XDG_CACHE_HOME': str(temp_root / 'cache'),
-            'OPENCODE_API_KEY': api_key,
+    # The review's span, which each OpenCode run's span names as its parent.
+    trace_id, span_id = secrets.token_hex(16), secrets.token_hex(8)
+    attempts: list[Attempt] = []
+    values: dict[str, str | int | bool] = {}
+    try:
+        workspace = Path(env['GITHUB_WORKSPACE']).resolve(strict=True)
+        head = workspace / 'pr-head'
+        changes = changed_files(head, env['BASE_SHA'], env['HEAD_SHA'])
+        selected = select_checks(changes)
+        files = selected[check.name]
+        strip_instructions(head)
+        check_symlinks(workspace, skip_pr_head=True)
+        check_symlinks(head)
+        context = write_context(check.name, files, workspace, base=env['BASE_SHA'], head=env['HEAD_SHA'])
+        prompts = {
+            cli: build_prompt(check, context, workspace, pr_number=pr_number, repository=repository, cli=cli)
+            for cli in TOOLS
         }
-        if token:
-            # OpenCode exports its spans and logs over OTLP/HTTP when the endpoint is set. They carry no prompt
-            # or completion text, so these attributes tie them to this review.
-            opencode_env |= {
-                'OTEL_EXPORTER_OTLP_ENDPOINT': endpoint,
-                'OTEL_EXPORTER_OTLP_HEADERS': f'Authorization={token}',
-                'OTEL_RESOURCE_ATTRIBUTES': ','.join(f'{key}={quote(value)}' for key, value in attributes.items()),
-            }
-        command = ['opencode', 'run', '--standalone', '--model', MODEL, '--agent', 'reviewer', '--format', 'json']
-        usage = run_opencode(command, prompt, cwd=workspace, env=opencode_env, output=stream, minutes=check.max_minutes)
-    changed = {change.path: change.positions for change in changes}
-    result, private_report = check_result(check, files, stream, usage, changed=changed)
-    if token:
-        export_span(endpoint, token, result, attributes, started)
-    else:
-        print('::warning::LOGFIRE_TOKEN is empty, so this review exports no telemetry.')
+        stream = runner_temp / f'pr-review-checks-{check.name}.ndjson'
+        changed = {change.path: change.positions for change in changes}
+        # A run on the fallback provider gets only what is left of the time budget.
+        deadline = time.monotonic() + check.max_minutes * 60
+        usage, _ = run_with_fallback(
+            cli_runner(prompts, cwd=workspace, deadline=deadline),
+            agent='reviewer',
+            output=stream,
+            steps=check.max_steps,
+            attributes=attributes,
+            # The `detect` job builds the matrix in `select_checks` order, area labeler first.
+            matrix_index=list(selected).index(check.name),
+            attempts=attempts,
+            trace_id=trace_id,
+            parent_id=span_id,
+            configured_chain=env.get('PR_REVIEW_MODEL_CHAIN', ''),
+            restart_errors=RESTART_ERRORS,
+            # A rejected answer hands the review to the next link; the last link's answer fails it below.
+            validate=lambda served: check_result(check, files, stream, served, changed=changed, head=head),
+            # An answer that fails the schema first gets one correction turn on its own link, in the rest of the budget.
+            correct=correction_runner(CORRECTION, cwd=workspace, deadline=deadline),
+        )
+        values = {
+            'pr_review_checks.steps': usage.steps,
+            'pr_review_checks.tokens': usage.tokens,
+            'pr_review_checks.input_tokens': usage.tokens_by_kind['input'],
+            'pr_review_checks.output_tokens': usage.tokens_by_kind['output'],
+            'pr_review_checks.cache_read_tokens': usage.tokens_by_kind['cache.read'],
+            'pr_review_checks.seconds': usage.seconds,
+        }
+        result, private_report = check_result(check, files, stream, usage, changed=changed, head=head)
+        values |= {
+            'pr_review_checks.outcome': result.outcome,
+            'pr_review_checks.findings': len(result.findings),
+            'pr_review_checks.dropped_findings': sum(result.dropped.values()),
+        }
+    # A failed, rejected or interrupted review is exported too, under the exception's class name: its message can
+    # repeat model or provider text.
+    except BaseException as error:
+        values |= {'pr_review_checks.outcome': 'FAILED', 'pr_review_checks.exception': type(error).__name__}
+        raise
+    finally:
+        values |= attempt_span_fields(attempts, 'pr_review_checks')
+        if token := env.get('LOGFIRE_TOKEN', ''):
+            # OpenCode's own spans carry no model, token or step counts.
+            span = otlp_span(
+                f'PR Review Check {check.name}',
+                {**attributes, **values},
+                started,
+                time.time_ns(),
+                trace_id=trace_id,
+                span_id=span_id,
+                failed='pr_review_checks.exception' in values,
+            )
+            export_spans(token, 'pr-review-checks', [span])
+        else:
+            print('::warning::LOGFIRE_TOKEN is empty, so this review exports no telemetry.')
     if private_report:
         if not (webhook := env.get('TRIAGE_WEBHOOK_URL', '')):
             raise ValueError('The review produced a private report, but TRIAGE_WEBHOOK_URL is empty')
@@ -384,7 +402,7 @@ def main() -> None:
     (output / f'{check.name}.json').write_text(result.model_dump_json(), encoding='utf-8')
     print(
         f'{check.name}: {result.outcome}, {len(result.findings)} findings, '
-        f'{sum(result.dropped.values())} dropped outside the changed lines, {usage.steps} steps, '
+        f'{sum(result.dropped.values())} dropped outside its files or the changed lines, {usage.steps} steps, '
         f'{usage.tokens:,} tokens, {usage.seconds} s'
     )
 

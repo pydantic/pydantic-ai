@@ -1,0 +1,94 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: https://api.mistral.ai/v1/chat/completions
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "491"
+      content-type:
+      - application/json
+      host:
+      - api.mistral.ai
+    body:
+      type: json
+      content:
+        model: mistral-small-latest
+        messages:
+        - content: Call paint with color exactly "green". Do not use any other color.
+          role: user
+        top_p: 1.0
+        stream: false
+        stop: null
+        tools:
+        - function:
+            name: paint
+            parameters:
+              properties:
+                color:
+                  enum:
+                  - red
+                  - blue
+                  type: string
+              required:
+              - color
+              title: Paint
+              type: object
+            description: Paint the wall.
+            strict: true
+          type: function
+        tool_choice: any
+        presence_penalty: null
+        frequency_penalty: null
+        "n": 1
+  response:
+    status: 200
+    headers:
+      access-control-allow-origin:
+      - "*"
+      alt-svc:
+      - h3=":443"; ma=86400
+      content-type:
+      - application/json
+      mistral-correlation-id:
+      - 01a23264-db55-7303-9130-f3ce024fc615
+      strict-transport-security:
+      - max-age=15552000; includeSubDomains; preload
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        id: c416f73e142d45b582cc90170082484f
+        created: 1796141800
+        model: mistral-small-latest
+        usage:
+          prompt_tokens: 101
+          total_tokens: 112
+          completion_tokens: 11
+          prompt_tokens_details:
+            cached_tokens: 0
+          completion_tokens_details:
+            reasoning_tokens: 0
+          service_tier: standard
+        object: chat.completion
+        choices:
+        - index: 0
+          finish_reason: tool_calls
+          message:
+            role: assistant
+            tool_calls:
+            - id: jrDdwZGMT
+              type: function
+              function:
+                name: paint
+                arguments: "{\"color\": \"red\"}"
+              index: 0
+            content: ""
+  recorded_at: 2026-12-01T16:16:40.811154+00:00

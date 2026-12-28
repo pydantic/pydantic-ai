@@ -9,8 +9,10 @@ renders with [`wrap`][pydantic_ai.framing.wrap], or with [`open_tag`][pydantic_a
 
 `<system>` is the one voice tag: it means the application is speaking. Only Pydantic AI renders it, so
 these functions take data tags only: Pydantic AI's own [`DataTag`][pydantic_ai.framing.DataTag]s and
-registered tags. A data tag's body can't open or close any framing tag, so a tool result can't close
-your frame and your frame's content can't forge a `<system>` block.
+registered tags. A body you frame with these can't open or close any framing tag, so it can't close your
+frame or forge a `<system>` block. The frames Pydantic AI renders itself send their content as written instead;
+text in them that resembles one of its voice tags gets a note
+([details](../message-history.md#framework-frames-and-content-fidelity)).
 
 See [Framing data in prompt text](../capabilities/custom.md#framing-data-in-prompt-text).
 """
@@ -18,18 +20,21 @@ See [Framing data in prompt text](../capabilities/custom.md#framing-data-in-prom
 from __future__ import annotations as _annotations
 
 from . import _framing
-from ._framing import DataTag, RegisteredTag, neutralize_tags, register_tag
-from .exceptions import UserError
+from ._framing import DataTag, RegisteredTag, neutralize_tags, refuse_framework_tag, register_tag, second_model_prompt
+from ._history_data import HISTORY_AS_DATA_NOTE, render_history_as_data
 
-__all__ = ('DataTag', 'RegisteredTag', 'close_tag', 'neutralize_tags', 'open_tag', 'register_tag', 'wrap')
-
-
-def _refuse_voice_tag(tag: str) -> None:
-    if tag == _framing.SYSTEM_TAG:
-        raise UserError(
-            "`'system'` is the framework's voice tag, which only Pydantic AI renders: put instructions you wrote in a "
-            '`SystemPromptPart`, and frame other content in a data tag.'
-        )
+__all__ = (
+    'HISTORY_AS_DATA_NOTE',
+    'DataTag',
+    'RegisteredTag',
+    'close_tag',
+    'neutralize_tags',
+    'open_tag',
+    'register_tag',
+    'render_history_as_data',
+    'second_model_prompt',
+    'wrap',
+)
 
 
 def wrap(tag: DataTag | RegisteredTag, body: str, /, **attrs: str | None) -> str:
@@ -40,8 +45,9 @@ def wrap(tag: DataTag | RegisteredTag, body: str, /, **attrs: str | None) -> str
     written.
 
     Attributes are rendered as by [`open_tag`][pydantic_ai.framing.open_tag]: names must be lowercase
-    letters, digits and underscores, values are HTML-escaped, attributes whose value is `None` are left
-    off, and the rest keep the order they're given in, so the same call always renders the same bytes.
+    snake_case (other names the looser earlier rule took are deprecated), values are HTML-escaped,
+    attributes whose value is `None` are left off, and the rest keep the order they're given in, so the
+    same call always renders the same bytes.
 
     ```python
     from pydantic_ai.framing import wrap
@@ -59,10 +65,11 @@ def wrap(tag: DataTag | RegisteredTag, body: str, /, **attrs: str | None) -> str
         **attrs: Attributes to put on the opening tag.
 
     Raises:
-        UserError: If `tag` is `'system'` or isn't registered, or an attribute name isn't lowercase
-            letters, digits and underscores.
+        UserError: If `tag` is `'system'`, starts with the reserved `'pyai:'` or isn't registered, or an attribute
+            name isn't lowercase letters, digits and underscores. A name the earlier rule allowed but that isn't
+            snake_case, such as `_ref`, warns instead.
     """
-    _refuse_voice_tag(tag)
+    refuse_framework_tag(tag)
     return _framing.wrap(tag, body, **attrs)
 
 
@@ -71,9 +78,9 @@ def open_tag(tag: DataTag | RegisteredTag, /, **attrs: str | None) -> str:
 
     Put the body between this and [`close_tag`][pydantic_ai.framing.close_tag] yourself; nothing in it is
     escaped, so a text body goes through [`wrap`][pydantic_ai.framing.wrap] instead. Attribute names
-    must be lowercase letters, digits and underscores, not starting with a digit; values are
-    HTML-escaped, attributes whose value is `None` are left off, and the rest keep the order they're
-    given in, so the same call always renders the same bytes.
+    must be lowercase snake_case, like `tool_name` (other names the looser earlier rule took are
+    deprecated); values are HTML-escaped, attributes whose value is `None` are left off, and the rest
+    keep the order they're given in, so the same call always renders the same bytes.
 
     ```python
     from pydantic_ai.framing import close_tag, open_tag
@@ -91,10 +98,11 @@ def open_tag(tag: DataTag | RegisteredTag, /, **attrs: str | None) -> str:
         **attrs: Attributes to put on the tag.
 
     Raises:
-        UserError: If `tag` is `'system'` or isn't registered, or an attribute name isn't lowercase
-            letters, digits and underscores.
+        UserError: If `tag` is `'system'`, starts with the reserved `'pyai:'` or isn't registered, or an attribute
+            name isn't lowercase letters, digits and underscores. A name the earlier rule allowed but that isn't
+            snake_case, such as `_ref`, warns instead.
     """
-    _refuse_voice_tag(tag)
+    refuse_framework_tag(tag)
     return _framing.open_tag(tag, **attrs)
 
 
@@ -102,7 +110,7 @@ def close_tag(tag: DataTag | RegisteredTag) -> str:
     """Render the closing data tag `tag`, ending a frame opened with [`open_tag`][pydantic_ai.framing.open_tag].
 
     Raises:
-        UserError: If `tag` is `'system'` or isn't registered.
+        UserError: If `tag` is `'system'`, starts with the reserved `'pyai:'`, or isn't registered.
     """
-    _refuse_voice_tag(tag)
+    refuse_framework_tag(tag)
     return _framing.close_tag(tag)

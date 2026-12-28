@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from typing import Generic, Protocol, TypeAlias
 
 import anyio
-from acp import Client, schema
+from acp import Client, RequestError, schema
 
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import ModelMessage
@@ -40,7 +40,7 @@ SessionUpdate: TypeAlias = (
 
 
 @dataclass(frozen=True, kw_only=True)
-class AcpSession:
+class ACPSession:
     """The setup an ACP client provides when it starts a session.
 
     Passed to the adapter's `session_config` factory so an embedder can derive per-session run
@@ -62,7 +62,7 @@ class AcpSession:
 
 
 @dataclass(frozen=True, kw_only=True)
-class AcpSessionConfig(Generic[AgentDepsT]):
+class ACPSessionConfig(Generic[AgentDepsT]):
     """Per-session run configuration returned by a `session_config` factory.
 
     `deps`, `capabilities`, `toolsets`, and `workspace` are applied to every agent run in that session,
@@ -71,7 +71,7 @@ class AcpSessionConfig(Generic[AgentDepsT]):
     `deps=None` for an agent with no dependencies.
 
     Configure session behavior through `capabilities`; reserve `toolsets` for bare toolsets such
-    as MCP servers or directly constructed `AcpFileSystemToolset` instances. A capability contributes its tools
+    as MCP servers or directly constructed `ACPFileSystemToolset` instances. A capability contributes its tools
     along with its hooks, instructions, and event ownership, whereas reaching past it for its
     toolset alone drops the rest -- and a
     [`CapabilityEvent`][pydantic_ai.messages.CapabilityEvent] its tools emit then has no owning
@@ -91,16 +91,16 @@ class AcpSessionConfig(Generic[AgentDepsT]):
 class SessionConfigFunc(Protocol[AgentDepsT]):
     """Factory mapping an ACP session's setup to its run configuration; may be sync or async.
 
-    Any callable taking the client's `AcpSession` and returning an `AcpSessionConfig` (or an
+    Any callable taking the client's `ACPSession` and returning an `ACPSessionConfig` (or an
     awaitable of one) satisfies it.
     """
 
-    # `session` is positional-only (`/`) so any callable taking one `AcpSession` satisfies the
+    # `session` is positional-only (`/`) so any callable taking one `ACPSession` satisfies the
     # protocol regardless of how it names the parameter -- matching a plain `Callable` alias.
     def __call__(
-        self, session: AcpSession, /
+        self, session: ACPSession, /
     ) -> (
-        AcpSessionConfig[AgentDepsT] | Awaitable[AcpSessionConfig[AgentDepsT]]
+        ACPSessionConfig[AgentDepsT] | Awaitable[ACPSessionConfig[AgentDepsT]]
     ): ...  # pragma: no cover - structural protocol; the body never runs
 
 
@@ -109,7 +109,7 @@ class SessionState(Generic[AgentDepsT]):
     """All per-session adapter state; `new_session`/`load_session` create one, `close_session` removes it."""
 
     session_id: str
-    config: AcpSessionConfig[AgentDepsT]
+    config: ACPSessionConfig[AgentDepsT]
     cwd: str
     history: list[ModelMessage] = field(default_factory=list[ModelMessage])
     transcript: list[SessionUpdate] = field(default_factory=list[SessionUpdate])
@@ -121,3 +121,101 @@ class SessionState(Generic[AgentDepsT]):
     cancel_requested: bool = False
     always_allow: set[Hashable] = field(default_factory=set[Hashable])
     always_reject: set[Hashable] = field(default_factory=set[Hashable])
+
+
+class V2UnsupportedV1Client(Client):
+    """Sentinel v1 `Client` placed on a bridged `ACPSession` when a v2 client negotiates `run_acp_stdio`."""
+
+    def _unsupported(self) -> RuntimeError:
+        return RuntimeError('ACP v1 client methods are unavailable on an ACP v2 connection')
+
+    def on_connect(self, conn: object) -> None:
+        return None
+
+    async def session_update(self, session_id: str, update: object, **kwargs: object) -> None:
+        raise self._unsupported()
+
+    async def request_permission(
+        self,
+        session_id: str,
+        tool_call: schema.ToolCallUpdate,
+        options: list[schema.PermissionOption],
+        **kwargs: object,
+    ) -> schema.RequestPermissionResponse:
+        raise self._unsupported()
+
+    async def read_text_file(
+        self, session_id: str, path: str, line: int | None = None, limit: int | None = None, **kwargs: object
+    ) -> schema.ReadTextFileResponse:
+        raise self._unsupported()
+
+    async def write_text_file(
+        self, session_id: str, path: str, content: str, **kwargs: object
+    ) -> schema.WriteTextFileResponse | None:
+        raise self._unsupported()
+
+    async def create_terminal(
+        self,
+        session_id: str,
+        command: str,
+        args: list[str] | None = None,
+        env: list[schema.EnvVariable] | None = None,
+        cwd: str | None = None,
+        output_byte_limit: int | None = None,
+        **kwargs: object,
+    ) -> schema.CreateTerminalResponse:
+        raise self._unsupported()
+
+    async def wait_for_terminal_exit(
+        self, session_id: str, terminal_id: str, **kwargs: object
+    ) -> schema.WaitForTerminalExitResponse:
+        raise self._unsupported()
+
+    async def terminal_output(
+        self, session_id: str, terminal_id: str, **kwargs: object
+    ) -> schema.TerminalOutputResponse:
+        raise self._unsupported()
+
+    async def kill_terminal(
+        self, session_id: str, terminal_id: str, **kwargs: object
+    ) -> schema.KillTerminalResponse | None:
+        raise self._unsupported()
+
+    async def release_terminal(
+        self, session_id: str, terminal_id: str, **kwargs: object
+    ) -> schema.ReleaseTerminalResponse | None:
+        raise self._unsupported()
+
+    async def create_elicitation(
+        self, message: str, mode: schema.ElicitationMode, **kwargs: object
+    ) -> schema.CreateElicitationResponse:
+        raise self._unsupported()
+
+    async def complete_elicitation(self, elicitation_id: str, **kwargs: object) -> None:
+        raise self._unsupported()
+
+    async def mcp_message(
+        self,
+        server_id: str,
+        request_id: str,
+        method: str,
+        params: dict[str, object] | None = None,
+        session_id: str | None = None,
+        tool_call_id: str | None = None,
+        **kwargs: object,
+    ) -> schema.MessageMcpResponse:
+        raise self._unsupported()
+
+    async def auth_status_update(
+        self,
+        state: str,
+        accounts: list[schema.AuthAccount] | None = None,
+        **kwargs: object,
+    ) -> None:
+        raise self._unsupported()
+
+    async def ext_method(self, method: str, params: dict[str, object]) -> dict[str, object]:
+        raise RequestError.method_not_found(method)
+
+    async def ext_notification(self, method: str, params: dict[str, object]) -> None:
+        return None

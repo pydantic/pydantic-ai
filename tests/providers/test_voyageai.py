@@ -10,6 +10,7 @@ from pydantic_ai.exceptions import UserError
 from ..conftest import TestEnv
 
 pytestmark = [
+    pytest.mark.xdist_group(name='torch'),
     pytest.mark.skipif(find_spec('voyageai') is None, reason='voyageai not installed'),
     pytest.mark.usefixtures('voyageai_imported'),
 ]
@@ -33,6 +34,9 @@ def test_voyageai_provider() -> None:
     provider = VoyageAIProvider(api_key='api-key')
     assert provider.name == 'voyageai'
     assert provider.base_url == 'https://api.voyageai.com/v1'
+    assert VoyageAIProvider(api_key='api-key', base_url='https://gateway.example/v1').base_url == (
+        'https://gateway.example/v1'
+    )
     assert isinstance(provider.client, AsyncClient)
 
 

@@ -9,8 +9,10 @@ import pytest
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, UserPromptPart
 from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import ToolDefinition
 
+from . import function_model_prefix
 from .conftest import try_import
 from .function_model_prefix import (
     RequestRecorder,
@@ -154,6 +156,38 @@ def test_a_marker_without_a_reason_fails(request: pytest.FixtureRequest) -> None
     recorder.record(model, [first], None, _tools())
     recorder.record(model, [first, _response('hello'), _request('more')], None, _tools())
 
-    node = cast(pytest.Item, request.node)  # pyright: ignore[reportUnknownMemberType]
+    node = cast(pytest.Item, request.node)
     with pytest.raises(pytest.fail.Exception, match='requires reason='):
         check_function_model_prefix_stability(node, recorder.requests)
+
+
+async def test_session_recorder_records_only_while_active() -> None:
+    """`install_session_recorder` passes through when inactive and records when `record_requests()` is active."""
+    model = TestModel()
+    messages: list[ModelMessage] = [_request('hi')]
+    params = _tools()
+
+    with function_model_prefix.install_session_recorder(), function_model_prefix.install_session_recorder():
+        # Inactive path: `_active_recorder is None` delegates to the underlying model without recording.
+        previous = function_model_prefix._active_recorder  # pyright: ignore[reportPrivateUsage]
+        function_model_prefix._active_recorder = None  # pyright: ignore[reportPrivateUsage]
+        try:
+            prepared = model.prepare_messages(messages, params)
+            assert prepared == messages
+            response = await model.request(prepared, None, params)
+            assert response.parts
+            async with model.request_stream(prepared, None, params) as stream:
+                stream_events = [event async for event in stream]
+            assert stream_events
+        finally:
+            function_model_prefix._active_recorder = previous  # pyright: ignore[reportPrivateUsage]
+
+        # Active path: `record_requests()` captures prepare_messages, request, and request_stream without double-recording.
+        with function_model_prefix.record_requests() as recorder:
+            prepared = model.prepare_messages(messages, params)
+            await model.request(prepared, None, params)
+            async with model.request_stream(prepared, None, params) as stream:
+                async for _ in stream:
+                    pass
+        assert len(recorder.requests) == 2
+        assert id(model) in recorder.authored

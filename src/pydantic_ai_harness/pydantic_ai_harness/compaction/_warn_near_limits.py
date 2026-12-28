@@ -2,23 +2,24 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from dataclasses import KW_ONLY, dataclass, field, replace
 from typing import TYPE_CHECKING, Literal
 
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import (
+    InstructionCapabilityPart,
     ModelMessage,
     ModelRequest,
     ModelRequestPart,
-    SystemPromptPart,
+    OperatorSource,
+    OperatorText,
     TextContent,
     UserPromptPart,
 )
 from pydantic_ai.tools import AgentDepsT, RunContext
-from pydantic_ai_harness.compaction._context_window import DEFAULT_CONTEXT_WINDOW
+from pydantic_ai_harness.compaction._context_window import DEFAULT_CONTEXT_WINDOW, target_window
 from pydantic_ai_harness.compaction._shared import (
     estimate_context_tokens,
-    resolve_token_trigger,
     validate_token_trigger,
 )
 
@@ -33,6 +34,17 @@ _WARNING_METADATA = 'pydantic-ai-harness.warn-near-limits.v1'
 """Metadata on the user-prompt warnings older versions sent, which is how they're recognized and stripped."""
 
 
+@dataclass(kw_only=True)
+class LimitWarningPart(InstructionCapabilityPart, namespace='warn_near_limits', name='limit_warning'):
+    """The request-scoped warning `WarnNearLimits` enqueues when the run approaches a configured limit.
+
+    Find warnings in history by this type.
+    """
+
+    kinds: tuple[WarningKind, ...] = ()
+    """The limits the warning is about, in the order it lists them. Never sent to the model."""
+
+
 @dataclass(frozen=True)
 class _Warning:
     kind: WarningKind
@@ -44,9 +56,10 @@ class _Warning:
 class WarnNearLimits(AbstractCapability[AgentDepsT]):
     """Warns the model when the run approaches configured limits.
 
-    Each warning is enqueued as a [request-scoped][pydantic_ai.messages.SystemPromptPart.scope]
-    system prompt: the model sees it for the request it's part of only, and it stays in the
-    message history, so the cached prefix and the model's earlier reasoning stay valid.
+    Each warning is enqueued as a [request-scoped][pydantic_ai.messages.CapabilityPart.scope]
+    `LimitWarningPart`, in the application's voice: the model sees it for the request it's part of
+    only, and it stays in the message history, so the cached prefix and the model's earlier
+    reasoning stay valid.
 
     Older versions sent the warning as a user prompt marked with metadata instead. Those are
     stripped from the request when a history still holds them; a user prompt that quotes a
@@ -67,6 +80,7 @@ class WarnNearLimits(AbstractCapability[AgentDepsT]):
         ```
     """
 
+    _: KW_ONLY
     max_iterations: int | None = None
     """Maximum allowed requests for the run."""
 
@@ -75,6 +89,10 @@ class WarnNearLimits(AbstractCapability[AgentDepsT]):
 
     max_context_fraction: float | None = field(default=None, kw_only=True)
     """Context limit as a fraction of the model's real context window, resolved per request.
+
+    The window is the one the latest response from the request's model recorded under durable
+    execution, as `CompactionThreshold` reads it, so a replay warns as the recorded run did.
+    Before the history records one, it's the model's own window.
 
     Use this instead of `max_context_tokens` when the same agent runs on models with
     different windows. Mutually exclusive with `max_context_tokens`.
@@ -164,24 +182,24 @@ class WarnNearLimits(AbstractCapability[AgentDepsT]):
 
     def _strip_old_warnings(self, messages: list[ModelMessage]) -> list[ModelMessage]:
         cleaned: list[ModelMessage] = []
-        for msg in messages:
-            if not isinstance(msg, ModelRequest):
-                cleaned.append(msg)
+        for message in messages:
+            if not isinstance(message, ModelRequest):
+                cleaned.append(message)
                 continue
             # An already-empty request has no warnings to strip; keep it. pydantic-ai's
             # empty-response retry appends a `ModelRequest` with no parts, and dropping it
             # would leave history ending on a `ModelResponse`, which fails the next
             # request's "must end with a ModelRequest" precondition.
-            if not msg.parts:
-                cleaned.append(msg)
+            if not message.parts:
+                cleaned.append(message)
                 continue
-            parts = [p for p in msg.parts if not self._is_warning_part(p)]
+            parts = [p for p in message.parts if not self._is_warning_part(p)]
             if not parts:
                 continue
-            if len(parts) == len(msg.parts):
-                cleaned.append(msg)
+            if len(parts) == len(message.parts):
+                cleaned.append(message)
             else:
-                cleaned.append(replace(msg, parts=parts))
+                cleaned.append(replace(message, parts=parts))
         return cleaned
 
     def _build_iteration_warning(self, ctx: RunContext[AgentDepsT]) -> _Warning | None:
@@ -196,6 +214,20 @@ class WarnNearLimits(AbstractCapability[AgentDepsT]):
         )
         details = f'Iterations: {ctx.usage.requests}/{self.max_iterations} requests used ({usage_frac:.0%}); {remaining} remaining.'
         return _Warning(kind='iterations', severity=severity, details=details)
+
+    def _context_limit(self, messages: list[ModelMessage], request_context: ModelRequestContext) -> int:
+        """The context limit for this request, resolved against the serving model's window for a fraction."""
+        if self.max_context_tokens is not None:
+            return self.max_context_tokens
+        # The kind is only active when one of the two is set.
+        assert self.max_context_fraction is not None
+        window = target_window(
+            messages,
+            request_context.model,
+            context_window=self.context_window,
+            fallback_context_window=self.fallback_context_window,
+        )
+        return max(1, int(window * self.max_context_fraction))
 
     def _build_context_warning(self, context_tokens: int, limit: int) -> _Warning | None:
         usage_frac = context_tokens / limit
@@ -258,23 +290,15 @@ class WarnNearLimits(AbstractCapability[AgentDepsT]):
             active.append(w)
 
         if 'context_window' in self._active_kinds:
-            context_limit = resolve_token_trigger(
-                self.max_context_tokens,
-                self.max_context_fraction,
-                request_context.model,
-                self.fallback_context_window,
-                self.context_window,
+            w = self._build_context_warning(
+                estimate_context_tokens(
+                    messages,
+                    model_request_parameters=request_context.model_request_parameters,
+                ),
+                self._context_limit(messages, request_context),
             )
-            if context_limit is not None:  # pragma: no branch -- the kind is only active when one is set
-                w = self._build_context_warning(
-                    estimate_context_tokens(
-                        messages,
-                        model_request_parameters=request_context.model_request_parameters,
-                    ),
-                    context_limit,
-                )
-                if w is not None:
-                    active.append(w)
+            if w is not None:
+                active.append(w)
 
         w = self._build_total_tokens_warning(ctx)
         if w is not None:
@@ -283,5 +307,13 @@ class WarnNearLimits(AbstractCapability[AgentDepsT]):
         if active:
             order = {k: i for i, k in enumerate(_WARNING_ORDER)}
             active.sort(key=lambda w: order[w.kind])
-            ctx.enqueue(SystemPromptPart(self._format_warning(active), scope='request'))
+            ctx.enqueue(
+                LimitWarningPart(
+                    # The capability's own wording, with only counts filled in.
+                    content=OperatorText(self._format_warning(active)),
+                    source=OperatorSource(),
+                    scope='request',
+                    kinds=tuple(w.kind for w in active),
+                )
+            )
         return request_context

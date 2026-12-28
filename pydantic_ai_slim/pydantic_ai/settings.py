@@ -5,14 +5,17 @@ from typing import TYPE_CHECKING, Literal, TypeAlias
 
 from typing_extensions import TypedDict
 
-from ._http import legacy_httpx
+from ._http import httpx_module
 
 if TYPE_CHECKING:
+    # TODO(v3): type `timeout` as `float | httpx2.Timeout`. Without legacy `httpx`, type checkers resolve this
+    # import to `Any`, so `ModelSettings['timeout']` accepts any value (#16378). Before v3, a fix would break code
+    # that passes or reads an `httpx.Timeout`, or make `httpx` a required dependency again.
     from httpx import Timeout
 else:
-    # Legacy HTTPX is optional: without it no `Timeout` instance can reach `ModelSettings`, so the
-    # union member collapses onto the numeric one it already allows.
-    Timeout = legacy_httpx.Timeout if legacy_httpx is not None else float
+    # Without `httpx` installed no `Timeout` instance can reach `ModelSettings`, so the union member
+    # collapses onto the numeric one it already allows.
+    Timeout = httpx_module.Timeout if httpx_module is not None else float
 
 ThinkingEffort: TypeAlias = Literal['minimal', 'low', 'medium', 'high', 'xhigh', 'max']
 """The string effort levels for thinking/reasoning configuration."""
@@ -90,6 +93,9 @@ class ToolOrOutput:
 ToolChoice = ToolChoiceScalar | list[str] | ToolOrOutput | None
 """Type alias for all valid tool_choice values."""
 
+FramingAnnouncement: TypeAlias = Literal['always', 'when_needed', 'never']
+"""When to tell a model what the `<system>` tag means; see [`ModelSettings.framing_announcement`][pydantic_ai.settings.ModelSettings.framing_announcement]."""
+
 ServiceTier: TypeAlias = Literal['auto', 'default', 'flex', 'priority']
 """Cross-provider value set for [`ModelSettings.service_tier`][pydantic_ai.settings.ModelSettings.service_tier].
 
@@ -108,22 +114,25 @@ Values:
 
 Per-provider mapping:
 
-| value | OpenAI | Anthropic | Bedrock | Google (Gemini API) | Google Cloud |
-|---|---|---|---|---|---|
-| `'auto'` | `'auto'` | `'auto'` | _(omitted)_ | _(omitted)_ | _no headers (PT then on-demand)_ |
-| `'default'` | `'default'` | `'standard_only'` | `{'type': 'default'}` | `'standard'` | _no headers (PT then on-demand)_ |
-| `'flex'` | `'flex'` | _(omitted)_ | `{'type': 'flex'}` | `'flex'` | header `Shared-Request-Type: flex` (PT then Flex PayGo) |
-| `'priority'` | `'priority'` | _(omitted)_ | `{'type': 'priority'}` | `'priority'` | header `Shared-Request-Type: priority` (PT then Priority PayGo) |
+| value | OpenAI | Anthropic | Bedrock | Google (Gemini API) | Google Cloud (GenerateContent) | Groq | xAI |
+|---|---|---|---|---|---|---|---|
+| `'auto'` | `'auto'` | `'auto'` | _(omitted)_ | _(omitted)_ | _no headers (PT then on-demand)_ | `'auto'` | _(omitted)_ |
+| `'default'` | `'default'` | `'standard_only'` | `{'type': 'default'}` | `'standard'` | _no headers (PT then on-demand)_ | `'on_demand'` | `'default'` |
+| `'flex'` | `'flex'` | _(omitted)_ | `{'type': 'flex'}` | `'flex'` | header `Shared-Request-Type: flex` (PT then Flex PayGo) | `'flex'` | _(omitted)_ |
+| `'priority'` | `'priority'` | _(omitted)_ | `{'type': 'priority'}` | `'priority'` | header `Shared-Request-Type: priority` (PT then Priority PayGo) | _(omitted)_ | `'priority'` |
 
-On Google Cloud the unified field maps only to safe PT-with-spillover variants so customers with
+Google Interactions uses the Gemini API column on the Gemini API. On Google Cloud it ignores the unified field, so
+Provisioned Throughput is never skipped silently; set `google_interactions_service_tier` to choose a tier there.
+On Google Cloud's GenerateContent API the unified field maps only to safe PT-with-spillover variants so customers with
 Provisioned Throughput keep using their reserved capacity first; to bypass PT entirely use
 [`google_cloud_service_tier`][pydantic_ai.models.google.GoogleModelSettings.google_cloud_service_tier]
 with `'flex_only'` or `'priority_only'`. Likewise, provider-specific values not in the unified set
 (OpenAI's `'scale'`, `'fast'` and `'ultrafast'`, Bedrock's `'reserved'`, Anthropic's `'standard_only'`, Google Cloud's PT
-routing tiers) are reachable only through the per-provider field.
+routing tiers, and Groq's `'performance'`) are reachable only through the per-provider field.
 
 Per-provider settings (`openai_service_tier`, `anthropic_service_tier`, `bedrock_service_tier`,
-`google_cloud_service_tier`) always take precedence over this unified field when set.
+`google_interactions_service_tier`, `google_cloud_service_tier`, `groq_service_tier`) always take precedence over
+this unified field when set.
 """
 
 
@@ -177,12 +186,15 @@ class ModelSettings(TypedDict, total=False):
     * HuggingFace
     * Cerebras
     * Crusoe
+    * DeepSeek
     * GitHub Copilot
     * Ollama
     * OpenRouter
     * Snowflake
     * Z.AI
     * Bedrock Mantle
+    * Claude Agent
+    * Cloudflare
     """
 
     temperature: float
@@ -196,17 +208,19 @@ class ModelSettings(TypedDict, total=False):
     Supported by:
 
     * OpenAI
-    * Anthropic
-    * Google
+    * Anthropic (not sent with thinking, unless it is `1`)
+    * Google (not sent for Gemini 3.5 Flash and 3.5 Flash-Lite on the Gemini API, or for Gemini 3.6 Flash,
+      3.7 Flash, 3.8 Flash or Gemini 4 models, which Google documents as ignoring it)
     * Groq
     * Cohere
     * Mistral
-    * Bedrock
+    * Bedrock (not sent with thinking on Claude, unless it is `1`)
     * MCP Sampling
     * xAI
     * HuggingFace
     * Cerebras
     * Crusoe
+    * DeepSeek
     * GitHub Copilot (not sent for the Anthropic models that reject sampling settings, e.g.
       `claude-opus-4.8`)
     * Ollama
@@ -214,6 +228,7 @@ class ModelSettings(TypedDict, total=False):
     * Snowflake
     * Z.AI
     * Bedrock Mantle
+    * Cloudflare
     * System One
     """
 
@@ -227,16 +242,20 @@ class ModelSettings(TypedDict, total=False):
     Supported by:
 
     * OpenAI
-    * Anthropic
-    * Google
+    * Anthropic (not sent below `0.95` with thinking, nor together with a temperature on Claude Haiku 4.5,
+      Sonnet 4.5 and 4.6, and Opus 4.5 and 4.6)
+    * Google (not sent for Gemini 3.5 Flash and 3.5 Flash-Lite on the Gemini API, or for Gemini 3.6 Flash,
+      3.7 Flash, 3.8 Flash or Gemini 4 models, which Google documents as ignoring it)
     * Groq
     * Cohere
     * Mistral
-    * Bedrock
+    * Bedrock (not sent on Claude below `0.95` with thinking, nor together with a temperature on Claude
+      Haiku 4.5, Sonnet 4.5 and 4.6, and Opus 4.5 and 4.6)
     * xAI
     * HuggingFace
     * Cerebras
     * Crusoe
+    * DeepSeek
     * GitHub Copilot (not sent for the Anthropic models that reject sampling settings, e.g.
       `claude-opus-4.8`)
     * Ollama
@@ -244,6 +263,7 @@ class ModelSettings(TypedDict, total=False):
     * Snowflake
     * Z.AI
     * Bedrock Mantle
+    * Cloudflare
     """
 
     top_k: int
@@ -253,10 +273,12 @@ class ModelSettings(TypedDict, total=False):
 
     Supported by:
 
-    * Anthropic
-    * Google
+    * Anthropic (not sent with thinking)
+    * Google GenerateContent
+      (not sent for Gemini 3.5 Flash and 3.5 Flash-Lite on the Gemini API, or for Gemini 3.6 Flash,
+      3.7 Flash, 3.8 Flash or Gemini 4 models, which Google documents as ignoring it)
     * Cohere
-    * Bedrock (Anthropic and Amazon Nova models only)
+    * Bedrock (Anthropic and Amazon Nova models only, and not with thinking on Claude)
     """
 
     timeout: int | float | Timeout
@@ -279,20 +301,25 @@ class ModelSettings(TypedDict, total=False):
     * OpenAI ChatGPT
     * OpenAI Codex
     * Anthropic
-    * Google (numeric seconds only, not `httpx.Timeout`)
+    * Google (GenerateContent accepts numeric seconds only; Interactions also accepts `httpx.Timeout`)
     * Groq
     * Mistral (numeric seconds only, not `httpx.Timeout`)
     * Cerebras
     * Crusoe
+    * DeepSeek
     * GitHub Copilot
     * Ollama
     * OpenRouter
     * Snowflake
     * Z.AI
     * Bedrock Mantle
+    * Cloudflare
     * TypeSafe
     * System One
+    * Cloudflare Decisions
     * OpenAI Decisions
+    * OpenRouter Decisions
+    * Google Decisions
     """
 
     request_timeout: float
@@ -334,6 +361,45 @@ class ModelSettings(TypedDict, total=False):
     sent to the provider. See [Timeouts](../timeouts.md#waiting-for-the-first-event).
     """
 
+    framing_announcement: FramingAnnouncement
+    """When to tell the model what the application's `<system>` blocks and lookalike notes mean.
+
+    A model whose API has no system role inside the conversation gets each mid-conversation system prompt as a
+    `<system>` block in a user turn, and follows it far more reliably once its system prompt has said what the tag
+    means. Text from a user, a tool or a file that looks like one of the application's frames goes out as written,
+    with a short note from the application next to it, and the announcement also says what those notes mean. On such
+    a model Pydantic AI adds the announcement, a fixed text of about 120 words (about 185 where the blocks are
+    `<system verified>`), to a request that has a system prompt or instructions:
+
+    - `'when_needed'` (the default on most models): at the start of the system prompt, ahead of the leading system
+      prompts and the instructions, so the application's own text comes last, from the first request whose history
+      has a mid-conversation system prompt, a lookalike note or another frame on the user channel, such as retry
+      feedback or a compaction summary, and on every request after it. A
+      mid-conversation system prompt includes an instruction change appended by a dynamic instruction with
+      `on_change='append'`, but not one that rewrites the instructions (the default `'rewrite'`). A conversation
+      with none of these keeps its system prompt as written; one that has them changes its cached prompt prefix
+      once, at that request, and keeps it stable from then on, as long as the stored history keeps what needed it.
+      A UI adapter's frontend doesn't send a mid-conversation system prompt back (AG-UI, Vercel AI), so there the
+      announcement drops out of the next turn and the prefix changes every turn: use `'always'`.
+    - `'always'`: at the start of the system prompt, on every request from the first, so the prefix never changes, at
+      the cost of the announcement in conversations that never need it. The default on Claude Sonnet 4.6 and
+      gpt-oss, which follow the system prompt less reliably without it (see
+      [`default_framing_announcement`][pydantic_ai.profiles.ModelProfile.default_framing_announcement]).
+    - `'never'`: not at all, for an application that explains the tag in its own system prompt or doesn't want the
+      text added. Models then follow a `<system>`-tagged change less reliably. The lookalike notes are still added.
+
+    A model with a native mid-conversation system role gets a shorter announcement as a system message in the
+    first request with a frame or a note, with `'when_needed'` and `'always'` alike, and none with `'never'`.
+
+    When [another provider's native tool calls](../message-history.md#sending-history-to-another-provider)
+    are sent as function tool calls, both `'when_needed'` and `'always'` announce them before
+    the first such response. Models with a native mid-conversation system role get a system message. Other
+    models get a `<system>` block in a user message. `'never'` omits this announcement too.
+
+    Pydantic AI applies this setting for every model without sending it to the provider. See
+    [When the announcement is sent](../message-history.md#when-the-announcement-is-sent).
+    """
+
     max_retries: int
     """Override how many times the provider SDK's client retries a failed request, for one request.
 
@@ -354,21 +420,26 @@ class ModelSettings(TypedDict, total=False):
     * OpenAI ChatGPT
     * OpenAI Codex
     * Anthropic
-    * Google (keeps the delays and status codes of the provider's `retry_options`)
+    * Claude Agent (Claude Code itself is set not to retry)
+    * Google GenerateContent (keeps the delays and status codes of the provider's `retry_options`)
     * Groq
     * Mistral (`0` only, which turns off a `retry_config` set on the client; other values are ignored without a
       warning)
     * Cohere
     * Cerebras
     * Crusoe
+    * DeepSeek
     * GitHub Copilot
     * Ollama
     * OpenRouter
     * Snowflake
     * Z.AI
     * Bedrock Mantle
+    * Cloudflare
     * TypeSafe (the request's other `RetryPolicy` options are the SDK defaults)
     * OpenAI Decisions
+    * OpenRouter Decisions
+    * Google Decisions
     """
 
     parallel_tool_calls: bool
@@ -385,12 +456,14 @@ class ModelSettings(TypedDict, total=False):
     * xAI
     * Cerebras
     * Crusoe
+    * DeepSeek
     * GitHub Copilot
     * Ollama
     * OpenRouter
     * Snowflake
     * Z.AI
     * Bedrock Mantle
+    * Cloudflare
     """
 
     tool_choice: ToolChoice
@@ -420,6 +493,7 @@ class ModelSettings(TypedDict, total=False):
 
     * OpenAI
     * Anthropic (`'required'` and specific tools not supported with thinking enabled)
+    * Claude Agent (`'none'` and `'auto'` only; a value that forces a tool call raises a `UserError`)
     * Google
     * Groq
     * Cohere (a named subset is honored by filtering the tool list, not sent as a parameter)
@@ -435,6 +509,7 @@ class ModelSettings(TypedDict, total=False):
     * Snowflake
     * Z.AI
     * Bedrock Mantle
+    * Cloudflare (sent, but endpoint acceptance is unverified)
     """
 
     seed: int
@@ -451,12 +526,14 @@ class ModelSettings(TypedDict, total=False):
     * HuggingFace
     * Cerebras
     * Crusoe
+    * DeepSeek Chat Completions
     * GitHub Copilot
     * Ollama
     * OpenRouter
     * Snowflake
     * Z.AI
     * Bedrock Mantle Chat Completions
+    * Cloudflare
     """
 
     presence_penalty: float
@@ -465,20 +542,22 @@ class ModelSettings(TypedDict, total=False):
     Supported by:
 
     * OpenAI Chat Completions
-    * Google
+    * Google GenerateContent (Google Cloud only, and not for Gemini 3.5 Flash-Lite, 3.6 Flash and newer, or Gemini 3
+      image models)
     * Groq
     * Cohere
     * Mistral
-    * xAI
     * HuggingFace
     * Cerebras
     * Crusoe
+    * DeepSeek Chat Completions
     * GitHub Copilot
     * Ollama
     * OpenRouter
     * Snowflake
     * Z.AI
     * Bedrock Mantle Chat Completions
+    * Cloudflare
     """
 
     frequency_penalty: float
@@ -487,20 +566,22 @@ class ModelSettings(TypedDict, total=False):
     Supported by:
 
     * OpenAI Chat Completions
-    * Google
+    * Google GenerateContent (Google Cloud only, and not for Gemini 3.5 Flash-Lite, 3.6 Flash and newer, or Gemini 3
+      image models)
     * Groq
     * Cohere
     * Mistral
-    * xAI
     * HuggingFace
     * Cerebras
     * Crusoe
+    * DeepSeek Chat Completions
     * GitHub Copilot
     * Ollama
     * OpenRouter
     * Snowflake
     * Z.AI
     * Bedrock Mantle Chat Completions
+    * Cloudflare
     """
 
     logit_bias: dict[str, int]
@@ -512,12 +593,14 @@ class ModelSettings(TypedDict, total=False):
     * Groq
     * HuggingFace
     * Crusoe
+    * DeepSeek Chat Completions
     * GitHub Copilot
     * Ollama (sent, but Ollama documents `logit_bias` as unsupported)
     * OpenRouter
     * Snowflake
     * Z.AI
     * Bedrock Mantle Chat Completions
+    * Cloudflare
     """
 
     stop_sequences: list[str]
@@ -531,18 +614,22 @@ class ModelSettings(TypedDict, total=False):
     * Groq
     * Cohere
     * Mistral
-    * Bedrock
+    * Bedrock (not OpenAI, xAI, Qwen, Google, Z.AI, Moonshot AI, MiniMax or NVIDIA models, DeepSeek V3.2, Writer
+      Palmyra Vision, or Mistral's Devstral, Magistral, Ministral 3, Mistral Large 3 and Voxtral, which Converse
+      rejects it for)
     * MCP Sampling
-    * xAI
+    * xAI (Grok 4.20 non-reasoning models only)
     * HuggingFace
     * Cerebras
     * Crusoe
+    * DeepSeek Chat Completions
     * GitHub Copilot
     * Ollama
     * OpenRouter
     * Snowflake
     * Z.AI
     * Bedrock Mantle Chat Completions
+    * Cloudflare
     """
 
     extra_headers: dict[str, str]
@@ -556,18 +643,24 @@ class ModelSettings(TypedDict, total=False):
     * Anthropic
     * Google
     * Groq
+    * Mistral
     * Bedrock
     * Cerebras
     * Crusoe
+    * DeepSeek
     * GitHub Copilot
     * Ollama
     * OpenRouter
     * Snowflake
     * Z.AI
     * Bedrock Mantle
+    * Cloudflare
     * TypeSafe
     * System One
+    * Cloudflare Decisions
     * OpenAI Decisions
+    * OpenRouter Decisions
+    * Google Decisions
     """
 
     thinking: ThinkingLevel
@@ -580,6 +673,9 @@ class ModelSettings(TypedDict, total=False):
 
     When omitted, the model uses its default behavior (which may include thinking
     for reasoning models).
+
+    Whether the thinking comes back readable is set separately, by
+    [`thinking_summary`][pydantic_ai.settings.ModelSettings.thinking_summary].
 
     Provider-specific thinking settings (e.g., `anthropic_thinking`,
     `openai_reasoning_effort`) take precedence over this unified field. When one comes from a broader
@@ -594,6 +690,7 @@ class ModelSettings(TypedDict, total=False):
 
     * OpenAI
     * Anthropic
+    * Claude Agent
     * Google
     * Groq
     * Mistral
@@ -613,6 +710,44 @@ class ModelSettings(TypedDict, total=False):
       `gpt-oss-safeguard` models, which take no thinking parameter)
     """
 
+    thinking_summary: bool
+    """Whether the model should return readable thinking: a summary of its reasoning, or the raw reasoning on open models.
+
+    - `True`: Ask for readable thinking wherever the API has a switch for it, including on models that think
+      without a [`thinking`][pydantic_ai.settings.ModelSettings.thinking] setting.
+    - `False`: Ask the API not to return thinking content where it can. The model still thinks (and is billed
+      for it) as configured by `thinking`; only what comes back changes.
+
+    When omitted and `thinking` enables thinking, summaries are requested where that is safe to do by default:
+    Anthropic and Claude on Bedrock (several Claude models otherwise return empty thinking), Google, and Groq.
+    OpenAI's Responses API is left alone, since reasoning summaries may require
+    [organization verification](https://platform.openai.com/docs/guides/reasoning#reasoning-summaries); set
+    `True` to request them there.
+
+    Provider-specific settings (e.g. `anthropic_thinking_display`, `openai_reasoning_summary`,
+    `google_thinking_config`, `groq_reasoning_format`) take precedence over this unified field. When one comes from
+    a broader scope than this field, such as the model's `settings` while this is set for a run, a `UserWarning`
+    names both. Thinking that an API returns anyway is never stripped client-side.
+
+    Silently ignored by model classes not listed below, and by the listed classes' models that have no such switch.
+
+    Supported by:
+
+    * Anthropic (as `thinking.display`)
+    * Bedrock (Claude models as `thinking.display`; GPT-5.6 and GPT-6 only take `True`, as
+      `reasoning.summary='auto'`; `gpt-oss` models only take `False`, as `include_reasoning`)
+    * Google GenerateContent (as `thinking_config.include_thoughts`)
+    * Google Interactions (as `generation_config.thinking_summaries`, sent only when thinking is set;
+      `google_interactions_thinking_summaries` takes precedence)
+    * Groq (as `reasoning_format`)
+    * OpenAI (the Responses API only takes `True`, as `reasoning.summary='auto'` when the request reasons;
+      Chat Completions only takes `False`, and only from the vLLM provider, as `include_reasoning`)
+    * Bedrock Mantle (the Responses interface only)
+    * Cerebras (only `False` is sent, and only for `gpt-oss`, as `reasoning_format='hidden'`)
+    * OpenRouter (only `False` is sent, as `reasoning.exclude`; Anthropic routes still return the
+      thinking in `reasoning_details`)
+    """
+
     citations: bool
     """Whether to ask for citations from providers that only cite when asked.
 
@@ -624,6 +759,7 @@ class ModelSettings(TypedDict, total=False):
       `20260209` or `20260318` web tools, which on the Anthropic API the setting has the model call directly unless the request
       needs code execution; see [Web Tool Callers](../models/anthropic.md#web-tool-callers))
     * Bedrock (TXT and PDF documents, including those returned by tools, on Anthropic models)
+    * Claude Agent (documents in a user prompt)
     * xAI (inline citations)
 
     Only used when the output is text. On Anthropic models, a `tool_choice` that forces a tool call raises a
@@ -668,8 +804,9 @@ class ModelSettings(TypedDict, total=False):
     * Anthropic (as `anthropic_cache_instructions`, `anthropic_cache_tool_definitions` and
       `anthropic_cache`, with `anthropic_cache_messages` instead of `anthropic_cache` on the Bedrock
       and Vertex SDK clients)
-    * Bedrock (Anthropic and Amazon Nova models only; as `bedrock_cache_instructions`,
-      `bedrock_cache_tool_definitions` and `bedrock_cache_messages`)
+    * Bedrock (Anthropic and Amazon Nova models; as `bedrock_cache_instructions`,
+      `bedrock_cache_tool_definitions` and `bedrock_cache_messages`; Amazon Ergo models instructions only,
+      as `bedrock_cache_instructions` without an explicit `ttl`)
     * OpenRouter (Anthropic and Gemini models only; as `openrouter_cache_instructions`,
       `openrouter_cache_tool_definitions` and `openrouter_cache_messages`)
     * OpenAI (GPT-5.6 and later on the OpenAI API and the Azure OpenAI v1 API; as `openai_prompt_cache_options` and
@@ -681,8 +818,8 @@ class ModelSettings(TypedDict, total=False):
 
     See [`ServiceTier`][pydantic_ai.settings.ServiceTier] for the value semantics and
     the per-provider mapping table. Provider-specific settings (`openai_service_tier`,
-    `anthropic_service_tier`, `bedrock_service_tier`, `google_cloud_service_tier`)
-    take precedence over this unified field when set.
+    `anthropic_service_tier`, `bedrock_service_tier`, `google_interactions_service_tier`, `google_cloud_service_tier`,
+    `groq_service_tier`) take precedence over this unified field when set.
 
     Supported by:
 
@@ -694,12 +831,16 @@ class ModelSettings(TypedDict, total=False):
     * Cerebras (sent and enum-validated — HTTP 200 on an ordinary key; the tiers are in private
       preview, so no effect is observable without access)
     * Crusoe
+    * DeepSeek
     * GitHub Copilot
+    * Groq (`'default'` is sent as `'on_demand'`; `'priority'` is omitted; `'performance'` via `groq_service_tier`)
     * Ollama
     * OpenRouter
     * Snowflake (sent, but Snowflake Cortex rejects `service_tier` with an error)
     * Z.AI
     * Bedrock Mantle
+    * xAI (`'default'` and `'priority'` only; `'auto'` and `'flex'` are omitted)
+    * Cloudflare
 
     The OpenAI-derived model classes send the OpenAI value unchanged, so the OpenAI column of the
     mapping table applies to them.
@@ -710,6 +851,7 @@ class ModelSettings(TypedDict, total=False):
 
     Supported by:
 
+    * Google Interactions
     * OpenAI
     * OpenAI ChatGPT
     * OpenAI Codex
@@ -718,18 +860,23 @@ class ModelSettings(TypedDict, total=False):
     * HuggingFace
     * Cerebras
     * Crusoe
+    * DeepSeek
     * GitHub Copilot
     * Ollama
     * OpenRouter
     * Snowflake
     * Z.AI
     * Bedrock Mantle
+    * Cloudflare
     * TypeSafe
     * System One
+    * Cloudflare Decisions
     * OpenAI Decisions
+    * OpenRouter Decisions
+    * Google Decisions
 
-    On the OpenAI-derived models that build their own `extra_body` (Cerebras, OpenRouter, Snowflake,
-    Z.AI), the model's own derived keys overwrite yours when the keys collide.
+    On the models that build their own `extra_body` (Groq, and the OpenAI-derived Cerebras, OpenRouter,
+    Snowflake and Z.AI), the model's own derived keys overwrite yours when the keys collide.
     """
 
 
@@ -741,6 +888,7 @@ ModelSettingName: TypeAlias = Literal[
     'timeout',
     'request_timeout',
     'first_event_timeout',
+    'framing_announcement',
     'max_retries',
     'parallel_tool_calls',
     'tool_choice',
@@ -751,6 +899,7 @@ ModelSettingName: TypeAlias = Literal[
     'stop_sequences',
     'extra_headers',
     'thinking',
+    'thinking_summary',
     'citations',
     'cache',
     'service_tier',

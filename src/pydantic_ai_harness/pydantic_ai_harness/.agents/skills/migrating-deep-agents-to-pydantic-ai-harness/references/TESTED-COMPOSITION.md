@@ -11,17 +11,17 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from pydantic_ai import Agent
-from pydantic_ai.capabilities import LocalWorkspace
+from pydantic_ai.capabilities import CompactionThreshold, LocalWorkspace
 from pydantic_ai.messages import ModelMessage
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 
 from pydantic_ai_harness.compaction import SlidingWindowCompaction
-from pydantic_ai_harness.filesystem import FileSystem
+from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.planning import Planning
 from pydantic_ai_harness.repo_context import RepoContext
 from pydantic_ai_harness.skills import Skills
-from pydantic_ai_harness.subagents import SubAgent, SubAgents
+from pydantic_ai_harness.sub_agents import SubAgent, SubAgents
 
 
 async def stream(_messages: list[ModelMessage], _info: AgentInfo) -> AsyncIterator[str]:
@@ -47,8 +47,9 @@ with TemporaryDirectory() as workspace:
             FileSystem(read_only=True),
             RepoContext(),
             Skills('skills'),
-            SubAgents(agents=[SubAgent(worker, max_calls=1)], agent_folders=None),
-            SlidingWindowCompaction(max_messages=20, keep_messages=10),
+            SubAgents(agents=[SubAgent(worker, max_calls=1)]),
+            CompactionThreshold(tokens=100_000),
+            SlidingWindowCompaction(keep_messages=10),
         ],
     )
     result = asyncio.run(migrated.run('Describe the available workspace tools.'))

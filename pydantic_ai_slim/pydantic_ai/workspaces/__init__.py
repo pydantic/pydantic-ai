@@ -1,17 +1,23 @@
 """Workspace API, backend protocols, and implementations."""
 
+from ._host import host_realpath
 from .authority import AuthorityWorkspace
 from .local import LocalWorkspaceBackend
 from .protocol import (
     CommandResult,
     FileEntry,
     SupportsCommands,
+    SupportsCopy,
     SupportsFilesystem,
+    SupportsMove,
+    SupportsPlatform,
     SupportsRealpath,
+    SupportsRunInDirectory,
     WorkspaceBackend,
     WorkspaceCommand,
     WorkspaceError,
     WorkspaceOutputLimitError,
+    WorkspacePlatform,
     WorkspaceReadOnlyError,
     WorkspaceRef,
     WorkspaceTimeoutError,
@@ -19,7 +25,8 @@ from .protocol import (
 )
 from .readonly import ReadOnlyWorkspace
 from .unavailable import UnavailableWorkspace
-from .workspace import Workspace, WrapperWorkspace
+from .windows import WindowsWorkspaceBackend
+from .workspace import Workspace, WorkspacePaths, WrapperWorkspace, lowest_authority_under
 
 __all__ = (
     'AuthorityWorkspace',
@@ -27,7 +34,10 @@ __all__ = (
     'FileEntry',
     'LocalWorkspaceBackend',
     'ReadOnlyWorkspace',
+    'WindowsWorkspaceBackend',
     'Workspace',
+    'WorkspacePaths',
+    'WorkspacePlatform',
     'WrapperWorkspace',
     'WorkspaceBackend',
     'WorkspaceCommand',
@@ -38,7 +48,13 @@ __all__ = (
     'WorkspaceTimeoutError',
     'WorkspaceUnavailableError',
     'SupportsCommands',
+    'SupportsCopy',
     'SupportsFilesystem',
+    'SupportsMove',
+    'SupportsPlatform',
     'SupportsRealpath',
+    'SupportsRunInDirectory',
     'UnavailableWorkspace',
+    'host_realpath',
+    'lowest_authority_under',
 )

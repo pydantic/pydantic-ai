@@ -253,6 +253,46 @@ The [`GraphRun`][pydantic_graph.graph_builder.GraphRun] object provides:
 - **`output` property**: Check if the graph has completed and get the final output
 - **`next()` method**: Manually advance execution with optional value injection
 
+Each event is the batch of [`GraphTask`][pydantic_graph.graph_builder.GraphTask]s the run is about to start, or the [`EndMarker`][pydantic_graph.graph_builder.EndMarker] that ends it. When a join finishes while other tasks are still running, the tasks it starts arrive as their own batch.
+
+If the run ends while other tasks are still running, such as when the first of several mapped items reaches the end node, the run cancels those tasks. The code inside your `async with graph.iter()` block keeps running after the loop; only a cancellation from an enclosing scope interrupts it. If an error ends the run and you catch it inside the block, the remaining tasks keep running until the block exits, and are cancelled then.
+
+If a timeout or cancellation of your own interrupts a wait on the run, in `async for` or `next()`, and you catch it inside the block, leaving the block waits for the steps still running, so a step that never finishes keeps the block open. To stop them, let the timeout leave the block, or cancel a cancel scope that surrounds the block. The exit waits the same way after you catch an `asyncio.CancelledError` that a reducer raised, or one that a step raised and a further `next()` call raised again.
+
+Here the timeout is outside the block:
+
+```python {title="graph_iter_timeout.py"}
+import asyncio
+
+from pydantic_graph import GraphBuilder, StepContext
+
+
+async def main():
+    g = GraphBuilder(output_type=str)
+
+    @g.step
+    async def never_ends(ctx: StepContext[None, None, None]) -> str:
+        await asyncio.Event().wait()
+        return 'unreachable'
+
+    g.add(
+        g.edge_from(g.start_node).to(never_ends),
+        g.edge_from(never_ends).to(g.end_node),
+    )
+    graph = g.build()
+
+    try:
+        async with asyncio.timeout(0.1):
+            async with graph.iter() as graph_run:
+                async for _event in graph_run:
+                    pass
+    except TimeoutError:
+        print('timed out, and the step was cancelled')
+        #> timed out, and the step was cancelled
+```
+
+_(To run this example, ensure `asyncio` is imported and add `asyncio.run(main())`; no other changes are needed.)_
+
 ### Visualizing Graphs
 
 Generate Mermaid diagrams of your graph structure using [`graph.render()`][pydantic_graph.graph_builder.Graph.render]:
@@ -303,6 +343,8 @@ stateDiagram-v2
   step_b --> [*]
 """
 ```
+
+A `title` that YAML would not read back as the same string is written quoted: `'Import: Phase 1'` becomes `title: "Import: Phase 1"`. This covers, for example, titles containing a colon followed by a space or a `#` preceded by a space, and titles that read as a boolean, number, or date. A title you have already written as a quoted YAML scalar, such as `'"My Graph"'`, is written unchanged, so the quotes are not displayed.
 
 The rendered diagram can be displayed in documentation, notebooks, or any tool that supports Mermaid syntax.
 

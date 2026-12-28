@@ -19,7 +19,7 @@ import os
 
 from pydantic_ai import RunContext
 from pydantic_ai.capabilities import LocalWorkspace
-from pydantic_ai_harness.filesystem import FileSystemToolset
+from pydantic_ai_harness.file_system import FileSystemToolset
 from pydantic_ai_harness.shell import ShellToolset
 
 from .shared import MAX_TOOL_OUTPUT, clip_tail, workspace
@@ -109,7 +109,7 @@ async def run_shell(ctx: RunContext[object], command: str, *, timeout_seconds: f
     The harness caps output only when the model calls its tool; `run_command` called
     directly returns everything, so the tail (where errors and exit info land) is kept here.
     """
-    return clip_tail(await shell().run_command(ctx, command, timeout_seconds=timeout_seconds))
+    return clip_tail(await shell().run_command(ctx, command, timeout=timeout_seconds))
 
 
 def timed_out(out: str) -> bool:

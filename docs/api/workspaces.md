@@ -7,13 +7,22 @@
             - WrapperWorkspace
             - ReadOnlyWorkspace
             - AuthorityWorkspace
+            - lowest_authority_under
+            - host_realpath
             - LocalWorkspaceBackend
+            - WindowsWorkspaceBackend
             - UnavailableWorkspace
             - WorkspaceRef
             - WorkspaceBackend
             - SupportsCommands
             - SupportsFilesystem
             - SupportsRealpath
+            - SupportsMove
+            - SupportsCopy
+            - SupportsPlatform
+            - SupportsRunInDirectory
+            - WorkspacePlatform
+            - WorkspacePaths
             - WorkspaceCommand
             - CommandResult
             - FileEntry
@@ -29,3 +38,10 @@
     options:
         members:
             - WorkspaceBackendSuite
+
+# `pydantic_ai.workspaces.windows`
+
+::: pydantic_ai.workspaces.windows
+    options:
+        members:
+            - powershell_script

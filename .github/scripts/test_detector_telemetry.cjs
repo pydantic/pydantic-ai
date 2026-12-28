@@ -6,7 +6,7 @@ const path = require('node:path');
 const { test } = require('node:test');
 
 // Execute the exact github-script body in-process, with only I/O replaced.
-const source = fs.readFileSync(path.join(__dirname, '../workflows/shared/engine-zai.md'), 'utf8');
+const source = fs.readFileSync(path.join(__dirname, '../workflows/shared/engine-refuseless.md'), 'utf8');
 const body = source.split('          script: |\n')[1].split('\n---')[0]
   .split('\n').map(line => line.replace(/^ {12}/, '')).join('\n');
 const execute = new (Object.getPrototypeOf(async function () {}).constructor)('require', 'process', body);
@@ -18,7 +18,10 @@ const stepFinish = (input, output, cacheRead, cost) => JSON.stringify({
   part: { type: 'step-finish', reason: 'stop', cost, tokens: { input, output, reasoning: 6, cache: { read: cacheRead, write: 0 } } },
 });
 
-async function report(files, outcome = 'success', cancelled = false) {
+// The step outputs the detector writes for the plan of its last OpenCode run.
+const servedPlan = { DETECTOR_PROVIDER: 'zai-coding-plan', DETECTOR_PLAN: 'the Coding Plan' };
+
+async function report(files, outcome = 'success', cancelled = false, plan = servedPlan) {
   const spans = [];
   await execute(name => {
     if (name === 'fs') return {
@@ -32,7 +35,7 @@ async function report(files, outcome = 'success', cancelled = false) {
   }, {
     env: {
       RUNNER_TEMP: '/runner', DETECTOR_OUTCOME: outcome,
-      DETECTOR_JOB_STATUS: cancelled ? 'cancelled' : 'success', GITHUB_AW_OTEL_JOB_START_MS: '1000',
+      DETECTOR_JOB_STATUS: cancelled ? 'cancelled' : 'success', GITHUB_AW_OTEL_JOB_START_MS: '1000', ...plan,
     },
   });
   return spans;
@@ -55,6 +58,8 @@ test('OpenCode step usage is summed without model-authored text', async () => {
     'gh-aw.detector.outcome': 'success',
     'gh-aw.detector.reason': 'result_recorded',
     'gh-aw.detector.verdict': 'clean',
+    'gh-aw.detector.provider': 'zai-coding-plan',
+    'gh-aw.detector.plan': 'the Coding Plan',
     'gh-aw.detector.attempts': 1,
     'gh-aw.detector.requests': 2,
     'gh-aw.detector.usage_available': true,
@@ -133,6 +138,13 @@ test('a threat verdict is a completed detector result', async () => {
   assert.equal(spans[0].options.isError, false);
 });
 
+test('a detector that never ran OpenCode names no plan', async () => {
+  // A step that wrote no outputs leaves GitHub's expressions empty.
+  const spans = await report({}, 'failure', false, { DETECTOR_PROVIDER: '', DETECTOR_PLAN: '' });
+  assert.equal(spans[0].attributes['gh-aw.detector.provider'], 'unknown');
+  assert.equal(spans[0].attributes['gh-aw.detector.plan'], 'unknown');
+});
+
 test('missing evidence never reports a successful verdict or known zero usage', async () => {
   const spans = await report({});
   assert.equal(spans[0].attributes['gh-aw.detector.verdict'], 'missing');
@@ -150,4 +162,41 @@ test('cancellation wins over a prior success step outcome', async () => {
 
 test('malformed usage is visible as a reporting-step error', async () => {
   await assert.rejects(report({ [streamPath]: '{"type":"step_finish",\n' }), SyntaxError);
+});
+
+test('usage summary file reports Vibe requests and tokens when stream has no step_finish events', async () => {
+  const spans = await report({
+    [streamPath]: JSON.stringify({ type: 'message', role: 'assistant', content: [{ type: 'text', text: 'private' }] }) + '\n',
+    '/runner/gh-aw-opencode-detector-usage.json': JSON.stringify({
+      attempts: 2,
+      requests: 3,
+      input_tokens: 450,
+      output_tokens: 90,
+      reasoning_tokens: 0,
+      cache_read_tokens: 1200,
+      cache_write_tokens: 0,
+    }),
+    [directory + '/detection_result.json']: JSON.stringify(cleanVerdict),
+    [directory + '/detection.log']: 'THREAT_DETECTION_STATUS: reason=result_recorded exit=0\n',
+  }, 'success', false, { DETECTOR_PROVIDER: 'mistral', DETECTOR_PLAN: 'Mistral Vibe' });
+  assert.equal(spans.length, 1);
+  assert.deepEqual(spans[0].attributes, {
+    'gh-aw.telemetry.source': 'detector-evidence',
+    'gh-aw.detector.outcome': 'success',
+    'gh-aw.detector.reason': 'result_recorded',
+    'gh-aw.detector.verdict': 'clean',
+    'gh-aw.detector.provider': 'mistral',
+    'gh-aw.detector.plan': 'Mistral Vibe',
+    'gh-aw.detector.attempts': 2,
+    'gh-aw.detector.requests': 3,
+    'gh-aw.detector.usage_available': true,
+    'gh-aw.detector.usage.input_tokens': 450,
+    'gh-aw.detector.usage.output_tokens': 90,
+    'gh-aw.detector.usage.reasoning_tokens': 0,
+    'gh-aw.detector.usage.cache_read_tokens': 1200,
+    'gh-aw.detector.usage.cache_write_tokens': 0,
+    'gh-aw.detector.cost': 0,
+    'gh-aw.detector.log_available': true,
+  });
+  assert.equal(JSON.stringify(spans).includes('private'), false);
 });

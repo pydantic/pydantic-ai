@@ -70,18 +70,18 @@ Some models (e.g. Gemini) natively support semi-structured return values, while 
 
 ### Where a returned file is sent {#tool-return-file-provenance}
 
-Whether a file can travel inside the tool result depends on the model **and** the file's media type:
+This applies to a file a tool returns on its own and to each file in a list or tuple it returns, such as `return caption, image`. Whether a file can travel inside the tool result depends on the model **and** the file's media type:
 
 - **Inside the tool result**, where the API and the media type both allow it: Anthropic and OpenAI Responses for images and documents, Gemini 3 for the types listed in its [`GoogleModelProfile`][pydantic_ai.profiles.google.GoogleModelProfile]'s `google_supported_mime_types_in_tool_returns`, and Bedrock for the media kinds a model family supports.
 - **On the user channel** — the same channel the person talking to your agent uploads on — for everything else: OpenAI Chat Completions, Groq, Mistral, xAI, Hugging Face and Gemini 2.5 and earlier accept only text in a tool result, and Gemini 3 and Bedrock fall back here for a media type they can't carry (audio and video on Gemini 3, or a kind outside a Bedrock family's set).
-- **As a note in its place**, where the model can't read that kind of file at all, as its [profile](models/overview.md#inspecting-a-models-profile)'s file-input flags say. For example: documents other than text on Chat Completions providers without file input, such as Azure and vLLM, audio and video on Anthropic, OpenAI Responses, Mistral and xAI, video on OpenAI Chat Completions, audio on OpenAI's models without `audio` in their name, audio on Bedrock and video on Bedrock outside Nova, anything but images on Groq and Hugging Face, and any file on Cohere, as well as documents other than PDF and plain text on Anthropic, and other than PDF and text formats on Mistral.
+- **As a note in its place**, where the model can't read that kind of file at all, or that media type, as its [profile](models/overview.md#inspecting-a-models-profile)'s file-input flags say. For example: an image in a format outside JPEG, PNG, GIF and WebP on Claude, OpenAI and Groq models, such as HEIC, a GIF on xAI, audio other than WAV and MP3 on OpenAI Chat Completions, documents other than text on Chat Completions providers without file input, such as Azure and vLLM, audio and video on Anthropic, OpenAI Responses, Mistral and xAI, video on OpenAI Chat Completions, audio on OpenAI's models without `audio` in their name, images on Codestral, Voxtral and GLM-5.3 (but not GLM-5.3 Flash) on Mistral, audio on Bedrock and video on Bedrock outside Nova, anything but images on Groq and Hugging Face, and any file on Cohere, as well as documents other than PDF and plain text on Anthropic, and other than PDF and text formats on Mistral.
 
 To keep the model from reading a tool's output as something the user attached, a file taking the user channel is framed with the call it came from:
 
 ```text
-<tool_result tool_name="get_photo" tool_call_id="call_9cQx" file_id="d9a13f">
+<pyai:tool_result tool_name="get_photo" tool_call_id="call_9cQx" file_id="d9a13f">
 [the image]
-</tool_result>
+</pyai:tool_result>
 ```
 
 The tool result itself carries `See file d9a13f.` in place of the file, and each file gets its own tags, so the model can match every file to the call that produced it even when several tools return media in the same step. A failed Gemini tool return is the one exception: its result is Gemini's native `error` string, which takes no file references, so there the tags alone carry the attribution. Realtime sessions frame tool-produced files the same way. This mirrors how a mid-conversation [`SystemPromptPart`][pydantic_ai.messages.SystemPromptPart] is framed as `<system>...</system>` for a model whose API has no place to put one.
@@ -96,7 +96,7 @@ A file the model can't read would fail the request if it were sent, which is out
 File d9a13f (audio/mpeg, 48,213 bytes) was not sent: this model cannot read audio files.
 ```
 
-The model can then tell the user, or try another tool. Like the framing, the note is only in the request: the file stays on the `ToolReturnPart` in your message history, and each model a [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel] tries decides for itself, so one that can read the file is sent it. With the [File Understanding](capabilities/file-understanding.md) capability, the file is described in text by a model that can read it instead. A file in a user prompt, or in [`ToolReturn.content`](#advanced-tool-returns), is sent as it is, and a model that can't take it still fails the request: you or your user chose to send it.
+The model can then tell the user, or try another tool. Like the framing, the note is only in the request: the file stays on the `ToolReturnPart` in your message history, and each model a [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel] tries decides for itself, so one that can read the file is sent it. With the [File Understanding](capabilities/file-understanding.md) capability, the file is described in text by a model that can read it instead. A file in a user prompt, or in [`ToolReturn.content`](#advanced-tool-returns), is sent as it is, and a model that can't take it still fails the request: you or your user chose to send it. Files in [capability data](message-history.md#capability-parts) from a source with no authority, such as a background tool's result or the `ToolReturn.content` of a capability [lowered to `'none'`](capabilities/custom.md#where-the-content-came-from), get the note too, inside the data's `<pyai:data>` frame: nobody who could choose to send them did.
 
 ### Advanced Tool Returns
 
@@ -187,9 +187,11 @@ print(result.output)
 
 Pydantic AI does not validate tool arguments here; it passes them as keyword arguments.
 
+[`Tool.from_schema`][pydantic_ai.tools.Tool.from_schema] also accepts the tool options available on [`Tool`][pydantic_ai.tools.Tool], such as `strict`, `max_retries`, `prepare`, `requires_approval`, `metadata`, `timeout`, `defer_loading`, `tool_kind`, `annotations`, `durable`, `ui_visibility`, and `include_return_schema`. The options that only make sense when the schema is generated from the function itself — `docstring_format`, `require_parameter_descriptions`, `schema_generator`, and `function_schema` — are not applicable here.
+
 ## Strict Mode {#strict-mode}
 
-Some providers support a *strict* mode for tool calls that constrains the model so its tool-call arguments always conform to the tool's JSON schema. Rather than letting the model generate arguments freely and validating them after the fact, the provider restricts generation so that out-of-schema arguments aren't produced in the first place. This is controlled by the `strict` flag, available on every tool registration mechanism ([`@agent.tool`][pydantic_ai.agent.Agent.tool], [`@agent.tool_plain`][pydantic_ai.agent.Agent.tool_plain], [`Tool`][pydantic_ai.tools.Tool], [`FunctionToolset.add_function`][pydantic_ai.toolsets.function.FunctionToolset.add_function], etc.) and on [`ToolDefinition`][pydantic_ai.tools.ToolDefinition]:
+Some providers support a *strict* mode for tool calls that constrains the model so its tool-call arguments always conform to the tool's JSON schema. Rather than letting the model generate arguments freely and validating them after the fact, the provider restricts generation so that out-of-schema arguments aren't produced in the first place. This is controlled by the `strict` flag, available on every tool registration mechanism ([`@agent.tool`][pydantic_ai.agent.Agent.tool], [`@agent.tool_plain`][pydantic_ai.agent.Agent.tool_plain], [`Tool`][pydantic_ai.tools.Tool], [`Tool.from_schema`][pydantic_ai.tools.Tool.from_schema], [`FunctionToolset.add_function`][pydantic_ai.toolsets.function.FunctionToolset.add_function], etc.) and on [`ToolDefinition`][pydantic_ai.tools.ToolDefinition]:
 
 ```python
 from pydantic import BaseModel
@@ -216,13 +218,14 @@ Strict mode earns its keep on structured arguments like this: without it the mod
 
 Because strict mode guarantees the arguments match the schema exactly, not every schema can be represented under it: some providers require every property to be listed in `required` and objects to set `additionalProperties: false`. A schema that can't be represented this way may be transformed lossily or have the flag ignored for that tool — which is why `strict=True` is best read as a request to *force* strict mode wherever the provider can honor it.
 
-Pydantic AI translates the `strict` flag into a native schema-enforcement feature for **OpenAI**, **Anthropic**, **Google**, and **Bedrock** models; other providers ignore it. Each provider's underlying feature differs:
+Pydantic AI translates the `strict` flag into a native schema-enforcement feature for **OpenAI**, **Anthropic**, **Google**, **Mistral**, and **Bedrock** models; other providers ignore it. Each provider's underlying feature differs:
 
 | Provider | Behavior |
 |---|---|
 | OpenAI | Strict tool definitions. Enabled automatically when the tool's schema is strict-compatible; `strict=True` forces it. |
-| Anthropic | Strict tool definitions. Off unless you opt in with `strict=True`. |
+| Anthropic | Strict tool definitions. Off unless you opt in with `strict=True`. Some constraints reach the model only as description text, and Pydantic AI warns when that happens; see [Constraints in strict schemas](models/anthropic.md#strict-schema-constraints). |
 | Bedrock | Strict tool spec, on supported models. Off unless you opt in with `strict=True`. |
+| Mistral | Strict tool definitions. Off unless you opt in with `strict=True`. Not sent to models whose [profile](models/overview.md#inspecting-a-models-profile) sets a `json_schema_transformer`, such as GLM-5.3. |
 | Google (Gemini) | Gemini's [`VALIDATED` function-calling mode](https://ai.google.dev/gemini-api/docs/function-calling#function_calling_config), which ensures the model adheres to the declared schema. On **Gemini 2.5 and newer it is enabled by default** — `VALIDATED` needs no schema changes, so it's a free improvement — and you can opt out with `strict=False`. Gemini's mode is request-wide: any function or output tool with `strict=False` keeps the whole request on `AUTO`. `VALIDATED` is a preview Gemini feature. |
 
 ### Strictness values
@@ -231,9 +234,36 @@ The `strict` flag is a `bool | None`:
 
 - `True` — force strict mode wherever the provider supports it for the tool's schema.
 - `False` — never use strict mode for the tool. On Google, any tool (function or output) with `strict=False` keeps the whole request on `AUTO` rather than `VALIDATED`.
-- `None` (**default**) — decide per provider: OpenAI enables strict when the schema is strict-compatible; Google defaults to `VALIDATED` on supported models; Anthropic and Bedrock leave it off unless you explicitly opt in with `strict=True`.
+- `None` (**default**) — decide per provider: OpenAI enables strict when the schema is strict-compatible; Google defaults to `VALIDATED` on supported models; Anthropic, Bedrock and Mistral leave it off unless you explicitly opt in with `strict=True`.
 
 To turn strict mode on for many tools at once, use [agent-wide dynamic tools](#prepare-tools) to set `strict=True` on each [`ToolDefinition`][pydantic_ai.tools.ToolDefinition].
+
+### A strict Pydantic model argument
+
+A tool's `strict` flag asks the provider to follow the schema. It is unrelated to Pydantic's own [strict mode](https://pydantic.dev/docs/validation/latest/concepts/strict_mode/), which you enable on a model with `ConfigDict(strict=True)`.
+
+When a tool declares a strict Pydantic model as the only parameter the LLM can fill in, its arguments are validated as Python values rather than as JSON. It then refuses values that JSON can only write as strings, such as a `date` given as `"2026-11-03"`. Unless an [`on_tool_validate_error`][pydantic_ai.capabilities.AbstractCapability.on_tool_validate_error] hook repairs the arguments, the LLM is asked to retry if the tool has retries left. A tool that declares another such parameter, of any type, accepts these values when its arguments arrive as a JSON string. This is a [known limitation](https://github.com/pydantic/pydantic-ai/issues/19575).
+
+```python
+from datetime import date
+
+from pydantic import BaseModel, ConfigDict
+
+
+class Launch(BaseModel):
+    model_config = ConfigDict(strict=True)
+
+    when: date
+
+
+def record_launch(launch: Launch) -> str:
+    return f'Launching on {launch.when}.'
+```
+
+Any of these accepts such values:
+
+- Turn strict mode off for the field that needs it, such as `when: date = Field(strict=False)` with `Field` imported from `pydantic`, keeping it on the rest of the model.
+- Use a model without strict mode.
 
 ## Dynamic Tools {#tool-prepare}
 
@@ -249,7 +279,7 @@ A `prepare` method can be registered via the `prepare` kwarg to any of the tool 
 The `prepare` method has type [`ToolPrepareFunc`][pydantic_ai.tools.ToolPrepareFunc]. It receives [`RunContext`][pydantic_ai.tools.RunContext] and a pre-built [`ToolDefinition`][pydantic_ai.tools.ToolDefinition]. It can return that definition unchanged, return a modified copy built with [`dataclasses.replace`][dataclasses.replace], or return `None` to omit the tool for that step.
 
 !!! warning "Modify the definition you're given, don't build a new one"
-    A [`ToolDefinition`][pydantic_ai.tools.ToolDefinition] carries more than a name and a parameters schema: `description`, `strict`, `sequential`, `kind`, `metadata`, `timeout`, `defer_loading`, and `toolset_id` all arrive pre-filled. Constructing a fresh one inside a `prepare` function silently resets every field you don't pass back to its default, so modify the definition you were handed or copy it with [`dataclasses.replace`][dataclasses.replace] instead.
+    A [`ToolDefinition`][pydantic_ai.tools.ToolDefinition] carries more than a name and a parameters schema: `description`, `strict`, `sequential`, `kind`, `metadata`, `annotations`, `timeout`, `durable`, `ui_visibility`, `defer_loading`, and `toolset_id` all arrive pre-filled. Constructing a fresh one inside a `prepare` function silently resets every field you don't pass back to its default, so modify the definition you were handed or copy it with [`dataclasses.replace`][dataclasses.replace] instead.
 
     `kind` is the field that bites: it is how [`requires_approval=True`](deferred-tools.md#human-in-the-loop-tool-approval) reaches the agent run. A definition that loses it describes a tool that runs immediately, without pausing for approval. If you'd rather not depend on every `prepare` function preserving it, [`ApprovalRequiredToolset`](toolsets.md#requiring-tool-approval) enforces approval when the tool is called, independently of how its definition was prepared.
 
@@ -570,9 +600,11 @@ All providers support `'auto'` and `'none'`. Key differences for other options:
 With adaptive thinking, Claude answers a forced tool choice with only the tool call and no thinking, so Pydantic AI
 only sends one you asked for explicitly: forcing it inferred itself falls back to `'auto'` while the request thinks.
 
-The model classes built on `OpenAIChatModel` — Cerebras, Crusoe, GitHub Copilot, Ollama, OpenRouter, Snowflake, Z.AI and Bedrock Mantle Chat — follow the OpenAI row unless the model profile restricts forcing. Ollama ignores `tool_choice`, and OpenRouter has [separate rules for Anthropic models](models/openrouter.md#forced-tool-choice).
+The model classes built on `OpenAIChatModel` — Cerebras, Crusoe, GitHub Copilot, Ollama, OpenRouter, Snowflake, Z.AI and Bedrock Mantle Chat — follow the OpenAI row unless the model profile restricts forcing. Ollama ignores `tool_choice`, and OpenRouter has [its own rules](models/openrouter.md#forced-tool-choice).
 
-Whether a model can be forced to call a tool is a property of the model, set on its [profile](models/overview.md) by [`supports_forced_tool_choice`][pydantic_ai.profiles.ModelProfile.supports_forced_tool_choice] and [`supports_forced_tool_choice_with_thinking`][pydantic_ai.profiles.ModelProfile.supports_forced_tool_choice_with_thinking], so it applies on every provider that serves the model: Claude Opus 5.5 rejects forcing on OpenRouter just as it does on the Anthropic API. Where forcing isn't available, an explicit `'required'` or list of tools raises a [`UserError`][pydantic_ai.exceptions.UserError], while forcing that Pydantic AI inferred itself, for example from an [output tool](output.md#tool-output), falls back to `'auto'`. On OpenRouter, explicitly requested thinking on an Anthropic model makes forcing unavailable, since OpenRouter would otherwise silently drop the reasoning. Thinking enabled by default alone does not add that restriction; the model's own forcing limits still apply.
+Whether a model can be forced to call a tool is a property of the model, set on its [profile](models/overview.md) by [`supports_forced_tool_choice`][pydantic_ai.profiles.ModelProfile.supports_forced_tool_choice] and [`supports_forced_tool_choice_with_thinking`][pydantic_ai.profiles.ModelProfile.supports_forced_tool_choice_with_thinking], so it applies on every provider that serves the model: Claude Opus 5.5 rejects forcing on OpenRouter just as it does on the Anthropic API. Where forcing isn't available, an explicit `'required'` or list of tools raises a [`UserError`][pydantic_ai.exceptions.UserError], while forcing that Pydantic AI inferred itself, for example from an [output tool](output.md#tool-output), falls back to `'auto'`. On OpenRouter, explicitly requested thinking on an Anthropic model makes forcing unavailable, since OpenRouter would otherwise silently drop the reasoning. Thinking enabled by default alone does not add that restriction; the model's own forcing limits still apply. On OpenRouter routes other than Anthropic's that return a 400 for forcing while the model reasons, such as Qwen3.8 Flash, the error is a [`ModelRequestRejectedError`][pydantic_ai.exceptions.ModelRequestRejectedError], which [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel] falls back on.
+
+Some OpenAI-compatible APIs, such as Meta's Model API, accept only `tool_choice='auto'` and reject a forced choice with a 400 that names `tool_choice`, which `OpenAIChatModel` raises as a [`ModelFeatureUnsupportedError`][pydantic_ai.exceptions.ModelFeatureUnsupportedError] with `feature='tool_choice'`. When Pydantic AI forced the choice itself, for example to call an [output tool](output.md#tool-output) because the output type rules out text, the request is sent once more with `'auto'`, and the rest of the run's requests to that model are sent without forcing. That request may answer with text the output type doesn't allow: the run rejects it and asks the model again, so when you stream the run's events, discard any text that precedes a [`ModelResponseRejectedEvent`][pydantic_ai.messages.ModelResponseRejectedEvent]. An explicit forcing `tool_choice` from you still raises the error, which [`ModelFallback`](capabilities/model-fallback.md) and [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel] fall back on, so the next model in the chain can force tool use.
 
 ### Prompt caching implications {#tool-choice-caching}
 
@@ -626,7 +658,7 @@ def my_flaky_tool(query: str) -> str:
 
 Both `ValidationError` and `ModelRetry` respect the configured retry limit — set per-tool via [`Tool(max_retries=N)`][pydantic_ai.tools.Tool] (or `@agent.tool(retries=N)`), per-toolset via [`FunctionToolset(max_retries=N)`][pydantic_ai.toolsets.FunctionToolset], or agent-wide via [`Agent(retries={'tools': N})`][pydantic_ai.agent.Agent.__init__], applied in that order of precedence. The agent-wide default can also be overridden per run via [`agent.run(retries={'tools': N})`][pydantic_ai.agent.Agent.run] (and `run_sync`/`run_stream`/`iter`, or for a block of runs via [`agent.override()`][pydantic_ai.agent.Agent.override]); a per-run value replaces the agent-wide default at the bottom of the precedence chain, so explicit per-tool and per-toolset limits still win. A bare `int` at these run-time call sites overrides both budgets (matching construction) — pass a dict such as `retries={'tools': N}` or `retries={'output': N}` to change just one.
 
-Tool retries are tracked **per tool**: every function tool has its own counter, with no global 'tool call' budget shared across the run. When a tool raises `ModelRetry` or its arguments fail validation, only that tool's counter advances. Inside a tool function, [`ctx.max_retries`][pydantic_ai.tools.RunContext.max_retries] reflects that tool's enforcement limit and [`ctx.retry`][pydantic_ai.tools.RunContext.retry] is that tool's own counter. The tool's [`prepare`](#tool-prepare) function reads the same counter, also when its toolset is [prefixed](toolsets.md#prefixing-tool-names) or [renamed](toolsets.md#renaming-tools), unless `prepare` renames the tool itself (it then reads the counter for the name the tool would otherwise have) or another wrapper in the chain renames the tools too. When a tool exhausts its counter, the run raises [`UnexpectedModelBehavior`][pydantic_ai.exceptions.UnexpectedModelBehavior] with message `'Tool {name!r} exceeded max retries count of {N}. Consider raising the retry limit, or see the docs on tool retries: https://pydantic.dev/docs/ai/tools-toolsets/tools-advanced/#tool-retries'`. User-provided toolsets inherit the agent-wide tool-retry default — or its per-run override — as their default when no per-toolset value is set.
+Tool retries are tracked **per tool**: every function tool has its own counter, with no global 'tool call' budget shared across the run. When a tool raises `ModelRetry` or its arguments fail validation, only that tool's counter advances. Inside a tool function, [`ctx.max_retries`][pydantic_ai.tools.RunContext.max_retries] reflects that tool's enforcement limit and [`ctx.retry`][pydantic_ai.tools.RunContext.retry] is that tool's own counter. The tool's [`prepare`](#tool-prepare) function reads the same counter, also when its toolset is [prefixed](toolsets.md#prefixing-tool-names) or [renamed](toolsets.md#renaming-tools), unless `prepare` renames the tool itself (it then reads the counter for the name the tool would otherwise have) or another wrapper in the chain renames the tools too. When a tool exhausts its counter, the run raises [`ToolRetriesExceeded`][pydantic_ai.exceptions.ToolRetriesExceeded], a subclass of [`UnexpectedModelBehavior`][pydantic_ai.exceptions.UnexpectedModelBehavior], with message `'Tool {name!r} exceeded max retries count of {N}. Consider raising the retry limit, or see the docs on tool retries: https://pydantic.dev/docs/ai/tools-toolsets/tools-advanced/#tool-retries'`. User-provided toolsets inherit the agent-wide tool-retry default — or its per-run override — as their default when no per-toolset value is set.
 
 ### Which retry limit wins
 
@@ -669,7 +701,7 @@ Rule of thumb: raise `ModelRetry` when you want the model to try again with corr
 
 You can also raise `ModelRetry` or `ToolFailed` from tool validation and execution hooks. This is useful for converting third-party exceptions without repeating `try`/`except` in every tool; see [Error hooks](hooks.md#error-hooks) and [Tool execution hooks](hooks.md#tool-execution-hooks).
 
-`ToolFailed` is handled for function tools, their `args_validator`, and tool validation or execution hooks. [Output functions](output.md#output-functions) and [output validators](output.md#output-validator-functions) use `ModelRetry` when the model should try again; there, `ToolFailed` is an ordinary exception that aborts the run unless an output-process error hook recovers from it.
+`ToolFailed` is handled for function tools, their `args_validator`, and tool validation or execution hooks. A tool that [Code Mode](harness/code-mode.md) calls from a snippet reports an uncaught `ToolFailed` the same way, as a failed `run_code` result. [Output functions](output.md#output-functions) and [output validators](output.md#output-validator-functions) use `ModelRetry` when the model should try again; there, `ToolFailed` is an ordinary exception that aborts the run unless an output-process error hook recovers from it.
 
 ### Tool Timeout
 
@@ -717,6 +749,8 @@ The `args_validator` parameter lets you define custom validation that runs after
 
 The validator receives [`RunContext`][pydantic_ai.tools.RunContext] as its first argument, followed by the same parameters as the tool function. Return `None` on success, raise [`ModelRetry`][pydantic_ai.exceptions.ModelRetry] to ask the model to correct the arguments and try again, raise [`ToolFailed`][pydantic_ai.exceptions.ToolFailed] to report a terminal failure the model should adapt to instead of retrying, or raise [`ApprovalRequired`][pydantic_ai.exceptions.ApprovalRequired] / [`CallDeferred`][pydantic_ai.exceptions.CallDeferred] to [defer the call](deferred-tools.md) (see below).
 
+When the tool has positional-only or `*args` parameters, the validator can declare them the same way and is called the way the tool function is, unless it can take every argument by keyword (as through `**kwargs`). Then it gets them all by keyword, the `*args` one under its name.
+
 ```python {title="args_validator_approval.py"}
 from pydantic_ai import Agent, DeferredToolRequests, ModelRetry, RunContext
 
@@ -740,7 +774,7 @@ def add_numbers(ctx: RunContext[int], x: int, y: int) -> int:
 result = agent.run_sync('add 5 and 3', deps=100)
 assert isinstance(result.output, DeferredToolRequests)
 # The validated args are ready for the user to approve
-print(result.output.approvals[0].args)
+print(result.output.validated_args[result.output.approvals[0].tool_call_id])
 #> {'x': 0, 'y': 0}
 ```
 
@@ -808,7 +842,7 @@ The validation result is exposed via the `args_valid` field on [`FunctionToolCal
 
 When a model returns multiple tool calls in one response, Pydantic AI schedules them concurrently using `asyncio.create_task`, executing them in the order the model emitted them.
 
-To stop a specific tool from overlapping with others, mark it `sequential=True` — it then acts as a barrier: tools the model emitted before it finish first, it runs alone, and tools emitted after it start only once it finishes.
+To stop a specific tool from overlapping with other tools in the same run, mark it `sequential=True` — it acts as a barrier within that run: tools emitted before it finish first, it runs alone, and tools emitted after it start once it finishes.
 
 ```python {title="sequential_tool.py"}
 from pydantic_ai import Agent, ModelMessage, ModelResponse, TextPart, ToolCallPart
@@ -852,10 +886,17 @@ print(calls)
 
 You can pass the [`sequential`][pydantic_ai.tools.ToolDefinition.sequential] flag when registering any function tool, and the same barrier is available for [output tools](output.md#tool-output) via [`ToolOutput(sequential=True)`][pydantic_ai.output.ToolOutput] (see [Controlling output tool parallelism](output.md#controlling-output-tool-parallelism)). To run an entire run's tools serially regardless of which tools were called, wrap the run in the [`with agent.parallel_tool_call_execution_mode('sequential')`][pydantic_ai.agent.AbstractAgent.parallel_tool_call_execution_mode] context manager, or set `parallel_tool_calls=False` on the [model settings][pydantic_ai.settings.ModelSettings].
 
-Async functions are run on the event loop, while sync functions are offloaded to threads. To get the best performance, _always_ use an async function _unless_ you're doing blocking I/O (and there's no way to use a non-blocking library instead) or CPU-bound work (like `numpy` or `scikit-learn` operations), so that simple functions are not offloaded to threads unnecessarily.
+Async functions run on the event loop; sync functions run on worker threads. Prefer `async def` unless you're doing blocking I/O that has no non-blocking alternative, or CPU-bound work (like `numpy` or `scikit-learn`), so lightweight functions aren't offloaded to threads unnecessarily.
 
-!!! note "Sync tools run on a separate thread"
-    Because a sync function runs on a worker thread, a value it sets on a [`contextvars.ContextVar`][contextvars.ContextVar] is not visible outside the function, and asyncio APIs like `asyncio.get_running_loop()` raise an error, since the worker thread has no event loop. Reading context variables still works, but the write limitation also applies to libraries that use them internally, such as tracing and logging integrations. If your tool needs any of these, make it async. The same applies to any sync function the agent runs for you, including [hooks](hooks.md), system prompt functions, output functions, and history processors.
+!!! warning "Sync tools run concurrently on worker threads"
+    Because sync tools run on worker threads, keep two things in mind:
+
+    - **Thread safety**: Parallel tool calls within one run and concurrent agent runs can call the same sync function (or different sync tools sharing state) at the same time. Your function, shared `deps`, and any libraries it calls must be thread-safe — especially on free-threaded Python. `sequential=True` only prevents overlap within a single run, not across concurrent runs.
+
+        To use non-thread-safe code, guard calls with a `threading.Lock`. If a library also requires single-thread affinity, make the tool `async def` and dispatch just those library calls to a module-level [`ThreadPoolExecutor(max_workers=1)`][concurrent.futures.ThreadPoolExecutor] shared by all calls via `await asyncio.get_running_loop().run_in_executor(...)` (wrap the call with `contextvars.copy_context().run` if it also needs context variables).
+    - **Context variables and asyncio**: Writes to a [`contextvars.ContextVar`][contextvars.ContextVar] don't propagate back out of the worker thread (which affects libraries like tracing and logging integrations), and asyncio APIs like `asyncio.get_running_loop()` fail because the worker thread has no event loop. Reading context variables still works. Make the tool `async def` if you need either.
+
+    The same applies to any other sync function the agent runs for you, including [hooks](hooks.md), system prompt functions, output functions, and history processors.
 
 #### Thread executor for long-running servers
 
@@ -863,7 +904,7 @@ By default, sync functions are offloaded to threads using [`anyio.to_thread.run_
 
 To control thread lifecycle, provide a bounded [`ThreadPoolExecutor`][concurrent.futures.ThreadPoolExecutor] using the [`UseThreadExecutor`][pydantic_ai.capabilities.UseThreadExecutor] capability (per-agent) or the [`Agent.using_thread_executor()`][pydantic_ai.agent.AbstractAgent.using_thread_executor] context manager (global):
 
-```python {test="skip"}
+```python
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 
@@ -907,7 +948,25 @@ Reach for it when:
 
 Skip it when you have a small, hot toolset where every tool is used most turns — deferring everything would just add a discovery round-trip for no benefit. As a rule of thumb, keep your handful of most-used tools eagerly loaded; defer the long tail.
 
-To opt in, set `defer_loading=True` on individual [`Tool`][pydantic_ai.tools.Tool] / [`@agent.tool`][pydantic_ai.agent.Agent.tool] / [`@agent.tool_plain`][pydantic_ai.agent.Agent.tool_plain] registrations, or use [`.defer_loading()`][pydantic_ai.toolsets.AbstractToolset.defer_loading] on a whole toolset (including [`MCPToolset`][pydantic_ai.mcp.MCPToolset]) — pass a list of tool names to hide specific ones, or `None` to hide all.
+To opt in, choose which tools are searchable in one place with [`ToolSearch(tools=...)`][pydantic_ai.capabilities.ToolSearch.tools], which takes `'all'`, a list of tool names, a metadata dict, or a callable (see [`ToolSelector`][pydantic_ai.tools.ToolSelector]):
+
+```python {title="tool_search_select.py"}
+from pydantic_ai import Agent
+from pydantic_ai.capabilities import ToolSearch
+
+# Every tool is searchable.
+agent = Agent('{{ anthropic:medium }}', capabilities=[ToolSearch(tools='all')])
+
+# Only these tools are searchable; the rest stay visible.
+agent = Agent('{{ anthropic:medium }}', capabilities=[ToolSearch(tools=['crm_lookup', 'crm_update'])])
+
+# Tools whose metadata contains `{'searchable': True}` are searchable.
+agent = Agent('{{ anthropic:medium }}', capabilities=[ToolSearch(tools={'searchable': True})])
+```
+
+Output tools and the framework's own `search_tools` and `load_capability` tools are never made searchable. A bare `ToolSearch()` defers nothing: it only configures how search runs.
+
+You can also set `defer_loading=True` on individual [`Tool`][pydantic_ai.tools.Tool] / [`@agent.tool`][pydantic_ai.agent.Agent.tool] / [`@agent.tool_plain`][pydantic_ai.agent.Agent.tool_plain] registrations, or use [`.defer_loading()`][pydantic_ai.toolsets.AbstractToolset.defer_loading] on a whole toolset (including [`MCPToolset`][pydantic_ai.mcp.MCPToolset]) — pass a list of tool names to hide specific ones, or `None` to hide all. These add up: a tool is deferred if any of them selects it.
 
 Once deferred tools exist, search is handled by the auto-injected [`ToolSearch`][pydantic_ai.capabilities.ToolSearch] capability:
 
@@ -946,7 +1005,7 @@ def mortgage_calculator(principal: float, rate: float, years: int) -> str:
 
 For MCP servers, use [`.defer_loading()`][pydantic_ai.toolsets.AbstractToolset.defer_loading] to hide all tools behind search:
 
-```python {title="tool_search_mcp.py" lint="skip" test="skip"}
+```python {title="tool_search_mcp.py" lint="skip"}
 from pydantic_ai import Agent
 from pydantic_ai.mcp import MCPToolset
 
@@ -1007,7 +1066,7 @@ To force the local `keywords` algorithm on a provider that natively supports too
     A turn can run on one provider and the next on another (e.g. via [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel] or by switching `model=` between runs). Discovered-tool state is preserved across the switch:
 
     * Local-shape `search_tools` history rendered onto a native-supporting provider (Anthropic, OpenAI) is promoted to the provider's native tool-search wire so the discovered tools' schemas get unlocked from `defer_loading=True` without forcing the model to re-search.
-    * Native-shape `tool_search` history rendered onto another provider — whether or not the target has its own native tool search — is translated to the provider-agnostic `search_tools` exchange first, then rendered in the target's supported shape. A provider's own native history retains its exact replay shape. The exception is the legacy [`AsyncAnthropicBedrock` client](models/anthropic.md#aws-bedrock), where recorded `bm25` calls replay as `regex` unless the run uses `ToolSearch(strategy='bm25')`.
+    * Native-shape `tool_search` history rendered onto another provider — whether or not the target has its own native tool search — is translated to the provider-agnostic `search_tools` exchange first, then rendered in the target's supported shape. Where the model's profile sets [`rejects_unpaired_tool_calls`][pydantic_ai.profiles.ModelProfile.rejects_unpaired_tool_calls], the translation pairs the calls with their results: a result whose ID names no earlier call, as in history OpenAI recorded with an output item's ID, is matched to the oldest call in its response still waiting for one, and a call whose result never arrived, as when Anthropic ends a response on a client tool call, gets the synthesized interrupted result described in [Making histories provider-valid](message-history.md#making-histories-provider-valid). The OpenAI provider and the Claude API's own Anthropic client set it, directly or through the [Pydantic AI Gateway](gateway.md); other endpoints get the history as translated, and one that rejects an unpaired tool call opts in with `profile={'rejects_unpaired_tool_calls': True}`. A provider's own native history retains its exact replay shape. The exception is the legacy [`AsyncAnthropicBedrock` client](models/anthropic.md#aws-bedrock), where recorded `bm25` calls replay as `regex` unless the run uses `ToolSearch(strategy='bm25')`.
 
 #### Tool-availability history portability
 
@@ -1039,7 +1098,9 @@ that exchange as `tool_addition` or `additional_tools` would incorrectly turn mo
 into application-driven control. Provider-native availability changes are therefore used only for
 [`ToolAvailabilityDeltaPart`][pydantic_ai.messages.ToolAvailabilityDeltaPart]. On targets without
 that control primitive, a mid-conversation system instruction announces
-`The following tool(s) are now available: {names}` when the schemas are already visible. A complete
+`The following tool(s) are now available: {names}` when the schemas are already visible, naming only
+identifier-shaped tool names (`[A-Za-z0-9_-]{1,64}`) and counting any others instead
+(`{count} more tool(s) are now available`). A complete
 local search exchange is synthesized only when its result must reveal a schema that is actually
 withheld, so the tool does not remain locked behind `defer_loading`.
 
@@ -1060,7 +1121,7 @@ Tool search works on **every model**, but it only *preserves* the cache where di
 !!! note "Deferring saves context — it is not dynamic registration"
     With either strategy, every tool the model can ever reach must be **declared on the agent or toolset up front**. Deferring keeps unused definitions out of the model's context (and, natively, out of the cached prefix); it does not let you register a brand-new tool the agent was never configured with. Where a provider can append a tool declaration mid-conversation — OpenAI Responses' `additional_tools` item — a tool that was never in the request's `tools` block can still become callable without touching the prefix, because the declaration travels as an appended input item.
 
-For [on-demand capabilities](capabilities/on-demand.md#on-demand-capabilities), loading a capability that reveals no new tool definitions — instructions or model settings only — preserves the cache on every provider, even without native tool search. Anthropic excludes deferred entries from its cache key: capability-only runs pre-advertise them from turn one, making the one-time deferred preamble part of the initial prefix, while mixed runs pay that preamble through the searchable corpus and append revealed deferred entries outside the cached prefix. No Anthropic capability load introduces the deferred preamble midway through a run, though a tool that [appears mid-run](#mid-run-tool-additions) without a load, such as one from a capability's dynamic toolset, can on some models when it's the run's first deferred declaration. First-party OpenAI Responses appends the reveal as an `additional_tools` input item without changing `tools[]`. Elsewhere the revealed tool enters the tool-definitions prefix, as does a native tool, and as does a deferred `prepare_tools`/`prepare_output_tools` hook that rewrites tool definitions on load. See [Cache implications](capabilities/on-demand.md#cache-implications) for the full breakdown.
+For [on-demand capabilities](capabilities/on-demand.md#on-demand-capabilities), loading a capability that reveals no new tool definitions — instructions or model settings only — preserves the cache on every provider, even without native tool search. Anthropic excludes deferred entries from its cache key, so a load appends the capability's tools as deferred entries outside the cached prefix. No Anthropic capability load introduces the deferred preamble midway through a run, and neither does a tool that [appears mid-run](#mid-run-tool-additions) without a load, such as one from a capability's dynamic toolset: a run with a deferred capability that has tools declares a [placeholder deferred tool](models/anthropic.md#deferred-tools-and-the-cache-prefix) from its first request, so the preamble is already in the prefix. First-party OpenAI Responses appends the reveal as an `additional_tools` input item without changing `tools[]`. Elsewhere the revealed tool enters the tool-definitions prefix, as does a native tool, and as does a deferred capability's `prepare_output_tools` hook, or its `prepare_tools` hook when it rewrites tools other than its own, on load. See [Cache implications](capabilities/on-demand.md#cache-implications) for the full breakdown.
 
 #### Tools that appear mid-run {#mid-run-tool-additions}
 
@@ -1069,18 +1130,37 @@ A tool can also join a run without being searched for or loaded. It might be add
 | Provider | How the new tool arrives | Cache prefix |
 |---|---|---|
 | First-party OpenAI Responses (`OpenAIProvider`) | An `additional_tools` input item carrying its definition | **Stable**: `tools[]` is unchanged, except on models before GPT-5.6 for a request whose `tool_choice` names the new tool (see [Tool Choice](#tool-choice)) |
-| Anthropic models with tool search (Sonnet 4.5+, Opus 4.5+, Haiku 4.5+) | A `defer_loading` declaration plus a `tool_addition` block (or a `tool_reference` result on models without mid-conversation tool changes) | **Stable** once the request already declares a deferred tool. Otherwise, on some models (Claude Opus 4.8, for example) the first deferred declaration adds a one-time preamble, which moves the prefix on that request only |
+| Anthropic models with tool search (Sonnet 4.5+, Opus 4.5+, Haiku 4.5+) | A `defer_loading` declaration plus a `tool_addition` block (or a `tool_reference` result on models without mid-conversation tool changes) | **Stable** once the request already declares a deferred tool, which a run with a [deferred capability that has tools](models/anthropic.md#deferred-tools-and-the-cache-prefix) does from its first request. Otherwise, on some models (Claude Opus 4.8, for example) the first deferred declaration adds a one-time preamble, which moves the prefix on that request only |
 | Everything else, including older Anthropic models, OpenAI-compatible Responses endpoints (Azure, OpenRouter, and so on), and OpenAI Chat Completions | Added to `tools[]`, plus a note in the conversation that it's now available | **Breaks** from the tool definitions onward on the request where it appears |
 
-There is one exception: when nothing the model was already given is left to keep stable, because the run started with no plainly visible tools (text output and only deferred tools, say, or an MCP server with an empty list) or every tool it started with has since left, the tools present go into `tools[]` directly and nothing is recorded. This also keeps a request from carrying only deferred tools, which Anthropic rejects.
+There is one exception: when nothing the model was already given is left to keep stable, because the run started with no plainly visible tools (text output and only deferred tools, say, or an MCP server with an empty list) or every tool it started with has since left, the tools present go into `tools[]` directly and aren't recorded as new. This also keeps a request from carrying only deferred tools, which Anthropic rejects.
 
 The record lives in the message history, so a retried request or a later run over the same history doesn't announce the tool again. When [compaction](capabilities/compaction.md) summarizes the record away during the run, the tool is announced once more without changing `tools[]`. A later run that starts after the compaction no longer sees the record, so it declares the tool in `tools[]` from its first request, like any tool it starts with.
 
-Only tools that appear within a single run are detected. A tool that's new to a later run over the same history, such as one unlocked after a [tool approval](deferred-tools.md#human-in-the-loop-tool-approval), is sent in `tools[]` from that run's first request. Tools that disappear, and tools whose definition changes under the same name, are also sent as-is.
+Only tools that appear within a single run are detected. A tool that's new to a later run over the same history, such as one unlocked after a [tool approval](deferred-tools.md#human-in-the-loop-tool-approval), is sent in `tools[]` from that run's first request. Tools whose definition changes under the same name are also sent as-is. Tools that leave are covered [next](#mid-run-tool-removals).
 
 Under [durable execution](durable_execution/overview.md), drive mid-run changes from code that runs as part of the workflow, such as a `prepare_tools` function or a dynamically built toolset that reads run state. On Temporal, tools run in activities, which aren't re-executed when the workflow is replayed, so a tool that calls `add_function()` makes a change that replay won't reproduce.
 
 For a genuinely open-ended tool universe, route everything through a single, stable tool. The harness [`CodeMode`](https://pydantic.dev/docs/ai/harness/code-mode/) capability collapses many tools into one `run_code` tool whose definition stays byte-stable; newly discovered tools are surfaced as callables inside the sandbox rather than as new tool schemas, keeping the tool-definitions prefix — and its cache — intact across discoveries.
+
+#### Tools that leave mid-run {#mid-run-tool-removals}
+
+A tool can also leave a run: a [`prepare_tools`](#prepare-tools) function or a tool's own `prepare` stops letting it through once it has done its job, a [dynamically built toolset](toolsets.md#dynamically-building-a-toolset) stops returning it, an MCP server stops listing it, or a `before_model_request` hook leaves it out of the request. When a function tool the model has been given is no longer among the step's tools, including when a later run over the same history doesn't define it, Pydantic AI records it in the message history in the `tools_removed` field of a [`ToolAvailabilityDeltaPart`][pydantic_ai.messages.ToolAvailabilityDeltaPart] on that step's request, the same way it records a tool that appears, and:
+
+- **The model is told.** Every model gets a note appended to the conversation where the removal is recorded, "The following tool(s) are no longer available: ...", including those that receive new tools through a native channel, since none of them is used to express a removal yet ([#6985](https://github.com/pydantic/pydantic-ai/issues/6985)). Earlier messages aren't rewritten.
+- **A call to it is refused.** A model that calls the tool anyway, from memory of the earlier conversation, gets a tool error saying it's no longer available, and the tool isn't run. Like other availability refusals, the first one doesn't count against the tool's [retries](#tool-retries).
+- **Its definition leaves `tools[]`,** as it always has, which on every provider changes the tool definitions and so the cached prefix from that request on.
+
+A tool that comes back later is a new tool again: it's recorded as added and reaches the model [the way any tool that appears mid-run does](#mid-run-tool-additions), and calls to it run again. A deferred tool that's still in the [tool search](#tool-search) corpus hasn't left. Unloading an [on-demand capability](capabilities/on-demand.md#unloading-from-code) records its tools as removed the same way.
+
+A tool counts as given to the model if the message history shows it: a `ToolAvailabilityDeltaPart` or a [tool search](#tool-search) revealed it, or the model called it and got a result. A tool the current run sends in `tools[]` counts too. A tool that was only ever in an earlier run's `tools[]` leaves no trace, so a later run that doesn't define it records nothing. The record lives in the history, so a retry or a restart from any point of it records the same removals once, and keeps refusing calls until the tool is added again or a [compaction](capabilities/compaction.md) summarizes the record away.
+
+!!! note "Passing a conversation to an agent with different tools"
+    A hand-off to another agent, a router that runs a model with other tools, or a redeploy that dropped a tool records the tools the model had and no longer has, and tells the model. Handing the conversation back to an agent that has them adds them again, so the records alternate with each hand-off. A conversation whose tools don't change gets no record.
+
+When the client holds the conversation, only a reveal it sends is discounted: the [UI adapters](ui/overview.md), through [`sanitize_messages`][pydantic_ai.messages.sanitize_messages], mark it, so it neither counts as given nor lifts a withdrawal. A call with a result counts whoever wrote it, so a client can make the model hear that a tool the agent doesn't define is gone, named only if the name is a plain identifier. A removal isn't sent to the client, so each later turn over a client-held history records and announces it again; see [Tool visibility](ui/overview.md#tool-visibility).
+
+Under a capability that moves the agent's tools behind a tool of its own, such as [Code Mode](harness/code-mode.md), [IPython Code Mode](harness/ipython-code-mode.md) or the [Tool Bridge](harness/tool-bridge.md), loaded or deferred, no removal is recorded and an earlier withdrawal of a tool it still defines isn't enforced: a tool it moved leaves the tools the model is sent without leaving the run, so a call to a tool that really left is refused as an unknown tool.
 
 #### Seeing it in a trace
 
@@ -1154,9 +1234,11 @@ A tool function can take the kind's arguments as its one parameter, as `check_st
 
 `typed_args` returns the arguments validated against the kind's `args`, or `None` while they are still streaming in or if they don't validate. `args` itself keeps the base type, as it may still hold the raw JSON string. Likewise, `typed_content` returns the content validated against the kind's `content`, or `None` if it doesn't fit. `content` itself is kept as it was sent, even when it's a JSON string, so a stored history and what's sent back to the model don't change. A part is only promoted when its arguments, once they are a dictionary, fit the shape; a return part only when its [`outcome`][pydantic_ai.messages.BaseToolReturnPart.outcome] is `'success'` and its content fits, as the content of any other return is an error rather than the typed result. A kind doesn't have to declare a shape: without one, any arguments or content are promoted, and the typed part's base class is left unparameterized. A base class parameterized with a different shape than the kind's is an error, both for type checkers and when the class is defined.
 
-Any part whose kind has a typed part is promoted as soon as its [`ModelResponse`][pydantic_ai.messages.ModelResponse] or [`ModelRequest`][pydantic_ai.messages.ModelRequest] is built, whether by a model, by loading a stored history, or by hand, so `ModelResponse(parts=[ToolCallPart('lookup_v2', {'sku': 'A-1'}, tool_kind='inventory.lookup')]).parts[0]` is a `LookupCallPart` too. This applies to core's own kinds (`'tool-search'`, `'capability-load'`) as well. Under [Temporal](durable_execution/temporal.md), whose workflow sandbox re-imports your modules, a part promoted in workflow code is an instance of the class workflow code imported, so the same `isinstance` checks work there too.
+Any part whose kind has a typed part is promoted as soon as its [`ModelResponse`][pydantic_ai.messages.ModelResponse] or [`ModelRequest`][pydantic_ai.messages.ModelRequest] is built, whether by a model, by loading a stored history, or by hand, so `ModelResponse(parts=[ToolCallPart('lookup_v2', {'sku': 'A-1'}, tool_kind='inventory.lookup')]).parts[0]` is a `LookupCallPart` too. This applies to core's own kinds (`'tool-search'`, `'capability-load'`) as well. Under [Temporal](harness/temporal.md), whose workflow sandbox re-imports your modules, a part promoted in workflow code is an instance of the class workflow code imported, so the same `isinstance` checks work there too.
 
 A tool declares its kind with the `tool_kind` argument of [`Tool`][pydantic_ai.tools.Tool] and the tool decorators, or by setting [`ToolDefinition.tool_kind`][pydantic_ai.tools.ToolDefinition.tool_kind], for example in a toolset's `get_tools` or a [`prepare`](#tool-prepare) function. Either takes the `ToolKind` or its id. When a run collects its tools, it raises [`UserError`][pydantic_ai.exceptions.UserError] for a kind that isn't defined, so the module defining it must be imported; a stored `ToolDefinition` with such a kind (for example in durable execution history) still loads. It also raises `UserError` when the tool's parameters don't fit the kind's `args`, or its return type doesn't fit the kind's `content`: every field the shape requires must be a required field of the tool's, and where both give a field a JSON type, those types must overlap. A return type that can't be compared field by field, such as a union, is accepted. This is a sanity check rather than full JSON Schema comparison.
+
+A kind can also declare, with `metadata=`, the shape of the `metadata` its tool returns through [`ToolReturn`][pydantic_ai.messages.ToolReturn]. Metadata stays in the message history for your code and is never sent to the model. The typed return part then takes both shapes, as in `ToolReturnPart[LookupResult, LookupMetadata]`. Its [`typed_metadata`][pydantic_ai.messages.BaseToolReturnPart.typed_metadata] returns the validated metadata, or `None` if the metadata doesn't fit the shape. A result whose content fits is still promoted when its metadata is missing.
 
 A typed subclass may only add properties; adding a field of its own raises `UserError` when the class is defined. That restriction lets a part fall back to its base class without losing anything. A history recorded with a kind that the current process doesn't define (because the defining module isn't imported, or was removed) still loads: the part stays a plain `ToolCallPart` / `ToolReturnPart` that keeps its `tool_kind`, and becomes the typed part again wherever the kind is defined.
 
@@ -1223,6 +1305,8 @@ print(result.output)
 The decision is made when the run step's tools are collected, after any [`prepare_tools`](#prepare-tools) function, so a tool left out is neither sent to the model nor callable, and `tool_name_for_kind` doesn't return it. A tool hidden by [deferred loading](#tool-search) counts as present: the answer, and instructions built from it, stay the same when that tool is revealed, which keeps the prompt cacheable. A tool is only left out in favor of a tool that stays, so if a third tool supersedes the general one, the capability's tool comes back. When tools would each be left out in favor of the other, the one of them listed first in the step's tools stays and every tool whose kind it names steps aside. Some cycles can't meet every rule at once (A unless B, B unless C, C unless A). A tool is still never left out unless a tool it names stays, so in such a cycle a tool can stay beside one whose kind it names; the result is the same for the same tools in the same order. Unlike `tool_kind`, `unless_tool_kind` doesn't need the kind to be defined: only ids are compared, so a capability can step aside for another package's tool by its kind id without importing that package, and a kind no tool has means there is nothing to step aside for.
 
 When several tools have the kind, `tool_name_for_kind` returns the first in the order of [`RunContext.tools`][pydantic_ai.tools.RunContext.tools], which is the order the step's toolsets list them in, and which you can iterate to see them all. Instruction functions, model request hooks and tools see the current step's tools, including a tool running in a Temporal activity, which answers from a snapshot of the step's tools taken when the activity was dispatched. A toolset's `get_tools` and `prepare_tools` functions run while those are still being collected, so there it answers from the previous step.
+
+A model adapter sometimes needs the tools of a kind that the model can call on the current request. [`ModelRequestParameters.available_tool_names_for_kind`][pydantic_ai.models.ModelRequestParameters.available_tool_names_for_kind] returns their names. It leaves out a tool with `defer_loading=True` until the message history reveals it.
 
 ## See Also
 

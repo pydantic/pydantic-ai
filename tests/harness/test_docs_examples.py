@@ -27,7 +27,7 @@ followup = agent.run_sync('And again.', message_history=result.all_messages())
 ```python
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import LocalWorkspace
-from pydantic_ai_harness.filesystem import FileSystem
+from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.shell import Shell
 
 Agent('openai:gpt-6', capabilities=[LocalWorkspace({root!r}), Shell()]).run_sync('Run something.')
@@ -134,7 +134,7 @@ if __name__ == '__main__':
 
 
 @pytest.mark.temporal
-@pytest.mark.xdist_group(name='harness-temporal')
+@pytest.mark.xdist_group(name='harness-temporal-docs-examples')
 @skip_temporal_sandbox_on_314
 def test_temporal_block_runs_its_workflow_against_a_local_dev_server(tmp_path: Path) -> None:
     pytest.importorskip('temporalio')

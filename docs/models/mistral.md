@@ -4,6 +4,8 @@ description: "Use Mistral models with Pydantic AI: install the mistral optional 
 
 # Mistral
 
+To choose between Mistral's models, compare their prices and benchmark scores in the [Pydantic AI Model Registry](https://pydantic.dev/models/list/?family=mistral). See [Choosing a model](overview.md#choosing-a-model) for why not to let your coding agent choose.
+
 ## Install
 
 To use `MistralModel`, you need to either install `pydantic-ai`, or install `pydantic-ai-slim` with the `mistral` optional group:
@@ -79,6 +81,10 @@ model = MistralModel(
 agent = Agent(model)
 ...
 ```
+
+The Mistral SDK sends one timeout for every phase of each request: the client's read timeout, or the [`timeout`][pydantic_ai.settings.ModelSettings.timeout] model setting when it is set. A client made with [`create_async_httpx2_client()`][pydantic_ai.models.create_async_httpx2_client], like the one the provider creates when you don't pass one, keeps its own connect and pool timeouts when they are shorter. A client that keeps httpx's default timeout, or has no read timeout, gets the SDK's own default instead.
+
+The [`extra_headers`][pydantic_ai.settings.ModelSettings.extra_headers] model setting is sent with each request. The user-agent goes out as `mistral-client-python/<version> pydantic-ai/<version>`. A user-agent you send in `extra_headers`, in any spelling, takes the place of the `pydantic-ai/<version>` part and goes out behind the SDK's label, since the Mistral SDK requires a user-agent to start with `mistral-client-python/`.
 
 The Mistral provider also accepts a legacy `httpx.AsyncClient` during Pydantic AI v2, but emits a deprecation warning. Use `httpx2.AsyncClient` for new code; legacy HTTPX client support will be removed in Pydantic AI v3.
 

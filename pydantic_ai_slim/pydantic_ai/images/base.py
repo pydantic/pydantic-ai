@@ -1,11 +1,14 @@
+import inspect
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
+from typing import Any
 
 from typing_extensions import TypeAliasType
 
 from pydantic_ai._utils import validate_uploaded_file_provider
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import BinaryImage, ImageUrl, UploadedFile
+from pydantic_ai.models import _within_request_download_budget  # pyright: ignore[reportPrivateUsage]
 
 from ._validation import validate_image_generation_settings
 from .result import ImageGenerationResult
@@ -19,6 +22,13 @@ class ImageGenerationModel(ABC):
     """Abstract base class for image generation models."""
 
     _settings: ImageGenerationSettings | None = None
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        # Each call gets its own total for the file URLs it downloads, as each `Model` request does.
+        generate = cls.__dict__.get('generate')
+        if inspect.iscoroutinefunction(generate):
+            setattr(cls, 'generate', _within_request_download_budget(generate))
 
     def __init__(
         self,

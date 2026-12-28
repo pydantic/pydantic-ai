@@ -7,24 +7,33 @@ import math
 import threading
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from datetime import timedelta
 from functools import partial, wraps
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, NotRequired
 
 import anyio
 import pytest
 import yaml
 from dirty_equals import HasRepr, IsNumber, IsOneOf
 from pydantic import BaseModel, TypeAdapter
+from typing_extensions import TypedDict
+
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from .._inline_snapshot import snapshot
 from ..clock_utils import LONG_TIMEOUT, Clock
 from ..conftest import IsStr, try_import
 from .utils import render_table
 
+if TYPE_CHECKING:
+    from decimal import Decimal
+
 with try_import() as imports_successful:
     from rich.table import Table
 
+    from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart, UserPromptPart
+    from pydantic_ai.models.function import AgentInfo, FunctionModel
     from pydantic_ai.models.test import TestModel
     from pydantic_evals import Case, Dataset
     from pydantic_evals.dataset import increment_eval_metric, set_eval_attribute
@@ -35,10 +44,15 @@ with try_import() as imports_successful:
         EvaluatorFailure,
         EvaluatorOutput,
         EvaluatorSpec,
+        HasMatchingSpan,
         LLMJudge,
+        MaxDuration,
+        StructuredJudge,
     )
+    from pydantic_evals.evaluators.common import OutputConfig
     from pydantic_evals.evaluators.context import EvaluatorContext
     from pydantic_evals.generation import generate_dataset
+    from pydantic_evals.otel.span_tree import SpanQuery
     from pydantic_evals.reporting import EvaluationReport, ReportCase, ReportCaseAdapter, ReportCaseFailure
 
     BareNoneDatasetCase = tuple[
@@ -730,6 +744,35 @@ async def test_evaluate_with_failing_evaluator(example_dataset: Dataset[TaskInpu
     assert report.failures == snapshot([])
 
 
+@needs_logfire
+async def test_failing_evaluator_span_keeps_the_exception_message(capfire: CaptureLogfire):
+    """`Dataset.evaluate` records a failing evaluator's exception message and stack trace on its `evaluator` span.
+
+    Not a VCR test: it checks the telemetry this process emits, and no provider request is made for a cassette to record.
+    """
+
+    class QuotingEvaluator(Evaluator[str, str, None]):
+        def evaluate(self, ctx: EvaluatorContext[str, str, None]) -> bool:
+            raise ValueError(f'could not judge {ctx.inputs}')
+
+    async def task(inputs: str) -> str:
+        return 'output-sentinel'
+
+    dataset = Dataset[str, str, None](
+        name='content', cases=[Case(inputs='prompt-sentinel')], evaluators=[QuotingEvaluator()]
+    )
+    await dataset.evaluate(task, progress=False)
+
+    assert [
+        (attributes.get('exception.message'), 'exception.stacktrace' in attributes)
+        for span in capfire.exporter.exported_spans
+        if span.name == 'evaluator: {evaluator_name}'
+        for event in span.events
+        if event.name == 'exception'
+        for attributes in [event.attributes or {}]
+    ] == snapshot([('could not judge prompt-sentinel', True)])
+
+
 async def test_increment_eval_metric(example_dataset: Dataset[TaskInput, TaskOutput, TaskMetadata]):
     """Test the increment_eval_metric function."""
 
@@ -1155,6 +1198,27 @@ def test_from_file_schema_mismatch(tmp_path: Path):
         Dataset[TaskInput, TaskOutput, TaskMetadata].from_file(path)
 
 
+@pytest.mark.parametrize('fmt', ['json', 'yaml'])
+def test_from_file_roundtrip_with_utf8_bom(tmp_path: Path, fmt: Literal['json', 'yaml']):
+    """A dataset file re-saved with a UTF-8 byte order mark still loads."""
+    dataset = Dataset[int, int, None](name='bom', cases=[Case(name='café ✓ 日本', inputs=1, expected_output=1)])
+    path = tmp_path / f'bom.{fmt}'
+    dataset.to_file(path)
+    path.write_bytes(b'\xef\xbb\xbf' + path.read_bytes())
+
+    assert Dataset[int, int, None].from_file(path) == dataset
+
+
+@pytest.mark.parametrize('content', [b'\xef', b'\xef\xbb'])
+def test_from_file_truncated_utf8_bom_raises(tmp_path: Path, content: bytes):
+    """A file holding only part of a byte order mark is not valid UTF-8."""
+    path = tmp_path / 'truncated.json'
+    path.write_bytes(content)
+
+    with pytest.raises(UnicodeDecodeError):
+        Dataset[int, int, None].from_file(path)
+
+
 async def test_from_text():
     """Test creating a dataset from text."""
     dataset_dict = {
@@ -1222,10 +1286,10 @@ async def test_from_text_failure():
                 '2 error(s) loading evaluators from registry',
                 [
                     ValueError(
-                        "Evaluator 'NotAnEvaluator' is not in the provided `custom_evaluator_types`. Valid choices: ['Equals', 'EqualsExpected', 'Contains', 'IsInstance', 'MaxDuration', 'LLMJudge', 'HasMatchingSpan', 'ToolCorrectness', 'TrajectoryMatch', 'ArgumentCorrectness', 'MaxToolCalls', 'MaxModelRequests', 'GEval']. If you are trying to use a custom evaluator, you must include it in the `custom_evaluator_types` argument."
+                        "Evaluator 'NotAnEvaluator' is not in the provided `custom_evaluator_types`. Valid choices: ['Equals', 'EqualsExpected', 'Contains', 'IsInstance', 'MaxDuration', 'LLMJudge', 'StructuredJudge', 'HasMatchingSpan', 'ToolCorrectness', 'TrajectoryMatch', 'ArgumentCorrectness', 'MaxToolCalls', 'MaxModelRequests', 'GEval']. If you are trying to use a custom evaluator, you must include it in the `custom_evaluator_types` argument."
                     ),
                     ValueError(
-                        "Evaluator 'NotAnEvaluator' is not in the provided `custom_evaluator_types`. Valid choices: ['Equals', 'EqualsExpected', 'Contains', 'IsInstance', 'MaxDuration', 'LLMJudge', 'HasMatchingSpan', 'ToolCorrectness', 'TrajectoryMatch', 'ArgumentCorrectness', 'MaxToolCalls', 'MaxModelRequests', 'GEval']. If you are trying to use a custom evaluator, you must include it in the `custom_evaluator_types` argument."
+                        "Evaluator 'NotAnEvaluator' is not in the provided `custom_evaluator_types`. Valid choices: ['Equals', 'EqualsExpected', 'Contains', 'IsInstance', 'MaxDuration', 'LLMJudge', 'StructuredJudge', 'HasMatchingSpan', 'ToolCorrectness', 'TrajectoryMatch', 'ArgumentCorrectness', 'MaxToolCalls', 'MaxModelRequests', 'GEval']. If you are trying to use a custom evaluator, you must include it in the `custom_evaluator_types` argument."
                     ),
                 ],
             )
@@ -1701,6 +1765,32 @@ def test_evaluate_sync_wrapped_partial_task_name():
     assert report.name == 'add'
 
 
+@pytest.mark.parametrize('wrapper', ['partial', 'nested partial', 'wraps'])
+def test_evaluate_sync_wrapped_callable_instance_task_name(wrapper: str):
+    class Task:
+        def __call__(self, value: int) -> int:
+            return value + 2
+
+    @wraps(Task())
+    def decorated(value: int) -> int:
+        return value + 2
+
+    tasks: dict[str, Callable[[int], int]] = {
+        'partial': partial(Task()),
+        'nested partial': partial(partial(Task())),
+        'wraps': decorated,
+    }
+    dataset = Dataset(name='example', cases=[Case(name='case', inputs=3)])
+    report = dataset.evaluate_sync(tasks[wrapper], progress=False)
+    assert report.cases[0].output == 5
+    assert report.name == 'test_evaluate_sync_wrapped_callable_instance_task_name.<locals>.Task.__call__'
+
+    # A given `task_name` still leaves the task to be named for the spans.
+    report = dataset.evaluate_sync(tasks[wrapper], task_name='given', progress=False)
+    assert report.name == 'given'
+    assert report.cases[0].output == 5
+
+
 async def test_dataset_evaluate_with_no_expected_output(example_dataset: Dataset[TaskInput, TaskOutput, TaskMetadata]):
     """Test evaluating a dataset with no expected output."""
     case = Case(
@@ -1768,6 +1858,272 @@ async def test_dataset_evaluate_with_multiple_evaluators(example_dataset: Datase
     assert len(report.cases[0].scores) == 2
 
 
+async def test_failed_evaluator_keeps_its_name_reserved():
+    """A same-named evaluator keeps its suffix when an earlier one fails on a case."""
+
+    @dataclass
+    class Judge(Evaluator[str, str, None]):
+        rubric: str
+
+        def evaluate(self, ctx: EvaluatorContext[str, str, None]) -> float:
+            if ctx.inputs == f'{self.rubric} fails':
+                raise RuntimeError('judge quota exhausted')
+            return 0.0 if self.rubric == 'strict' else 1.0
+
+    dataset = Dataset[str, str, None](
+        name='same_name_failures',
+        cases=[Case(name=inputs, inputs=inputs) for inputs in ('none fails', 'strict fails', 'lenient fails')],
+        evaluators=[Judge(rubric='strict'), Judge(rubric='lenient')],
+    )
+
+    async def task(inputs: str) -> str:
+        return inputs
+
+    report = await dataset.evaluate(task)
+
+    assert {
+        case.name: {
+            'scores': {name: result.value for name, result in case.scores.items()},
+            'failures': [failure.name for failure in case.evaluator_failures],
+        }
+        for case in report.cases
+    } == snapshot(
+        {
+            'none fails': {'scores': {'Judge': 0.0, 'Judge_2': 1.0}, 'failures': []},
+            'strict fails': {'scores': {'Judge_2': 1.0}, 'failures': ['Judge']},
+            'lenient fails': {'scores': {'Judge': 0.0}, 'failures': ['Judge']},
+        }
+    )
+    averages = report.averages()
+    assert averages is not None
+    assert averages.scores == snapshot({'Judge': 0.0, 'Judge_2': 1.0})
+
+
+def _llm_judge(rubric: str, *, score: OutputConfig | Literal[False] = False, assertion: bool = True) -> LLMJudge:
+    """An `LLMJudge` whose judge model raises when the inputs say this rubric fails."""
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        prompt = messages[-1].parts[-1]
+        assert isinstance(prompt, UserPromptPart)
+        if f'{rubric} fails' in str(prompt.content):
+            raise RuntimeError('judge quota exhausted')
+        answer = {'reason': rubric, 'pass': True, 'score': 1.0}
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, answer)])
+
+    return LLMJudge(
+        rubric=rubric,
+        model=FunctionModel(respond),
+        score=score,
+        assertion=OutputConfig() if assertion else False,
+    )
+
+
+async def _result_names(*evaluators: Evaluator[str, str, None]) -> dict[str | None, list[str]]:
+    """Run a case with no failure, one where `first` fails and one where `second` fails; return each case's keys."""
+    dataset = Dataset[str, str, None](
+        name='same_name_failures',
+        cases=[Case(name=inputs, inputs=inputs) for inputs in ('none fails', 'first fails', 'second fails')],
+        evaluators=list(evaluators),
+    )
+
+    async def task(inputs: str) -> str:
+        return inputs
+
+    report = await dataset.evaluate(task)
+    return {case.name: [*case.scores, *case.assertions, *case.labels] for case in report.cases}
+
+
+@pytest.mark.parametrize(
+    'first_has_score,second_has_score,expected',
+    [
+        pytest.param(
+            True,
+            False,
+            snapshot(
+                {
+                    'none fails': ['LLMJudge_score', 'LLMJudge_pass', 'LLMJudge'],
+                    'first fails': ['LLMJudge'],
+                    'second fails': ['LLMJudge_score', 'LLMJudge_pass'],
+                }
+            ),
+            id='first-has-two-results',
+        ),
+        pytest.param(
+            True,
+            True,
+            snapshot(
+                {
+                    'none fails': ['LLMJudge_score', 'LLMJudge_score_2', 'LLMJudge_pass', 'LLMJudge_pass_2'],
+                    'first fails': ['LLMJudge_score_2', 'LLMJudge_pass_2'],
+                    'second fails': ['LLMJudge_score', 'LLMJudge_pass'],
+                }
+            ),
+            id='both-have-two-results',
+        ),
+        pytest.param(
+            False,
+            False,
+            snapshot(
+                {
+                    'none fails': ['LLMJudge', 'LLMJudge_2'],
+                    'first fails': ['LLMJudge_2'],
+                    'second fails': ['LLMJudge'],
+                }
+            ),
+            id='both-default',
+        ),
+    ],
+)
+async def test_failed_llm_judge_holds_the_names_it_reports(
+    first_has_score: bool,
+    second_has_score: bool,
+    expected: object,
+):
+    names = await _result_names(
+        _llm_judge('first', score=OutputConfig() if first_has_score else False),
+        _llm_judge('second', score=OutputConfig() if second_has_score else False),
+    )
+
+    assert names == expected
+
+
+async def test_failed_llm_judge_holds_its_evaluation_name():
+    """An `OutputConfig(evaluation_name=...)` is the name held, not the class name."""
+    named = _llm_judge('first', score=OutputConfig(evaluation_name='quality'), assertion=False)
+    second = _llm_judge('second', score=OutputConfig(evaluation_name='quality'), assertion=False)
+
+    both = _llm_judge('first', score=OutputConfig(evaluation_name='quality'))
+    both.assertion = OutputConfig(evaluation_name='quality')
+    assert await _result_names(both, second) == snapshot(
+        {'none fails': ['quality_2', 'quality'], 'first fails': ['quality_2'], 'second fails': ['quality']}
+    )
+    assert await _result_names(named, second) == snapshot(
+        {
+            'none fails': ['quality', 'quality_2'],
+            'first fails': ['quality_2'],
+            'second fails': ['quality'],
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    'questions,expected',
+    [
+        pytest.param(
+            'Is it polite?',
+            snapshot(
+                {
+                    'none fails': ['StructuredJudge', 'StructuredJudge_2'],
+                    'first fails': ['StructuredJudge_2'],
+                    'second fails': ['StructuredJudge'],
+                }
+            ),
+            id='question',
+        ),
+        pytest.param(
+            {'polite': 'It is polite.', 'brief': 'It is brief.'},
+            snapshot(
+                {
+                    'none fails': ['polite', 'brief', 'polite_2', 'brief_2'],
+                    'first fails': ['polite_2', 'brief_2'],
+                    'second fails': ['polite', 'brief'],
+                }
+            ),
+            id='rubrics',
+        ),
+    ],
+)
+async def test_failed_structured_judge_holds_the_names_it_reports(questions: str | dict[str, str], expected: object):
+    def judge(rubric: str) -> StructuredJudge:
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            prompt = messages[-1].parts[-1]
+            assert isinstance(prompt, UserPromptPart)
+            if f'{rubric} fails' in str(prompt.content):
+                raise RuntimeError('judge quota exhausted')
+            answer = {'response': True} if isinstance(questions, str) else dict.fromkeys(questions, True)
+            return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, answer)])
+
+        return StructuredJudge(questions, model=FunctionModel(respond), include_input=False)
+
+    assert await _result_names(judge('first'), judge('second')) == expected
+
+
+class _NoteModel(BaseModel):
+    note: str | None
+
+
+class _NoteTypedDict(TypedDict):
+    note: NotRequired[str]
+
+
+@pytest.mark.parametrize(
+    'questions,output_type,evaluation_name,answered,unanswered',
+    [
+        pytest.param(_NoteModel, bool, None, {'note': 'ok'}, {'note': None}, id='nullable-field'),
+        pytest.param(_NoteTypedDict, bool, None, {'note': 'ok'}, {}, id='not-required-key'),
+        pytest.param(
+            'Is it polite?',
+            bool | None,
+            'note',
+            {'response': True},
+            {'response': None},
+            id='nullable-question',
+        ),
+    ],
+)
+async def test_failed_structured_judge_holds_optional_fields(
+    questions: str | type[object],
+    output_type: type[object],
+    evaluation_name: str | None,
+    answered: dict[str, object],
+    unanswered: dict[str, object],
+):
+    """A failed `StructuredJudge` holds every field it declares, including ones that can be `None`.
+
+    Nothing at failure time says whether the judge would have answered `None`, so a later same-named result is
+    named `note_2`, even though it is `note` when the judge succeeds and answers `None`.
+    """
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        prompt = messages[-1].parts[-1]
+        assert isinstance(prompt, UserPromptPart)
+        if 'judge fails' in str(prompt.content):
+            raise RuntimeError('judge quota exhausted')
+        answer = unanswered if 'unanswered' in str(prompt.content) else answered
+        # A nullable single question has one output tool per type, such as `final_result_None`.
+        tool = next((t for t in info.output_tools if answer == {'response': None} and t.name.endswith('None')), None)
+        return ModelResponse(parts=[ToolCallPart((tool or info.output_tools[0]).name, answer)])
+
+    @dataclass
+    class Later(Evaluator[str, str, None]):
+        def evaluate(self, ctx: EvaluatorContext[str, str, None]) -> dict[str, str]:
+            return {'note': 'later'}
+
+    dataset = Dataset[str, str, None](
+        name='optional_field_failures',
+        cases=[Case(name=inputs, inputs=inputs) for inputs in ('answered', 'unanswered', 'judge fails')],
+        evaluators=[
+            StructuredJudge(
+                questions, output_type=output_type, evaluation_name=evaluation_name, model=FunctionModel(respond)
+            ),
+            Later(),
+        ],
+    )
+
+    async def task(inputs: str) -> str:
+        return inputs
+
+    report = await dataset.evaluate(task)
+
+    assert {case.name: [*case.assertions, *case.labels] for case in report.cases} == snapshot(
+        {
+            'answered': ['note', 'note_2'],
+            'unanswered': ['note'],
+            'judge fails': ['note_2'],
+        }
+    )
+
+
 async def test_unnamed_cases():
     dataset = Dataset[TaskInput, TaskOutput, TaskMetadata](
         name='unnamed_cases',
@@ -1793,6 +2149,19 @@ async def test_unnamed_cases():
     result = await dataset.evaluate(task)
     assert [case.name for case in dataset.cases] == [None, 'My Case', None]
     assert [case.name for case in result.cases] == ['Case 1', 'My Case', 'Case 3']
+
+
+def test_add_case_unnamed():
+    """`add_case` makes no model request, so there is nothing to record."""
+    dataset = Dataset[TaskInput, TaskOutput, TaskMetadata](
+        name='unnamed_cases',
+        cases=[Case(inputs=TaskInput(query='What is 1+1?'))],
+    )
+
+    dataset.add_case(inputs=TaskInput(query='What is 2+2?'))
+    dataset.add_case(inputs=TaskInput(query='What is 1+2?'))
+
+    assert [case.name for case in dataset.cases] == [None, None, None]
 
 
 async def test_duplicate_case_names():
@@ -1851,6 +2220,172 @@ def test_add_invalid_evaluator():
     with pytest.raises(ValueError) as exc_info:
         dataset.model_json_schema_with_evaluators((SimpleEvaluator,))
     assert str(exc_info.value).startswith('All custom evaluator classes must be decorated with `@dataclass`')
+
+
+def test_evaluator_schema_with_type_checking_only_hint():
+    """A parameter whose hint resolves only under `TYPE_CHECKING` is left out of the schema.
+
+    Schema generation makes no model request, so there is nothing to record.
+    """
+
+    @dataclass
+    class PricedEvaluator(Evaluator[TaskInput, TaskOutput, TaskMetadata]):
+        threshold: int = 1
+        rate: Decimal | None = None
+
+        def evaluate(self, ctx: EvaluatorContext[TaskInput, TaskOutput, TaskMetadata]) -> bool:  # pragma: no cover
+            return True
+
+    schema = Dataset[TaskInput, TaskOutput, TaskMetadata].model_json_schema_with_evaluators([PricedEvaluator])
+    assert {key: schema['$defs'][key] for key in schema['$defs'] if key.endswith('_PricedEvaluator')} == snapshot(
+        {
+            'short_spec_PricedEvaluator': {
+                'additionalProperties': False,
+                'properties': {'PricedEvaluator': {'title': 'Pricedevaluator', 'type': 'integer'}},
+                'required': ['PricedEvaluator'],
+                'title': 'short_spec_PricedEvaluator',
+                'type': 'object',
+            },
+            'spec_PricedEvaluator': {
+                'additionalProperties': False,
+                'properties': {'PricedEvaluator': {'$ref': '#/$defs/spec_params_PricedEvaluator'}},
+                'required': ['PricedEvaluator'],
+                'title': 'spec_PricedEvaluator',
+                'type': 'object',
+            },
+            'spec_params_PricedEvaluator': {
+                'additionalProperties': False,
+                'properties': {'threshold': {'title': 'Threshold', 'type': 'integer'}},
+                'title': 'spec_params_PricedEvaluator',
+                'type': 'object',
+            },
+        }
+    )
+
+
+def test_evaluator_schema_with_type_checking_only_hint_and_hand_written_init():
+    """An evaluator whose `__init__` `@dataclass` didn't generate has its hints resolved together, which raises here.
+
+    Its `__init__` may take parameters its signature doesn't show. Schema generation makes no model request, so there is
+    nothing to record.
+    """
+
+    @dataclass(init=False)
+    class PricedHandInitEvaluator(Evaluator[TaskInput, TaskOutput, TaskMetadata]):
+        threshold: int = 1
+        rate: Decimal | None = None
+
+        def __init__(self, threshold: int = 1, rate: Decimal | None = None) -> None: ...  # pragma: no cover
+
+        def evaluate(self, ctx: EvaluatorContext[TaskInput, TaskOutput, TaskMetadata]) -> bool:  # pragma: no cover
+            return True
+
+    with pytest.raises(NameError, match="name 'Decimal' is not defined"):
+        Dataset[TaskInput, TaskOutput, TaskMetadata].model_json_schema_with_evaluators([PricedHandInitEvaluator])
+
+
+def test_evaluator_schema_with_type_checking_only_hint_and_no_spec_form():
+    """An evaluator with a required `Callable` and a hint that doesn't resolve gets no spec form, and the schema builds.
+
+    Schema generation makes no model request, so there is nothing to record.
+    """
+
+    @dataclass
+    class PricedHookEvaluator(Evaluator[TaskInput, TaskOutput, TaskMetadata]):
+        hook: Callable[[], None]
+        rate: Decimal | None = None
+
+        def evaluate(self, ctx: EvaluatorContext[TaskInput, TaskOutput, TaskMetadata]) -> bool:  # pragma: no cover
+            return True
+
+    schema = Dataset[TaskInput, TaskOutput, TaskMetadata].model_json_schema_with_evaluators([PricedHookEvaluator])
+    assert [key for key in schema['$defs'] if key.endswith('_PricedHookEvaluator')] == []
+
+
+def test_evaluator_schema_with_type_checking_only_hint_before_other_parameter():
+    """An evaluator whose first parameter's hint doesn't resolve publishes the keyword form for the rest, not a short form.
+
+    The short form's positional value would load into the left-out parameter. Schema generation makes no model request,
+    so there is nothing to record.
+    """
+
+    @dataclass
+    class ScaleEvaluator(Evaluator[TaskInput, TaskOutput, TaskMetadata]):
+        rate: Decimal | None = None
+        n: int = 0
+
+        def evaluate(self, ctx: EvaluatorContext[TaskInput, TaskOutput, TaskMetadata]) -> bool:  # pragma: no cover
+            return True
+
+    schema = Dataset[TaskInput, TaskOutput, TaskMetadata].model_json_schema_with_evaluators([ScaleEvaluator])
+    assert sorted(key for key in schema['$defs'] if key.endswith('_ScaleEvaluator')) == snapshot(
+        ['spec_ScaleEvaluator', 'spec_params_ScaleEvaluator']
+    )
+    assert list(schema['$defs']['spec_params_ScaleEvaluator']['properties']) == ['n']
+    doc = {'name': 'scaled', 'cases': [], 'evaluators': [{'ScaleEvaluator': {'n': 5}}]}
+    [evaluator] = (
+        Dataset[TaskInput, TaskOutput, TaskMetadata].from_dict(doc, custom_evaluator_types=[ScaleEvaluator]).evaluators
+    )
+    assert evaluator == ScaleEvaluator(n=5)
+
+
+def test_evaluator_schema_with_type_checking_only_hint_short_and_keyword_forms():
+    """An evaluator on the per-parameter path gets a short form only for its first parameter, and a keyword form.
+
+    `Scored`'s short form would load into `scorer`, which has no JSON form. Schema generation makes no model request, so
+    there is nothing to record.
+    """
+
+    def score(output: str) -> float:  # pragma: no cover
+        return 0.0
+
+    @dataclass
+    class Scored(Evaluator[TaskInput, TaskOutput, TaskMetadata]):
+        scorer: Callable[[str], float] = score
+        n: int = 0
+        rate: Decimal | None = None
+
+        def evaluate(self, ctx: EvaluatorContext[TaskInput, TaskOutput, TaskMetadata]) -> bool:  # pragma: no cover
+            return True
+
+    schema = Dataset[TaskInput, TaskOutput, TaskMetadata].model_json_schema_with_evaluators([Scored])
+    assert sorted(key for key in schema['$defs'] if key.endswith('_Scored')) == snapshot(
+        ['spec_Scored', 'spec_params_Scored']
+    )
+    assert list(schema['$defs']['spec_params_Scored']['properties']) == ['n']
+
+
+def test_evaluator_schema_with_type_checking_only_hint_and_self_and_cls_fields():
+    """Fields named `self` and `cls` are spec parameters like any other when the hints are resolved one at a time.
+
+    Schema generation makes no model request, so there is nothing to record.
+    """
+
+    @dataclass
+    class EvSelf(Evaluator[TaskInput, TaskOutput, TaskMetadata]):
+        self: int
+        rate: Decimal | None = None
+
+        def evaluate(self, ctx: EvaluatorContext[TaskInput, TaskOutput, TaskMetadata]) -> bool:  # pragma: no cover
+            return True
+
+    @dataclass
+    class EvCls(Evaluator[TaskInput, TaskOutput, TaskMetadata]):
+        cls: int
+        rate: Decimal | None = None
+
+        def evaluate(self, ctx: EvaluatorContext[TaskInput, TaskOutput, TaskMetadata]) -> bool:  # pragma: no cover
+            return True
+
+    schema = Dataset[TaskInput, TaskOutput, TaskMetadata].model_json_schema_with_evaluators([EvSelf, EvCls])
+    assert {name: list(schema['$defs'][f'spec_params_{name}']['properties']) for name in ('EvSelf', 'EvCls')} == (
+        snapshot({'EvSelf': ['self'], 'EvCls': ['cls']})
+    )
+    doc = {'name': 'fields', 'cases': [], 'evaluators': [{'EvSelf': 5}, {'EvSelf': {'self': 5}}, {'EvCls': {'cls': 5}}]}
+    evaluators = (
+        Dataset[TaskInput, TaskOutput, TaskMetadata].from_dict(doc, custom_evaluator_types=[EvSelf, EvCls]).evaluators
+    )
+    assert evaluators == [EvSelf(self=5), EvSelf(self=5), EvCls(cls=5)]
 
 
 def test_import_generate_dataset():
@@ -2647,10 +3182,6 @@ async def test_lifecycle_via_partial(example_dataset: Dataset[TaskInput, TaskOut
     await example_dataset.evaluate(task, lifecycle=lifecycle)
 
 
-# How long a test waits for a background thread it controls; never reached unless the code under test hangs.
-READINESS_WAIT_TIMEOUT = 10
-
-
 async def test_task_timeout_fails_only_the_slow_case():
     cancelled = anyio.Event()
 
@@ -2817,4 +3348,42 @@ async def test_task_timeout_recorded_on_spans(capfire: CaptureLogfire):
             'execute {task}': [('TimeoutError', 'Task timed out after 0.01s')],
             'case: {case_name}': [('TimeoutError', 'Task timed out after 0.01s')],
         }
+    )
+
+
+@needs_logfire
+@pytest.mark.parametrize('fmt', ['yaml', 'json'])
+def test_to_file_roundtrip_duration_evaluators(capfire: CaptureLogfire, tmp_path: Path, fmt: Literal['yaml', 'json']):
+    """Duration bounds still evaluate after `to_file` writes `timedelta` values as ISO-8601 strings."""
+    dataset_file = tmp_path / f'dataset.{fmt}'
+    dataset = Dataset[str, str, None](
+        name='durations',
+        cases=[Case(name='case', inputs='in', evaluators=(MaxDuration(seconds=timedelta(seconds=5)),))],
+        evaluators=[
+            MaxDuration(seconds=60.0),
+            HasMatchingSpan(
+                query=SpanQuery(name_equals='work span', min_duration=timedelta(0), max_duration=timedelta(hours=1)),
+                evaluation_name='bounded',
+            ),
+            HasMatchingSpan(
+                query=SpanQuery(
+                    name_equals='outer span',
+                    some_child_has=SpanQuery(name_equals='work span', max_duration=timedelta(0)),
+                ),
+                evaluation_name='nested_too_slow',
+            ),
+        ],
+    )
+    dataset.to_file(dataset_file)
+    serialized = dataset_file.read_text()
+    assert all(value in serialized for value in ('PT5S', 'PT0S', 'PT1H', '60.0'))
+
+    def run_task(inputs: str) -> str:
+        with logfire.span('outer span'), logfire.span('work span'):
+            return 'out'
+
+    case = Dataset[str, str, None].from_file(dataset_file).evaluate_sync(run_task, progress=False).cases[0]
+    assert case.evaluator_failures == []
+    assert {name: result.value for name, result in case.assertions.items()} == snapshot(
+        {'MaxDuration': True, 'MaxDuration_2': True, 'bounded': True, 'nested_too_slow': False}
     )

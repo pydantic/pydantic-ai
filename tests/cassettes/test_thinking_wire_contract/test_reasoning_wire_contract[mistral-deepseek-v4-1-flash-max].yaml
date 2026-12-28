@@ -1,0 +1,84 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: https://api.mistral.ai/v1/chat/completions
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "239"
+      content-type:
+      - application/json
+      host:
+      - api.mistral.ai
+    body:
+      type: json
+      content:
+        model: deepseek-v4-1-flash-1017
+        messages:
+        - content: What is 2+2? Reply with just the number.
+          role: user
+        top_p: 1.0
+        stream: false
+        stop: null
+        presence_penalty: null
+        frequency_penalty: null
+        "n": 1
+        reasoning_effort: xhigh
+  response:
+    status: 200
+    headers:
+      access-control-allow-origin:
+      - "*"
+      alt-svc:
+      - h3=":443"; ma=86400
+      content-type:
+      - application/json
+      mistral-correlation-id:
+      - 01a232ce-7444-72ba-8e8e-5931149f2860
+      strict-transport-security:
+      - max-age=15552000; includeSubDomains; preload
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        id: 0eb563e5ba014837b82f6f61b3ea9f8d
+        created: 1796148726
+        model: deepseek-v4-1-flash-1017
+        usage:
+          prompt_tokens: 43
+          total_tokens: 67
+          completion_tokens: 24
+          prompt_tokens_details:
+            cached_tokens: 0
+          completion_tokens_details:
+            reasoning_tokens: 21
+        object: chat.completion
+        choices:
+        - index: 0
+          finish_reason: stop
+          message:
+            role: assistant
+            tool_calls: null
+            content:
+            - type: thinking
+              thinking:
+              - type: text
+                text: We need answer just number. Need comply. 2+2=4. Final only number.
+              closed: true
+            - type: text
+              text: "4"
+          response_error:
+            format_error: null
+            content_validation:
+            - valid_think_chunk
+            - valid_text_chunk
+            tool_calls_validation: []
+            extra_tags: []
+  recorded_at: 2026-12-01T18:12:07.622109+00:00

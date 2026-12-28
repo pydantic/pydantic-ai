@@ -4,17 +4,19 @@ import ast
 import asyncio
 import dataclasses
 import importlib.util
+import inspect
+import json
 import logging
+import mimetypes
 import os
 import re
 import secrets
-import socket
 import sys
 import warnings
-from collections.abc import AsyncIterator, Callable, Generator, Iterator, Sequence
-from contextlib import contextmanager, suppress
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Coroutine, Generator, Iterator, Mapping, Sequence
+from contextlib import ExitStack, asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from decimal import Decimal
 from functools import cache
 from importlib.metadata import version
@@ -23,22 +25,31 @@ from time import monotonic
 from types import ModuleType
 from typing import TYPE_CHECKING, Any, TypeAlias, TypeVar, cast, overload
 
+import anyio.pytest_plugin as _anyio_pytest_plugin
 import httpx
 import httpx2
 import pydantic_core
 import pytest
 from _pytest.assertion.rewrite import AssertionRewritingHook
 from cassetter import Cassette, RecordMode
-from coverage import Coverage
+from genai_prices.types import ModelInfo, ModelPrice, PriceContext
 from packaging.version import Version
 from pydantic import JsonValue, TypeAdapter
 from pytest_mock import MockerFixture
 
 import pydantic_ai._http
 import pydantic_ai.models
-from pydantic_ai import Agent, BinaryContent, BinaryImage, DeferredToolRequests, Embedder, ImageGenerator
+from pydantic_ai import (
+    Agent,
+    BinaryContent,
+    BinaryImage,
+    DeferredToolRequests,
+    Embedder,
+    ImageGenerator,
+    Transcriber,
+)
 from pydantic_ai._cache_health import ConversationCacheMarkStore
-from pydantic_ai.capabilities import instrumentation as instrumentation_capability
+from pydantic_ai.capabilities import Instrumentation, instrumentation as instrumentation_capability
 from pydantic_ai.exceptions import PydanticAIDeprecationWarning
 from pydantic_ai.messages import (
     DocumentUrl,
@@ -49,6 +60,7 @@ from pydantic_ai.messages import (
     ModelResponse,
     NativeToolCallPart,
     NativeToolReturnPart,
+    OperatorText,
     RetryFeedbackPart,
     RetryPromptPart,  # pyright: ignore[reportDeprecated]
     SystemPromptPart,
@@ -57,17 +69,41 @@ from pydantic_ai.messages import (
     ToolCallPart,
     ToolReturnPart,
     UserPromptPart,
+    UserSource,
     VideoUrl,
+    _CapabilityInstructionPart,  # pyright: ignore[reportPrivateUsage]
 )
-from pydantic_ai.models import Model
+from pydantic_ai.models import Model, ModelRequestParameters, StreamedResponse
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from pydantic_ai.models.instrumented import InstrumentationSettings
+from pydantic_ai.models.wrapper import WrapperModel
+from pydantic_ai.native_tools import NATIVE_TOOL_TYPES, AbstractNativeTool
+from pydantic_ai.profiles import ModelProfile
+from pydantic_ai.settings import ModelSettings
+from pydantic_ai.tools import RunContext
 from pydantic_ai.toolsets import AbstractToolset
 from pydantic_ai.usage import RequestUsage, RunUsage
 
-from . import cassette_hooks, cost_guards, gc_isolation
+from . import (
+    cassette_hooks,
+    cost_guards,
+    gc_isolation,
+    io_reinit_probe,
+    main_module_guard,
+    session_telemetry,
+    span_schema,
+    sys_modules_snapshot_guard,
+    worker_coverage,
+)
 from ._inline_snapshot import Builder, Custom, customize
+from ._ports import reserve_loopback_port
+from ._timeouts import READINESS_WAIT_TIMEOUT
 from .cassette_utils import check_cache_prefix_stability
-from .function_model_prefix import RequestRecorder, check_function_model_prefix_stability, patch_models
+from .function_model_prefix import (
+    check_function_model_prefix_stability,
+    install_session_recorder,
+    record_requests,
+)
 
 # `logfire` builds its JSON schema lookup table on first use with a lazy `import pandas`
 # (`logfire/_internal/json_schema.py`), and importing pandas reads timezone data from disk. When
@@ -79,11 +115,22 @@ from .function_model_prefix import RequestRecorder, check_function_model_prefix_
 with suppress(ImportError):
     import pandas  # pyright: ignore[reportUnusedImport] # noqa: F401
 
+# `httpx` guesses the content type of each multipart upload through `mimetypes`, whose first use reads
+# `/etc/mime.types` from disk. When that first use happens inside an async test with the detector armed, the
+# read is reported as blocking, and the failed `mimetypes.init()` leaves `mimetypes` uninitialized, so each later
+# upload fails the same way. Initializing it here keeps the read off the event loop:
+# https://github.com/pydantic/pydantic-ai/issues/17383.
+mimetypes.init()
+
 # `openai` reads `aiohttp` package metadata at import (`openai/_vendor/httpx_aiohttp/transport.py`), a disk
 # read the detector reports when the first import happens inside an async test:
 # https://github.com/pydantic/pydantic-ai/issues/7660.
 with suppress(ImportError):
     import openai  # pyright: ignore[reportUnusedImport] # noqa: F401
+
+# Every request a test prepares checks that no text below `'operator'` reaches the model as a system message (C2 in
+# `agent_docs/capability-conformance.md`).
+pydantic_ai.models._check_system_voice = True  # pyright: ignore[reportPrivateUsage]
 
 T = TypeVar('T')
 
@@ -91,9 +138,17 @@ T = TypeVar('T')
 # the `--package` matrix cells for other members do not do.
 collect_ignore = [
     directory
-    for directory, package in (('harness', 'pydantic_ai_harness'), ('clai2', 'pydantic_clai2'))
+    for directory, package in (
+        ('harness', 'pydantic_ai_harness'),
+        ('pax', 'pydantic_ai_pax'),
+        ('test_examples.py', 'pydantic_ai_examples'),
+    )
     if importlib.util.find_spec(package) is None
 ]
+if not (Path(__file__).parent / 'ui_roundtrip' / 'node_modules').is_dir() and not os.environ.get(
+    'UI_ROUNDTRIP_REQUIRED'
+):  # pragma: no branch
+    collect_ignore.append('ui_roundtrip')
 
 __all__ = (
     'IsDatetime',
@@ -109,9 +164,11 @@ __all__ = (
     'try_import',
     'SNAPSHOT_BYTES_COLLAPSE_THRESHOLD',
     'strip_logfire_metrics',
+    'approval_decision_events',
     'remove_schema_descriptions',
     'message',
     'message_part',
+    'lowered_system_prompt',
 )
 
 pydantic_ai.models.ALLOW_MODEL_REQUESTS = False
@@ -119,19 +176,61 @@ pydantic_ai.models.ALLOW_MODEL_REQUESTS = False
 _test_started_at = monotonic()
 """When the running test's setup began, as a `monotonic()` reading. `IsNow` allows for the time since then."""
 
+_session_event_loop: asyncio.AbstractEventLoop | None = None
+"""Session event loop from `event_loop`; re-installed before each test after anyio's runner clears it."""
+
 
 @pytest.hookimpl(tryfirst=True)
 def pytest_runtest_setup() -> None:
     global _test_started_at
     _test_started_at = monotonic()
+    # AnyIO's asyncio `TestRunner` closes its `asyncio.Runner` when the last async lease ends, which
+    # calls `asyncio.set_event_loop(None)` and wipes the session loop for subsequent plain sync tests.
+    if (
+        _session_event_loop is not None and _anyio_pytest_plugin._current_runner is None  # pyright: ignore[reportPrivateUsage]
+    ):
+        asyncio.set_event_loop(_session_event_loop)
 
 
 os.environ.setdefault('HF_HUB_DISABLE_PROGRESS_BARS', '1')
+# The built-in engines' conformance suites skip a case whose optional dependency isn't installed before the suite
+# would (the case's `requires`), and the CI jobs that run them install every extra, so a case the suite itself skips
+# for a missing module is a broken install: fail it instead.
+os.environ.setdefault('PYDANTIC_AI_REQUIRE_CONFORMANCE_EXTRAS', '1')
+
+_SHARD_IGNORED_KEY = pytest.StashKey[frozenset[Path]]()
+
+
+def _load_shard_ignored_paths(rootpath: Path, ignore_file: str | None) -> frozenset[Path]:
+    if not ignore_file:
+        return frozenset()
+    lines = Path(ignore_file).read_text(encoding='utf-8').splitlines()
+    return frozenset(Path(os.path.abspath(rootpath / stripped)) for line in lines if (stripped := line.strip()))
+
+
+def _configure_shard_ignore(config: pytest.Config) -> None:
+    config.stash[_SHARD_IGNORED_KEY] = _load_shard_ignored_paths(
+        config.rootpath, config.getoption('--shard-ignore-file')
+    )
+
+
+def _configure_deprecated_model_warning_filters(config: pytest.Config) -> None:
+    for line in deprecated_model_warning_filters(config.getoption('record_mode', default=None)):
+        config.addinivalue_line('filterwarnings', line)
 
 
 def pytest_configure(config: pytest.Config) -> None:
+    _configure_shard_ignore(config)
+    _configure_deprecated_model_warning_filters(config)
     config.pluginmanager.register(cost_guards, cost_guards.PLUGIN_NAME)
     config.pluginmanager.register(gc_isolation, gc_isolation.PLUGIN_NAME)
+    config.pluginmanager.register(main_module_guard, main_module_guard.PLUGIN_NAME)
+    config.pluginmanager.register(span_schema, span_schema.PLUGIN_NAME)
+    config.pluginmanager.register(io_reinit_probe, io_reinit_probe.PLUGIN_NAME)
+    config.pluginmanager.register(sys_modules_snapshot_guard, sys_modules_snapshot_guard.PLUGIN_NAME)
+    config.pluginmanager.register(session_telemetry, session_telemetry.PLUGIN_NAME)
+    # After the telemetry, so that its `session finish hooks` step includes saving and checking the coverage.
+    config.pluginmanager.register(worker_coverage, worker_coverage.PLUGIN_NAME)
     config.addinivalue_line(
         'markers',
         'moves_cache_prefix(reason): recorded conversation deliberately moves the cache prefix; reason required',
@@ -140,29 +239,58 @@ def pytest_configure(config: pytest.Config) -> None:
         'markers',
         'realtime_ws_hold_open: keep a replay WebSocket open after its last recorded frame',
     )
+    config.addinivalue_line(
+        'markers',
+        'realtime_ws_unsent_heartbeat(reason): a replay may end before its final recorded `pong` or idle-audio frame '
+        'goes out; reason required',
+    )
 
 
-@pytest.hookimpl(trylast=True)
-def pytest_sessionfinish(session: pytest.Session) -> None:
-    """Save an `xdist` worker's coverage before the controller starts tearing the workers down.
+@pytest.hookimpl(tryfirst=True)
+def pytest_ignore_collect(collection_path: Path, config: pytest.Config) -> bool | None:
+    """Ignore other shards' modules in O(1) instead of pytest's per-file O(N) `--ignore` scan."""
+    if collection_path in config.stash[_SHARD_IGNORED_KEY]:
+        return True
+    return None
 
-    Coverage saves at interpreter exit, but the worker first runs pytest's unconfigure cleanup, whose
-    repeated full `gc.collect()` takes seconds on a large heap. `pytest-xdist` kills a worker still
-    alive 10 seconds after it reports finishing, so a slow cleanup lost the worker's whole coverage
-    data. This hook runs before the worker reports finishing; the exit-time save still adds whatever
-    runs after it.
+
+def pytest_terminal_summary(terminalreporter: pytest.TerminalReporter) -> None:
+    """On Windows, report the dynamic TCP port range and how much of it is spent, for #19426.
+
+    A Windows job ran out of ephemeral ports (`WinError 10055`) creating an event loop. Each test's loop takes
+    loopback ports for its self-pipe, which wait in `TIME_WAIT` after it closes. This shows whether that, or a
+    small dynamic range left by excluded port ranges, is what ran out.
     """
-    if hasattr(session.config, 'workerinput') and (coverage := Coverage.current()) is not None:
-        coverage.save()
+    if sys.platform != 'win32':
+        return
+    import subprocess
+
+    terminalreporter.section('Windows dynamic TCP ports (#19426)')
+    for command in (
+        ['netsh', 'int', 'ipv4', 'show', 'dynamicport', 'tcp'],
+        ['netsh', 'int', 'ipv4', 'show', 'excludedportrange', 'protocol=tcp'],
+    ):
+        shown = subprocess.run(command, capture_output=True, encoding='oem', errors='replace', check=False)
+        terminalreporter.write_line(f'$ {" ".join(command)}\n{shown.stdout.strip()}')
+    connections = subprocess.run(
+        ['netstat', '-ano', '-p', 'tcp'], capture_output=True, encoding='oem', errors='replace', check=False
+    )
+    terminalreporter.write_line(f'TCP connections in TIME_WAIT: {connections.stdout.count("TIME_WAIT")}')
+    # Sockets this process still holds open, which a leak would grow; the last column is the owner's process ID.
+    held = sum(line.split()[-1:] == [str(os.getpid())] for line in connections.stdout.splitlines())
+    terminalreporter.write_line(f'TCP connections held by this process: {held}')
 
 
 if TYPE_CHECKING:
     from blockbuster import BlockBuster
-    from dbos import DBOSConfig
+    from opentelemetry.sdk.trace import ReadableSpan
+    from opentelemetry.util.types import AttributeValue
     from pluggy import Result
+    from pytest_examples import EvalExample
 
     from pydantic_ai.providers.bedrock import BedrockProvider
     from pydantic_ai.providers.xai import XaiProvider
+    from pydantic_ai.tools import ToolUIVisibility
 
     def IsInstance(arg: type[T]) -> T: ...
     def IsDatetime(*args: Any, **kwargs: Any) -> datetime: ...
@@ -174,9 +302,6 @@ if TYPE_CHECKING:
     def IsSameStr(*args: Any, **kwargs: Any) -> str: ...
     def IsBytes(*args: Any, **kwargs: Any) -> bytes: ...
     def IsList(*args: T, **kwargs: Any) -> list[T]: ...
-
-    class _DBOS2Config(DBOSConfig, total=False):
-        run_admin_server: bool
 
 else:
     from dirty_equals import IsBytes, IsDatetime, IsFloat, IsInstance, IsInt, IsList, IsNow as _IsNow, IsNumeric, IsStr
@@ -254,6 +379,19 @@ def remove_schema_descriptions(schema: JsonSchemaValue) -> JsonSchemaValue:
     return schema
 
 
+def approval_decision_events(
+    spans: Sequence[ReadableSpan], operation_name: str
+) -> list[tuple[str, dict[str, AttributeValue]]]:
+    """The approval decision events on spans of one `gen_ai.operation.name`: `(span name, event attributes)`."""
+    return [
+        (span.name, dict(event.attributes or {}))
+        for span in spans
+        if (span.attributes or {}).get('gen_ai.operation.name') == operation_name
+        for event in span.events
+        if event.name == 'pydantic_ai.approval.decision'
+    ]
+
+
 def strip_logfire_metrics(spans: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Drop the version-dependent `logfire.metrics` span attribute before snapshotting.
 
@@ -277,6 +415,24 @@ def google_user_agents(request: httpx2.Request) -> list[str]:
         )
         for value in request.headers.get_list('user-agent')
     ]
+
+
+def google_genai_merges_user_agent_spellings() -> bool:
+    """Whether google-genai folds a client's `User-Agent`, in any spelling, into its own lowercase `user-agent`.
+
+    From 3.4. Earlier releases keep the caller's spelling as a second key, so the request sends two user-agent lines.
+    """
+    return Version(version('google-genai')) >= Version('3.4.0')
+
+
+def caller_client_api_version() -> str:
+    """The Gemini API version requests reach through a client the caller built without setting one.
+
+    `v1beta`, google-genai 2's default, which Pydantic AI also sends per request from google-genai 3.7, the first
+    release that reports whether the caller set a version. 3.0 to 3.6 leave the client on their default, `v1`.
+    """
+    sdk_version = Version(version('google-genai'))
+    return 'v1' if Version('3') <= sdk_version < Version('3.7') else 'v1beta'
 
 
 SNAPSHOT_BYTES_COLLAPSE_THRESHOLD = 50
@@ -456,17 +612,27 @@ def anyio_backend(pytestconfig: pytest.Config) -> str:
 # Each entry should say why the blocking call is acceptable; anything not listed here should be
 # fixed (e.g. offloaded to a thread with `anyio.to_thread.run_sync`) rather than exempted.
 BLOCKBUSTER_EXEMPTIONS: list[tuple[str, str, str | tuple[str, ...]]] = [
-    # pytest-examples locates the source line of a captured `print()` with `Path.samefile`, so an
-    # example printing from inside a running event loop trips the detector on the harness's own
-    # `os.stat`. Exempting the capture entry point keeps `os.stat` calls from example and library
-    # code detectable.
-    ('os.stat', 'pytest_examples/run_code.py', '__call__'),
+    # pytest-examples' print capture matches the caller of a captured `print()` to the example with
+    # `Path.samefile`, which calls `os.stat`, in `_include_file` (and the `include_print` callback it
+    # calls) and in `_find_line_number`. Its own entry point, `MockPrintFunction.__call__`, also finds
+    # the caller with `inspect.stack()`, which calls `os.path.abspath` and `os.stat`; `test_docs_examples`
+    # replaces that entry point with `mock_print`, which calls only the first two. An example printing
+    # from inside a running event loop trips the detector on these calls. Exempting the capture's own
+    # functions leaves calls from example and library code outside the capture detectable.
+    ('os.stat', 'pytest_examples/run_code.py', ('__call__', '_include_file', '_find_line_number')),
+    ('os.path.abspath', 'pytest_examples/run_code.py', '__call__'),
+    # On Windows, `ntpath.relpath` makes each path absolute with `GetFullPathNameW`, which reads no disk for
+    # the absolute paths the file tools pass it.
+    ('os.path.abspath', 'pydantic_ai_harness/file_system/_toolset.py', '_relative'),
     # The first-run banner asks whether the harness is installed and what version it is, to name it
     # in the banner. That happens once per process, before the first request.
     ('os.stat', 'pydantic_ai/_display.py', '_version_line'),
     ('os.listdir', 'pydantic_ai/_display.py', '_version_line'),
     ('io.TextIOWrapper.read', 'pydantic_ai/_display.py', '_version_line'),
     ('io.BufferedReader.read', 'pydantic_ai/_display.py', '_version_line'),
+    # The same banner reads the version check's small cache file to say whether an update is out:
+    # once per process, and only where a banner is actually shown.
+    ('io.BufferedReader.read', 'pydantic_ai/_version_check.py', 'read_cache'),
     # `load_mcp_toolsets` is a sync config-file loader; reading the file is its documented job.
     ('os.stat', 'pydantic_ai/mcp.py', 'load_mcp_toolsets'),
     ('io.BufferedReader.read', 'pydantic_ai/mcp.py', 'load_mcp_toolsets'),
@@ -507,7 +673,7 @@ BLOCKBUSTER_EXEMPTIONS: list[tuple[str, str, str | tuple[str, ...]]] = [
     ('io.BufferedReader.read', 'pydantic_ai/_utils.py', 'enum_member_docstrings'),
     # A local workspace built with a relative `working_dir` resolves it against the current directory
     # once, at construction, which may happen in async code.
-    ('os.getcwd', 'pydantic_ai/workspaces/local.py', '__init__'),
+    ('os.getcwd', 'pydantic_ai/workspaces/_host.py', '__init__'),
     # Prefect's `Task` reads its function's source for display when core builds a task, which the
     # durable workspace tests do while constructing an agent inside a running test.
     ('os.stat', 'prefect/tasks.py', '__init__'),
@@ -521,15 +687,22 @@ BLOCKBUSTER_EXEMPTIONS: list[tuple[str, str, str | tuple[str, ...]]] = [
     ('io.BufferedReader.read', 'pydantic_evals/dataset.py', ('to_file', 'from_file', '_save_schema')),
     ('io.BufferedWriter.write', 'pydantic_evals/dataset.py', ('to_file', 'from_file', '_save_schema')),
     # Prefect's async `LocalFileSystem.aread_path`/`awrite_path` still touch the disk synchronously; the
-    # durable capability operations persist their results through them.
-    ('os.stat', 'prefect/filesystems.py', ('aread_path', 'awrite_path')),
+    # durable capability operations persist their results through them. Its `_resolve_path` builds each result's
+    # storage path with `Path(basepath).resolve()`. Before Python 3.13 that calls `os.path.abspath` and stats the
+    # result; on Windows, `ntpath.realpath` also reads the current directory, even for an absolute path.
+    ('os.stat', 'prefect/filesystems.py', ('aread_path', 'awrite_path', '_resolve_path')),
     ('os.mkdir', 'prefect/filesystems.py', 'awrite_path'),
+    ('os.path.abspath', 'prefect/filesystems.py', '_resolve_path'),
+    ('os.getcwd', 'prefect/filesystems.py', '_resolve_path'),
     # `posixpath.relpath` calls `abspath`, which BlockBuster flags although it only reads the current directory
     # for a relative path. The harness relativizes absolute workspace paths with it.
     ('os.path.abspath', '<frozen posixpath>', 'relpath'),
     ('os.path.abspath', 'posixpath.py', 'relpath'),
+    # Pax looks for its config and state folders, and moves one under the old `pydantic-clai2` name, once per
+    # process for each, on the first `config_dir()` or `state_dir()` call, which may be in async code.
+    ('os.stat', 'pydantic_ai_pax/paths.py', 'pax_dir'),
     # Spawning a Monty worker pool locates the worker binary, once per pool.
-    ('os.stat', 'pydantic_monty/_binary.py', 'find_monty_binary'),
+    *((func, 'pydantic_monty/_binary.py', 'find_monty_binary') for func in ('os.stat', 'os.access')),
     # Inside a Temporal workflow, Code Mode reaches Monty through a blocking portal, the only way to reach it
     # there, so starting and stopping the portal and each call through it wait on the portal thread.
     (
@@ -537,9 +710,15 @@ BLOCKBUSTER_EXEMPTIONS: list[tuple[str, str, str | tuple[str, ...]]] = [
         'pydantic_ai_harness/_monty_exec.py',
         ('get_session', 'call_monty', '_enter_monty', '_release_monty'),
     ),
+    # `/workspace local smol` looks for the `smolvm` CLI in the `PATH` directories, a few stats, to say what to install when
+    # the user runs `/workspace local` or `/workspace local smol`, or a run reopens its VM.
+    *((func, 'pydantic_ai_harness/_smolvm_cli.py', 'find_cli') for func in ('os.stat', 'os.access')),
+    # `/workspace kubernetes` on Windows stats one file, `kubectl.exe` in Pax's working directory, when it asks whether
+    # the provider can start, including from the sync open of a resumed conversation's sandbox.
+    ('os.stat', 'pydantic_ai_pax/runtime/processes.py', 'working_directory_program'),
     # Capabilities resolve their executables, and clients their package versions, once when they're built.
     *(
-        (func, f'pydantic_ai_harness/docker_sandbox/{module}', constructor)
+        (func, f'pydantic_ai_harness/docker_container/{module}', constructor)
         for func in ('os.stat', 'os.access', 'os.path.abspath')
         for module, constructor in (('_capability.py', '__post_init__'), ('_backend.py', '__init__'))
     ),
@@ -556,9 +735,14 @@ BLOCKBUSTER_EXEMPTIONS: list[tuple[str, str, str | tuple[str, ...]]] = [
     ('os.path.abspath', 'render/experimental/sandbox/files.py', ('parent_dir', '__init__')),
     ('io.BufferedWriter.write', 'render/experimental/sandbox/files.py', 'write'),
     ('os.remove', 'render/experimental/sandbox/files.py', '__exit__'),
-    ('os.stat', 'pydantic_ai_harness/youdotcom/_toolset.py', '_harness_version'),
-    ('os.listdir', 'pydantic_ai_harness/youdotcom/_toolset.py', '_harness_version'),
-    ('io.TextIOWrapper.read', 'pydantic_ai_harness/youdotcom/_toolset.py', '_harness_version'),
+    # The harness reads its own package metadata once per process (the lookup is cached) to name its version in
+    # client attribution metadata: the You.com `X-Client-Info` header and the MongoDB connection handshake.
+    ('os.stat', 'pydantic_ai_harness/_version.py', 'harness_version'),
+    ('os.listdir', 'pydantic_ai_harness/_version.py', 'harness_version'),
+    ('io.TextIOWrapper.read', 'pydantic_ai_harness/_version.py', 'harness_version'),
+    # PyMongo checks for `/.dockerenv` with a sync `Path.exists` whenever it builds pool options, including when an
+    # `AsyncMongoClient` opens its topology on the event loop, and offers no way to skip the check.
+    ('os.stat', 'pymongo/pool_options.py', 'get_container_env_info'),
     # Each `browse_web` call builds browser-use's `Agent`, which imports its LLM adapters, reads its prompt
     # templates, and sets up a scratch file system and screenshot directory. The build stays on the event loop
     # because it goes through `BrowserAgentFactory`, which users can replace and which may need the running loop.
@@ -609,17 +793,18 @@ BLOCKBUSTER_EXEMPTIONS: list[tuple[str, str, str | tuple[str, ...]]] = [
     ),
     # The test blocks the agent loop on purpose, to check a run that never starts.
     ('threading.Lock.acquire', 'tests/harness/aws_lambda/test_aws_lambda.py', 'block_loop'),
-    # pydantic-clai2 reads keys once the event loop reports the terminal readable, and writes output straight to it.
+    # pydantic-ai-pax reads keys once the event loop reports the terminal readable, and writes output straight to it.
     ('os.read', 'prompt_toolkit/input/posix_utils.py', 'read'),
-    ('os.read', 'pydantic_clai2/cli/shell_terminal.py', '_key'),
-    ('os.write', 'pydantic_clai2/cli/shell_terminal.py', 'pass_through'),
-    ('os.write', 'pydantic_clai2/cli/self_update.py', '_print_line'),
+    ('os.read', 'pydantic_ai_pax/cli/shell_terminal.py', '_key'),
+    ('os.read', 'pydantic_ai_pax/cli/shell_terminal.py', 'key'),
+    ('os.write', 'pydantic_ai_pax/cli/shell_terminal.py', 'pass_through'),
+    ('os.write', 'pydantic_ai_pax/cli/self_update.py', '_print_line'),
     # On Windows, the socket pair that lets Ctrl+C wake the loop connects over loopback, once per turn.
-    ('socket.socket.accept', 'pydantic_clai2/ui/prompt/interrupts.py', '_wake'),
+    ('socket.socket.accept', 'pydantic_ai_pax/ui/prompt/interrupts.py', 'wake_on_signals'),
     # Rich writes each render to its console's file: the terminal, `os.devnull` for a background agent, or a test's file.
     ('io.TextIOWrapper.write', 'rich/console.py', '_write_buffer'),
     ('io.BufferedWriter.write', 'rich/console.py', '_write_buffer'),
-    # `logging` handlers write each record synchronously, to a stream or to CLAI's telemetry log file.
+    # `logging` handlers write each record synchronously, to a stream or to Pax's telemetry log file.
     ('io.TextIOWrapper.write', 'logging/__init__.py', 'emit'),
     ('io.BufferedWriter.write', 'logging/__init__.py', 'emit'),
     # prompt-toolkit's `FileHistory` reads the input history when a prompt opens, and appends each entry it accepts.
@@ -636,32 +821,35 @@ BLOCKBUSTER_EXEMPTIONS: list[tuple[str, str, str | tuple[str, ...]]] = [
     # Whether a process still runs is read from `/proc`, which the kernel serves from memory.
     ('io.TextIOWrapper.read', 'pydantic_ai_harness/step_persistence/conversations.py', '_process_started'),
     # Configuring logfire at session start waits for the instance it replaces to shut down.
-    ('threading.Lock.acquire', 'pydantic_clai2/builtin_plugins/logfire.py', '__init__'),
+    ('threading.Lock.acquire', 'pydantic_ai_pax/builtin_plugins/logfire.py', '__init__'),
     # A module's first import runs its top-level code, which can read files such as its package's metadata, and waits
-    # for the module's lock while another thread, such as CLAI's import warm-up, imports it. The frames belong to
-    # importlib rather than the importing module, so these exemptions apply to every suite, not only `tests/clai2`.
+    # for the module's lock while another thread, such as Pax's import warm-up, imports it. The frames belong to
+    # importlib rather than the importing module, so these exemptions apply to every suite, not only `tests/pax`.
     ('io.TextIOWrapper.read', '<frozen importlib._bootstrap>', '_find_and_load'),
     ('os.listdir', '<frozen importlib._bootstrap>', '_find_and_load'),
     ('threading.Lock.acquire', '<frozen importlib._bootstrap>', ('_find_and_load', '_lock_unlock_module')),
+    # Under `coverage run`, the tracer takes coverage's own data lock when a call enters a measured file, on every such
+    # call with the C tracer. Another measured thread may hold it, but only for a dict lookup or insert.
+    ('threading.Lock.acquire', 'coverage/collector.py', 'lock_data'),
     # A session, and a plugin host built outside the shell, work in the current directory unless given one.
-    ('os.getcwd', 'pydantic_clai2/runtime/session.py', '__init__'),
-    ('os.getcwd', 'pydantic_clai2/plugins/__init__.py', 'workspace'),
+    ('os.getcwd', 'pydantic_ai_pax/runtime/session.py', '__init__'),
+    ('os.getcwd', 'pydantic_ai_pax/plugins/__init__.py', 'directory'),
     # The test's model holds another writer's lock on the session database open on purpose, on its own connection.
-    ('sqlite3.Connection.execute', 'tests/clai2/test_sessions.py', 'model'),
+    ('sqlite3.Connection.execute', 'tests/pax/test_sessions.py', 'model'),
 ]
 
 
-# pydantic-clai2 keeps its settings, credentials, plugins, and logs in small local files and SQLite databases, which its
+# pydantic-ai-pax keeps its settings, credentials, plugins, and logs in small local files and SQLite databases, which its
 # commands, menus, and startup read and write synchronously. These modules hold nothing but such stores. Every file and
 # database call beneath one of their functions is exempt, so list only synchronous code that does its own I/O. They are
 # exempt even where async code calls them on the event loop, as making the stores async is a separate redesign.
 BLOCKBUSTER_LOCAL_STORES: tuple[str, ...] = (
-    'src/pydantic_clai2/pydantic_clai2/config/credential_store.py',
-    'src/pydantic_clai2/pydantic_clai2/config/settings_store.py',
-    'src/pydantic_clai2/pydantic_clai2/mcp/store.py',
-    'src/pydantic_clai2/pydantic_clai2/builtin_plugins/workspaces/registry.py',
-    'src/pydantic_clai2/pydantic_clai2/ui/prompt/input_history.py',
-    'src/pydantic_clai2/pydantic_clai2/ui/telemetry_log.py',
+    'src/pydantic_ai_pax/pydantic_ai_pax/config/credential_store.py',
+    'src/pydantic_ai_pax/pydantic_ai_pax/config/settings_store.py',
+    'src/pydantic_ai_pax/pydantic_ai_pax/mcp/store.py',
+    'src/pydantic_ai_pax/pydantic_ai_pax/builtin_plugins/workspaces/registry.py',
+    'src/pydantic_ai_pax/pydantic_ai_pax/ui/prompt/input_history.py',
+    'src/pydantic_ai_pax/pydantic_ai_pax/ui/telemetry_log.py',
 )
 
 
@@ -672,35 +860,43 @@ BLOCKBUSTER_LOCAL_STORES: tuple[str, ...] = (
 # shell construction and plugin loading at startup and in `/plugins`, with the welcome banner and version they show,
 # since making them async is the same separate redesign as for the stores, and the status row's `spinners.json` read.
 BLOCKBUSTER_LOCAL_FILES: list[tuple[str, str | tuple[str, ...]]] = [
-    # pydantic-clai2's commands, menus, and sign-ins check and update its own small files in the user's folders.
-    ('pydantic_clai2/config/api_keys.py', ('save_key', 'load_keys')),
-    ('pydantic_clai2/config/project_settings.py', ('_present', 'load_project_settings')),
-    ('pydantic_clai2/ui/menus/key_menu.py', 'storage'),
-    ('pydantic_clai2/builtin_plugins/coder_folders.py', ('_directory_problem', '_same_directory', 'path')),
-    ('pydantic_clai2/builtin_plugins/logfire.py', 'credentials'),
-    ('pydantic_clai2/builtin_plugins/logfire_destination.py', ('remember', 'remembered')),
+    # pydantic-ai-pax's commands, menus, and sign-ins check and update its own small files in the user's folders.
+    ('pydantic_ai_pax/config/api_keys.py', ('save_key', 'load_keys')),
+    ('pydantic_ai_pax/config/project_settings.py', ('_present', 'load_project_settings')),
+    # A session's trust in its folder is looked up as the shell is built: where the folder's repository is, and
+    # the decision saved for it.
+    ('pydantic_ai_pax/runtime/workspace_trust.py', ('saved', 'from_scope', 'trust_scope')),
+    # The paths of Pax's own settings or the web orchestrator's state, which `/permissions` protects, are resolved once as the shell is built.
+    ('pydantic_ai_pax/runtime/permissions.py', '_spellings'),
+    ('pydantic_ai_pax/ui/menus/key_menu.py', 'storage'),
+    ('pydantic_ai_pax/builtin_plugins/coder_folders.py', ('_directory_problem', '_same_directory', 'path')),
+    ('pydantic_ai_pax/builtin_plugins/logfire.py', 'credentials'),
+    ('pydantic_ai_pax/builtin_plugins/logfire_destination.py', ('remember', 'remembered')),
     # The status row reads `spinners.json` on each repaint, so an edit shows on the next frame.
-    ('pydantic_clai2/ui/rendering/spinners.py', '_user_text'),
+    ('pydantic_ai_pax/ui/rendering/spinners.py', '_user_text'),
     # A pasted path is checked to be an image file, which is then read and decoded, once per paste.
-    ('pydantic_clai2/ui/prompt/image_input.py', ('pasted_paths', '<genexpr>', 'read_image')),
+    ('pydantic_ai_pax/ui/prompt/image_input.py', ('pasted_paths', '<genexpr>', 'read_image')),
     # Plugins load from local files: their folder is created and listed, and each module read and imported, at load.
     (
-        'pydantic_clai2/plugins/process_plugins.py',
+        'pydantic_ai_pax/plugins/process_plugins.py',
         ('_discover', 'project_files', 'import_module'),
     ),
-    ('pydantic_clai2/plugins/factories.py', 'import_file'),
-    ('pydantic_clai2/plugins/describe.py', ('describe', '_source')),
+    ('pydantic_ai_pax/plugins/factories.py', 'import_file'),
+    ('pydantic_ai_pax/plugins/describe.py', ('describe', '_source')),
     # Installed packages' metadata, logfire's configuration, and the banner's font are read once per process or session,
     # and logfire records a plugin that fails to load with its traceback, which reads the source files it quotes.
-    ('pydantic_clai2/cli/self_update.py', 'installed'),
-    ('pydantic_clai2/models/model_catalog.py', 'check_installed'),
-    ('pydantic_clai2/builtin_plugins/logfire.py', '__init__'),
-    ('pydantic_clai2/ui/telemetry.py', 'log_error'),
-    ('pydantic_clai2/ui/rendering/branding.py', 'print_banner'),
+    ('pydantic_ai_pax/cli/self_update.py', 'installed'),
+    ('pydantic_ai_pax/cli/install.py', 'tool_extras'),
+    ('pydantic_ai_pax/models/model_catalog.py', 'check_installed'),
+    ('pydantic_ai_pax/builtin_plugins/logfire.py', '__init__'),
+    ('pydantic_ai_pax/ui/telemetry.py', 'log_error'),
+    ('pydantic_ai_pax/ui/rendering/branding.py', 'print_banner'),
+    # The welcome banner's first launch records that it announced the version check, in the check's small cache file.
+    ('pydantic_ai/_version_check.py', 'announce'),
     # Tests' stand-ins, and the plugins tests write, set up or record what happened in small files.
-    ('tests/clai2/test_live_runtimes.py', 'folder'),
-    ('tests/clai2/test_shell_passthrough.py', 'hold'),
-    ('tests/clai2/test_plugin_git_cleanup.py', 'readonly_pack'),
+    ('tests/pax/test_live_runtimes.py', 'folder'),
+    ('tests/pax/test_shell_passthrough.py', 'hold'),
+    ('tests/pax/test_plugin_git_cleanup.py', 'readonly_pack'),
     ('/lifecycle_probe.py', 'record'),
     ('/cwd_probe.py', 'get_capabilities'),
 ]
@@ -710,12 +906,36 @@ BLOCKBUSTER_LOCAL_FILES: list[tuple[str, str | tuple[str, ...]]] = [
 # made in one of their functions is the stand-in's own work; the harness code calling them stays checked.
 BLOCKBUSTER_TEST_DOUBLES: tuple[str, ...] = (
     'tests/harness/_postgres_sqlite.py',
+    'tests/harness/bedrock_agentcore_sandbox/fake_agentcore.py',
     'tests/harness/boxd_sandbox/fake_boxd.py',
     'tests/harness/boxlite_sandbox/fake_boxlite.py',
     'tests/harness/daytona_sandbox/fake_daytona.py',
     'tests/harness/e2b_sandbox/fake_e2b.py',
+    'tests/harness/kubernetes_sandbox/fake_sandboxd.py',
     'tests/harness/opensandbox_sandbox/fake_opensandbox.py',
     'tests/harness/render_sandbox/workspace_helpers.py',
+    'tests/harness/smol_sandbox/fake_smolvm.py',
+)
+
+
+# Third-party functions that do only blocking setup, as (file, function): any blocking call below one
+# is allowed. Exempted whole rather than call by call, so a dependency changing which file call it
+# makes inside does not fail the suite.
+BLOCKBUSTER_LIBRARY_SETUP: tuple[tuple[str, str], ...] = (
+    # The agent-sandbox SDK loads the in-cluster or kubeconfig credentials once per client, on first
+    # use: `kubernetes_asyncio` reads the kubeconfig and writes its embedded certificates to temporary
+    # files synchronously (its exec credential plugins run as asyncio subprocesses and stay covered).
+    ('k8s_agent_sandbox/async_k8s_helper.py', '_ensure_initialized'),
+    # Render's SDK reads its own package metadata for the User-Agent of each client it builds. Pax's
+    # `/workspace render` builds one in its synchronous `reopen`, which cannot offload it, so that the key
+    # can come from `/keys`.
+    ('render/version.py', 'get_version'),
+    # MCP SDK v2 imports `jsonschema` on its first tool-result validation, which happens inside a call
+    # on the event loop; the import loads `jsonschema_specifications`' bundled schema files from disk once.
+    ('jsonschema_specifications/_core.py', '_schemas'),
+    # `stackone-defender` reads the model's calibration file once per process, in `PromptDefense()`'s
+    # synchronous constructor.
+    ('stackone_defender/classifiers/tier2_classifier.py', '_read_calibration_defaults'),
 )
 
 
@@ -727,10 +947,10 @@ def _function_names(path: str) -> tuple[str, ...]:
 
 
 def _blockbuster_packages() -> list[str]:
-    """The shipped packages the detector scans. The harness and CLAI aren't installed in every CI lane (`pydantic-evals`)."""
+    """The shipped packages the detector scans. The harness and Pax aren't installed in every CI lane (`pydantic-evals`)."""
     optional = [
         package
-        for package in ('pydantic_ai_harness', 'pydantic_clai2')
+        for package in ('pydantic_ai_harness', 'pydantic_ai_pax')
         if importlib.util.find_spec(package) is not None
     ]
     return ['pydantic_ai', *optional, 'pydantic_graph', 'pydantic_evals', 'clai']
@@ -751,6 +971,9 @@ def _configure_blockbuster(
         functions = _function_names(path)
         for function in bb.functions.values():
             function.can_block_in(path, functions)
+    for path, setup_function in BLOCKBUSTER_LIBRARY_SETUP:
+        for function in bb.functions.values():
+            function.can_block_in(path, setup_function)
     local_io = [function for name, function in bb.functions.items() if name.startswith(('os.', 'io.', 'sqlite3.'))]
     local_files = [*BLOCKBUSTER_LOCAL_FILES, *((path, _function_names(path)) for path in BLOCKBUSTER_LOCAL_STORES)]
     for filename, functions in local_files:
@@ -805,45 +1028,6 @@ def blockbuster(
         yield bb
 
 
-def detach_dbos_logging() -> None:
-    """Detach the OTel `LoggingHandler` and `DBOSLogTransformer` filter `DBOS.destroy()` leaves behind.
-
-    DBOS attaches them to the root logger and every registered logger (the filter always, the handler
-    with `enable_otlp=True`) and does not detach them on destroy. Their emit path imports
-    `dbos._context`, which imports `http.server`: fatal inside the Temporal workflow sandbox when a
-    later test in the same process runs a Temporal workflow.
-    TODO(dsfaccini): Drop once DBOS cleans up its handlers on destroy.
-    https://github.com/dbos-inc/dbos-transact-py/issues/871
-    """
-    from dbos import _logger as dbos_logger_module
-    from opentelemetry.sdk._logs import LoggingHandler
-
-    handler_types: tuple[type[logging.Handler], ...] = (LoggingHandler,)
-    # DBOS 2.31+ builds this one instead of the deprecated SDK handler.
-    with suppress(ImportError):
-        from opentelemetry.instrumentation.logging.handler import LoggingHandler as InstrumentationLoggingHandler
-
-        handler_types += (InstrumentationLoggingHandler,)
-
-    for logger in [logging.root, *(logging.getLogger(name) for name in logging.root.manager.loggerDict)]:
-        for handler in [h for h in logger.handlers if isinstance(h, handler_types)]:
-            logger.removeHandler(handler)
-        for log_filter in [f for f in logger.filters if isinstance(f, dbos_logger_module.DBOSLogTransformer)]:
-            logger.removeFilter(log_filter)
-
-
-def without_admin_server(config: DBOSConfig) -> DBOSConfig:
-    """Set `run_admin_server` to `False` on DBOS 2.x, which otherwise starts an admin server on port 3001.
-
-    DBOS 3.x has neither the admin server nor the key, so there this returns `config` unchanged.
-    Drop it once the `dbos` extra requires 3.0.
-    """
-    if Version(version('dbos')) >= Version('3'):
-        return config
-    dbos_2_config: _DBOS2Config = {**config, 'run_admin_server': False}
-    return dbos_2_config
-
-
 @pytest.fixture
 def allow_model_requests():
     with pydantic_ai.models.override_allow_model_requests(True):
@@ -896,6 +1080,16 @@ def create_module(tmp_path: Path, request: pytest.FixtureRequest) -> Callable[[s
     return run
 
 
+def with_native_system_role(profile: ModelProfile) -> ModelProfile:
+    """A `profile=` that gives a model the native mid-conversation `system` role its default profile leaves off.
+
+    Claude Haiku 5.5 honors the role but defaults to the sealed `<system>` rendering
+    (`needs_sealed_system_blocks`), which measured better. Tests of the native machinery that were recorded on
+    it keep it this way, as an application that opts back into the role would.
+    """
+    return {**profile, 'supports_inline_system_prompts': True, 'needs_sealed_system_blocks': False}
+
+
 @contextmanager
 def try_import() -> Generator[Callable[[], bool]]:
     import_success = False
@@ -911,12 +1105,39 @@ def try_import() -> Generator[Callable[[], bool]]:
         import_success = True
 
 
+with try_import():
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+Instrumented: TypeAlias = 'Callable[[bool], tuple[Instrumentation, InMemorySpanExporter]]'
+"""The `instrumented` fixture: builds an `Instrumentation` and the exporter its spans go to, by `include_content`."""
+
+
+@pytest.fixture
+def instrumented() -> Instrumented:
+    def factory(include_content: bool) -> tuple[Instrumentation, InMemorySpanExporter]:
+        exporter = InMemorySpanExporter()
+        tracer_provider = TracerProvider()
+        tracer_provider.add_span_processor(SimpleSpanProcessor(exporter))
+        return Instrumentation(
+            settings=InstrumentationSettings(tracer_provider=tracer_provider, include_content=include_content)
+        ), exporter
+
+    return factory
+
+
 @pytest.fixture(scope='session', autouse=True)
 def event_loop() -> Iterator[None]:
+    global _session_event_loop
     new_loop = asyncio.new_event_loop()
+    _session_event_loop = new_loop
     asyncio.set_event_loop(new_loop)
-    yield
-    new_loop.close()
+    try:
+        yield
+    finally:
+        _session_event_loop = None
+        new_loop.close()
 
 
 class UndrivableEventLoop(asyncio.AbstractEventLoop):
@@ -997,11 +1218,38 @@ def no_leaked_tasks(loop: asyncio.AbstractEventLoop | None = None) -> Generator[
     assert asyncio.all_tasks(loop) - before == set()
 
 
+async def assert_cancellation_leaks_no_tasks(
+    start: Callable[[], Coroutine[Any, Any, object]], *, max_ticks: int = 500
+) -> None:
+    """Cancel `start()` after 0, 1, 2, ... event loop ticks, failing if a cancelled run leaves a task it started pending.
+
+    Stops at the first run that completes before its cancellation arrives, by which point every tick of it has been
+    covered.
+    """
+    for ticks in range(max_ticks):  # pragma: no branch
+        with no_leaked_tasks():
+            task = asyncio.create_task(start())
+            for _ in range(ticks):
+                await asyncio.sleep(0)
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                completed = False
+            else:
+                completed = True
+            await asyncio.sleep(0)
+        if completed:
+            return
+    pytest.fail(f'run never completed within {max_ticks} ticks')  # pragma: no cover
+
+
 @pytest.fixture(autouse=True)
 def no_instrumentation_by_default():
     Agent.instrument_all(False)
     Embedder.instrument_all(False)
     ImageGenerator.instrument_all(False)
+    Transcriber.instrument_all(False)
 
 
 @pytest.fixture(autouse=True)
@@ -1011,18 +1259,174 @@ def fresh_cache_mark_store(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(instrumentation_capability, '_conversation_cache_marks', ConversationCacheMarkStore())
 
 
+PRICES_AS_OF = datetime(2026, 12, 1, tzinfo=UTC)
+"""The latest date tests price a request at, so a price change genai-prices schedules can't break them."""
+
+
+@pytest.fixture(autouse=True)
+def prices_as_of_a_fixed_date(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Price every request at its own time, or at `PRICES_AS_OF` if that is earlier.
+
+    A response's timestamp is the current time in most tests, so without this a cost they pin changes on
+    the day genai-prices' data schedules a new price, with no code change. A test that prices at an earlier
+    date on purpose keeps that date. Raise `PRICES_AS_OF`, and update the costs it changes, to test newer
+    prices.
+    """
+    get_prices = ModelInfo.get_prices
+
+    def get_prices_as_of(
+        self: ModelInfo, request_timestamp: datetime, price_context: PriceContext | None = None
+    ) -> ModelPrice:
+        aware = request_timestamp if request_timestamp.tzinfo else request_timestamp.replace(tzinfo=UTC)
+        return get_prices(self, min(aware, PRICES_AS_OF), price_context)
+
+    monkeypatch.setattr(ModelInfo, 'get_prices', get_prices_as_of)
+
+
+DEPRECATED_MODELS_IN_RECORDINGS: tuple[str, ...] = (
+    # Anthropic, retires 2026-06-15: https://github.com/pydantic/pydantic-ai/issues/14036
+    'claude-sonnet-4-20250514',
+    # Anthropic, retires 2026-08-05: https://github.com/pydantic/pydantic-ai/issues/14036
+    'claude-opus-4-1-20250805',
+    # Anthropic, retires 2026-11-30: https://github.com/pydantic/pydantic-ai/issues/14036
+    'claude-sonnet-4-5',
+    'claude-sonnet-4-5-20250929',
+    # Anthropic, retires 2027-01-22: https://github.com/pydantic/pydantic-ai/issues/14036
+    'claude-opus-4-5',
+    'claude-opus-4-5-20251101',
+    # Anthropic, no retirement date: https://github.com/pydantic/pydantic-ai/issues/14036
+    'claude-mythos-preview',
+    # Google, retires 2026-10-20 on Google Cloud and 2026-12-01 on the Gemini API:
+    # https://github.com/pydantic/pydantic-ai/issues/14676
+    'gemini-2.5-pro',
+    'gemini-2.5-flash',
+    # OpenAI, retires 2025-07-14: https://github.com/pydantic/pydantic-ai/issues/14037
+    'gpt-4.5-preview',
+    # OpenAI, retires 2025-10-27: https://github.com/pydantic/pydantic-ai/issues/14037
+    'o1-mini',
+    # OpenAI, retires 2026-05-07: https://github.com/pydantic/pydantic-ai/issues/14037
+    'gpt-4o-audio-preview',
+    # OpenAI, retires 2026-07-23: https://github.com/pydantic/pydantic-ai/issues/14037
+    'computer-use-preview',
+    # OpenAI, retires 2026-10-23: https://github.com/pydantic/pydantic-ai/issues/14037
+    'gpt-4.1-nano',
+    'o3-mini',
+    'o4-mini',
+    # OpenAI, retires 2026-12-11: https://github.com/pydantic/pydantic-ai/issues/14037
+    'gpt-5',
+    'gpt-5-mini',
+    'gpt-5-pro',
+    'o3',
+    # OpenAI, retires 2027-01-20: https://github.com/pydantic/pydantic-ai/issues/14037
+    'gpt-audio-mini',
+    # OpenAI, retires 2027-04-01: https://github.com/pydantic/pydantic-ai/issues/14037
+    'gpt-5.4-nano',
+)
+"""Models the suite's recordings and mocks use, which their providers have since deprecated.
+
+Grouped by the provider's announcement, each group with its retirement date and the issue tracking the move of its
+tests to a current model. See `deprecated_model_warning_filters`.
+"""
+
+
+def deprecated_model_warning_filters(record_mode: str | None) -> tuple[str, ...]:
+    """Pytest `filterwarnings` lines that ignore deprecation warnings for `DEPRECATED_MODELS_IN_RECORDINGS` during playback.
+
+    Replaying an existing recording against one of these models is fine, but recording a new one must fail, so a test
+    moves to a current model before it's re-recorded. That covers Pydantic AI's `DeprecatedModelWarning` and the
+    `anthropic` SDK's own `DeprecationWarning` for the models in its table, which pytest shows.
+    """
+    if record_mode not in (None, 'none'):
+        return ()
+    # Escape `:` so neither the separator nor model IDs containing colons split pytest's colon-delimited `filterwarnings` lines.
+    joined = '|'.join(re.escape(model_id).replace(':', r'\x3a') for model_id in DEPRECATED_MODELS_IN_RECORDINGS)
+    return (
+        f"ignore:Model '[^']*\\x3a({joined})' is deprecated:pydantic_ai.DeprecatedModelWarning",
+        f"ignore:The model '({joined})' is deprecated:DeprecationWarning",
+    )
+
+
+def drop_root_log_handlers_on_closed_streams() -> None:
+    """Remove the root logger's handlers whose stream is closed, which can never write a record again.
+
+    Importing `prefect.main` adds a console handler to the root logger that writes to whatever `sys.stderr` is
+    then. When a test that uses `capsys`, or runs an in-process pytest session, is the first to import Prefect,
+    that is a capture stream closed when the test ends, and every later warning that reaches the root logger
+    prints a `--- Logging error ---` traceback into the `sys.stderr` of whichever test is running.
+    """
+    for handler in logging.root.handlers[:]:
+        if getattr(getattr(handler, 'stream', None), 'closed', False):
+            logging.root.removeHandler(handler)
+
+
+@pytest.fixture(autouse=True)
+def no_root_log_handlers_on_closed_streams() -> Iterator[None]:
+    yield
+    drop_root_log_handlers_on_closed_streams()
+
+
+@pytest.fixture
+def eval_example(eval_example: EvalExample, monkeypatch: pytest.MonkeyPatch) -> EvalExample:
+    """pytest-examples' `eval_example`, with `sys.modules['__main__']` put back once the test ends.
+
+    Running an example installs it as a `__main__` module built from a spec named `__main__` and leaves it there, which
+    from Python 3.14 changes the program name argparse prints in every later test in the worker (#19805).
+    """
+    monkeypatch.setitem(sys.modules, '__main__', sys.modules['__main__'])
+    return eval_example
+
+
+@pytest.fixture
+def restore_native_tool_types() -> Iterator[None]:
+    """Restore `NATIVE_TOOL_TYPES` after the test, which defines native tool types that register for the process."""
+    registered = dict(NATIVE_TOOL_TYPES)
+    yield
+    NATIVE_TOOL_TYPES.clear()
+    NATIVE_TOOL_TYPES.update(registered)
+
+
+class _NoSchema:
+    """A type pydantic can't build a schema for."""
+
+
+@pytest.fixture
+def native_tool_type_without_schema(restore_native_tool_types: None) -> None:
+    """Register a native tool type with a field pydantic can't build a schema for, which fails the native tool union."""
+
+    @dataclass(kw_only=True)
+    class NoSchemaTool(AbstractNativeTool):
+        kind: str = 'no_schema'
+        value: _NoSchema = field(default_factory=_NoSchema)
+
+
 try:
     import logfire
     from opentelemetry import context as otel_context
     from opentelemetry.instrumentation.httpx import HTTPXClientInstrumentor
 
-    logfire.DEFAULT_LOGFIRE_INSTANCE.config.ignore_no_config = True
+    _logfire_config = logfire.DEFAULT_LOGFIRE_INSTANCE.config
+    _logfire_config.ignore_no_config = True
+    _last_shutdown_logfire_state: tuple[object, ...] | None = None
 
     _httpx_instrumentor = HTTPXClientInstrumentor()
 
+    def _logfire_provider_state() -> tuple[object, ...]:
+        return (
+            _logfire_config._tracer_provider.provider,  # pyright: ignore[reportPrivateUsage]
+            _logfire_config._logger_provider.provider,  # pyright: ignore[reportPrivateUsage]
+            _logfire_config._meter_provider.provider,  # pyright: ignore[reportPrivateUsage]
+            _logfire_config._variable_provider,  # pyright: ignore[reportPrivateUsage]
+            _logfire_config._otlp_forwarding,  # pyright: ignore[reportPrivateUsage]
+        )
+
     @pytest.fixture(autouse=True)
     def fresh_logfire():
-        logfire.shutdown(flush=False)
+        global _last_shutdown_logfire_state
+        if _logfire_config._initialized:  # pyright: ignore[reportPrivateUsage]
+            state = _logfire_provider_state()
+            if state != _last_shutdown_logfire_state:
+                logfire.shutdown(flush=False)
+                _last_shutdown_logfire_state = state
         # `test_examples.py` runs doc snippets that call the process-global `logfire.instrument_httpx()`,
         # which patches httpx via OTel and is never torn down. Reset it so it can't leak request spans
         # into other tests sharing the xdist worker (e.g. stray `POST` spans in `tests/durable_exec/temporal` snapshots).
@@ -1033,37 +1437,21 @@ try:
         # later test in the worker. A leaked *non-sampled* span is the nasty case: parent-based
         # sampling then marks all descendant spans unsampled and exporters silently drop them
         # (seen as `context_subtree()` returning an empty tree in `tests/evals/test_otel.py`).
-        # The detach below resets the context to its pre-test snapshot, so no leaked `attach`
-        # outlives its test. (The clean context itself only shields sync test bodies: async bodies
-        # run in anyio's runner task, whose context is copied before this fixture attaches.)
-        token = otel_context.attach(otel_context.Context())
+        # Skip `attach`/`detach` on the common empty-to-empty path while still shielding and resetting
+        # whenever a pre-existing or leaked context is present. Note that attaching a fresh context
+        # here only shields sync test bodies: async bodies run in `anyio`'s runner task, whose
+        # context was copied before this fixture attaches.
+        token = otel_context.attach(otel_context.Context()) if otel_context.get_current() else None
         try:
             yield
         finally:
-            otel_context.detach(token)
+            if token is not None:
+                otel_context.detach(token)
+            elif otel_context.get_current():
+                otel_context.attach(otel_context.Context())
 
 except ImportError:
     pass
-
-
-def _reserve_loopback_port() -> int:
-    """A loopback port that no other `bind(0)` is handed while it is in `TIME_WAIT`, but a server can still bind.
-
-    Closing an accepted connection first leaves the port itself in `TIME_WAIT`: the kernel then skips it
-    when allocating a port, while a server that sets `SO_REUSEADDR` (uvicorn does) can bind it. Linux
-    allows that bind only if the socket that left the port in `TIME_WAIT` set `SO_REUSEADDR` too, so the
-    listener sets it, as Rust's `TcpListener::bind` does for the Temporal SDK, which reserves its
-    dev-server ports the same way.
-    """
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
-        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        listener.bind(('127.0.0.1', 0))
-        listener.listen()
-        port: int = listener.getsockname()[1]
-        with socket.create_connection(('127.0.0.1', port)):
-            accepted, _ = listener.accept()
-            accepted.close()
-    return port
 
 
 @pytest.fixture(scope='session')
@@ -1077,8 +1465,11 @@ def prefect_test_server() -> Iterator[None]:
     """
     pytest.importorskip('prefect')
     import prefect.testing.utilities
-    from prefect.settings import PREFECT_SERVER_SERVICES_TASK_RUN_RECORDER_ENABLED, temporary_settings
-    from prefect.testing.utilities import prefect_test_harness
+    from prefect.settings import (
+        PREFECT_API_REQUEST_TIMEOUT,
+        PREFECT_SERVER_SERVICES_TASK_RUN_RECORDER_ENABLED,
+        temporary_settings,
+    )
 
     # The task-run recorder is a background writer against the same sqlite file the flows write to.
     # Prefect PRAGMAs a 60s `busy_timeout` onto every connection, and under CI contention the
@@ -1086,14 +1477,66 @@ def prefect_test_server() -> Iterator[None]:
     # here reads what it records: task run states reach the API through the task engine.
     with (
         pytest.MonkeyPatch.context() as monkeypatch,
-        temporary_settings({PREFECT_SERVER_SERVICES_TASK_RUN_RECORDER_ENABLED: False}),
+        temporary_settings(
+            {
+                PREFECT_SERVER_SERVICES_TASK_RUN_RECORDER_ENABLED: False,
+                # The client's default request timeout is that same 60s, but a state change the server has read
+                # can wait that long for the write lock, and longer on a stalled runner. It then commits after the
+                # client gave up, and the client resends it: a resent `Failed` replaces the `AwaitingRetry` the
+                # server just stored, so a `@flow(retries=...)` run ends instead of retrying. A client that
+                # outwaits the server gets every reply: the committed state, or a 503 it can safely retry when
+                # the lock wait runs out.
+                PREFECT_API_REQUEST_TIMEOUT: READINESS_WAIT_TIMEOUT,
+            }
+        ),
     ):
         # The harness picks its port by binding port 0 and closing the socket, which leaves the port free
         # for the 15-25s uvicorn takes to bind it. A server another worker starts meanwhile, such as a
         # Temporal dev server, can be handed it and answer the harness's health check, failing its setup.
-        monkeypatch.setattr(prefect.testing.utilities, '_find_available_port', _reserve_loopback_port)
-        with prefect_test_harness(server_startup_timeout=120):
+        monkeypatch.setattr(prefect.testing.utilities, '_find_available_port', reserve_loopback_port)
+        with _started_prefect_harness():
             yield
+
+
+_PREFECT_HARNESS_ATTEMPTS = 3
+
+
+@contextmanager
+def _started_prefect_harness() -> Generator[None]:
+    """`prefect_test_harness`, started again on a new port when its server exited before it could serve.
+
+    `reserve_loopback_port` keeps the harness's port from another `bind(0)`, but a server that binds it explicitly
+    with `SO_REUSEADDR`, as uvicorn and Go's `net.Listen` do, can still take it before uvicorn binds it. uvicorn then
+    exits on the bind error, and the harness polls the other server until its startup timeout, failing every Prefect
+    test in the worker (#19810). A server process still running when the harness gives up is slow, not displaced,
+    so that failure is raised as it is.
+    """
+    from prefect.server.api.server import SubprocessASGIServer
+    from prefect.testing.utilities import prefect_test_harness
+
+    instances = SubprocessASGIServer._instances  # pyright: ignore[reportPrivateUsage]
+    default_server = instances.get(None)
+    with ExitStack() as stack:
+        # The last attempt either breaks or raises, so the loop never runs out.
+        for attempt in range(1, _PREFECT_HARNESS_ATTEMPTS + 1):  # pragma: no branch
+            try:
+                stack.enter_context(prefect_test_harness(server_startup_timeout=120))
+            except Exception:
+                server = instances.get(None)
+                process = None if server is None or server is default_server else server.server_process
+                if process is None or process.poll() is None or attempt == _PREFECT_HARNESS_ATTEMPTS:
+                    raise
+                assert server is not None
+                server.stop()
+                # The harness registers its server as the default before starting it, and only restores the previous
+                # default once its body ends, which a failed start never reaches.
+                if default_server is None:
+                    instances.pop(None, None)
+                else:
+                    instances[None] = default_server
+            else:
+                break
+        yield
 
 
 def raise_if_exception(e: Any) -> None:
@@ -1125,6 +1568,11 @@ def pytest_addoption(parser: Any) -> None:
         '--strict-vcr-cassette-usage',
         action='store_true',
         help='Fail when a loaded VCR cassette has no interactions played, not only when playback leaves a stale tail.',
+    )
+    parser.addoption(
+        '--shard-ignore-file',
+        default=None,
+        help='Path to a newline-delimited list of repo-relative paths to ignore during sharded collection.',
     )
 
 
@@ -1195,18 +1643,31 @@ def fail_cache_prefix_violations(request: pytest.FixtureRequest, vcr: Cassette |
     check_cache_prefix_stability(request.node, vcr)
 
 
-@pytest.fixture(autouse=True)
-def fail_function_model_prefix_violations(
-    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
-) -> Iterator[None]:
-    """Check the prompt-cache prefix of `FunctionModel` and `TestModel` conversations, which no cassette records."""
-    if request.node.get_closest_marker('benchmark') is not None:
-        # Recording copies every request inside the code a benchmark measures.
+@pytest.fixture(scope='session', autouse=True)
+def _install_function_model_recorder(request: pytest.FixtureRequest) -> Iterator[None]:
+    """Patch `FunctionModel`, `TestModel`, and `ReplayModel` once per worker session."""
+    if os.getenv('FUNCTION_MODEL_PREFIX_CHECK') == 'false' or all(
+        item.get_closest_marker('benchmark') is not None for item in request.session.items
+    ):
         yield
         return
-    recorder = RequestRecorder()
-    patch_models(monkeypatch, recorder)
-    yield
+    with install_session_recorder():
+        yield
+
+
+@pytest.fixture(autouse=True)
+def fail_function_model_prefix_violations(
+    request: pytest.FixtureRequest, _install_function_model_recorder: None
+) -> Iterator[None]:
+    """Check the prompt-cache prefix of `FunctionModel` and `TestModel` conversations, which no cassette records."""
+    if os.getenv('FUNCTION_MODEL_PREFIX_CHECK') == 'false' or request.node.get_closest_marker('benchmark') is not None:
+        # Recording copies every request inside the code a benchmark measures, and redundant CI legs skip repeating it.
+        yield
+        return
+    with record_requests() as recorder:
+        yield
+    if not recorder.requests:
+        return
     setup_report = getattr(request.node, 'rep_setup', None)
     call_report = getattr(request.node, 'rep_call', None)
     if any(
@@ -1218,6 +1679,48 @@ def fail_function_model_prefix_violations(
 
 # `validate_json` parses through pydantic-core rather than the stdlib, and types the result without a cast.
 _REQUEST_BODY_ADAPTER = TypeAdapter(dict[str, JsonValue])
+
+
+def gave_up_on(
+    handler: Callable[[httpx2.Request], httpx2.Response],
+) -> Callable[[httpx2.Request], httpx2.Response]:
+    """A mock transport handler raising what a retrying transport raises once it gave up on `handler`'s response.
+
+    That's the `HTTPStatusError` its `validate_response` raised for the error status, carrying the response, which
+    the provider SDK then never sees.
+    """
+
+    def gave_up(request: httpx2.Request) -> httpx2.Response:
+        response = handler(request)
+        raise httpx2.HTTPStatusError(f'Error status {response.status_code}', request=request, response=response)
+
+    return gave_up
+
+
+def retrying_client(handler: Callable[[httpx2.Request], httpx2.Response]) -> httpx2.AsyncClient:
+    """A client with a retrying transport like the retries guide's: 3 attempts, rejecting every error status.
+
+    Once it gives up, it raises the transport's `HTTPStatusError` rather than return the status to the provider SDK.
+    """
+    # Imported here rather than at module scope: `tenacity` is an optional dependency.
+    from tenacity import retry_if_exception_type, stop_after_attempt, wait_none
+
+    from pydantic_ai.retries import AsyncHTTPX2TenacityTransport, RetryConfig
+
+    def validate_response(response: httpx2.Response) -> None:
+        response.raise_for_status()
+
+    transport = AsyncHTTPX2TenacityTransport(
+        config=RetryConfig(
+            retry=retry_if_exception_type(httpx2.HTTPStatusError),
+            wait=wait_none(),
+            stop=stop_after_attempt(3),
+            reraise=True,
+        ),
+        wrapped=httpx2.MockTransport(handler),
+        validate_response=validate_response,
+    )
+    return httpx2.AsyncClient(transport=transport)
 
 
 def decode_request_body(content: bytes, headers: httpx2.Headers) -> bytes:
@@ -1238,18 +1741,25 @@ class RequestCapture:
     hooks run inside `AsyncClient.send`, above the transport VCR patches, so they fire on replay too
     and see what is actually going out. Pass `capture.client` as a provider's `http_client` and
     snapshot a projection of `capture.body(...)` to pin the fields a test's claim rests on.
-    A provider that needs a longer deadline than httpx's default takes `capture.http_client(...)`.
+    A provider that needs a longer deadline than httpx's default takes `capture.http_client(...)`, as does a
+    test that answers the requests itself rather than from a cassette.
     """
 
     paths: list[str] = field(default_factory=list[str])
     raw_bodies: list[bytes] = field(default_factory=list[bytes])
     headers: list[httpx2.Headers] = field(default_factory=list[httpx2.Headers])
+    extensions: list[Mapping[str, object]] = field(default_factory=list[Mapping[str, object]])
     client: httpx2.AsyncClient = field(init=False)
 
     def __post_init__(self) -> None:
-        self.client = httpx2.AsyncClient(event_hooks={'request': [self._record]})
+        self.client = self._new_client()
 
-    def http_client(self, *, timeout: float = _HTTPX_DEFAULT_TIMEOUT) -> httpx2.AsyncClient:
+    def _new_client(self, transport: httpx2.AsyncBaseTransport | None = None) -> httpx2.AsyncClient:
+        return httpx2.AsyncClient(transport=transport, event_hooks={'request': [self._record]})
+
+    def http_client(
+        self, *, timeout: float = _HTTPX_DEFAULT_TIMEOUT, transport: httpx2.AsyncBaseTransport | None = None
+    ) -> httpx2.AsyncClient:
         """`client`, with `timeout` as the read timeout, for a provider that reads it back out.
 
         `GoogleProvider` reads the injected client's read timeout into google-genai's
@@ -1257,7 +1767,12 @@ class RequestCapture:
         `X-Server-Timeout` deadline the API enforces. Gemini rejects a deadline under 10 seconds, and
         httpx defaults to 5. The default here is httpx's own, so it leaves the client as `client` has
         it; only a caller that needs a longer deadline passes a `timeout`.
+
+        A `transport`, such as an `httpx2.MockTransport`, replaces `client` with one that sends through it,
+        so pass it before handing the client to a provider.
         """
+        if transport is not None:
+            self.client = self._new_client(transport)
         self.client.timeout = timeout
         return self.client
 
@@ -1269,6 +1784,7 @@ class RequestCapture:
         # The cassette serializer strips `anthropic-*` headers, so the wire is the only place a test
         # can see beta gating.
         self.headers.append(request.headers)
+        self.extensions.append(request.extensions)
 
     def bodies(self, path_suffix: str = '') -> list[dict[str, JsonValue]]:
         """Every captured body whose URL path ends with `path_suffix`, parsed on demand."""
@@ -1296,62 +1812,134 @@ async def request_capture(anyio_backend: str) -> AsyncIterator[RequestCapture]:
 
 _HttpClient: TypeAlias = 'httpx.AsyncClient | httpx2.AsyncClient'
 _HttpClientCache: TypeAlias = 'dict[tuple[str, str], _HttpClient]'
+_ORIGINAL_HTTPX_FACTORY = pydantic_ai.models.create_async_http_client
+_ORIGINAL_HTTPX2_FACTORY = pydantic_ai._http.create_async_httpx2_client
+_active_httpx_cache: _HttpClientCache | None = None
 
 
-@pytest.fixture(autouse=True)
-def track_httpx_clients(monkeypatch: pytest.MonkeyPatch) -> Iterator[_HttpClientCache]:
-    """Monkeypatch the HTTP client factories in all loaded modules and track created clients.
+def _make_httpx_dispatcher(
+    family: str, factory: Callable[..., _HttpClient], expected: type[_HttpClient]
+) -> Callable[..., _HttpClient]:
+    def dispatch(**kwargs: Any) -> _HttpClient:
+        cache = _active_httpx_cache
+        if cache is None:  # pragma: lax no cover
+            return factory(**kwargs)
+        # `repr`, because `Timeout` and `Limits` arguments compare by value but aren't hashable.
+        key = (family, repr(sorted(kwargs.items())))
+        if key not in cache or cache[key].is_closed:
+            cache[key] = factory(**kwargs)
+        client = cache[key]
+        assert isinstance(client, expected)
+        return client
 
-    Within a single test, calls with the same arguments reuse the same client. On teardown, all clients are closed — no process-global state leaks.
+    return dispatch
 
-    This is a sync fixture so it applies to both sync and async tests. For async tests, the
-    companion `close_httpx_clients` fixture handles async cleanup first.
+
+_CACHED_HTTPX_DISPATCHER = _make_httpx_dispatcher('httpx', _ORIGINAL_HTTPX_FACTORY, httpx.AsyncClient)
+_CACHED_HTTPX2_DISPATCHER = _make_httpx_dispatcher('httpx2', _ORIGINAL_HTTPX2_FACTORY, httpx2.AsyncClient)
+
+
+@pytest.fixture(scope='session', autouse=True)
+def _install_httpx_client_tracker() -> Iterator[None]:
+    """Patch the HTTP client factories once per worker session so `track_httpx_clients` stays O(1) per test.
+
+    Patching the canonical modules (`pydantic_ai.models`, `pydantic_ai._http`) and every already-loaded
+    importer ensures modules imported lazily inside later tests also bind the dispatchers automatically.
     """
-    cache: _HttpClientCache = {}
-    original_httpx = pydantic_ai.models.create_async_http_client
-    original_httpx2 = pydantic_ai._http.create_async_httpx2_client
-
-    def make_cached(
-        family: str, factory: Callable[..., _HttpClient], expected: type[_HttpClient]
-    ) -> Callable[..., _HttpClient]:
-        def cached_per_test(**kwargs: Any) -> _HttpClient:
-            # `repr`, because `Timeout` and `Limits` arguments compare by value but aren't hashable.
-            key = (family, repr(sorted(kwargs.items())))
-            if key not in cache or cache[key].is_closed:
-                cache[key] = factory(**kwargs)
-            client = cache[key]
-            assert isinstance(client, expected)
-            return client
-
-        return cached_per_test
-
-    cached_per_test = make_cached('httpx', original_httpx, httpx.AsyncClient)
-    cached_httpx2_per_test = make_cached('httpx2', original_httpx2, httpx2.AsyncClient)
-
+    patched: list[tuple[ModuleType, str, Callable[..., Any]]] = []
     for mod in list(sys.modules.values()):
         # Read the module's own namespace via `__dict__` rather than `getattr`: some
         # modules (e.g. `transformers` submodules) define a lazy PEP 562 `__getattr__`
         # that imports submodules on attribute access, and probing every loaded module
         # with `getattr` would trigger those unrelated (and possibly failing) imports.
         mod_dict: dict[str, object] = getattr(mod, '__dict__', None) or {}
-        if mod_dict.get('create_async_http_client', None) is original_httpx:
-            monkeypatch.setattr(mod, 'create_async_http_client', cached_per_test)
-        if mod_dict.get('create_async_httpx2_client', None) is original_httpx2:
-            monkeypatch.setattr(mod, 'create_async_httpx2_client', cached_httpx2_per_test)
-
-    yield cache
-
-    unclosed = [c for c in cache.values() if not c.is_closed]
-    if unclosed:  # pragma: no cover
-
-        async def _close_all() -> None:
-            for client in unclosed:
-                await client.aclose()
-
-        asyncio.run(_close_all())
+        if mod_dict.get('create_async_http_client', None) is _ORIGINAL_HTTPX_FACTORY:
+            setattr(mod, 'create_async_http_client', _CACHED_HTTPX_DISPATCHER)
+            patched.append((mod, 'create_async_http_client', _ORIGINAL_HTTPX_FACTORY))
+        if mod_dict.get('create_async_httpx2_client', None) is _ORIGINAL_HTTPX2_FACTORY:
+            setattr(mod, 'create_async_httpx2_client', _CACHED_HTTPX2_DISPATCHER)
+            patched.append((mod, 'create_async_httpx2_client', _ORIGINAL_HTTPX2_FACTORY))
+    try:
+        yield
+    finally:
+        for mod, attr, original in patched:
+            setattr(mod, attr, original)
 
 
 @pytest.fixture(autouse=True)
+def track_httpx_clients(_install_httpx_client_tracker: None) -> Iterator[_HttpClientCache]:
+    """Track created HTTP clients for the current test and close any unclosed ones on teardown.
+
+    Within a single test, calls with the same arguments reuse the same client. On teardown, all clients are closed — no process-global state leaks.
+
+    This is a sync fixture so it applies to both sync and async tests. For async tests, the
+    companion `close_httpx_clients` fixture handles async cleanup first.
+    """
+    global _active_httpx_cache
+    cache: _HttpClientCache = {}
+    previous = _active_httpx_cache
+    _active_httpx_cache = cache
+    try:
+        yield cache
+    finally:
+        _active_httpx_cache = previous
+        unclosed = [c for c in cache.values() if not c.is_closed]
+        if unclosed:
+
+            async def _close_all() -> None:
+                for client in unclosed:
+                    await client.aclose()
+
+            # Use a temporary loop without calling `asyncio.run()`, which clears the thread's
+            # current event loop via `asyncio.set_event_loop(None)` and breaks the session `event_loop`.
+            loop = asyncio.new_event_loop()
+            try:
+                loop.run_until_complete(_close_all())
+            finally:
+                loop.close()
+
+
+def _item_uses_anyio(item: pytest.Function) -> bool:
+    if 'anyio_backend' in item.fixturenames:
+        return True
+    name2defs = item._fixtureinfo.name2fixturedefs  # pyright: ignore[reportPrivateUsage]
+    return any(
+        bool(defs) and (inspect.iscoroutinefunction(defs[-1].func) or inspect.isasyncgenfunction(defs[-1].func))
+        for name in item.fixturenames
+        if (defs := name2defs.get(name)) is not None
+    )
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    """Attach `close_httpx_clients` only to tests that run under `anyio`.
+
+    Making `close_httpx_clients` an unconditional autouse async fixture forces every plain sync test
+    to enter and exit an `anyio` event-loop runner on setup and teardown. Sync tests close any tracked
+    clients in `track_httpx_clients`'s teardown instead.
+    """
+    for item in items:
+        if not isinstance(item, pytest.Function) or 'close_httpx_clients' in item.fixturenames:
+            continue
+        if not _item_uses_anyio(item):
+            continue
+        fixture_manager = item.session._fixturemanager  # pyright: ignore[reportPrivateUsage]
+        name2defs = item._fixtureinfo.name2fixturedefs  # pyright: ignore[reportPrivateUsage]
+        for fixture_name in ('close_httpx_clients', 'anyio_backend'):
+            if fixture_name not in name2defs:
+                defs = fixture_manager.getfixturedefs(fixture_name, item)
+                if defs is not None:  # pragma: no branch
+                    name2defs[fixture_name] = defs
+        # Insert right after `track_httpx_clients` (matching its former autouse position in this module) so
+        # `_finalize_this_tests_garbage` still tears down last and tracked clients stay open while the
+        # test's own async fixtures tear down.
+        insert_at = item.fixturenames.index('track_httpx_clients') + 1
+        item.fixturenames.insert(insert_at, 'close_httpx_clients')
+        if 'anyio_backend' not in item.fixturenames:
+            item.fixturenames.insert(insert_at, 'anyio_backend')
+
+
+@pytest.fixture
 async def close_httpx_clients(anyio_backend: str, track_httpx_clients: _HttpClientCache) -> AsyncIterator[None]:
     """Close tracked HTTP clients after async tests."""
     yield
@@ -1567,6 +2155,7 @@ def _patch_hf_provider_mappings():
         ('together', 'meta-llama/Llama-4-Scout-17B-16E-Instruct', 'conversational'),
         ('nebius', 'Qwen/Qwen2.5-VL-72B-Instruct', 'conversational'),
         ('nebius', 'Qwen/Qwen2.5-72B-Instruct', 'conversational'),
+        ('groq', 'openai/gpt-oss-120b', 'conversational'),
     ]
 
     for provider, model_id, task in models:
@@ -1600,6 +2189,16 @@ def elevenlabs_api_key() -> str:
 
 
 @pytest.fixture(scope='session')
+def deepgram_api_key() -> str:
+    return os.getenv('DEEPGRAM_API_KEY', 'mock-api-key')
+
+
+@pytest.fixture(scope='session')
+def fishaudio_api_key() -> str:
+    return os.getenv('FISH_API_KEY', 'mock-api-key')
+
+
+@pytest.fixture(scope='session')
 def tavily_api_key() -> str:
     return os.getenv('TAVILY_API_KEY', 'mock-api-key')
 
@@ -1617,6 +2216,11 @@ def crusoe_api_key() -> str:
 @pytest.fixture(scope='session')
 def fireworks_api_key() -> str:
     return os.getenv('FIREWORKS_API_KEY', 'mock-api-key')
+
+
+@pytest.fixture(scope='session')
+def deepinfra_api_key() -> str:
+    return os.getenv('DEEPINFRA_API_KEY', 'mock-api-key')
 
 
 @pytest.fixture(scope='session')
@@ -1876,6 +2480,25 @@ def legacy_retry_prompt_part(
     return part
 
 
+def sse_data(encoded: Sequence[str]) -> list[dict[str, Any]]:
+    """The JSON payloads of a server-sent event stream, without its closing `[DONE]`."""
+    return [
+        json.loads(line.removeprefix('data: '))
+        for line in ''.join(encoded).splitlines()
+        if line.startswith('data: ') and line != 'data: [DONE]'
+    ]
+
+
+def tool_part_stamps(messages: Sequence[ModelMessage]) -> list[tuple[str, str, ToolUIVisibility | None]]:
+    """Each tool call and return part in `messages`, as `(part kind, tool name, ui_visibility stamp)`."""
+    return [
+        (part.part_kind, part.tool_name, part.ui_visibility)
+        for message in messages
+        for part in message.parts
+        if isinstance(part, (ToolCallPart, ToolReturnPart, NativeToolCallPart, NativeToolReturnPart))
+    ]
+
+
 _RequestPartT = TypeVar(
     '_RequestPartT',
     bound=SystemPromptPart
@@ -1936,6 +2559,13 @@ def message_part(
     return part
 
 
+def lowered_system_prompt(text: str) -> _CapabilityInstructionPart:
+    """What `sanitize_messages` makes of a client's system prompt at its default ceiling: the text as framed user-level data."""
+    return _CapabilityInstructionPart(
+        content=OperatorText(text), source=UserSource(), timestamp=IsDatetime(), record_id=IsStr()
+    )
+
+
 def conversation_view(messages: Sequence[ModelMessage]) -> list[str]:
     """One line per prompt, text, tool call and tool return part in `messages`, as the model is shown them."""
     view: list[str] = []
@@ -1950,8 +2580,18 @@ def conversation_view(messages: Sequence[ModelMessage]) -> list[str]:
     return view
 
 
+def tool_return_identities(messages: Sequence[ModelMessage]) -> list[tuple[type[ToolReturnPart], str, str | None]]:
+    """The class, tool name and tool kind of each tool return in `messages`."""
+    return [
+        (type(part), part.tool_name, part.tool_kind)
+        for message in messages
+        for part in message.parts
+        if isinstance(part, ToolReturnPart)
+    ]
+
+
 def server_history_agent(
-    toolsets: Sequence[AbstractToolset[None]] = (),
+    toolsets: Sequence[AbstractToolset[None]] = (), *, system_prompt: str | Sequence[str] = ()
 ) -> tuple[Agent[None, str | DeferredToolRequests], list[list[ModelMessage]], list[str]]:
     """An agent for the UI adapters' server-held history tests, with the model requests and tool runs it records.
 
@@ -1976,6 +2616,7 @@ def server_history_agent(
         deps_type=type(None),
         output_type=[str, DeferredToolRequests],
         toolsets=toolsets,
+        system_prompt=system_prompt,
     )
 
     @agent.tool_plain(requires_approval=True)
@@ -1986,4 +2627,115 @@ def server_history_agent(
     return agent, requests, deleted
 
 
+def history_with_server_system_prompts() -> list[ModelMessage]:
+    """A trusted stored history opening with a stale copy of the agent's prompt, and carrying the server's own after it.
+
+    One system prompt an earlier run enqueued, and server context in a later request.
+    """
+    return [
+        ModelRequest(parts=[SystemPromptPart('Stale prompt'), UserPromptPart('where am I?')]),
+        ModelResponse(parts=[ToolCallPart('get_location', {}, tool_call_id='loc-1')]),
+        ModelRequest(
+            parts=[
+                ToolReturnPart('get_location', 'Paris', tool_call_id='loc-1'),
+                SystemPromptPart('Enqueued in an earlier run'),
+            ]
+        ),
+        ModelResponse(parts=[TextPart('ok')]),
+        ModelRequest(parts=[SystemPromptPart('Server context'), UserPromptPart('hi')]),
+        ModelResponse(parts=[TextPart('ok')]),
+    ]
+
+
+def history_with_provider_part_state() -> list[ModelMessage]:
+    """A trusted stored history whose responses carry provider state on their parts.
+
+    A native code execution call and its return naming a container, provider ids, and `provider_details` keys both
+    inside and outside the list `sanitize_messages(strip_provider_part_state=True)` keeps.
+    """
+    return [
+        ModelRequest(parts=[UserPromptPart('where am I?')]),
+        ModelResponse(
+            parts=[
+                ThinkingPart(
+                    'Let me run some code.',
+                    id='rs_1',
+                    signature='encrypted-reasoning',
+                    provider_name='openai',
+                    provider_details={'type': 'reasoning.text', 'container_id': 'cntr_1'},
+                ),
+                NativeToolCallPart(
+                    'code_execution',
+                    {'code': 'locate()'},
+                    tool_call_id='ci_1',
+                    id='ci_1',
+                    provider_name='openai',
+                    provider_details={'container_id': 'cntr_1'},
+                ),
+                NativeToolReturnPart(
+                    'code_execution',
+                    {'output': 'Paris'},
+                    tool_call_id='ci_1',
+                    provider_name='openai',
+                    provider_details={'container_id': 'cntr_1'},
+                ),
+                ToolCallPart(
+                    'get_location',
+                    {},
+                    tool_call_id='loc-1',
+                    id='fc_1',
+                    provider_name='openai',
+                    provider_details={'extra_content': {'item': 'fc_1'}},
+                ),
+            ],
+            provider_name='openai',
+        ),
+        ModelRequest(parts=[ToolReturnPart('get_location', 'Paris', tool_call_id='loc-1')]),
+        ModelResponse(
+            parts=[
+                TextPart(
+                    'You are in Paris.',
+                    id='msg_1',
+                    provider_name='openai',
+                    provider_details={'phase': 'final_answer', 'citations': [{'file_id': 'file_1'}]},
+                )
+            ],
+            provider_name='openai',
+        ),
+    ]
+
+
+def provider_part_state_view(messages: Sequence[ModelMessage]) -> list[tuple[str, str | None, dict[str, Any] | None]]:
+    """The class, provider `id` and `provider_details` of each part of the responses in `messages`."""
+    return [
+        (type(part).__name__, None if isinstance(part, NativeToolReturnPart) else part.id, part.provider_details)
+        for message in messages
+        if isinstance(message, ModelResponse)
+        for part in message.parts
+    ]
+
+
 # endregion
+
+
+class StreamCountingModel(WrapperModel):
+    """A model that counts the streams it has opened and not yet closed in `open_streams`."""
+
+    def __init__(self, wrapped: Model):
+        super().__init__(wrapped)
+        self.open_streams = 0
+
+    @asynccontextmanager
+    async def request_stream(
+        self,
+        messages: list[ModelMessage],
+        model_settings: ModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+        run_context: RunContext[object] | None = None,
+    ) -> AsyncGenerator[StreamedResponse]:
+        async with super().request_stream(messages, model_settings, model_request_parameters, run_context) as stream:
+            self.open_streams += 1
+            try:
+                yield stream
+            finally:
+                self.open_streams -= 1

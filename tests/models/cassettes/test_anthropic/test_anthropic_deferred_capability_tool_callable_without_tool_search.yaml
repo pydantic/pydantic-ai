@@ -11,7 +11,7 @@ interactions:
       connection:
       - keep-alive
       content-length:
-      - "1321"
+      - "1329"
       content-type:
       - application/json
       host:
@@ -32,11 +32,11 @@ interactions:
         system:
         - type: text
           text: |-
-            <context id="capability:deferred_capabilities">
+            <pyai:context id="capability:deferred_capabilities">
             The following capabilities are deferred and can be loaded using the `load_capability` tool. A capability's tools stay hidden until it is loaded:
             - refunds: Refund policy tools. Load this capability before looking up refund policy.
-            </context>
-            A later <context> element with the same id replaces the earlier one and stays in effect until replaced again.
+            </pyai:context>
+            A later <pyai:context> element with the same id replaces the earlier one and stays in effect until replaced again.
         tool_choice:
           type: auto
         tools:
@@ -53,20 +53,17 @@ interactions:
             required:
             - id
             type: object
-        - name: lookup_refund_policy
-          description: ""
+        - name: pydantic_ai_deferred_tools
+          description: Placeholder that lets deferred tools be added later; never callable.
           input_schema:
-            additionalProperties: false
-            properties:
-              order_id:
-                type: string
-            required:
-            - order_id
             type: object
+            properties: {}
           defer_loading: true
   response:
     status: 200
     headers:
+      accept-encoding:
+      - gzip, identity
       cache-control:
       - no-cache
       connection:
@@ -76,11 +73,11 @@ interactions:
       content-type:
       - text/event-stream; charset=utf-8
       server-timing:
-      - x-originResponse;dur=99
+      - x-originResponse;dur=83
       strict-transport-security:
       - max-age=31536000; includeSubDomains; preload
       traceresponse:
-      - 00-d9f31fae689ba27f51a204b1f3ff6329-3286bb37d1f9a4e2-01
+      - 00-8fc9a447398d8149d81a079d1b288595-81adfc224d4064fd-01
       transfer-encoding:
       - chunked
       vary:
@@ -89,36 +86,36 @@ interactions:
       type: text
       content: |+
         event: message_start
-        data: {"type":"message_start","message":{"model":"claude-sonnet-5-5","id":"msg_011CgPFq1TgRcT2xaghVAkno","type":"message","role":"assistant","content":[],"container":null,"stop_reason":null,"stop_sequence":null,"stop_details":null,"usage":{"input_tokens":689,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0},"output_tokens":16,"service_tier":"standard","inference_geo":"global","speed":"standard"},"diagnostics":null}  }
+        data: {"type":"message_start","message":{"model":"claude-sonnet-5-5","id":"msg_011ChbtEZBkGU4B3YmFuF8Eh","type":"message","role":"assistant","content":[],"container":null,"stop_reason":null,"stop_sequence":null,"stop_details":null,"usage":{"input_tokens":701,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0},"output_tokens":16,"service_tier":"standard","inference_geo":"global","speed":"standard"},"diagnostics":null}}
 
         event: content_block_start
-        data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_01FbBhZEVfKD3eK3TAR8ZH2N","name":"load_capability","input":{},"caller":{"type":"direct"}}              }
+        data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_016im6zgTrt2qcXqqi2F6GXN","name":"load_capability","input":{},"caller":{"type":"direct"}}              }
 
         event: ping
         data: {"type": "ping"}
 
         event: content_block_delta
-        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":""}  }
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":""}}
 
         event: content_block_delta
-        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"id\": "}             }
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"id\": "}        }
 
         event: content_block_delta
-        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"\"refund"}       }
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"\"refund"}            }
 
         event: content_block_delta
         data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"s\"}"}       }
 
         event: content_block_stop
-        data: {"type":"content_block_stop","index":0      }
+        data: {"type":"content_block_stop","index":0     }
 
         event: message_delta
-        data: {"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null,"stop_details":null,"container":null},"usage":{"input_tokens":689,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":50,"output_tokens_details":{"thinking_tokens":0}} }
+        data: {"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null,"stop_details":null,"container":null},"usage":{"input_tokens":701,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":50,"output_tokens_details":{"thinking_tokens":0}}       }
 
         event: message_stop
-        data: {"type":"message_stop"           }
+        data: {"type":"message_stop"            }
 
-  recorded_at: 2026-10-25T16:17:24.899367+00:00
+  recorded_at: 2026-12-01T23:36:25.921691+00:00
 - request:
     method: POST
     uri: https://api.anthropic.com/v1/messages?beta=true
@@ -130,7 +127,7 @@ interactions:
       connection:
       - keep-alive
       content-length:
-      - "1735"
+      - "2021"
       content-type:
       - application/json
       host:
@@ -148,17 +145,17 @@ interactions:
             type: text
         - role: assistant
           content:
-          - id: toolu_01FbBhZEVfKD3eK3TAR8ZH2N
+          - id: toolu_016im6zgTrt2qcXqqi2F6GXN
             type: tool_use
             name: load_capability
             input:
               id: refunds
         - role: user
           content:
-          - tool_use_id: toolu_01FbBhZEVfKD3eK3TAR8ZH2N
+          - tool_use_id: toolu_016im6zgTrt2qcXqqi2F6GXN
             type: tool_result
             content:
-            - text: "{}"
+            - text: "{\"message\":\"Capability 'refunds' loaded. Its instructions, if any, follow.\"}"
               type: text
             is_error: false
         - role: system
@@ -172,11 +169,11 @@ interactions:
         system:
         - type: text
           text: |-
-            <context id="capability:deferred_capabilities">
+            <pyai:context id="capability:deferred_capabilities">
             The following capabilities are deferred and can be loaded using the `load_capability` tool. A capability's tools stay hidden until it is loaded:
             - refunds: Refund policy tools. Load this capability before looking up refund policy.
-            </context>
-            A later <context> element with the same id replaces the earlier one and stays in effect until replaced again.
+            </pyai:context>
+            A later <pyai:context> element with the same id replaces the earlier one and stays in effect until replaced again.
         tool_choice:
           type: auto
         tools:
@@ -193,6 +190,12 @@ interactions:
             required:
             - id
             type: object
+        - name: pydantic_ai_deferred_tools
+          description: Placeholder that lets deferred tools be added later; never callable.
+          input_schema:
+            type: object
+            properties: {}
+          defer_loading: true
         - name: lookup_refund_policy
           description: ""
           input_schema:
@@ -207,6 +210,8 @@ interactions:
   response:
     status: 200
     headers:
+      accept-encoding:
+      - gzip, identity
       cache-control:
       - no-cache
       connection:
@@ -216,11 +221,11 @@ interactions:
       content-type:
       - text/event-stream; charset=utf-8
       server-timing:
-      - x-originResponse;dur=120
+      - x-originResponse;dur=65
       strict-transport-security:
       - max-age=31536000; includeSubDomains; preload
       traceresponse:
-      - 00-139b6d58236b7e250e8697619b87a775-42a337398adf3330-01
+      - 00-a8e56c254b82b61bcbe08f7c6b2f20bc-ca2e3b31a19895c3-01
       transfer-encoding:
       - chunked
       vary:
@@ -229,39 +234,39 @@ interactions:
       type: text
       content: |+
         event: message_start
-        data: {"type":"message_start","message":{"model":"claude-sonnet-5-5","id":"msg_011CgPFq5bEGxoprejSU1msF","type":"message","role":"assistant","content":[],"container":null,"stop_reason":null,"stop_sequence":null,"stop_details":null,"usage":{"input_tokens":865,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0},"output_tokens":24,"service_tier":"standard","inference_geo":"global","speed":"standard"},"diagnostics":null}         }
+        data: {"type":"message_start","message":{"model":"claude-sonnet-5-5","id":"msg_011ChbtEfV1hMRMpq1EMB4LL","type":"message","role":"assistant","content":[],"container":null,"stop_reason":null,"stop_sequence":null,"stop_details":null,"usage":{"input_tokens":906,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0},"output_tokens":24,"service_tier":"standard","inference_geo":"global","speed":"standard"},"diagnostics":null}  }
 
         event: content_block_start
-        data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_01MEtfBE9CFhZwA8v58U7iGY","name":"lookup_refund_policy","input":{},"caller":{"type":"direct"}}              }
+        data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_01UgF7Xc2kB6jWnP5ae59fYF","name":"lookup_refund_policy","input":{},"caller":{"type":"direct"}}             }
 
         event: ping
         data: {"type": "ping"}
 
         event: content_block_delta
-        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":""}        }
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":""}              }
 
         event: content_block_delta
-        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"order"}      }
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"order"} }
 
         event: content_block_delta
-        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"_id\": \""}     }
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"_id\": \""}          }
 
         event: content_block_delta
-        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"order-1"}              }
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"order-1"}           }
 
         event: content_block_delta
-        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"23\"}"}               }
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"23\"}"}             }
 
         event: content_block_stop
-        data: {"type":"content_block_stop","index":0    }
+        data: {"type":"content_block_stop","index":0         }
 
         event: message_delta
-        data: {"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null,"stop_details":null,"container":null},"usage":{"input_tokens":865,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":57,"output_tokens_details":{"thinking_tokens":0}}         }
+        data: {"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null,"stop_details":null,"container":null},"usage":{"input_tokens":906,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":57,"output_tokens_details":{"thinking_tokens":0}}        }
 
         event: message_stop
-        data: {"type":"message_stop"         }
+        data: {"type":"message_stop"              }
 
-  recorded_at: 2026-10-25T16:17:25.956239+00:00
+  recorded_at: 2026-12-01T23:36:26.745656+00:00
 - request:
     method: POST
     uri: https://api.anthropic.com/v1/messages?beta=true
@@ -273,7 +278,7 @@ interactions:
       connection:
       - keep-alive
       content-length:
-      - "2067"
+      - "2353"
       content-type:
       - application/json
       host:
@@ -291,17 +296,17 @@ interactions:
             type: text
         - role: assistant
           content:
-          - id: toolu_01FbBhZEVfKD3eK3TAR8ZH2N
+          - id: toolu_016im6zgTrt2qcXqqi2F6GXN
             type: tool_use
             name: load_capability
             input:
               id: refunds
         - role: user
           content:
-          - tool_use_id: toolu_01FbBhZEVfKD3eK3TAR8ZH2N
+          - tool_use_id: toolu_016im6zgTrt2qcXqqi2F6GXN
             type: tool_result
             content:
-            - text: "{}"
+            - text: "{\"message\":\"Capability 'refunds' loaded. Its instructions, if any, follow.\"}"
               type: text
             is_error: false
         - role: system
@@ -312,14 +317,14 @@ interactions:
               name: lookup_refund_policy
         - role: assistant
           content:
-          - id: toolu_01MEtfBE9CFhZwA8v58U7iGY
+          - id: toolu_01UgF7Xc2kB6jWnP5ae59fYF
             type: tool_use
             name: lookup_refund_policy
             input:
               order_id: order-123
         - role: user
           content:
-          - tool_use_id: toolu_01MEtfBE9CFhZwA8v58U7iGY
+          - tool_use_id: toolu_01UgF7Xc2kB6jWnP5ae59fYF
             type: tool_result
             content:
             - text: "order-123: refund allowed"
@@ -330,11 +335,11 @@ interactions:
         system:
         - type: text
           text: |-
-            <context id="capability:deferred_capabilities">
+            <pyai:context id="capability:deferred_capabilities">
             The following capabilities are deferred and can be loaded using the `load_capability` tool. A capability's tools stay hidden until it is loaded:
             - refunds: Refund policy tools. Load this capability before looking up refund policy.
-            </context>
-            A later <context> element with the same id replaces the earlier one and stays in effect until replaced again.
+            </pyai:context>
+            A later <pyai:context> element with the same id replaces the earlier one and stays in effect until replaced again.
         tool_choice:
           type: auto
         tools:
@@ -351,6 +356,12 @@ interactions:
             required:
             - id
             type: object
+        - name: pydantic_ai_deferred_tools
+          description: Placeholder that lets deferred tools be added later; never callable.
+          input_schema:
+            type: object
+            properties: {}
+          defer_loading: true
         - name: lookup_refund_policy
           description: ""
           input_schema:
@@ -365,6 +376,8 @@ interactions:
   response:
     status: 200
     headers:
+      accept-encoding:
+      - gzip, identity
       cache-control:
       - no-cache
       connection:
@@ -374,11 +387,11 @@ interactions:
       content-type:
       - text/event-stream; charset=utf-8
       server-timing:
-      - x-originResponse;dur=117
+      - x-originResponse;dur=59
       strict-transport-security:
       - max-age=31536000; includeSubDomains; preload
       traceresponse:
-      - 00-1218c927bf6a7b7097cf02d438e1d561-aca6cf42592e1428-01
+      - 00-d2d06b45dc563f212171980a7ea722df-235b492c5a60c1c3-01
       transfer-encoding:
       - chunked
       vary:
@@ -387,27 +400,27 @@ interactions:
       type: text
       content: |+
         event: message_start
-        data: {"type":"message_start","message":{"model":"claude-sonnet-5-5","id":"msg_011CgPFqAEHKUeuahM8JvWTQ","type":"message","role":"assistant","content":[],"container":null,"stop_reason":null,"stop_sequence":null,"stop_details":null,"usage":{"input_tokens":936,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0},"output_tokens":11,"service_tier":"standard","inference_geo":"global","speed":"standard"},"diagnostics":null}              }
+        data: {"type":"message_start","message":{"model":"claude-sonnet-5-5","id":"msg_011ChbtEixsEQrpGrx1BN5nT","type":"message","role":"assistant","content":[],"container":null,"stop_reason":null,"stop_sequence":null,"stop_details":null,"usage":{"input_tokens":977,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0},"output_tokens":11,"service_tier":"standard","inference_geo":"global","speed":"standard"},"diagnostics":null}    }
 
         event: content_block_start
-        data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}               }
+        data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}    }
 
         event: ping
         data: {"type": "ping"}
 
         event: content_block_delta
-        data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"order-123: refund allow"}    }
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"order-123: refund allow"}           }
 
         event: content_block_delta
-        data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ed"}    }
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ed"} }
 
         event: content_block_stop
-        data: {"type":"content_block_stop","index":0        }
+        data: {"type":"content_block_stop","index":0            }
 
         event: message_delta
-        data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null,"stop_details":null,"container":null},"usage":{"input_tokens":936,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":11,"output_tokens_details":{"thinking_tokens":0}}   }
+        data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null,"stop_details":null,"container":null},"usage":{"input_tokens":977,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":11,"output_tokens_details":{"thinking_tokens":0}}      }
 
         event: message_stop
         data: {"type":"message_stop"          }
 
-  recorded_at: 2026-10-25T16:17:26.952566+00:00
+  recorded_at: 2026-12-01T23:36:28.628421+00:00

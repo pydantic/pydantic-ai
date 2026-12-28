@@ -1,0 +1,5 @@
+{
+  "against": "v2.80.0",
+  "reason": "`HandleResponseEvent` gains `DeferredToolCallsWaitStartEvent` and `DeferredToolCallsWaitEndEvent`, emitted only while a deferred tool call handler's run waits for its token to be resolved; existing members are unchanged.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/15578"
+}

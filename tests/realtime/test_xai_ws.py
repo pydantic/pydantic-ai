@@ -684,14 +684,17 @@ def test_profile_allow_seeding() -> None:
         supports_text_output=False,  # Grok Voice always speaks
         supports_session_seeding=True,
         supports_system_messages=False,
+        supports_context_input=True,
         supports_webrtc=False,
         supports_seeding_images=False,
         supports_seeding_audio=False,
+        supports_appending_voice_instructions=False,
         supports_thinking=True,
         # Grok Voice answers the user while a tool call is outstanding (verified live).
         async_tool_call_mode='always',
         supports_async_tool_calls=True,  # deprecated, derived from `async_tool_call_mode`
         supports_tool_return_schema=False,
+        supports_tool_updates=True,
         supported_native_tools=frozenset(),
         emits_input_speech_events=True,
         output_speech_timestamp_granularity='segment',

@@ -1,7 +1,7 @@
 """
 Used to check that examples are at least valid syntax and can be imported without errors.
 
-Called in CI.
+Called by `.github/workflows/examples-nightly.yml`.
 """
 
 import os

@@ -12,8 +12,20 @@ from __future__ import annotations as _annotations
 
 import inspect
 import itertools
-from collections import Counter, defaultdict, deque
-from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callable, Iterable, Sequence
+import json
+import re
+import sys
+from collections import defaultdict, deque
+from collections.abc import (
+    AsyncGenerator,
+    AsyncIterable,
+    AsyncIterator,
+    Callable,
+    Container,
+    Iterable,
+    Iterator,
+    Sequence,
+)
 from contextlib import (
     AbstractAsyncContextManager,
     AbstractContextManager,
@@ -38,10 +50,19 @@ from typing import (
     overload,
 )
 
-from anyio import BrokenResourceError, CancelScope, ClosedResourceError, create_memory_object_stream, create_task_group
+from anyio import (
+    BrokenResourceError,
+    CancelScope,
+    ClosedResourceError,
+    create_memory_object_stream,
+    create_task_group,
+    get_cancelled_exc_class,
+)
 from anyio.abc import TaskGroup
 from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
 from typing_extensions import TypeAliasType, TypeVar
+from typing_inspection import typing_objects
+from typing_inspection.introspection import is_union_origin
 
 from pydantic_graph import _utils, exceptions
 from pydantic_graph._utils import UNSET, AbstractSpan, Unset, get_traceparent, infer_obj_name, logfire_span
@@ -72,10 +93,11 @@ from pydantic_graph.paths import (
     MapMarker,
     Path,
     PathBuilder,
+    TransformFunction,
     TransformMarker,
 )
 from pydantic_graph.step import NodeStep, Step, StepContext, StepFunction, StepNode, StreamFunction
-from pydantic_graph.util import TypeOrTypeExpression, get_callable_name, unpack_type_expression
+from pydantic_graph.util import TypeExpression, TypeOrTypeExpression, get_callable_name, unpack_type_expression
 
 # -- TypeVars ----------------------------------------------------------------
 
@@ -366,7 +388,9 @@ class Graph(Generic[StateT, DepsT, InputT, OutputT]):
         """Render the graph as a Mermaid diagram string.
 
         Args:
-            title: Optional title for the diagram
+            title: Optional title for the diagram. A title that YAML would not read back as the same string,
+                such as `'Import: Phase 1'` or `'true'`, is quoted. A title already written as a quoted YAML scalar,
+                such as `'"My Graph"'`, is emitted as is, so the quotes are not displayed.
             direction: Optional direction for the diagram layout
 
         Returns:
@@ -526,6 +550,13 @@ class GraphRun(Generic[StateT, DepsT, OutputT]):
                     self._iterator_instance.iter_stream_sender.close()
                     self._iterator_instance.iter_stream_receiver.close()
                     await self._iterator.aclose()
+                    # `aclose()` does nothing once the iterator has raised, and the task group would wait on its tasks.
+                    # That wait is deliberate after a cancellation left the iterator: `iter_graph` does not count
+                    # the backend's cancellation exception as a failure, and leaves stopping the steps to the scope that
+                    # raised it. A `CancelledError` from a reducer, or from a step that a further `next()` raised again,
+                    # is that type too.
+                    if self._iterator_instance.failed:
+                        self._iterator_instance.cancel_remaining_tasks()
 
     @overload
     def _traceparent(self, *, required: Literal[False]) -> str | None: ...
@@ -632,7 +663,7 @@ class GraphRun(Generic[StateT, DepsT, OutputT]):
         Returns:
             The next execution item, or the initial task if none is set
         """
-        return self._next or [self._first_task]
+        return [self._first_task] if self._next is None else self._next
 
     @property
     def output(self) -> OutputT | None:
@@ -660,6 +691,11 @@ class _GraphTaskResult:
     error: BaseException | None = None
 
 
+_TaskResultOutcome = Literal['continue', 'end']
+"""How `_GraphIterator.iter_graph` goes on after applying a task result: finalize the joins the result may have
+completed, or end the run on an `EndMarker`."""
+
+
 @dataclass
 class _GraphIterator(Generic[StateT, DepsT, OutputT]):
     graph: Graph[StateT, DepsT, Any, OutputT]
@@ -672,16 +708,26 @@ class _GraphIterator(Generic[StateT, DepsT, OutputT]):
     cancel_scopes: dict[TaskID, CancelScope] = field(init=False)
     active_tasks: dict[TaskID, GraphTask] = field(init=False)
     active_reducers: dict[tuple[JoinID, NodeRunID], JoinState] = field(init=False)
+    streaming_fork_runs: dict[TaskID, NodeRunID] = field(init=False)
+    """The fork run each still-active map task completes when it finishes, as no other task result would carry it.
+
+    Until the map's result is applied, its item tasks are not all active yet, so the map task itself keeps its fork run
+    open: for an async iterable, until it finishes streaming; otherwise, until the result that dispatched its items.
+    """
     iter_stream_sender: MemoryObjectSendStream[_GraphTaskResult] = field(init=False)
     iter_stream_receiver: MemoryObjectReceiveStream[_GraphTaskResult] = field(init=False)
+    ended: bool = field(default=False, init=False)
+    failed: bool = field(default=False, init=False)
+    """Whether `iter_graph` raised, leaving its tasks for `GraphRun` to cancel when the context exits."""
 
     def __post_init__(self):
         self.cancel_scopes = {}
         self.active_tasks = {}
         self.active_reducers = {}
+        self.streaming_fork_runs = {}
         self.iter_stream_sender, self.iter_stream_receiver = create_memory_object_stream[_GraphTaskResult]()
 
-    async def iter_graph(  # noqa: C901
+    async def iter_graph(
         self, first_task: GraphTask
     ) -> AsyncGenerator[
         EndMarker[OutputT] | ErrorMarker | Sequence[GraphTask], EndMarker[OutputT] | ErrorMarker | Sequence[GraphTask]
@@ -694,164 +740,193 @@ class _GraphIterator(Generic[StateT, DepsT, OutputT]):
 
                 # Handle task results
                 async with self.iter_stream_receiver:
-                    while self.active_tasks or self.active_reducers:
-                        async for task_result in self.iter_stream_receiver:  # pragma: no branch
-                            if task_result.error is not None:
-                                # Yield ErrorMarker instead of raising, so the caller can
-                                # recover via on_node_run_error by sending new tasks.
-                                maybe_overridden_result = yield ErrorMarker(task_result.error)
-                                if isinstance(maybe_overridden_result, ErrorMarker):
-                                    # Caller echoed the error back — actually raise
-                                    raise task_result.error
-                                # Caller recovered by sending tasks or EndMarker
-                            elif isinstance(task_result.result, JoinItem):
-                                maybe_overridden_result = task_result.result
-                            else:
-                                maybe_overridden_result = yield task_result.result
+                    while self._has_pending_work():
+                        task_result = await self.iter_stream_receiver.receive()
+                        maybe_overridden_result = task_result.result
+                        if (caller_view := self._caller_view(task_result)) is not None:
+                            # An error is yielded as an ErrorMarker instead of raised, so the caller can
+                            # recover via on_node_run_error by sending new tasks.
+                            maybe_overridden_result = yield caller_view
+                            self._raise_if_echoed(task_result, maybe_overridden_result)
+                        source_fork_run_ids = self._completable_fork_run_ids(task_result.source)
+                        if await self._apply_task_result(task_result, maybe_overridden_result) == 'end':
+                            # If we got an end marker, this task is definitely done, and we're ready to
+                            # start cleaning everything up
+                            await self._finish_task(task_result.source.task_id)
+                            self.cancel_remaining_tasks()
+                            return
+
+                        # Finalize each join this result completed, and hand its tasks to the caller as their own
+                        # batch, so `override_next` sees them. Once no task runs, every join is finalized that
+                        # doesn't wait on an intermediate join.
+                        for join_id, fork_run_id in self._ready_reducers(source_fork_run_ids):
+                            new_tasks = self._finalize_join(join_id, fork_run_id)
+                            maybe_overridden_result = yield new_tasks
                             if isinstance(maybe_overridden_result, EndMarker):
-                                # If we got an end marker, this task is definitely done, and we're ready to
-                                # start cleaning everything up
-                                await self._finish_task(task_result.source.task_id)
-                                if self.active_tasks:
-                                    # Cancel the remaining tasks
-                                    self.task_group.cancel_scope.cancel()
+                                self.cancel_remaining_tasks()
                                 return
-                            elif isinstance(maybe_overridden_result, JoinItem):
-                                result = maybe_overridden_result
-                                parent_fork_id = self.graph.get_parent_fork(result.join_id).fork_id
-                                fork_run_id, downstream_fork_stack = self._resolve_join_fork_run(
-                                    result.join_id, result.fork_stack
-                                )
-
-                                join_node = self.graph.nodes[result.join_id]
-                                assert isinstance(join_node, Join), f'Expected a `Join` but got {join_node}'
-                                join_state = self.active_reducers.get((result.join_id, fork_run_id))
-                                if join_state is None:
-                                    current = join_node.initial_factory()
-                                    join_state = self.active_reducers[(result.join_id, fork_run_id)] = JoinState(
-                                        current, downstream_fork_stack
-                                    )
-                                context = ReducerContext(state=self.state, deps=self.deps, join_state=join_state)
-                                join_state.current = join_node.reduce(context, join_state.current, result.inputs)
-                                if join_state.cancelled_sibling_tasks:
-                                    await self._cancel_sibling_tasks(parent_fork_id, fork_run_id)
-                            else:
-                                assert not isinstance(maybe_overridden_result, ErrorMarker)
-                                for new_task in maybe_overridden_result:
-                                    self.active_tasks[new_task.task_id] = new_task
-
-                            tasks_by_id_values = list(self.active_tasks.values())
-                            join_tasks: list[GraphTask] = []
-
-                            for join_id, fork_run_id in self._get_completed_fork_runs(
-                                task_result.source, tasks_by_id_values
-                            ):
-                                join_state = self.active_reducers.pop((join_id, fork_run_id))
-                                join_node = self.graph.nodes[join_id]
-                                assert isinstance(join_node, Join), f'Expected a `Join` but got {join_node}'
-                                new_tasks = self._handle_non_fork_edges(
-                                    join_node, join_state.current, join_state.downstream_fork_stack
-                                )
-                                join_tasks.extend(new_tasks)
-                            if join_tasks:
-                                for new_task in join_tasks:
-                                    self.active_tasks[new_task.task_id] = new_task
-                                self._handle_execution_request(join_tasks)
-
-                            if isinstance(maybe_overridden_result, Sequence):
-                                if isinstance(task_result.result, Sequence):
-                                    new_task_ids = {t.task_id for t in maybe_overridden_result}
-                                    for t in task_result.result:
-                                        if t.task_id not in new_task_ids:
-                                            await self._finish_task(t.task_id)
-                                self._handle_execution_request(maybe_overridden_result)
-
-                            if task_result.source_is_finished:
-                                await self._finish_task(task_result.source.task_id)
-
-                            if not self.active_tasks:
-                                # if there are no active tasks, we'll be waiting forever for the next result..
-                                break
-
-                        if self.active_reducers:  # pragma: no branch
-                            # In this case, there are no pending tasks. We can therefore finalize all active reducers
-                            # that don't have intermediate joins which are also active reducers. If a join J2 has an
-                            # intermediate join J1 that shares the same parent fork run, we must finalize J1 first
-                            # because it might produce items that feed into J2.
-                            for (join_id, fork_run_id), join_state in list(self.active_reducers.items()):
-                                # An earlier join in this pass may have dispatched tasks that feed this join.
-                                if not self._is_fork_run_completed(self.active_tasks.values(), join_id, fork_run_id):
-                                    continue
-
-                                # Check if this join has any intermediate joins that are also active reducers
-                                should_skip = False
-                                intermediate_joins = self.graph.intermediate_join_nodes.get(join_id, set())
-
-                                # Get the parent fork for this join to use for comparison
-                                join_parent_fork = self.graph.get_parent_fork(join_id)
-
-                                for intermediate_join_id in intermediate_joins:
-                                    # Check if the intermediate join is also an active reducer with matching fork run
-                                    for (other_join_id, _), other_join_state in self.active_reducers.items():
-                                        if other_join_id == intermediate_join_id:
-                                            # Check if they share the same fork run for this join's parent fork
-                                            # by finding the parent fork's node_run_id in both fork stacks
-                                            join_parent_fork_run_id = None
-                                            other_parent_fork_run_id = None
-
-                                            for fsi in join_state.downstream_fork_stack:  # pragma: no branch
-                                                if fsi.fork_id == join_parent_fork.fork_id:
-                                                    join_parent_fork_run_id = fsi.node_run_id
-                                                    break
-
-                                            for fsi in other_join_state.downstream_fork_stack:  # pragma: no branch
-                                                if fsi.fork_id == join_parent_fork.fork_id:
-                                                    other_parent_fork_run_id = fsi.node_run_id
-                                                    break
-
-                                            if (
-                                                join_parent_fork_run_id
-                                                and other_parent_fork_run_id
-                                                and join_parent_fork_run_id == other_parent_fork_run_id
-                                            ):  # pragma: no branch
-                                                should_skip = True
-                                                break
-                                    if should_skip:
-                                        break
-
-                                if should_skip:
-                                    continue
-
-                                self.active_reducers.pop(
-                                    (join_id, fork_run_id)
-                                )  # we're handling it now, so we can pop it
-                                join_node = self.graph.nodes[join_id]
-                                assert isinstance(join_node, Join), f'Expected a `Join` but got {join_node}'
-                                new_tasks = self._handle_non_fork_edges(
-                                    join_node, join_state.current, join_state.downstream_fork_stack
-                                )
-                                maybe_overridden_result = yield new_tasks
-                                if isinstance(maybe_overridden_result, EndMarker):  # pragma: no cover
-                                    # This is theoretically reachable but it would be awkward.
-                                    # Probably a better way to get coverage here would be to unify the code pat
-                                    # with the other `if isinstance(maybe_overridden_result, EndMarker):`
-                                    self.task_group.cancel_scope.cancel()
-                                    return
-                                assert not isinstance(maybe_overridden_result, ErrorMarker)
-                                for new_task in maybe_overridden_result:
-                                    self.active_tasks[new_task.task_id] = new_task
-                                new_task_ids = {t.task_id for t in maybe_overridden_result}
-                                for t in new_tasks:
-                                    if t.task_id not in new_task_ids:
-                                        await self._finish_task(t.task_id)
-                                self._handle_execution_request(maybe_overridden_result)
+                            assert not isinstance(maybe_overridden_result, ErrorMarker)
+                            await self._finish_dropped_tasks(new_tasks, maybe_overridden_result)
+                            self._handle_execution_request(maybe_overridden_result)
             except GeneratorExit:
                 self.task_group.cancel_scope.cancel()
                 return
+            except BaseException as exc:
+                # The run can't be resumed, but the caller may catch this inside `graph.iter()` and keep running there,
+                # so tasks are only cancelled on exit. This includes non-`Exception` errors such as `SystemExit`, but not
+                # the backend's cancellation, which is left to the scope that raised it.
+                self.failed = not isinstance(exc, get_cancelled_exc_class())
+                raise
 
         raise RuntimeError(  # pragma: lax no cover
             'Graph run completed, but no result was produced. This is either a bug in the graph or a bug in the graph runner.'
         )
+
+    @staticmethod
+    def _caller_view(task_result: _GraphTaskResult) -> EndMarker[Any] | ErrorMarker | Sequence[GraphTask] | None:
+        """What `iter_graph` yields for a task result, or `None` for a join item, which it reduces itself."""
+        if task_result.error is not None:
+            return ErrorMarker(task_result.error)
+        if isinstance(task_result.result, JoinItem):
+            return None
+        return task_result.result
+
+    @staticmethod
+    def _raise_if_echoed(
+        task_result: _GraphTaskResult, sent: EndMarker[Any] | ErrorMarker | Sequence[GraphTask]
+    ) -> None:
+        """Raise a task's error when the caller sent its `ErrorMarker` back instead of recovering."""
+        if task_result.error is not None and isinstance(sent, ErrorMarker):
+            raise task_result.error
+
+    def _completable_fork_run_ids(self, source: GraphTask) -> set[NodeRunID]:
+        """The fork runs that a result from `source` may complete."""
+        fork_run_ids = {fsi.node_run_id for fsi in source.fork_stack}
+        # A map task's result may complete its own fork run.
+        if (streamed_fork_run_id := self.streaming_fork_runs.get(source.task_id)) is not None:
+            fork_run_ids.add(streamed_fork_run_id)
+        return fork_run_ids
+
+    def _has_pending_work(self) -> bool:
+        return bool(self.active_tasks or self.active_reducers)
+
+    async def _apply_task_result(
+        self,
+        task_result: _GraphTaskResult,
+        maybe_overridden_result: EndMarker[Any] | ErrorMarker | Sequence[GraphTask] | JoinItem,
+    ) -> _TaskResultOutcome:
+        """Apply a task's result, after the caller may have overridden it, and say how `iter_graph` goes on.
+
+        An `EndMarker` is left untouched for `iter_graph`, which ends the run.
+        """
+        if isinstance(maybe_overridden_result, EndMarker):
+            return 'end'
+        elif isinstance(maybe_overridden_result, JoinItem):
+            await self._reduce_join_item(maybe_overridden_result)
+        else:
+            assert not isinstance(maybe_overridden_result, ErrorMarker)
+
+        # Finish the source before dispatching: a caller can send the same task back to retry it, and the retry is
+        # registered under the same ID, which finishing afterwards would remove.
+        if task_result.source_is_finished:
+            await self._finish_task(task_result.source.task_id)
+
+        if isinstance(maybe_overridden_result, Sequence):
+            if isinstance(task_result.result, Sequence):
+                await self._finish_dropped_tasks(task_result.result, maybe_overridden_result)
+            self._handle_execution_request(maybe_overridden_result)
+
+        return 'continue'
+
+    async def _reduce_join_item(self, result: JoinItem) -> None:
+        parent_fork_id = self.graph.get_parent_fork(result.join_id).fork_id
+        fork_run_id, downstream_fork_stack = self._resolve_join_fork_run(result.join_id, result.fork_stack)
+
+        join_node = self.graph.nodes[result.join_id]
+        assert isinstance(join_node, Join), f'Expected a `Join` but got {join_node}'
+        join_state = self.active_reducers.get((result.join_id, fork_run_id))
+        if join_state is None:
+            current = join_node.initial_factory()
+            join_state = self.active_reducers[(result.join_id, fork_run_id)] = JoinState(current, downstream_fork_stack)
+        context = ReducerContext(state=self.state, deps=self.deps, join_state=join_state)
+        join_state.current = join_node.reduce(context, join_state.current, result.inputs)
+        if join_state.cancelled_sibling_tasks:
+            await self._cancel_sibling_tasks(result.join_id, parent_fork_id, fork_run_id)
+
+    def _finalize_join(self, join_id: JoinID, fork_run_id: NodeRunID) -> Sequence[GraphTask]:
+        join_state = self.active_reducers.pop((join_id, fork_run_id))
+        join_node = self.graph.nodes[join_id]
+        assert isinstance(join_node, Join), f'Expected a `Join` but got {join_node}'
+        return self._handle_non_fork_edges(join_node, join_state.current, join_state.downstream_fork_stack)
+
+    async def _finish_dropped_tasks(self, tasks: Sequence[GraphTask], kept: Sequence[GraphTask]) -> None:
+        """Finish each of `tasks` that the caller's override left out of `kept`."""
+        kept_task_ids = {t.task_id for t in kept}
+        for t in tasks:
+            if t.task_id not in kept_task_ids:
+                await self._finish_task(t.task_id)
+
+    def cancel_remaining_tasks(self) -> None:
+        # Cancel each task through its own scope, not the task group's: that scope also covers the caller's code inside
+        # `graph.iter()`, which keeps running after the end. A task that has not started yet cancels itself when it does.
+        self.ended = True
+        for scope in self.cancel_scopes.values():
+            scope.cancel()
+
+    def _ready_reducers(self, fork_run_ids: Container[NodeRunID] | None = None) -> Iterator[tuple[JoinID, NodeRunID]]:
+        """Yield an active reducer that is ready to finalize, until none is.
+
+        Each pick checks every reducer still active, so the caller must finalize the one it got before asking for the
+        next. Finalizing a join can dispatch tasks that feed another join, or, when the caller drops those tasks, leave
+        ready a join that was waiting on it.
+
+        If `fork_run_ids` is given, reducers for those parent fork runs are picked first: while tasks run, a map's eagerly
+        created join looks complete until the map's result, which carries its item tasks, is applied. Once none of them
+        is ready and no task runs, every reducer is picked from, as no task is left to complete the others.
+        """
+        while True:
+            ready = next(
+                (
+                    (join_id, fork_run_id)
+                    for (join_id, fork_run_id), join_state in self.active_reducers.items()
+                    if (fork_run_ids is None or fork_run_id in fork_run_ids)
+                    and self._is_fork_run_completed(self.active_tasks.values(), join_id, fork_run_id)
+                    and not self._waits_on_intermediate_join(join_id, join_state)
+                ),
+                None,
+            )
+            if ready is not None:
+                yield ready
+            elif fork_run_ids is not None and not self.active_tasks:
+                # No task is left to complete a run the filter missed, so no later result would pick its reducer. Each
+                # map's run is recorded until its result, which leaves no known graph needing this backstop.
+                fork_run_ids = None  # pragma: lax no cover
+            else:
+                return
+
+    def _waits_on_intermediate_join(self, join_id: JoinID, join_state: JoinState) -> bool:
+        """Whether an intermediate join of `join_id` is still an active reducer in the same run of its parent fork."""
+        if join_state.cancelled_sibling_tasks:
+            # The join cancelled its fork run and discarded the join states that run owns, so nothing it waits on is left.
+            return False
+        parent_fork_id = self.graph.get_parent_fork(join_id).fork_id
+        join_parent_fork_run_id = self._fork_run_id(join_state.downstream_fork_stack, parent_fork_id)
+        for intermediate_join_id in self.graph.intermediate_join_nodes.get(join_id, set()):
+            for (other_join_id, _), other_join_state in self.active_reducers.items():
+                if other_join_id != intermediate_join_id:
+                    continue
+                other_parent_fork_run_id = self._fork_run_id(other_join_state.downstream_fork_stack, parent_fork_id)
+                if (
+                    join_parent_fork_run_id
+                    and other_parent_fork_run_id
+                    and join_parent_fork_run_id == other_parent_fork_run_id
+                ):  # pragma: no branch
+                    return True
+        return False
+
+    @staticmethod
+    def _fork_run_id(fork_stack: ForkStack, fork_id: ForkID) -> NodeRunID | None:
+        return next((item.node_run_id for item in fork_stack if item.fork_id == fork_id), None)
 
     async def _finish_task(self, task_id: TaskID) -> None:
         # node_id is just included for debugging right now
@@ -859,6 +934,7 @@ class _GraphIterator(Generic[StateT, DepsT, OutputT]):
         if scope is not None:
             scope.cancel()
         self.active_tasks.pop(task_id, None)
+        self.streaming_fork_runs.pop(task_id, None)
 
     def _handle_execution_request(self, request: Sequence[GraphTask]) -> None:
         for new_task in request:
@@ -867,26 +943,10 @@ class _GraphIterator(Generic[StateT, DepsT, OutputT]):
             self.task_group.start_soon(self._run_tracked_task, new_task)
 
     async def _run_tracked_task(self, t_: GraphTask):
-        with CancelScope() as scope:
-            self.cancel_scopes[t_.task_id] = scope
+        async def send_result(task_result: _GraphTaskResult) -> bool:
+            """Send a task result to the caller, returning False when the run is being torn down."""
             try:
-                result = await self._run_task(t_)
-            except BaseException as exc:
-                # Send the error through the stream instead of letting it propagate
-                # into the task group, which would transform it (e.g. into CancelledError
-                # or ExceptionGroup). This preserves the original exception for the caller.
-                try:
-                    await self.iter_stream_sender.send(_GraphTaskResult(t_, [], error=exc))
-                except (BrokenResourceError, ClosedResourceError):
-                    pass
-                return
-            try:
-                if isinstance(result, _GraphTaskAsyncIterable):
-                    async for new_tasks in result.iterable:
-                        await self.iter_stream_sender.send(_GraphTaskResult(t_, new_tasks, False))
-                    await self.iter_stream_sender.send(_GraphTaskResult(t_, []))
-                else:
-                    await self.iter_stream_sender.send(_GraphTaskResult(t_, result))
+                await self.iter_stream_sender.send(task_result)
             except (BrokenResourceError, ClosedResourceError):
                 # Can happen when an asyncio task is cancelled mid-send: the run's
                 # cleanup closes `iter_stream_sender` in another task while this
@@ -894,14 +954,35 @@ class _GraphIterator(Generic[StateT, DepsT, OutputT]):
                 # `ClosedResourceError` (closing the receiver would raise
                 # `BrokenResourceError`); both are benign here — the result/error
                 # is no longer needed because the run is being torn down.
-                pass
+                return False
+            return True
+
+        with CancelScope() as scope:
+            self.cancel_scopes[t_.task_id] = scope
+            if self.ended:
+                scope.cancel()
+            try:
+                result = await self._run_task(t_)
+            except BaseException as exc:
+                # Send the error through the stream instead of letting it propagate
+                # into the task group, which would transform it (e.g. into CancelledError
+                # or ExceptionGroup). This preserves the original exception for the caller.
+                await send_result(_GraphTaskResult(t_, [], error=exc))
+                return
+            try:
+                if isinstance(result, _GraphTaskAsyncIterable):
+                    async for new_tasks in result.iterable:
+                        if not await send_result(_GraphTaskResult(t_, new_tasks, False)):
+                            # The run is being torn down, so stop pulling from the user's iterable.
+                            return
+                    await send_result(_GraphTaskResult(t_, []))
+                else:
+                    await send_result(_GraphTaskResult(t_, result))
             except Exception as exc:
-                # Streaming errors must reach the caller through ErrorMarker too.
+                # Streaming errors must reach the caller through ErrorMarker too, including
+                # `BrokenResourceError`/`ClosedResourceError` raised by the user's iterable.
                 # Cancellation still propagates because it is not an Exception.
-                try:
-                    await self.iter_stream_sender.send(_GraphTaskResult(t_, [], error=exc))
-                except (BrokenResourceError, ClosedResourceError):
-                    pass
+                await send_result(_GraphTaskResult(t_, [], error=exc))
 
     async def _run_task(
         self,
@@ -917,7 +998,7 @@ class _GraphIterator(Generic[StateT, DepsT, OutputT]):
         node = self.graph.nodes[node_id]
 
         if isinstance(node, StartNode | Fork):
-            return self._handle_edges(node, inputs, fork_stack)
+            return self._handle_edges(node, inputs, fork_stack, task.task_id)
         elif isinstance(node, Step):
             with ExitStack() as stack:
                 if self.graph.auto_instrument:
@@ -932,7 +1013,7 @@ class _GraphIterator(Generic[StateT, DepsT, OutputT]):
             if isinstance(node, NodeStep):
                 return self._handle_node(output, fork_stack)
             else:
-                return self._handle_edges(node, output, fork_stack)
+                return self._handle_edges(node, output, fork_stack, task.task_id)
         elif isinstance(node, Join):
             return JoinItem(node_id, inputs, fork_stack)
         elif isinstance(node, Decision):
@@ -946,31 +1027,7 @@ class _GraphIterator(Generic[StateT, DepsT, OutputT]):
         self, decision: Decision[StateT, DepsT, Any], inputs: Any, fork_stack: ForkStack
     ) -> Sequence[GraphTask]:
         for branch in decision.branches:
-            match_tester = branch.matches
-            if match_tester is not None:
-                inputs_match = match_tester(inputs)
-            else:
-                branch_source = unpack_type_expression(branch.source)
-
-                if branch_source in {Any, object}:
-                    inputs_match = True
-                elif get_origin(branch_source) is Literal:
-                    literal_values = get_args(branch_source)
-                    if isinstance(inputs, int):
-                        # `True == 1`, but `Literal[True]` and `Literal[1]` are distinct choices: match bools only to bools.
-                        literal_values = tuple(
-                            v
-                            for v in literal_values
-                            if not isinstance(v, int) or isinstance(v, bool) == isinstance(inputs, bool)
-                        )
-                    inputs_match = inputs in literal_values
-                else:
-                    try:
-                        inputs_match = isinstance(inputs, branch_source)
-                    except TypeError as e:  # pragma: no cover
-                        raise RuntimeError(f'Decision branch source {branch_source} is not a valid type.') from e
-
-            if inputs_match:
+            if _decision_branch_matches(branch, inputs):
                 return self._handle_path(branch.path, inputs, fork_stack)
 
         raise RuntimeError(f'No branch matched inputs {inputs} for decision node {decision}.')
@@ -1006,26 +1063,13 @@ class _GraphIterator(Generic[StateT, DepsT, OutputT]):
                     # downstream joins can still associate with the same fork run.
                     downstream_fork_stack = fork_stack
                 return x.node_run_id, downstream_fork_stack
-        raise RuntimeError('Parent fork run not found')  # pragma: no cover
-
-    def _get_completed_fork_runs(
-        self,
-        t: GraphTask,
-        active_tasks: Iterable[GraphTask],
-    ) -> list[tuple[JoinID, NodeRunID]]:
-        completed_fork_runs: list[tuple[JoinID, NodeRunID]] = []
-
-        fork_run_indices = {fsi.node_run_id: i for i, fsi in enumerate(t.fork_stack)}
-        for join_id, fork_run_id in self.active_reducers.keys():
-            fork_run_index = fork_run_indices.get(fork_run_id)
-            if fork_run_index is None:
-                continue  # The fork_run_id is not in the current task's fork stack, so this task didn't complete it.
-
-            # This reducer _may_ now be ready to finalize:
-            if self._is_fork_run_completed(active_tasks, join_id, fork_run_id):
-                completed_fork_runs.append((join_id, fork_run_id))
-
-        return completed_fork_runs
+        raise RuntimeError(
+            f'Join {join_id!r} has parent fork {parent_fork_id!r}, but no run of {parent_fork_id!r} encloses this'
+            f" point of the run: the enclosing forks are {[item.fork_id for item in fork_stack]!r}. Set the join's"
+            ' `parent_fork_id` to a fork whose run encloses every item that reaches the join. If a map sets'
+            f" `downstream_join_id={join_id!r}`, that run must also enclose the map's items, or the map's"
+            " `downstream_join_id` must name a join whose parent fork's run does."
+        )
 
     def _handle_path(self, path: Path, inputs: Any, fork_stack: ForkStack) -> Sequence[GraphTask]:
         if not path.items:
@@ -1046,10 +1090,10 @@ class _GraphIterator(Generic[StateT, DepsT, OutputT]):
             assert_never(item)
 
     def _handle_edges(
-        self, node: AnyNode, inputs: Any, fork_stack: ForkStack
+        self, node: AnyNode, inputs: Any, fork_stack: ForkStack, task_id: TaskID
     ) -> Sequence[GraphTask] | _GraphTaskAsyncIterable:
         if isinstance(node, Fork):
-            return self._handle_fork_edges(node, inputs, fork_stack)
+            return self._handle_fork_edges(node, inputs, fork_stack, task_id)
         else:
             return self._handle_non_fork_edges(node, inputs, fork_stack)
 
@@ -1059,7 +1103,7 @@ class _GraphIterator(Generic[StateT, DepsT, OutputT]):
         return self._handle_path(edges[0], inputs, fork_stack)
 
     def _handle_fork_edges(
-        self, node: Fork[Any, Any], inputs: Any, fork_stack: ForkStack
+        self, node: Fork[Any, Any], inputs: Any, fork_stack: ForkStack, task_id: TaskID
     ) -> Sequence[GraphTask] | _GraphTaskAsyncIterable:
         edges = self.graph.edges_by_source.get(node.id, [])
         assert len(edges) == 1 or (isinstance(node, Fork) and not node.is_map), (
@@ -1074,13 +1118,8 @@ class _GraphIterator(Generic[StateT, DepsT, OutputT]):
             # still fires (with its initial value) even when the mapped iterable is empty and no items ever
             # reach it.
             if (join_id := node.downstream_join_id) is not None:
-                join_node = self.graph.nodes[join_id]
-                assert isinstance(join_node, Join)
-                child_fork_stack = fork_stack + (ForkStackItem(node.id, node_run_id, 0),)
-                fork_run_id, downstream_fork_stack = self._resolve_join_fork_run(join_id, child_fork_stack)
-                self.active_reducers.setdefault(
-                    (join_id, fork_run_id), JoinState(join_node.initial_factory(), downstream_fork_stack)
-                )
+                self._start_downstream_join(node, join_id, node_run_id, fork_stack)
+            self.streaming_fork_runs[task_id] = node_run_id
 
             # Eagerly raise a clear error if the input value is not iterable as expected
             if _is_any_iterable(inputs):
@@ -1090,24 +1129,47 @@ class _GraphIterator(Generic[StateT, DepsT, OutputT]):
                     )
                     new_tasks += item_tasks
             elif _is_any_async_iterable(inputs):
-
-                async def handle_async_iterable() -> AsyncIterator[Sequence[GraphTask]]:
-                    thread_index = 0
-                    async for input_item in inputs:
-                        item_tasks = self._handle_path(
-                            edges[0], input_item, fork_stack + (ForkStackItem(node.id, node_run_id, thread_index),)
-                        )
-                        yield item_tasks
-                        thread_index += 1
-
-                return _GraphTaskAsyncIterable(handle_async_iterable(), fork_stack)
-
+                return _GraphTaskAsyncIterable(
+                    self._map_async_iterable(node, node_run_id, edges, inputs, fork_stack), fork_stack
+                )
             else:
                 raise RuntimeError(f'Cannot map non-iterable value: {inputs!r}')
         else:
             for i, path in enumerate(edges):
                 new_tasks += self._handle_path(path, inputs, fork_stack + (ForkStackItem(node.id, node_run_id, i),))
         return new_tasks
+
+    def _start_downstream_join(
+        self, node: Fork[Any, Any], join_id: JoinID, node_run_id: NodeRunID, fork_stack: ForkStack
+    ) -> None:
+        join_node = self.graph.nodes.get(join_id)
+        if not isinstance(join_node, Join):
+            raise RuntimeError(
+                f'Map {node.id!r} sets `downstream_join_id={join_id!r}`, but {join_id!r} is not the ID of a join'
+                ' in this graph.'
+            )
+        child_fork_stack = fork_stack + (ForkStackItem(node.id, node_run_id, 0),)
+        fork_run_id, downstream_fork_stack = self._resolve_join_fork_run(join_id, child_fork_stack)
+        # Only build the initial value when this run of the parent fork has no state yet: several maps may target the
+        # same join, and constructing the state eagerly would advance a stateful `initial_factory` once per map.
+        if (reducer_key := (join_id, fork_run_id)) not in self.active_reducers:
+            self.active_reducers[reducer_key] = JoinState(join_node.initial_factory(), downstream_fork_stack)
+
+    async def _map_async_iterable(
+        self,
+        node: Fork[Any, Any],
+        node_run_id: NodeRunID,
+        edges: list[Path],
+        inputs: AsyncIterable[Any],
+        fork_stack: ForkStack,
+    ) -> AsyncIterator[Sequence[GraphTask]]:
+        thread_index = 0
+        async for input_item in inputs:
+            item_tasks = self._handle_path(
+                edges[0], input_item, fork_stack + (ForkStackItem(node.id, node_run_id, thread_index),)
+            )
+            yield item_tasks
+            thread_index += 1
 
     def _is_fork_run_completed(self, tasks: Iterable[GraphTask], join_id: JoinID, fork_run_id: NodeRunID) -> bool:
         # Check if any of the tasks in the graph have this fork_run_id in their fork_stack
@@ -1117,11 +1179,18 @@ class _GraphIterator(Generic[StateT, DepsT, OutputT]):
             if fork_run_id in {x.node_run_id for x in t.fork_stack}:
                 if t.node_id in parent_fork.intermediate_nodes or t.node_id == join_id:
                     return False
-            else:
-                pass
+            elif self.streaming_fork_runs.get(t.task_id) == fork_run_id:
+                # The map task may still dispatch items into this fork run.
+                return False
         return True
 
-    async def _cancel_sibling_tasks(self, parent_fork_id: ForkID, node_run_id: NodeRunID):
+    async def _cancel_sibling_tasks(self, join_id: JoinID, parent_fork_id: ForkID, node_run_id: NodeRunID):
+        self._discard_cancelled_run_join_states(join_id, node_run_id)
+
+        # Stop any map over an async iterable that is still streaming items into the cancelled fork run.
+        for task_id in [t for t, run_id in self.streaming_fork_runs.items() if run_id == node_run_id]:
+            await self._finish_task(task_id)
+
         task_ids_to_cancel = set[TaskID]()
         for task_id, t in self.active_tasks.items():
             for item in t.fork_stack:  # pragma: no branch
@@ -1132,6 +1201,59 @@ class _GraphIterator(Generic[StateT, DepsT, OutputT]):
                     pass
         for task_id in task_ids_to_cancel:
             await self._finish_task(task_id)
+
+    def _discard_cancelled_run_join_states(self, join_id: JoinID, node_run_id: NodeRunID):
+        """Discard the join states the cancelled fork run owns.
+
+        A join state is owned by the run of its parent fork that its key names. The cancelled run owns the states of
+        the fork runs nested in it, and its own states for the intermediate joins of `join_id`. A state owned by an
+        enclosing fork run also holds the results of that run's other branches, so it is kept.
+        """
+        intermediate_joins = self.graph.intermediate_join_nodes.get(join_id, set())
+        for (other_join_id, owner_run_id), join_state in list(self.active_reducers.items()):
+            run_ids = [item.node_run_id for item in join_state.downstream_fork_stack]
+            if node_run_id not in run_ids:
+                continue
+            cancelled, owner = run_ids.index(node_run_id), run_ids.index(owner_run_id)
+            if owner > cancelled or (owner == cancelled and other_join_id in intermediate_joins):
+                del self.active_reducers[(other_join_id, owner_run_id)]
+
+
+def _matches_type_expression(tp: Any, inputs: Any) -> bool:
+    if typing_objects.is_typealiastype(tp):
+        return _matches_type_expression(tp.__value__, inputs)
+    origin = get_origin(tp)
+    if typing_objects.is_annotated(origin):
+        return _matches_type_expression(get_args(tp)[0], inputs)
+    if is_union_origin(origin):
+        return any(_matches_type_expression(member, inputs) for member in get_args(tp))
+    if tp is None:
+        return inputs is None
+    if tp in {Any, object}:
+        return True
+    if origin is Literal:
+        return _matches_literal(tp, inputs)
+    try:
+        return isinstance(inputs, tp)
+    except TypeError as e:
+        raise RuntimeError(f'Decision branch source {tp} is not a valid type.') from e
+
+
+def _matches_literal(tp: Any, inputs: Any) -> bool:
+    literal_values = get_args(tp)
+    if isinstance(inputs, int):
+        # `True == 1`, but `Literal[True]` and `Literal[1]` are distinct choices: match bools only to bools.
+        literal_values = tuple(
+            v for v in literal_values if not isinstance(v, int) or isinstance(v, bool) == isinstance(inputs, bool)
+        )
+    return inputs in literal_values
+
+
+def _decision_branch_matches(branch: DecisionBranch[Any], inputs: Any) -> bool:
+    if branch.matches is not None:
+        return branch.matches(inputs)
+
+    return _matches_type_expression(unpack_type_expression(branch.source), inputs)
 
 
 def _is_any_iterable(x: Any) -> TypeGuard[Iterable[Any]]:
@@ -1300,6 +1422,11 @@ class GraphBuilder(Generic[StateT, DepsT, GraphInputT, GraphOutputT]):
         This method can be used as a decorator or called directly to create
         a step node from an async function.
 
+        `add()` infers a step's outgoing edge when every type in its return annotation is a node or `End`,
+        so adding that edge by hand runs the target twice. A callable instance or `functools.partial` has
+        no annotation to read, so it needs an explicit outgoing edge, unless it carries a wrapped function's
+        annotations, as `functools.update_wrapper` gives it.
+
         Args:
             call: The step function to wrap
             node_id: Optional ID for the node
@@ -1406,6 +1533,7 @@ class GraphBuilder(Generic[StateT, DepsT, GraphInputT, GraphOutputT]):
         node_id: str | None = None,
         parent_fork_id: str | None = None,
         preferred_parent_fork: Literal['farthest', 'closest'] = 'farthest',
+        takes_ctx: bool | None = None,
     ) -> Join[StateT, DepsT, InputT, OutputT]: ...
     @overload
     def join(
@@ -1416,6 +1544,7 @@ class GraphBuilder(Generic[StateT, DepsT, GraphInputT, GraphOutputT]):
         node_id: str | None = None,
         parent_fork_id: str | None = None,
         preferred_parent_fork: Literal['farthest', 'closest'] = 'farthest',
+        takes_ctx: bool | None = None,
     ) -> Join[StateT, DepsT, InputT, OutputT]: ...
 
     def join(
@@ -1427,7 +1556,28 @@ class GraphBuilder(Generic[StateT, DepsT, GraphInputT, GraphOutputT]):
         node_id: str | None = None,
         parent_fork_id: str | None = None,
         preferred_parent_fork: Literal['farthest', 'closest'] = 'farthest',
+        takes_ctx: bool | None = None,
     ) -> Join[StateT, DepsT, InputT, OutputT]:
+        """Create a join that combines the outputs of the parallel paths it synchronizes with a reducer.
+
+        Args:
+            reducer: Called with the current output and the new inputs from each path, and returns the new output.
+                A context reducer (see `takes_ctx`) is called with a
+                [`ReducerContext`][pydantic_graph.join.ReducerContext] first, and the current output and inputs after it.
+            initial: The initial output passed to the reducer as `current` for the first path that reaches the join.
+            initial_factory: Alternative to `initial` for creating a fresh initial output for each graph run, to avoid
+                mutable outputs shared across runs.
+            node_id: Optional ID for the node; defaults to the reducer's name if not set.
+            parent_fork_id: Optional ID of the fork this join synchronizes; defaults to the dominating fork.
+            preferred_parent_fork: Whether the dominating fork is selected from the `'farthest'` (default) or the
+                `'closest'` ancestors of this join.
+            takes_ctx: Whether the reducer is called with a [`ReducerContext`][pydantic_graph.join.ReducerContext]
+                first. `None` infers it from the reducer's signature: exactly two parameters is a plain reducer, any
+                other count a context reducer.
+
+        Returns:
+            A [`Join`][pydantic_graph.join.Join] node to connect into the graph
+        """
         if initial_factory is UNSET:
             initial_factory = lambda: initial  # pyright: ignore[reportAssignmentType]  # noqa: E731
 
@@ -1437,10 +1587,11 @@ class GraphBuilder(Generic[StateT, DepsT, GraphInputT, GraphOutputT]):
             initial_factory=cast(Callable[[], OutputT], initial_factory),
             parent_fork_id=ForkID(parent_fork_id) if parent_fork_id is not None else None,
             preferred_parent_fork=preferred_parent_fork,
+            takes_ctx=takes_ctx,
         )
 
     # Edge building
-    def add(self, *edges: EdgePath[StateT, DepsT]) -> None:  # noqa: C901
+    def add(self, *edges: EdgePath[StateT, DepsT]) -> None:
         """Add one or more edge paths to the graph.
 
         This method processes edge paths and automatically creates any necessary
@@ -1449,54 +1600,68 @@ class GraphBuilder(Generic[StateT, DepsT, GraphInputT, GraphOutputT]):
         Args:
             *edges: The edge paths to add to the graph
         """
+        parent_namespace = _utils.get_parent_namespace(inspect.currentframe())
+        self._add(edges, parent_namespace)
 
-        def _handle_path(p: Path):
-            """Process a path and create necessary fork nodes.
-
-            Args:
-                p: The path to process
-            """
-            for item in p.items:
-                if isinstance(item, BroadcastMarker):
-                    new_node = Fork[Any, Any](id=item.fork_id, is_map=False, downstream_join_id=None)
-                    self._insert_node(new_node)
-                    for path in item.paths:
-                        _handle_path(Path(items=[*path.items]))
-                elif isinstance(item, MapMarker):
-                    new_node = Fork[Any, Any](id=item.fork_id, is_map=True, downstream_join_id=item.downstream_join_id)
-                    self._insert_node(new_node)
-                elif isinstance(item, DestinationMarker):
-                    pass
-
-        def _handle_destination_node(d: AnyDestinationNode):
-            if id(d) in destination_ids:
-                return  # prevent infinite recursion if there is a cycle of decisions
-
-            destination_ids.add(id(d))
-            destinations.append(d)
-            self._insert_node(d)
-            if isinstance(d, Decision):
-                for branch in d.branches:
-                    _handle_path(branch.path)
-                    for d2 in branch.destinations:
-                        _handle_destination_node(d2)
-
-        destination_ids = set[int]()
+    def _add(
+        self,
+        edges: Iterable[EdgePath[StateT, DepsT]],
+        parent_namespace: dict[str, object] | None,
+        *,
+        infer_missing: bool = False,
+    ) -> None:
+        destination_ids: set[int] = set()
         destinations: list[AnyDestinationNode] = []
         for edge in edges:
             for source_node in edge.sources:
                 self._insert_node(source_node)
                 self._edges_by_source[source_node.id].append(edge.path)
             for destination_node in edge.destinations:
-                _handle_destination_node(destination_node)
-            _handle_path(edge.path)
+                self._insert_destination_node(destination_node, destinations, destination_ids)
+            self._insert_path_nodes(edge.path)
 
-        # Automatically create edges from step function return hints including `BaseNode`s
+        self._infer_step_edges(destinations, parent_namespace, infer_missing=infer_missing)
+
+    def _insert_path_nodes(self, path: Path) -> None:
+        for item in path.items:
+            if isinstance(item, BroadcastMarker):
+                new_node = Fork[Any, Any](id=item.fork_id, is_map=False, downstream_join_id=None)
+                self._insert_node(new_node)
+                for nested_path in item.paths:
+                    self._insert_path_nodes(Path(items=[*nested_path.items]))
+            elif isinstance(item, MapMarker):
+                new_node = Fork[Any, Any](id=item.fork_id, is_map=True, downstream_join_id=item.downstream_join_id)
+                self._insert_node(new_node)
+
+    def _insert_destination_node(
+        self, destination: AnyDestinationNode, destinations: list[AnyDestinationNode], destination_ids: set[int]
+    ) -> None:
+        if id(destination) in destination_ids:
+            return  # prevent infinite recursion if there is a cycle of decisions
+
+        destination_ids.add(id(destination))
+        destinations.append(destination)
+        self._insert_node(destination)
+        if isinstance(destination, Decision):
+            for branch in destination.branches:
+                self._insert_path_nodes(branch.path)
+                for nested_destination in branch.destinations:
+                    self._insert_destination_node(nested_destination, destinations, destination_ids)
+
+    def _infer_step_edges(
+        self,
+        destinations: Iterable[AnyDestinationNode],
+        parent_namespace: dict[str, object] | None,
+        *,
+        infer_missing: bool,
+    ) -> None:
+        # Automatically create edges from step function return hints including `BaseNode`s.
         for destination in destinations:
             if not isinstance(destination, Step) or isinstance(destination, NodeStep):
                 continue
-            parent_namespace = _utils.get_parent_namespace(inspect.currentframe())
-            type_hints = get_type_hints(destination.call, localns=parent_namespace, include_extras=True)
+            if infer_missing and self._edges_by_source.get(destination.id):
+                continue
+            type_hints = self._step_type_hints(destination.call, parent_namespace)
             try:
                 return_hint = type_hints['return']
             except KeyError:
@@ -1504,7 +1669,23 @@ class GraphBuilder(Generic[StateT, DepsT, GraphInputT, GraphOutputT]):
             else:
                 edge = self._edge_from_return_hint(destination, return_hint)
                 if edge is not None:
-                    self.add(edge)
+                    # Only discovery resolves nested steps against the public caller's namespace.
+                    if infer_missing:
+                        self._add((edge,), parent_namespace, infer_missing=True)
+                    else:
+                        self.add(edge)
+
+    def _step_type_hints(
+        self, call: StepFunction[StateT, DepsT, Any, Any], parent_namespace: dict[str, object] | None
+    ) -> dict[str, Any]:
+        try:
+            return get_type_hints(call, localns=parent_namespace, include_extras=True)
+        except TypeError:
+            # Before Python 3.14, `get_type_hints` rejects objects without annotations, such as callable instances.
+            # From 3.14 it accepts any object, so a `TypeError` comes from evaluating a hint.
+            if sys.version_info >= (3, 14) or hasattr(call, '__annotations__'):
+                raise
+            return {}
 
     def add_edge(self, source: Source[T], destination: Destination[T], *, label: str | None = None) -> None:
         """Add a simple edge between two nodes.
@@ -1637,6 +1818,66 @@ class GraphBuilder(Generic[StateT, DepsT, GraphInputT, GraphOutputT]):
             GraphSetupError: If the node type is missing required type hints
         """
         parent_namespace = _utils.get_parent_namespace(inspect.currentframe())
+        return self._node(node_type, parent_namespace)
+
+    def add_reachable(self, *node_types: type[BaseNode[StateT, DepsT, GraphOutputT]]) -> None:
+        """Register `BaseNode` classes and recursively infer their reachable outgoing edges.
+
+        Existing outgoing paths take precedence over return annotations. Configure paths
+        through steps, decisions and joins before calling this method so discovery can
+        follow them. Only nodes reachable from the supplied roots are inspected.
+
+        This method does not instantiate nodes or connect the graph's start node.
+        Cycles, duplicate roots and repeated calls do not duplicate inferred edges.
+
+        Args:
+            *node_types: The `BaseNode` subclasses to start discovery from.
+
+        Raises:
+            GraphSetupError: If a node's return annotation cannot describe its edges.
+            GraphBuildingError: If different nodes have the same ID.
+            NameError: If an annotation contains an unresolved reference.
+        """
+        parent_namespace = _utils.get_parent_namespace(inspect.currentframe())
+        pending: list[NodeID] = []
+        for node_type in node_types:
+            node = NodeStep(node_type)
+            self._insert_node(node)
+            pending.append(node.id)
+
+        processed_types: set[type[BaseNode[StateT, DepsT, GraphOutputT]]] = set()
+        processed_paths: set[int] = set()
+        while pending:
+            node_id = pending.pop()
+            node = self._nodes[node_id]
+            if isinstance(node, NodeStep) and node.node_type not in processed_types:
+                processed_types.add(node.node_type)
+                if not self._edges_by_source.get(node_id):
+                    self._add((self._node(node.node_type, parent_namespace),), parent_namespace, infer_missing=True)
+
+            paths = list(self._edges_by_source.get(node_id, ()))
+            if isinstance(node, Decision):
+                paths.extend(branch.path for branch in node.branches)
+            pending.extend(self._reachable_destinations(paths, processed_paths))
+
+    # Helpers
+    def _reachable_destinations(self, paths: list[Path], processed_paths: set[int]) -> Iterable[NodeID]:
+        while paths:
+            path = paths.pop()
+            if id(path) in processed_paths:
+                continue
+            processed_paths.add(id(path))
+            for item in path.items:
+                if isinstance(item, DestinationMarker):
+                    yield item.destination_id
+                elif isinstance(item, BroadcastMarker):
+                    paths.extend(item.paths)
+
+    def _node(
+        self,
+        node_type: type[BaseNode[StateT, DepsT, GraphOutputT]],
+        parent_namespace: dict[str, object] | None,
+    ) -> EdgePath[StateT, DepsT]:
         type_hints = get_type_hints(node_type.run, localns=parent_namespace, include_extras=True)
         try:
             return_hint = type_hints['return']
@@ -1653,7 +1894,6 @@ class GraphBuilder(Generic[StateT, DepsT, GraphInputT, GraphOutputT]):
 
         return edge
 
-    # Helpers
     def _insert_node(self, node: AnyNode) -> None:
         """Insert a node into the graph, checking for ID conflicts.
 
@@ -1694,39 +1934,9 @@ class GraphBuilder(Generic[StateT, DepsT, GraphInputT, GraphOutputT]):
         destinations: list[AnyDestinationNode] = []
         union_args = _utils.get_union_args(return_hint)
         for return_type in union_args:
-            return_type, annotations = _utils.unpack_annotated(return_type)
-            return_type_origin = get_origin(return_type) or return_type
-            if return_type_origin is End:
-                destinations.append(self.end_node)
-            elif return_type_origin is BaseNode:
-                raise exceptions.GraphSetupError(  # pragma: no cover
-                    f'Node {node} return type hint includes a plain `BaseNode`. '
-                    'Edge inference requires each possible returned `BaseNode` subclass to be listed explicitly.'
-                )
-            elif return_type_origin is StepNode:
-                step = cast(
-                    Step[StateT, DepsT, Any, Any] | None,
-                    next((a for a in annotations if isinstance(a, Step)), None),  # pyright: ignore[reportUnknownArgumentType]
-                )
-                if step is None:
-                    raise exceptions.GraphSetupError(  # pragma: no cover
-                        f'Node {node} return type hint includes a `StepNode` without a `Step` annotation. '
-                        'When returning `my_step.as_node()`, use `Annotated[StepNode[StateT, DepsT], my_step]` as the return type hint.'
-                    )
-                destinations.append(step)
-            elif return_type_origin is JoinNode:
-                join = cast(
-                    Join[StateT, DepsT, Any, Any] | None,
-                    next((a for a in annotations if isinstance(a, Join)), None),  # pyright: ignore[reportUnknownArgumentType]
-                )
-                if join is None:
-                    raise exceptions.GraphSetupError(  # pragma: no cover
-                        f'Node {node} return type hint includes a `JoinNode` without a `Join` annotation. '
-                        'When returning `my_join.as_node()`, use `Annotated[JoinNode[StateT, DepsT], my_join]` as the return type hint.'
-                    )
-                destinations.append(join)
-            elif inspect.isclass(return_type_origin) and issubclass(return_type_origin, BaseNode):
-                destinations.append(NodeStep(return_type))
+            destination = self._destination_from_return_type(node, return_type)
+            if destination is not None:
+                destinations.append(destination)
 
         if len(destinations) < len(union_args):
             # Only build edges if all the return types are nodes
@@ -1734,13 +1944,103 @@ class GraphBuilder(Generic[StateT, DepsT, GraphInputT, GraphOutputT]):
 
         edge = self.edge_from(node)
         if len(destinations) == 1:
+            # A `NodeStep` routes by the node it returns, so only other steps send their output along the edge.
+            if not isinstance(node, NodeStep):
+                edge = edge.transform(self._unwrap_returned(destinations[0]))
             return edge.to(destinations[0])
         else:
-            decision = self.decision()
-            for destination in destinations:
-                # We don't actually use this decision mechanism, but we need to build the edges for parent-fork finding
+            return edge.to(self._union_decision(node, destinations))
+
+    def _union_decision(
+        self, node: SourceNode[StateT, DepsT, Any], destinations: list[AnyDestinationNode]
+    ) -> Decision[StateT, DepsT, Any]:
+        """The decision inferred for a union return hint, with one branch per destination."""
+        decision = self.decision()
+        node_types = {d.node_type for d in destinations if isinstance(d, NodeStep)}
+        for destination in destinations:
+            # A `NodeStep` routes by the node it returns, so its decision only exists for parent-fork finding.
+            if isinstance(node, NodeStep):
                 decision = decision.branch(self.match(NoneType).to(destination))
-            return edge.to(decision)
+                continue
+            # Any other step's output goes through the decision, which has to match it.
+            source: TypeOrTypeExpression[object] = NoneType
+            matches: Callable[[object], bool] | None = None
+            if isinstance(destination, NodeStep):
+                source = destination.node_type
+                matches = self._nearest_type_is(destination.node_type, node_types)
+            elif destination is self.end_node:
+                # A step that returns a bare `None`, against its hint, ends the run when `End` is listed first.
+                source = TypeExpression[End | None] if destination is destinations[0] else End
+            else:
+                # The `StepNode` or `JoinNode` for this destination, or a bare `None` returned against the hint.
+                # The default binds this iteration's destination, as the branch matches after the loop ends.
+                matches = lambda value, bound=destination: value is None or GraphBuilder._wraps(value, bound)  # noqa: E731
+            branch = self.match(source, matches=matches).transform(self._unwrap_returned(destination))
+            decision = decision.branch(branch.to(destination))
+        return decision
+
+    @staticmethod
+    def _nearest_type_is(node_type: type[Any], node_types: set[type[Any]]) -> Callable[[object], bool]:
+        """Match values whose closest class in `node_types` is `node_type`, so a subclass is preferred over its base."""
+
+        def matches(value: object) -> bool:
+            return next((cls for cls in type(value).__mro__ if cls in node_types), None) is node_type
+
+        return matches
+
+    @staticmethod
+    def _wraps(value: object, destination: AnyDestinationNode) -> TypeGuard[StepNode[Any, Any] | JoinNode[Any, Any]]:
+        """Whether `value` is the `StepNode` or `JoinNode` that binds inputs for `destination`."""
+        match value:
+            case StepNode(step=Step(id=node_id)) | JoinNode(join=Join(id=node_id)):
+                return node_id == destination.id
+            case _:
+                return False
+
+    def _unwrap_returned(self, destination: AnyDestinationNode) -> TransformFunction[StateT, DepsT, Any, object]:
+        """The transform that turns a step's returned `StepNode`, `JoinNode` or `End` into what `destination` takes."""
+
+        def unwrap(ctx: StepContext[StateT, DepsT, Any]) -> object:
+            value = ctx.inputs
+            if destination is self.end_node and isinstance(value, End):
+                # `isinstance` on `object` leaves the generic parameter of `End` unknown.
+                return cast(End[object], value).data
+            return value.inputs if self._wraps(value, destination) else value
+
+        return unwrap
+
+    def _destination_from_return_type(
+        self, node: SourceNode[StateT, DepsT, Any], return_type: Any
+    ) -> AnyDestinationNode | None:
+        """The node one member of a return type hint's union routes to, or `None` when the member is not a node."""
+        return_type, annotations = _utils.unpack_annotated(return_type)
+        return_type_origin = get_origin(return_type) or return_type
+        if return_type_origin is End:
+            return self.end_node
+        if return_type_origin is BaseNode:
+            raise exceptions.GraphSetupError(
+                f'Node {node} return type hint includes a plain `BaseNode`. '
+                'Edge inference requires each possible returned `BaseNode` subclass to be listed explicitly.'
+            )
+        if return_type_origin is StepNode:
+            step = cast(Step[StateT, DepsT, Any, Any] | None, _first_instance(annotations, Step))
+            if step is None:
+                raise exceptions.GraphSetupError(  # pragma: no cover
+                    f'Node {node} return type hint includes a `StepNode` without a `Step` annotation. '
+                    'When returning `my_step.as_node()`, use `Annotated[StepNode[StateT, DepsT], my_step]` as the return type hint.'
+                )
+            return step
+        if return_type_origin is JoinNode:
+            join = cast(Join[StateT, DepsT, Any, Any] | None, _first_instance(annotations, Join))
+            if join is None:
+                raise exceptions.GraphSetupError(  # pragma: no cover
+                    f'Node {node} return type hint includes a `JoinNode` without a `Join` annotation. '
+                    'When returning `my_join.as_node()`, use `Annotated[JoinNode[StateT, DepsT], my_join]` as the return type hint.'
+                )
+            return join
+        if inspect.isclass(return_type_origin) and issubclass(return_type_origin, BaseNode):
+            return NodeStep(return_type)
+        return None
 
     # Graph building
     def build(self, validate_graph_structure: bool = True) -> Graph[StateT, DepsT, GraphInputT, GraphOutputT]:
@@ -1784,7 +2084,11 @@ class GraphBuilder(Generic[StateT, DepsT, GraphInputT, GraphOutputT]):
         )
 
 
-def _validate_graph_structure(  # noqa: C901
+def _first_instance(values: list[Any], cls: type[T]) -> T | None:
+    return next((v for v in values if isinstance(v, cls)), None)
+
+
+def _validate_graph_structure(
     nodes: dict[NodeID, AnyNode],
     edges_by_source: dict[NodeID, list[Path]],
 ) -> None:
@@ -1816,22 +2120,15 @@ def _validate_graph_structure(  # noqa: C901
     how_to_suppress = ' If this is intentional, you can suppress this error by passing `validate_graph_structure=False` to the call to `GraphBuilder.build`.'
 
     # Extract all destination IDs from edges and decision branches
-    all_destinations: set[NodeID] = set()
-
-    def _collect_destinations_from_path(path: Path) -> None:
-        for item in path.items:
-            if isinstance(item, DestinationMarker):
-                all_destinations.add(item.destination_id)
-
-    for paths in edges_by_source.values():
-        for path in paths:
-            _collect_destinations_from_path(path)
-
-    # Also collect destinations from decision branches
+    all_destinations = {
+        destination_id
+        for paths in edges_by_source.values()
+        for path in paths
+        for destination_id in _destination_ids(path)
+    }
     for node in nodes.values():
         if isinstance(node, Decision):
-            for branch in node.branches:
-                _collect_destinations_from_path(branch.path)
+            all_destinations.update(_decision_destination_ids(node))
 
     # Check 1: Check if there are edges from the start node
     start_edges = edges_by_source.get(StartNode.id, [])
@@ -1843,55 +2140,58 @@ def _validate_graph_structure(  # noqa: C901
         raise GraphValidationError('The graph has no edges to the end node.' + how_to_suppress)
 
     # Check 3: Find all nodes with no outgoing edges (dead ends)
-    dead_end_nodes: list[NodeID] = []
-    for node_id, node in nodes.items():
-        # Skip the end node itself
-        if isinstance(node, EndNode):
-            continue
-
-        # Check if this node has any outgoing edges
-        has_edges = node_id in edges_by_source and len(edges_by_source[node_id]) > 0
-
-        # Also check if it's a decision node with branches
-        if isinstance(node, Decision):
-            has_edges = has_edges or len(node.branches) > 0
-
-        if not has_edges:
-            dead_end_nodes.append(node_id)
-
+    dead_end_nodes = [node_id for node_id, node in nodes.items() if _is_dead_end(node_id, node, edges_by_source)]
     if dead_end_nodes:
         raise GraphValidationError(f'The following nodes have no outgoing edges: {dead_end_nodes}.' + how_to_suppress)
 
     # Checks 4 and 5: Ensure all nodes (and in particular, the end node) are reachable from the start node
+    reachable = _reachable_from_start(nodes, edges_by_source)
+    unreachable_nodes = [node_id for node_id in nodes if node_id not in reachable]
+    if unreachable_nodes:
+        raise GraphValidationError(
+            f'The following nodes are not reachable from the start node: {unreachable_nodes}.' + how_to_suppress
+        )
+
+
+def _destination_ids(path: Path) -> list[NodeID]:
+    return [item.destination_id for item in path.items if isinstance(item, DestinationMarker)]
+
+
+def _decision_destination_ids(decision: Decision[Any, Any, Any]) -> list[NodeID]:
+    return [destination_id for branch in decision.branches for destination_id in _destination_ids(branch.path)]
+
+
+def _is_dead_end(node_id: NodeID, node: AnyNode, edges_by_source: dict[NodeID, list[Path]]) -> bool:
+    # The end node itself is never a dead end
+    if isinstance(node, EndNode):
+        return False
+    if node_id in edges_by_source and len(edges_by_source[node_id]) > 0:
+        return False
+    # A decision node routes through its branches instead of edges
+    return not (isinstance(node, Decision) and len(node.branches) > 0)
+
+
+def _reachable_from_start(nodes: dict[NodeID, AnyNode], edges_by_source: dict[NodeID, list[Path]]) -> set[NodeID]:
     reachable: set[NodeID] = {StartNode.id}
     to_visit = [StartNode.id]
 
     while to_visit:
         current_id = to_visit.pop()
 
-        # Add destinations from regular edges
-        for path in edges_by_source.get(current_id, []):
-            for item in path.items:
-                if isinstance(item, DestinationMarker):
-                    if item.destination_id not in reachable:
-                        reachable.add(item.destination_id)
-                        to_visit.append(item.destination_id)
-
-        # Add destinations from decision branches
+        # Destinations from regular edges, then from decision branches
+        destination_ids = [
+            destination_id for path in edges_by_source.get(current_id, []) for destination_id in _destination_ids(path)
+        ]
         current_node = nodes.get(current_id)
         if isinstance(current_node, Decision):
-            for branch in current_node.branches:
-                for item in branch.path.items:
-                    if isinstance(item, DestinationMarker):
-                        if item.destination_id not in reachable:
-                            reachable.add(item.destination_id)
-                            to_visit.append(item.destination_id)
+            destination_ids += _decision_destination_ids(current_node)
 
-    unreachable_nodes = [node_id for node_id in nodes if node_id not in reachable]
-    if unreachable_nodes:
-        raise GraphValidationError(
-            f'The following nodes are not reachable from the start node: {unreachable_nodes}.' + how_to_suppress
-        )
+        for destination_id in destination_ids:
+            if destination_id not in reachable:
+                reachable.add(destination_id)
+                to_visit.append(destination_id)
+
+    return reachable
 
 
 def _flatten_paths(
@@ -1903,24 +2203,10 @@ def _flatten_paths(
     # A FIFO queue keeps each source's edges, and so a broadcast fork's branches, in the order they were added.
     paths_to_handle: deque[tuple[NodeID, Path]] = deque()
 
-    def _split_at_first_fork(path: Path) -> tuple[Path, list[tuple[NodeID, Path]]]:
-        for i, item in enumerate(path.items):
-            if isinstance(item, MapMarker):
-                assert item.fork_id in nodes, 'This should have been added to the node during GraphBuilder.add'
-                upstream = Path(list(path.items[:i]) + [DestinationMarker(item.fork_id)])
-                downstream = Path(path.items[i + 1 :])
-                return upstream, [(item.fork_id, downstream)]
-
-            if isinstance(item, BroadcastMarker):
-                assert item.fork_id in nodes, 'This should have been added to the node during GraphBuilder.add'
-                upstream = Path(list(path.items[:i]) + [DestinationMarker(item.fork_id)])
-                return upstream, [(item.fork_id, p) for p in item.paths]
-        return path, []
-
     for node in new_nodes.values():
         if isinstance(node, Decision):
             for branch in node.branches:
-                upstream, downstreams = _split_at_first_fork(branch.path)
+                upstream, downstreams = _split_at_first_fork(branch.path, nodes)
                 branch.path = upstream
                 paths_to_handle.extend(downstreams)
 
@@ -1930,11 +2216,26 @@ def _flatten_paths(
 
     while paths_to_handle:
         source_id, path = paths_to_handle.popleft()
-        upstream, downstreams = _split_at_first_fork(path)
+        upstream, downstreams = _split_at_first_fork(path, nodes)
         new_edges[source_id].append(upstream)
         paths_to_handle.extend(downstreams)
 
     return new_nodes, dict(new_edges)
+
+
+def _split_at_first_fork(path: Path, nodes: dict[NodeID, AnyNode]) -> tuple[Path, list[tuple[NodeID, Path]]]:
+    for i, item in enumerate(path.items):
+        if isinstance(item, MapMarker):
+            assert item.fork_id in nodes, 'This should have been added to the node during GraphBuilder.add'
+            upstream = Path(list(path.items[:i]) + [DestinationMarker(item.fork_id)])
+            downstream = Path(path.items[i + 1 :])
+            return upstream, [(item.fork_id, downstream)]
+
+        if isinstance(item, BroadcastMarker):
+            assert item.fork_id in nodes, 'This should have been added to the node during GraphBuilder.add'
+            upstream = Path(list(path.items[:i]) + [DestinationMarker(item.fork_id)])
+            return upstream, [(item.fork_id, p) for p in item.paths]
+    return path, []
 
 
 def _normalize_forks(
@@ -1967,7 +2268,9 @@ def _normalize_forks(
         if len(edges_from_source) == 1:
             new_edges[source_id] = edges_from_source
             continue
-        new_fork = Fork[Any, Any](id=ForkID(NodeID(f'{node.id}_broadcast_fork')), is_map=False, downstream_join_id=None)
+        new_fork = Fork[Any, Any](
+            id=ForkID(_unused_node_id(f'{node.id}_broadcast_fork', new_nodes)), is_map=False, downstream_join_id=None
+        )
         new_nodes[new_fork.id] = new_fork
         new_edges[source_id] = [Path(items=[DestinationMarker(new_fork.id)])]
         new_edges[new_fork.id] = edges_from_source
@@ -2000,33 +2303,18 @@ def _collect_dominating_forks(
 
     fork_ids: set[NodeID] = set(start_ids)
     for source_id in nodes:
-        working_source_id = source_id
         node = graph_nodes.get(source_id)
 
         if isinstance(node, Fork):
             fork_ids.add(node.id)
 
-        def _handle_path(path: Path, last_source_id: NodeID):
-            """Process a path and collect edges and fork information.
-
-            Args:
-                path: The path to process
-                last_source_id: The current source node ID
-            """
-            for item in path.items:  # pragma: no branch
-                # No need to handle MapMarker or BroadcastMarker here as these should have all been removed
-                # by the call to `_flatten_paths`
-                if isinstance(item, DestinationMarker):
-                    edges[last_source_id].append(item.destination_id)
-                    # Destinations should only ever occur as the last item in the list, so no need to update the working_source_id
-                    break
-
-        if isinstance(node, Decision):
-            for branch in node.branches:
-                _handle_path(branch.path, working_source_id)
-        else:
-            for path in graph_edges_by_source.get(source_id, []):
-                _handle_path(path, source_id)
+        paths = (
+            [branch.path for branch in node.branches]
+            if isinstance(node, Decision)
+            else graph_edges_by_source.get(source_id, [])
+        )
+        for path in paths:
+            _add_path_edge(edges, path, source_id)
 
     finder = ParentForkFinder(
         nodes=nodes,
@@ -2059,6 +2347,17 @@ Join {join.id!r} in this graph has no dominating fork in this graph.""")
         dominating_forks[join.id] = dominating_fork
 
     return dominating_forks
+
+
+def _add_path_edge(edges: dict[NodeID, list[NodeID]], path: Path, source_id: NodeID) -> None:
+    """Record the edge from `source_id` to the destination a path ends at."""
+    for item in path.items:  # pragma: no branch
+        # No need to handle MapMarker or BroadcastMarker here as these should have all been removed
+        # by the call to `_flatten_paths`
+        if isinstance(item, DestinationMarker):
+            edges[source_id].append(item.destination_id)
+            # Destinations should only ever occur as the last item in the list
+            break
 
 
 def _compute_intermediate_join_nodes(
@@ -2111,18 +2410,31 @@ def _replace_placeholder_node_ids(nodes: dict[NodeID, AnyNode], edges_by_source:
 def _build_placeholder_node_id_remapping(nodes: dict[NodeID, AnyNode]) -> dict[NodeID, NodeID]:
     """The determinism of the generated remapping here is dependent on the determinism of the ordering of the `nodes` dict.
 
+    A generated ID never takes one that another node already uses, so no node silently replaces another.
+
     Note: If we want to generate more interesting names, we could try to make use of information about the edges
     into/out of the relevant nodes. I'm not sure if there's a good use case for that though so I didn't bother for now.
     """
-    counter = Counter[str]()
     remapping: dict[NodeID, NodeID] = {}
+    occupied = {node_id for node_id in nodes if replace_placeholder_id(node_id) == node_id}
     for node_id in nodes.keys():
         replaced_node_id = replace_placeholder_id(node_id)
         if replaced_node_id == node_id:
             continue
-        counter[replaced_node_id] = count = counter[replaced_node_id] + 1
-        remapping[node_id] = NodeID(f'{replaced_node_id}_{count}' if count > 1 else replaced_node_id)
+        new_node_id = _unused_node_id(replaced_node_id, occupied)
+        occupied.add(new_node_id)
+        remapping[node_id] = new_node_id
     return remapping
+
+
+def _unused_node_id(label: str, used: Container[NodeID]) -> NodeID:
+    """Return `label`, or else the first of `label_2`, `label_3`, ... that is not in `used`."""
+    node_id = NodeID(label)
+    count = 1
+    while node_id in used:
+        count += 1
+        node_id = NodeID(f'{label}_{count}')
+    return node_id
 
 
 def _update_node_with_id_remapping(node: AnyNode, node_id_remapping: dict[NodeID, NodeID]) -> AnyNode:
@@ -2179,6 +2491,42 @@ StateDiagramDirection = Literal['TB', 'LR', 'RL', 'BT']
 - `'BT'`: Bottom to top
 """
 
+_YAML_UNSAFE_TITLE = re.compile(
+    r"""
+    # not allowed in a plain scalar, or changed when read back
+    ^[ ] | [ ]$ | :(?:[ ]|$) | [ ]\# | ^[-?:](?:[ ]|$) | ^[,\[\]{}\#&*!|>'"%@`]
+    | [^\x20-\x7e\xa0-\u2027\u202a-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]
+    # read back as a boolean, null, merge or value key
+    | ^(?:yes|Yes|YES|no|No|NO|true|True|TRUE|false|False|FALSE|on|On|ON|off|Off|OFF|~|null|Null|NULL|<<|=)$
+    # read back as a number
+    | ^[-+]?(?:0b[01_]+|0x[0-9a-fA-F_]+|0[0-7_]+|0|[1-9][0-9_]*(?::[0-5]?[0-9])*)$
+    | ^(?:[-+]?[0-9][0-9_]*\.[0-9_]*(?:[eE][-+][0-9]+)?|\.[0-9][0-9_]*(?:[eE][-+][0-9]+)?)$
+    | ^[-+]?(?:[0-9][0-9_]*(?::[0-5]?[0-9])+\.[0-9_]*|\.(?:inf|Inf|INF))$
+    | ^\.(?:nan|NaN|NAN)$
+    # numbers to Mermaid's YAML 1.2 readers only, such as `08`, `0o7`, `+.5` and `1e5`
+    | ^[-+]?(?:0o[0-7]+|(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][-+]?[0-9]+)?)$
+    # with `_` separators, which Mermaid 11 skips, such as `09_30`
+    | ^(?:[-+]?(?:0o[0-7_]+|[0-9][0-9_]*(?:\.[0-9_]*)?(?:[eE][-+]?[0-9]+)?)|\.[0-9_]+(?:[eE][-+]?[0-9]+)?)(?<!_)$
+    # read back as a date or timestamp
+    | ^[0-9]{4}-[0-9][0-9]-[0-9][0-9]$
+    | ^[0-9]{4}-[0-9][0-9]?-[0-9][0-9]?(?:[Tt]|[ ]+)[0-9][0-9]?:[0-9][0-9]:[0-9][0-9](?:\.[0-9]*)?(?:[ ]*(?:Z|[-+][0-9][0-9]?(?::[0-9][0-9])?))?$
+    """,
+    re.VERBOSE,
+)
+"""Matches a title that PyYAML (YAML 1.1) or Mermaid (YAML 1.2) would not read back unchanged if written unquoted."""
+
+_YAML_QUOTED_TITLE = re.compile(
+    r"""[ ]*(?:
+    "(?:[^"\\]|\\(?:[0abtnvfre "/\\N_LP\t\n]|x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}))*"
+    | '(?:[^']|'')*'
+    )[ ]*""",
+    re.VERBOSE,
+)
+"""Matches a title that is already a quoted YAML scalar, written as it is so that its quotes aren't displayed."""
+
+_YAML_RAW_FORBIDDEN_CHARS = re.compile(r'[\x7f-\x9f\u2028\u2029\ud800-\udfff\ufffe\uffff]')
+"""Matches the characters a JSON string may hold raw but a double-quoted YAML scalar may not."""
+
 NodeKind = Literal['broadcast', 'map', 'join', 'start', 'end', 'step', 'decision']
 
 
@@ -2201,58 +2549,53 @@ class MermaidEdge:
     label: str | None
 
 
-def build_mermaid_graph(  # noqa: C901
+def build_mermaid_graph(
     graph_nodes: dict[NodeID, AnyNode], graph_edges_by_source: dict[NodeID, list[Path]]
 ) -> MermaidGraph:
     """Build a mermaid graph."""
-    nodes: list[MermaidNode] = []
+    nodes = [_mermaid_node(node_id, node) for node_id, node in graph_nodes.items()]
     edges_by_source: dict[str, list[MermaidEdge]] = defaultdict(list)
-
-    def _collect_edges(path: Path, last_source_id: NodeID) -> None:
-        working_label: str | None = None
-        for item in path.items:
-            assert not isinstance(item, MapMarker | BroadcastMarker), 'These should be removed during Graph building'
-            if isinstance(item, LabelMarker):
-                working_label = item.label
-            elif isinstance(item, DestinationMarker):
-                edges_by_source[last_source_id].append(MermaidEdge(last_source_id, item.destination_id, working_label))
-
-    for node_id, node in graph_nodes.items():
-        kind: NodeKind
-        label: str | None = None
-        note: str | None = None
-        if isinstance(node, StartNode):
-            kind = 'start'
-        elif isinstance(node, EndNode):
-            kind = 'end'
-        elif isinstance(node, Step):
-            kind = 'step'
-            label = node.label
-        elif isinstance(node, Join):
-            kind = 'join'
-        elif isinstance(node, Fork):
-            kind = 'map' if node.is_map else 'broadcast'
-        elif isinstance(node, Decision):
-            kind = 'decision'
-            note = node.note
-        else:
-            assert_never(node)
-
-        source_node = MermaidNode(id=node_id, kind=kind, label=label, note=note)
-        nodes.append(source_node)
 
     for k, v in graph_edges_by_source.items():
         for path in v:
-            _collect_edges(path, k)
+            _collect_mermaid_edges(edges_by_source, path, k)
 
     for node in graph_nodes.values():
         if isinstance(node, Decision):
             for branch in node.branches:
-                _collect_edges(branch.path, node.id)
+                _collect_mermaid_edges(edges_by_source, branch.path, node.id)
 
     # Add edges in the same order that we added nodes
     edges: list[MermaidEdge] = sum([edges_by_source.get(node.id, []) for node in nodes], list[MermaidEdge]())
     return MermaidGraph(nodes, edges)
+
+
+def _mermaid_node(node_id: NodeID, node: AnyNode) -> MermaidNode:
+    match node:
+        case StartNode():
+            return MermaidNode(id=node_id, kind='start', label=None, note=None)
+        case EndNode():
+            return MermaidNode(id=node_id, kind='end', label=None, note=None)
+        case Step():
+            return MermaidNode(id=node_id, kind='step', label=node.label, note=None)
+        case Join():
+            return MermaidNode(id=node_id, kind='join', label=None, note=None)
+        case Fork():
+            return MermaidNode(id=node_id, kind='map' if node.is_map else 'broadcast', label=None, note=None)
+        case Decision():
+            return MermaidNode(id=node_id, kind='decision', label=None, note=node.note)
+        case _:
+            assert_never(node)
+
+
+def _collect_mermaid_edges(edges_by_source: dict[str, list[MermaidEdge]], path: Path, last_source_id: NodeID) -> None:
+    working_label: str | None = None
+    for item in path.items:
+        assert not isinstance(item, MapMarker | BroadcastMarker), 'These should be removed during Graph building'
+        if isinstance(item, LabelMarker):
+            working_label = item.label
+        elif isinstance(item, DestinationMarker):
+            edges_by_source[last_source_id].append(MermaidEdge(last_source_id, item.destination_id, working_label))
 
 
 @dataclass
@@ -2273,6 +2616,12 @@ class MermaidGraph:
     ):
         lines: list[str] = []
         if title:
+            if not _YAML_QUOTED_TITLE.fullmatch(title) and _YAML_UNSAFE_TITLE.search(title):
+                # A JSON string is a double-quoted YAML scalar, except for characters YAML doesn't allow raw.
+                title = _YAML_RAW_FORBIDDEN_CHARS.sub(
+                    lambda match: f'\\u{ord(match[0]):04x}',
+                    json.dumps(title, ensure_ascii=False),
+                )
             lines = ['---', f'title: {title}', '---']
         lines.append('stateDiagram-v2')
         if direction is not None:
@@ -2281,25 +2630,7 @@ class MermaidGraph:
         nodes, edges = _topological_sort(self.nodes, self.edges)
         for node in nodes:
             # List all nodes in order they were created
-            node_lines: list[str] = []
-            if node.kind == 'start' or node.kind == 'end':
-                pass  # Start and end nodes use special [*] syntax in edges
-            elif node.kind == 'step':
-                line = f'  {node.id}'
-                if node.label:
-                    line += f': {node.label}'
-                node_lines.append(line)
-            elif node.kind == 'join':
-                node_lines = [f'  state {node.id} <<join>>']
-            elif node.kind == 'broadcast' or node.kind == 'map':
-                node_lines = [f'  state {node.id} <<fork>>']
-            elif node.kind == 'decision':
-                node_lines = [f'  state {node.id} <<choice>>']
-                if node.note:
-                    node_lines.append(f'  note right of {node.id}\n    {node.note}\n  end note')
-            else:  # pragma: no cover
-                assert_never(node.kind)
-            lines.extend(node_lines)
+            lines.extend(_mermaid_node_lines(node))
 
         lines.append('')
 
@@ -2313,6 +2644,28 @@ class MermaidGraph:
             lines.append(edge_line)
 
         return '\n'.join(lines)
+
+
+def _mermaid_node_lines(node: MermaidNode) -> list[str]:
+    match node.kind:
+        case 'start' | 'end':
+            return []  # Start and end nodes use special [*] syntax in edges
+        case 'step':
+            line = f'  {node.id}'
+            if node.label:
+                line += f': {node.label}'
+            return [line]
+        case 'join':
+            return [f'  state {node.id} <<join>>']
+        case 'broadcast' | 'map':
+            return [f'  state {node.id} <<fork>>']
+        case 'decision':
+            node_lines = [f'  state {node.id} <<choice>>']
+            if node.note:
+                node_lines.append(f'  note right of {node.id}\n    {node.note}\n  end note')
+            return node_lines
+        case _:
+            assert_never(node.kind)
 
 
 def _topological_sort(

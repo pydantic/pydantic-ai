@@ -5,13 +5,18 @@ import inspect
 import warnings
 from collections.abc import Awaitable, Callable, Generator, Sequence
 from contextlib import contextmanager, suppress
+from datetime import timedelta
 from functools import partial
+from numbers import Number
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any, TypeGuard, TypeVar
 
 import anyio
 import logfire_api
+from pydantic import TypeAdapter
 from typing_extensions import ParamSpec, TypeIs
+
+from pydantic_ai._utils import is_str_dict
 
 # Optional, not a dependency: it used to arrive only transitively, and AnyIO dropped it in 4.12.
 try:
@@ -52,6 +57,19 @@ def is_set(t_or_unset: T | Unset) -> TypeIs[T]:
     return t_or_unset is not UNSET
 
 
+_DURATION_ADAPTER = TypeAdapter(float | timedelta)
+
+
+def decode_duration(value: timedelta | float | str) -> timedelta:
+    """Decode a `timedelta`, a number of seconds, or an ISO-8601 duration string like `'PT5S'`.
+
+    Serialized datasets store `timedelta` durations as ISO-8601 strings, and spec loading passes them through
+    unvalidated, so duration fields can hold any of these forms.
+    """
+    decoded = _DURATION_ADAPTER.validate_python(value)
+    return decoded if isinstance(decoded, timedelta) else timedelta(seconds=decoded)
+
+
 def get_unwrapped_function_name(func: Callable[..., Any]) -> str:
     """Get the name of a function, unwrapping partials and decorators.
 
@@ -80,6 +98,24 @@ def get_unwrapped_function_name(func: Callable[..., Any]) -> str:
             return f'{type(func).__qualname__}.__call__'
         else:
             raise e
+
+
+def get_unwrapped_task_name(task: Callable[..., Any]) -> str:
+    """Get the name of a task, like `get_unwrapped_function_name`, also naming a wrapper around a callable instance.
+
+    A wrapper that `get_unwrapped_function_name` can't name, like a `functools.partial` around an instance of a type
+    with `__call__`, is named after the callable it wraps.
+
+    Raises:
+        AttributeError: If neither the task nor any callable it wraps has a name.
+    """
+    try:
+        return get_unwrapped_function_name(task)
+    except AttributeError:
+        wrapped = task.func if isinstance(task, partial) else getattr(task, '__wrapped__', None)
+        if wrapped is None:
+            raise
+        return get_unwrapped_task_name(wrapped)
 
 
 def get_function_serialization_name(func: Callable[..., Any]) -> str | None:
@@ -146,8 +182,10 @@ def run_until_complete(coro: Awaitable[T]) -> T:
     If the caller interrupts `loop.run_until_complete()` (e.g. by pressing Ctrl-C, raising
     `KeyboardInterrupt`) while `coro` is suspended, asyncio leaves its task pending with its
     `async with`/`finally` blocks un-run, leaking the task and any open connections. We cancel
-    *our own* task and drive its cleanup to completion before re-raising, without touching any
-    other tasks on the (caller-owned) loop.
+    the task driving `coro` and drive its cleanup to completion before re-raising, without touching
+    any other tasks on the (caller-owned) loop. An `asyncio.Task` or `asyncio.Future` passed in is
+    that task, so a drive that fails before it completes, such as one attempted inside an already
+    running event loop, cancels it.
     """
     loop = get_event_loop()
     task = asyncio.ensure_future(coro, loop=loop)
@@ -206,3 +244,30 @@ else:
             warnings.filterwarnings('ignore', category=LogfireNotConfiguredWarning)
             with _logfire.span(*args, **kwargs) as span:
                 yield span
+
+
+def check_min_assertion_pass_rate(min_assertion_pass_rate: float | None) -> None:
+    """Raise a `ValueError` unless the minimum assertion pass rate is `None` or between 0 and 1."""
+    if min_assertion_pass_rate is not None and not 0 <= min_assertion_pass_rate <= 1:
+        raise ValueError('`min_assertion_pass_rate` must be between 0 and 1.')
+
+
+def is_list_or_tuple(obj: object) -> TypeGuard[list[object] | tuple[object, ...]]:
+    """Check if `obj` is a list or a tuple, narrowing its items to `object`."""
+    return isinstance(obj, list | tuple)
+
+
+def pairs_bool_with_number(actual: object, expected: object) -> bool:
+    """Whether two values that compare equal pair a boolean with a number anywhere, as `True == 1` does."""
+    # An explicit stack, so that walking deeply nested JSON can't raise `RecursionError`.
+    pairs = [(actual, expected)]
+    while pairs:
+        left, right = pairs.pop()
+        if isinstance(left, bool) != isinstance(right, bool):
+            if isinstance(left, Number) and isinstance(right, Number):
+                return True
+        elif is_str_dict(left) and is_str_dict(right):
+            pairs.extend((value, right[key]) for key, value in left.items())
+        elif is_list_or_tuple(left) and is_list_or_tuple(right):
+            pairs.extend(zip(left, right))
+    return False

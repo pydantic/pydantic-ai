@@ -1,4 +1,5 @@
 from copy import deepcopy
+from datetime import timedelta
 from typing import Annotated, Literal, cast, get_args
 
 import pytest
@@ -34,6 +35,7 @@ with try_import() as imports_successful:
         BEDROCK_GEO_PREFIXES,
         BedrockJsonSchemaTransformer,
         BedrockProvider,
+        _BedrockMiniMaxJsonSchemaTransformer,  # pyright: ignore[reportPrivateUsage]
         remove_bedrock_geo_prefix,
     )
 
@@ -95,6 +97,29 @@ def test_bedrock_provider_timeout(env: TestEnv):
     config = cast(BedrockRuntimeClient, provider.client).meta.config
     assert config.read_timeout == 1  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
     assert config.connect_timeout == 1  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+
+
+def test_bedrock_provider_zero_timeout_argument_falls_back(env: TestEnv, monkeypatch: pytest.MonkeyPatch):
+    """botocore rejects a timeout of 0 at client creation, so `0` keeps falling back.
+
+    Not a VCR test: provider construction sends no request, so this pins the botocore client config.
+    """
+    env.set('AWS_DEFAULT_REGION', 'us-east-1')
+    monkeypatch.delenv('AWS_READ_TIMEOUT', raising=False)
+    monkeypatch.delenv('AWS_CONNECT_TIMEOUT', raising=False)
+    for zero in (0, 0.0):
+        provider = BedrockProvider(aws_read_timeout=zero, aws_connect_timeout=zero)
+        config = provider.client.meta.config
+        assert config.read_timeout == 300  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+        assert config.connect_timeout == 60  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+
+    monkeypatch.setenv('AWS_READ_TIMEOUT', '120')
+    monkeypatch.setenv('AWS_CONNECT_TIMEOUT', '30')
+    for zero in (0, 0.0):
+        provider = BedrockProvider(aws_read_timeout=zero, aws_connect_timeout=zero)
+        config = provider.client.meta.config
+        assert config.read_timeout == 120  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+        assert config.connect_timeout == 30  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
 
 
 def test_bedrock_provider_model_profile(env: TestEnv, mocker: MockerFixture):
@@ -306,7 +331,7 @@ def test_bedrock_provider_model_profile(env: TestEnv, mocker: MockerFixture):
 
     minimax_profile = provider.model_profile('minimax.minimax-m2')
     assert isinstance(minimax_profile, dict)
-    assert minimax_profile.get('json_schema_transformer', None) is BedrockJsonSchemaTransformer
+    assert minimax_profile.get('json_schema_transformer', None) is _BedrockMiniMaxJsonSchemaTransformer
     assert minimax_profile.get('supports_json_schema_output', False) is True
     assert minimax_profile.get('bedrock_supports_strict_tool_definition', False) is True
     assert minimax_profile.get('supported_native_tools', SUPPORTED_NATIVE_TOOLS) == frozenset()
@@ -329,6 +354,10 @@ def test_bedrock_provider_model_profile(env: TestEnv, mocker: MockerFixture):
     assert zai_profile.get('bedrock_supports_strict_tool_definition', False) is True
     assert zai_profile.get('supports_thinking', False) is True
     assert zai_profile.get('supported_native_tools', SUPPORTED_NATIVE_TOOLS) == frozenset()
+
+    # The `us.` inference-profile prefix is stripped before the upstream Z.AI profile is looked up.
+    provider.model_profile('us.zai.glm-5.3')
+    zai_model_profile_mock.assert_called_with('glm-5.3')
 
     # Moonshot AI's Kimi models are registered under both the `moonshot.` and `moonshotai.` prefixes.
     for kimi_model in ('moonshot.kimi-k2-thinking', 'moonshotai.kimi-k2.5'):
@@ -1199,6 +1228,26 @@ def test_bedrock_boolean_defs_preserved(definition: bool):
     original = deepcopy(schema)
     assert BedrockJsonSchemaTransformer(schema).walk() == original
     assert schema == original
+
+
+@pytest.mark.parametrize('model_name', ['global.amazon.ergo-1.0', 'us.amazon.ergo-1.0'])
+def test_ergo_profile_supports_native_output(model_name: str) -> None:
+    """Pin local profile resolution for both inference IDs, which share the recorded Converse path."""
+    profile = BedrockProvider.model_profile(model_name)
+    assert profile is not None
+    assert profile.get('supports_json_schema_output') is True
+
+
+@pytest.mark.parametrize('model_name', ['global.amazon.ergo-1.0', 'us.amazon.ergo-1.0'])
+def test_ergo_profile_caching_flags(model_name: str) -> None:
+    """Ergo caches instructions only: tool, message and marker caching stay off pending a tools-only probe."""
+    profile = BedrockProvider.model_profile(model_name)
+    assert profile is not None
+    assert profile.get('supports_cache') is True
+    assert profile.get('bedrock_supports_instruction_caching') is True
+    assert not profile.get('bedrock_supports_prompt_caching')
+    assert not profile.get('bedrock_supports_tool_caching')
+    assert profile.get('default_cache_retention') == timedelta(minutes=30)
 
 
 @pytest.mark.parametrize(

@@ -91,7 +91,7 @@ with try_import() as anthropic_imports_successful:
     from pydantic_ai.models.anthropic import AnthropicModel, AnthropicModelSettings
     from pydantic_ai.providers.anthropic import AnthropicProvider
 
-    from .models.test_anthropic import MockAnthropic, completion_message, get_mock_chat_completion_kwargs
+    from .models.mock_anthropic import MockAnthropic, completion_message, get_mock_chat_completion_kwargs
 
 pytestmark = [pytest.mark.vcr]
 
@@ -407,25 +407,22 @@ async def test_openai_spaced_tool_call_args_roundtrip_wire_stable(
         ),
     ],
 )
-async def test_anthropic_foreign_thinking_roundtrip_wire_stable(
+async def test_anthropic_carried_thinking_roundtrip_wire_stable(
     allow_model_requests: None,
     roundtrip: Callable[[list[ModelMessage]], list[ModelMessage]],
 ):
-    """Another model's thinking re-sends to Anthropic with an identical request body after a UI round-trip.
+    """Claude's unsigned thinking re-sends to Anthropic with an identical request body after a UI round-trip.
 
-    Anthropic can't replay a foreign `ThinkingPart` natively, so it sends it as text in an
+    Anthropic can't replay a `ThinkingPart` without a signature natively, so it sends it as text in an
     `<assistant_thinking>` tag. UI adapters deliberately don't round-trip `ModelResponse.model_name` or
     `provider_name`, so the tag must not be rendered from them, or the re-sent prefix misses the cache.
     """
     history: list[ModelMessage] = [
         ModelRequest(parts=[UserPromptPart('What is 17 * 23?')]),
         ModelResponse(
-            parts=[
-                ThinkingPart('17 * 23 is 391.', signature='openai-signature', provider_name='openai'),
-                TextPart('391'),
-            ],
-            model_name='gpt-5.2',
-            provider_name='openai',
+            parts=[ThinkingPart('17 * 23 is 391.', provider_name='anthropic'), TextPart('391')],
+            model_name='claude-sonnet-4-5',
+            provider_name='anthropic',
         ),
     ]
 
@@ -470,6 +467,12 @@ async def test_anthropic_foreign_thinking_roundtrip_wire_stable(
             ],
             '0.1.11',
             id='retry',
+            marks=pytest.mark.skipif(
+                not ag_ui_reasoning_successful(),
+                # Before 0.1.11 the installed SDK has no `encrypted_value`, so the feedback reloads as plain user
+                # text without the frame marker its fence was sent with (`dump_messages` warns about this).
+                reason='ag-ui-protocol < 0.1.11 (no `encrypted_value` carrier)',
+            ),
         ),
     ],
 )

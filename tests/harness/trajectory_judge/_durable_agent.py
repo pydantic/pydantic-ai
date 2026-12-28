@@ -2,18 +2,19 @@
 
 from __future__ import annotations
 
-from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, SystemPromptPart, TextPart, ToolCallPart
+from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models import Model
 from pydantic_ai.models.function import AgentInfo
-from pydantic_ai_harness.trajectory_judge import TrajectoryJudge
+from pydantic_ai_harness.trajectory_judge import JudgeSteeringPart, TrajectoryJudge
 
 judge_calls: list[str] = []
 
 
 def judge_respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-    prompt = str(messages[-1])
+    prompt = str(messages[-1].parts)
     judge_calls.append(prompt)
-    if 'steered' in prompt:
+    # The judge's earlier steer, as the trajectory it is shown labels it.
+    if 'trajectory_judge.feedback' in prompt:
         return ModelResponse(parts=[ToolCallPart('final_result_AllGood', {})])
     return ModelResponse(parts=[ToolCallPart('final_result_Steer', {'message': 'Cite the file you read.'})])
 
@@ -39,5 +40,5 @@ def steering(messages: list[ModelMessage]) -> list[str]:
         for message in messages
         if isinstance(message, ModelRequest)
         for part in message.parts
-        if isinstance(part, SystemPromptPart)
+        if isinstance(part, JudgeSteeringPart)
     ]

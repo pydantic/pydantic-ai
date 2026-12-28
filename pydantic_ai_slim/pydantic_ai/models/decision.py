@@ -2,13 +2,15 @@ from __future__ import annotations as _annotations
 
 import dataclasses
 import json
+import warnings
 from abc import abstractmethod
-from collections.abc import AsyncGenerator, AsyncIterator, Collection, Mapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Collection, Iterable, Mapping, Sequence
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from decimal import Decimal
 from functools import cached_property
+from math import isfinite
 from typing import Any, ClassVar, Literal, TypeAlias, assert_never, cast
 
 from opentelemetry.trace import INVALID_SPAN, Span, SpanKind
@@ -18,21 +20,26 @@ from pydantic_core import to_jsonable_python
 from typing_extensions import deprecated
 
 from .. import _utils, usage
+from .._deferred_capabilities import DEFERRED_CAPABILITY_CATALOG_ID
 from .._instrumentation import model_attributes, open_request_policy, record_uncaught_errors, safe_to_json
-from .._json_schema import InlinedValues
-from .._output import DEFAULT_OUTPUT_TOOL_DESCRIPTION, DEFAULT_OUTPUT_TOOL_NAME
+from .._json_schema import InlinedValues, definition_key
+from .._output import DEFAULT_OUTPUT_TOOL_DESCRIPTION
 from .._run_context import RunContext
 from .._warnings import PydanticAIDeprecationWarning
-from ..exceptions import ModelAPIError, UnexpectedModelBehavior, UserError
+from ..exceptions import ModelAPIError, PartialRubricWarning, UnexpectedModelBehavior, UserError
 from ..messages import (
+    ERROR_OUTCOMES,
     BaseToolReturnPart,
     BinaryContent,
     CachePoint,
+    CapabilityInstructionSource,
     CompactionPart,
     FilePart,
     ImageUrl,
     InstructionBaselinePart,
     InstructionDeltaPart,
+    InstructionId,
+    InstructionPart,
     ModelMessage,
     ModelRequest,
     ModelRequestPart,
@@ -52,9 +59,12 @@ from ..messages import (
     ToolCallPart,
     ToolReturnPart,
     UserPromptPart,
+    _tool_return_items_json,  # pyright: ignore[reportPrivateUsage]
     _translate_legacy_retry_part,  # pyright: ignore[reportPrivateUsage]
     is_multi_modal_content,
+    tool_return_ta,
 )
+from ..output import DEFAULT_OUTPUT_TOOL_NAME
 from ..profiles import ModelProfile, merge_profile
 from ..profiles.decision import DecisionModelProfile
 from ..providers import InterfaceClient
@@ -62,15 +72,16 @@ from ..settings import ModelSettings
 from ..tools import ToolDefinition
 from ..usage import RequestUsage
 from . import (
+    DeferredCapabilityEntry,
     Model,
     ModelRequestParameters,
     StreamedResponse,
+    _download_item,  # pyright: ignore[reportPrivateUsage]
     _unconverted_speech_part_error,  # pyright: ignore[reportPrivateUsage]
     _unprepared_part_error,  # pyright: ignore[reportPrivateUsage]
     _UnpreparedPart,  # pyright: ignore[reportPrivateUsage]
     _unprojected_instruction_delta_error,  # pyright: ignore[reportPrivateUsage]
     check_allow_model_requests,
-    download_item,
 )
 
 __all__ = (
@@ -133,7 +144,7 @@ class ScoreQuestion:
     """A question that scores the state against ordered levels."""
 
     criteria: list[JsonValue]
-    """One description per level, starting at zero."""
+    """One description per level, in level order. The first is the lowest level, whatever number the field gives it."""
     instructions: JsonValue = None
     """What to decide about the state."""
     type: Literal['score'] = 'score'
@@ -251,6 +262,11 @@ def _wire(value: DecisionQuestion | DecisionAnswer) -> dict[str, Any]:
     return wire
 
 
+def _text(value: JsonValue) -> str:  # pyright: ignore[reportUnusedFunction]
+    """A protocol value as the text an API takes: a string as it is, anything else as JSON."""
+    return value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+
+
 def _half_unit(value: Decimal, float_tolerance: Decimal) -> Decimal:
     """How far a displayed value may be from the one it stands for.
 
@@ -261,7 +277,7 @@ def _half_unit(value: Decimal, float_tolerance: Decimal) -> Decimal:
     return max(Decimal(1).scaleb(-max(2, -int(value.as_tuple().exponent))) / 2, float_tolerance)
 
 
-def _probability_bounds(  # pyright: ignore[reportUnusedFunction]
+def _probability_bounds(
     probabilities: Collection[float], *, float_tolerance: Decimal = Decimal(0)
 ) -> tuple[list[Decimal], list[Decimal]]:
     """The bounded rounding intervals of the displayed probabilities, using at least two decimal places.
@@ -276,7 +292,7 @@ def _probability_bounds(  # pyright: ignore[reportUnusedFunction]
     return lower, upper
 
 
-def _score_fits(  # pyright: ignore[reportUnusedFunction]
+def _score_fits(
     lower: Sequence[Decimal], upper: Sequence[Decimal], score: float, *, float_tolerance: Decimal = Decimal(0)
 ) -> bool:
     """Whether rounded probabilities can sum to one and produce the displayed score.
@@ -300,6 +316,64 @@ def _score_fits(  # pyright: ignore[reportUnusedFunction]
         score_half_unit = _half_unit(displayed_score, float_tolerance)
         valid = displayed_score + score_half_unit >= bounds[0] and displayed_score - score_half_unit <= bounds[1]
     return valid
+
+
+# How far an unrounded probability or score may be from the exact value, on top of display rounding. Jev rounds
+# what it sends to two decimals, but a server such as vLLM, or Google's decisions API, sends a softmax and its
+# expected level unrounded, with all their float digits, and computed in float32 or float64: their sum is one, and
+# the score their mean, only within that arithmetic's error, which float32 puts near 1e-7. A wrong answer is off by
+# far more than this.
+_FLOAT_TOLERANCE = Decimal('1e-6')
+
+
+def _answer_fits(question: DecisionQuestion, answer: DecisionAnswer) -> bool:  # pyright: ignore[reportUnusedFunction]
+    """Whether `answer` is a valid answer to `question`, from a backend that may round or send unrounded floats."""
+    match question:
+        case NoulQuestion():
+            return isinstance(answer, NoulAnswer) and isfinite(answer.noul) and 0 <= answer.noul <= 1
+        case ChoiceQuestion():
+            return (
+                isinstance(answer, ChoiceAnswer)
+                and answer.choice in question.criteria
+                and answer.probabilities.keys() == question.criteria.keys()
+                and _probabilities_fit(answer)
+            )
+        case ScoreQuestion():
+            return isinstance(answer, ScoreAnswer) and _score_answer_fits(question, answer)
+        case _:
+            assert_never(question)
+
+
+def _probabilities_fit(answer: ChoiceAnswer | ScoreAnswer) -> bool:
+    """Whether an answer's confidence and probabilities are probabilities, and its probabilities sum to one."""
+    probabilities = answer.probabilities.values()
+    # Jev displays probabilities to two decimal places, so each may differ by half a unit, which also
+    # covers the float error of a backend that sends them unrounded.
+    return (
+        isfinite(answer.confidence)
+        and 0 <= answer.confidence <= 1
+        and all(isfinite(p) and 0 <= p <= 1 for p in probabilities)
+        and abs(sum(probabilities) - 1) <= float(_FLOAT_TOLERANCE) + len(answer.probabilities) * 0.005
+    )
+
+
+def _score_answer_fits(question: ScoreQuestion, answer: ScoreAnswer) -> bool:
+    """Whether a score answer rates the rubric's levels, and its score is one its probabilities could produce."""
+    levels = set(range(len(question.criteria)))
+    if not (
+        answer.probabilities.keys() == levels
+        and (not answer.legend or answer.legend.keys() == levels)
+        and isfinite(answer.score)
+        and 0 <= answer.score <= len(question.criteria) - 1
+        and _probabilities_fit(answer)
+    ):
+        return False
+    # A displayed score and its probabilities may each be rounded, or carry float error. Check
+    # whether any distribution within their intervals could produce that score, using at least
+    # Jev's two decimals and never less than the float tolerance.
+    probabilities_by_level: list[float] = [answer.probabilities[level] for level in range(len(question.criteria))]
+    lower, upper = _probability_bounds(probabilities_by_level, float_tolerance=_FLOAT_TOLERANCE)
+    return _score_fits(lower, upper, answer.score, float_tolerance=_FLOAT_TOLERANCE)
 
 
 _UNSUPPORTED_FIELD_HINT = (
@@ -488,6 +562,9 @@ class DecisionModel(Model[InterfaceClient]):
       [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel] to hand to a language model. A pick below
       `decision_route_threshold`, when set, is raised as [`UnsureRoute`][pydantic_ai.models.decision.UnsureRoute]
       the same way.
+    - An [on-demand capability](https://pydantic.dev/docs/ai/capabilities/on-demand/) is a route of its own, under
+      its `id` and described by its `description`, and picking it loads it. The catalog that lists them for a
+      language model is left out of the framing.
     - Each field's confidence, the full distribution of each pick-one and rubric, and the route pick are reported
       in [`ModelResponse.provider_details`][pydantic_ai.messages.ModelResponse.provider_details].
 
@@ -503,9 +580,19 @@ class DecisionModel(Model[InterfaceClient]):
     """
 
     # A decision model writes no text and makes at most one tool call, so `max_tokens`, `stop_sequences` and
-    # `parallel_tool_calls` hold without being sent and are not listed.
+    # `parallel_tool_calls` hold without being sent and are not listed. It never cites, so `citations` is listed.
     unsupported_settings = frozenset(
-        {'frequency_penalty', 'logit_bias', 'presence_penalty', 'seed', 'service_tier', 'temperature', 'top_k', 'top_p'}
+        {
+            'citations',
+            'frequency_penalty',
+            'logit_bias',
+            'presence_penalty',
+            'seed',
+            'service_tier',
+            'temperature',
+            'top_k',
+            'top_p',
+        }
     )
 
     supports_image_input: ClassVar[bool] = False
@@ -544,8 +631,8 @@ class DecisionModel(Model[InterfaceClient]):
     max_score_levels: ClassVar[int | None] = None
     """The most levels the backend accepts in one rubric, or `None` for no limit.
 
-    The profile's `decision_max_score_levels` takes precedence where it is set. Whole numbers from 0 with more levels than this are not a rubric, so a field of them is asked as a pick-one
-    instead, and counts against `max_choice_options`.
+    The profile's `decision_max_score_levels` takes precedence where it is set. A rubric with more levels than this is a [`UserError`][pydantic_ai.exceptions.UserError] before a request is sent.
+    Unmarked whole numbers from 0 with more levels than this are a pick-one, and count against `max_choice_options`.
     """
 
     requires_instructions: ClassVar[bool] = False
@@ -561,6 +648,8 @@ class DecisionModel(Model[InterfaceClient]):
     # Retry feedback is a step taken for the prompt, so it goes along as a `retry` entry: translated, a validation
     # error would become the user text judged as the request, and a `ModelRetry` message a system prompt.
     _renders_retry_feedback = True
+    # A summary is a `summary` entry, not user text the decision would judge as the request.
+    _renders_compaction_summary = True
 
     @cached_property
     def profile(self) -> ModelProfile:
@@ -590,6 +679,28 @@ class DecisionModel(Model[InterfaceClient]):
                 supports_video_input=False,
             ),
         )
+
+    def prepare_messages(
+        self,
+        messages: list[ModelMessage],
+        model_request_parameters: ModelRequestParameters | None = None,
+    ) -> list[ModelMessage]:
+        """Pre-process the history as [`Model.prepare_messages`][pydantic_ai.models.Model.prepare_messages] does.
+
+        Changes to the deferred capability catalog are left out first: the capabilities are offered as routes of
+        their own, so a catalog that changed since the conversation began, such as one with a capability added
+        between runs, would otherwise reach the state as a system message repeating every description.
+        """
+        if model_request_parameters is not None and _loads_capabilities(model_request_parameters):
+            messages = _without_catalog_changes(messages)
+        return super().prepare_messages(messages, model_request_parameters)
+
+    def _replays_native_tool_part(
+        self, response: ModelResponse, part: NativeToolCallPart | NativeToolReturnPart
+    ) -> bool:
+        # The state reads every native tool call and result as a tool entry, its images included, whichever provider
+        # ran it, so none goes as a function tool call.
+        return True
 
     @abstractmethod
     async def decide(self, request: DecisionRequest, model_settings: DecisionModelSettings) -> DecisionResponse:
@@ -682,11 +793,14 @@ class DecisionModel(Model[InterfaceClient]):
         model_settings, model_request_parameters = self.prepare_request(model_settings, model_request_parameters)
         output_tools, hand_offs = _output_tools(model_request_parameters)
         # A withheld tool is not on any wire; one revealed through the history is, and the model sees the history.
-        function_tools = [
-            tool
-            for tool in model_request_parameters.function_tools
-            if model_request_parameters.visibility_of(tool.name) != 'withheld'
-        ]
+        function_tools = _capability_routes(
+            [
+                tool
+                for tool in model_request_parameters.function_tools
+                if model_request_parameters.visibility_of(tool.name) != 'withheld'
+            ],
+            model_request_parameters.deferred_capabilities,
+        )
         offered = [*hand_offs, *function_tools]
         tools, done = _tools_left(messages, offered)
         routes = _route_labels(output_tools, tools, output_name)
@@ -786,7 +900,11 @@ class DecisionModel(Model[InterfaceClient]):
     ) -> str | None:
         """The agent's instructions as one text, which the questions carry, or `None` without any."""
         instruction_parts = self._get_instruction_parts(messages, model_request_parameters) or []
-        return '\n\n'.join(part.content for part in instruction_parts) or None
+        loads_capabilities = _loads_capabilities(model_request_parameters)
+        return (
+            '\n\n'.join(part.content for part in instruction_parts if not (loads_capabilities and _catalog(part)))
+            or None
+        )
 
     def _unasked_route(
         self, route: ToolDefinition, label: str, probability: float, instructions: str | None, limits: _Limits
@@ -855,7 +973,7 @@ class DecisionModel(Model[InterfaceClient]):
             if isinstance(item, BinaryContent):
                 images.append(item)
             else:
-                downloaded = await download_item(item, data_format='bytes')
+                downloaded = await _download_item(item, data_format='bytes')
                 image = BinaryContent(
                     downloaded['data'], media_type=downloaded['data_type'], vendor_metadata=item.vendor_metadata
                 )
@@ -1260,7 +1378,7 @@ def _answers(
             case ChoiceQuestion(), ChoiceAnswer():
                 _read_choice(read, name, prop, properties[name], none_option, answer)
             case ScoreQuestion(), ScoreAnswer():
-                _read_score(read, name, answer)
+                _read_score(read, name, prop, answer)
             case _:
                 raise UnexpectedModelBehavior(f'Unexpected answer from the model for output field {name!r}: {answer!r}')
     _leave_out_unanswered(read.args, properties, defaulted)
@@ -1344,14 +1462,16 @@ def _read_choice(
     read.probabilities[name] = answer.probabilities
 
 
-def _read_score(read: _ReadAnswers, name: str, answer: ScoreAnswer) -> None:
+def _read_score(read: _ReadAnswers, name: str, prop: dict[str, Any], answer: ScoreAnswer) -> None:
     # `score` is a position along the rubric and falls between levels. The answer has to be one of them,
     # so it is rounded to the nearest; the likeliest level would throw away the ordering that makes a
-    # rubric a rubric. A half goes up, unlike `round`.
-    _set(read.args, name, min(int(answer.score + 0.5), max(answer.probabilities)))
+    # rubric a rubric. A half goes up, unlike `round`. The position counts from the lowest level, which is
+    # not 0 on a rubric numbered from 1, so it is shifted into the field's own numbers on the way out.
+    lowest = min(_options(prop) or {0: None})
+    _set(read.args, name, lowest + min(int(answer.score + 0.5), max(answer.probabilities)))
     read.confidence[name] = read.by_question[name] = answer.confidence
-    read.probabilities[name] = {str(level): p for level, p in answer.probabilities.items()}
-    read.scores[name] = answer.score
+    read.probabilities[name] = {str(lowest + level): p for level, p in answer.probabilities.items()}
+    read.scores[name] = lowest + answer.score
 
 
 def _route_picked(answer: object, routes: dict[str, ToolDefinition]) -> dict[str, Any]:
@@ -1399,7 +1519,10 @@ def _fillable_outputs(
     if (
         output_tools
         and not fillable
-        and not any(_none_route(tool) or _expressible(tool, instructions, limits) for tool in offered)
+        and not any(
+            _none_route(tool) or _capability_id(tool) is not None or _expressible(tool, instructions, limits)
+            for tool in offered
+        )
     ):
         # A route the model cannot fill is a hand-off, but only while some other route is a real alternative:
         # an output type it can fill, a route with nothing to fill, or a tool whose arguments it can. With
@@ -1419,8 +1542,14 @@ def _fillable_outputs(
 def _forced_tool(
     output_tools: list[ToolDefinition], tools: list[ToolDefinition], offered: list[ToolDefinition]
 ) -> ToolDefinition | None:
-    """The one tool left to take without a choice question, once every other route on offer has returned."""
-    return tools[0] if not output_tools and len(tools) == 1 and len(offered) > 1 else None
+    """The one tool left to take without a choice question.
+
+    That is the route left once every other route on offer has returned, or a lone capability to load: loading it
+    is the only thing to do, and there is no other route to ask about.
+    """
+    if output_tools or len(tools) != 1:
+        return None
+    return tools[0] if len(offered) > 1 or _capability_id(tools[0]) is not None else None
 
 
 _REQUEST_TOKENS = 260
@@ -1576,13 +1705,104 @@ def _none_route(tool: ToolDefinition) -> bool:
 
 
 def _has_fields(tool: ToolDefinition) -> bool:
-    """Whether a route has fields for the model to fill: it is not the `None` route, and its schema has properties."""
-    return not _none_route(tool) and bool(_properties(tool.parameters_json_schema))
+    """Whether a route has fields for the model to fill.
+
+    It is not the `None` route or a capability to load, whose `id` `_capability_routes` fixed, and its schema has
+    properties.
+    """
+    return not _none_route(tool) and _capability_id(tool) is None and bool(_properties(tool.parameters_json_schema))
 
 
 def _route_args(tool: ToolDefinition) -> dict[str, Any]:
-    """The arguments to call a route with when nothing is filled: none, or the `None` a `None` route wraps."""
+    """The arguments to call a route with when nothing is filled.
+
+    None, the `None` a `None` route wraps, or the `id` of the capability a capability route loads.
+    """
+    if (capability_id := _capability_id(tool)) is not None:
+        return {'id': capability_id}
     return {name: None for name in _properties(tool.parameters_json_schema)} if _none_route(tool) else {}
+
+
+def _capability_routes(tools: list[ToolDefinition], catalog: list[DeferredCapabilityEntry]) -> list[ToolDefinition]:
+    """The tools on offer, with `load_capability` as one route per capability it can still load.
+
+    `load_capability` takes a plain string `id`, which a decision model cannot fill, so offered as it is the tool
+    could only hand off. The step's catalog, in
+    [`ModelRequestParameters.deferred_capabilities`][pydantic_ai.models.ModelRequestParameters.deferred_capabilities],
+    says which ids it can load and what each is for, and each becomes a route of its own, described by the
+    capability's description and taken on the pick alone. The route question then weighs each capability against
+    the tools and output types directly, instead of a generic "load a capability" followed by a second request
+    asking which. A capability already active, whether the model or code loaded it, is not offered again, since
+    loading it twice is refused. The loader is found by its `tool_kind`, whatever it is called. A language model's
+    `load_capability` is unchanged: the ids stay out of its schema so the tools it is sent, and the prompt cache
+    behind them, do not depend on what can be loaded.
+    """
+    if not catalog:
+        return tools
+    routes: list[ToolDefinition] = []
+    for tool in tools:
+        if tool.tool_kind != 'capability-load':
+            routes.append(tool)
+            continue
+        routes.extend(
+            replace(
+                tool,
+                description=entry.description,
+                parameters_json_schema={
+                    'type': 'object',
+                    'properties': {'id': {'const': entry.id}},
+                    'required': ['id'],
+                },
+            )
+            for entry in catalog
+            if not entry.active
+        )
+    return routes
+
+
+def _capability_id(tool: ToolDefinition) -> str | None:
+    """The capability a route from `_capability_routes` loads, or `None` for any other route."""
+    if tool.tool_kind != 'capability-load':
+        return None
+    capability_id = _properties(tool.parameters_json_schema).get('id', {}).get('const')
+    return capability_id if isinstance(capability_id, str) else None
+
+
+def _loads_capabilities(model_request_parameters: ModelRequestParameters) -> bool:
+    """Whether the request offers a capability loader, the only thing that makes a part keyed like the catalog one.
+
+    A capability can have the id `deferred_capabilities` too, and its instructions are only told apart from the
+    catalog by the loader that comes with the catalog.
+    """
+    return any(tool.tool_kind == 'capability-load' for tool in model_request_parameters.function_tools)
+
+
+def _catalog(part: InstructionPart) -> bool:
+    """Whether an instruction part is the deferred capability catalog, which `_capability_routes` offers as routes.
+
+    Sent as shared framing, it would repeat every capability's description on every question, fields included,
+    whatever route is being asked about.
+    """
+    return part.id == _CATALOG_INSTRUCTION_ID
+
+
+def _without_catalog_changes(messages: list[ModelMessage]) -> list[ModelMessage]:
+    """`messages` without the catalog's appended changes, which `_catalog` leaves out of the framing likewise."""
+    result: list[ModelMessage] = []
+    for message in messages:
+        if isinstance(message, ModelRequest) and any(
+            isinstance(part, InstructionDeltaPart) and part.id == _CATALOG_INSTRUCTION_ID for part in message.parts
+        ):
+            message = replace(
+                message,
+                parts=[
+                    part
+                    for part in message.parts
+                    if not (isinstance(part, InstructionDeltaPart) and part.id == _CATALOG_INSTRUCTION_ID)
+                ],
+            )
+        result.append(message)
+    return result
 
 
 def _wrapped(tool: ToolDefinition) -> dict[str, Any] | None:
@@ -1653,6 +1873,19 @@ def _schema(node: dict[str, Any] | bool) -> dict[str, Any]:
     return node
 
 
+def _definition_key(ref: str, defs: dict[str, Any]) -> tuple[str, str]:
+    """The key in `defs` that `ref` points at, and the name of a definition there that has no `title`.
+
+    The text after `#/$defs/` is tried as written, even where it is not a valid JSON pointer, such as a `~1` that is
+    part of the name. `definition_key` decodes it only when `defs` has no such key.
+    """
+    token = ref.removeprefix('#/$defs/')
+    if token in defs:
+        return token, ref.rsplit('/', 1)[-1]
+    key = definition_key(ref, defs)
+    return key, key
+
+
 def _resolved(schema: dict[str, Any], root: dict[str, Any] | None = None) -> dict[str, Any]:
     """A schema through its `$ref` to `root`'s `$defs`, with what the referring schema says beside it taking precedence.
 
@@ -1661,7 +1894,9 @@ def _resolved(schema: dict[str, Any], root: dict[str, Any] | None = None) -> dic
     """
     if not (ref := schema.get('$ref')):
         return schema
-    definition = _schema((root or schema)['$defs'][ref.removeprefix('#/$defs/')])
+    defs = (root or schema)['$defs']
+    key, _ = _definition_key(ref, defs)
+    definition = _schema(defs[key])
     return {**definition, **{k: v for k, v in schema.items() if k not in ('$ref', '$defs')}}
 
 
@@ -1700,10 +1935,11 @@ def _enum_description(prop: dict[str, Any] | bool, defs: dict[str, Any]) -> str 
     for ref in refs:
         if not ref:
             continue
-        definition = _schema(defs.get(ref.removeprefix('#/$defs/'), {}))
+        key, name = _definition_key(ref, defs)
+        definition = _schema(defs.get(key, {}))
         doc = definition.get('description')
         if 'enum' in definition and isinstance(doc, str) and doc and doc != own:
-            return f'{definition.get("title") or ref.rsplit("/", 1)[-1]}: {doc}'
+            return f'{definition.get("title") or name}: {doc}'
     return None
 
 
@@ -1718,9 +1954,10 @@ def _ancestor(path: str, raw: dict[str, Any], defs: dict[str, Any]) -> list[str]
     if isinstance(own := raw.get('description'), str) and own:
         entries.append(f'{path}: {own}')
     if ref := raw.get('$ref'):
-        definition = _schema(defs[ref.removeprefix('#/$defs/')])
+        key, name = _definition_key(ref, defs)
+        definition = _schema(defs[key])
         if isinstance(doc := definition.get('description'), str) and doc:
-            entries.append(f'{definition.get("title") or ref.rsplit("/", 1)[-1]}: {doc}')
+            entries.append(f'{definition.get("title") or name}: {doc}')
     return entries
 
 
@@ -1759,7 +1996,8 @@ class _FieldWalk:
     def resolve(self, prop: dict[str, Any] | bool) -> dict[str, Any]:
         prop = _schema(prop)
         if ref := prop.get('$ref'):
-            definition = self.defs[ref.removeprefix('#/$defs/')]
+            key, _ = _definition_key(ref, self.defs)
+            definition = self.defs[key]
             self.inlined.add_copy(definition)
             prop = {**self.resolve(definition), **{k: v for k, v in prop.items() if k != '$ref'}}
         if 'items' in prop:
@@ -1989,30 +2227,78 @@ def _labelled(options: dict[Any, str | None]) -> dict[str, Any]:
     return labelled
 
 
-def _rubric(options: dict[Any, str | None], limits: _Limits) -> list[str] | None:
-    """A rubric's level descriptions in level order, or `None` when the options are not a rubric.
+def _whole_numbers(options: dict[Any, str | None]) -> bool:
+    """Whether every option is a whole number, which is what the levels of a rubric are."""
+    return all(isinstance(option, int) and not isinstance(option, bool) for option in options)
 
-    A rubric is ordered levels starting at zero, so the levels have to be exactly that, no more of them than the
-    model scores against, and every one of them has to say what it means: a rubric whose levels are unexplained is
-    not a rubric. Any other whole numbers -- status codes, levels with nothing said about them, more levels than the
-    model takes -- are labels, and are a pick-one instead.
+
+def _marked_rubric(prop: dict[str, Any], options: dict[Any, str | None] | None) -> bool:
+    """Whether a field says it is a rubric: described whole-number options with the lowest and highest as its bounds.
+
+    That is how `Rubric()` and `UseAsRubric` spell it in plain JSON Schema, which an `Annotated` `Field(ge=, le=)`
+    on a described whole-number field does too. Whole numbers without those bounds are a pick-one, and so are bounded
+    ones that are not all described: `{'enum': [1, 2, 3], 'minimum': 1, 'maximum': 3}` is a common way to write a
+    bounded choice by hand, in a tool's parameters from MCP or AG-UI as much as anywhere, and it says nothing a rubric
+    needs about its levels. `Rubric()` and `UseAsRubric` refuse to build a rubric with a level left undescribed, and
+    one with a gap or a single level, so a described set of that shape was written by hand and stays a pick-one.
     """
-    if not all(isinstance(option, int) and not isinstance(option, bool) for option in options):
+    if not (options and _whole_numbers(options) and all(options.values())):
+        return False
+    levels = sorted(options)
+    return (
+        len(levels) >= 2
+        and levels[-1] - levels[0] + 1 == len(levels)
+        and prop.get('minimum') == levels[0]
+        and prop.get('maximum') == levels[-1]
+    )
+
+
+def _rubric(name: str, prop: dict[str, Any], options: dict[Any, str | None], limits: _Limits) -> list[str] | None:
+    """A rubric's level descriptions in level order, or `None` when the options are a pick-one.
+
+    A rubric is marked as one, and a marked rubric the model cannot score is an error, not a pick-one: the field was
+    said to be ordered levels, and asking it as unrelated labels would answer a different question than the one
+    written. A marked rubric is two or more described levels without a gap, so the only way the model cannot score it
+    is having more levels than the model scores against.
+    """
+    if not _marked_rubric(prop, options):
+        return _inferred_rubric(options, limits)
+    levels = sorted(options)
+    if limits.score_levels is not None and len(levels) > limits.score_levels:
+        raise UserError(
+            f'Output field {name!r} is a rubric of {len(levels)} levels, and this model scores at most '
+            f'{limits.score_levels}.'
+        )
+    return [options[level] or '' for level in levels]
+
+
+def _inferred_rubric(options: dict[Any, str | None], limits: _Limits) -> list[str] | None:
+    """The level descriptions of whole numbers that were never marked as a rubric but look like one, else `None`.
+
+    Whole numbers from zero upwards, two or more, every one described and within the model's limit, were a rubric
+    before a rubric had to be spelled out. This keeps them one, with a deprecation warning, until v3.
+    """
+    if not _rubric_levels(options, limits):
         return None
+    criteria = [meaning for level in sorted(options) if (meaning := options[level])]
+    return criteria if len(criteria) == len(options) else None
+
+
+def _rubric_levels(options: dict[Any, str | None], limits: _Limits) -> bool:
+    """Whether the options are levels an unmarked rubric can have: two or more whole numbers from zero, within the limit."""
+    if not _whole_numbers(options):
+        return False
     levels = sorted(options)
     if levels != list(range(len(levels))) or len(levels) < 2:
-        return None
-    if limits.score_levels is not None and len(levels) > limits.score_levels:
-        return None
-    criteria = [meaning for level in levels if (meaning := options[level])]
-    return criteria if len(criteria) == len(levels) else None
+        return False
+    return limits.score_levels is None or len(levels) <= limits.score_levels
 
 
 def _with_none(
-    name: str, options: dict[Any, str | None] | None, none_option: dict[str, str], limits: _Limits
+    name: str, prop: dict[str, Any], options: dict[Any, str | None] | None, none_option: dict[str, str], limits: _Limits
 ) -> dict[Any, str | None]:
     """An optional field's options with "none of these" as one more, or a `UserError` saying why it cannot be one."""
-    if options is not None and _rubric(options, limits) is not None:
+    if options is not None and (_marked_rubric(prop, options) or _inferred_rubric(options, limits) is not None):
         raise UserError(
             f'Output field {name!r} is a rubric, and a rubric cannot be optional: its levels are ordered and '
             f'`None` is not one of them.'
@@ -2175,7 +2461,7 @@ def _field_questions(
         # asked with the field's question and the option's description.
         return _fan_out(name, ask, _list_options(name, prop))
     if options is not None:
-        return {name: _option_question(name, options, asked, limits)}
+        return {name: _option_question(name, prop, options, asked, limits)}
     if keys := _mapping_options(prop):
         # A mapping from options to yes/no asks the same thing per option a list of them does; what
         # differs is the answer, which keeps every option rather than only the ones that came back yes.
@@ -2204,16 +2490,36 @@ def _field_options(
         # `boolean` too. Two booleans that *are* described are that same yes/no with criteria, below.
         options = None
     if none_option:
-        options = _with_none(name, options, none_option, limits)
+        options = _with_none(name, prop, options, none_option, limits)
     return options
 
 
 def _option_question(
-    name: str, options: dict[Any, str | None], asked: JsonValue | None, limits: _Limits
+    name: str, prop: dict[str, Any], options: dict[Any, str | None], asked: JsonValue | None, limits: _Limits
 ) -> DecisionQuestion:
     """The question a field with options becomes: a rubric to score, a yes/no, or a choice."""
-    if (criteria := _rubric(options, limits)) is not None:
+    if (criteria := _rubric(name, prop, options, limits)) is not None:
+        if not _marked_rubric(prop, options):
+            warnings.warn(
+                'An output field is scored as a rubric only because its levels are the whole numbers from 0 up, '
+                'each described. Whole numbers are a pick-one in Pydantic AI v3, unless the field says it is a '
+                'rubric: build it with `Rubric(...)`, or mix `UseAsRubric` into the `IntEnum`. Until then it is '
+                'still scored.',
+                # No `stacklevel`: this runs while the request is prepared, well below anything the user wrote. The
+                # text is fixed, naming no field: a client can send the tool schema, as AG-UI does, and each distinct
+                # message would add an entry to the warning registry.
+                PydanticAIDeprecationWarning,
+            )
         return ScoreQuestion(instructions=asked, criteria=cast('list[JsonValue]', criteria))
+    if _rubric_levels(options, limits) and any(options.values()):
+        # Describing some levels says a rubric was meant, and a level whose description was left out (or whose
+        # docstring could not be read) would otherwise turn it into a pick-one with nothing said.
+        warnings.warn(
+            f'Output field {name!r} has levels 0 to {len(options) - 1}, but not every level is described, so it '
+            'is asked as a pick-one rather than scored as a rubric. To score it, mix `UseAsRubric` into the '
+            '`IntEnum`, which requires every level to be described, or build it with `Rubric(...)`.',
+            PartialRubricWarning,
+        )
     if len(options) == 2 and all(isinstance(option, bool) for option in options):
         # `True` and `False` are the two options a yes/no already has, so an `Enum` or `Literal` of
         # exactly those is that same question, with somewhere to say what each answer means.
@@ -2238,6 +2544,11 @@ _OUTPUT_ROUTE_LABEL = 'output'
 """The label of a single output type that has no name of its own: a bare `bool` or `Literal` that Pydantic AI wraps."""
 
 _OUTPUT_LABEL_SUFFIX = ' (output)'
+
+_CAPABILITY_LABEL_SUFFIX = ' (capability)'
+
+_CATALOG_INSTRUCTION_ID = InstructionId(CapabilityInstructionSource(DEFERRED_CAPABILITY_CATALOG_ID))
+"""The id of the deferred capability catalog's instruction part, which the loader keys so its changes are appended."""
 
 
 def _output_route_label(tool: ToolDefinition, output_name: str | None) -> str:
@@ -2274,25 +2585,31 @@ def _route_labels(
     The label is the option key on the route question and the `chosen` of the fill that follows, so one route has
     one name across both requests. A function tool is labelled by its own name. An output route, including an
     output function that takes no arguments and the `None` member of a union, is labelled by
-    `_output_route_label`. Two routes can come out with the same label, as a tool named `Refund` beside an output
-    type `Refund` does: the function tool keeps its name, and the output route gets ` (output)` appended until the
-    label is free. Function tool names are unique among themselves, so only output routes are ever renamed, and
-    in the order they are offered, so the same routes always get the same labels.
+    `_output_route_label`, and a capability to load by its id. Two routes can come out with the same label, as a
+    tool named `Refund` beside an output type `Refund` does: the function tool keeps its name, and the output route
+    gets ` (output)` appended until the label is free, as a capability gets ` (capability)`. Function tool names are
+    unique among themselves, so only the other routes are ever renamed, and in the order they are offered, so the
+    same routes always get the same labels.
 
     The model's answer is read back through this mapping, never by parsing a label.
     """
     routes = [*output_tools, *tools]
-    labels = {tool.name: tool.name for tool in routes if tool.kind != 'output'}
-    taken = set(labels.values())
+    taken = {tool.name for tool in routes if tool.kind != 'output' and _capability_id(tool) is None}
+    labels: list[str] = []
     for tool in routes:
-        if tool.kind != 'output':
+        capability_id = _capability_id(tool)
+        if tool.kind == 'output':
+            label, suffix = _output_route_label(tool, output_name), _OUTPUT_LABEL_SUFFIX
+        elif capability_id is not None:
+            label, suffix = capability_id, _CAPABILITY_LABEL_SUFFIX
+        else:
+            labels.append(tool.name)
             continue
-        label = _output_route_label(tool, output_name)
         while label in taken:
-            label += _OUTPUT_LABEL_SUFFIX
+            label += suffix
         taken.add(label)
-        labels[tool.name] = label
-    return {labels[tool.name]: tool for tool in routes}
+        labels.append(label)
+    return dict(zip(labels, routes))
 
 
 def _described(tool: ToolDefinition) -> str | None:
@@ -2313,6 +2630,9 @@ def _tools_left(messages: list[ModelMessage], tools: list[ToolDefinition]) -> tu
     result asked for a retry (`outcome='retried'`) leaves the tool on offer. The turn is everything since the
     last user prompt, which is the nearest thing to a run boundary the history has: a result from an earlier turn does
     not withhold the tool, but a judged history that ends in another agent's call to a tool of the same name does.
+
+    A capability to load is exempt: `_capability_routes` already leaves out the active ones, and
+    loading one is no reason to withhold the others.
     """
     returned: set[str] = set()
     retried = False
@@ -2329,7 +2649,10 @@ def _tools_left(messages: list[ModelMessage], tools: list[ToolDefinition]) -> tu
                 returned.add(part.tool_name)
             elif isinstance(part, ToolReturnPart | RetryFeedbackPart):
                 retried = True
-    return [tool for tool in tools if tool.name not in returned], bool(returned) or retried
+    return (
+        [tool for tool in tools if tool.name not in returned or _capability_id(tool) is not None],
+        bool(returned) or retried,
+    )
 
 
 _ROUTE_QUESTION = 'Which of these does this call for?'
@@ -2447,15 +2770,30 @@ def _prompt_text(part: UserPromptPart, images: list[BinaryContent | ImageUrl] | 
     return '\n\n'.join(texts)
 
 
+def _labelled_tool_return_text(part: BaseToolReturnPart, labelled: Iterable[object]) -> str:
+    """The text of `part` with its files replaced by the labels in `labelled`, each item serialized as it is alone.
+
+    An errored return is wrapped as `model_response_str` wraps a list: a retry's array as it is, a failed return's
+    array as a string. Calling `model_response_str()` on a relabelled copy instead would dump the list whole, a level
+    deeper, and put a retry's items through `dump_python`, which drops their own serializer settings.
+    """
+    text = _tool_return_items_json(labelled)
+    if part.outcome not in ERROR_OUTCOMES:
+        return text
+    error = text if part.outcome == 'retried' else tool_return_ta.dump_json(text).decode()
+    return f'{{"error":{error}}}'
+
+
 def _tool_return_entry(part: BaseToolReturnPart, images: list[BinaryContent | ImageUrl] | None) -> JsonValue:
     """A tool result as history, preserving file positions and failed-result wrapping."""
     if part.files:
         if images is None:
             raise UserError('Files are not supported by this model: a file in a tool result cannot be sent to it.')
-        content: list[str] = []
-        for item in part.content_items(mode='str', wrap_if_error=False):
-            content.append(item if isinstance(item, str) else _image_label(item, images, 'A tool result'))
-        part = dataclasses.replace(part, content=content)
+        labelled = [
+            _image_label(item, images, 'A tool result') if is_multi_modal_content(item) else item
+            for item in part.content_items()
+        ]
+        return {'tool_return': {'name': part.tool_name, 'content': _labelled_tool_return_text(part, labelled)}}
     return {'tool_return': {'name': part.tool_name, 'content': part.model_response_str()}}
 
 

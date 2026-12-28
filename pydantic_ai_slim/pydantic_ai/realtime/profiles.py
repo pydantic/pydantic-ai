@@ -97,6 +97,14 @@ class RealtimeModelProfile(TypedDict, total=False):
     delegated backend a developer message. When `False` (the default), the prompt goes out `<system>`-tagged, the
     way any text would: xAI Grok Voice and Eleven Realtime accept a `system` message, but their models don't act
     on it. Set it with `profile=` for a model whose support differs from its provider's."""
+    supports_context_input: bool
+    """Whether the model accepts non-responding context via
+    [`send(..., respond=False)`][pydantic_ai.realtime.RealtimeSession.send] (and mid-session instruction refreshes).
+
+    Defaults to `True`. When `False`, explicit `send(..., respond=False)` raises
+    [`UserError`][pydantic_ai.exceptions.UserError] before calling the connection, and mid-session instruction
+    refreshes warn once and keep the instructions the session opened with instead of ending the live call.
+    Fish Audio Agents sets this to `False` because its `client-event` channel has no non-responding context verb."""
     supports_webrtc: bool
     """Whether the model supports browser WebRTC signaling, ephemeral client secrets, and a server-side
     control-plane sideband via [`answer_webrtc_offer`][pydantic_ai.realtime.RealtimeModel.answer_webrtc_offer],
@@ -109,6 +117,15 @@ class RealtimeModelProfile(TypedDict, total=False):
     """Whether prior images can be included when seeding a session with `message_history`."""
     supports_seeding_audio: bool
     """Whether retained user audio can be included when seeding a session with `message_history`."""
+    supports_appending_voice_instructions: bool
+    """Whether the voice model the caller hears takes instructions of its own, apart from the agent's, that
+    [`append_voice_instructions`][pydantic_ai.realtime.RealtimeSession.append_voice_instructions] can add to
+    mid-session.
+
+    OpenAI GPT-Live sets it: the agent's instructions go to its delegated backend, and the voice model's own prompt,
+    `openai_live_instructions`, can only be added to once the session has started. When `False` (the default), the
+    agent's instructions are the voice model's, and a [changed instruction](../realtime/capabilities.md#instructions-that-change)
+    already reaches it."""
     supports_thinking: bool
     """Whether the model supports reasoning/thinking configuration via the
     [`thinking`][pydantic_ai.realtime.RealtimeModelSettings.thinking] setting — OpenAI's `gpt-realtime-2*`
@@ -128,8 +145,8 @@ class RealtimeModelProfile(TypedDict, total=False):
     [`async_tool_calls`][pydantic_ai.realtime.RealtimeModelSettings.async_tool_calls] setting, and
     `'never'` and `'always'` models ignore that setting.
     OpenAI Realtime, Azure OpenAI, OpenAI GPT-Live, xAI Grok Voice, and
-    `gemini-3.8-live-extended-thinking` are `'always'`; the Gemini native-audio models and
-    `gemini-3.8-live` are `'optional'`; other Gemini Live models are `'never'`, since they accept an
+    `gemini-3.8-live-extended-thinking` are `'always'`; the Gemini native-audio models, `gemini-3.8-live` and
+    `gemini-4-live` are `'optional'`; other Gemini Live models are `'never'`, since they accept an
     async declaration and then wait for the result anyway."""
     supports_async_tool_calls: bool
     """Deprecated: use [`async_tool_call_mode`][pydantic_ai.realtime.RealtimeModelProfile.async_tool_call_mode] instead.
@@ -143,6 +160,18 @@ class RealtimeModelProfile(TypedDict, total=False):
     (Gemini Live's function-declaration `response` schema). Where it can't, a tool that opted in via
     `include_return_schema` gets the schema injected into its description instead, exactly as on a
     standard [`Model`][pydantic_ai.models.Model]."""
+    supports_tool_updates: bool
+    """Whether the model accepts a new list of tools mid-session, so a tool can be revealed after the session opens.
+
+    With it, loading an [on-demand capability](../capabilities/on-demand.md) that contributes tools, a
+    [tool search](../tools-advanced.md#tool-search) that finds a `defer_loading=True` tool, and a tool returning
+    [`ToolReturn.tools`][pydantic_ai.messages.ToolReturn.tools] each send the model the tools they reveal, ahead of
+    the result that reveals them. OpenAI `gpt-realtime` and GPT-Live, Azure OpenAI and xAI Grok Voice support it.
+
+    When `False` (the default), a session keeps the tools it opened with, so
+    [`Agent.realtime`][pydantic_ai.agent.Agent.realtime] refuses to open one whose agent has tools only a
+    reveal would show. Tools that `message_history` already revealed are sent when the session opens, on every
+    model."""
     supported_native_tools: frozenset[type[AbstractNativeTool]]
     """The [native tools][pydantic_ai.native_tools.AbstractNativeTool] the model runs server-side, e.g.
     [`WebSearchTool`][pydantic_ai.native_tools.WebSearchTool].
@@ -231,11 +260,14 @@ DEFAULT_REALTIME_PROFILE: RealtimeModelProfile = {
     'supports_text_output': True,
     'supports_session_seeding': False,
     'supports_system_messages': False,
+    'supports_context_input': True,
     'supports_webrtc': False,
     'supports_seeding_images': False,
     'supports_seeding_audio': False,
+    'supports_appending_voice_instructions': False,
     'async_tool_call_mode': 'never',
     'supports_tool_return_schema': False,
+    'supports_tool_updates': False,
     'supported_native_tools': frozenset(),
     'emits_input_speech_events': False,
     'output_speech_timestamp_granularity': None,

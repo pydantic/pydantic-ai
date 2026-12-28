@@ -108,7 +108,6 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     # Both are read from the environment, and both are set while this suite runs in CI.
     monkeypatch.delenv('CI', raising=False)
     monkeypatch.delenv('PYRIGHT_PYTHON', raising=False)
-    monkeypatch.delenv('PYRIGHT_TIME_BUDGET', raising=False)
     return tmp_path
 
 
@@ -136,9 +135,9 @@ def _add_nested_project(project: Path) -> None:
     _stage(project)
 
 
-def _typecheck(*, fails: bool = False, seconds: float = 0.0) -> _Recorder:
+def _typecheck(*, fails: bool = False) -> _Recorder:
     recorder = _Recorder(1 if fails else 0)
-    recorder.exit_code = typecheck_changed.main(recorder, _Clock(seconds))
+    recorder.exit_code = typecheck_changed.main(recorder)
     return recorder
 
 
@@ -539,26 +538,6 @@ def test_a_failing_nested_project_fails_the_run_after_the_root_one(project: Path
     assert _checkpoint(project).read_bytes() == recorded
 
 
-def test_the_time_budget_covers_the_root_and_nested_runs_together(
-    project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-):
-    # Each run fits the budget on its own, but the two together do not.
-    _add_nested_project(project)
-    _typecheck()
-    recorded = _checkpoint(project).read_bytes()
-    _edit(project, 'pkg_src/pkg/aside.py')
-    monkeypatch.setenv('PYRIGHT_TIME_BUDGET', '10')
-    clock = _Clock(0.0)
-
-    def run(command: Sequence[str]) -> int:
-        clock.now += 6.0
-        return 0
-
-    assert typecheck_changed.main(run, clock) == 1
-    assert 'Pyright passed in 12.0s, over the 10.0s `PYRIGHT_TIME_BUDGET`.' in capsys.readouterr().out
-    assert _checkpoint(project).read_bytes() == recorded
-
-
 def test_pyright_reports_an_error_in_the_nested_project(project: Path, capfd: pytest.CaptureFixture[str]):
     # A root-project run hands Pyright nothing under `.github/`, so only `-p` reaches this error.
     _add_nested_project(project)
@@ -569,79 +548,89 @@ def test_pyright_reports_an_error_in_the_nested_project(project: Path, capfd: py
     assert '.github/scripts/tool.py:1:13 - error' in capfd.readouterr().out
 
 
-def test_a_run_inside_the_time_budget_passes(project: Path, monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setenv('PYRIGHT_TIME_BUDGET', '10')
+def _check_in_parts(setting: str, *, fails: bool = False) -> _Recorder:
+    recorder = _Recorder(1 if fails else 0)
+    recorder.exit_code = typecheck_changed.check_in_parts(setting, _PYRIGHT, recorder, _Clock(0.0))
+    return recorder
 
-    recorder = _typecheck(seconds=9.5)
 
+def test_parts_slice_the_files_in_the_order_pyright_lists_them(project: Path, capsys: pytest.CaptureFixture[str]):
+    # `include` order comes first, and a directory's files come before its subdirectories, so
+    # neither `tests` nor `pkg_src/zebra.py` is where sorting whole paths would put it.
+    _write(project, 'pyproject.toml', _PYPROJECT.replace('["pkg_src", "tests"]', '["tests", "pkg_src"]'))
+    _write(project, 'pkg_src/zebra.py', '')
+    _stage(project)
+
+    recorder = _check_in_parts('2')
+
+    listed = [*sorted(_TESTS), 'pkg_src/zebra.py', *sorted(_MODULES)]
+    assert recorder.commands == [[*_PYRIGHT, *listed[:6]], [*_PYRIGHT, *listed[6:]]]
     assert recorder.exit_code == 0
-    assert _checkpoint(project).exists()
+    assert capsys.readouterr().out == (
+        'Part 1 of 2: 6 files from `tests/__init__.py`, 0s.\nPart 2 of 2: 6 files from `pkg_src/pkg/middle.py`, 0s.\n'
+    )
 
 
-def test_a_run_over_the_time_budget_fails_and_records_nothing(
-    project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-):
-    monkeypatch.setenv('PYRIGHT_TIME_BUDGET', '10')
+@pytest.mark.parametrize(
+    ('parts', 'sizes'),
+    [(1, [11]), (2, [6, 5]), (3, [4, 4, 3]), (4, [3, 3, 3, 2]), (20, [1] * 11)],
+)
+def test_parts_cover_every_file_once(project: Path, parts: int, sizes: list[int]):
+    recorder = _check_in_parts(str(parts))
 
-    recorder = _typecheck(seconds=10.5)
+    slices = [command[len(_PYRIGHT) :] for command in recorder.commands]
+    assert [len(files) for files in slices] == sizes
+    assert [path for files in slices for path in files] == sorted(_TRACKED)
 
+
+def test_parts_include_the_untracked_files_pyright_finds_on_disk(project: Path):
+    _write(project, '.gitignore', 'pkg_src/pkg/ignored.py\n')
+    _write(project, 'pkg_src/pkg/ignored.py', '')
+    _write(project, 'pkg_src/pkg/untracked.py', '')
+
+    recorder = _check_in_parts('1')
+
+    assert recorder.checked == sorted([*_MODULES, 'pkg_src/pkg/ignored.py', 'pkg_src/pkg/untracked.py']) + sorted(
+        _TESTS
+    )
+
+
+def test_a_failing_part_does_not_stop_the_next_one(project: Path):
+    recorder = _check_in_parts('2', fails=True)
+
+    assert len(recorder.commands) == 2
     assert recorder.exit_code == 1
-    assert 'Pyright passed in 10.5s, over the 10.0s `PYRIGHT_TIME_BUDGET`.' in capsys.readouterr().out
-    assert not _checkpoint(project).exists()
 
 
-def test_a_failing_run_over_the_time_budget_reports_the_failure_not_the_time(
-    project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+def test_a_failing_first_part_fails_the_run_when_the_last_one_passes(project: Path):
+    codes = iter([1, 0])
+
+    assert typecheck_changed.check_in_parts('2', _PYRIGHT, lambda command: next(codes), _Clock(0.0)) == 1
+
+
+def test_parts_of_a_file_list_this_script_cannot_reproduce_are_one_whole_run(project: Path):
+    _write(project, 'pyrightconfig.json', '{"include": ["pkg_src"]}\n')
+    _stage(project)
+
+    assert _check_in_parts('2').commands == [_PYRIGHT]
+
+
+@pytest.mark.parametrize('setting', ['two', '', '1.5', '0', '-1'])
+def test_parts_that_are_not_a_positive_number_run_nothing(
+    project: Path, capsys: pytest.CaptureFixture[str], setting: str
 ):
-    # Pyright's own exit code is the answer; how long it took to reach it says nothing more.
-    monkeypatch.setenv('PYRIGHT_TIME_BUDGET', '10')
-
-    recorder = _typecheck(fails=True, seconds=10.5)
-
-    assert recorder.exit_code == 1
-    assert 'PYRIGHT_TIME_BUDGET' not in capsys.readouterr().out
-    assert not _checkpoint(project).exists()
-
-
-def test_ci_over_the_time_budget_fails_and_records_nothing(
-    project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-):
-    # The CI step that sets `PYRIGHT_TIME_BUDGET` sets `CI` too, so the full run handed
-    # to the Makefile is the only one production measures.
-    monkeypatch.setenv('CI', 'true')
-    monkeypatch.setenv('PYRIGHT_TIME_BUDGET', '10')
-
-    recorder = _typecheck(seconds=10.5)
-
-    assert recorder.exit_code == 1
-    assert recorder.commands == _FULL_RUN
-    assert 'Pyright passed in 10.5s, over the 10.0s `PYRIGHT_TIME_BUDGET`.' in capsys.readouterr().out
-    assert not _checkpoint(project).exists()
-
-
-@pytest.mark.parametrize('empty', [True, False], ids=['empty', 'unset'])
-def test_a_run_without_a_time_budget_says_nothing_about_time(
-    project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], empty: bool
-):
-    # An explicitly empty `PYRIGHT_TIME_BUDGET` means what leaving it unset means.
-    if empty:
-        monkeypatch.setenv('PYRIGHT_TIME_BUDGET', '')
-
-    recorder = _typecheck(seconds=99.0)
-
-    assert recorder.exit_code == 0
-    assert 'PYRIGHT_TIME_BUDGET' not in capsys.readouterr().out
-
-
-@pytest.mark.parametrize('setting', ['soon', '0', '-1', 'nan', 'inf', '-inf'])
-def test_a_time_budget_that_is_not_finite_positive_seconds_runs_nothing(
-    project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], setting: str
-):
-    monkeypatch.setenv('PYRIGHT_TIME_BUDGET', setting)
-
-    recorder = _typecheck()
+    recorder = _check_in_parts(setting)
 
     assert recorder.exit_code == 2
     assert recorder.commands == []
-    message = f'`PYRIGHT_TIME_BUDGET` is `{setting}`, which is not a finite positive number of seconds.'
-    assert message in capsys.readouterr().out
+    assert f'`--parts` is `{setting}`, which is not a positive number of runs.' in capsys.readouterr().out
+
+
+def test_pyright_reports_an_error_in_the_last_part(project: Path, capfd: pytest.CaptureFixture[str]):
+    _write(project, 'pyproject.toml', _PYPROJECT + _EXECUTION_ENVIRONMENT)
+    _write(project, 'tests/test_leaf.py', "CHECKED: int = 'one'\n")
+
+    assert typecheck_changed.check_in_parts('2', _PYRIGHT) == 1
+    out = capfd.readouterr().out
+    assert 'test_leaf.py:1:16 - error' in out
+    assert '0 errors' in out

@@ -42,7 +42,8 @@ ends the session, including from [a tool that hangs up](tools.md#ending-the-sess
 The connection is opened when the `session()` context is entered, and the shared
 `handshake_timeout` setting (default 30 seconds) bounds how long the session waits for the
 provider handshake: each handshake event on OpenAI, Azure OpenAI, and xAI, the whole session
-setup on Gemini, and the conversation initiation metadata on ElevenLabs Agents. A handshake that times
+setup on Gemini, the conversation initiation metadata on ElevenLabs Agents, and the LiveKit room
+connection on Fish Audio Agents. A handshake that times
 out raises [`RealtimeError`][pydantic_ai.realtime.RealtimeError]; a rejected WebSocket upgrade raises
 [`ModelHTTPError`][pydantic_ai.exceptions.ModelHTTPError] (see [Errors](#errors)).
 
@@ -155,12 +156,13 @@ those limits. Exact limits and provider behavior can change, so provider pages a
 - [Gemini session resumption](gemini.md#session-resumption)
 - [xAI session length](xai.md#session-length)
 - [ElevenLabs Agents session behavior](elevenlabs.md#feature-support-and-limitations)
+- [Fish Audio Agents session behavior](fishaudio.md#feature-support-and-limitations)
 
 Gemini sends `GoAway` shortly before its cap but Pydantic AI currently reconnects only after the
 connection drops, so a long call can briefly drop mid-turn.
 
-ElevenLabs Agents is the exception to surviving the cap with a policy: a conversation ends at the agent's
-configured maximum duration and cannot be resumed, so a `reconnect` policy is ignored there, with an
+ElevenLabs Agents and Fish Audio Agents are the exceptions to surviving the cap with a policy: a conversation ends
+when the provider closes the session and cannot be resumed, so a `reconnect` policy is ignored there, with an
 [`UnsupportedSettingWarning`][pydantic_ai.exceptions.UnsupportedSettingWarning], rather than silently
 opening a conversation that remembers nothing.
 
@@ -208,7 +210,7 @@ For an idle rather than absolute timeout, reset the watchdog on
 [`RealtimeInputSpeechEndEvent`][pydantic_ai.realtime.RealtimeInputSpeechEndEvent], which providers
 whose profile declares
 [`emits_input_speech_events`][pydantic_ai.realtime.RealtimeModelProfile.emits_input_speech_events]
-send. Where that flag is unset, as on Gemini, GPT-Live, and ElevenLabs Agents, reset the watchdog
+send. Where that flag is unset, as on Gemini, GPT-Live, ElevenLabs Agents, and Fish Audio Agents, reset the watchdog
 from your own input path as well — whenever you send audio that is not silence — plus assistant
 [`PartDeltaEvent`][pydantic_ai.messages.PartDeltaEvent] activity and
 [`RealtimeTurnCompleteEvent`][pydantic_ai.realtime.RealtimeTurnCompleteEvent]; resetting on output
@@ -222,7 +224,7 @@ Realtime sessions use the standard Pydantic AI exception hierarchy:
 | Exception | Raised when |
 | --- | --- |
 | [`UserError`][pydantic_ai.exceptions.UserError] | The application requests an unsupported operation, passes incompatible settings, lacks credentials, or misuses the session. |
-| [`ModelHTTPError`][pydantic_ai.exceptions.ModelHTTPError] | The provider rejects the WebSocket upgrade with an HTTP status. A provider that accepts the upgrade and then closes the socket during the handshake (Gemini's `1007` for a rejected config, for example) raises `RealtimeError` instead, since a WebSocket close code isn't an HTTP status. |
+| [`ModelHTTPError`][pydantic_ai.exceptions.ModelHTTPError] | The provider rejects the WebSocket upgrade, or a request the model makes over HTTP such as WebRTC signaling, with an HTTP status. As when a [model request fails](../models/overview.md#handling-model-api-errors), the error is also an instance of the error category the status and the provider's error code give it, like [`ModelRateLimitError`][pydantic_ai.exceptions.ModelRateLimitError] for a 429. A provider that accepts the upgrade and then closes the socket during the handshake (Gemini's `1007` for a rejected config, for example) raises `RealtimeError` instead, since a WebSocket close code isn't an HTTP status. |
 | [`RealtimeError`][pydantic_ai.realtime.RealtimeError] | The connection fails, times out, closes unexpectedly, returns an invalid frame, or exhausts reconnect attempts. |
 | [`UsageLimitExceeded`][pydantic_ai.exceptions.UsageLimitExceeded] | A configured [usage limit](observability.md#usage-and-limits) is exceeded. |
 

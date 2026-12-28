@@ -43,7 +43,13 @@ def test_meta_pass_openai_client() -> None:
 def test_meta_model_profile():
     # Unit (not VCR): these pin the profile flags resolved from the model id. Cassette matchers aren't
     # body-sensitive, so a regression flipping a flag could still replay an existing recording green.
-    for model_name in ('muse-spark-1.1', 'muse-spark-1.3-contributor', 'muse-wonder-1.0'):
+    for model_name in (
+        'muse-spark-1.1',
+        'muse-spark-1.3-contributor',
+        'muse-wonder-1.0',
+        'muse-ember-1.1',
+        'muse-ember-1.0',
+    ):
         profile = MetaProvider.model_profile(model_name)
         assert profile is not None
         assert profile.get('thinking_always_enabled') is True

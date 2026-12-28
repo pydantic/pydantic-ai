@@ -6,9 +6,29 @@ System One API, or TypeSafe's Jev, is the recommended judge.
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/smart_search/)
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](https://pydantic.dev/docs/ai/harness/#version-policy).
-
-![The model calls smart_search with a plain-English query. SmartSearch lists the files in the workspace with rg --files, chunks them into snippets, shortlists up to 128 snippets with BM25, and sends each one to the judge model you chose. Snippets whose relevance reaches the threshold come back to the model as a SmartSearchResult with file, line range and a short excerpt, plus coverage figures and warnings.](https://pydantic.dev/docs/ai/img/harness/smart-search.svg)
+```mermaid
+flowchart TB
+    accTitle: Smart Search: find code by what it does
+    accDescr: The model sends a smart_search query to the SmartSearch capability, which lists files under the directory with rg --files in the run workspace, LocalWorkspace or a sandbox. It chunks them into snippets, shortlists 128 by default with BM25, and sends the judge model one request per snippet. Snippets at or above the relevance threshold return to the model as a SmartSearchResult.
+    model(["model"])
+    subgraph search["SmartSearch()"]
+        files["List files<br/>under directory"]:::capability
+        chunk["Chunk<br/>files into snippets"]:::capability
+        shortlist["Shortlist with BM25<br/>128 by default"]:::capability
+        judge["Judge<br/>relevance &gt;= threshold"]:::capability
+    end
+    workspace["run workspace<br/>LocalWorkspace<br/>or a sandbox"]:::external
+    judgemodel(["judge model<br/>one request per snippet"])
+    model -->|"smart_search query"| files
+    files <-->|"rg --files"| workspace
+    files --> chunk
+    chunk --> shortlist
+    shortlist --> judge
+    judge <--> judgemodel
+    judge -->|"SmartSearchResult"| model
+    classDef capability stroke:#E520E9,stroke-width:2px
+    classDef external stroke:#0E9C86,stroke-width:2px
+```
 
 ## The problem
 
@@ -44,7 +64,9 @@ The workspace must be able to run commands and have [ripgrep](https://github.com
 commands, and a run without a workspace fails at its start.
 
 A search sends the query, the shortlisted snippets and their paths to the judge model's provider, and only searches
-inside the workspace's working directory. If no source may leave the machine, judge with a local model.
+inside the workspace's working directory. If no source may leave the machine, judge with a local model. The judge
+gets the query and the snippet as framed data, never in its instructions, and is told not to follow instructions in
+either; text in them can't close or forge the frames, but persuasive text can still sway a judgment.
 
 ## Settings
 
@@ -71,20 +93,22 @@ Earlier releases declared no default `id`, so two always failed on the tool name
 
 ## Telemetry
 
-Each search opens a `smart search` span under its tool call, on the run's tracer:
+Each search opens a `smart search` span under its tool call:
 
 | Attribute | Value |
 |---|---|
-| `smart_search.judge_model` | the judge model |
-| `smart_search.files`, `.skipped_files`, `.snippets`, `.evaluated` | the coverage figures |
-| `smart_search.selection_complete` | whether every snippet was judged |
-| `smart_search.indexed_files` | files the search chunked and indexed; with `cache_index`, only new and changed ones |
-| `smart_search.matches`, `.omitted_matches` | matches returned, and matches cut by `limit` |
-| `smart_search.query` | the query, only when the run includes content in traces |
+| `pydantic_ai.smart_search.judge_model` | the judge model |
+| `pydantic_ai.smart_search.files`, `.skipped_files`, `.snippets`, `.evaluated` | the coverage figures |
+| `pydantic_ai.smart_search.selection_complete` | whether every snippet was judged |
+| `pydantic_ai.smart_search.indexed_files` | files the search chunked and indexed; with `cache_index`, only new and changed ones |
+| `pydantic_ai.smart_search.matches`, `.omitted_matches` | matches returned, and matches cut by `limit` |
+| `pydantic_ai.smart_search.query` | the query, only when the run includes content in traces |
 
-A failed search records no exception on this span; the enclosing tool span reports it, redacted by the run's
-`include_content`. The judge runs themselves are not instrumented, as their prompts carry source, but their usage
-is added to the run's.
+A failed search marks the span as an error with `error.type`; the exception's message, which can quote the
+arguments, is recorded only when the run includes content in traces. The judge runs are traced under the host run's instrumentation and `include_content` setting (and
+not at all when the host run isn't instrumented), and their usage is added to the run's. Inside a durable engine
+worker, such as a Temporal activity, the run's capabilities are not available, so the judge runs follow the worker's
+own instrumentation, recording content only if the run allowed it.
 
 See the [Smart Search docs](https://pydantic.dev/docs/ai/harness/smart-search/) for the search
 pipeline, the result shape, choosing the judge, usage limits, caching and tuning `threshold`.

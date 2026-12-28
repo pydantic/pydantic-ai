@@ -1,0 +1,5 @@
+{
+  "against": "v2.77.0",
+  "reason": "Pax 0.x: herdr's report source `pydantic_ai_pax.builtin_plugins.herdr_client.SOURCE` is now `pax`, matching the agent name and the docs, which already said `pax`. It identifies Pax's herdr integration to herdr and is not something plugin authors use; it lives outside the documented plugin-author paths (`pydantic_ai_pax.plugins`, `pydantic_ai_pax.commands`).",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/15136"
+}

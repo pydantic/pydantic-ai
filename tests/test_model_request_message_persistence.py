@@ -328,6 +328,38 @@ async def test_request_hook_can_clear_persistent_history() -> None:
     assert isinstance(result.all_messages()[0], ModelResponse)
 
 
+async def test_request_hook_can_store_a_new_request_in_place_of_the_one_sent() -> None:
+    """A redacted request stored in place of the one sent is one of the run's new messages.
+
+    The framework fills in its run metadata, as for the request it sends, which is how `new_messages()` tells this
+    run's messages from earlier ones.
+    """
+    redacted = ModelRequest(parts=[UserPromptPart(content='[redacted]')])
+    model_messages: list[list[ModelMessage]] = []
+
+    def model_function(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        model_messages.append(messages)
+        return ModelResponse(parts=[TextPart(content='done')])
+
+    class RedactStoredRequest(AbstractCapability[None]):
+        async def before_model_request(
+            self, ctx: RunContext[None], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            ctx.messages[-1] = redacted
+            return request_context
+
+    result = await Agent(FunctionModel(model_function), deps_type=type(None), capabilities=[RedactStoredRequest()]).run(
+        'secret'
+    )
+
+    sent = model_messages[0][-1]
+    assert isinstance(sent, ModelRequest)
+    assert [part.content for part in sent.parts if isinstance(part, UserPromptPart)] == ['secret']
+    assert result.new_messages() == result.all_messages()
+    assert result.new_messages()[0] is redacted
+    assert redacted.run_id == result.run_id
+
+
 async def test_reinject_replacement_hides_existing_prompts_from_dynamic_prompt() -> None:
     seen: list[list[str]] = []
     agent = Agent(

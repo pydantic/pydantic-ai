@@ -12,17 +12,19 @@ from pydantic_ai.capabilities import BatchModelRequests
 from pydantic_ai.direct import model_request_batch
 from pydantic_ai.exceptions import ModelAPIError, ModelHTTPError, ModelServerError
 from pydantic_ai.messages import ModelRequest, ModelResponse, UserPromptPart
-from pydantic_ai.models import Model
+from pydantic_ai.models import Model, ModelRequestParameters
 from pydantic_ai.models.batch import BatchRequest
 from pydantic_ai.models.instrumented import InstrumentedModel
 from pydantic_ai.models.wrapper import WrapperModel
+from pydantic_ai.output import OutputObjectDefinition
 from pydantic_ai.settings import ModelSettings
 from tests.batch_vcr_utils import batch_poll_interval, wait_for_batch
 from tests.conftest import IsStr, RequestCapture, try_import
-from tests.models.conftest import AnthropicModelFactory
+from tests.models.conftest import AnthropicModelFactory, anthropic_2023_06_01_client
 
 with try_import() as imports_successful:
     from pydantic_ai.models.anthropic import AnthropicModel, AnthropicModelSettings
+    from pydantic_ai.profiles.anthropic import AnthropicModelProfile
     from pydantic_ai.providers.anthropic import AnthropicProvider
 
 
@@ -175,22 +177,22 @@ async def test_anthropic_batch_mixes_successes_and_errors(
     allow_model_requests: None, anthropic_api_key: str, vcr: Cassette
 ) -> None:
     """Requests of one batch fail on their own, each with the error it would have raised outside a batch."""
-    provider = AnthropicProvider(api_key=anthropic_api_key)
+    provider = AnthropicProvider(anthropic_client=anthropic_2023_06_01_client(anthropic_api_key))
     model = AnthropicModel('claude-haiku-4-5', provider=provider)
     unknown = AnthropicModel('not-a-real-anthropic-model', provider=provider)
-    ok, too_long = _request('batch-ok'), _request('batch-too-many-tokens', {'max_tokens': 10_000_000})
+    ok, invalid = _request('batch-ok'), _request('batch-invalid-temperature', {'temperature': 5})
     missing = _request('batch-unknown-model')
-    encoded = [await model.batch_encode(ok), await model.batch_encode(too_long), await unknown.batch_encode(missing)]
+    encoded = [await model.batch_encode(ok), await model.batch_encode(invalid), await unknown.batch_encode(missing)]
     batch = await wait_for_batch(model, await model.batch_create(encoded), vcr)
     results = {result.custom_id: result for result in await model.batch_results(batch)}
     assert {custom_id: result.status for custom_id, result in results.items()} == {
         'batch-ok': 'succeeded',
-        'batch-too-many-tokens': 'errored',
+        'batch-invalid-temperature': 'errored',
         'batch-unknown-model': 'errored',
     }
     assert model.batch_decode(results['batch-ok'], ok).text == 'OK.'
     with pytest.raises(ModelHTTPError) as exc_info:
-        model.batch_decode(results['batch-too-many-tokens'], too_long)
+        model.batch_decode(results['batch-invalid-temperature'], invalid)
     assert exc_info.value.status_code == 400
     assert not isinstance(exc_info.value, ModelServerError)
     assert exc_info.value.provider_error_type == 'invalid_request_error'
@@ -221,14 +223,18 @@ async def test_anthropic_batches_split_by_beta_flags(
         'OK.',
     ]
     creates = [
-        ([item['custom_id'] for item in json.loads(raw)['requests']], headers.get('anthropic-beta'))
+        (
+            [item['custom_id'] for item in json.loads(raw)['requests']],
+            # Before anthropic 2.9.0, the SDK adds `message-batches-2024-09-24` to every batch create.
+            [b for b in headers.get('anthropic-beta', '').split(',') if b not in ('', 'message-batches-2024-09-24')],
+        )
         for path, raw, headers in zip(request_capture.paths, request_capture.raw_bodies, request_capture.headers)
         if path == '/v1/messages/batches' and raw
     ]
     assert creates == snapshot(
         [
-            (['no-betas'], 'message-batches-2024-09-24'),
-            (['with-betas'], 'interleaved-thinking-2025-05-14,message-batches-2024-09-24'),
+            (['no-betas'], []),
+            (['with-betas'], ['interleaved-thinking-2025-05-14']),
         ]
     )
 
@@ -268,3 +274,49 @@ async def test_anthropic_batch_usage_has_cache_and_thinking_tokens(
     assert second.usage.cache_read_tokens == first.usage.cache_write_tokens
     assert all(response.usage.output_reasoning_tokens > 0 for response in responses)
     assert all(_batch_priced(response) for response in responses)
+
+
+@pytest.mark.vcr
+async def test_anthropic_batch_schema_enforcement_failure(
+    allow_model_requests: None, anthropic_api_key: str, vcr: Cassette
+) -> None:
+    """A batch reports a schema the API can't enforce as a succeeded result, which leaves the other responses intact.
+
+    The recursive schema is Anthropic's published trigger:
+    https://platform.claude.com/docs/en/build-with-claude/structured-outputs/output-that-never-matches
+    """
+    # The client-side limit check would reject this schema before sending.
+    model = AnthropicModel(
+        'claude-sonnet-5-6',
+        provider=AnthropicProvider(api_key=anthropic_api_key),
+        profile=AnthropicModelProfile(anthropic_enforces_strict_schema_limits=False),
+    )
+    recursive = {
+        'type': 'object',
+        'properties': {'next': {'$ref': '#'}},
+        'required': ['next'],
+        'additionalProperties': False,
+    }
+    failing = BatchRequest(
+        custom_id='schema-failed',
+        messages=[ModelRequest(parts=[UserPromptPart('Extract anything you like as JSON.')])],
+        model_settings={'max_tokens': 1024},
+        model_request_parameters=ModelRequestParameters(
+            output_mode='native', output_object=OutputObjectDefinition(json_schema=recursive, strict=True)
+        ),
+    )
+
+    ok_response, failed_response = await model_request_batch(
+        model,
+        [_request('schema-ok', {'max_tokens': 1024}), failing],
+        poll_interval=batch_poll_interval(vcr),
+        max_poll_interval=batch_poll_interval(vcr),
+    )
+
+    assert isinstance(ok_response, ModelResponse)
+    assert ok_response.text == 'OK.'
+    assert isinstance(failed_response, ModelResponse)
+    assert failed_response.finish_reason == 'error'
+    assert failed_response.provider_details == {'finish_reason': 'schema_enforcement_failed', 'processing': 'batch'}
+    assert failed_response.parts == []
+    assert failed_response.usage.output_tokens > 0
