@@ -374,7 +374,10 @@ def _needs_keyword_form(
     *,
     accepts_object: bool,
 ) -> bool:
-    """Whether the other spec forms leave a parameter, or a value of it, without a way to set it."""
+    """Whether the other spec forms leave a parameter, or a value of it, without a way to set it.
+
+    Separate from `_target_schema_types` to keep that function within the cognitive complexity limit.
+    """
     return bool(
         (per_parameter and type_hints) or len(type_hints) > 1 or keyword_only_params or unbound or accepts_object
     )
