@@ -933,8 +933,8 @@ class InlineDefsJsonSchemaTransformer(JsonSchemaTransformer):
     Keywords that apply to every type, such as `not`, `if`/`then`/`else`, `dependentSchemas` and
     `unevaluatedProperties`, aren't walked, so `transform()` doesn't run under them. A `$ref` there is replaced by its
     definition as written, and one that leads back into its own definition stays, with the definition kept under
-    `$defs`. When a subclass's `transform()` changes that definition, the `$ref` points at a second copy of it as
-    written, named `<name>_as_written`.
+    `$defs`. When a subclass's `transform()` changes that definition, or one it leads to through `$ref`s, the `$ref`
+    points at a second copy of it as written, named `<name>_as_written`.
     """
 
     def __init__(self, schema: JsonSchema, *, strict: bool | None = None):
