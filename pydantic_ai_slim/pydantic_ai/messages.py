@@ -16,8 +16,11 @@ from copy import deepcopy
 from dataclasses import KW_ONLY, InitVar, dataclass, field, replace
 from datetime import datetime, timedelta
 from functools import cached_property, wraps
+from itertools import chain
+from operator import attrgetter
 from os import PathLike
 from pathlib import Path
+from types import UnionType
 from typing import (
     TYPE_CHECKING,
     Annotated,
@@ -7958,6 +7961,22 @@ def post_compaction_window(messages: Sequence[ModelMessage]) -> list[ModelMessag
     ]
 
 
+_parts_of: Callable[[ModelMessage], list[ModelRequestPart] | list[ModelResponsePart]] = attrgetter('parts')
+
+
+def _holds_part(  # pyright: ignore[reportUnusedFunction]
+    messages: Sequence[ModelMessage], part_type: type[Any] | UnionType
+) -> bool:
+    """Whether any request or response in `messages` holds a part of `part_type`, a part class or a union of them.
+
+    Each step that rewrites a kind of part asks this of the whole history on every request, and the answer is nearly
+    always no. So the parts' types are collected without running Python code per part, and only each distinct type is
+    compared.
+    """
+    types = set(map(type, chain.from_iterable(map(_parts_of, messages))))
+    return any(issubclass(type_, part_type) for type_ in types)
+
+
 def _post_compaction_window_start(messages: Sequence[ModelMessage]) -> tuple[int, int]:
     """Where [`post_compaction_window`][pydantic_ai.messages.post_compaction_window] begins, as a message index and a part index.
 
@@ -7965,15 +7984,15 @@ def _post_compaction_window_start(messages: Sequence[ModelMessage]) -> tuple[int
     folds history state in place, with the positions of the messages it walks, and must agree with the window on
     where that state starts.
     """
-    for message_index in range(len(messages) - 1, -1, -1):
-        message = messages[message_index]
-        if isinstance(message, ModelResponse):
-            # A provider's compaction part sits in a response, which the provider replays from that part on.
-            for part_index in range(len(message.parts) - 1, -1, -1):
-                if isinstance(message.parts[part_index], CompactionPart):
-                    return message_index, part_index
-        elif any(isinstance(part, CompactionPart) for part in message.parts):
-            return _request_turn_start(messages, message_index), 0
+    for distance, message in enumerate(reversed(messages), start=1):
+        # A plain loop, as `any()` with a generator takes twice as long over a history without a compaction.
+        for part in message.parts:
+            if isinstance(part, CompactionPart):
+                message_index = len(messages) - distance
+                if isinstance(message, ModelRequest):
+                    return _request_turn_start(messages, message_index), 0
+                # A provider's compaction part sits in a response, which the provider replays from that part on.
+                return message_index, max(i for i, part in enumerate(message.parts) if isinstance(part, CompactionPart))
     return 0, 0
 
 

@@ -23,7 +23,6 @@ from collections.abc import (
     Callable,
     Collection,
     Generator,
-    Iterable,
     Iterator,
     Mapping,
     Sequence,
@@ -220,6 +219,7 @@ from ..messages import (
     VideoUrl,
     _compaction_part_is_wire_boundary,  # pyright: ignore[reportPrivateUsage]
     _ConversationSummaryPart,  # pyright: ignore[reportPrivateUsage]
+    _holds_part,  # pyright: ignore[reportPrivateUsage]
     _is_request_compaction_part,  # pyright: ignore[reportPrivateUsage]
     _is_request_scoped,  # pyright: ignore[reportPrivateUsage]
     _is_tool_result_part,  # pyright: ignore[reportPrivateUsage]
@@ -1794,6 +1794,8 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         no request comes before the first converted response, they go in a request of their own ahead of it
         (`_standing_prompt_ahead_of`), so the request of returns after it doesn't become the first request.
         """
+        if not _holds_part(messages, NativeToolCallPart | NativeToolReturnPart):
+            return messages
         converts = self._sends_native_tool_part_as_tool_call
         messages = _standing_prompt_ahead_of(messages, converts, standing_prompt_count)
         converted = native_tool_parts_as_tool_calls(
@@ -5690,7 +5692,7 @@ def _convert_speech_parts(messages: list[ModelMessage], *, include_audio: bool) 
     parts. Returns the original list when nothing changed so the identity check in `_make_request`
     can skip the redundant `_clean_message_history` pass.
     """
-    if not any(isinstance(part, SpeechPart) for message in messages for part in message.parts):
+    if not _holds_part(messages, SpeechPart):
         return messages
 
     new_messages: list[ModelMessage] = []
@@ -5743,9 +5745,13 @@ def _summaries_as_data(messages: list[ModelMessage], *, render: bool) -> list[Mo
     for them. A summary a provider produced is left for that provider. With `render` off, for a model that renders the
     summary itself, `messages` comes back as it is.
     """
-    if not render or not any(
-        isinstance(message, ModelRequest) and any(_is_local_summary(part) for part in message.parts)
-        for message in messages
+    if (
+        not render
+        or not _holds_part(messages, CompactionPart)
+        or not any(
+            isinstance(message, ModelRequest) and any(_is_local_summary(part) for part in message.parts)
+            for message in messages
+        )
     ):
         return messages
     return [
@@ -6332,7 +6338,7 @@ def _tool_results_first(
     for original, message in zip(authored, messages):
         if isinstance(message, ModelResponse):
             after_response = True
-        elif after_response and isinstance(original, ModelRequest):
+        elif after_response and isinstance(original, ModelRequest) and len(message.parts) > 1:
             order = sorted(range(len(message.parts)), key=lambda i: not _is_tool_result_part(message.parts[i]))
             if order != list(range(len(message.parts))):
                 message = replace(message, parts=[message.parts[i] for i in order])
@@ -6536,10 +6542,7 @@ def _with_plain_state_statements(messages: list[ModelMessage]) -> list[ModelMess
 
     The mark is for `prepare_messages` alone; what it returns carries the public part types.
     """
-    if not any(
-        isinstance(m, ModelRequest) and any(isinstance(part, _RenderedStateStatement) for part in m.parts)
-        for m in messages
-    ):
+    if not _holds_part(messages, _RenderedStateStatement):
         return messages
     return [
         replace(
@@ -7018,12 +7021,7 @@ def _drop_capability_load_deltas(messages: list[ModelMessage]) -> list[ModelMess
     An unload from application code is told to the model in its place, as a `SystemPromptPart` note where the record
     sits: what the catalog it was offered says is never rewritten, so the change is appended.
     """
-    if not any(
-        isinstance(part, CapabilityLoadDeltaPart)
-        for message in messages
-        if isinstance(message, ModelRequest)
-        for part in message.parts
-    ):
+    if not _holds_part(messages, CapabilityLoadDeltaPart):
         return messages
     ended = unloaded_reveals(post_compaction_window(messages))
     return [
@@ -7061,12 +7059,7 @@ def _project_model_settings_deltas(messages: list[ModelMessage], *, keep: bool) 
 
     Returns `messages` itself when there is nothing to change.
     """
-    if not any(
-        isinstance(part, ModelSettingsDeltaPart)
-        for message in messages
-        if isinstance(message, ModelRequest)
-        for part in message.parts
-    ):
+    if not _holds_part(messages, ModelSettingsDeltaPart):
         return messages
     kept: dict[int, ModelSettingsDeltaPart] = {}
     """The parts to keep, by `id()`, each mapped to what it renders as after collapsing."""
@@ -7196,14 +7189,9 @@ def _render_system_prompt_contexts(
     return rendered
 
 
-def _has_instruction_state(messages: Iterable[ModelMessage]) -> bool:
+def _has_instruction_state(messages: Sequence[ModelMessage]) -> bool:
     """Whether any request in `messages` records instruction state that `prepare_messages` projects."""
-    return any(
-        isinstance(part, (InstructionDeltaPart, InstructionBaselinePart))
-        for message in messages
-        if isinstance(message, ModelRequest)
-        for part in message.parts
-    )
+    return _holds_part(messages, InstructionDeltaPart | InstructionBaselinePart)
 
 
 def _unprojected_instruction_delta_error() -> UserError:  # pyright: ignore[reportUnusedFunction]
@@ -7231,7 +7219,7 @@ def _order_tool_results_by_call(messages: list[ModelMessage]) -> list[ModelMessa
     changed = False
     previous: ModelMessage | None = None
     for message in messages:
-        if isinstance(message, ModelRequest) and isinstance(previous, ModelResponse):
+        if isinstance(message, ModelRequest) and len(message.parts) > 1 and isinstance(previous, ModelResponse):
             call_order: dict[str, int] = {}
             for part in previous.parts:
                 if isinstance(part, ToolCallPart):
@@ -7796,6 +7784,8 @@ def _project_tool_availability_deltas(
 
     `project` returns `None` to keep a part as it is, and a request it keeps every part of is kept as it is.
     """
+    if not _holds_part(messages, ToolAvailabilityDeltaPart):
+        return messages
     transformed: list[ModelMessage] = []
     changed = False
     is_first_kept_request = True
