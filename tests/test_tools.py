@@ -5922,6 +5922,59 @@ def test_args_validator_single_base_model_arg():
     assert isinstance(validator_calls[0], MyArgs)
 
 
+def test_single_strict_base_model_arg_refuses_date_given_as_string():
+    """A strict single model argument refuses a `date` given as a string, unlike a tool with several parameters.
+
+    This is a known inconsistency, tracked in https://github.com/pydantic/pydantic-ai/issues/19575, left in
+    place because reading the argument as JSON would change results for tools whose
+    `on_tool_validate_error` hooks repair refused arguments, and would change what recorded durable runs replay.
+
+    Not a VCR test: the refusal happens while the tool arguments are validated, and no provider response affects it.
+    """
+
+    class Launch(BaseModel):
+        model_config = ConfigDict(strict=True)
+
+        when: datetime.date
+
+    def record_launch(launch: Launch) -> str:  # pragma: no cover
+        return 'ran'
+
+    async def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        last = messages[-1].parts[-1]
+        if isinstance(last, ToolReturnPart):
+            return ModelResponse(parts=[TextPart('done')])
+        return ModelResponse(
+            parts=[ToolCallPart(tool_name='record_launch', args='{"when": "2026-11-03"}', tool_call_id='call-1')]
+        )
+
+    result = Agent(FunctionModel(model), tools=[record_launch]).run_sync('go')
+
+    retry_part = next(
+        part
+        for message_history in result.all_messages()
+        for part in message_history.parts
+        if isinstance(part, ToolReturnPart)
+    )
+    assert retry_part == snapshot(
+        ToolReturnPart(
+            tool_name='record_launch',
+            content=[
+                {
+                    'type': 'date_type',
+                    'loc': ['when'],
+                    'msg': 'Input should be a valid date',
+                    'input': '2026-11-03',
+                }
+            ],
+            tool_call_id='call-1',
+            timestamp=IsDatetime(),
+            outcome='retried',
+            retry=RetryInfo(cause='validation_error', attempt=1, max_retries=1),
+        )
+    )
+
+
 def test_single_base_model_arg_validator_accepts_wrapped_input():
     """The single-BaseModel-arg validator also accepts already-wrapped `{name: value}` input.
 
