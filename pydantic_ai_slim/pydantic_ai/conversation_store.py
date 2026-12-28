@@ -166,10 +166,10 @@ class ConversationConflict(UserError):
     `expected_title` no longer matched, don't retry.
 
     A `conversation_id` is unique across the whole store, not per `scope=`, so a save also raises this
-    when the ID already belongs to another conversation, including one saved with another scope.
-    Loading again with the other scope finds nothing: save the new conversation under an ID the store
-    doesn't have, or, if the stored one is the caller's own, load it with the scope it was saved with
-    and continue that. It subclasses [`UserError`][pydantic_ai.exceptions.UserError], so a broad
+    when the ID already belongs to another conversation, including one saved with another scope, which
+    loading with the scope you passed to `save` doesn't find. Save the new conversation under an ID the
+    store doesn't have, or, if the stored one is the caller's own, load it with the scope it was saved
+    with and continue that. It subclasses [`UserError`][pydantic_ai.exceptions.UserError], so a broad
     `except UserError` catches it too.
     """
 
