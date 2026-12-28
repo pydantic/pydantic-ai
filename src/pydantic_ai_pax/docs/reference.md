@@ -1921,7 +1921,7 @@ marker in the theme's accent colour, and wrapped or multiline text is indented t
 match. Typing `!` at the start switches the composer into shell mode. The marker
 becomes `!` (`!!` for a command that takes the terminal), and the marker and the
 rules around the draft take the theme's shell colour. The rule below the draft
-says where the line runs. In shell mode, Ctrl+U, Ctrl+W, Alt+Backspace and the
+says where the line runs, or that its sandbox is not available and nothing runs. In shell mode, Ctrl+U, Ctrl+W, Alt+Backspace and the
 cursor keys stop at the hidden `!`, so only Backspace at the start of the draft
 leaves shell mode, and Enter on a bare `!` or `!!` still sends it as a prompt. It grows
 for wrapped or pasted text, not to fill the terminal. Text pastes of five or more
@@ -2450,7 +2450,7 @@ none of a run's hooks. A line never creates an environment: a sandbox that your 
 of its own, such as a durable engine's agent, rather than run them here, where the agent's commands don't. A
 capability function isn't called to decide whether a line leaves this machine: a `!` line runs here unless
 another workspace capability is registered after the function. A conversation that last worked off this machine
-refuses it instead, as below.
+refuses it instead when no loaded capability can open that workspace, as below.
 
 A conversation that last worked off this machine refuses `!` lines, and saves nothing, when Pax has no plugin or
 capability it can open that workspace with: a sandbox conversation resumed without the `workspace` plugin, say, or
