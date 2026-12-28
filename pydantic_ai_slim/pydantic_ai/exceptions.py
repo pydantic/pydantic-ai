@@ -244,7 +244,7 @@ class SkipModelRequest(Exception):
         self.response = response
         super().__init__()
 
-    def __reduce__(self) -> tuple[type, tuple[Any], dict[str, Any]]:
+    def __reduce__(self) -> tuple[type, tuple[ModelResponse], dict[str, Any]]:
         return self.__class__, (self.response,), self.__dict__
 
 
@@ -312,7 +312,7 @@ class SkipToolValidation(Exception):
         self.validated_args = validated_args
         super().__init__()
 
-    def __reduce__(self) -> tuple[type, tuple[Any], dict[str, Any]]:
+    def __reduce__(self) -> tuple[type, tuple[dict[str, Any]], dict[str, Any]]:
         return self.__class__, (self.validated_args,), self.__dict__
 
 

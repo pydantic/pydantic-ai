@@ -384,7 +384,10 @@ def _pickle_round_trip(exc: Exception) -> Exception:
 def test_skip_exceptions_keep_their_payload(
     make_error: Callable[[], Exception], attr: str, round_trip: Callable[[Exception], Exception]
 ):
-    """Durable engines pickle what a hook raised, so a recovered run must get the same payload back."""
+    """Durable engines pickle what a hook raised, so a recovered run must get the same payload back.
+
+    No model request is involved, so no cassette applies.
+    """
     exc = make_error()
     exc.add_note('added by a hook')
 
