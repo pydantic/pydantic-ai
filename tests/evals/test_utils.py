@@ -184,8 +184,14 @@ def test_get_unwrapped_task_name():
     assert get_unwrapped_task_name(partial(ClassDecorator(CallableClass()))) == (
         'test_get_unwrapped_task_name.<locals>.ClassDecorator.__call__'
     )
+    assert get_unwrapped_task_name(attrgetter('name')) == 'attrgetter'
+    assert get_unwrapped_task_name(partial(attrgetter('name'))) == 'attrgetter'
+
+    class InvalidCallable:
+        pass
+
     with pytest.raises(AttributeError):
-        get_unwrapped_task_name(partial(attrgetter('name')))
+        get_unwrapped_task_name(InvalidCallable())  # pyright: ignore[reportArgumentType]
 
 
 def test_get_unwrapped_function_name_method():

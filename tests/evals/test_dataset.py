@@ -1791,6 +1791,20 @@ def test_evaluate_sync_wrapped_callable_instance_task_name(wrapper: str):
     assert report.cases[0].output == 5
 
 
+async def test_evaluate_nameless_callable_task_name():
+    """Callables without `__name__` (like `operator.attrgetter`) fall back to their type name."""
+    from operator import attrgetter
+
+    dataset = Dataset(name='example', cases=[Case(name='case', inputs=3)])
+    report = await dataset.evaluate(attrgetter('real'), progress=False)
+    assert report.cases[0].output == 3
+    assert report.name == 'attrgetter'
+
+    report = await dataset.evaluate(partial(attrgetter('real')), task_name='named', progress=False)
+    assert report.cases[0].output == 3
+    assert report.name == 'named'
+
+
 async def test_dataset_evaluate_with_no_expected_output(example_dataset: Dataset[TaskInput, TaskOutput, TaskMetadata]):
     """Test evaluating a dataset with no expected output."""
     case = Case(
