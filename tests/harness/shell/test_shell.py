@@ -18,7 +18,7 @@ from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
 from typing import Any, Literal, NoReturn
-from unittest.mock import AsyncMock, patch
+from unittest.mock import patch
 
 import anyio
 import anyio.to_thread
@@ -3279,14 +3279,67 @@ class TestJobStatusReads:
         assert (exc_info.value, backend.reads) == (error, reads)
 
 
-async def test_a_windows_job_is_not_waited_for_in_the_workspace(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The wait is a `sh` script, so the caller's own pause between reads is all there is on Windows."""
-    backend = _WindowsCommandsBackend()
-    run = AsyncMock()
-    monkeypatch.setattr(backend, 'run', run)
-    job = Job(workspace=Workspace(backend), directory='C:\\job', pid=1, pgid=None, combined=True)
-    await job.wait_for_change(job.output_path, 0, 0)
-    run.assert_not_awaited()
+class _QuietWindowsCommand(_WindowsCommandsBackend):
+    """A `'windows'` workspace whose command writes nothing, and ends once its log was read twice."""
+
+    def __init__(self) -> None:
+        self.commands: list[WorkspaceCommand] = []
+        self.log_reads = 0
+        self.read_twice = anyio.Event()
+
+    async def run(
+        self,
+        command: WorkspaceCommand,
+        *,
+        shell: bool = False,
+        env: Mapping[str, str] | None = None,
+        timeout: float | None = None,
+    ) -> CommandResult:
+        self.commands.append(command)
+        if isinstance(command, str) and command.startswith('$dir = '):
+            await self.read_twice.wait()
+            return CommandResult(exit_code=0, stdout='1 -', stderr='')
+        self.log_reads += 'output.log' in command
+        if self.log_reads == 2:
+            self.read_twice.set()
+        return CommandResult(exit_code=0, stdout='', stderr='')
+
+    async def realpath(self, path: str) -> str:
+        return path
+
+    async def read_bytes(self, path: str) -> bytes:
+        return b'1 -'
+
+    async def write_bytes(self, path: str, data: bytes) -> None:
+        raise NotImplementedError
+
+    async def stat(self, path: str) -> FileEntry:
+        return FileEntry(name=path, path=path, is_dir=False, size=0)
+
+    async def list_dir(self, path: str) -> Sequence[FileEntry]:
+        raise NotImplementedError
+
+    async def make_dir(self, path: str) -> None:
+        return None
+
+    async def remove(self, path: str) -> None:
+        raise NotImplementedError
+
+    async def exists(self, path: str) -> bool:
+        return True
+
+
+async def test_a_quiet_windows_command_is_not_waited_for_in_the_workspace(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The wait is a `sh` script, so on Windows the log is only read again after each pause.
+
+    Not a VCR test: the workspace is a fake, so there is no provider exchange to record.
+    """
+    monkeypatch.setattr('pydantic_ai_harness.shell._persistent.POLL_MAX', 0.05)
+    backend = _QuietWindowsCommand()
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        output = await call_tool([Shell[None](tools=['shell'])], 'shell', {'command': 'Wait-Job 1'}, workspace=backend)
+    assert '"exit_code": 0' in output
+    assert [command for command in backend.commands if not isinstance(command, str)] == []
 
 
 async def test_a_cap_below_the_marker_keeps_the_shell_exit_code_beside_the_truncated_flag(tmp_path: Path) -> None:

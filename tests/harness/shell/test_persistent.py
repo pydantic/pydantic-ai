@@ -26,7 +26,6 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.workspaces import (
     CommandResult,
     LocalWorkspaceBackend,
-    Workspace,
     WorkspaceCommand,
     WorkspaceError,
     WorkspaceTimeoutError,
@@ -697,7 +696,10 @@ class TestAttachedLaunch:
 
 
 class WaitsForOutput(LocalWorkspaceBackend):
-    """Records the waits for a quiet command's output, and creates `waiting` in the working directory as each starts."""
+    """Records the waits for a quiet command's output, and creates `waiting` in the working directory as each starts.
+
+    A wait's limit on its own steps is lifted, so it ends only for what it waits for, or as it is stopped.
+    """
 
     def __init__(self, working_dir: Path, outcome: Literal['ends', 'hangs'] | Exception) -> None:
         super().__init__(working_dir)
@@ -727,7 +729,9 @@ class WaitsForOutput(LocalWorkspaceBackend):
                 raise self.outcome
             if self.outcome == 'hangs':
                 await anyio.sleep_forever()
-            result = await super().run(command, shell=shell, env=env, timeout=timeout)
+            unlimited = command[2].replace('[ "$steps" -lt 100 ]', 'true')
+            assert unlimited != command[2]
+            result = await super().run([*command[:2], unlimited, *command[3:]], shell=shell, env=env, timeout=timeout)
             end = 'ended'
             return result
         finally:
@@ -756,10 +760,8 @@ class TestQuietCommand:
             )
         return output, recorder
 
-    async def test_a_wait_reports_late_output_and_the_exit(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        # The grace outlasts the test, so no wait is stopped for the command's exit.
+    async def test_output_and_exit_each_end_the_wait(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        # The grace outlasts the test, so a wait that missed the output or the exit would be stopped at its timeout.
         monkeypatch.setattr('pydantic_ai_harness.shell._persistent._WAIT_GRACE', math.inf)
         workspace = WaitsForOutput(tmp_path, 'ends')
         waited = bounded_until('[ -e waiting ]')
@@ -799,31 +801,19 @@ class TestQuietCommand:
         assert '"exit_code": 0' in output
         assert workspace.ends == []
 
-    @pytest.mark.parametrize(
-        ('log', 'exit_code', 'clears', 'waits'),
-        [
-            pytest.param('same', 'null', '', True, id='nothing changed'),
-            pytest.param('same and more', 'null', '', False, id='output'),
-            pytest.param('same', '3', '', False, id='exit'),
-            pytest.param('same', 'null', 'xx', False, id='cleared and grown back to its size'),
-        ],
-    )
-    async def test_a_change_ends_the_wait(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, log: str, exit_code: str, clears: str, waits: bool
+    async def test_a_log_cleared_and_grown_back_to_its_size_ends_the_wait(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """On the job itself, with one change at a time: a wait that misses one still ends, at its last step."""
-        programs = tmp_path / 'bin'
-        programs.mkdir()
-        (programs / 'sleep').write_text(f'#!/bin/sh\ntouch {shlex.quote(str(tmp_path / "slept"))}\n')
-        (programs / 'sleep').chmod(0o755)
-        monkeypatch.setenv('PATH', str(programs), prepend=os.pathsep)
-        workspace = Workspace(LocalWorkspaceBackend(tmp_path))
-        job = Job(workspace=workspace, directory=str(tmp_path), pid=1, pgid=None, combined=True)
-        Path(job.output_path).write_text(log, encoding='utf-8')
-        Path(job.status_path).write_text(f'{{"exit_code": {exit_code}}}', encoding='utf-8')
-        Path(job.clears_path).write_text(clears, encoding='utf-8')
-        await job.wait_for_change(job.output_path, len('same'), 0)
-        assert (tmp_path / 'slept').exists() == waits
+        """The command counts a clear itself, as the watcher does, since a real one can't leave the log at an exact size."""
+        monkeypatch.setattr('pydantic_ai_harness.shell._persistent._WAIT_GRACE', math.inf)
+        workspace = WaitsForOutput(tmp_path, 'ends')
+        waited = bounded_until('[ -e waiting ]')
+        cleared = 'for job in .pydantic-ai-harness/shell/*/; do printf xx > "$job/log_clears"; done'
+        output, recorder = await self.call(workspace, f'printf same; {waited}; rm waiting; {cleared}; {waited}')
+        assert '"exit_code": 0' in output
+        # Read again from its start, as the log of a command that wrote the same text after the clear.
+        assert recorder.output == 'samesame'
+        assert len(workspace.ends) >= 2 and set(workspace.ends) == {'ended'}
 
     async def test_past_the_event_budget_nothing_waits(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """The growth of the log is then reported at an interval, which a wait would hold up."""
