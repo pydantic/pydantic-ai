@@ -55,9 +55,20 @@ with try_import() as anthropic_imports_successful:
     )
 
 with try_import() as openai_mock_imports_successful:
+    from openai import AsyncOpenAI
     from openai.types.chat import ChatCompletionMessage
+    from openai.types.responses import ResponseFunctionToolCall, ResponseOutputMessage, ResponseOutputText
 
-    from .mock_openai import MockOpenAI, completion_message, get_mock_chat_completion_kwargs as get_openai_kwargs
+    from pydantic_ai.models.openai import OpenAIResponsesModel
+
+    from .mock_openai import (
+        MockOpenAI,
+        MockOpenAIResponses,
+        completion_message,
+        get_mock_chat_completion_kwargs as get_openai_kwargs,
+        get_mock_responses_kwargs,
+        response_message,
+    )
 
 with try_import() as bedrock_imports_successful:
     from pydantic_ai.models.bedrock import BedrockConverseModel
@@ -1041,3 +1052,64 @@ async def test_anthropic_image_url_label_follows_the_profile(
 
     [message] = get_mock_chat_completion_kwargs(mock_client)[0]['messages']
     assert [block['source']['media_type'] for block in message['content']] == ['image/jpeg']
+
+
+def _openai_responses_profiled_for_png_and_jpeg(responses: int) -> tuple[Agent[None, str], AsyncOpenAI]:
+    """An agent whose model profile leaves out GIF, and a mock client that asks for a tool `responses - 1` times."""
+    call = ResponseFunctionToolCall(id='fc_1', call_id='call_1', name='get_image', arguments='{}', type='function_call')
+    text = ResponseOutputMessage(
+        id='msg_1',
+        content=[ResponseOutputText(text='ok', type='output_text', annotations=[])],
+        role='assistant',
+        status='completed',
+        type='message',
+    )
+    mock_client = MockOpenAIResponses.create_mock(
+        [*[response_message([call])] * (responses - 1), response_message([text])]
+    )
+    model = OpenAIResponsesModel(
+        'gpt-5.6',
+        provider=OpenAIProvider(openai_client=mock_client),
+        profile={'supported_image_media_types': frozenset({'image/png', 'image/jpeg'})},
+    )
+    return Agent(model), mock_client
+
+
+@pytest.mark.skipif(not openai_mock_imports_successful(), reason='openai not installed')
+async def test_openai_responses_user_prompt_image_label_follows_the_profile(
+    allow_model_requests: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A GIF served as PNG stays labelled PNG where the profile leaves out GIF.
+
+    Mocked, since no recording can pair these bytes with a PNG header.
+    """
+    _serve(monkeypatch, _GIF, 'image/png')
+    agent, mock_client = _openai_responses_profiled_for_png_and_jpeg(responses=1)
+
+    await agent.run([ImageUrl(url='https://93.184.215.14/a.png', force_download=True)])
+
+    sent = str(get_mock_responses_kwargs(mock_client)[-1]['input'])
+    assert 'data:image/png;base64,' in sent
+    assert 'data:image/gif' not in sent
+
+
+@pytest.mark.skipif(not openai_mock_imports_successful(), reason='openai not installed')
+async def test_openai_responses_tool_return_image_label_follows_the_profile(
+    allow_model_requests: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A GIF a tool returns, served as PNG, stays labelled PNG where the profile leaves out GIF.
+
+    Mocked, since no recording can pair these bytes with a PNG header.
+    """
+    _serve(monkeypatch, _GIF, 'image/png')
+    agent, mock_client = _openai_responses_profiled_for_png_and_jpeg(responses=2)
+
+    @agent.tool_plain
+    def get_image() -> ImageUrl:
+        return ImageUrl(url='https://93.184.215.14/a.png', force_download=True)
+
+    await agent.run('Get the image.')
+
+    sent = str(get_mock_responses_kwargs(mock_client)[-1]['input'])
+    assert 'data:image/png;base64,' in sent
+    assert 'data:image/gif' not in sent
