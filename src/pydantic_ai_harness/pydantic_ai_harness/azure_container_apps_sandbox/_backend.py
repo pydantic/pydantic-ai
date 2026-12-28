@@ -304,7 +304,12 @@ class AzureContainerAppsSandboxBackend(WorkspaceBackend, SupportsCommands, Suppo
             raise OSError(f'Too many levels of symbolic links in the Azure Container Apps sandbox: {path!r}')
         if result.exit_code != 0:
             return None
-        return base64.b64decode(result.stdout.strip()).decode(errors='surrogateescape')
+        target = base64.b64decode(result.stdout.strip()).decode(errors='surrogateescape')
+        # Verify the retry target resolves to the same path as `path` under the 40-link realpath budget
+        # so retrying from a shorter path cannot bypass a caller's containment check.
+        if target != path and await self._shell.realpath(target) != await self._shell.realpath(path):
+            raise OSError(f'Too many levels of symbolic links in the Azure Container Apps sandbox: {path!r}')
+        return target
 
     async def _write_native(self, path: str, data: bytes, *, shown: str | None = None) -> None:
         # Streamed: aiohttp warns that sending a large `bytes` body at once can hold up the event loop.

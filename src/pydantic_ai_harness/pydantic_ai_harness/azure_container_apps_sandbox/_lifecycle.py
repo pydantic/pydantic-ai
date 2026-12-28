@@ -160,9 +160,11 @@ class CreateOptions:
         return self.auto_suspend_seconds if self.auto_suspend_seconds is not None else DEFAULT_AUTO_SUSPEND_SECONDS
 
     def create_kwargs(self, create_name: str | None) -> dict[str, object]:
-        resolved_disk = self.disk if self.disk_id is None and self.snapshot_id is None else None
-        if resolved_disk is None and self.disk_id is None and self.snapshot_id is None:
-            resolved_disk = DEFAULT_DISK
+        resolved_disk = (
+            self.disk
+            if self.disk is not None
+            else (DEFAULT_DISK if self.disk_id is None and self.snapshot_id is None else None)
+        )
         kwargs: dict[str, object] = {
             'disk': resolved_disk,
             'disk_id': self.disk_id,

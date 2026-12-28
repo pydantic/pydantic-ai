@@ -542,7 +542,11 @@ class TestRealSdkPipeline:
             if req.method == 'GET' and '/sandboxes/sbx-sym?' in req.url:
                 return 200, json.dumps({'id': 'sbx-sym', 'state': 'Running'}).encode()
             if '/exec' in req.url:
-                return 200, json.dumps({'exitCode': 0, 'stdout': 'L3RtcC9yZWFsCg==', 'stderr': ''}).encode()
+                cmd = json.loads(req.content).get('command', '')
+                # `_ShellFilesystem.realpath` expects `<len>\n<base64>`; `_resolve_symlink_target` expects `<base64>`.
+                encoded = 'L3RtcC9yZWFs'  # base64('/tmp/real')
+                stdout = f'9\n{encoded}\n' if 'rest=' in cmd else encoded
+                return 200, json.dumps({'exitCode': 0, 'stdout': stdout, 'stderr': ''}).encode()
             if '/files' in req.url:
                 writes.append(req.url)
                 if len(writes) == 1:
@@ -731,12 +735,15 @@ class TestCommands:
     ) -> None:
         monkeypatch.setattr(f'{_COMMANDS}._WAIT_SECONDS', 0)
         backend = AzureContainerAppsSandboxBackend()
-        # Killing the supervisor shell (or Disk-mode suspend losing the process) fails promptly instead of polling forever.
+        # Killing the supervisor shell (or Disk-mode suspend losing the process) fails promptly and kills surviving children.
+        survivor_pid = fake_azure.root / 'survivor.pid'
         with (
             anyio.fail_after(READINESS_WAIT_TIMEOUT),
             pytest.raises(WorkspaceError, match='without recording an exit status'),
         ):
-            await backend.run('kill -9 $PPID; sleep 30', shell=True)
+            await backend.run(f'echo $$ > {survivor_pid}; kill -9 $PPID; exec sleep 30', shell=True)
+        with pytest.raises(ProcessLookupError):
+            os.kill(int(survivor_pid.read_text().strip()), 0)
 
         # If a launch times out before completing, stop keeps `$D/stop` so a late launch is fenced and never runs.
         sandbox = await backend.get_sandbox()
@@ -1040,6 +1047,35 @@ class TestFiles:
             prev = hop
         await backend.write_bytes(str(prev), b'forty')
         assert chain_target.read_bytes() == b'forty'
+
+        # Symlink chains exceeding the 40-link realpath budget via a parent link or intermediate dir link are refused.
+        outside = fake_azure.root.parent / f'outside_{fake_azure.root.name}'
+        outside.mkdir()
+        escaped_target = outside / 'protected'
+        escaped_target.write_bytes(b'secret')
+        try:
+            (fake_azure.root / 'self_dir').symlink_to('.')
+            parent_budget_prev: Path = escaped_target
+            for idx in range(40):
+                hop = fake_azure.root / f'v_hop_{idx}'
+                hop.symlink_to(parent_budget_prev)
+                parent_budget_prev = hop
+            with pytest.raises(OSError, match='symbolic links'):
+                await backend.write_bytes(str(fake_azure.root / 'self_dir' / parent_budget_prev.name), b'pwned')
+            assert escaped_target.read_bytes() == b'secret'
+
+            (fake_azure.root / 'outdir').symlink_to(outside)
+            outdir_prev: Path = Path('outdir') / 'protected'
+            for idx in range(40):
+                hop = fake_azure.root / f'o_hop_{idx}'
+                hop.symlink_to(outdir_prev)
+                outdir_prev = hop
+            with pytest.raises(OSError, match='symbolic links'):
+                await backend.write_bytes(str(outdir_prev), b'pwned')
+            assert escaped_target.read_bytes() == b'secret'
+        finally:
+            escaped_target.unlink(missing_ok=True)
+            outside.rmdir()
 
         # Link to directory -> IsADirectoryError naming the link.
         subdir = fake_azure.root / 'subdir'
