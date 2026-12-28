@@ -136,6 +136,7 @@ from pydantic_ai_pax.ui import telemetry
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.spinners import Spinner
 from pydantic_ai_pax.ui.rendering.status import Status, StatusSegment
+from pydantic_ai_pax.ui.rendering.tool_output import terminal_plain_text
 from pydantic_ai_pax.ui.terminal_osc import TerminalTitleState
 
 _LOGGER = logging.getLogger(__name__)
@@ -920,14 +921,16 @@ class SessionPlugins(Generic[DepsT]):
         # From what is loaded now: a plugin loaded earlier in `load_all` may include this one.
         if (owner := included_by(entry.declaration.factory, self._loaded_includes())) is not None:
             if owner == AGENT_OWNER and self._process.note_agent_skip(entry.name):
-                self._console.print(agent_skip_notice(entry.name), style=theme.color(theme.WARNING), markup=False)
+                self._console.print(
+                    terminal_plain_text(agent_skip_notice(entry.name)), style=theme.color(theme.WARNING), markup=False
+                )
             return
         try:
             await self.load(entry.name, fresh=fresh, reason=reason)
         except PluginError as exc:
             if not _module_absent(entry, exc.error):
                 failures.append(PluginLoadFailed(plugin=entry.name, error=exc.error))
-                self._console.print(str(exc), style=theme.color(theme.ERROR), markup=False)
+                self._console.print(terminal_plain_text(str(exc)), style=theme.color(theme.ERROR), markup=False)
         # Settings another build saved are expected in a shared database, not a problem to
         # announce on every start: `/plugins` shows the notice. `load` refreshed the entries.
         ignored = self._entries[entry.name].ignored
@@ -1086,7 +1089,9 @@ class SessionPlugins(Generic[DepsT]):
         displaced = [command for command in self._commands if command.name in names]
         for hidden in self._commands.register_many(loaded.commands):
             self._console.print(
-                f'/{hidden.name} ({hidden.description}) is hidden by another /{hidden.name} command.',
+                terminal_plain_text(
+                    f'/{hidden.name} ({hidden.description}) is hidden by another /{hidden.name} command.'
+                ),
                 style=theme.color(theme.WARNING),
                 markup=False,
             )
@@ -1142,7 +1147,7 @@ class SessionPlugins(Generic[DepsT]):
         try:
             await self.attach(name, loaded)
         except PluginError as exc:
-            self._console.print(str(exc), style=theme.color(theme.ERROR), markup=False)
+            self._console.print(terminal_plain_text(str(exc)), style=theme.color(theme.ERROR), markup=False)
 
     def adopt(self, loaded: LoadedPlugin[DepsT], *, holding: bool) -> None:
         """Take over a process-scoped plugin's host from the session it was bound to.
@@ -1423,7 +1428,7 @@ class SessionPlugins(Generic[DepsT]):
                 with self._keep_slot(name) if again else nullcontext():
                     await self._catch_up(entry, again=again)
             except PluginError as exc:
-                self._console.print(str(exc), style=theme.color(theme.ERROR), markup=False)
+                self._console.print(terminal_plain_text(str(exc)), style=theme.color(theme.ERROR), markup=False)
         await self._load_released(entry)
 
     async def _catch_up(self, entry: PluginEntry[DepsT], *, again: bool) -> None:
@@ -1437,7 +1442,8 @@ class SessionPlugins(Generic[DepsT]):
 
     def _report(self, name: str, error: BaseException, event: type[HostEvent]) -> None:
         """Show a plugin handler's failure, which Pax carries on from, and record it as a handled error."""
-        self._console.print(str(PluginError(name, error)), style=theme.color(theme.ERROR), markup=False)
+        message = terminal_plain_text(str(PluginError(name, error)))
+        self._console.print(message, style=theme.color(theme.ERROR), markup=False)
         telemetry.handled_error('Plugin {plugin!r} failed handling {event}', error, plugin=name, event=event.__name__)
 
     async def enable(self, name: str) -> None:
@@ -1555,7 +1561,9 @@ class SessionPlugins(Generic[DepsT]):
         owned = self._credentials(entry)
         if owned is None:  # The declaration still goes.
             self._console.print(
-                f'Could not read the sign-ins {entry.name} keeps; sign out of its services yourself.',
+                terminal_plain_text(
+                    f'Could not read the sign-ins {entry.name} keeps; sign out of its services yourself.'
+                ),
                 style=theme.color(theme.WARNING),
                 markup=False,
             )
@@ -1641,7 +1649,11 @@ class SessionPlugins(Generic[DepsT]):
                 try:
                     await self.load(entry.name, reason='enabled')
                 except PluginError as exc:
-                    self._console.print(str(exc), style=theme.color(theme.ERROR), markup=False)
+                    self._console.print(
+                        terminal_plain_text(str(exc)),
+                        style=theme.color(theme.ERROR),
+                        markup=False,
+                    )
 
     async def reload(self, name: str) -> None:
         """Unload, re-import the module, and load again, in every live session."""

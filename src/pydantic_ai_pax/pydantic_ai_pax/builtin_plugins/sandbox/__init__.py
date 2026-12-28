@@ -108,7 +108,7 @@ from pydantic_ai_pax.runtime.session import (
 from pydantic_ai_pax.ui.menus.dialogs import RUNNERS, TerminalDialogs
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.status import StatusLink, StatusSegment
-from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
+from pydantic_ai_pax.ui.rendering.tool_output import terminal_plain_text, terminal_text
 
 __all__ = ('SandboxCommandPart', 'SandboxPlugin', 'SandboxSettings')
 
@@ -803,7 +803,7 @@ class SandboxPlugin(Plugin[SandboxSettings]):
         await self.host.conversation.commit_messages([*messages, ModelRequest(parts=[request]), response])
 
     def _progress(self, text: str) -> None:
-        self.host.console.print(text, style=theme.color(theme.MUTED), markup=False)
+        self.host.console.print(terminal_plain_text(text), style=theme.color(theme.MUTED), markup=False)
 
     async def _start(self, provider: SandboxProvider) -> str:
         current = self.current()

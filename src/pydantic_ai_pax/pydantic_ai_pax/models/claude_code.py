@@ -39,6 +39,7 @@ from pydantic_ai_pax.plugins.menus import Dialogs
 from pydantic_ai_pax.runtime.processes import absolute_program, windows_program
 from pydantic_ai_pax.ui.prompt import line_input
 from pydantic_ai_pax.ui.rendering import theme
+from pydantic_ai_pax.ui.rendering.tool_output import terminal_plain_text
 
 if TYPE_CHECKING:
     from packaging.requirements import Requirement
@@ -463,7 +464,8 @@ async def _login_in_terminal(running: RunningLogin, *, console: Console, who: st
     if url is None:
         _failed(running)
     console.print(f'Sign in to {who} in your browser. Waiting up to five minutes.', style=theme.color(theme.INFO))
-    console.print(Text(url, style=Style(link=url)), highlight=False)
+    shown = terminal_plain_text(url)
+    console.print(Text(shown, style=Style(link=shown)), highlight=False)
     console.print(
         'If the browser cannot reach this machine (for example over SSH), paste the code Claude Code shows.',
         style=theme.color(theme.MUTED),

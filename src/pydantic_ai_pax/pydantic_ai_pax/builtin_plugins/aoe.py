@@ -41,6 +41,7 @@ from pydantic_ai_pax.plugins import (
     SessionStart,
     TurnEnd,
 )
+from pydantic_ai_pax.ui.rendering.tool_output import terminal_plain_text
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -524,7 +525,7 @@ class AoePlugin(Plugin[AoeSettings]):
         except (LookupError, ValueError, RuntimeError) as exc:
             _LOGGER.debug('aoe: could not resume %s', conversation_id, exc_info=True)
             notice = f'Could not resume conversation {conversation_id} of this AoE session: {exc}'
-        self.host.console.print(notice, markup=False)
+        self.host.console.print(terminal_plain_text(notice), markup=False)
 
     async def on_turn_end(self, event: TurnEnd) -> None:
         # Only a failure changes anything: a fork finishing must not clear another turn's `error`.

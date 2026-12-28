@@ -19,6 +19,7 @@ from pydantic_ai_pax.ui.menus.menu_worker import menu_key, run_worker
 from pydantic_ai_pax.ui.menus.slash_search import slash_search
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.rendering import markdown_style
+from pydantic_ai_pax.ui.rendering.tool_output import terminal_plain_text
 
 Apply = Callable[[Coroutine[object, object, object]], None]
 _HINT = 'Enter/Space on/off - c configure - r reload - d remove - Esc close'
@@ -70,22 +71,22 @@ class PluginMenu(Generic[DepsT]):
         entries = self._loader.entries()
         if not entries:
             hint = f'No plugins. Use /plugins add, or drop a file in {self._loader.plugins_dir}'
-            return [MenuItem(hint, disabled=True), save_and_close_item()]
+            return [MenuItem(terminal_plain_text(hint), disabled=True), save_and_close_item()]
         width = self._name_width()
         rows: list[MenuItem] = []
         for entry in entries:
             if entry.included_in is not None:
                 # Greyed out and skipped by the cursor: the plugin that includes it already provides it.
-                label = f'○ {entry.name:<{width}}  {"off":<{_STATUS_WIDTH}} {entry.state.removeprefix("included ")}'
-                rows.append(MenuItem(label, value=entry.name, disabled=True))
+                label = f'○ {terminal_plain_text(entry.name):<{width}}  {"off":<{_STATUS_WIDTH}} {entry.state.removeprefix("included ")}'
+                rows.append(MenuItem(terminal_plain_text(label), value=entry.name, disabled=True))
                 continue
             word, role = _status(entry)
             status = _UNDIM + theme.paint(f'{word:<{_STATUS_WIDTH}}', role=role)
             rows.append(
                 MenuItem(
-                    f'{"●" if entry.loaded else "○"} {entry.name:<{width}}',
+                    f'{"●" if entry.loaded else "○"} {terminal_plain_text(entry.name):<{width}}',
                     value=entry.name,
-                    description=f'{status} {theme.paint(entry.origin, role=theme.MUTED)}',
+                    description=f'{status} {theme.paint(terminal_plain_text(entry.origin), role=theme.MUTED)}',
                 )
             )
         return [*rows, save_and_close_item()]
@@ -99,7 +100,7 @@ class PluginMenu(Generic[DepsT]):
         word, role = _status(entry)
         lines = [
             *self._wrap(entry.name, theme.ACCENT),
-            f'{theme.paint(word, role=role)}{theme.paint(f" · {entry.origin}", role=theme.MUTED)}',
+            f'{theme.paint(word, role=role)}{theme.paint(terminal_plain_text(f" · {entry.origin}"), role=theme.MUTED)}',
             '',
             *self._description(entry),
             *self._field('source', entry.declaration.factory if entry.path is None else str(entry.path)),
@@ -186,7 +187,7 @@ class PluginMenu(Generic[DepsT]):
         return slash_search(builder, footer=_HINT, key_source=menu_key, hotkeys=hotkeys)
 
     def _name_width(self) -> int:
-        return max((len(entry.name) for entry in self._loader.entries()), default=0)
+        return max((len(terminal_plain_text(entry.name)) for entry in self._loader.entries()), default=0)
 
     def _list_width(self) -> int:
         """Pointer, glyph, name, status, and origin, with a little air before the divider, in at most half the screen."""
@@ -198,7 +199,7 @@ class PluginMenu(Generic[DepsT]):
 
     def _wrap(self, text: str, role: str) -> list[str]:
         """Wrap long text to the details pane so errors and notices are read, not clipped."""
-        return [theme.paint(line, role=role) for line in textwrap.wrap(text, self._pane_width())]
+        return [theme.paint(line, role=role) for line in textwrap.wrap(terminal_plain_text(text), self._pane_width())]
 
     def _description(self, entry: PluginEntry[DepsT]) -> list[str]:
         """The plugin's docstring summary and a blank line, or nothing when it has none."""
@@ -217,7 +218,7 @@ class PluginMenu(Generic[DepsT]):
 
     def _field(self, label: str, value: str) -> list[str]:
         """A labelled value, wrapped under itself to the details pane."""
-        first, *rest = textwrap.wrap(value, max(1, self._pane_width() - 9)) or ['']
+        first, *rest = textwrap.wrap(terminal_plain_text(value), max(1, self._pane_width() - 9)) or ['']
         return [f'{theme.paint(f"{label:<9}", role=theme.MUTED)}{first}', *(' ' * 9 + line for line in rest)]
 
     def _find(self, item: MenuItem) -> PluginEntry[DepsT] | None:

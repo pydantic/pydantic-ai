@@ -23,7 +23,7 @@ from pydantic_ai_pax.ui.menus.menu_worker import full_terminal, menu_key, remote
 from pydantic_ai_pax.ui.prompt.prompt_selection import URL, trim_url
 from pydantic_ai_pax.ui.rendering.cells import cell_breaks
 from pydantic_ai_pax.ui.rendering.rendering import MAX_LINK, markdown_style
-from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
+from pydantic_ai_pax.ui.rendering.tool_output import terminal_plain_text, terminal_text
 
 _REDRAW = 'dialogs:changed'
 """A key no keyboard sends and no handler takes: termflow repaints after it, showing the new text."""
@@ -60,11 +60,14 @@ class TerminalDialogs:
         """A list of `options`, searchable past eight; a description shows beside it."""
         values = [option.value for option in options]
         builder = (
-            MenuBuilder(title)
+            MenuBuilder(terminal_plain_text(title))
             .style(markdown_style())
             .items(
                 [
-                    MenuItem(f'{option.label}{" (current)" if option.value == current else ""}', value=option.value)
+                    MenuItem(
+                        terminal_plain_text(f'{option.label}{" (current)" if option.value == current else ""}'),
+                        value=option.value,
+                    )
                     for option in options
                 ]
             )
@@ -76,7 +79,9 @@ class TerminalDialogs:
         details = {option.value: option.description for option in options}
         if description or any(details.values()):
             builder.preview(
-                lambda item: '\n\n'.join(text for text in (details.get(item.value, ''), description) if text)
+                lambda item: terminal_plain_text(
+                    '\n\n'.join(text for text in (details.get(item.value, ''), description) if text)
+                )
             )
         menu = builder.build()
         result = await run_worker(lambda: self._runners.run_choice(menu))
@@ -103,10 +108,10 @@ class TerminalDialogs:
         if multiline:
             return await self._edit(title=title, initial=initial, check=check)
         builder = (
-            TextInputBuilder(f'{title}\n\n{description}' if description else title)
+            TextInputBuilder(terminal_plain_text(f'{title}\n\n{description}' if description else title))
             .style(markdown_style())
-            .prompt(f'{label}: ')
-            .placeholder(placeholder)
+            .prompt(terminal_plain_text(f'{label}: '))
+            .placeholder(terminal_plain_text(placeholder))
             .initial(initial)
             .footer_hint(_footer('text', ('save', 'cancel')))
             .key_source(lambda: _dialog_key(widget, 'text', ('save', 'cancel')))
@@ -125,7 +130,7 @@ class TerminalDialogs:
         """Edit until `check` accepts the text, reopening it with the reason in the title; `None` when cancelled."""
         text, heading = initial, title
         while True:
-            edited = await run_worker(partial(self._runners.edit, text, title=heading))
+            edited = await run_worker(partial(self._runners.edit, text, title=terminal_plain_text(heading)))
             if edited is None:
                 return None
             text = edited.strip()
@@ -142,14 +147,14 @@ class TerminalDialogs:
     async def confirm(self, *, title: str, yes: str, no: str, description: str = '') -> bool:
         """Two rows, `no` first; Esc is `no`."""
         builder = (
-            MenuBuilder(title)
+            MenuBuilder(terminal_plain_text(title))
             .style(markdown_style())
-            .items([MenuItem(no, value=False), MenuItem(yes, value=True)])
+            .items([MenuItem(terminal_plain_text(no), value=False), MenuItem(terminal_plain_text(yes), value=True)])
             .footer_hint(_footer('choice', ('select', 'back')))
             .key_source(lambda: _dialog_key(menu, 'choice', ('select', 'back')))
         )
         if description:
-            builder.preview(lambda item: description)
+            builder.preview(lambda item: terminal_plain_text(description))
         menu = builder.build()
         result = await run_worker(lambda: self._runners.run_choice(menu))
         return not result.cancelled and result.item is not None and result.item.value is True
@@ -174,7 +179,7 @@ class TerminalDialogs:
             return _dialog_key(screen, 'wait', ('cancel',))
 
         screen = (
-            MenuBuilder(title)
+            MenuBuilder(terminal_plain_text(title))
             .style(markdown_style())
             .items([MenuItem('Cancel', value=None)])
             .preview(lambda item: _linked('\n\n'.join([description, *shown]), width=preview_width()))
@@ -208,16 +213,23 @@ def preview_width() -> int:
 def _linked(text: str, *, width: int) -> str:
     """`text` with each URL a terminal hyperlink to all of it; a line with a URL is folded at `width`.
 
+    Control characters are escaped, and a URL holding one is not linked.
+
     The preview pane cuts each line at its width, which would also cut off a link's closing escape, so a
     URL too long for one line shows on several, each a link to the whole URL, as Rich prints one.
     """
     lines: list[str] = []
-    for line in text.split('\n'):
-        urls = [
-            (match.start(), match.start() + len(url), url)
-            for match in URL.finditer(line)
-            if (url := trim_url(match[0])).isprintable() and len(url) <= MAX_LINK
-        ]
+    for raw in text.replace('\r\n', '\n').split('\n'):
+        line, done = '', 0
+        urls: list[tuple[int, int, str]] = []
+        for match in URL.finditer(raw):
+            url = trim_url(match[0])
+            if url.isprintable() and len(url) <= MAX_LINK:
+                line += terminal_plain_text(raw[done : match.start()])
+                urls.append((len(line), len(line) + len(url), url))
+                line += url
+                done = match.start() + len(url)
+        line += terminal_plain_text(raw[done:])
         if urls:
             bounds = pairwise([0, *cell_breaks(line, width), len(line)])
             lines += [_linked_row(line, start, end, urls) for start, end in bounds]
@@ -252,7 +264,7 @@ def wrap(text: str, width: int) -> list[str]:
 def build_pager(title: str, text: str) -> Pager:
     """A scrollable, read-only view of `text`."""
     pager = (
-        PagerBuilder(title)
+        PagerBuilder(terminal_plain_text(title))
         .style(markdown_style())
         .reflow(lambda width: wrap(text, width))
         .footer_hint(_footer('pager', ('scroll', 'close')))
@@ -265,7 +277,8 @@ def build_pager(title: str, text: str) -> Pager:
 def _checked(check: Callable[[str], str | None], text: str) -> str | None:
     """Empty text is always accepted: it is how the user says "none"."""
     text = text.strip()
-    return check(text) if text else None
+    problem = check(text) if text else None
+    return None if problem is None else terminal_plain_text(problem)
 
 
 RUNNERS: Runners = TERMINAL

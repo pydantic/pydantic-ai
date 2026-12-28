@@ -1441,7 +1441,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         try:
             async with self.agent:
                 if resume is not None and (notice := await self.sessions.start(resume=resume)):
-                    self.console.print(notice, markup=False)
+                    self.console.print(terminal_plain_text(notice), markup=False)
                 await self.loader.load_all()
                 if resume is not None:
                     self.session.record_resumed()
@@ -1731,7 +1731,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
 
     def capability_failed(self, error: CapabilitySetupError) -> None:
         """Report that a failing settings-built capability is left out of later turns."""
-        self.console.print(self.loader.suspend(error), style=theme.color(theme.WARNING), markup=False)
+        notice = terminal_plain_text(self.loader.suspend(error))
+        self.console.print(notice, style=theme.color(theme.WARNING), markup=False)
 
     async def _fork_model(self, word: str) -> str | None:
         """The model a `/fork $MODEL` word names, resolved as in a prompt; `/fork` has no `+EFFORT`."""
@@ -2050,7 +2051,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         messages = await run_settings_menu(menu)
         if not entered:
             return '\n'.join(messages)
-        self.console.print('\n'.join(messages), markup=False, highlight=False)
+        self.console.print(terminal_plain_text('\n'.join(messages)), markup=False, highlight=False)
         return await self.update(['now'])
 
     def _refuse_restart_while_others_run(self) -> None:
@@ -2827,7 +2828,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
                 # Off this machine, such as an `SSHWorkspace`: Pax asks the agent for it, as the next run would.
                 place = await session.agent_shell_line_workspace(run_level, supplier)
         except Exception as exc:  # noqa: BLE001 -- a refused line, or a sandbox that cannot be opened, as when deleted, must not end the shell.
-            self.console.print(error_message(exc), style=theme.color(theme.ERROR), markup=False)
+            message = terminal_plain_text(error_message(exc))
+            self.console.print(message, style=theme.color(theme.ERROR), markup=False)
             return None
         if line is not None:
             line.activity = ''
@@ -3204,7 +3206,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         try:
             await self.loader.fire(start)
         except PluginError as exc:
-            self.console.print(str(exc), style=theme.color(theme.ERROR), markup=False)
+            message = terminal_plain_text(str(exc))
+            self.console.print(message, style=theme.color(theme.ERROR), markup=False)
             self.console.print()
             return TurnEnd(text=start.text, outcome='failed', error=exc)
         except get_cancelled_exc_class():
@@ -3215,9 +3218,11 @@ class SessionRuntime(Generic[DepsT, OutputT]):
                 self._update_unsaved_primary(start.text, images)
             raise
         if start.cancelled:
+            reason = start.cancel_reason or 'no reason given'
             self.console.print(
-                f'Turn cancelled by a plugin: {start.cancel_reason or "no reason given"}',
+                f'Turn cancelled by a plugin: {terminal_plain_text(reason)}',
                 style=theme.color(theme.WARNING),
+                markup=False,
             )
             self.console.print()
             return TurnEnd(text=start.text, outcome='cancelled')
@@ -3284,13 +3289,12 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             self._report_effort_error(exc, session_model)
             return TurnEnd(text=start.text, outcome='failed', error=exc)
         except PromptOverrideError as exc:
-            self.console.print(str(exc), style=theme.color(theme.ERROR), markup=False)
+            self.console.print(terminal_plain_text(str(exc)), style=theme.color(theme.ERROR), markup=False)
             self.console.print()
             return TurnEnd(text=start.text, outcome='failed', error=exc)
         except Exception as exc:  # noqa: BLE001 -- the parser probes models outside the turn's own boundary.
-            self.console.print(
-                f'{type(exc).__name__}: {error_message(exc)}', style=theme.color(theme.ERROR), markup=False
-            )
+            message = f'{type(exc).__name__}: {error_message(exc)}'
+            self.console.print(terminal_plain_text(message), style=theme.color(theme.ERROR), markup=False)
             self.console.print()
             return TurnEnd(text=start.text, outcome='failed', error=exc)
         if override.needs_prompt and not images:
@@ -3351,18 +3355,21 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         if invalid is not None:
             self._report_invalid_model_settings(exc.model or session_model, invalid)
         else:
-            self.console.print(str(exc), style=theme.color(theme.ERROR), markup=False)
+            self.console.print(terminal_plain_text(str(exc)), style=theme.color(theme.ERROR), markup=False)
             self.console.print()
 
     def _report_invalid_model_settings(self, model: str, exc: ValidationError) -> None:
         self.console.print(
-            f'Invalid saved model settings for {model}. Fix or reset them with /model settings {model}.',
+            terminal_plain_text(
+                f'Invalid saved model settings for {model}. Fix or reset them with /model settings {model}.'
+            ),
             style=theme.color(theme.ERROR),
             markup=False,
         )
         for error in exc.errors(include_input=False, include_url=False):
             location = '.'.join(str(part) for part in error['loc'])
-            self.console.print(f'{location}: {error["msg"]}', style=theme.color(theme.ERROR), markup=False)
+            line = terminal_plain_text(f'{location}: {error["msg"]}')
+            self.console.print(line, style=theme.color(theme.ERROR), markup=False)
         self.console.print()
 
     async def _run_headless_turn(
@@ -3755,7 +3762,7 @@ async def _run_prompt(
                     status.context_estimated = False
                     break
             if not renderer.rendered_text or not isinstance(result.output, str):
-                output = str(result.output).replace('\r\n', '\n')
+                output = str(result.output)
                 console.print(terminal_plain_text(output), markup=False)
                 console.print()
             return TurnEnd(
@@ -3780,7 +3787,7 @@ async def _run_prompt(
                 )
                 console.print()
                 return TurnEnd(text=turn_text if turn_text is not None else (text or ''), outcome='failed', error=exc)
-            message = terminal_plain_text(error_message(exc).replace('\r\n', '\n'))
+            message = terminal_plain_text(error_message(exc))
             console.print(f'{type(exc).__name__}: {message}', style=theme.color(theme.ERROR), markup=False)
             console.print(
                 'Turn failed. Retained history may include partial progress. External tool side effects may already have occurred.',

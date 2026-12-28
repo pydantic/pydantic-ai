@@ -1024,6 +1024,10 @@ A `SettingsMenu` (from `pydantic_ai_pax.plugins`) has:
 - `searchable`, whether the terminal list can be filtered (default `True`): `/`
   starts search when the list offers Space cycling; otherwise, typing filters.
 
+In the terminal, the titles, labels, descriptions, and notes you give a menu are plain text: control
+characters other than line breaks and tabs, colour codes included, are shown escaped. A `FieldRow`'s
+`preview` keeps its colours.
+
 `Dialogs` asks the user wherever the menu was opened, and every method waits for the
 answer. Backing out returns `None` or `False`, never raises:
 
@@ -1323,8 +1327,9 @@ such as in a test, has the current directory, unless it was built with
 `directory=`, a function returning another.
 
 `host.warn(message)` and `host.info(message)` print a themed warning or
-informational notice to `host.console` with Rich markup disabled, so untrusted
-text such as exception messages cannot inject markup tags.
+informational notice to `host.console`. Rich markup is not read, and control
+characters other than line breaks and tabs are shown escaped, colour codes
+included.
 
 `host.status` is the footer's state: `context_tokens` and `context_window`
 render as compact used/max, such as `128k/1m`; `None` renders as `?`. Only set

@@ -23,7 +23,7 @@ from pydantic_ai_pax.ui.menus.field_menu import TERMINAL, RowHandlers, Runners, 
 from pydantic_ai_pax.ui.menus.menu_worker import menu_key, run_worker
 from pydantic_ai_pax.ui.menus.slash_search import SEARCH_HINT, slash_search
 from pydantic_ai_pax.ui.rendering.rendering import markdown_style
-from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
+from pydantic_ai_pax.ui.rendering.tool_output import terminal_plain_text, terminal_text
 
 
 class ModelPickerAction(Enum):
@@ -113,7 +113,7 @@ def build_model_picker(context: CommandContext, *, message: str = '', focus: obj
     protected = _protected_models(context)
 
     def row(name: str) -> MenuItem:
-        return MenuItem(f'{name}{_status(context, name, protected, chains)}', value=name)
+        return MenuItem(terminal_plain_text(f'{name}{_status(context, name, protected, chains)}'), value=name)
 
     items = [row(name) for name in names if chain_name(name) is None]
     items.append(MenuItem('Add a model...', value=ModelPickerAction.ADD))
@@ -123,7 +123,7 @@ def build_model_picker(context: CommandContext, *, message: str = '', focus: obj
     items += [row(name) for name in names if chain_name(name) is not None]
     items.append(MenuItem('New fallback chain...', value=ModelPickerAction.NEW_CHAIN))
     if message:
-        items.append(MenuItem(message, disabled=True))
+        items.append(MenuItem(terminal_plain_text(message), disabled=True))
 
     # Headings and the status row have no value, so neither `None` target can land on them.
     rows = [(index, item.value) for index, item in enumerate(items) if not item.disabled]
@@ -259,7 +259,7 @@ def _confirm_delete(context: CommandContext, name: str, runners: Runners, *, mes
     if reason := _protected_models(context).get(name):
         return reason
     confirmation = runners.run_choice(
-        MenuBuilder(f'Delete {name}?')
+        MenuBuilder(terminal_plain_text(f'Delete {name}?'))
         .style(markdown_style())
         .items([MenuItem('Keep model', value=False), MenuItem('Delete model', value=True)])
         .preview(lambda item: _DELETE_DETAILS)

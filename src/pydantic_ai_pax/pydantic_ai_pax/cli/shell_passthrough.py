@@ -36,7 +36,7 @@ from pydantic_ai_pax.runtime.shell_parts import ShellOutputPart
 from pydantic_ai_pax.ui.menus.menu_worker import full_terminal
 from pydantic_ai_pax.ui.prompt.interrupts import Interrupts
 from pydantic_ai_pax.ui.rendering import theme
-from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
+from pydantic_ai_pax.ui.rendering.tool_output import terminal_plain_text, terminal_text
 from pydantic_ai_pax.ui.stderr_relay import terminal_stderr
 
 if TYPE_CHECKING:
@@ -282,16 +282,17 @@ async def run_workspace_command(
     Ctrl+C cancels the command, read as a key (`ctrl_c_as_key`) as for a local one. A `!!command` needs
     this terminal, so it is refused and `None` returned. With `line`, keys stay with the editor and `line` stops it.
     """
+    name = terminal_plain_text(place.name)
     if command.startswith('!'):
         console.print(
-            f'!! needs this terminal, which {place.name} does not have. Nothing ran.',
+            f'!! needs this terminal, which {name} does not have. Nothing ran.',
             style=theme.color(theme.WARNING),
             markup=False,
         )
         return None
-    _header(console, command, line, f'Runs in {place.name}; command and output saved for the next prompt')
+    _header(console, command, line, f'Runs in {name}; command and output saved for the next prompt')
     if line is not None:
-        line.activity = f'running in {place.name}'
+        line.activity = f'running in {name}'
     started = time.monotonic()
     error: str | None = None
     result: CommandResult | None = None
@@ -528,7 +529,7 @@ def _report(console: Console, *, error: str | None, completed: bool, exit_code: 
     elapsed = f' ({time.monotonic() - started:.1f}s)'
     if error is not None:
         status = f'Shell error: {error}'
-        console.print(status, style=theme.color(theme.ERROR), markup=False)
+        console.print(terminal_plain_text(status), style=theme.color(theme.ERROR), markup=False)
     elif not completed:
         status = 'Interrupted'
         console.print(f'Interrupted{elapsed}', style=theme.color(theme.WARNING), highlight=False)

@@ -39,6 +39,7 @@ from pydantic_ai_pax.ui.menus.key_menu import ADD, create_key, key_action
 from pydantic_ai_pax.ui.menus.menu_worker import menu_key, run_worker
 from pydantic_ai_pax.ui.menus.slash_search import slash_search
 from pydantic_ai_pax.ui.rendering.rendering import markdown_style
+from pydantic_ai_pax.ui.rendering.tool_output import terminal_plain_text
 
 _HINT = 'Enter add and use model - Tab settings - Esc close'
 _JSON: TypeAdapter[JsonValue] = TypeAdapter(JsonValue)
@@ -257,7 +258,7 @@ class ModelMenu:
         """One row per model, marking the current one."""
         return [
             MenuItem(
-                f'{model.name}{" (current)" if model.name == self.current else ""}',
+                terminal_plain_text(f'{model.name}{" (current)" if model.name == self.current else ""}'),
                 value=model.name,
             )
             for model in self.models
@@ -278,7 +279,7 @@ class ModelMenu:
             f'prices    {model.prices or "unknown"}',
             f'settings  {", ".join(f"{key}={shown(value)}" for key, value in overrides.items()) or "none"}',
         ]
-        return '\n'.join(lines)
+        return '\n'.join(terminal_plain_text(line) for line in lines)
 
     def build(self, initial: int = 0) -> Menu:
         """The model list, opened on the current model."""
@@ -319,7 +320,7 @@ class ModelMenu:
         builder = (
             MenuBuilder('Providers')
             .style(markdown_style())
-            .items([MenuItem(provider, value=provider) for provider in providers])
+            .items([MenuItem(terminal_plain_text(provider), value=provider) for provider in providers])
             .initial_index(providers.index(current) if current in providers else 0)
         )
         return slash_search(builder, footer='Enter browse models - Esc close', key_source=menu_key)
@@ -593,7 +594,7 @@ def build_model_settings_picker(*, context: CommandContext, current: str | None)
         MenuBuilder('Model Settings - Select a Model')
         .style(markdown_style())
         .items(
-            [MenuItem(name, value=name) for name in names]
+            [MenuItem(terminal_plain_text(name), value=name) for name in names]
             or [MenuItem('No models added. Use /model add first.', disabled=True)]
         )
         .list_width(40)
@@ -602,8 +603,10 @@ def build_model_settings_picker(*, context: CommandContext, current: str | None)
             lambda item: (
                 ''
                 if item.disabled
-                else model_settings_summary(
-                    store=context.store, model=str(item.value), settings_as=context.settings_model(str(item.value))
+                else terminal_plain_text(
+                    model_settings_summary(
+                        store=context.store, model=str(item.value), settings_as=context.settings_model(str(item.value))
+                    )
                 )
             )
         )

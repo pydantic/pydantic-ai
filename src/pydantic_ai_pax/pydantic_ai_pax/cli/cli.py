@@ -589,7 +589,9 @@ def _launch(args: argparse.Namespace, parser: argparse.ArgumentParser, splash: S
         _relaunch(args, relaunch, launched=launched, launch_folder=launch_folder)
     except (ValueError, TypeError, ImportError, AttributeError, LookupError, OSError) as exc:
         _report_kept_worktree(worktree)
-        parser.error(str(exc))
+        from pydantic_ai_pax.ui.rendering.tool_output import terminal_plain_text
+
+        parser.error(terminal_plain_text(str(exc)))
     except KeyboardInterrupt:
         if _interrupt_fails(args):
             raise SystemExit(130) from None
@@ -854,7 +856,9 @@ def _hand_over_workspace(workspace: str | None, launched: 'Worktree | None') -> 
 def _report_kept_worktree(worktree: 'Worktree | None') -> None:
     """Name the `--worktree` checkout a failed launch leaves behind: a startup error can come before the banner."""
     if worktree is not None:
-        print(f'Worktree kept at {worktree.path} (branch: {worktree.branch}).', file=sys.stderr)
+        from pydantic_ai_pax.ui.rendering.tool_output import terminal_plain_text
+
+        print(terminal_plain_text(f'Worktree kept at {worktree.path} (branch: {worktree.branch}).'), file=sys.stderr)
 
 
 def _interrupt_fails(args: argparse.Namespace) -> bool:
@@ -952,6 +956,8 @@ async def _update(channel: 'UpdateChannel') -> int:
         return None
 
     updates = Updates(channel=lambda: channel, locate=no_relaunch)
+    from pydantic_ai_pax.ui.rendering.tool_output import terminal_plain_text
+
     if updates.windows:
         print(
             '`pax --update` cannot install on Windows. Use `/update now` in an interactive session.',
@@ -959,9 +965,9 @@ async def _update(channel: 'UpdateChannel') -> int:
         )
         return 1
     try:
-        print(await updates.command([]))
+        print(terminal_plain_text(await updates.command([])))
     except (httpx.HTTPError, ValueError) as exc:  # Offline, rate-limited, or an unexpected release listing.
-        print(f'Could not check for a newer Pax: {exc}', file=sys.stderr)
+        print(terminal_plain_text(f'Could not check for a newer Pax: {exc}'), file=sys.stderr)
         return 1
     return 1 if updates.failed else 0
 
@@ -1006,7 +1012,9 @@ def _enter_worktree(*, name: str, headless: bool, store: 'SettingsStore') -> 'Wo
     worktree = open_worktree(name=name)
     if headless:
         # Headless stdout carries only the answer; the shell shows the notice under its banner instead.
-        print(worktree.notice, file=sys.stderr)
+        from pydantic_ai_pax.ui.rendering.tool_output import terminal_plain_text
+
+        print(terminal_plain_text(worktree.notice), file=sys.stderr)
     else:
         # Exit cleanup needs a terminal; piped input keeps even an unchanged checkout.
         terminal = sys.stdin.isatty()
@@ -1172,7 +1180,9 @@ def _continue_session(args: argparse.Namespace, store: 'SettingsStore') -> None:
         return
     args.resume = asyncio.run(_latest_session(store))
     if args.resume is None:
-        print(f'No saved session in {Path.cwd()}; starting a new one.', file=sys.stderr)
+        from pydantic_ai_pax.ui.rendering.tool_output import terminal_plain_text
+
+        print(terminal_plain_text(f'No saved session in {Path.cwd()}; starting a new one.'), file=sys.stderr)
         args.fork_session = False  # Nothing to copy: the new session takes any `--session-id`.
 
 

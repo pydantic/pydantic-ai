@@ -90,6 +90,7 @@ from pydantic_ai_pax.runtime.session import (
 from pydantic_ai_pax.runtime.stock_agent import open_stock_agent_plugins
 from pydantic_ai_pax.runtime.strict_schemas import NON_STRICT_SCHEMAS
 from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, local_workspace_roots, undecided_notice
+from pydantic_ai_pax.ui.rendering.tool_output import terminal_plain_text
 
 TERMINAL_AUTH_ID = 'terminal'
 """The id of the one authentication method `pax acp` offers: `--login`, run by the client in a terminal."""
@@ -523,7 +524,8 @@ async def _session_config(
             server.type if isinstance(server, v2_schema.OtherMcpServer) else server.name
             for server in session.mcp_servers
         )
-        print(f'The MCP servers the client offered are not connected: {names}.', file=sys.stderr)
+        line = f'The MCP servers the client offered are not connected: {names}.'
+        print(terminal_plain_text(line), file=sys.stderr)
 
     async def workspace(ctx: RunContext[None]) -> AbstractCapability[None] | None:
         # Built each turn, so a `workspace.untrusted_paths` you change applies from the next prompt. Your own files, from

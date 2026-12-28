@@ -22,6 +22,7 @@ from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.cli.install import install_hint
 from pydantic_ai_pax.runtime.repl_state import ReplStates
 from pydantic_ai_pax.ui.rendering import theme
+from pydantic_ai_pax.ui.rendering.tool_output import terminal_plain_text
 
 if TYPE_CHECKING:
     from pydantic_ai_pax.runtime.ipython_mode import SessionIPythonKernel
@@ -163,8 +164,9 @@ class Speculation:
             try:
                 from pydantic_ai_pax.runtime.ipython_mode import SessionIPythonKernel, ipython_capabilities
             except ImportError as exc:
+                message = f'IPython code mode is unavailable: {exc}. Install Pax with it: {install_hint("ipython")}.'
                 self.console.print(
-                    f'IPython code mode is unavailable: {exc}. Install Pax with it: {install_hint("ipython")}.',
+                    terminal_plain_text(message),
                     style=theme.color(theme.WARNING),
                     markup=False,
                 )
@@ -181,7 +183,8 @@ class Speculation:
         try:
             from pydantic_ai_pax.runtime.speculative_mode import speculative_capabilities
         except ImportError as exc:
-            self.console.print(f'Code mode is unavailable: {exc}', style=theme.color(theme.WARNING), markup=False)
+            message = terminal_plain_text(f'Code mode is unavailable: {exc}')
+            self.console.print(message, style=theme.color(theme.WARNING), markup=False)
             return []
         return speculative_capabilities(self.counters, granted, speculate=self.enabled, repl_states=self.repl_states)
 

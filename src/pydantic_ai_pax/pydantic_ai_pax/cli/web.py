@@ -27,6 +27,7 @@ from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.session_workspace import SessionWorkspace, workspace_directory
 from pydantic_ai_pax.runtime.workspace_trust import undecided_notice
 from pydantic_ai_pax.ui.rendering.rendering import linkify_text
+from pydantic_ai_pax.ui.rendering.tool_output import terminal_plain_text
 
 WEB = 'web'
 LAUNCHER_HOST = '127.0.0.1'
@@ -223,7 +224,7 @@ async def _serve_web(
                         # An agent of your own gets its approvals answered in the browser, but no tool it didn't define.
                         web.own_agent = own_agent
                     if notice:
-                        console.print(notice, markup=False)
+                        console.print(terminal_plain_text(notice), markup=False)
                     # Before the page is reachable, so a browser opening a session at once finds Pax serving them.
                     async with shell.process.live.serving():
                         web.port = port

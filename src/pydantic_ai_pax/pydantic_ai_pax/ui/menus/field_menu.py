@@ -29,6 +29,7 @@ from pydantic_ai_pax.ui.menus.slash_search import slash_search
 from pydantic_ai_pax.ui.menus.text_editor import TextEditor, edit_text
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.rendering import markdown_style
+from pydantic_ai_pax.ui.rendering.tool_output import terminal_plain_text
 
 CUSTOM = 'Type a value...'
 KEEP = 'Keep current'
@@ -94,9 +95,10 @@ class FieldMenu:
         """One row per field with its current value, then Save & close."""
         fields = [
             MenuItem(
-                f'{row.label or row.key:<24} {row.display(self._source.current(row))}',
+                f'{terminal_plain_text(row.label or row.key):<24} '
+                f'{terminal_plain_text(row.display(self._source.current(row)))}',
                 value=row.key,
-                description=f'{theme.sgr(theme.MUTED)}{row.note}' if row.note else '',
+                description=f'{theme.sgr(theme.MUTED)}{terminal_plain_text(row.note)}' if row.note else '',
             )
             for row in self.rows
         ]
@@ -123,7 +125,7 @@ class FieldMenu:
         elif row.choices:
             lines.append(f'choices  {len(row.choices)} options; Enter opens a searchable list')
         lines += ['', row.description]
-        return '\n'.join(lines)
+        return terminal_plain_text('\n'.join(lines))
 
     def build(self, initial: int = 0) -> Menu:
         """The field list: choice cycling uses slash search; other searchable lists filter as you type."""
@@ -131,7 +133,7 @@ class FieldMenu:
         self.reset_filter()
         cycle_hint = 'Space cycle - ' if any(self.can_cycle(row) for row in self.rows) else ''
         builder = (
-            MenuBuilder(self._source.title)
+            MenuBuilder(terminal_plain_text(self._source.title))
             .style(markdown_style())
             .items(self.items())
             .initial_index(min(initial, len(self.rows) - 1))
@@ -203,14 +205,16 @@ class FieldMenu:
         """A picker for fields with a fixed set of values, plus typing your own."""
         current = self._source.current(row)
         items = [
-            MenuItem(f'{row.display(choice)}{" (current)" if choice == current else ""}', value=choice)
+            MenuItem(
+                terminal_plain_text(f'{row.display(choice)}{" (current)" if choice == current else ""}'), value=choice
+            )
             for choice in row.choices
         ]
         if row.allow_custom:
             items += [MenuItem(CUSTOM, value=CUSTOM), MenuItem(KEEP, value=KEEP)]
         initial = row.choices.index(current) if current in row.choices else 0
         builder = (
-            MenuBuilder(f'Choose {row.label or row.key}')
+            MenuBuilder(terminal_plain_text(f'Choose {row.label or row.key}'))
             .style(markdown_style())
             .items(items)
             .searchable(len(row.choices) > 8)
@@ -243,15 +247,22 @@ class FieldMenu:
 
     def build_editor(self, row: FieldRow) -> TextInput:
         """A typed input that opens holding `initial(row)` and validates as you go; empty resets."""
+
+        def problem(text: str) -> str | None:
+            found = self._source.problem(row, text.strip()) if text.strip() else None
+            return None if found is None else terminal_plain_text(found)
+
         builder = (
-            TextInputBuilder(f'New value for {row.label or row.key}')
+            TextInputBuilder(terminal_plain_text(f'New value for {row.label or row.key}'))
             .style(markdown_style())
             .prompt('Value: ')
             .initial(self.initial(row))
             .placeholder(
-                'Enter a new secret' if row.secret else f'empty resets to {row.display(row.default) or "(empty)"}'
+                'Enter a new secret'
+                if row.secret
+                else terminal_plain_text(f'empty resets to {row.display(row.default) or "(empty)"}')
             )
-            .validator(lambda text: None if not text.strip() else self._source.problem(row, text.strip()))
+            .validator(problem)
             .footer_hint('Enter save - Esc cancel')
             .key_source(menu_key)
         )

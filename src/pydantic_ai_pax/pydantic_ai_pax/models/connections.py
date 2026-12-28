@@ -15,6 +15,7 @@ from pydantic_ai_pax.config.credential_store import load_credentials
 from pydantic_ai_pax.ui.menus.key_picker import TypedKey
 from pydantic_ai_pax.ui.menus.menu_worker import menu_key, run_worker
 from pydantic_ai_pax.ui.menus.slash_search import slash_search
+from pydantic_ai_pax.ui.rendering.tool_output import terminal_plain_text
 
 if TYPE_CHECKING:
     from pydantic_ai_pax.cli.command_context import CommandContext
@@ -84,7 +85,9 @@ def saved_connection(connection_type: type[ConnectionT], *, account: str, setup:
 
 def choose_discovered_model(names: list[str], *, label: str) -> str | None:  # pragma: no cover -- terminal ownership.
     """Pick one discovered model in Termflow."""
-    builder = MenuBuilder(f'{label} models').items([MenuItem(name, value=name) for name in names])
+    builder = MenuBuilder(terminal_plain_text(f'{label} models')).items(
+        [MenuItem(terminal_plain_text(name), value=name) for name in names]
+    )
     result = slash_search(builder, footer='Enter select - Esc cancel', key_source=menu_key).run()
     return result.item.value if not result.cancelled and result.item and isinstance(result.item.value, str) else None
 
@@ -92,7 +95,7 @@ def choose_discovered_model(names: list[str], *, label: str) -> str | None:  # p
 def connection_action(provider: str) -> str | None:  # pragma: no cover -- real terminal.
     """Reuse saved authentication or replace it from the provider menu."""
     result = (
-        MenuBuilder(f'{provider} connection')
+        MenuBuilder(terminal_plain_text(f'{provider} connection'))
         .items([MenuItem('Browse models', value='browse'), MenuItem('Reconfigure connection', value='configure')])
         .key_source(menu_key)
         .build()

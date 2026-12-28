@@ -45,6 +45,7 @@ from pydantic_ai_pax.runtime.worktrees import Worktree
 from pydantic_ai_pax.ui.prompt.prompt_transcript import TranscriptBuffer
 from pydantic_ai_pax.ui.prompt.terminal import Terminal
 from pydantic_ai_pax.ui.rendering import theme
+from pydantic_ai_pax.ui.rendering.tool_output import terminal_plain_text
 from pydantic_ai_pax.ui.rendering.welcome import print_welcome
 from pydantic_ai_pax.ui.stderr_relay import relay_stderr
 from pydantic_ai_pax.ui.telemetry_log import runtime_log, telemetry_log, unhandled_log
@@ -548,7 +549,7 @@ async def _start_session(
         if browse:
             notice = await shell.sessions.start(resume='', resume_from=resume_from, session_id=session_id, fork=fork)
         if notice:
-            console.print(notice, markup=False)
+            console.print(terminal_plain_text(notice), markup=False)
 
 
 async def _close_home_shell(
@@ -661,7 +662,8 @@ def _continued_conversation(
 
 
 def _report_reload_failure(exc: Exception, *, console: Console) -> None:
-    console.print(f'Reload failed: {type(exc).__name__}: {exc}', style=theme.color(theme.ERROR), markup=False)
+    message = f'Reload failed: {type(exc).__name__}: {exc}'
+    console.print(terminal_plain_text(message), style=theme.color(theme.ERROR), markup=False)
     if isinstance(exc, ImportError) and exc.name and exc.name.startswith('pydantic_ai_harness'):
         console.print(
             'Harness is not refreshed by /reload. Restart Pax with the same launch options and '
@@ -727,14 +729,15 @@ def _report_own_plugins(loader: SessionPlugins[DepsT], console: Console) -> None
             continue
         tools = plugin_tool_names(entry.loaded)
         offers = f'tools {", ".join(tools)}' if tools else plugin_summary(entry.loaded)
-        console.print(f'Plugin {entry.name}: {offers}', style=theme.color(theme.INFO), markup=False, highlight=False)
+        line = terminal_plain_text(f'Plugin {entry.name}: {offers}')
+        console.print(line, style=theme.color(theme.INFO), markup=False, highlight=False)
 
 
 def _report_project_plugins(loader: SessionPlugins[DepsT], console: Console) -> None:
     waiting = [entry.name for entry in loader.entries() if entry.project and entry.loaded is None]
     if waiting:
         console.print(
-            f'Project plugins not loaded; approve one with /plugins enable NAME: {", ".join(waiting)}',
+            f'Project plugins not loaded; approve one with /plugins enable NAME: {terminal_plain_text(", ".join(waiting))}',
             style=theme.color(theme.INFO),
             markup=False,
         )

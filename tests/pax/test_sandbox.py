@@ -579,6 +579,14 @@ def test_github_credential() -> None:
 
 
 class TestCommand:
+    async def test_progress_escapes_control_characters(self, checkout: Path, provider: FakeProvider) -> None:
+        provider.title = 'Fa\x1bke'
+        loaded = load(checkout)
+        await plugin_of(loaded).command(['fake'])
+        console = loaded.host.console.file
+        assert isinstance(console, io.StringIO)
+        assert console.getvalue().startswith('Starting the sandbox in Fa\\x1bke...\n')
+
     async def test_start_in_a_new_conversation(self, checkout: Path, provider: FakeProvider) -> None:
         loaded = load(checkout)
         plugin = plugin_of(loaded)

@@ -428,7 +428,9 @@ def _valid_defaults(defaults: Mapping[str, JsonValue], *, path: Path) -> dict[st
                 raise ValueError('not a setting Pax knows')
             resolve_settings({key: value}, stored=True)
         except ValueError as exc:
-            warnings.warn(f'{path}: ignoring defaults.{key}: {exc}', stacklevel=2)
+            from pydantic_ai_pax.ui.rendering.tool_output import terminal_plain_text
+
+            warnings.warn(terminal_plain_text(f'{path}: ignoring defaults.{key}: {exc}'), stacklevel=2)
         else:
             valid[key] = value
     return valid
