@@ -9,7 +9,6 @@ import asyncio
 import dataclasses
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
 
 import pytest
 from inline_snapshot import snapshot
@@ -330,11 +329,12 @@ async def test_per_run_sync_and_async_scope_resolver_on_shared_agent(store: Conv
 
 
 @pytest.mark.parametrize('bad_scope', [None, '', '   ', 123])
-async def test_callable_scope_fails_closed_on_invalid_return(bad_scope: Any) -> None:
+async def test_callable_scope_fails_closed_on_invalid_return(bad_scope: object) -> None:
     store = InMemoryConversationStore()
     await _save(store, 'secret', _turn('the zebra is secret', 'ok'), scope='ada')
-    source: ConversationStoreHistorySource[Any] = ConversationStoreHistorySource(
-        store, conversation_scope=lambda _ctx: bad_scope
+    source: ConversationStoreHistorySource[object] = ConversationStoreHistorySource(
+        store,
+        conversation_scope=lambda _ctx: bad_scope,  # pyright: ignore[reportArgumentType]
     )
     agent = Agent(_search_model('zebra'), deps_type=object, capabilities=[ConversationSearch(source, scope='all')])
 
