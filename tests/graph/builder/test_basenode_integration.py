@@ -964,3 +964,14 @@ async def test_step_returning_end_outputs_its_data() -> None:
     g.add(g.edge_from(g.start_node).to(g.step(create)))
 
     assert await g.build().run() == 1
+
+
+async def test_user_defined_edge_passes_returned_end_through() -> None:
+    async def create(ctx: StepContext[None, None, None]) -> object:
+        return End(1)
+
+    g = GraphBuilder(output_type=object)
+    step = g.step(create)
+    g.add(g.edge_from(g.start_node).to(step), g.edge_from(step).to(g.end_node))
+
+    assert await g.build().run() == End(1)
