@@ -2263,8 +2263,37 @@ def test_inline_defs_percent_ref_left_in_place_never_binds_to_the_root(monkeypat
 
 
 @pytest.mark.skipif(not provider_imports_successful(), reason='openai not installed')
-async def test_openrouter_recursive_percent_encoded_ref_names_a_definition(
-    allow_model_requests: None, request_capture: RequestCapture
+@pytest.mark.parametrize(
+    'schema,expected',
+    [
+        pytest.param(
+            {
+                'type': 'object',
+                'properties': {'a': {'$ref': '#/$defs/X%20Y'}},
+                '$defs': {'X Y': {'type': 'object', 'properties': {'child': {'$ref': '#/$defs/X%20Y'}}}},
+            },
+            {
+                '$ref': '#/$defs/root',
+                '$defs': {
+                    'X Y': {'type': 'object', 'properties': {'child': {'$ref': '#/$defs/X%20Y'}}},
+                    'X%20Y': {'type': 'object', 'properties': {'child': {'$ref': '#/$defs/X%20Y'}}},
+                    'root': {
+                        'type': 'object',
+                        'properties': {'a': {'type': 'object', 'properties': {'child': {'$ref': '#/$defs/X%20Y'}}}},
+                    },
+                },
+            },
+            id='percent-encoded-ref-names-a-definition',
+        ),
+        pytest.param(
+            _recursive_schema(_nullable_object_with('#/$defs/root'), {'root': {'type': 'string'}}),
+            _recursive_output(_nullable_object_with('#/$defs/root'), 'root_root'),
+            id='root-leaves-a-dropped-definitions-name',
+        ),
+    ],
+)
+async def test_openrouter_recursive_ref_that_stays(
+    allow_model_requests: None, request_capture: RequestCapture, schema: JsonSchema, expected: JsonSchema
 ) -> None:
     """A tool schema's `$ref` that stays is sent as written, beside a definition under that spelling.
 
@@ -2285,9 +2314,6 @@ async def test_openrouter_recursive_percent_encoded_ref_names_a_definition(
     def record() -> None:
         raise NotImplementedError
 
-    node = {'type': 'object', 'properties': {'child': {'$ref': '#/$defs/X%20Y'}}}
-    schema = {'type': 'object', 'properties': {'a': {'$ref': '#/$defs/X%20Y'}}, '$defs': {'X Y': node}}
-
     async with AsyncOpenAI(
         api_key='test',
         base_url='https://openrouter.example/api/v1',
@@ -2299,18 +2325,5 @@ async def test_openrouter_recursive_percent_encoded_ref_names_a_definition(
         await Agent(model, tools=[tool]).run('Record it.')
 
     assert request_capture.body('/chat/completions')['tools'] == [
-        IsPartialDict(
-            function=IsPartialDict(
-                parameters=snapshot(
-                    {
-                        '$ref': '#/$defs/root',
-                        '$defs': {
-                            'X Y': node,
-                            'X%20Y': node,
-                            'root': {'type': 'object', 'properties': {'a': node}},
-                        },
-                    }
-                )
-            )
-        )
+        IsPartialDict(function=IsPartialDict(parameters=expected))
     ]
