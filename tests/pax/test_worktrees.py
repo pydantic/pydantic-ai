@@ -12,7 +12,19 @@ import pytest
 from pydantic_ai import models
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStore
-from pydantic_ai_pax.runtime.worktrees import Worktree, open_worktree
+from pydantic_ai_pax.runtime.git_command import git_options
+from pydantic_ai_pax.runtime.worktrees import (
+    Worktree,
+    clone_or_fetch,
+    current_worktree,
+    holds_work,
+    is_linked_worktree,
+    new_worktree,
+    offer_worktree_cleanup,
+    open_worktree,
+    remove_worktree,
+    repository_root,
+)
 from tests.pax.cli_runner import CliResult, CliRunner
 
 
@@ -377,3 +389,142 @@ def test_git_made_worktree_is_reopened_and_excluded(repository: Path, monkeypatc
     head = git(repository, 'rev-parse', 'HEAD')
     assert open_worktree(name='loose') == Worktree(path=path, branch='detached HEAD', head=head, created=False)
     assert '.worktrees' not in git(repository, 'status', '--porcelain')
+
+
+@pytest.fixture
+def pax_calls(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
+    """The arguments of each Git call Pax makes from here on; the calls still run."""
+    calls: list[list[str]] = []
+    run = subprocess.run
+
+    def record(
+        args: list[str],
+        *,
+        check: bool,
+        capture_output: bool = False,
+        text: bool = False,
+        encoding: str | None = None,
+        env: dict[str, str] | None = None,
+        timeout: float | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        if env is not None:  # The helper above passes no environment.
+            calls.append(args[1:])
+        return run(
+            args, check=check, capture_output=capture_output, text=text, encoding=encoding, env=env, timeout=timeout
+        )
+
+    monkeypatch.setattr(subprocess, 'run', record)
+    return calls
+
+
+def after_shared_options(calls: list[list[str]]) -> list[list[str]]:
+    """What follows the shared options in each call, once every call is known to start with them."""
+    shared = list(git_options(hooks=True))
+    for args in calls:
+        assert args[: len(shared)] == shared, args
+    return [args[len(shared) :] for args in calls]
+
+
+def commands_with_hooks_on(calls: list[list[str]]) -> list[list[str]]:
+    """The commands of calls that pass the shared options and no further `-c`."""
+    commands = after_shared_options(calls)
+    assert all(command[0] != '-c' for command in commands), commands
+    return commands
+
+
+def marking_hook(repository: Path, *, status: int = 0) -> Path:
+    """Give `repository` a `post-checkout` hook that writes the returned file, then exits with `status`."""
+    marker = repository.parent / 'post-checkout-ran'
+    hook = repository / '.git/hooks/post-checkout'
+    hook.write_text(f'#!/bin/sh\ntouch "{marker.as_posix()}"\nexit {status}\n')
+    hook.chmod(0o755)
+    return marker
+
+
+def test_open_worktree_passes_git_options_and_runs_the_checkout_hook(
+    repository: Path, pax_calls: list[list[str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    marker = marking_hook(repository)
+    monkeypatch.chdir(repository)
+
+    worktree = open_worktree(name='task')
+
+    assert marker.exists()
+    commands = commands_with_hooks_on(pax_calls)
+    assert ['branch', 'pax-task', 'HEAD'] in commands
+    assert ['worktree', 'add', '--', str(worktree.path), 'pax-task'] in commands
+
+    pax_calls.clear()
+    assert not open_worktree(name='task').created
+    assert commands_with_hooks_on(pax_calls)
+
+
+def test_new_worktree_passes_git_options_and_runs_the_checkout_hook(
+    repository: Path, pax_calls: list[list[str]]
+) -> None:
+    marker = marking_hook(repository)
+
+    worktree = new_worktree(repo=repository, branch='feature', base='')
+
+    assert marker.exists()
+    head = git(repository, 'rev-parse', 'HEAD')
+    add = ['-C', str(repository), 'worktree', 'add', '--no-track', '-b', 'feature', '--', str(worktree.path), head]
+    assert add in commands_with_hooks_on(pax_calls)
+
+
+def test_failed_checkout_tries_to_delete_the_branch(
+    repository: Path, pax_calls: list[list[str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    marking_hook(repository, status=1)
+    monkeypatch.chdir(repository)
+
+    with pytest.raises(ValueError, match='Cannot create worktree'):
+        open_worktree(name='task')
+
+    assert commands_with_hooks_on(pax_calls)[-1] == ['branch', '-d', '--', 'pax-task']
+
+
+def test_repository_lookups_and_clones_pass_git_options(
+    repository: Path, pax_calls: list[list[str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(repository)
+    clone = repository.parent / 'clone'
+
+    assert repository_root(repository) == repository
+    assert current_worktree() is None
+    clone_or_fetch(url=repository.as_uri(), path=clone)
+    clone_or_fetch(url=repository.as_uri(), path=clone)
+    assert not holds_work(clone)
+
+    assert len(commands_with_hooks_on(pax_calls)) == 6
+
+
+def test_linked_worktrees_of_a_bare_repository_are_listed_and_removed(
+    repository: Path, pax_calls: list[list[str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bare = repository.parent / 'bare.git'
+    git(repository, 'clone', '--bare', str(repository), str(bare))
+    at_exit, removed = repository.parent / 'at exit', repository.parent / 'removed'
+    git(bare, 'worktree', 'add', '-b', 'at-exit', str(at_exit))
+    git(bare, 'worktree', 'add', '-b', 'removed', str(removed))
+    head = git(at_exit, 'rev-parse', 'HEAD')
+    monkeypatch.setattr('sys.stdin.isatty', lambda: True)
+
+    assert is_linked_worktree(path=at_exit)
+    monkeypatch.chdir(at_exit)
+    offer_worktree_cleanup(
+        worktree=Worktree(
+            path=at_exit, branch='at-exit', head=head, created=True, new_branch=True, remove_if_unchanged=True
+        )
+    )
+    # Run from inside the checkout being removed, so deleting its branch must not depend on that folder.
+    monkeypatch.chdir(removed)
+    remove_worktree(path=removed, branch='removed')
+
+    assert not at_exit.exists() and not removed.exists()
+    assert git(bare, 'branch', '--list', 'at-exit', 'removed') == ''
+    after_shared_options(pax_calls)
+    on_repository = [args[args.index('--git-dir') + 1 :] for args in pax_calls if '--git-dir' in args]
+    assert [(args[0], args[1]) for args in on_repository] == [
+        (str(bare), command) for command in ('worktree', 'worktree', 'branch', 'worktree', 'branch')
+    ]

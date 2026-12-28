@@ -1237,7 +1237,9 @@ for `/resume` and the web sidebar, and worktree exit checks) pass `-c core.fsmon
 and smudge `filter.*` drivers remain enabled for Git LFS. These calls also pass
 `-c safe.bareRepository=explicit`, so Git 2.38 or newer uses a bare repository only when
 `--git-dir` or `GIT_DIR` names it (older Git ignores the option); a worktree of a bare
-repository still works. Diffs for `/commit`,
+repository still works. The worktree commands
+also pass `-c core.fsmonitor=false`, `-c log.showSignature=false` and
+`-c safe.bareRepository=explicit`. Diffs for `/commit`,
 `/pr`, and the Changes panel also pass `--no-ext-diff` and `--no-textconv`, so
 repositories with textconv drivers (such as `git-crypt` or `nbdime`) show
 unconverted diffs in those views. A plugin's own

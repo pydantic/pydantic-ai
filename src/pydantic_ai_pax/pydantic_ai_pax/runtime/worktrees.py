@@ -185,10 +185,10 @@ def commit_of(*, repo: Path, ref: str, remote: bool) -> str:
 def remove_worktree(*, path: Path, branch: str | None = None) -> None:
     """Remove the linked worktree at `path` and its uncommitted changes, then `branch` if given; `ValueError` if Git refuses."""
     try:
-        common = _common_directory(path=path)
-        _git('-C', str(common), 'worktree', 'remove', '--force', '--', str(path))
+        repo = _common_repository(_common_directory(path=path))
+        _git(*repo, 'worktree', 'remove', '--force', '--', str(path))
         if branch is not None:
-            _git('-C', str(common), 'branch', '-D', '--', branch)
+            _git(*repo, 'branch', '-D', '--', branch)
     except subprocess.CalledProcessError as exc:
         raise ValueError(f'Cannot remove worktree {path}: {exc.stderr.strip()}') from exc
     except OSError as exc:
@@ -199,7 +199,7 @@ def is_linked_worktree(*, path: Path) -> bool:
     """Whether `git worktree list` shows `path` as a linked worktree, on any branch or none."""
     try:
         common = _common_directory(path=path)
-        listing = _git('-C', str(common), 'worktree', 'list', '--porcelain')
+        listing = _git(*_common_repository(common), 'worktree', 'list', '--porcelain')
     except (OSError, subprocess.CalledProcessError):
         return False
     target = os.path.realpath(path)
@@ -419,7 +419,7 @@ def _remove(worktree: Worktree, *, keep_branch: bool) -> None:
         common = _common_directory(path=worktree.path)
         # Run outside the checkout so successful removal leaves a valid working directory.
         os.chdir(common.parent)
-        _git('-C', str(common), 'worktree', 'remove', '--', root)
+        _git(*_common_repository(common), 'worktree', 'remove', '--', root)
     except (OSError, subprocess.CalledProcessError) as exc:
         os.chdir(original)
         detail = exc.stderr.strip() if isinstance(exc, subprocess.CalledProcessError) else str(exc)
@@ -430,7 +430,7 @@ def _remove(worktree: Worktree, *, keep_branch: bool) -> None:
     elif worktree.new_branch:
         try:
             # `-d`, not `-D`: Git keeps a branch that is not merged into the main checkout's `HEAD`.
-            _git('-C', str(common), 'branch', '-d', '--', worktree.branch)
+            _git(*_common_repository(common), 'branch', '-d', '--', worktree.branch)
         except (OSError, subprocess.CalledProcessError):
             pass  # A kept branch loses nothing; it is `git branch -d` away.
 
@@ -440,10 +440,16 @@ def _common_directory(*, path: Path) -> Path:
     return (path / _git('-C', str(path), 'rev-parse', '--git-common-dir')).resolve()
 
 
+def _common_repository(common: Path) -> tuple[str, ...]:
+    """Git options that run a command on the common directory `common`, from inside it."""
+    # `--git-dir` names the repository; `-C` keeps the command running after its checkout is removed.
+    return '-C', str(common), '--git-dir', str(common)
+
+
 def _prepare_removal_command(*, path: Path, common: Path, command: Sequence[str]) -> tuple[Path, list[str]]:
     """Derive the main Git location and substitute whole-token command arguments."""
     # A NUL-delimited worktree listing would require Git 2.36 or newer.
-    bare = _git('-C', str(common), 'rev-parse', '--is-bare-repository') == 'true'
+    bare = _git(*_common_repository(common), 'rev-parse', '--is-bare-repository') == 'true'
     repo = common if bare or common.name != '.git' else common.parent
     values = {
         '{path}': str(path),
@@ -454,8 +460,9 @@ def _prepare_removal_command(*, path: Path, common: Path, command: Sequence[str]
 
 
 def _git(*args: str) -> str:
+    """Run Git with Pax's shared options, leaving the repository's hooks on."""
     return subprocess.run(
-        [git_executable(), *args],
+        [git_executable(), *git_options(hooks=True), *args],
         check=True,
         capture_output=True,
         env=without_api_keys(os.environ),
