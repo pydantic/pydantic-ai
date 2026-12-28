@@ -237,7 +237,7 @@ def _reduce_without_init(
     self: BaseException,
 ) -> tuple[Callable[..., BaseException], tuple[object, ...], object]:
     """Rebuild an exception without calling `__init__`, whose signature a subclass may have changed."""
-    state = self.__getstate__()
+    state = object.__getstate__(self)
     if isinstance(state, tuple):
         # With `__slots__`, the state is `(__dict__, slot values)`.
         attributes: dict[str, object] | None
