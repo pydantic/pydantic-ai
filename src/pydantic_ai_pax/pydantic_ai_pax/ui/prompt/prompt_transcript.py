@@ -61,11 +61,12 @@ def replay_osc(match: re.Match[str]) -> str:
 def _strip_terminal_controls(text: str) -> str:
     """Drop terminal controls, keeping SGR styles and safe OSC 8 hyperlinks."""
     _, content, tail = scan_terminal_controls(text)
+    # Drop control sequences first, so a C1 character can't join two halves.
     content = _CONTROL_SEQUENCE.sub(
         lambda match: match['keep'] or (replay_osc(osc) if (osc := _OSC.fullmatch(match[0])) else ''),
-        _C1.sub('', content),
+        content,
     )
-    return content + _C1.sub('', tail)
+    return _C1.sub('', content) + _C1.sub('', tail)
 
 
 @dataclass(frozen=True, kw_only=True)

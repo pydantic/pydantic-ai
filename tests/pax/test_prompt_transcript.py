@@ -80,11 +80,13 @@ def test_tabs_carriage_returns_crlf_and_non_sgr_controls() -> None:
         ('a\x9b2Jb', 'a2Jb'),
         ('a\x9d0;t\x9cb', 'a0;tb'),
         ('a\x1b\x1bcb', 'ab'),
-        ('a\x1b\x9bcb', 'ab'),
+        ('a\x1b\x9bcb', 'acb'),
         ('a\x1b[\x1bc2Jb', 'a2Jb'),
         ('a\x1b]\x1bc0;t\x07b', 'a0;t\x07b'),
         ('a\x1b]0;t\x1b]0;u\x07b', 'a0;tb'),
         ('a\x1b\nb', 'a\nb'),
+        ('x\x1b\x9b[1mRED', 'x[1mRED'),
+        ('a\x1b]0;t\x9b', 'a0;t'),
     ],
 )
 @pytest.mark.parametrize('split', [False, True])
