@@ -353,10 +353,6 @@ def test_exceptions_pickle_round_trip(exc_factory: Callable[[], Exception], chec
         assert getattr(restored, attr) == expected
 
 
-def _pickle_round_trip(exc: Exception) -> Exception:
-    return pickle.loads(pickle.dumps(exc))
-
-
 @pytest.mark.parametrize(
     'make_error,attr',
     [
@@ -377,27 +373,21 @@ def _pickle_round_trip(exc: Exception) -> Exception:
         ),
     ],
 )
-@pytest.mark.parametrize(
-    'round_trip',
-    [pytest.param(copy, id='copy'), pytest.param(_pickle_round_trip, id='pickle')],
-)
-def test_skip_exceptions_keep_their_payload(
-    make_error: Callable[[], Exception], attr: str, round_trip: Callable[[Exception], Exception]
-):
+def test_skip_exceptions_keep_their_payload(make_error: Callable[[], Exception], attr: str):
     """Durable engines pickle what a hook raised, so a recovered run must get the same payload back.
 
+    Unlike `test_exceptions_pickle_round_trip`, this also covers `copy` and pins `args` and `__notes__`.
     No model request is involved, so no cassette applies.
     """
     exc = make_error()
     exc.add_note('added by a hook')
 
-    restored = round_trip(exc)
-
-    assert type(restored) is type(exc)
-    assert getattr(restored, attr) == getattr(exc, attr)
-    assert restored.args == exc.args
-    assert str(restored) == str(exc)
-    assert restored.__notes__ == ['added by a hook']
+    for restored in (copy(exc), pickle.loads(pickle.dumps(exc))):
+        assert type(restored) is type(exc)
+        assert getattr(restored, attr) == getattr(exc, attr)
+        assert restored.args == exc.args
+        assert str(restored) == str(exc)
+        assert restored.__notes__ == ['added by a hook']
 
 
 @pytest.mark.parametrize(
