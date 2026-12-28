@@ -757,7 +757,10 @@ async def test_combined_capability_skips_unloaded_deferred_forward_hooks() -> No
 
 
 async def test_combined_capability_only_dispatches_implemented_hooks() -> None:
-    """A capability is given a hook when its class, an assigned or registered function or what it wraps implements it."""
+    """A capability is given a hook when its class, an assigned or registered function or what it wraps implements it.
+
+    Not a VCR test: a default hook that is skipped changes nothing a provider sees, only what is dispatched in process.
+    """
     called: list[str] = []
 
     @dataclass
@@ -790,6 +793,10 @@ async def test_combined_capability_only_dispatches_implemented_hooks() -> None:
 
 
 async def test_hook_registered_by_an_earlier_capability_runs_in_the_same_dispatch() -> None:
+    """A hook registered during a dispatch runs in it, if its capability's turn hasn't come yet.
+
+    Not a VCR test: when a registered node hook first runs is in-process state, with no provider exchange to record.
+    """
     later = Hooks[Any]()
     called: list[str] = []
 
@@ -809,7 +816,10 @@ async def test_hook_registered_by_an_earlier_capability_runs_in_the_same_dispatc
 
 
 async def test_hooks_assigned_to_a_wrapper_run() -> None:
-    """An assigned hook that a wrapper is dispatched for isn't then passed over for the wrapped capability's."""
+    """An assigned hook that a wrapper is dispatched for isn't then passed over for the wrapped capability's.
+
+    Not a VCR test: the model has to fail in a set way, before any provider answers.
+    """
 
     async def process_history(ctx: RunContext[Any], messages: list[ModelMessage]) -> list[ModelMessage]:
         return [*messages, ModelRequest(parts=[UserPromptPart('added')])]
@@ -832,6 +842,8 @@ async def test_hooks_assigned_to_a_wrapper_run() -> None:
 
 
 async def test_wrapped_combination_recovers_with_its_own_hook() -> None:
+    """Not a VCR test: the model has to fail in a set way, before any provider answers."""
+
     class Recovers(CombinedCapability):
         async def on_model_request_error(
             self, ctx: RunContext[Any], *, request_context: ModelRequestContext, error: Exception
@@ -848,6 +860,8 @@ async def test_wrapped_combination_recovers_with_its_own_hook() -> None:
 
 @pytest.mark.parametrize('capability', [_NoopCap(id='plugin'), WrapperCapability(Hooks[Any](), id='plugin')])
 async def test_assigned_hook_is_held_to_its_authority(capability: AbstractCapability[Any]) -> None:
+    """Not a VCR test: the hook's response is refused in process, whatever the provider answered."""
+
     async def after_model_request(
         ctx: RunContext[Any], *, request_context: ModelRequestContext, response: ModelResponse
     ) -> ModelResponse:
