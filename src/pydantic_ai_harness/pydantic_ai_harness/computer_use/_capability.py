@@ -137,6 +137,17 @@ class _RunPressedButtons:
     They are kept by ID, not by the response's place in the messages, because compaction can rewrite the messages and
     put a later response in the same place.
     """
+    halted_step: tuple[int, str | None] | None = None
+    """The run step and ID of a call that stops the step's other calls, even if the messages don't hold its response.
+
+    Its other calls can't be listed by ID then, but they all run at its step.
+    """
+
+    def halts(self, tool_call_id: str | None, run_step: int) -> bool:
+        """Whether this call doesn't run because an earlier one in its response stopped."""
+        if tool_call_id in self.halted_call_ids:
+            return True
+        return self.halted_step is not None and self.halted_step[0] == run_step and self.halted_step[1] != tool_call_id
 
 
 _NO_DISPLAY = (
@@ -359,7 +370,10 @@ async def _release_buttons_after_failure(runner: _ActionRunner) -> tuple[str, li
 
 
 def _find_computer_call(ctx: RunContext[Any]) -> tuple[int, ModelResponse, ToolCallPart] | None:
-    """The index of the response that made this call, the response, and the call as the model made it."""
+    """The index of the response that made this call, the response, and the call as the model made it.
+
+    `None` when the messages don't hold the response.
+    """
     for index in range(len(ctx.messages) - 1, -1, -1):
         message = ctx.messages[index]
         # A realtime session can place other calls' returns and new input after the response that made this call.
@@ -368,8 +382,15 @@ def _find_computer_call(ctx: RunContext[Any]) -> tuple[int, ModelResponse, ToolC
         for part in message.parts:  # pragma: no branch
             if isinstance(part, ToolCallPart) and part.tool_call_id == ctx.tool_call_id:
                 return index, message, part
-    # A tool runs only for a call in the run's messages, unless a custom runner calls the toolset directly.
-    return None  # pragma: no cover
+    return None
+
+
+def _reason_held_by(*calls: ToolCallPart | None) -> str | None:
+    """The provider's reason, from the first of these parts that holds one in its `provider_details`."""
+    for call in calls:
+        if call is not None and isinstance(reason := (call.provider_details or {}).get('confirmation'), str):
+            return reason
+    return None
 
 
 def _other_call_ids(response: ModelResponse, tool_call_id: str | None) -> set[str]:
@@ -532,18 +553,21 @@ class ComputerUse(AbstractCapability[AgentDepsT]):
         ],
     ) -> ToolReturn:
         found_call = _find_computer_call(ctx)
+        running_call = ctx._tool_call  # pyright: ignore[reportPrivateUsage]
         run_buttons = self._pressed(ctx)
         response_index = found_call[0] if found_call else None
         # The model chose a response's calls together, so once one fails the rest would act on a screen it didn't
         # expect.
-        if ctx.tool_call_id in run_buttons.halted_call_ids:
+        if run_buttons.halts(ctx.tool_call_id, ctx.run_step):
             run_buttons.halted_call_ids.discard(ctx.tool_call_id)
             raise ToolFailed(_EARLIER_CALL_FAILED)
         part = found_call[2] if found_call else None
-        confirmation = part.confirmation if isinstance(part, ComputerCallPart) else None
+        confirmation = _reason_held_by(running_call, part if isinstance(part, ComputerCallPart) else None)
         # Cleared below if the call succeeds. Set before the approval check, so a call waiting for a person also
         # stops the response's later calls, which expect the screen after it.
         run_buttons.halted_call_ids = _other_call_ids(found_call[1], ctx.tool_call_id) if found_call else set()
+        if confirmation is not None and found_call is None:
+            run_buttons.halted_step = (ctx.run_step, ctx.tool_call_id)
         if confirmation is not None and not ctx.tool_call_approved:
             # The provider asked for a person to approve this action before it runs. This is checked here, in the
             # tool, so no hook can skip it.
@@ -571,6 +595,7 @@ class ComputerUse(AbstractCapability[AgentDepsT]):
         run_buttons.pressed, run_buttons.maybe_pressed = pressed, maybe_pressed_before
         if 'error' not in result:
             run_buttons.halted_call_ids = set()
+            run_buttons.halted_step = None
         # Sent here, not inside the durable step, which can't send events. So a retried step doesn't send them twice.
         if result.get('display_restarted'):
             await ctx.emit(DisplayRestartedEvent())

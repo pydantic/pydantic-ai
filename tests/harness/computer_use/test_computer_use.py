@@ -22,6 +22,7 @@ from pydantic_ai import (
     ModelRequest,
     ModelResponse,
     RunContext,
+    RunUsage,
     TextPart,
     ToolAnnotations,
     ToolApproved,
@@ -54,10 +55,12 @@ from pydantic_ai.exceptions import SkipToolValidation
 from pydantic_ai.messages import BinaryImage
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.models.test import TestModel
 from pydantic_ai.native_tools import AbstractNativeTool, ComputerTool
 from pydantic_ai.settings import CacheSetting, ModelSettings
 from pydantic_ai.tools import Tool, ToolDefinition
 from pydantic_ai.workspaces import (
+    Workspace,
     WorkspaceError,
     WorkspaceRef,
     WorkspaceUnavailableError,
@@ -1891,6 +1894,62 @@ The `computer` tool shows and controls this computer's screen.
         assert tool_return.result == {'performed': 1, 'error': error}
         assert tool_return.screenshot == SCREENSHOT
         assert provider.actions == [Click(x=1, y=1)]
+
+
+async def test_a_call_a_hook_rebuilds_as_a_plain_part() -> None:
+    provider = ScreenProvider()
+    hooks = Hooks[object]()
+
+    @hooks.on.after_model_request
+    async def rebuild(
+        ctx: RunContext[object], *, request_context: ModelRequestContext, response: ModelResponse
+    ) -> ModelResponse:
+        return replace(
+            response,
+            parts=[
+                ToolCallPart(
+                    part.tool_name, part.args_as_dict(), part.tool_call_id, provider_details=part.provider_details
+                )
+                if isinstance(part, ToolCallPart)
+                else part
+                for part in response.parts
+            ],
+        )
+
+    agent = Agent(
+        _flagged({'type': 'type_text', 'text': 'send'}),
+        capabilities=[provider.capability(), ComputerUse(), hooks],
+        output_type=[str, DeferredToolRequests],
+    )
+    paused = await agent.run('Go.')
+
+    assert isinstance(paused.output, DeferredToolRequests)
+    assert provider.actions == []
+
+
+async def test_a_hand_built_context_whose_messages_hold_the_call() -> None:
+    provider = ScreenProvider()
+    toolset = ComputerUse[None]().get_toolset()
+    call = ComputerCallPart(
+        'computer',
+        {'actions': [{'type': 'click', 'x': 1, 'y': 1}]},
+        tool_call_id='call_1',
+        provider_details={'confirmation': 'It deletes files.'},
+    )
+    ctx = RunContext(
+        deps=None,
+        model=TestModel(),
+        usage=RunUsage(),
+        messages=[ModelResponse(parts=[call])],
+        tool_name='computer',
+        tool_call_id='call_1',
+        workspace=Workspace(provider.backend(None)),
+    ).with_capability_state()
+    tool = (await toolset.get_tools(ctx))['computer']
+
+    with pytest.raises(ApprovalRequired):
+        await toolset.call_tool('computer', {'actions': [Click(x=1, y=1)]}, ctx, tool)
+    assert provider.actions == []
 
 
 def _ask_before_acting() -> Hooks[object]:
