@@ -1,8 +1,8 @@
 """A run compacted while a request enqueued for its first step trails the opening prompt, recorded on `main`.
 
 `main` summarized the opening prompt there, in an activity, before the model had read it.
-`test_active_turn.py` replays `MAIN_RECORDED_ACTIVE_TURN_HISTORY` with the current code, so a workflow recorded then
-still replays. Regenerate the history only from a checkout of the code it should stand for, with
+`test_active_turn_temporal.py` replays `MAIN_RECORDED_ACTIVE_TURN_HISTORY` with the current code, so a workflow recorded
+then still replays. Regenerate the history only from a checkout of the code it should stand for, with
 `python -m tests.harness.compaction.main_recorded_temporal_active_turn`, and say in the commit which commit it was
 recorded at. This one was recorded on `main` at acfda1caa3.
 """

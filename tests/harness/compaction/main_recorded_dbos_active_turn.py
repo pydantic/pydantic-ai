@@ -1,8 +1,8 @@
 """A run compacted while a request enqueued for its first step trails the opening prompt, recorded on `main`.
 
-`main` summarized the opening prompt there, in a step, before the model had read it. `test_active_turn.py` forks the
-workflow in a database loaded from `MAIN_RECORDED_ACTIVE_TURN_SQL`, which replays its recorded steps on the current code.
-Regenerate the dump only from a checkout of the code it should stand for, with
+`main` summarized the opening prompt there, in a step, before the model had read it. `test_active_turn_dbos.py` forks
+the workflow in a database loaded from `MAIN_RECORDED_ACTIVE_TURN_SQL`, which replays its recorded steps on the current
+code. Regenerate the dump only from a checkout of the code it should stand for, with
 `python -m tests.harness.compaction.main_recorded_dbos_active_turn`, and say in the commit which commit it was recorded
 at. This one was recorded on `main` at acfda1caa3.
 """
