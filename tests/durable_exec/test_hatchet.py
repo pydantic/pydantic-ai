@@ -11,8 +11,9 @@ import dataclasses
 import json
 import queue
 import re
-from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterator
-from dataclasses import dataclass, field
+from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callable, Iterator
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -75,7 +76,7 @@ from pydantic_ai.exceptions import (
     UsageLimitExceeded,
     UserError,
 )
-from pydantic_ai.models import Model, ModelRequestContext, ModelRequestParameters
+from pydantic_ai.models import Model, ModelRequestContext, ModelRequestParameters, StreamedResponse
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.output import StructuredOutputMode
@@ -499,6 +500,31 @@ def _build_late_stream_failure(hatchet: Hatchet) -> Scenario:
         yield 'partial'
         raise ModelAPIError('primary', 'stream broke')
 
+    class PrimaryModel(FunctionModel):
+        """The prompt can make the stream report a value its response can't carry across the task boundary."""
+
+        @asynccontextmanager
+        async def request_stream(
+            self,
+            messages: list[ModelMessage],
+            model_settings: ModelSettings | None,
+            model_request_parameters: ModelRequestParameters,
+            run_context: RunContext[Any] | None = None,
+        ) -> AsyncGenerator[StreamedResponse]:
+            async with super().request_stream(
+                messages, model_settings, model_request_parameters, run_context
+            ) as stream:
+                prompt = next(part.content for part in messages[0].parts if isinstance(part, UserPromptPart))
+                if prompt == 'unwritable':
+                    stream.provider_details = {'a': object()}
+                elif prompt == 'unreadable':
+                    stream.usage.input_tokens = 1.5  # pyright: ignore[reportAttributeAccessIssue]
+                elif prompt == 'no_usable_part':
+                    get = stream.get
+                    part = TextPart('partial', provider_details={'a': object()})
+                    stream.get = lambda: replace(get(), parts=[part])
+                yield stream
+
     async def backup(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:  # pragma: no cover
         backup_streamed.append('backup')
         yield 'from backup'
@@ -513,7 +539,7 @@ def _build_late_stream_failure(hatchet: Hatchet) -> Scenario:
         event_stream_handler=consume_events,
     )
     agent = Agent(
-        FunctionModel(stream_function=fail_partway, model_name='primary'),
+        PrimaryModel(stream_function=fail_partway, model_name='primary'),
         name='late_stream_failure',
         capabilities=[ModelFallback('backup'), durability],
     )
@@ -1815,7 +1841,18 @@ async def test_unserializable_tool_result_is_not_retried(app: App):
     assert app.unserializable.calls == ['make_object']
 
 
-async def test_stream_failing_after_output_does_not_fall_back(app: App):
+@pytest.mark.parametrize(
+    'prompt,output_tokens',
+    [
+        pytest.param('hello', 1, id='readable'),
+        pytest.param('unwritable', 1, id='unwritable'),
+        # The usage doesn't validate, so it's left out of what crosses.
+        pytest.param('unreadable', 0, id='unreadable'),
+        pytest.param('no_usable_part', 1, id='no_usable_part'),
+    ],
+)
+@pytest.mark.filterwarnings('ignore:Pydantic serializer warnings')
+async def test_stream_failing_after_output_does_not_fall_back(app: App, prompt: str, output_tokens: int):
     """A stream that fails after producing output in its task is raised, not fallen back from, and its usage counts.
 
     The model request task delivers the output to the event handler before the durable task sees the stream, so the
@@ -1823,8 +1860,8 @@ async def test_stream_failing_after_output_does_not_fall_back(app: App):
     its first event falls back.
     """
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-        output = await app.late_stream_failure.run.aio_run(Prompt(prompt='hello'))
-    assert output == {'output': 'raised: stream broke', 'requests': 1, 'output_tokens': 1}
+        output = await app.late_stream_failure.run.aio_run(Prompt(prompt=prompt))
+    assert output == {'output': 'raised: stream broke', 'requests': 1, 'output_tokens': output_tokens}
     assert app.late_stream_failure.calls == []
 
 
@@ -2638,6 +2675,44 @@ def test_model_error_keeps_what_its_stream_produced(output_mode: StructuredOutpu
     assert rebuilt is not None
     assert streamed_before_failing(rebuilt) == streamed
     assert resolved_output_mode(rebuilt) == output_mode
+
+
+@pytest.mark.parametrize(
+    'streamed',
+    [
+        pytest.param(ModelResponse(parts=[TextPart('partial')], metadata={'a': object()}), id='unwritable'),
+        pytest.param(
+            ModelResponse(parts=[TextPart('partial')], usage=RequestUsage(input_tokens=1.5)),
+            id='unreadable',
+        ),
+    ],
+)
+@pytest.mark.filterwarnings('ignore:Pydantic serializer warnings')
+def test_model_error_crosses_with_a_streamed_response_that_cannot_be_read_back(streamed: ModelResponse):
+    """A unit test: the encode and rebuild are the task boundary, which needs a Hatchet server to run."""
+    error = ModelHTTPError(status_code=503, model_name='broken')
+    mark_streamed_before_failing(error, streamed)
+
+    rebuilt = _rebuild_error(TaskRunError(_model_error_message(error), 'NonRetryableError', '', None))
+
+    assert isinstance(rebuilt, ModelHTTPError)
+    partial = streamed_before_failing(rebuilt)
+    assert partial is not None
+    assert [part.content for part in partial.parts if isinstance(part, TextPart)] == ['partial']
+
+
+def test_model_error_recorded_with_an_unreadable_response_still_rebuilds():
+    """A unit test: a task recorded before the response was checked holds one that doesn't validate."""
+    error = ModelHTTPError(status_code=503, model_name='broken')
+    mark_streamed_before_failing(error, ModelResponse(parts=[TextPart('partial')]))
+    prefix, _, encoded = _model_error_message(error).partition(':')
+    payload = json.loads(encoded)
+    payload['payload']['streamed']['usage']['input_tokens'] = 1.5
+
+    rebuilt = _rebuild_error(TaskRunError(f'{prefix}:{json.dumps(payload)}', 'NonRetryableError', '', None))
+
+    assert isinstance(rebuilt, ModelHTTPError)
+    assert streamed_before_failing(rebuilt) is not None
 
 
 def test_model_error_keeps_its_attempt_timing():

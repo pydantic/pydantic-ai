@@ -6649,28 +6649,139 @@
       ],
       "kinds": [
         "annotation_only",
+        "attribute_read",
         "import"
       ],
       "sites": [
         "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_operation.py::<module>",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_streamed_response.py::<module>",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_streamed_response.py::dump_streamed_response",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_utils.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_model.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_operation_backend.py::<module>",
-        "pydantic_ai_slim/pydantic_ai/durable_exec/hatchet/_operation_backend.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/hatchet/_transports.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_cache_policies.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_durability.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_model.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_durability.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_model.py::<module>",
-        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_model_errors.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_operation_backend.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_transports.py::<module>",
         "src/pydantic_ai_harness/pydantic_ai_harness/azure_durable_task/_transports.py::<module>",
         "src/pydantic_ai_harness/pydantic_ai_harness/render/_compat.py::<module>",
         "src/pydantic_ai_harness/pydantic_ai_harness/render/_protocol.py::<module>",
         "src/pydantic_ai_harness/pydantic_ai_harness/render/_transports.py::<module>"
+      ]
+    },
+    "ModelResponse.canonical_system": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_streamed_response.py::dump_streamed_response"
+      ]
+    },
+    "ModelResponse.conversation_id": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_streamed_response.py::dump_streamed_response"
+      ]
+    },
+    "ModelResponse.duration": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_streamed_response.py::dump_streamed_response"
+      ]
+    },
+    "ModelResponse.failed_attempts": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_streamed_response.py::dump_streamed_response"
+      ]
+    },
+    "ModelResponse.finish_reason": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_streamed_response.py::dump_streamed_response"
+      ]
+    },
+    "ModelResponse.history_digest": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_streamed_response.py::dump_streamed_response"
+      ]
+    },
+    "ModelResponse.kind": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_streamed_response.py::dump_streamed_response"
+      ]
+    },
+    "ModelResponse.metadata": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_streamed_response.py::dump_streamed_response"
+      ]
+    },
+    "ModelResponse.model_id": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_streamed_response.py::dump_streamed_response"
+      ]
+    },
+    "ModelResponse.model_name": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_streamed_response.py::dump_streamed_response"
       ]
     },
     "ModelResponse.parts": {
@@ -6683,29 +6794,90 @@
       "sites": [
         "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability._settle_streamed_failure",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_capability_operation.py::_HistoryObjects.of",
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_capability_operation.py::_keep_parts"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_capability_operation.py::_keep_parts",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_streamed_response.py::_with_parts",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_streamed_response.py::dump_streamed_response"
       ]
     },
     "ModelResponse.pricing_provider": {
       "engines": [
+        "durable_exec",
         "prefect"
       ],
       "kinds": [
         "attribute_read"
       ],
       "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_streamed_response.py::dump_streamed_response",
         "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_cache_policies.py::_unset_newer_fields"
+      ]
+    },
+    "ModelResponse.provider_details": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_streamed_response.py::dump_streamed_response"
       ]
     },
     "ModelResponse.provider_name": {
       "engines": [
+        "durable_exec",
         "temporal"
       ],
       "kinds": [
         "attribute_read"
       ],
       "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_streamed_response.py::dump_streamed_response",
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_model.py::TemporalModel.accepts_server_state"
+      ]
+    },
+    "ModelResponse.provider_response_id": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_streamed_response.py::dump_streamed_response"
+      ]
+    },
+    "ModelResponse.provider_url": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_streamed_response.py::dump_streamed_response"
+      ]
+    },
+    "ModelResponse.request_timestamp": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_streamed_response.py::dump_streamed_response"
+      ]
+    },
+    "ModelResponse.run_id": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_streamed_response.py::dump_streamed_response"
       ]
     },
     "ModelResponse.state": {
@@ -6717,7 +6889,19 @@
       ],
       "sites": [
         "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability._settle_streamed_failure",
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability._withdraw_unreturned_response"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability._withdraw_unreturned_response",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_streamed_response.py::dump_streamed_response"
+      ]
+    },
+    "ModelResponse.timestamp": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_streamed_response.py::dump_streamed_response"
       ]
     },
     "ModelResponse.tool_calls": {
@@ -6729,6 +6913,28 @@
       ],
       "sites": [
         "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability.before_node_run"
+      ]
+    },
+    "ModelResponse.usage": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_streamed_response.py::dump_streamed_response"
+      ]
+    },
+    "ModelResponse.workspace_ref": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_streamed_response.py::dump_streamed_response"
       ]
     },
     "ModelResponseOrigin": {
@@ -7068,6 +7274,17 @@
       ],
       "sites": [
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_event_stream.py::_publishing"
+      ]
+    },
+    "ThinkingPart": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "import"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_streamed_response.py::<module>"
       ]
     },
     "ThinkingPartDelta": {
