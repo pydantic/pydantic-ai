@@ -61,13 +61,13 @@ def http_client(
 RequestT = TypeVar('RequestT', httpx.Request, httpx2.Request)
 
 
-# The MCP connection's client is legacy `httpx` under FastMCP 3 and `httpx2` under FastMCP 4, and each rejects
-# another family's `Auth` as an invalid `auth`, so an `auth` that serves either is both. The flow methods the two
-# declare for their own `Request` are what Pyright objects to.
 class _HttpxAuth(httpx.Auth):
     """`httpx.Auth` as a class of its own: after `httpx2.alias_httpx()` it is `httpx2.Auth`, which `EitherAuth` also lists."""
 
 
+# The MCP connection's client is legacy `httpx` under FastMCP 3 and `httpx2` under FastMCP 4, and each rejects
+# another family's `Auth` as an invalid `auth`, so an `auth` that serves either is both. The flow methods the two
+# declare for their own `Request` are what Pyright objects to.
 class EitherAuth(_HttpxAuth, httpx2.Auth):  # pyright: ignore[reportIncompatibleMethodOverride]
     """An MCP connection's `auth` under FastMCP 3 or 4; subclasses type their flows' requests as `RequestT`."""
 
