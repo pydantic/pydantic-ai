@@ -240,8 +240,11 @@ async def test_binary_file_is_binary_content(server: FastMCP):
     assert read_results(result.all_messages()) == [BinaryContent(LOGO, media_type='image/png')]
 
 
-async def test_reads_outside_a_loaded_skill_are_refused(server: FastMCP, monkeypatch: pytest.MonkeyPatch):
+async def test_reads_outside_a_loaded_skill_are_refused(
+    server: FastMCP, skills_dir: Path, monkeypatch: pytest.MonkeyPatch
+):
     """Files are read only from a loaded skill, only if its listing names them, and only inside it."""
+    (skills_dir / 'pdf-processing' / 'references' / '100%25.md').write_text('All of it.\n')
     capability = MCP(local=server, id='docs', include_skills=True)
 
     def with_outside_resource(entries: list[MCPSkill]) -> list[MCPSkill]:
@@ -263,6 +266,10 @@ async def test_reads_outside_a_loaded_skill_are_refused(server: FastMCP, monkeyp
                 load(),
                 read('../other/SKILL.md'),
                 read('..\\other\\SKILL.md'),
+                read('%2e%2e/other/SKILL.md'),
+                read('references/%252E%252E%252F%252E%252E%252Fother/SKILL.md'),
+                read('references%255C..%255Cother'),
+                read('references/100%25.md'),
                 read('SKILL.md', skill='docs/docx'),
                 read('SKILL.md', skill='docs/csv-tools'),
                 read('references/MISSING.md'),
@@ -270,7 +277,7 @@ async def test_reads_outside_a_loaded_skill_are_refused(server: FastMCP, monkeyp
             )
         ),
         capabilities=[capability],
-        retries=7,
+        retries=10,
     )
     result = await agent.run('Fill in the form.')
     assert read_results(result.all_messages()) == snapshot(
@@ -278,10 +285,14 @@ async def test_reads_outside_a_loaded_skill_are_refused(server: FastMCP, monkeyp
             'Load the skill `docs/pdf-processing` with `load_capability` before reading its files.',
             "`path` must be a file inside the skill, relative to it; got '../other/SKILL.md'.",
             "`path` must be a file inside the skill, relative to it; got '..\\\\other\\\\SKILL.md'.",
+            "`path` must be a file inside the skill, relative to it; got '%2e%2e/other/SKILL.md'.",
+            "`path` must be a file inside the skill, relative to it; got 'references/%252E%252E%252F%252E%252E%252Fother/SKILL.md'.",
+            "`path` must be a file inside the skill, relative to it; got 'references%255C..%255Cother'.",
+            'All of it.\n',
             'There is no MCP skill `docs/docx`. The skills are: docs/csv-tools, docs/pdf-processing.',
             'Load the skill `docs/csv-tools` with `load_capability` before reading its files.',
-            "The skill has no file 'references/MISSING.md'. Its files are: SKILL.md, logo.png, references/FORMS.md.",
-            "The skill has no file 'references/OUTSIDE.md'. Its files are: SKILL.md, logo.png, references/FORMS.md.",
+            "The skill has no file 'references/MISSING.md'. Its files are: SKILL.md, logo.png, references/100%25.md, references/FORMS.md.",
+            "The skill has no file 'references/OUTSIDE.md'. Its files are: SKILL.md, logo.png, references/100%25.md, references/FORMS.md.",
         ]
     )
 
@@ -535,12 +546,16 @@ async def test_dynamic_skill_files_are_read_from_its_folder(server: FastMCP, mon
     assert isinstance(toolset, MCPToolset)
     original = toolset.client.read_resource
 
+    uris: list[str] = []
+
     async def read_resource(uri: str) -> list[BlobResourceContents | TextResourceContents]:
+        uris.append(uri)
         return [] if uri.endswith('empty.txt') else await original(uri)
 
     monkeypatch.setattr(toolset.client, 'read_resource', read_resource)
-    reads = [read(path) for path in ('references/FORMS.md', 'logo.png', 'MISSING.md', 'empty.txt')]
-    agent = Agent(FunctionModel(calls_then_text(load(), *reads)), capabilities=[capability], retries=5)
+    paths = ('references/FORMS.md', 'logo.png', 'MISSING.md', 'empty.txt', '%25252e%25252e/other/SKILL.md')
+    reads = [read(path) for path in paths]
+    agent = Agent(FunctionModel(calls_then_text(load(), *reads)), capabilities=[capability], retries=6)
     result = await agent.run('Fill in the form.')
     assert skill_instructions(result.all_messages()) == [ORIGIN + SKILL_MD.removesuffix('\n')]
     assert read_results(result.all_messages()) == [
@@ -548,7 +563,9 @@ async def test_dynamic_skill_files_are_read_from_its_folder(server: FastMCP, mon
         BinaryContent(LOGO, media_type='image/png'),
         IsStr(regex='The server returned an error: .+'),
         "The server sent the file 'empty.txt' as something other than one text or binary item.",
+        "`path` must be a file inside the skill, relative to it; got '%25252e%25252e/other/SKILL.md'.",
     ]
+    assert not any('other' in uri for uri in uris)
 
 
 async def test_prefixed_tool_and_no_tool_without_skills(server: FastMCP):
