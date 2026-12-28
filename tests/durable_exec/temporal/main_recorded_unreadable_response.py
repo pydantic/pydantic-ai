@@ -1,7 +1,7 @@
 """A workflow stuck on a streamed response it couldn't read back, whose Temporal history was recorded with older code.
 
 The activity wrote a fractional token count next to the model error, and the workflow task failed validating it.
-`test_a_workflow_stuck_on_an_unreadable_streamed_response_gets_the_model_error` replays
+`test_durability_stream_stuck_on_an_unreadable_response_gets_the_model_error` replays
 `MAIN_RECORDED_UNREADABLE_HISTORY` with the current code. Regenerate the history only from a checkout of the code it
 should stand for, with `python -m tests.durable_exec.temporal.main_recorded_unreadable_response`, and say in the
 commit which commit it was recorded at.
