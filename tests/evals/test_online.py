@@ -374,6 +374,9 @@ def _double(x: int) -> int:
         pytest.param(_Doubler(), '_Doubler.__call__', id='callable-instance'),
         pytest.param(functools.partial(_Doubler()), '_Doubler.__call__', id='partial-callable-instance'),
         pytest.param(operator.methodcaller('bit_length'), 'methodcaller', id='nameless-builtin'),
+        pytest.param(
+            functools.partial(operator.methodcaller('bit_length')), 'methodcaller', id='partial-nameless-builtin'
+        ),
     ],
 )
 async def test_evaluate_decorator_default_target_without_name(func: Callable[[int], int], expected_target: str):

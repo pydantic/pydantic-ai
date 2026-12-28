@@ -401,6 +401,8 @@ def _default_target(func: Callable[..., Any]) -> str:
     """Name the evaluated function: its `__name__`, else a name that is the same in every process."""
     if hasattr(func, '__name__'):
         return func.__name__
+    if isinstance(func, functools.partial):
+        return _default_target(func.func)
     try:
         return get_unwrapped_task_name(func)
     except AttributeError:
