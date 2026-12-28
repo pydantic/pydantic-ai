@@ -2449,7 +2449,8 @@ none of a run's hooks. A line never creates an environment: a sandbox that your 
 `!` lines until then. Pax also refuses them, and saves nothing, for an agent that chooses its workspace in runs
 of its own, such as a durable engine's agent, rather than run them here, where the agent's commands don't. A
 capability function isn't called to decide whether a line leaves this machine: a `!` line runs here unless
-another workspace capability is registered after the function, or the conversation last worked off this machine.
+another workspace capability is registered after the function. A conversation that last worked off this machine
+refuses it instead, as below.
 
 A conversation that last worked off this machine refuses `!` lines, and saves nothing, when Pax has no plugin or
 capability it can open that workspace with: a sandbox conversation resumed without the `workspace` plugin, say, or

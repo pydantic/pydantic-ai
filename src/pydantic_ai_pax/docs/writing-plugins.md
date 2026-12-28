@@ -1285,7 +1285,8 @@ receives `on_conversation_changed`; when the ID changed, the status row starts a
 Resuming the conversation already held only shows its history again. An in-memory
 `Transcript` has nothing saved, so its `resume` raises `LookupError`.
 
-A captured `!command` runs locally or in the conversation's `/workspace` sandbox. It appends a
+A captured `!command` runs locally or in the conversation's `/workspace` sandbox, and is refused, running
+nothing, when that sandbox's plugin is not loaded. A command that runs appends a
 `ModelRequest` with one `ShellOutputPart` (`pax.shell_output`) holding the completion status,
 stdout and stderr. Match
 `ShellOutputPart` from `pydantic_ai_pax.runtime.shell_parts` to read the output from `host.conversation`. Its `command` and `exit_code`
