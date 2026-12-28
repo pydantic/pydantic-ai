@@ -8,7 +8,9 @@ from __future__ import annotations
 import json
 from collections import UserDict
 from collections.abc import Callable, Iterator
+from contextlib import suppress
 from enum import Enum
+from itertools import product
 from types import SimpleNamespace
 from typing import Literal, NotRequired, get_args
 
@@ -38,6 +40,7 @@ with try_import() as imports_successful:
     from pydantic_ai.ui.ag_ui import AGUIAdapter, _fail_fast
     from pydantic_ai.ui.vercel_ai import VercelAIAdapter, _fail_fast as _vercel_fail_fast
     from pydantic_ai.ui.vercel_ai.request_types import (
+        BaseUIPart,
         DataUIPart,
         TextUIPart,
         ToolInputAvailablePart,
@@ -260,31 +263,32 @@ def test_vercel_ai_part_without_type_or_state_is_read_like_the_plain_union_for_e
     A new field on a part model that the inference misses fails here.
     """
     plain = TypeAdapter(UIMessagePart)
-    samples: list[object] = ['a', 'json', 'done', True, {}, {'id': 'a'}, None]
     for model in get_args(UIMessagePart):
-        fields = model.model_fields
-        base: dict[str, object] = {f.alias or name: 'a' for name, f in fields.items() if f.is_required()}
-        if 'type' in fields and fields['type'].is_required():
-            base['type'] = 'data-x' if model is DataUIPart else 'tool-x'
-        for name, field in fields.items():
-            accepted = False
-            keys = {name, field.alias or name} - {'type', 'state'}
-            for key in keys or {name}:
-                for value in samples:
-                    other = name if key != name else field.alias or name
-                    part = {**{k: v for k, v in base.items() if k != other}, key: value}
-                    try:
-                        accepted = isinstance(model.model_validate_json(json.dumps(part)), model) or accepted
-                    except ValidationError:
-                        pass
-                    for omitted in ({'type'}, {'state'}, {'type', 'state'}):
-                        _assert_request_reads_like_plain_union(
-                            plain, {k: v for k, v in part.items() if k not in omitted}
-                        )
-            assert accepted or name in ('type', 'state'), f'no sample value fits {model.__name__}.{name}'
+        accepted = {'type', 'state'}
+        for name, part in _parts_with_each_field(model):
+            with suppress(ValidationError):
+                model.model_validate_json(json.dumps(part))
+                accepted.add(name)
+            for omitted in ({'type'}, {'state'}, {'type', 'state'}):
+                _assert_request_reads_like_plain_union(plain, {k: v for k, v in part.items() if k not in omitted})
+        assert accepted >= model.model_fields.keys(), f'no sample value fits a field of {model.__name__}'
+
+
+def _parts_with_each_field(model: type[BaseUIPart]) -> Iterator[tuple[str, dict[str, object]]]:
+    """The parts the test above reads: a minimal `model` part with one field set, under each of its keys."""
+    samples: list[object] = ['a', 'json', 'done', True, {}, {'id': 'a'}, None]
+    fields = model.model_fields
+    base: dict[str, object] = {f.alias or name: 'a' for name, f in fields.items() if f.is_required()}
+    if 'type' in base:
+        base['type'] = 'data-x' if model is DataUIPart else 'tool-x'
+    for name, field in fields.items():
+        alias = field.alias or name
+        for key, value in product((name, alias), samples):
+            yield name, {**{k: v for k, v in base.items() if k not in (name, alias)}, key: value}
 
 
 def _assert_request_reads_like_plain_union(plain: TypeAdapter[UIMessagePart], part: dict[str, object]) -> None:
+    """The comparison for the every-field test above."""
     try:
         expected = plain.validate_json(json.dumps(part))
     except ValidationError:
