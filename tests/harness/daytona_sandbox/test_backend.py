@@ -1039,7 +1039,9 @@ class TestDeletedSandbox:
         with pytest.raises(WorkspaceGoneError):
             await backend.exists('/note')
 
-    async def test_unknown_ref_does_not_claim_confirmed_deletion(self, fake_daytona: FakeDaytona) -> None:
+    async def test_unknown_ref_raises_gone_without_claiming_deletion(self, fake_daytona: FakeDaytona) -> None:
+        # A ref Daytona confirms does not exist is a `WorkspaceGoneError` (`missing` case),
+        # while its message avoids claiming the sandbox was deleted.
         with pytest.raises(WorkspaceGoneError, match='never existed'):
             await DaytonaSandboxBackend(ref=WorkspaceRef(provider='daytona', id='missing')).get_sandbox()
 

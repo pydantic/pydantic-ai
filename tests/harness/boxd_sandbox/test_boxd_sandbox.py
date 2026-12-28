@@ -334,9 +334,33 @@ async def test_status_reads_state_without_waking(fake_boxd: FakeBoxd, boxd_statu
     assert [client.closed for client in fake_boxd.clients] == [True]
 
 
-async def test_status_missing_refuses_unisolated_and_maps_errors(fake_boxd: FakeBoxd) -> None:
+async def test_status_missing_refuses_unisolated_and_maps_errors(
+    fake_boxd: FakeBoxd, monkeypatch: pytest.MonkeyPatch
+) -> None:
     provider = BoxdSandbox[None]()
     assert await provider.status(WorkspaceRef(provider='boxd', id='missing')) == 'missing'
+
+    # A destroyed machine raises NotFoundError on get() -> 'missing'; if boxd returns a
+    # 'destroyed' record before teardown completes, status reports 'ended' and sleep/wake
+    # raise WorkspaceGoneError.
+    machine = fake_boxd.add(status='destroyed')
+    ref = WorkspaceRef(provider='boxd', id=machine.id)
+    assert await provider.status(ref) == 'missing'
+
+    client = boxd.AsyncBoxd()
+    destroyed_record = machine.record('destroyed')
+
+    async def _get_destroyed(machine_id: str) -> boxd.Machine:
+        assert machine_id == machine.id
+        return destroyed_record
+
+    monkeypatch.setattr(client.machines, 'get', _get_destroyed)
+    direct = BoxdSandbox[None](client=client)
+    assert await direct.status(ref) == 'ended'
+    with pytest.raises(WorkspaceGoneError):
+        await direct.sleep(ref)
+    with pytest.raises(WorkspaceGoneError):
+        await direct.wake(ref)
 
     unisolated = fake_boxd.add(isolated=False)
     with pytest.raises(ValueError, match='is not isolated, so BoxdSandbox does not inspect it'):
@@ -441,11 +465,12 @@ async def test_sleep_and_wake_lifecycle_and_errors(fake_boxd: FakeBoxd) -> None:
     with pytest.raises(WorkspaceGoneError):
         await provider.wake(WorkspaceRef(provider='boxd', id='missing'))
 
-    machine.status = 'failed'
-    with pytest.raises(WorkspaceGoneError):
-        await provider.sleep(ref)
-    with pytest.raises(WorkspaceGoneError):
-        await provider.wake(ref)
+    for terminal_status in ('failed', 'destroyed'):
+        machine.status = terminal_status
+        with pytest.raises(WorkspaceGoneError):
+            await provider.sleep(ref)
+        with pytest.raises(WorkspaceGoneError):
+            await provider.wake(ref)
 
     # Rejected credentials raise WorkspaceAccessError, including during create().
     fake_boxd.reject_credentials = True
