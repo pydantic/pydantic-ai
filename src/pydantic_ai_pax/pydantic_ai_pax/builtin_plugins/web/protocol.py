@@ -7,13 +7,14 @@ Pure translation, with no server or plugin in it. Wire payloads are kw-only data
 import difflib
 import hashlib
 import json
+import re
 import weakref
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
-from typing import Literal, assert_never
+from typing import Annotated, Literal, assert_never
 
-from pydantic import JsonValue, TypeAdapter
+from pydantic import Field, JsonValue, TypeAdapter
 from typing_extensions import TypeIs
 
 from pydantic_ai import (
@@ -79,7 +80,7 @@ from pydantic_ai_pax.ui.rendering.compaction import (
 )
 from pydantic_ai_pax.ui.rendering.native_tool_calls import native_call, native_result, native_stream_event
 from pydantic_ai_pax.ui.rendering.task_reports import task_report_body, task_report_label, task_report_outcome
-from pydantic_ai_pax.ui.rendering.tool_output import FileChangeTracker
+from pydantic_ai_pax.ui.rendering.tool_output import FileChangeTracker, escape_unprintable
 from pydantic_ai_pax.ui.rendering.usage_report import SessionUsage, format_cost, starts_turn
 
 MONTY_TOOL = 'run_code'
@@ -87,6 +88,15 @@ MONTY_TOOL = 'run_code'
 
 RESULT_CHARS = 20_000
 """The most of a tool result the browser receives; the model's copy is unchanged."""
+
+_STRING_RUN = re.compile(
+    r'(?:[^"\\]++|\\["\\/bfnrt]'
+    r'|\\u[dD][89abAB][0-9a-fA-F]{2}\\u[dD][c-fC-F][0-9a-fA-F]{2}'
+    r'|\\u(?![dD][89a-fA-F])[0-9a-fA-F]{4})*+'
+)
+"""The part of a JSON string's body that is complete: its characters, and its whole escapes and surrogate pairs."""
+_UNFINISHED_ESCAPE = re.compile(r'\\(?:u(?:[0-9a-fA-F]{0,3}|[dD][89abAB][0-9a-fA-F]{2}(?:\\(?:u[0-9a-fA-F]{0,3})?)?))?')
+"""The start of an escape that the next fragment of streamed JSON may complete."""
 
 ItemKind = Literal['user', 'assistant', 'thinking', 'tool', 'compaction', 'task_report']
 ToolState = Literal['running', 'done', 'error', 'interrupted']
@@ -108,6 +118,10 @@ class SubCall:
     id: str
     name: str
     args: str
+    shown_name: Annotated[str | None, Field(exclude_if=lambda value: value is None)] = None
+    """`name` as a card shows it until the call has a result; sent only when it differs."""
+    shown_args: Annotated[str | None, Field(exclude_if=lambda value: value is None)] = None
+    """`args` as a card shows it until the call has a result; sent only when it differs."""
     state: ToolState = 'running'
     text: str = ''
     """What the tool returned to the script."""
@@ -127,6 +141,10 @@ class Item:
     """The tool's name."""
     args: str = ''
     """The tool's arguments as JSON."""
+    shown_name: Annotated[str | None, Field(exclude_if=lambda value: value is None)] = None
+    """`name` as a card shows it until the call has a result; sent only when it differs."""
+    shown_args: Annotated[str | None, Field(exclude_if=lambda value: value is None)] = None
+    """`args` as a card shows it until the call has a result; sent only when it differs."""
     state: ToolState = 'done'
     output: str = ''
     """What a shell command printed while it ran."""
@@ -462,6 +480,8 @@ class ArgsDelta:
     type: Literal['args_delta'] = 'args_delta'
     id: str
     text: str
+    shown_text: Annotated[str | None, Field(exclude_if=lambda value: value is None)] = None
+    """What to add to the shown copy of the arguments instead of `text`; sent only when it differs."""
 
 
 @dataclass(kw_only=True)
@@ -471,6 +491,8 @@ class ToolArgs:
     type: Literal['tool_args'] = 'tool_args'
     id: str
     args: str
+    shown_args: Annotated[str | None, Field(exclude_if=lambda value: value is None)] = None
+    """The shown copy of `args`, replacing what the deltas built; `None` when it does not differ."""
 
 
 @dataclass(kw_only=True)
@@ -1397,11 +1419,14 @@ def _add_response_entries(history: _HistoryEntriesContext, response: ModelRespon
 
 def _add_tool_call(history: _HistoryEntriesContext, part: ToolCallPart) -> None:
     """Add `part`'s tool item, interrupted until its result joins it."""
+    args = part.args_as_json_str()
     tool = Item(
         id=part.tool_call_id,
         kind='tool',
         name=part.tool_name,
-        args=part.args_as_json_str(),
+        args=args,
+        shown_name=_shown_name(part.tool_name),
+        shown_args=_shown_args(args),
         state='interrupted',
     )
     history.tools[part.tool_call_id] = tool
@@ -1435,6 +1460,60 @@ def questions_info(
     )
 
 
+def _shown_name(name: str) -> str | None:
+    """A tool's name with unprintable characters escaped, or `None` when it has none."""
+    shown = escape_unprintable(name)
+    return None if shown == name else shown
+
+
+def _shown_args(args: str) -> str | None:
+    """A call's JSON arguments with unprintable characters in their strings escaped, or `None` when they have none."""
+    shown = _ShownJson().add(args)
+    return None if shown == args else shown
+
+
+@dataclass
+class _ShownJson:
+    """The shown copy of JSON text that arrives in fragments, escaping the unprintable characters in its strings.
+
+    An escape cut off by the end of a fragment is held until the rest of it arrives.
+    """
+
+    in_string: bool = False
+    held: str = ''
+
+    def add(self, fragment: str) -> str:
+        text = self.held + fragment
+        self.held = ''
+        shown: list[str] = []
+        position = 0
+        while position < len(text):
+            if not self.in_string:
+                quote = text.find('"', position)
+                end = len(text) if quote < 0 else quote + 1
+                shown.append(text[position:end])
+                self.in_string = quote >= 0
+                position = end
+                continue
+            run = _STRING_RUN.match(text, position)
+            assert run is not None, 'the pattern matches an empty string'
+            # `strict=False`: a model's unfinished arguments may hold raw control characters.
+            written: str = json.loads(f'"{run[0]}"', strict=False)
+            escaped = escape_unprintable(written)
+            shown.append(run[0] if escaped == written else json.dumps(escaped, ensure_ascii=False)[1:-1])
+            position = run.end()
+            if position == len(text):
+                break
+            if text[position] == '"':
+                self.in_string = False
+            elif _UNFINISHED_ESCAPE.fullmatch(text, position):
+                self.held = text[position:]
+                break
+            shown.append(text[position])
+            position += 1
+        return ''.join(shown)
+
+
 class EventTranslator:
     """Turn one conversation's stream events into item messages, keeping what a later event needs.
 
@@ -1451,7 +1530,7 @@ class EventTranslator:
         self._parts: dict[int, str] = {}
         self._count = 0
         self._file_changes = FileChangeTracker()
-        self._streamed: set[str] = set()
+        self._streamed: dict[str, _ShownJson] = {}
         """`run_code` cells already shown from their streamed part, so their call event only completes them."""
         self._compaction_id: str | None = None
         """In-progress compaction item waiting for its `CompactionEndEvent`."""
@@ -1545,11 +1624,19 @@ class EventTranslator:
         if isinstance(event, FunctionToolCallEvent):
             cleared = self._clear_pending_compaction()
             part = event.part
-            if part.tool_call_id in self._streamed:
-                self._streamed.remove(part.tool_call_id)
-                return [*cleared, ToolArgs(id=part.tool_call_id, args=part.args_as_json_str())]
-            item = Item(id=part.tool_call_id, kind='tool', name=part.tool_name, args=part.args_as_json_str())
-            return [*cleared, ItemAdded(item=replace(item, state='running'))]
+            args = part.args_as_json_str()
+            if self._streamed.pop(part.tool_call_id, None) is not None:
+                return [*cleared, ToolArgs(id=part.tool_call_id, args=args, shown_args=_shown_args(args))]
+            item = Item(
+                id=part.tool_call_id,
+                kind='tool',
+                name=part.tool_name,
+                args=args,
+                shown_name=_shown_name(part.tool_name),
+                shown_args=_shown_args(args),
+                state='running',
+            )
+            return [*cleared, ItemAdded(item=item)]
         if isinstance(event, FunctionToolResultEvent):
             result = event.part
             state = tool_result_state(result)
@@ -1564,7 +1651,14 @@ class EventTranslator:
         if isinstance(event, SandboxCallStartedEvent):
             call = event.call
             parent = _parent(call.tool_call_id)
-            sub = SubCall(id=call.tool_call_id, name=call.tool_name, args=call.args_as_json_str())
+            args = call.args_as_json_str()
+            sub = SubCall(
+                id=call.tool_call_id,
+                name=call.tool_name,
+                args=args,
+                shown_name=_shown_name(call.tool_name),
+                shown_args=_shown_args(args),
+            )
             return [] if parent is None else [SubCallAdded(id=parent, call=sub)]
         result = event.result
         parent = _parent(result.tool_call_id)
@@ -1576,9 +1670,17 @@ class EventTranslator:
         part = event.part
         if isinstance(part, ToolCallPart) and part.tool_name == MONTY_TOOL:
             self._parts[event.index] = part.tool_call_id
-            self._streamed.add(part.tool_call_id)
+            stream = self._streamed[part.tool_call_id] = _ShownJson()
             args = part.args if isinstance(part.args, str) else part.args_as_json_str() if part.args else ''
-            item = Item(id=part.tool_call_id, kind='tool', name=MONTY_TOOL, args=args, state='running')
+            shown = stream.add(args)
+            item = Item(
+                id=part.tool_call_id,
+                kind='tool',
+                name=MONTY_TOOL,
+                args=args,
+                shown_args=None if shown == args else shown,
+                state='running',
+            )
             return [ItemAdded(item=item)]
         if not isinstance(part, TextPart | ThinkingPart):
             self._parts.pop(event.index, None)
@@ -1598,7 +1700,11 @@ class EventTranslator:
             return [TextDelta(id=item_id, text=delta.content_delta)]
         if isinstance(delta, ToolCallPartDelta) and isinstance(delta.args_delta, str) and delta.args_delta:
             # A provider that streams arguments as objects sends them whole with the call event instead.
-            return [ArgsDelta(id=item_id, text=delta.args_delta)]
+            text = delta.args_delta
+            # Only a `run_code` cell's part keeps its index without a text or thinking delta.
+            stream = self._streamed.get(item_id)
+            shown = text if stream is None else stream.add(text)
+            return [ArgsDelta(id=item_id, text=text, shown_text=None if shown == text else shown)]
         return []
 
     def _harness(self, event: AgentStreamEvent) -> list[ItemMessage]:
@@ -1650,9 +1756,12 @@ class ItemLog:
             case TextDelta():
                 item.text += message.text
             case ArgsDelta():
+                if message.shown_text is not None or item.shown_args is not None:
+                    shown = item.args if item.shown_args is None else item.shown_args
+                    item.shown_args = shown + (message.text if message.shown_text is None else message.shown_text)
                 item.args += message.text
             case ToolArgs():
-                item.args = message.args
+                item.args, item.shown_args = message.args, message.shown_args
             case ToolOutput():
                 item.output += message.text
             case ToolDone():

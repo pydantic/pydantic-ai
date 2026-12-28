@@ -43,6 +43,7 @@ from pydantic_ai_pax.runtime.permissions import (
     wait_for_approval,
 )
 from pydantic_ai_pax.runtime.plan_mode import plan_approval_decision, plan_approval_question
+from pydantic_ai_pax.ui.rendering.tool_output import escape_unprintable
 
 QUEUE_LIMIT = 10_000
 """Messages a browser may fall behind by before it is told to reconnect, so a stalled tab cannot hold a whole session."""
@@ -220,12 +221,15 @@ class BrowserAnswerer:
 
     async def approve(self, request: PermissionRequest) -> PermissionDecision:
         """Ask whether a call `/permissions` holds may run, as an approval card here and a question in the terminal."""
+        # Escaped in this copy only: the held call runs with its arguments as they are.
+        subject = escape_unprintable(request.subject)
+        diff = proposed_diff(request)
         approval = ApprovalInfo(
-            tool=request.call.tool_name,
+            tool=escape_unprintable(request.call.tool_name),
             action=approval_action(request),
-            subject=request.subject,
-            reason=approval_reason(request),
-            diff=None if (diff := proposed_diff(request)) is None else Diff(path=request.subject, diff=diff),
+            subject=subject,
+            reason=escape_unprintable(approval_reason(request)),
+            diff=None if diff is None else Diff(path=subject, diff=escape_unprintable(diff)),
         )
         terminal = None if self._terminal_approval is None else partial(self._terminal_approval, request)
         response = await self._ask(

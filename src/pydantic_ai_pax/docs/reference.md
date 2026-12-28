@@ -3205,7 +3205,8 @@ before.
 
 A held call waits for your answer: the inline picker in the terminal, or an approval card in the web UI,
 showing the command or the file change; the terminal prints the command (or a path too long for the
-picker) in full above it. A call held in a session the terminal does not show waits until the terminal
+picker) in full above it. The card shows unprintable characters as escapes, such as `\x1b`, as do the transcript and
+the Monty panel while the call runs or waits; the call itself is unchanged. A call held in a session the terminal does not show waits until the terminal
 shows it, or the web UI answers it. With `input.questions=composer`, the approval waits above the composer
 instead: F2 (configurable in `/input`) focuses it before an option can authorize the call. Generic send, steering, queued
 text and the remembered question preference never approve a tool. A custom text answer always denies it. **Approve** runs it once, **Approve for this session** also runs the
@@ -5386,7 +5387,9 @@ and project trust. A server's `authority` setting lowers how much the model trus
 a project file's servers never get more than their folder's trust allows, see
 [How much a server is trusted](../PLUGINS.md#how-much-a-server-is-trusted). `/plugins disable mcp` removes the command and tools. In the
 web UI, bare `/mcp` opens the Settings window's MCP servers section, which lists
-the servers and runs the same form and subcommands in the page.
+the servers and runs the same form and subcommands in the page. Its review of
+project MCP files shows unprintable characters as escapes, such as `\x1b`; the
+files are unchanged.
 
 ### Desktop notifications
 
