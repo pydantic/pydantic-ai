@@ -288,7 +288,9 @@ async def test_backend_without_ref_creates_a_fresh_machine_with_capability_optio
     host: FakeBoxd, tmp_path: Path
 ) -> None:
     directory = str(tmp_path.resolve() / 'work')
-    capability = BoxdSandbox[None](org='acme', vcpu=2, idle_timeout=300, working_dir=directory, env={'A': 'b'})
+    capability = BoxdSandbox[None](
+        org='acme', vcpu=2, idle_timeout=300, working_dir=directory, env={'A': 'b'}, secrets=['GH_TOKEN']
+    )
     provider: SandboxProvider = capability
     assert isinstance(provider, SupportsSandboxStatus)
     assert isinstance(provider, SupportsSandboxSleep)
@@ -298,14 +300,15 @@ async def test_backend_without_ref_creates_a_fresh_machine_with_capability_optio
 
     try:
         assert await backend.working_dir() == directory
+        assert (await backend.run(['sh', '-c', 'printf %s "$A"'])).stdout == 'b'
         assert backend.ref == WorkspaceRef(provider='boxd', id=host.only.id)
         assert host.only.create_kwargs == {
             'org': 'acme',
             'from_snapshot': None,
-            'isolated': True,
-            'vcpu': 2,
+            'isolated': False,
+            'vcpu': None,
             'auto_suspend_timeout': 300,
-            'spec': None,
+            'spec': {'version': 1, 'isolated': True, 'size': '2x8', 'secrets': ['GH_TOKEN']},
         }
     finally:
         await backend.aclose()

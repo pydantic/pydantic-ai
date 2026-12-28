@@ -567,7 +567,9 @@ async def test_backend_without_ref_creates_a_container_or_requires_image(
     with pytest.raises(UserError, match='needs `image` or `desktop=True`'):
         DockerContainer().backend()
 
-    capability = DockerContainer(image='image', working_dir=str(container_dir))
+    capability = DockerContainer(
+        image='image', allow_internet_access=False, working_dir=str(container_dir), env={'A': 'b'}
+    )
     provider: SandboxProvider = capability
     assert isinstance(provider, SupportsSandboxStatus)
     assert isinstance(provider, SupportsSandboxSleep)
@@ -576,6 +578,8 @@ async def test_backend_without_ref_creates_a_container_or_requires_image(
     assert not docker.calls
 
     assert await backend.working_dir() == str(container_dir)
+    assert (await backend.run(['sh', '-c', 'printf %s "$A"'])).stdout == 'b'
+    assert any(call.startswith('run ') and '--network none' in call for call in docker.calls)
     assert backend.ref is not None
     assert backend.ref.provider == 'docker'
     assert await capability.status(backend.ref) == 'running'
