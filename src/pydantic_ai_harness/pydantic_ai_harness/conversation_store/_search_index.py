@@ -8,10 +8,7 @@ from datetime import datetime
 
 from pydantic_ai.conversation_store import ConversationEntry
 from pydantic_ai.messages import ModelMessage
-from pydantic_ai_harness._conversation_search_index import (
-    rendered_index_tokens,
-    strip_self_tool_parts,
-)
+from pydantic_ai_harness._conversation_search_index import rendered_index_tokens
 from pydantic_ai_harness.conversation_search._source import without_compaction_artifacts
 from pydantic_ai_harness.conversation_search._toolset import format_message
 
@@ -41,16 +38,13 @@ def _message_timestamp(message: ModelMessage) -> datetime | None:
 def message_index_tokens(message: ModelMessage) -> tuple[str, ...]:
     """Extract and tokenize searchable text for one message.
 
-    Excludes compaction artifacts and `search_conversation_history` tool calls/returns, replaces NUL bytes with spaces,
-    caps rendered text at a word boundary to `MAX_INDEXED_CHARS`, and drops tokens over `MAX_TOKEN_BYTES`.
+    Matches the scan path: excludes compaction artifacts, formats with `format_message`, replaces NUL bytes with
+    spaces, caps rendered text at a word boundary to `MAX_INDEXED_CHARS`, and drops tokens over `MAX_TOKEN_BYTES`.
     """
     cleaned = without_compaction_artifacts([message])
     if not cleaned:
         return ()
-    candidate = strip_self_tool_parts(cleaned[0])
-    if candidate is None:
-        return ()
-    return rendered_index_tokens(format_message(candidate))
+    return rendered_index_tokens(format_message(cleaned[0]))
 
 
 def index_entry(entry: ConversationEntry) -> IndexedEntryRow:

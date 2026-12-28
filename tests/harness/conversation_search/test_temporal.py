@@ -88,12 +88,15 @@ _indexed_store = SqliteConversationStore(
     connection=sqlite3.connect(':memory:', check_same_thread=False, isolation_level=None),
     search_index=True,
 )
-direct_indexed_agent = Agent(
+indexed_agent = Agent(
     FunctionModel(_echo_search_model),
-    name='direct_indexed_store_search',
+    name='indexed_store_search',
     deps_type=str,
     capabilities=[
-        ConversationSearch[str](_indexed_store, conversation_scope=lambda ctx: ctx.deps, scope='all'),
+        ConversationSearch(
+            ConversationStoreHistorySource[str](_indexed_store, conversation_scope=lambda ctx: ctx.deps),
+            scope='all',
+        ),
         TemporalDurability(),
     ],
 )
@@ -131,12 +134,12 @@ class ScopedStoreSearchWorkflow(PydanticAIWorkflow):
 
 
 @workflow.defn
-class DirectIndexedStoreSearchWorkflow(PydanticAIWorkflow):
-    __pydantic_ai_agents__ = [direct_indexed_agent]
+class IndexedStoreSearchWorkflow(PydanticAIWorkflow):
+    __pydantic_ai_agents__ = [indexed_agent]
 
     @workflow.run
     async def run(self, tenant: str) -> str:
-        return (await direct_indexed_agent.run('find zebra', deps=tenant)).output
+        return (await indexed_agent.run('find zebra', deps=tenant)).output
 
 
 async def test_search_under_temporal() -> None:
@@ -172,7 +175,7 @@ async def test_search_under_temporal() -> None:
         BudgetedSearchWorkflow,
         DeferredSearchWorkflow,
         ScopedStoreSearchWorkflow,
-        DirectIndexedStoreSearchWorkflow,
+        IndexedStoreSearchWorkflow,
     ]
     runner = SandboxedWorkflowRunner(
         restrictions=SandboxRestrictions.default.with_passthrough_modules(__name__, 'annotated_types', 'coverage')
@@ -207,7 +210,7 @@ async def test_search_under_temporal() -> None:
                 execution_timeout=timedelta(seconds=60),
             )
             ada_indexed = await client.execute_workflow(
-                DirectIndexedStoreSearchWorkflow.__name__,
+                IndexedStoreSearchWorkflow.__name__,
                 'ada',
                 result_type=str,
                 id=uuid4().hex,
@@ -215,7 +218,7 @@ async def test_search_under_temporal() -> None:
                 execution_timeout=timedelta(seconds=60),
             )
             bob_indexed = await client.execute_workflow(
-                DirectIndexedStoreSearchWorkflow.__name__,
+                IndexedStoreSearchWorkflow.__name__,
                 'bob',
                 result_type=str,
                 id=uuid4().hex,

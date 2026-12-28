@@ -98,7 +98,10 @@ def test_per_run_tenant_isolation_under_dbos(dbos: DBOS, tmp_path: Path) -> None
         name='conversation_search_indexed_dbos',
         deps_type=str,
         capabilities=[
-            ConversationSearch[str](indexed_store, conversation_scope=lambda ctx: ctx.deps, scope='all'),
+            ConversationSearch(
+                ConversationStoreHistorySource[str](indexed_store, conversation_scope=lambda ctx: ctx.deps),
+                scope='all',
+            ),
             DBOSDurability(),
         ],
     )

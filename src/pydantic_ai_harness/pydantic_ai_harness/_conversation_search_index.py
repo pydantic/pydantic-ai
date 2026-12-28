@@ -7,13 +7,11 @@ can delegate to an indexed store without introducing an import cycle.
 from __future__ import annotations
 
 import math
-import re
 from collections import Counter
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
 
-from pydantic_ai.messages import ModelMessage, ModelRequest, ToolCallPart, ToolReturnPart
 from pydantic_ai_harness._history_bm25 import TOKENIZE_RE, Bm25Params, bm25_score, bm25_scores, compute_idf, tokenize
 
 SEARCH_INDEX_VERSION = 1
@@ -27,11 +25,6 @@ MAX_TOKEN_BYTES = 256
 
 MAX_INDEX_CANDIDATES = 2_000
 """Maximum Stage-1 matching rows fetched into Python for BM25 reranking per search."""
-
-SELF_TOOL_NAME = 'search_conversation_history'
-"""Tool calls and returns for conversation search itself are excluded so past searches do not self-pollute future ones."""
-
-_TRAILING_WORD_RE = re.compile(r'\w+\Z')
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -94,26 +87,16 @@ def rendered_index_tokens(text: str) -> tuple[str, ...]:
     """Replace NUL bytes with spaces, cap rendered text at a word boundary, and tokenize with `MAX_TOKEN_BYTES` cap."""
     cleaned = text.replace('\x00', ' ')
     if len(cleaned) > MAX_INDEXED_CHARS:
-        cut = cleaned[:MAX_INDEXED_CHARS]
-        if TOKENIZE_RE.fullmatch(cleaned[MAX_INDEXED_CHARS]):
-            cut = _TRAILING_WORD_RE.sub('', cut)
-        cleaned = cut
-    return tuple(filter_index_tokens(tokenize(cleaned)))
-
-
-def _is_self_tool_part(part: object) -> bool:
-    return isinstance(part, (ToolCallPart, ToolReturnPart)) and part.tool_name == SELF_TOOL_NAME
-
-
-def strip_self_tool_parts(message: ModelMessage) -> ModelMessage | None:
-    """Drop `search_conversation_history` tool calls and returns from `message`, returning `None` if nothing remains."""
-    if not any(_is_self_tool_part(part) for part in message.parts):
-        return message
-    if isinstance(message, ModelRequest):
-        kept_req = [part for part in message.parts if not _is_self_tool_part(part)]
-        return replace(message, parts=kept_req) if kept_req else None
-    kept_res = [part for part in message.parts if not _is_self_tool_part(part)]
-    return replace(message, parts=kept_res) if kept_res else None
+        tokens = tokenize(cleaned[:MAX_INDEXED_CHARS])
+        if (
+            tokens
+            and TOKENIZE_RE.fullmatch(cleaned[MAX_INDEXED_CHARS - 1])
+            and TOKENIZE_RE.fullmatch(cleaned[MAX_INDEXED_CHARS])
+        ):
+            tokens.pop()
+    else:
+        tokens = tokenize(cleaned)
+    return tuple(filter_index_tokens(tokens))
 
 
 def query_tokens(query: str) -> list[str]:
@@ -147,8 +130,7 @@ def rank_indexed_candidates(
     params: Bm25Params,
 ) -> list[str]:
     """Rank Stage-1 candidates by in-scope BM25, descending; ties preserve candidate order."""
-    if not query_terms or not result.candidates or result.searchable_live <= 0 or result.sum_doc_len <= 0:
-        return []  # pragma: no cover
+    assert query_terms and result.candidates and result.searchable_live > 0 and result.sum_doc_len > 0
     term_counts = [Counter(candidate.tokens.split()) for candidate in result.candidates]
     n = max(result.searchable_live, len(result.candidates))
     total_len = max(result.sum_doc_len, sum(counts.total() for counts in term_counts))

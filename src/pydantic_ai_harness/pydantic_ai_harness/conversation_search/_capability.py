@@ -4,27 +4,20 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import KW_ONLY, dataclass, field
-from typing import Annotated, Any, Final, TypeVar, assert_never
+from typing import Annotated, Any, TypeVar, assert_never
 
 from pydantic import GetPydanticSchema
 from pydantic_core import core_schema
 
 from pydantic_ai.agent.abstract import AgentInstructions
 from pydantic_ai.capabilities import AbstractCapability, durable_operation
-from pydantic_ai.conversation_store import ConversationStore
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import AgentToolset
 from pydantic_ai_harness._combine import one_per_id
 from pydantic_ai_harness.conversation_search._fts import SqliteIndexedHistorySource
 from pydantic_ai_harness.conversation_search._source import HistorySource, SearchableHistorySource
-from pydantic_ai_harness.conversation_search._store_source import (
-    ConversationScopeFunc,
-    ConversationStoreHistorySource,
-)
 from pydantic_ai_harness.conversation_search._toolset import (
-    DEFAULT_BM25_B,
-    DEFAULT_BM25_K1,
     DEFAULT_MAX_SCANNED_MESSAGES,
     ConversationSearchToolset,
     SearchScope,
@@ -45,25 +38,11 @@ an event for good: a `HistorySource` search skips messages beyond `max_scanned_m
 ToolsetT = TypeVar('ToolsetT', bound=ConversationSearchToolset[Any])
 
 
-class _Unset:
-    pass
-
-
-_UNSET: Final = _Unset()
-
-
 _Source = Annotated[
-    HistorySource | SearchableHistorySource | ConversationStore,
-    # A spec cannot write a source or store object. Pydantic renders a union of such types as `anyOf: []`, so
+    HistorySource | SearchableHistorySource,
+    # A spec cannot write a source object. Pydantic renders a union of two such types as `anyOf: []`, so
     # `AgentSpec`'s schema would publish forms nothing satisfies; one instance check publishes none.
-    GetPydanticSchema(
-        lambda _, __: core_schema.is_instance_schema((HistorySource, SearchableHistorySource, ConversationStore))
-    ),
-]
-
-_ConversationScope = Annotated[
-    str | None | ConversationScopeFunc[AgentDepsT] | _Unset,
-    GetPydanticSchema(lambda _, __: core_schema.is_instance_schema((str, type(None), _Unset))),
+    GetPydanticSchema(lambda _, __: core_schema.is_instance_schema((HistorySource, SearchableHistorySource))),
 ]
 
 
@@ -124,11 +103,10 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
     """
 
     source: _Source
-    """Where search results come from. Pass a `ConversationStore` directly (with `conversation_scope=`),
-    `SnapshotHistorySource` over the store a `StepPersistence` capability writes to, or a
-    `SearchableHistorySource` that searches its own index. `max_scanned_messages`, `bm25_k1` and `bm25_b`
-    apply only to a `HistorySource`; setting one to a non-default value with a searchable source or
-    `ConversationStore` raises a `UserError`."""
+    """Where search results come from. Use `SnapshotHistorySource` over the store a
+    `StepPersistence` capability writes to, or a `SearchableHistorySource` that searches its own
+    index. `max_scanned_messages`, `bm25_k1` and `bm25_b` apply only to a `HistorySource`;
+    setting one to a non-default value with a searchable source raises a `UserError`."""
 
     scope: SearchScope = 'conversation'
     """How much of the store one search may reach.
@@ -165,15 +143,6 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
     """Emit a short instruction telling the model when to search earlier turns and past runs."""
 
     _: KW_ONLY
-    conversation_scope: _ConversationScope[AgentDepsT] = _UNSET
-    """Required when `source` is a `ConversationStore`; forbidden for other sources.
-
-    Only search conversations saved with this `scope`, under either `ConversationSearch(scope=...)`. Pass an
-    owner string, a sync or async callable `(ctx) -> str` to resolve the owner per run on a shared `Agent`
-    (fails closed with `UserError` on `None`, blank strings, or non-strings), or `None` to search every
-    owner's conversations.
-    """
-
     search_when: SearchWhen = 'when_needed'
     """How readily the model is told to search earlier turns and past runs.
 
@@ -214,9 +183,6 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
     `ConversationSearchToolset` used directly still warns once per instance.
     """
 
-    _partial_index_warned: list[bool] = field(default_factory=lambda: [False], init=False, repr=False, compare=False)
-    """Shared one-time warning flag handed to the `ConversationStoreHistorySource` built for a direct store."""
-
     _toolset: _OperationToolset[AgentDepsT] | None = field(default=None, init=False, repr=False, compare=False)
     """The one search toolset, so a run that re-collects toolsets returns the leaf durable execution registered."""
 
@@ -227,41 +193,6 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
             raise UserError("`domain` is only used with `search_when='always'`.")
         if self.domain is not None and not self.domain.strip():
             raise UserError('`domain` must name what the past runs are about, not be blank.')
-        self._resolve_source()
-
-    def _resolve_source(self) -> HistorySource | SearchableHistorySource:
-        # Check `HistorySource` / `SearchableHistorySource` first so custom types implementing both a store
-        # and a history source keep their history-source behavior.
-        if isinstance(self.source, (HistorySource, SearchableHistorySource)):
-            if not isinstance(self.conversation_scope, _Unset):
-                raise UserError(
-                    '`conversation_scope` can only be set when passing a `ConversationStore` directly to '
-                    '`ConversationSearch`.'
-                )
-            return self.source
-        if isinstance(self.source, ConversationStore):
-            if isinstance(self.conversation_scope, _Unset):
-                raise UserError(
-                    '`ConversationSearch(store, ...)` requires `conversation_scope=` (pass an owner string, '
-                    'a per-run callable `(ctx) -> str`, or `None` to search every owner).'
-                )
-            if (
-                self.max_scanned_messages != DEFAULT_MAX_SCANNED_MESSAGES
-                or self.bm25_k1 != DEFAULT_BM25_K1
-                or self.bm25_b != DEFAULT_BM25_B
-            ):
-                raise UserError(
-                    '`max_scanned_messages`, `bm25_k1`, and `bm25_b` cannot be set on `ConversationSearch` with a '
-                    '`ConversationStore`. Pass `ConversationStoreHistorySource(store, conversation_scope=..., '
-                    'max_scanned_messages=...)` or enable `search_index=True` on the store.'
-                )
-            source = ConversationStoreHistorySource(self.source, conversation_scope=self.conversation_scope)
-            source._partial_index_warned = self._partial_index_warned  # pyright: ignore[reportPrivateUsage]
-            return source
-        raise UserError(
-            f'`ConversationSearch` expects a `HistorySource`, `SearchableHistorySource`, or `ConversationStore`, '
-            f'got {type(self.source).__name__}.'
-        )
 
     @classmethod
     def combine(cls, capabilities: Sequence[AbstractCapability[AgentDepsT]]) -> AbstractCapability[AgentDepsT]:
@@ -286,7 +217,7 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
 
     def _build_toolset(self, toolset_type: type[ToolsetT]) -> ToolsetT:
         return toolset_type(
-            self._resolve_source(),
+            self.source,
             tool_id=self.tool_id,
             max_matches=self.max_matches,
             context_lines=self.context_lines,
@@ -322,7 +253,7 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
             text = f'Before acting, use `search_conversation_history` to search {corpus}, for what earlier work taught you.'
         else:
             assert_never(self.search_when)
-        source = self._resolve_source()
+        source = self.source
         if self.scope == 'all' and isinstance(source, SqliteIndexedHistorySource) and source._keeps_whole_history:  # pyright: ignore[reportPrivateUsage]
             text = f'{text} {_WHOLE_HISTORY_NOTE}'
         return text

@@ -26,7 +26,6 @@ from pydantic_ai_harness._conversation_search_index import (
     query_tokens,
     rank_indexed_candidates,
     rendered_index_tokens,
-    strip_self_tool_parts,
 )
 from pydantic_ai_harness._history_bm25 import Bm25Params
 from pydantic_ai_harness.conversation_search._source import (
@@ -109,10 +108,7 @@ def _prepare_conversation(entries: list[ConversationEntry], run_id: str | None) 
 
 
 def _message_matches_terms(message: ModelMessage, terms: frozenset[str]) -> bool:
-    candidate = strip_self_tool_parts(message)
-    if candidate is None:
-        return False
-    return any(token in terms for token in rendered_index_tokens(format_message(candidate)))
+    return any(token in terms for token in rendered_index_tokens(format_message(message)))
 
 
 def _match_from_owner(
@@ -122,13 +118,14 @@ def _match_from_owner(
     terms: frozenset[str],
     shown_entries: set[str],
     context_lines: int,
+    min_start: int = 0,
 ) -> HistoryMatch | None:
     pos = prepared.positions.get(entry_id)
     if pos is None:
         return None
     if not _message_matches_terms(prepared.messages[pos], terms):
         return None
-    start = max(0, pos - context_lines)
+    start = max(min_start, pos - context_lines)
     stop = min(len(prepared.messages), pos + context_lines + 1)
     # Only mark neighbor entries as shown when their live display in this conversation still matches `terms`,
     # so a rewritten `StatePart` in a newer fork cannot suppress a still-live copy in an older fork.
@@ -253,7 +250,8 @@ class ConversationStoreHistorySource(Generic[AgentDepsT]):
             total_desc = 'all' if result.total_live is None else str(result.total_live)
             warnings.warn(
                 f'Search index covers {result.indexed_live} of {total_desc} in-scope messages; '
-                'call `await store.reindex_search()` to backfill unindexed entries.',
+                'call `await store.reindex_search()` to backfill unindexed entries '
+                '(entries with corrupt or missing media cannot be backfilled).',
                 UserWarning,
                 stacklevel=2,
             )
@@ -302,11 +300,13 @@ class ConversationStoreHistorySource(Generic[AgentDepsT]):
                 else await indexed_store._owning_conversations(batch, scope=scope)  # pyright: ignore[reportPrivateUsage]
             )
             hit_cap = await self._materialize_batch(
+                indexed_store,
                 batch,
                 owners,
                 matches=matches,
                 terms=terms,
                 scope=scope,
+                conversation_id=conversation_id,
                 run_id=run_id,
                 limit=limit,
                 context_lines=context_lines,
@@ -321,12 +321,14 @@ class ConversationStoreHistorySource(Generic[AgentDepsT]):
 
     async def _materialize_batch(
         self,
+        indexed_store: IndexedConversationStore,
         batch: Sequence[str],
         owners: dict[str, list[str]],
         *,
         matches: list[HistoryMatch],
         terms: frozenset[str],
         scope: str | None,
+        conversation_id: str | None,
         run_id: str | None,
         limit: int,
         context_lines: int,
@@ -339,10 +341,12 @@ class ConversationStoreHistorySource(Generic[AgentDepsT]):
             if entry_id in shown_entries:
                 continue
             match, hit_cap = await self._match_entry_from_owners(
+                indexed_store,
                 entry_id,
                 owners.get(entry_id, ()),
                 terms=terms,
                 scope=scope,
+                conversation_id=conversation_id,
                 run_id=run_id,
                 context_lines=context_lines,
                 shown_entries=shown_entries,
@@ -359,11 +363,13 @@ class ConversationStoreHistorySource(Generic[AgentDepsT]):
 
     async def _match_entry_from_owners(
         self,
+        indexed_store: IndexedConversationStore,
         entry_id: str,
         owner_ids: Sequence[str],
         *,
         terms: frozenset[str],
         scope: str | None,
+        conversation_id: str | None,
         run_id: str | None,
         context_lines: int,
         shown_entries: set[str],
@@ -378,12 +384,45 @@ class ConversationStoreHistorySource(Generic[AgentDepsT]):
             prepared = await self._load_prepared(conv_id, scope=scope, run_id=run_id, cache=loaded_cache)
             if prepared is None:
                 continue
+            min_start = await self._unclaimed_window_start(
+                indexed_store,
+                prepared,
+                entry_id,
+                conv_id,
+                scope=scope,
+                conversation_id=conversation_id,
+                context_lines=context_lines,
+            )
             match = await anyio.to_thread.run_sync(
-                _match_from_owner, prepared, entry_id, conv_id, terms, shown_entries, context_lines
+                _match_from_owner, prepared, entry_id, conv_id, terms, shown_entries, context_lines, min_start
             )
             if match is not None:
                 return match, hit_cap
         return None, hit_cap
+
+    async def _unclaimed_window_start(
+        self,
+        indexed_store: IndexedConversationStore,
+        prepared: _PreparedConversation,
+        entry_id: str,
+        conv_id: str,
+        *,
+        scope: str | None,
+        conversation_id: str | None,
+        context_lines: int,
+    ) -> int:
+        """Match the scan path's fork-context rule: clip context to entries owned by `conv_id`."""
+        pos = prepared.positions.get(entry_id)
+        if conversation_id is not None or context_lines == 0 or pos is None or pos == 0:
+            return 0
+        start = max(0, pos - context_lines)
+        prefix_ids = prepared.entry_ids[start:pos]
+        prefix_owners = await indexed_store._owning_conversations(prefix_ids, scope=scope)  # pyright: ignore[reportPrivateUsage]
+        for offset, prefix_id in enumerate(prefix_ids):
+            newest = prefix_owners.get(prefix_id)
+            if newest and newest[0] != conv_id:
+                start = max(start, max(0, pos - context_lines) + offset + 1)
+        return start
 
     async def _load_prepared(
         self,

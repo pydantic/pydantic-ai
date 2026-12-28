@@ -241,23 +241,21 @@ agent = Agent(
 )
 ```
 
-Key parameters: `source` (required; a `HistorySource`, `SearchableHistorySource`, or `ConversationStore`), `scope` (`'conversation'` or `'all'`),
+Key parameters: `source` (required; a `HistorySource` or a `SearchableHistorySource`), `scope` (`'conversation'` or `'all'`),
 `max_matches=10`, `context_lines=5`, `bm25_k1=1.5`, `bm25_b=0.75`, `add_instructions=True`,
-`tool_id='conversation-search'`, `conversation_scope=...` (required when `source` is a `ConversationStore`, forbidden otherwise),
-`max_scanned_messages=2000`, `search_when='when_needed'`, `domain=None` (the last four keyword-only).
+`tool_id='conversation-search'`, `max_scanned_messages=2000`, `search_when='when_needed'`, `domain=None` (the last three keyword-only).
 
 `search_when` picks the instruction: `'when_needed'` searches when the task depends on earlier work; `'always'` searches
 before acting and costs more, and only it takes `domain=` (what the past runs are about). For models your evals show
 under-search (such as `gpt-*` or small models), set `add_instructions=False` and send both lines through
 `ModelInstructions({'gpt-*': always_line, '*': when_needed_line})`, naming `search_conversation_history` in each. Pass `search_when='always'` too, so every model gets a tool description that fits either line.
 
-For history saved in a `ConversationStore`, pass the store directly to
-`ConversationSearch(store, conversation_scope=user_scope, scope='all')` (with a typed function such as
+For history saved in a `ConversationStore`, pass
+`ConversationStoreHistorySource(store, conversation_scope=user_scope)` (with a typed function such as
 `def user_scope(ctx: RunContext[str]) -> str: return ctx.deps`, or an async equivalent) to resolve the owner per
-run on a shared `Agent`, or wrap it in `ConversationStoreHistorySource(store, conversation_scope=...)` when you
-also need a custom `max_scanned_messages`. `conversation_scope` is required: it limits every search to
-conversations saved with that `scope`, and `None` means every owner. A callable resolver fails closed with
-`UserError` if it returns `None`, a blank string, or a non-string. Pass `search_index=True` to
+run on a shared `Agent`, or pass a fixed string for a single-owner store. `conversation_scope` is required: it
+limits every search to conversations saved with that `scope`, and `None` means every owner. A callable resolver
+fails closed with `UserError` if it returns `None`, a blank string, or a non-string. Pass `search_index=True` to
 `SqliteConversationStore` (FTS5) or `PostgresConversationStore` (`GIN (tsv)`) so each search queries the database
 index and loads only the winning conversations; call `await store.reindex_search()` once to backfill an existing
 database. Without `search_index=True`, under `scope='all'` it stops loading once it has `max_scanned_messages`
@@ -302,8 +300,8 @@ Gotchas:
   both capabilities per run with `scope='all'`:
   `agent.run(q, capabilities=[StepPersistence(store=s), ConversationSearch(SnapshotHistorySource(s), scope='all')])`.
 - `scope='all'` is safe only when the source is limited to one principal: a step store holding one principal's
-  history, or a `ConversationStore` / `ConversationStoreHistorySource` scoped to that principal via
-  `conversation_scope` (static string or per-run callable).
+  history, or a `ConversationStoreHistorySource` with that principal's `conversation_scope` (static or resolved per
+  run via a callable).
 - `'conversation'` matches runs by `conversation_id`. Pass an authenticated, tenant-scoped
   `agent.run(..., conversation_id=...)`; follow-up runs that thread `message_history` inherit it,
   a run with neither gets a fresh id and searches only itself.

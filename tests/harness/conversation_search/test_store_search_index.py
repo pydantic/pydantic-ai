@@ -1,5 +1,4 @@
-"""Tests for opt-in database search indexes on `SqliteConversationStore` and `PostgresConversationStore`,
-and direct `ConversationSearch(store, conversation_scope=...)` wiring.
+"""Tests for opt-in database search indexes on `SqliteConversationStore` and `PostgresConversationStore`.
 
 Not VCR tests: all behavior is store-local SQL, FTS5/tsvector candidate matching, and BM25 ranking.
 """
@@ -8,7 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
-from collections.abc import Awaitable, Callable, Iterator, Sequence
+from collections.abc import Awaitable, Callable, Iterator
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -20,11 +19,7 @@ import pytest
 
 from pydantic_ai import Agent
 from pydantic_ai.conversation import Conversation
-from pydantic_ai.conversation_store import (
-    ConversationEntry,
-    ConversationStore,
-    InMemoryConversationStore,
-)
+from pydantic_ai.conversation_store import ConversationEntry, ConversationStore
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     CompactionPart,
@@ -42,15 +37,12 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai_harness.conversation_search import (
     ConversationSearch,
     ConversationStoreHistorySource,
-    HistoryMatch,
     HistoryMatches,
-    SearchableHistorySource,
-    SnapshotHistorySource,
     SqliteIndexedHistorySource,
 )
 from pydantic_ai_harness.conversation_store import PostgresConversationStore, SqliteConversationStore
 from pydantic_ai_harness.media import FileMediaStore, MediaContext
-from pydantic_ai_harness.step_persistence import InMemoryStepStore, SqliteStepStore
+from pydantic_ai_harness.step_persistence import SqliteStepStore
 from tests.harness._postgres_sqlite import SqlitePool
 
 _MAX_INDEXED_CHARS = 32_768
@@ -406,58 +398,56 @@ async def test_indexed_externalized_large_text_and_caps(indexed_fixture: _Indexe
     assert await source.search('after_cut_token', conversation_id=None, run_id=None, limit=5, context_lines=0) == []
 
 
-async def test_indexed_excludes_compaction_artifacts_and_self_tool_returns(indexed_fixture: _IndexedFixture) -> None:
+async def test_indexed_matches_scan_parity_on_compaction_tools_and_forks(indexed_fixture: _IndexedFixture) -> None:
+    """Enabling `search_index=True` returns the same matches and fork context as the scan path."""
     store = indexed_fixture.store
+    unindexed = indexed_fixture.unindexed_store
     messages: list[ModelMessage] = [
         ModelRequest(parts=[CompactionPart(content='compacted_phantom', kind='truncation')]),
+        ModelRequest(parts=[UserPromptPart('shared_prefix_alpha')]),
+        ModelResponse(parts=[ToolCallPart('search_conversation_history', {'query': 'tool_echo_zebra'})]),
         ModelRequest(
             parts=[
                 ToolReturnPart(
                     tool_name='search_conversation_history',
-                    content='Found 1 match: echoed_mirage_only',
+                    content='Found 1 match: tool_return_zebra',
                     tool_call_id='c1',
                 )
             ]
         ),
-        ModelRequest(
-            parts=[
-                UserPromptPart('real_dolphin_question'),
-                ToolReturnPart(
-                    tool_name='search_conversation_history',
-                    content='echoed_sidecar_mirage',
-                    tool_call_id='c2',
-                ),
-            ]
-        ),
-        ModelResponse(parts=[ToolCallPart('search_conversation_history', {'query': 'self_call_only_phantom'})]),
-        ModelResponse(
-            parts=[
-                ToolCallPart('search_conversation_history', {'query': 'self_call_sidecar_phantom'}),
-                TextPart('real_dolphin_answer'),
-            ]
-        ),
+        ModelResponse(parts=[TextPart('real_dolphin_answer')]),
     ]
-    await _save(store, 'clean', messages, scope='ada')
+    await _save(store, 'src', messages, scope='ada')
+    fork = await store.fork('src', scope='ada')
+    fork.messages.extend(_turn('older_fork_tail_puffin', 'ack'))
+    await store.save(fork, scope='ada')
+    # Save `src` again so `src` is newer than `fork` — `fork` is now listed after `src`, so context in `fork`
+    # must stay within what `fork` added (matching the scan path).
+    src_latest = await store.load('src', scope='ada')
+    assert src_latest is not None
+    src_latest.messages.extend(_turn('newer_src_tail', 'ack'))
+    await store.save(src_latest, scope='ada')
 
-    source = ConversationStoreHistorySource(store, conversation_scope='ada')
-    assert await source.search('compacted_phantom', conversation_id=None, run_id=None, limit=5, context_lines=0) == []
-    assert await source.search('echoed_mirage_only', conversation_id=None, run_id=None, limit=5, context_lines=0) == []
+    indexed_source = ConversationStoreHistorySource(store, conversation_scope='ada')
+    scan_source = ConversationStoreHistorySource(unindexed, conversation_scope='ada')
+
+    for query in ('compacted_phantom', 'tool_echo_zebra', 'tool_return_zebra', 'older_fork_tail_puffin'):
+        indexed_hits = await indexed_source.search(query, conversation_id=None, run_id=None, limit=5, context_lines=2)
+        scan_hits = await scan_source.search(query, conversation_id=None, run_id=None, limit=5, context_lines=2)
+        assert [(m.conversation_id, m.first_index, len(m.messages)) for m in indexed_hits] == [
+            (m.conversation_id, m.first_index, len(m.messages)) for m in scan_hits
+        ]
     assert (
-        await source.search('echoed_sidecar_mirage', conversation_id=None, run_id=None, limit=5, context_lines=0) == []
-    )
-    assert (
-        await source.search('self_call_only_phantom', conversation_id=None, run_id=None, limit=5, context_lines=0) == []
-    )
-    assert (
-        await source.search('self_call_sidecar_phantom', conversation_id=None, run_id=None, limit=5, context_lines=0)
+        await indexed_source.search('compacted_phantom', conversation_id=None, run_id=None, limit=5, context_lines=0)
         == []
     )
-    hits = await source.search('real_dolphin_question', conversation_id=None, run_id=None, limit=5, context_lines=0)
-    assert [m.conversation_id for m in hits] == ['clean']
-    answer_hits = await source.search(
-        'real_dolphin_answer', conversation_id=None, run_id=None, limit=5, context_lines=0
+    fork_hits = await indexed_source.search(
+        'older_fork_tail_puffin', conversation_id=None, run_id=None, limit=5, context_lines=2
     )
-    assert [m.conversation_id for m in answer_hits] == ['clean']
+    assert len(fork_hits) == 1
+    assert fork_hits[0].conversation_id == fork.conversation_id
+    # Clipped to what `fork` added (2 messages: user + assistant), not reaching back into `src`'s shared prefix.
+    assert len(fork_hits[0].messages) == 2
 
 
 async def test_indexed_state_part_rewrite_and_fork_supersession(indexed_fixture: _IndexedFixture) -> None:
@@ -467,11 +457,6 @@ async def test_indexed_state_part_rewrite_and_fork_supersession(indexed_fixture:
         ModelRequest(
             parts=[
                 StatePart(key='plan', content='stale_single_secret', source=UserSource(), on_change='rewrite'),
-                ToolReturnPart(
-                    tool_name='search_conversation_history',
-                    content='stale_single_secret',
-                    tool_call_id='self-1',
-                ),
             ]
         ),
         ModelRequest(
@@ -712,16 +697,17 @@ async def test_sqlite_conversation_search_index_coexists_with_step_store_fts(tmp
     assert await step_source.search('coexist_badger', conversation_id=None, run_id=None, limit=5, context_lines=0) == []
 
 
-async def test_direct_conversation_search_with_store_and_per_run_scoping(tmp_path: Path) -> None:
-    store = SqliteConversationStore(database=tmp_path / 'direct.db', search_index=True)
-    await _save(store, 'ada-chat', _turn('direct_koala for ada', 'ok'), scope='ada')
-    await _save(store, 'bob-chat', _turn('direct_koala for bob', 'ok'), scope='bob')
+async def test_indexed_store_with_agent_and_per_run_scoping(tmp_path: Path) -> None:
+    store = SqliteConversationStore(database=tmp_path / 'agent.db', search_index=True)
+    await _save(store, 'ada-chat', _turn('agent_koala for ada', 'ok'), scope='ada')
+    await _save(store, 'bob-chat', _turn('agent_koala for bob', 'ok'), scope='bob')
 
     # Sync callable resolver + concurrent tenants on one shared Agent.
+    source = ConversationStoreHistorySource[str](store, conversation_scope=lambda ctx: ctx.deps)
     agent: Agent[str, str] = Agent(
-        _search_model('direct_koala'),
+        _search_model('agent_koala'),
         deps_type=str,
-        capabilities=[ConversationSearch[str](store, conversation_scope=lambda ctx: ctx.deps, scope='all')],
+        capabilities=[ConversationSearch(source, scope='all')],
     )
     ada_res, bob_res = await asyncio.gather(agent.run('find', deps='ada'), agent.run('find', deps='bob'))
     ada_text, bob_text = _tool_return(ada_res.all_messages()), _tool_return(bob_res.all_messages())
@@ -730,71 +716,11 @@ async def test_direct_conversation_search_with_store_and_per_run_scoping(tmp_pat
 
     # Static conversation_scope=None searches all owners.
     all_agent = Agent(
-        _search_model('direct_koala'),
-        capabilities=[ConversationSearch(store, conversation_scope=None, scope='all')],
+        _search_model('agent_koala'),
+        capabilities=[ConversationSearch(ConversationStoreHistorySource(store, conversation_scope=None), scope='all')],
     )
     all_text = _tool_return((await all_agent.run('find')).all_messages())
     assert 'ada-chat' in all_text and 'bob-chat' in all_text
-
-    # Mutating `cap.source` after construction resolves dynamically on the next search.
-    other_store = SqliteConversationStore(database=tmp_path / 'other.db', search_index=True)
-    await _save(other_store, 'swapped-chat', _turn('direct_koala from swapped', 'ok'), scope='ada')
-    dynamic_cap = ConversationSearch(store, conversation_scope='ada', scope='all')
-    dynamic_agent = Agent(_search_model('direct_koala'), capabilities=[dynamic_cap])
-    assert 'ada-chat' in _tool_return((await dynamic_agent.run('find')).all_messages())
-    dynamic_cap.source = other_store
-    swapped_text = _tool_return((await dynamic_agent.run('find')).all_messages())
-    assert 'swapped-chat' in swapped_text and 'ada-chat' not in swapped_text
-
-
-def test_direct_conversation_search_validation_precedence_and_combine() -> None:
-    store = InMemoryConversationStore()
-
-    # Missing conversation_scope fails closed.
-    with pytest.raises(UserError, match='requires `conversation_scope=`'):
-        ConversationSearch(store, scope='all')
-
-    # conversation_scope forbidden on non-store sources.
-    with pytest.raises(UserError, match='only be set when passing a `ConversationStore`'):
-        ConversationSearch(SnapshotHistorySource(InMemoryStepStore()), conversation_scope='ada')
-    with pytest.raises(UserError, match='only be set when passing a `ConversationStore`'):
-        ConversationSearch(ConversationStoreHistorySource(store, conversation_scope='ada'), conversation_scope='ada')
-
-    # Scan-only options still rejected for direct store with a helpful message naming ConversationStoreHistorySource.
-    with pytest.raises(UserError, match='ConversationStoreHistorySource'):
-        ConversationSearch(store, conversation_scope='ada', max_scanned_messages=10)
-
-    # Invalid source type fails closed with UserError.
-    with pytest.raises(UserError, match='expects a `HistorySource`, `SearchableHistorySource`, or `ConversationStore`'):
-        ConversationSearch('not-a-source')  # type: ignore[arg-type]
-
-    # Precedence: a class implementing BOTH ConversationStore and SearchableHistorySource keeps its source behavior.
-    class _DualSource(InMemoryConversationStore):
-        async def search(
-            self,
-            query: str,
-            *,
-            conversation_id: str | None,
-            run_id: str | None,
-            limit: int,
-            context_lines: int,
-        ) -> Sequence[HistoryMatch]:
-            return []  # pragma: no cover
-
-    dual = _DualSource()
-    assert isinstance(dual, SearchableHistorySource)
-    cap = ConversationSearch(dual, scope='all')
-    assert cap.source is dual
-    with pytest.raises(UserError, match='only be set when passing a `ConversationStore`'):
-        ConversationSearch(dual, conversation_scope='ada')
-
-    # combine(): equal (store, conversation_scope) deduplicates; differing scopes raise.
-    a1 = ConversationSearch(store, conversation_scope='ada', scope='all')
-    a2 = ConversationSearch(store, conversation_scope='ada', scope='all')
-    b1 = ConversationSearch(store, conversation_scope='bob', scope='all')
-    assert ConversationSearch.combine([a1, a2]) == a1
-    with pytest.raises(UserError):
-        ConversationSearch.combine([a1, b1])
 
 
 async def test_indexed_candidate_and_stage2_caps(

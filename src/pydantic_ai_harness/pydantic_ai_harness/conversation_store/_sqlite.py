@@ -11,6 +11,7 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 
 import anyio
+from pydantic import ValidationError
 
 from pydantic_ai.conversation_store import (
     ConversationConflict,
@@ -479,24 +480,38 @@ class SqliteConversationStore(ConversationStore):
         if not self._search_index:
             raise UserError('`reindex_search()` requires `SqliteConversationStore(search_index=True)`.')
         indexed = 0
+        skipped = 0
         after_id: str | None = None
         while True:
             batch = await anyio.to_thread.run_sync(self._sync_unindexed_entries, after_id)
             if not batch:
+                if skipped:
+                    _logger.warning(
+                        'Skipped %d unreadable entries during search reindex; they remain unindexed.', skipped
+                    )
                 return indexed
             after_id = batch[-1][0]
-            entries: list[ConversationEntry] = []
-            for entry_id, parent_id, raw_message in batch:
-                try:
-                    message = await load_message(raw_message, media_store=self._media_store)
-                except Exception as error:
-                    _logger.warning('Skipping unreadable entry %s during search reindex: %s', entry_id, error)
-                    continue
-                entries.append(ConversationEntry(id=entry_id, parent_id=parent_id, message=message))
+            entries, batch_skipped = await self._load_reindex_entries(batch)
+            skipped += batch_skipped
             if not entries:
                 continue
             rows = await anyio.to_thread.run_sync(index_entries, entries)
             indexed += await anyio.to_thread.run_sync(self._sync_upsert_reindexed, rows)
+
+    async def _load_reindex_entries(
+        self, batch: Sequence[tuple[str, str | None, str]]
+    ) -> tuple[list[ConversationEntry], int]:
+        entries: list[ConversationEntry] = []
+        skipped = 0
+        for entry_id, parent_id, raw_message in batch:
+            try:
+                message = await load_message(raw_message, media_store=self._media_store)
+            except (ValueError, ValidationError, OSError) as error:
+                _logger.warning('Skipping unreadable entry %s during search reindex: %s', entry_id, error)
+                skipped += 1
+                continue
+            entries.append(ConversationEntry(id=entry_id, parent_id=parent_id, message=message))
+        return entries, skipped
 
     def _sync_unindexed_entries(self, after_id: str | None) -> list[tuple[str, str | None, str]]:
         with self._connected() as conn:
@@ -564,8 +579,8 @@ class SqliteConversationStore(ConversationStore):
         cte_sql, cte_args = _live_cte(scope, conversation_id)
         multi_terms = list(query_terms) if len(query_terms) > 1 else []
         with self._connected() as conn, _atomically(conn, store_owned=self._connection is None):
-            indexed_live, total_live, searchable_live, sum_doc_len, term_dfs = _sqlite_index_stats(
-                conn, cte_sql, cte_args, run_id, multi_terms
+            indexed_live, total_live, searchable_live, sum_doc_len = _sqlite_index_stats(
+                conn, cte_sql, cte_args, run_id
             )
             if not query_terms or searchable_live == 0:
                 return IndexedSearchResult(
@@ -575,6 +590,7 @@ class SqliteConversationStore(ConversationStore):
                     searchable_live=searchable_live,
                     sum_doc_len=sum_doc_len,
                 )
+            term_dfs = _sqlite_term_dfs(conn, cte_sql, cte_args, run_id, multi_terms)
             weighted_terms = idf_weights(multi_terms, term_dfs, searchable_live)
             if multi_terms and not weighted_terms:
                 return IndexedSearchResult(
@@ -634,61 +650,68 @@ def _sqlite_index_stats(
     cte_sql: str,
     cte_args: Sequence[object],
     run_id: str | None,
-    multi_terms: Sequence[str],
-) -> tuple[int, int | None, int, int, list[int]]:
-    stats_args: list[object] = [*cte_args]
+) -> tuple[int, int | None, int, int]:
     if run_id is None:
-        base_selects = [
-            'COUNT(*)',
-            'COALESCE(SUM(CASE WHEN s.version = ? THEN 1 ELSE 0 END), 0)',
-            'COALESCE(SUM(CASE WHEN s.version = ? AND s.doc_len > 0 THEN 1 ELSE 0 END), 0)',
-            'COALESCE(SUM(CASE WHEN s.version = ? THEN s.doc_len ELSE 0 END), 0)',
-        ]
-        stats_args.extend((SEARCH_INDEX_VERSION, SEARCH_INDEX_VERSION, SEARCH_INDEX_VERSION))
-        term_cond = 's.version = ?'
-        term_cond_args: tuple[object, ...] = (SEARCH_INDEX_VERSION,)
-    else:
-        base_selects = [
-            'COUNT(*)',
-            'COALESCE(SUM(CASE WHEN s.version = ? THEN 1 ELSE 0 END), 0)',
-            'COALESCE(SUM(CASE WHEN s.version = ? AND s.run_id = ? THEN 1 ELSE 0 END), 0)',
-            'COALESCE(SUM(CASE WHEN s.version = ? AND s.run_id = ? AND s.doc_len > 0 THEN 1 ELSE 0 END), 0)',
-            'COALESCE(SUM(CASE WHEN s.version = ? AND s.run_id = ? THEN s.doc_len ELSE 0 END), 0)',
-        ]
-        stats_args.extend(
-            (
-                SEARCH_INDEX_VERSION,
-                SEARCH_INDEX_VERSION,
-                run_id,
-                SEARCH_INDEX_VERSION,
-                run_id,
-                SEARCH_INDEX_VERSION,
-                run_id,
-            )
-        )
-        term_cond = 's.version = ? AND s.run_id = ?'
-        term_cond_args = (SEARCH_INDEX_VERSION, run_id)
-
-    df_offset = len(base_selects)
-    for term in multi_terms:
-        base_selects.append(
-            f"COALESCE(SUM(CASE WHEN {term_cond} AND instr(' ' || s.tokens || ' ', ?) > 0 THEN 1 ELSE 0 END), 0)"
-        )
-        stats_args.extend((*term_cond_args, f' {term} '))
-
+        stats_row = conn.execute(
+            f'{cte_sql} '
+            'SELECT COUNT(*), '
+            'COALESCE(SUM(CASE WHEN s.version = ? THEN 1 ELSE 0 END), 0), '
+            'COALESCE(SUM(CASE WHEN s.version = ? AND s.doc_len > 0 THEN 1 ELSE 0 END), 0), '
+            'COALESCE(SUM(CASE WHEN s.version = ? THEN s.doc_len ELSE 0 END), 0) '
+            'FROM live LEFT JOIN conversation_entry_search s ON s.entry_id = live.id',
+            (*cte_args, SEARCH_INDEX_VERSION, SEARCH_INDEX_VERSION, SEARCH_INDEX_VERSION),
+        ).fetchone()
+        return int(stats_row[1]), int(stats_row[0]), int(stats_row[2]), int(stats_row[3])
     stats_row = conn.execute(
-        f'{cte_sql} SELECT {", ".join(base_selects)} '
+        f'{cte_sql} '
+        'SELECT COUNT(*), '
+        'COALESCE(SUM(CASE WHEN s.version = ? THEN 1 ELSE 0 END), 0), '
+        'COALESCE(SUM(CASE WHEN s.version = ? AND s.run_id = ? THEN 1 ELSE 0 END), 0), '
+        'COALESCE(SUM(CASE WHEN s.version = ? AND s.run_id = ? AND s.doc_len > 0 THEN 1 ELSE 0 END), 0), '
+        'COALESCE(SUM(CASE WHEN s.version = ? AND s.run_id = ? THEN s.doc_len ELSE 0 END), 0) '
         'FROM live LEFT JOIN conversation_entry_search s ON s.entry_id = live.id',
-        stats_args,
+        (
+            *cte_args,
+            SEARCH_INDEX_VERSION,
+            SEARCH_INDEX_VERSION,
+            run_id,
+            SEARCH_INDEX_VERSION,
+            run_id,
+            SEARCH_INDEX_VERSION,
+            run_id,
+        ),
     ).fetchone()
-    term_dfs = [int(stats_row[df_offset + i]) for i in range(len(multi_terms))]
-    if run_id is None:
-        return int(stats_row[1]), int(stats_row[0]), int(stats_row[2]), int(stats_row[3]), term_dfs
     total_live_all = int(stats_row[0])
     all_indexed_live = int(stats_row[1])
     indexed_live = int(stats_row[2])
     total_live = indexed_live if all_indexed_live == total_live_all else None
-    return indexed_live, total_live, int(stats_row[3]), int(stats_row[4]), term_dfs
+    return indexed_live, total_live, int(stats_row[3]), int(stats_row[4])
+
+
+def _sqlite_term_dfs(
+    conn: sqlite3.Connection,
+    cte_sql: str,
+    cte_args: Sequence[object],
+    run_id: str | None,
+    terms: Sequence[str],
+) -> list[int]:
+    """Count in-scope live entries matching each term via the FTS5 index (never scanning non-matching rows)."""
+    run_filter = ' AND s.run_id = ?' if run_id is not None else ''
+    sql = (
+        f'{cte_sql} '
+        'SELECT COUNT(*) '
+        'FROM conversation_entry_search_fts '
+        'JOIN conversation_entry_search s ON s.rowid = conversation_entry_search_fts.rowid '
+        'JOIN live ON live.id = s.entry_id '
+        f'WHERE conversation_entry_search_fts MATCH ? AND s.version = ?{run_filter}'
+    )
+    dfs: list[int] = []
+    for term in terms:
+        args: list[object] = [*cte_args, fts5_or_query((term,)), SEARCH_INDEX_VERSION]
+        if run_id is not None:
+            args.append(run_id)
+        dfs.append(int(conn.execute(sql, args).fetchone()[0]))
+    return dfs
 
 
 def _sqlite_index_candidates(
