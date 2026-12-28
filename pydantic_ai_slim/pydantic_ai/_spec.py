@@ -327,7 +327,7 @@ def _target_schema_types(name: str, cls: type[Any], target: Callable[..., object
     # with the first parameter of the default `from_spec(cls, *args, **kwargs)` the `__init__` stands in for. A class's
     # signature leaves out its receiver.
     if not per_parameter:
-        skipped: tuple[str, ...] = ('self', 'cls')
+        skipped: tuple[str, ...] = ('self', 'cls') if receiver is None else (receiver, 'self', 'cls')
     elif receiver is None:
         skipped = ()
     else:
@@ -347,20 +347,18 @@ def _target_schema_types(name: str, cls: type[Any], target: Callable[..., object
     # Short form: the single argument must accept a positional value.
     short_type_hints = type_hints if len(type_hints) == 1 else required_type_hints
     object_rejecting_type = None
-    if len(short_type_hints) == 1 and _short_form_binds(
-        target, next(iter(short_type_hints)), keyword_only_params, receiver, per_parameter
-    ):
+    binds = _short_form_binds(target, short_type_hints, keyword_only_params, receiver)
+    if binds:
         [type_hint_type] = map(_without_not_required, short_type_hints.values())
         object_rejecting_type = _object_rejecting_type(target, name, type_hint_type)
         schema_types.append(_make_typed_dict('short_spec', name, {name: object_rejecting_type or type_hint_type}))
 
-    # Keyword form: needed for keyword-only or multiple parameters, or a sole parameter accepting an object. When the
-    # schema may not describe every parameter, it's published for any parameter, so a keyword can set each one.
-    if (
-        (per_parameter and type_hints)
-        or len(type_hints) > 1
-        or keyword_only_params
-        or object_rejecting_type is not None
+    # Keyword form: needed for keyword-only or multiple parameters, a sole parameter the short form can't set, or one
+    # accepting an object. When the schema may not describe every parameter, it's published for any parameter, so a
+    # keyword can set each one.
+    unbound = len(short_type_hints) == 1 and not binds
+    if _needs_keyword_form(
+        type_hints, keyword_only_params, per_parameter, unbound, accepts_object=object_rejecting_type is not None
     ):
         params_td = _make_typed_dict('spec_params', name, type_hints)
         schema_types.append(_make_typed_dict('spec', name, {name: params_td}))
@@ -368,23 +366,45 @@ def _target_schema_types(name: str, cls: type[Any], target: Callable[..., object
     return schema_types
 
 
-def _short_form_binds(
-    target: Callable[..., object], name: str, keyword_only_params: set[str], receiver: str | None, per_parameter: bool
+def _needs_keyword_form(
+    type_hints: Mapping[str, Any],
+    keyword_only_params: set[str],
+    per_parameter: bool,
+    unbound: bool,
+    *,
+    accepts_object: bool,
 ) -> bool:
-    """Whether a short form's value loads into the parameter `name`, which the loader passes it to positionally.
+    """Whether the other spec forms leave a parameter, or a value of it, without a way to set it."""
+    return bool(
+        (per_parameter and type_hints) or len(type_hints) > 1 or keyword_only_params or unbound or accepts_object
+    )
 
-    It never does for a keyword-only parameter. When the schema may not describe every parameter, it does only for the
-    first positional parameter after the receiver.
+
+def _short_form_binds(
+    target: Callable[..., object],
+    short_type_hints: Mapping[str, Any],
+    keyword_only_params: set[str],
+    receiver: str | None,
+) -> bool:
+    """Whether a short form's value loads into the one parameter it's typed for, if there's one.
+
+    The loader passes it positionally, so it never does for a keyword-only parameter, nor when another positional
+    parameter comes first after the receiver. A keyword-only parameter not in `keyword_only_params` takes its object
+    through `**kwargs`.
     """
+    if len(short_type_hints) != 1:
+        return False
+    [name] = short_type_hints
     if name in keyword_only_params:
         return False
-    if not per_parameter:
+    params = inspect.signature(target).parameters
+    if (param := params.get(name)) is not None and param.kind == param.KEYWORD_ONLY:
         return True
-    params = inspect.signature(target).parameters.values()
     positional = (
-        p.name for p in params if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD) and p.name != receiver
+        p.name for p in params.values() if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD) and p.name != receiver
     )
-    return next(positional, None) == name
+    # With no positional parameter, as with `*args`, the value has no other parameter to load into.
+    return next(positional, name) == name
 
 
 def _spec_param_type_hints(

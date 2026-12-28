@@ -2263,6 +2263,41 @@ def test_evaluator_schema_with_type_checking_only_hint():
     )
 
 
+def test_evaluator_schema_with_dropped_optional_param_first():
+    """No short form is published for a parameter that follows one the schema leaves out.
+
+    The loader would pass its value to the left-out parameter. Schema generation makes no model request, so there is
+    nothing to record.
+    """
+
+    @dataclass
+    class HookedEvaluator(Evaluator[TaskInput, TaskOutput, TaskMetadata]):
+        hook: Callable[[], int] = int
+        n: int = 0
+
+        def evaluate(self, ctx: EvaluatorContext[TaskInput, TaskOutput, TaskMetadata]) -> bool:  # pragma: no cover
+            return True
+
+    schema = Dataset[TaskInput, TaskOutput, TaskMetadata].model_json_schema_with_evaluators([HookedEvaluator])
+    assert {key: schema['$defs'][key] for key in schema['$defs'] if key.endswith('_HookedEvaluator')} == snapshot(
+        {
+            'spec_HookedEvaluator': {
+                'additionalProperties': False,
+                'properties': {'HookedEvaluator': {'$ref': '#/$defs/spec_params_HookedEvaluator'}},
+                'required': ['HookedEvaluator'],
+                'title': 'spec_HookedEvaluator',
+                'type': 'object',
+            },
+            'spec_params_HookedEvaluator': {
+                'additionalProperties': False,
+                'properties': {'n': {'title': 'N', 'type': 'integer'}},
+                'title': 'spec_params_HookedEvaluator',
+                'type': 'object',
+            },
+        }
+    )
+
+
 def test_evaluator_schema_with_type_checking_only_hint_and_hand_written_init():
     """An evaluator whose `__init__` `@dataclass` didn't generate has its hints resolved together, which raises here.
 

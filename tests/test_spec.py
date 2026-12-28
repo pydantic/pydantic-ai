@@ -665,6 +665,50 @@ class TestBuildSchemaTypes:
         with pytest.raises(ValueError, match="unexpected keyword argument 'a'"):
             Agent.from_spec(short_form_object, custom_capability_types=[WeightsWithFlag])
 
+    # needs jsonschema skipif
+    def test_short_form_after_dropped_optional_param_capability_schema(self):
+        """No short form is published for a parameter the loader wouldn't pass its value to.
+
+        Not a VCR test: schema generation and `Agent.from_spec` run before any model request.
+        """
+
+        @dataclass
+        class Hooked(AbstractCapability[None]):
+            n: int = 0
+
+            @classmethod
+            def from_spec(cls, hook: Callable[[], int] = int, n: int = 0) -> Self:
+                return cls(n=n)
+
+        schema = AgentSpec.model_json_schema_with_capabilities([Hooked])
+        validator = validator_for(schema)(schema)
+        assert list(validator.iter_errors({'model': 'test', 'capabilities': [{'Hooked': 5}]}))
+        keyword_form: dict[str, JsonValue] = {'model': 'test', 'capabilities': [{'Hooked': {'n': 5}}]}
+        assert list(validator.iter_errors(keyword_form)) == []
+        capabilities = Agent.from_spec(keyword_form, custom_capability_types=[Hooked]).root_capability.capabilities
+        assert [c.n for c in capabilities if isinstance(c, Hooked)] == [5]
+
+    # needs jsonschema skipif
+    def test_non_self_receiver_capability_schema(self):
+        """The receiver of an `__init__` isn't a spec parameter, whatever its name.
+
+        Not a VCR test: schema generation and `Agent.from_spec` run before any model request.
+        """
+
+        @dataclass(init=False)
+        class ThisReceiver(AbstractCapability[None]):
+            def __init__(this, n: int = 0) -> None:  # pyright: ignore[reportSelfClsParameterName]
+                this.n = n
+
+        schema = AgentSpec.model_json_schema_with_capabilities([ThisReceiver])
+        validator = validator_for(schema)(schema)
+        entries: list[tuple[JsonValue, int]] = [('ThisReceiver', 0), ({'ThisReceiver': 5}, 5)]
+        for entry, n in entries:
+            spec: dict[str, JsonValue] = {'model': 'test', 'capabilities': [entry]}
+            assert list(validator.iter_errors(spec)) == []
+            capabilities = Agent.from_spec(spec, custom_capability_types=[ThisReceiver]).root_capability.capabilities
+            assert [c.n for c in capabilities if isinstance(c, ThisReceiver)] == [n]
+
     @pytest.mark.skipif(not jsonschema_imports_successful(), reason='jsonschema not installed')
     def test_type_checking_only_optional_hint_capability_schema(self):
         """An optional parameter whose hint resolves only under `TYPE_CHECKING` is left out; the others stay.
