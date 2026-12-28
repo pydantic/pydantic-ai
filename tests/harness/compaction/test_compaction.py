@@ -217,8 +217,7 @@ with try_import() as google_imports:
     from pydantic_ai.models.google_interactions import GoogleInteractionsModelSettings
     from pydantic_ai.providers.google import GoogleProvider
 
-with try_import():
-    # Installed with Logfire, which the tests that use it need.
+with try_import() as otel_sdk_imports:
     from opentelemetry.sdk.metrics import MeterProvider
     from opentelemetry.sdk.metrics.export import HistogramDataPoint, InMemoryMetricReader
     from opentelemetry.sdk.trace import TracerProvider
@@ -4875,6 +4874,106 @@ def _chat_costs(capfire: CaptureLogfire) -> dict[str, float | None]:
     }
 
 
+class TestSummaryUsage:
+    """What is kept, counted and metered of a summary's usage, without Logfire."""
+
+    @pytest.mark.skipif(not otel_sdk_imports(), reason='opentelemetry-sdk not installed')
+    async def test_a_recovered_request_does_not_count_a_metered_summary_again(self) -> None:
+        """Metrics leave out a summary whose run metered it, when an error hook supplies the request's response."""
+        reader = InMemoryMetricReader()
+        meter_provider = MeterProvider(metric_readers=[reader])
+        summary = ModelResponse(
+            parts=[TextPart('the summary')], usage=RequestUsage(input_tokens=100, cost=Decimal('0.5'))
+        )
+        metrics_only = InstrumentationSettings(tracer_provider=NoOpTracerProvider(), meter_provider=meter_provider)
+
+        def fail(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            raise ModelAPIError('outer', 'down')
+
+        async def recover(
+            _ctx: RunContext[None], *, request_context: ModelRequestContext, error: Exception
+        ) -> ModelResponse:
+            return ModelResponse(
+                parts=[TextPart('recovered')], usage=RequestUsage(input_tokens=50, cost=Decimal('0.25'))
+            )
+
+        agent = Agent(
+            FunctionModel(fail),
+            deps_type=type(None),
+            capabilities=[
+                CompactionThreshold(tokens=1),
+                SummarizingCompaction[None](
+                    FunctionModel(lambda _messages, _info: summary),
+                    keep_messages=1,
+                    summarization_capabilities=[Instrumentation(settings=metrics_only)],
+                ),
+                Hooks[None](model_request_error=recover),
+                Instrumentation(
+                    settings=InstrumentationSettings(tracer_provider=TracerProvider(), meter_provider=meter_provider)
+                ),
+            ],
+        )
+
+        result = await agent.run('next', message_history=[_user('q'), _assistant(_LONG_REPLY)])
+
+        assert result.output == 'recovered'
+        assert (result.usage.input_tokens, result.usage.cost) == (150, Decimal('0.75'))
+        assert _metric_totals(reader) == {'gen_ai.client.token.usage': 150, 'operation.cost': 0.75}
+
+    def test_unreported_usage_is_private_in_json(self) -> None:
+        """A result that leaves nothing out doesn't mention it, no schema does, and a durable result keeps it.
+
+        Not a VCR test: the claim is about a result's JSON and its schema, which no request is part of.
+        """
+        adapter = TypeAdapter(CompactionResult)
+        part = CompactionPart(content='the summary')
+        result = CompactionResult(messages=[ModelRequest(parts=[part])], part=part, handler='custom')
+
+        assert '_unreported_usage' not in adapter.dump_python(result, mode='json')
+        for mode in ('validation', 'serialization'):
+            assert '_unreported_usage' not in adapter.json_schema(mode=mode)['properties']
+
+        unreported = UnreportedUsage.of(RequestUsage(input_tokens=3), UsageReport(chat_spans=True))
+        loaded = adapter.validate_json(adapter.dump_json(dataclasses.replace(result, _unreported_usage=unreported)))
+        assert loaded._unreported_usage == unreported  # pyright: ignore[reportPrivateUsage]
+
+    def test_a_summary_recorded_before_its_report_was_kept_loads(self) -> None:
+        """All of its usage is left to the run it's for, as when it was recorded.
+
+        Not a VCR test: the claim is about loading a summary an earlier version recorded, which makes no request.
+        """
+        recorded = {'text': 'the summary', 'created_at': '2026-01-01T00:00:00Z', 'usage': {'input_tokens': 3}}
+
+        written = TypeAdapter(WrittenSummary).validate_python(recorded)
+
+        assert written.usage == RequestUsage(input_tokens=3)
+        assert written.unreported_usage is None
+
+    async def test_usage_limits_count_a_traced_summary(self) -> None:
+        """A summary its own spans report still counts against the run's limits, next to the run's own response."""
+
+        def respond(tokens: int) -> FunctionModel:
+            usage = RequestUsage(input_tokens=tokens)
+            return FunctionModel(lambda _messages, _info: ModelResponse(parts=[TextPart('text')], usage=usage))
+
+        agent = Agent(
+            respond(50),
+            capabilities=[
+                CompactionThreshold(tokens=1),
+                SummarizingCompaction(respond(100), keep_messages=1),
+                Instrumentation(),
+            ],
+        )
+
+        # Neither the summary nor the response is over the limit on its own.
+        with pytest.raises(UsageLimitExceeded, match='total_tokens=150'):
+            await agent.run(
+                'next',
+                message_history=[_user('q'), _assistant(_LONG_REPLY)],
+                usage_limits=UsageLimits(total_tokens_limit=120),
+            )
+
+
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
 class TestCompactionSpan:
     @pytest.fixture
@@ -5125,48 +5224,6 @@ class TestCompactionSpan:
         }
         assert _metric_totals(reader) == {'gen_ai.client.token.usage': 150, 'operation.cost': 0.75}
 
-    async def test_a_recovered_request_does_not_count_a_metered_summary_again(self) -> None:
-        """Metrics leave out a summary whose run metered it, when an error hook supplies the request's response."""
-        reader = InMemoryMetricReader()
-        meter_provider = MeterProvider(metric_readers=[reader])
-        summary = ModelResponse(
-            parts=[TextPart('the summary')], usage=RequestUsage(input_tokens=100, cost=Decimal('0.5'))
-        )
-        metrics_only = InstrumentationSettings(tracer_provider=NoOpTracerProvider(), meter_provider=meter_provider)
-
-        def fail(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
-            raise ModelAPIError('outer', 'down')
-
-        async def recover(
-            _ctx: RunContext[None], *, request_context: ModelRequestContext, error: Exception
-        ) -> ModelResponse:
-            return ModelResponse(
-                parts=[TextPart('recovered')], usage=RequestUsage(input_tokens=50, cost=Decimal('0.25'))
-            )
-
-        agent = Agent(
-            FunctionModel(fail),
-            deps_type=type(None),
-            capabilities=[
-                CompactionThreshold(tokens=1),
-                SummarizingCompaction[None](
-                    FunctionModel(lambda _messages, _info: summary),
-                    keep_messages=1,
-                    summarization_capabilities=[Instrumentation(settings=metrics_only)],
-                ),
-                Hooks[None](model_request_error=recover),
-                Instrumentation(
-                    settings=InstrumentationSettings(tracer_provider=TracerProvider(), meter_provider=meter_provider)
-                ),
-            ],
-        )
-
-        result = await agent.run('next', message_history=[_user('q'), _assistant(_LONG_REPLY)])
-
-        assert result.output == 'recovered'
-        assert (result.usage.input_tokens, result.usage.cost) == (150, Decimal('0.75'))
-        assert _metric_totals(reader) == {'gen_ai.client.token.usage': 150, 'operation.cost': 0.75}
-
     @pytest.mark.parametrize('omitted_usage', [False, True])
     async def test_an_unknown_judge_cost_is_not_reported_as_known(
         self, capfire: CaptureLogfire, omitted_usage: bool
@@ -5248,35 +5305,6 @@ class TestCompactionSpan:
         # The run's usage does price the summary at its own model's rate, so its cost is more than the spans add up to.
         assert result.usage.cost == Decimal('0.005')
 
-    def test_unreported_usage_is_private_in_json(self) -> None:
-        """A result that leaves nothing out doesn't mention it, no schema does, and a durable result keeps it.
-
-        Not a VCR test: the claim is about a result's JSON and its schema, which no request is part of.
-        """
-        adapter = TypeAdapter(CompactionResult)
-        part = CompactionPart(content='the summary')
-        result = CompactionResult(messages=[ModelRequest(parts=[part])], part=part, handler='custom')
-
-        assert '_unreported_usage' not in adapter.dump_python(result, mode='json')
-        for mode in ('validation', 'serialization'):
-            assert '_unreported_usage' not in adapter.json_schema(mode=mode)['properties']
-
-        unreported = UnreportedUsage.of(RequestUsage(input_tokens=3), UsageReport(chat_spans=True))
-        loaded = adapter.validate_json(adapter.dump_json(dataclasses.replace(result, _unreported_usage=unreported)))
-        assert loaded._unreported_usage == unreported  # pyright: ignore[reportPrivateUsage]
-
-    def test_a_summary_recorded_before_its_report_was_kept_loads(self) -> None:
-        """All of its usage is left to the run it's for, as when it was recorded.
-
-        Not a VCR test: the claim is about loading a summary an earlier version recorded, which makes no request.
-        """
-        recorded = {'text': 'the summary', 'created_at': '2026-01-01T00:00:00Z', 'usage': {'input_tokens': 3}}
-
-        written = TypeAdapter(WrittenSummary).validate_python(recorded)
-
-        assert written.usage == RequestUsage(input_tokens=3)
-        assert written.unreported_usage is None
-
     @pytest.mark.parametrize('worker_instrumented', [True, False])
     async def test_a_durable_summary_s_usage_is_reported_once(
         self, capfire: CaptureLogfire, worker_instrumented: bool
@@ -5304,30 +5332,6 @@ class TestCompactionSpan:
         assert result.usage.input_tokens > 100
         for prefix in ('gen_ai.usage', 'gen_ai.aggregated_usage'):
             assert sum(span.get(f'{prefix}.input_tokens', 0) for span in spans) == result.usage.input_tokens
-
-    async def test_usage_limits_count_a_traced_summary(self) -> None:
-        """A summary its own spans report still counts against the run's limits, next to the run's own response."""
-
-        def respond(tokens: int) -> FunctionModel:
-            usage = RequestUsage(input_tokens=tokens)
-            return FunctionModel(lambda _messages, _info: ModelResponse(parts=[TextPart('text')], usage=usage))
-
-        agent = Agent(
-            respond(50),
-            capabilities=[
-                CompactionThreshold(tokens=1),
-                SummarizingCompaction(respond(100), keep_messages=1),
-                Instrumentation(),
-            ],
-        )
-
-        # Neither the summary nor the response is over the limit on its own.
-        with pytest.raises(UsageLimitExceeded, match='total_tokens=150'):
-            await agent.run(
-                'next',
-                message_history=[_user('q'), _assistant(_LONG_REPLY)],
-                usage_limits=UsageLimits(total_tokens_limit=120),
-            )
 
     async def test_span_emitted_when_a_threshold_compacts(self, capfire: CaptureLogfire) -> None:
 

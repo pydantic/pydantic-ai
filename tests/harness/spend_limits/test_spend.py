@@ -3439,6 +3439,10 @@ class TestDiscardedCompactions:
 
         assert [(event.model, event.failed_attempt) for event in events] == snapshot([('primary', True)])
 
+
+class TestCompactionSpend:
+    """A compaction that succeeds is charged to the run it is for."""
+
     async def test_a_summary_with_spans_of_its_own_is_charged(self):
         """A summarizer's usage is left out of the run's `chat` span, not out of what the run is charged."""
         summary = ModelResponse(parts=[TextPart('summary')], usage=RequestUsage(input_tokens=1000, output_tokens=50))
