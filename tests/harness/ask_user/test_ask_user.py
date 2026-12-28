@@ -7,9 +7,11 @@ import base64
 import inspect
 import json
 import re
+import runpy
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import replace
 from functools import partial
+from pathlib import Path
 from typing import Any, Literal
 
 import anyio
@@ -84,6 +86,8 @@ from pydantic_ai_harness.ask_user import (
 )
 from pydantic_ai_harness.compaction import SummarizingCompaction, compact_now
 from pydantic_ai_harness.sub_agents import SubAgent, SubAgents
+
+from ...lazy_hint_utils import lazy_hint_source
 
 
 def question(header: str = 'Approach', *, multi_select: bool = False, labels: Sequence[str] = ('A', 'B')) -> Question:
@@ -1794,3 +1798,37 @@ class TestAnswerNotes:
         )
         with pytest.raises(ValueError, match="answer note for 'Second' must not contain control characters"):
             ask_user_result(request, response)
+
+
+async def test_answerer_type_checking_only_hint(tmp_path: Path):
+    """An answerer hinted with `TYPE_CHECKING`-only imports gets the run context.
+
+    Not a VCR test: the parameters are counted in process, so there is no provider exchange to record.
+    """
+    module = tmp_path / 'lazy_answerer.py'
+    module.write_text(
+        lazy_hint_source(
+            'from typing import TYPE_CHECKING\n'
+            'if TYPE_CHECKING:\n'
+            '    from pydantic_ai import RunContext\n'
+            '    from pydantic_ai_harness.ask_user import AskUserRequest, AskUserResponse\n'
+            'from pydantic_ai_harness.ask_user import AskUserAnswer\n'
+            'asked: list[int] = []\n'
+            'async def answerer(ctx: RunContext, request: AskUserRequest) -> AskUserResponse:\n'
+            '    from pydantic_ai_harness.ask_user import AskUserResponse\n'
+            '    asked.append(ctx.run_step)\n'
+            "    return AskUserResponse(answers=tuple(AskUserAnswer(header=q.header, selected=('A',)) for q in request.questions))\n"
+        )
+    )
+    namespace = runpy.run_path(str(module))
+
+    def ask_then_finish(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            question = {'header': 'H', 'question': 'Which?', 'options': [{'label': 'A'}, {'label': 'B'}]}
+            return ModelResponse(parts=[ToolCallPart('ask_user_question', {'questions': [question]})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(ask_then_finish), capabilities=[AskUser(answerer=namespace['answerer'])])
+
+    assert (await agent.run('Hello')).output == 'done'
+    assert namespace['asked'] == [1]

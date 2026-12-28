@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import builtins
 import inspect
-import sys
 import textwrap
 from collections.abc import Mapping, Sequence
 from types import ModuleType
@@ -16,6 +15,7 @@ from types import ModuleType
 import pytest
 
 from ..conftest import try_import
+from ..lazy_hint_utils import lazy_hint_source
 
 with try_import() as imports_successful:
     from opentelemetry import trace
@@ -346,10 +346,10 @@ def test_eval_mark_static_and_class_method_task_factories_and_unmarked_methods(p
     assert result.stdout.str().count('Evaluation Summary') == 2
 
 
-@pytest.mark.skipif(sys.version_info < (3, 14), reason='an unquoted `TYPE_CHECKING`-only hint needs PEP 649')
 def test_eval_mark_direct_task_with_type_checking_only_hint(pytester: pytest.Pytester) -> None:
     pytester.makepyfile(
-        _with_dataset("""
+        lazy_hint_source(
+            _with_dataset("""
         from typing import TYPE_CHECKING
 
         if TYPE_CHECKING:
@@ -359,6 +359,7 @@ def test_eval_mark_direct_task_with_type_checking_only_hint(pytester: pytest.Pyt
         def test_uppercase(text: str, scale: Decimal = 1) -> str:
             return text.upper()
         """)
+        )
     )
 
     result = _run(pytester)

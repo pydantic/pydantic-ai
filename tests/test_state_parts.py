@@ -10,6 +10,7 @@ from __future__ import annotations as _annotations
 import inspect
 import json
 import random
+import runpy
 import sys
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from copy import deepcopy
@@ -77,6 +78,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
+from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai.usage import RunUsage
@@ -86,6 +88,7 @@ from ._inline_snapshot import snapshot
 from .conftest import IsStr
 from .continuation_utils import ScriptedContinuationModel, scripted_response
 from .function_model_prefix import COMPACTION_REWRITES_HISTORY, HOOK_REWRITES_REQUEST
+from .lazy_hint_utils import lazy_hint_source
 from .test_history_properties import (
     MAPPER_CASES,
     MapperCase,
@@ -4699,3 +4702,28 @@ def test_state_frame_overhead_counts_the_key_and_the_line_breaks_of_a_multi_line
     tags = len('<pyai:data kind="pydantic_ai.state" key="ui">') + len('</pyai:data>')
     assert StatePart(key='ui', content='One line.').frame_overhead() == tags
     assert StatePart(key='ui', content='Line one.\nLine two.').frame_overhead() == tags + 2
+
+
+def test_state_function_type_checking_only_hint(tmp_path: Path):
+    """A state function hinted with a `TYPE_CHECKING`-only import runs.
+
+    Not a VCR test: the parameters are counted in process, so there is no provider exchange to record.
+    """
+    module = tmp_path / 'lazy_state_function.py'
+    module.write_text(
+        lazy_hint_source(
+            'from typing import TYPE_CHECKING\n'
+            'if TYPE_CHECKING:\n'
+            '    from pydantic_ai import RunContext\n'
+            'def mode(ctx: RunContext) -> str:\n'
+            "    return f'step {ctx.run_step}'\n"
+        )
+    )
+    namespace = runpy.run_path(str(module))
+
+    agent = Agent(TestModel())
+    agent.state(authority='operator')(namespace['mode'])
+
+    request = agent.run_sync('Hello').all_messages()[0]
+    assert isinstance(request, ModelRequest)
+    assert [part.text for part in request.parts if isinstance(part, StatePart)] == ['step 1']

@@ -4,11 +4,13 @@ import ast
 import inspect
 import io
 import pickle
+import runpy
 import sys
 import textwrap
 from collections.abc import AsyncIterable, Awaitable, Callable
 from dataclasses import dataclass, fields, replace
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Annotated, Any, cast
 
 import pytest
@@ -33,6 +35,7 @@ from pydantic_ai._agent_graph import GraphAgentState
 from pydantic_ai._run_context import durable_unit_scope
 from pydantic_ai._tool_execution import _ToolCallProcessor  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai._utils import get_union_args
+from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.capabilities import AbstractCapability, SetToolMetadata, WrapperCapability, durable_operation
 from pydantic_ai.durable_exec import (
     IDENTITY_CODEC,
@@ -164,6 +167,7 @@ from pydantic_ai.toolsets._dynamic import DynamicToolset
 from pydantic_ai.usage import RequestUsage, RunUsage
 from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
 
+from ..lazy_hint_utils import lazy_hint_source
 from ..manifests import union_members
 from ..workspace_fakes import FakeWorkspace
 
@@ -2053,3 +2057,44 @@ def test_deferred_tools_from_before_kinds_and_answered_by():
     )
     assert pickle.loads(pickle.dumps(requests)) == requests
     assert pickle.loads(pickle.dumps(results)) == results
+
+
+def test_temporalize_toolset_func_type_checking_only_hint(tmp_path: Path):
+    """A `temporalize_toolset_func` hinted with `TYPE_CHECKING`-only imports is called.
+
+    Not a VCR test: the parameters are counted in process, so there is no provider exchange to record.
+    """
+    module = tmp_path / 'lazy_temporalize_toolset_func.py'
+    module.write_text(
+        lazy_hint_source(
+            'from typing import TYPE_CHECKING, Any, Literal\n'
+            'if TYPE_CHECKING:\n'
+            '    from temporalio.workflow import ActivityConfig\n'
+            '    from pydantic_ai.agent import AbstractAgent\n'
+            '    from pydantic_ai.toolsets import AbstractToolset\n'
+            'prepared: list[str | None] = []\n'
+            'def prepare(\n'
+            '    toolset: AbstractToolset,\n'
+            '    activity_name_prefix: str,\n'
+            '    activity_config: ActivityConfig,\n'
+            '    tool_activity_config: dict[str, ActivityConfig | Literal[False]],\n'
+            '    deps_type: type[Any],\n'
+            '    run_context_type: type[Any],\n'
+            '    agent: AbstractAgent[object, Any] | None,\n'
+            ') -> AbstractToolset:\n'
+            '    prepared.append(toolset.id)\n'
+            '    return toolset\n'
+        )
+    )
+    pytest.importorskip('temporalio')
+    from pydantic_ai.durable_exec.temporal import TemporalAgent  # pyright: ignore[reportDeprecated]
+
+    namespace = runpy.run_path(str(module))
+
+    toolset = FunctionToolset(id='tools')
+    with pytest.warns(PydanticAIDeprecationWarning):
+        TemporalAgent(  # pyright: ignore[reportDeprecated]
+            Agent(TestModel(), name='lazy', toolsets=[toolset]), temporalize_toolset_func=namespace['prepare']
+        )
+
+    assert 'tools' in namespace['prepared']
