@@ -704,11 +704,11 @@ def test_json_schema_test_data_property_names_single_add_uses_declared_keys():
 
 
 def test_json_schema_test_data_property_names_const_and_legacy_fallback():
-    """A `const` key schema generates its key; schemas outside enum/const/format keep the legacy key.
+    """A `const` key schema generates its key; the cases below still keep the legacy key.
 
-    Generator-level: pins the exact keys for the `const` kind and the scope boundary (unresolvable or
-    non-dict `$ref`, non-str `$ref`, and a `pattern` schema), which a VCR test would not assert; these
-    hand-written schemas cannot come from a Pydantic dict type.
+    Generator-level: pins the exact keys for the `const` kind and for a `pattern` schema, an unresolvable or
+    non-str `$ref`, and a `$ref` to `true`, which a VCR test would not assert; these hand-written schemas
+    cannot come from a Pydantic dict type.
     """
     const_schema: JsonSchema = {
         'type': 'object',
