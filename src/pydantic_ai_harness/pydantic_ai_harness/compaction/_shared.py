@@ -28,6 +28,8 @@ from pydantic_ai._token_estimate import (
     has_reported_usage,
 )
 from pydantic_ai._utils import is_str_dict
+from pydantic_ai.capabilities import CompactionRequest
+from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.messages import (
     DataCapabilityPart,
     InstructionDeltaPart,
@@ -420,6 +422,70 @@ def _legacy_token_cutoff(messages: list[ModelMessage], target_tokens: int, tail_
         candidate = max(0, len(messages) - 1)
 
     return _safe_cutoff_before(messages, _keeping_workspace(messages, candidate))
+
+
+# ---------------------------------------------------------------------------
+# The active turn
+# ---------------------------------------------------------------------------
+
+_ACTIVE_TURN_PATCH = 'pydantic_ai_harness:compaction_keeps_active_turn'
+"""Patch ID marking durable histories in which compaction keeps the turn that trailing requests follow."""
+
+
+async def keep_active_turn(
+    ctx: RunContext[AgentDepsT],
+    request: CompactionRequest,
+    messages: list[ModelMessage],
+    cutoff: int,
+    *,
+    turns_start: Callable[[list[ModelMessage]], int] | None = None,
+) -> int:
+    """*cutoff*, moved back so the tail holds the turn the model is answering when more requests trail it.
+
+    `ctx.enqueue()` in `before_model_request` appends a request after the tool results, or the prompt, the model has
+    not read yet, and a cutoff chosen by size can fall between the two.
+
+    A caller that counts user turns passes `turns_start`, its own count, which is run on the history without the
+    requests that trail the turn, so that they don't count as turns.
+
+    `'context_overflow'` keeps *cutoff*: the provider rejected the request, so holding on to more would send it again.
+    """
+    if request.reason == 'context_overflow':
+        return cutoff
+    start = _active_turn_start(messages)
+    if start is None:
+        return cutoff
+    kept = min(
+        cutoff, _safe_cutoff_before(messages, start) if turns_start is None else turns_start(messages[: start + 1])
+    )
+    # A run a durable engine recorded before this compacts as it did then. Asked only when the two differ.
+    if kept == cutoff or not await replay_patched(ctx, _ACTIVE_TURN_PATCH):
+        return cutoff
+    return kept
+
+
+def _active_turn_start(messages: list[ModelMessage]) -> int | None:
+    """Where the turn being answered starts, when the current run's requests trail it, else `None`.
+
+    That is the first of the current run's requests after the latest response. A request holding only an output
+    tool's return finished its turn, so the turn starts after it. Messages alone can't tell a request resumed from
+    an earlier run apart from a finished one, so it isn't counted.
+    """
+    if _ends_with_next_turn_placeholder(messages):
+        messages = messages[:-1]
+    if not messages or (run_id := messages[-1].run_id) is None:
+        return None
+    start = len(messages)
+    while start and isinstance(previous := messages[start - 1], ModelRequest) and previous.run_id == run_id:
+        start -= 1
+    if len(messages) - start < 2:
+        return None
+    returns = [part for part in messages[start].parts if isinstance(part, ToolReturnPart)]
+    if returns and all(part.tool_kind == 'output' for part in returns):
+        start += 1
+        if len(messages) - start < 2:
+            return None
+    return start
 
 
 # ---------------------------------------------------------------------------

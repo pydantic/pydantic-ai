@@ -33,6 +33,7 @@ from pydantic_ai_harness.compaction._shared import (
     find_safe_cutoff,
     find_token_cutoff,
     is_harness_data,
+    keep_active_turn,
     leaves_out_workspace,
     safe_cutoff_from,
 )
@@ -117,6 +118,7 @@ class SlidingWindowCompaction(MigratesLegacySummaries[AgentDepsT], AbstractCapab
             cutoff = find_token_cutoff(messages, self.keep_tokens, self.tokenizer)
         else:
             cutoff = find_safe_cutoff(messages, self.keep_messages)
+        cutoff = await keep_active_turn(ctx, request, messages, cutoff)
         if cutoff <= 0:
             return None
         if (latest := latest_compaction(messages)) is not None and latest[0] >= cutoff:

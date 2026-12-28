@@ -15,6 +15,8 @@ whole, growing history. To carry the compacted history instead, pass `result.all
 Every strategy keeps tool calls **paired** with their returns: core does not validate this, and a
 provider rejects an orphaned call or return. The zero-LLM strategies never call a model.
 
+A `before_model_request` hook that calls [`ctx.enqueue()`](https://pydantic.dev/docs/ai/core-concepts/message-history/#injecting-messages-mid-run) adds a request behind the tool results, or the prompt, that the model has not read yet. `SlidingWindowCompaction`, `SummarizingCompaction`, `ResetCompaction` and `ClearToolResults(keep_turns=...)` keep that turn along with the added request, so it can be larger than `keep_messages` or `keep_tokens` asks for. After a context overflow, those settings apply as usual, so a tool call and its result still stay together.
+
 On OpenAI and Anthropic, core also ships [provider-native
 compaction](https://pydantic.dev/docs/ai/capabilities/compaction/), where the provider summarizes
 server-side. These strategies work with every model and keep the logic and its costs under your
@@ -942,7 +944,8 @@ Setting `tools` with `exclude_tools` raises `UserError`.
 the current one, which is never cleared, so `keep_turns=0` clears every earlier turn's. Only the
 user's own prompt starts a turn, not harness-added prompts (pinned messages, receipts) or a
 `ToolReturn`'s `content`, and a run resumed without a prompt counts the history's last turn as
-current. A `keep_pairs` other than its default of 3 alongside it raises `UserError`.
+current. A request enqueued behind the turn being answered doesn't start one either, except after a
+context overflow. A `keep_pairs` other than its default of 3 alongside it raises `UserError`.
 
 `placeholder` can also be a function of the `ToolReturnPart` being cleared, for example to keep its
 first line so the ids it listed survive:

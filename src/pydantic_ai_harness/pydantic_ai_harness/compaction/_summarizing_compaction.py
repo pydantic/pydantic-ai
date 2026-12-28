@@ -97,6 +97,7 @@ from pydantic_ai_harness.compaction._shared import (
     harness_data_origin,
     is_harness_data,
     is_realtime_model,
+    keep_active_turn,
     leaves_out_workspace,
     record_failed_compaction,
     record_span_attributes,
@@ -789,7 +790,7 @@ class SummarizingCompaction(MigratesLegacySummaries[AgentDepsT], AbstractCapabil
     async def _summarized(self, ctx: RunContext[AgentDepsT], request: CompactionRequest) -> CompactionResult | None:
         """The history with its older messages summarized, or `None` when there's nothing to summarize."""
         messages = request.messages
-        cutoff = self._cutoff(messages)
+        cutoff = await self._cutoff(ctx, request)
         if cutoff is None:
             return None
 
@@ -803,7 +804,7 @@ class SummarizingCompaction(MigratesLegacySummaries[AgentDepsT], AbstractCapabil
 
         extra: list[ModelMessage] = []
         if self.keep_user_messages:
-            to_summarize, extra, preserved = self._retain_user_turns(split, to_summarize, preserved)
+            to_summarize, extra, preserved = await self._retain_user_turns(ctx, request, split, to_summarize, preserved)
 
         if self.keep_tokens and all(_adds_nothing_to_summarize(message, extra) for message in to_summarize):
             # A large message can keep the retained token floor and the summary above the trigger;
@@ -852,12 +853,14 @@ class SummarizingCompaction(MigratesLegacySummaries[AgentDepsT], AbstractCapabil
         usage = None if isinstance(written, str) else written.usage
         return handler_result(self.strategy_id, request, result, part, usage=usage)
 
-    def _cutoff(self, messages: list[ModelMessage]) -> int | None:
+    async def _cutoff(self, ctx: RunContext[AgentDepsT], request: CompactionRequest) -> int | None:
         """Where the messages to summarize end, or `None` when there's nothing to summarize."""
+        messages = request.messages
         if self.keep_tokens is not None:
             cutoff = find_token_cutoff(messages, self.keep_tokens, self.tokenizer)
         else:
             cutoff = find_safe_cutoff(messages, self.keep_messages)
+        cutoff = await keep_active_turn(ctx, request, messages, cutoff)
         if (latest := latest_compaction(messages)) is not None:
             # Every model is sent the history from the latest compaction on, so the new summary has to come after the
             # earlier one: it summarizes it too, and the messages after it up to the cutoff.
@@ -867,8 +870,13 @@ class SummarizingCompaction(MigratesLegacySummaries[AgentDepsT], AbstractCapabil
                 return None
         return None if cutoff <= 0 or cutoff >= len(messages) else cutoff
 
-    def _retain_user_turns(
-        self, split: list[ModelMessage], to_summarize: list[ModelMessage], preserved: list[ModelMessage]
+    async def _retain_user_turns(
+        self,
+        ctx: RunContext[AgentDepsT],
+        request: CompactionRequest,
+        split: list[ModelMessage],
+        to_summarize: list[ModelMessage],
+        preserved: list[ModelMessage],
     ) -> tuple[list[ModelMessage], list[ModelMessage], list[ModelMessage]]:
         """The prefix to summarize, the user-turn copies `keep_user_messages` keeps, and the tail they leave room for."""
         extra = self._kept_user_messages(to_summarize)
@@ -884,10 +892,11 @@ class SummarizingCompaction(MigratesLegacySummaries[AgentDepsT], AbstractCapabil
             extra = list(reversed(retained))
             # Retained user turns spent the whole zero budget; reserve one slot so the
             # request being answered still survives compaction.
-            preserved = preserved[find_safe_cutoff(preserved, 1) :]
+            preserved = preserved[await keep_active_turn(ctx, request, preserved, find_safe_cutoff(preserved, 1)) :]
         elif self.keep_tokens is None:
             retained_tail_slots = max(1, self.keep_messages - len(extra))
             displaced = find_safe_cutoff(preserved, retained_tail_slots)
+            displaced = await keep_active_turn(ctx, request, preserved, displaced)
             if displaced:
                 # The copies took tail slots, so the messages they displaced go to the summary too, and the
                 # copies are re-picked as the newest user turns of that larger prefix, as many as before.
