@@ -788,7 +788,11 @@ def _mapping_schema(property_names: object, min_properties: int = 0, **defs: obj
     ],
 )
 def test_json_schema_test_data_property_names_keys_are_valid(schema: dict[str, Any], expected: list[str]):
-    """Generator-level: Pydantic writes few of these `propertyNames` schemas, so no dict type reaches them."""
+    """Generator-level: checks the arguments against the raw schema, which holds shapes no dict type produces.
+
+    A VCR test would not assert which key `TestModel` generates. The length bounds a dict type can produce are
+    also covered through the public API by `test_testmodel_output_dict_constrained_str_keys`.
+    """
     args = _JsonSchemaTestData(schema).generate()
 
     assert list(args['v']) == expected
