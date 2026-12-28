@@ -2653,7 +2653,7 @@ async def test_a_scope_keeps_a_conversation_to_its_owner() -> None:
         await store.save(conversation, scope='bob')
     loaded = await store.load(conversation_id, scope='alice')
     assert loaded is not None
-    with pytest.raises(ConversationConflict):
+    with pytest.raises(ConversationConflict, match='Load it again with the scope it was saved with'):
         await store.save(loaded, scope='bob')
     await store.delete(conversation_id, scope='bob')
     assert await store.load(conversation_id) is not None
@@ -2666,7 +2666,7 @@ async def test_a_conversation_id_is_unique_across_scopes() -> None:
     await store.save(Conversation(conversation_id='shared'), scope='alice')
 
     # `scope=` filters what the store returns, it doesn't namespace IDs.
-    with pytest.raises(ConversationConflict):
+    with pytest.raises(ConversationConflict, match='save it under a new ID'):
         await store.save(Conversation(conversation_id='shared'), scope='bob')
     assert await store.load('shared', scope='bob') is None
     assert await store.read_record('shared') is not None
