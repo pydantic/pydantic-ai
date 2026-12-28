@@ -261,7 +261,8 @@ class SqlitePeerNetwork:
     batch rows, and acknowledged message rows are deleted so dynamic per-conversation addresses stay bounded on disk.
 
     Each open also checks that the path still names the same file once SQLite has opened it. This is a best-effort
-    check: it can't catch every replacement.
+    check: it can't catch every replacement. Put the database in a directory that only you can write to, under parent
+    directories that no other user can change.
 
     `claim_ttl_seconds` defaults to `300.0` seconds (5 minutes) and is refreshed on `take()`. If a
     durable run suspends or a single active step (such as a slow tool call) runs for longer than
