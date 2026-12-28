@@ -339,6 +339,56 @@ async def test_dbos_recovers_a_docs_read_recorded_before_it_was_confined(
         assert (recovered.output, recovered.units) == ('done', recorded.units)
 
 
+@pytest.mark.parametrize(
+    ('mode', 'command', 'old_calls', 'calls'),
+    [
+        pytest.param('foreground', 'echo one', 19, 9, id='foreground'),
+        # Silent, as an empty log isn't read and the call doesn't wait for the command to write one.
+        pytest.param('background', 'true', 13, 9, id='background'),
+    ],
+)
+async def test_dbos_recovers_a_shell_call_recorded_before_it_read_its_log_once(
+    dbos: DBOS, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, command: str, old_calls: int, calls: int
+) -> None:
+    """A workflow recorded before `shell` read its log once recovers with the workspace calls it recorded.
+
+    Answering `False` for the patch stands in for the code before the upgrade, which never asked it. Not a VCR test:
+    it pins the steps DBOS records for a tool call, not a model's behavior.
+    """
+    engine = DBOSEngine()
+    marker = 'pydantic_ai_harness:shell_single_log_read'
+    patch = DBOS.patch_async
+    agent = Agent(
+        _call_tools(('shell', {'command': command, 'mode': mode})),
+        name=f'shell_{mode}_agent',
+        deps_type=type(None),
+        capabilities=[
+            LocalWorkspace[None](tmp_path),
+            Shell[None](tools=['shell'], max_log_bytes=1_000_000),
+            DBOSDurability[None](),
+        ],
+    )
+
+    async def before_the_patch(patch_name: str) -> bool:
+        return patch_name != marker and await patch(patch_name)
+
+    with monkeypatch.context() as before_upgrade:
+        before_upgrade.setattr(DBOS, 'patch_async', before_the_patch)
+        recorded = await engine.run(agent, 'go')
+    assert recorded.output == 'done'
+    assert recorded.units.count('capability__workspace.call') == old_calls
+
+    # After every step, before the last model request, and before the last read of the log.
+    last = len(recorded.units)
+    for after in (None, last - 1, last - 2):
+        recovered = await engine.recover(recorded, after=after)
+        assert (recovered.output, recovered.units) == ('done', recorded.units)
+
+    upgraded = await engine.run(agent, 'go')
+    assert upgraded.output == 'done'
+    assert upgraded.units.count('capability__workspace.call') == calls
+
+
 class _SlowReadPlanStore(InMemoryPlanStore):
     """A plan store whose `get_item` waits, once a plan tool has emitted `last_event`, until it's handled.
 

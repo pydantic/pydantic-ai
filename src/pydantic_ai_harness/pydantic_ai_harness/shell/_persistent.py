@@ -21,6 +21,7 @@ from typing import Generic, Literal, NoReturn
 import anyio
 
 from pydantic_ai import ModelRetry, RunContext
+from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.messages import ToolReturn
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.workspaces import WorkspaceError
@@ -69,6 +70,13 @@ _PROGRESS_INTERVAL = 5.0
 _HELD_LOG_LIMIT = 1_048_576
 """Largest log read whole once the wait is over, which its line count needs."""
 
+SINGLE_LOG_READ_PATCH = 'pydantic_ai_harness:shell_single_log_read'
+"""The replay patch for reading a `shell` call's log once after the wait.
+
+An engine that runs the tool in workflow code records each workspace call: a run recorded before this replays the
+separate size checks and reads it made then.
+"""
+
 CommandMode = Literal['foreground', 'background']
 
 
@@ -82,6 +90,11 @@ async def _read_log(job: Job, *, log_limited: bool) -> bytes | None:
     if log_limited and await job.size(job.clears_path):
         return None
     return log
+
+
+def _count_lines(log: bytes) -> int:
+    """Logical lines in `log`, counting a last one without a newline."""
+    return log.count(b'\n') + int(bool(log) and not log.endswith(b'\n'))
 
 
 async def _output_tail(job: Job, log: bytes | None, secrets: Sequence[bytes]) -> str:
@@ -150,6 +163,8 @@ class _CommandOutput(Generic[AgentDepsT]):
         """When the log's size was last checked for progress."""
         self.log: bytes | None = None
         """The whole log as `hold_log` read it, which the rest of the call's output then comes from."""
+        self.reads_apart = False
+        """Whether the log is read as it was before `SINGLE_LOG_READ_PATCH`, for a run recorded then."""
 
     def _masked(self, text: str, *, final: bool) -> str:
         """The part of `held + text` safe to emit, masked; the rest is held for the next chunk."""
@@ -218,20 +233,39 @@ class _CommandOutput(Generic[AgentDepsT]):
 
     async def hold_log(self) -> None:
         """Read the log once, after the wait: the last events, the finish event and the result all come from this copy."""
-        if self.ctx is not None and not self.clears:
+        if self.ctx is None:
+            return
+        if not await replay_patched(self.ctx, SINGLE_LOG_READ_PATCH):
+            self.reads_apart = True
+        elif not self.clears:
             self.log = await _read_log(self.job, log_limited=self.log_limited)
 
     async def drain(self) -> None:
         while await self.emit():
             pass
 
+    async def _summary(self) -> tuple[bool, int | None]:
+        """Whether the events leave out some of the log, and its line count when known."""
+        if self.reads_apart:
+            return await self._summary_read_apart()
+        # A log that is not held was emptied, or is far longer than the events cover.
+        return (True, None) if self.log is None else (len(self.log) > self.offset, _count_lines(self.log))
+
+    async def _summary_read_apart(self) -> tuple[bool, int | None]:
+        """`_summary` with the workspace calls made before `SINGLE_LOG_READ_PATCH`, which must not change."""
+        clears = await self._clears()
+        size = await self._size()
+        line_count = None
+        if not clears and (count_size := await self._size()) <= _HELD_LOG_LIMIT:
+            line_count = _count_lines(await self.job.read(self.job.output_path, 0, count_size))
+        cleared = clears > 0 or await self._clears() != clears
+        return cleared or size > self.offset, None if cleared else line_count
+
     async def finish(self, *, exit_code: int | None) -> None:
         if self.ctx is None:
             return
         running = exit_code is None
-        log = self.log
-        # A log that is not held was emptied, or is far longer than the events cover.
-        truncated = log is None or len(log) > self.offset
+        truncated, line_count = await self._summary()
         # The held text is flushed only when the whole log was read: otherwise it may be the start of a secret
         # whose rest is unread, so it is dropped, which `truncated` tells consumers.
         tail = self._masked(self.decoder.decode(b'', final=True), final=not running and not truncated)
@@ -244,7 +278,7 @@ class _CommandOutput(Generic[AgentDepsT]):
                 status_path=self.job.status_path,
                 exit_code=exit_code,
                 truncated=truncated,
-                line_count=None if log is None else log.count(b'\n') + int(bool(log) and not log.endswith(b'\n')),
+                line_count=line_count,
             )
         )
 
