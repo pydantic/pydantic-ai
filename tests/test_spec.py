@@ -665,7 +665,7 @@ class TestBuildSchemaTypes:
         with pytest.raises(ValueError, match="unexpected keyword argument 'a'"):
             Agent.from_spec(short_form_object, custom_capability_types=[WeightsWithFlag])
 
-    # needs jsonschema skipif
+    @pytest.mark.skipif(not jsonschema_imports_successful(), reason='jsonschema not installed')
     def test_short_form_after_dropped_optional_param_capability_schema(self):
         """No short form is published for a parameter the loader wouldn't pass its value to.
 
@@ -688,7 +688,7 @@ class TestBuildSchemaTypes:
         capabilities = Agent.from_spec(keyword_form, custom_capability_types=[Hooked]).root_capability.capabilities
         assert [c.n for c in capabilities if isinstance(c, Hooked)] == [5]
 
-    # needs jsonschema skipif
+    @pytest.mark.skipif(not jsonschema_imports_successful(), reason='jsonschema not installed')
     def test_non_self_receiver_capability_schema(self):
         """The receiver of an `__init__` isn't a spec parameter, whatever its name.
 
