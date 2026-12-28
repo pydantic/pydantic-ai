@@ -621,13 +621,13 @@ The table below covers the cases where Pydantic AI must change the tools array c
 | OpenAI Chat | Only where `openai_chat_supports_allowed_tools` is off, as for OpenAI-compatible providers other than [`OpenAIProvider`][pydantic_ai.providers.openai.OpenAIProvider]: `tool_choice` is a list of multiple tools, OR a single tool on a model that doesn't support forcing. `OpenAIProvider` (including through a custom `base_url`) handles these cases natively with `allowed_tools`; a compatible server that rejects or ignores it opts out with `openai_chat_supports_allowed_tools=False` in the model's [profile](models/overview.md#models-and-providers) |
 | Bedrock | `tool_choice` is a list of multiple tools, OR a single tool with extended thinking or on a model that doesn't support forcing, OR `'none'` while the history has no tool calls |
 | Groq / HuggingFace | `tool_choice` is a list of multiple tools, OR a single tool on a model that doesn't support forcing |
-| Mistral | `tool_choice` is a list of multiple tools — the API can only force a single named tool — OR a single tool on a model that doesn't support forcing |
+| Mistral | `tool_choice` is a list of multiple tools (the API can only force a single named tool), OR a single tool on a model that doesn't support forcing |
 | Cohere | `tool_choice` is a list (any size) — the API doesn't accept specific tool names |
 | xAI | `tool_choice` is a list of multiple tools, OR a single tool on a model that doesn't support forcing |
 | OpenAI Responses | On models before GPT-5.6, a `tool_choice` (list or `ToolOrOutput`) naming a tool that only the `additional_tools` item declares, such as one `load_capability` revealed or one that [appeared mid-run](#mid-run-tool-additions): that request declares it in `tools`, unless `openai_previous_response_id` or `openai_conversation_id` is set, in which case the API rejects the request (see [Tool Choice](#tool-choice)). `allowed_tools` handles every other case natively |
-| Google | [`GoogleModel`][pydantic_ai.models.google.GoogleModel]: the tools are restricted without forcing a call, because text output is allowed or the model doesn't support forcing. `allowed_function_names` handles forced restrictions natively. [`GoogleInteractionsModel`][pydantic_ai.models.google_interactions.GoogleInteractionsModel] never trims the array |
+| Google | [`GoogleModel`][pydantic_ai.models.google.GoogleModel]: `tool_choice` restricts the tools without forcing a call (text output is allowed, or the model doesn't support forcing). Forced restrictions use `allowed_function_names`. [`GoogleInteractionsModel`][pydantic_ai.models.google_interactions.GoogleInteractionsModel]: never |
 
-If preserving cache hits matters, prefer providers/cases marked "Never", or use `ToolOrOutput` (which keeps the full set) instead of a restrictive list.
+If preserving cache hits matters, prefer the providers and cases the API filters natively, listed above.
 
 ## Tool Execution, Retries, and Failures {#tool-retries}
 
