@@ -919,7 +919,7 @@ async def test_join_waits_for_every_item_mapped_from_a_step():
 
 
 async def test_iter_exit_waits_for_running_step_after_caller_timeout():
-    """A caller's own timeout, caught inside the block, leaves the step running and exit waits for it."""
+    """A caller's own timeout that interrupts a wait on the run leaves the step running, and exit waits for it."""
     g = GraphBuilder(output_type=int)
     finished = anyio.Event()
     caller = anyio.CancelScope()
@@ -944,7 +944,7 @@ async def test_iter_exit_waits_for_running_step_after_caller_timeout():
 
 @pytest.mark.parametrize('source', ['step', 'reducer'])
 async def test_iter_exit_waits_for_running_step_after_cancelled_error(source: str):
-    """A `CancelledError` from a step or reducer that ends the run leaves a parallel step running, and exit waits."""
+    """A reducer's `CancelledError`, or a step's once `next()` raises it again, ends the run and exit waits."""
     g = GraphBuilder(output_type=list[int])
     started = anyio.Event()
     release = anyio.Event()
@@ -985,6 +985,51 @@ async def test_iter_exit_waits_for_running_step_after_cancelled_error(source: st
             release.set()
             assert not finished.is_set()
         assert finished.is_set()
+
+
+async def test_iter_exit_cancels_running_step_after_timeout_in_caller_code():
+    """A timeout around the caller's own code leaves the run between events, so exit cancels the running step."""
+    g = GraphBuilder(output_type=list[int])
+    started = anyio.Event()
+    cancelled = anyio.Event()
+
+    @g.step
+    async def wait(ctx: StepContext[None, None, None]) -> int:
+        try:
+            started.set()
+            await anyio.sleep_forever()
+            return 1  # pragma: no cover
+        finally:
+            cancelled.set()
+
+    @g.step
+    async def quick(ctx: StepContext[None, None, None]) -> int:
+        return 1
+
+    @g.step
+    async def follow(ctx: StepContext[None, None, int]) -> int:
+        return ctx.inputs  # pragma: no cover
+
+    join = g.join(reduce_list_append, initial_factory=list[int])
+    g.add(
+        g.edge_from(g.start_node).to(wait, quick),
+        g.edge_from(quick).to(follow),
+        g.edge_from(wait, follow).to(join),
+        g.edge_from(join).to(g.end_node),
+    )
+
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        async with g.build().iter() as run:
+            await anext(run)  # the fork
+            await anext(run)  # its two branches, not started yet
+            await anext(run)  # starts them and returns once `quick` finishes
+            await started.wait()
+            with anyio.CancelScope() as caller:
+                caller.cancel()  # stands in for the caller's own timeout firing in its own code
+                await anyio.lowlevel.checkpoint()
+            assert caller.cancelled_caught
+            assert not cancelled.is_set()
+        assert cancelled.is_set()
 
 
 async def test_iter_outer_cancel_stops_step_after_caller_timeout():
