@@ -139,20 +139,29 @@ async def test_stop_ends_while_its_caller_is_cancelled_every_turn(anyio_backend:
     async def stop() -> None:
         stopped.append('stop')
 
+    started = asyncio.Event()
+
     async def command() -> None:
         async with command_deadline(None, stop=stop):
-            await asyncio.sleep(100)
+            started.set()
+            await asyncio.Event().wait()
 
     task = asyncio.create_task(command())
-    await asyncio.sleep(0)
-    # Driven by hand rather than by a scope, so that a stop that never ends fails here instead of hanging.
-    for _ in range(100):
-        task.cancel()
-        await asyncio.sleep(0)
-    ended = task.done()
+    await started.wait()
+    cancels = 0
+
+    def cancel_again() -> None:
+        nonlocal cancels
+        # As a scope does it, but not forever: a stop that never ends then fails here instead of hanging.
+        if not task.done() and cancels < 100:
+            cancels += 1
+            task.cancel()
+            asyncio.get_running_loop().call_soon(cancel_again)
+
+    cancel_again()
     with pytest.raises(asyncio.CancelledError):
         await task
-    assert ended
+    assert cancels < 100
     assert stopped == ['stop']
 
 
