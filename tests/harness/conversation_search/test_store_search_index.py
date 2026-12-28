@@ -1,0 +1,867 @@
+"""Tests for opt-in database search indexes on `SqliteConversationStore` and `PostgresConversationStore`,
+and direct `ConversationSearch(store, conversation_scope=...)` wiring.
+
+Not VCR tests: all behavior is store-local SQL, FTS5/tsvector candidate matching, and BM25 ranking.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import sqlite3
+from collections.abc import Awaitable, Callable, Iterator, Sequence
+from contextlib import closing
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Literal
+
+import anyio.to_thread
+import pytest
+
+from pydantic_ai import Agent
+from pydantic_ai.conversation import Conversation
+from pydantic_ai.conversation_store import (
+    ConversationEntry,
+    ConversationStore,
+    InMemoryConversationStore,
+)
+from pydantic_ai.exceptions import UserError
+from pydantic_ai.messages import (
+    CompactionPart,
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    StatePart,
+    TextPart,
+    ToolCallPart,
+    ToolReturnPart,
+    UserPromptPart,
+    UserSource,
+)
+from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai_harness._conversation_search_index import (
+    MAX_INDEXED_CHARS,
+    MAX_TOKEN_BYTES,
+    IndexedSearchResult,
+    fts5_or_query,
+    postgres_or_tsquery,
+    rank_indexed_candidates,
+    rendered_index_tokens,
+)
+from pydantic_ai_harness._history_bm25 import Bm25Params
+from pydantic_ai_harness.conversation_search import (
+    ConversationSearch,
+    ConversationStoreHistorySource,
+    HistoryMatch,
+    HistoryMatches,
+    SearchableHistorySource,
+    SnapshotHistorySource,
+    SqliteIndexedHistorySource,
+)
+from pydantic_ai_harness.conversation_store import PostgresConversationStore, SqliteConversationStore
+from pydantic_ai_harness.conversation_store._codec import load_message as orig_load_message
+from pydantic_ai_harness.conversation_store._search_index import index_entry
+from pydantic_ai_harness.media import MediaStore
+from pydantic_ai_harness.step_persistence import InMemoryStepStore, SqliteStepStore
+from tests.harness._postgres_sqlite import SqlitePool
+
+
+def _turn(
+    prompt: str,
+    reply: str,
+    *,
+    run_id: str | None = None,
+    timestamp: datetime | None = None,
+) -> list[ModelMessage]:
+    return [
+        ModelRequest(parts=[UserPromptPart(prompt)], run_id=run_id, timestamp=timestamp),
+        ModelResponse(parts=[TextPart(reply)], run_id=run_id, timestamp=timestamp or datetime(2026, 8, 4, tzinfo=UTC)),
+    ]
+
+
+async def _save(
+    store: ConversationStore,
+    conversation_id: str,
+    messages: list[ModelMessage],
+    *,
+    scope: str | None = None,
+) -> list[ConversationEntry]:
+    return await store.save(Conversation(conversation_id=conversation_id, messages=messages), scope=scope)
+
+
+def _search_model(query: str) -> FunctionModel:
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if isinstance(messages[-1].parts[-1], UserPromptPart):
+            return ModelResponse(parts=[ToolCallPart('search_conversation_history', {'query': query})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    return FunctionModel(model)
+
+
+def _tool_return(messages: list[ModelMessage]) -> str:
+    [answer] = [
+        part.model_response_str() for message in messages for part in message.parts if isinstance(part, ToolReturnPart)
+    ]
+    return answer
+
+
+@dataclass
+class _IndexedFixture:
+    kind: Literal['sqlite_file', 'sqlite_conn', 'postgres']
+    store: SqliteConversationStore | PostgresConversationStore
+    unindexed_store: SqliteConversationStore | PostgresConversationStore
+    count_search_rows: Callable[[], Awaitable[int]]
+    mark_version_stale: Callable[[], Awaitable[None]]
+    delete_entry_raw: Callable[[str], Awaitable[None]]
+
+
+@pytest.fixture(params=['sqlite_file', 'sqlite_conn', 'postgres'])
+def indexed_fixture(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[_IndexedFixture]:
+    kind: Literal['sqlite_file', 'sqlite_conn', 'postgres'] = request.param
+    if kind == 'sqlite_file':
+        db_path = tmp_path / 'indexed.db'
+        store = SqliteConversationStore(database=db_path, search_index=True)
+        unindexed = SqliteConversationStore(database=db_path, search_index=False)
+
+        async def count_rows() -> int:
+            with closing(sqlite3.connect(db_path)) as conn:
+                return int(conn.execute('SELECT count(*) FROM conversation_entry_search').fetchone()[0])
+
+        async def mark_stale() -> None:
+            with closing(sqlite3.connect(db_path)) as conn:
+                conn.execute('UPDATE conversation_entry_search SET version = 0')
+                conn.commit()
+
+        async def delete_entry_raw(entry_id: str) -> None:
+            def _delete() -> None:
+                with closing(sqlite3.connect(db_path)) as conn:
+                    conn.execute('DELETE FROM conversation_entries WHERE id = ?', (entry_id,))
+                    conn.commit()
+
+            await anyio.to_thread.run_sync(_delete)
+
+        yield _IndexedFixture(kind, store, unindexed, count_rows, mark_stale, delete_entry_raw)
+        return
+
+    if kind == 'sqlite_conn':
+        conn = sqlite3.connect(':memory:', check_same_thread=False, isolation_level=None)
+        store = SqliteConversationStore(connection=conn, search_index=True)
+        unindexed = SqliteConversationStore(connection=conn, search_index=False)
+
+        async def count_rows_conn() -> int:
+            return int(conn.execute('SELECT count(*) FROM conversation_entry_search').fetchone()[0])
+
+        async def mark_stale_conn() -> None:
+            conn.execute('UPDATE conversation_entry_search SET version = 0')
+
+        async def delete_entry_raw_conn(entry_id: str) -> None:
+            await anyio.to_thread.run_sync(conn.execute, 'DELETE FROM conversation_entries WHERE id = ?', (entry_id,))
+
+        yield _IndexedFixture(kind, store, unindexed, count_rows_conn, mark_stale_conn, delete_entry_raw_conn)
+        conn.close()
+        return
+
+    pool = SqlitePool()
+    store = PostgresConversationStore(pool, table='app', search_index=True)
+    unindexed = PostgresConversationStore(pool, table='app', search_index=False)
+
+    async def count_rows_pg() -> int:
+        return await pool.count_rows('app_conv_entry_search')
+
+    async def mark_stale_pg() -> None:
+        pool.db.execute('UPDATE app_conv_entry_search SET version = 0')
+
+    async def delete_entry_raw_pg(entry_id: str) -> None:
+        async with pool.acquire() as connection:
+            await connection.execute('DELETE FROM app_conv_entries WHERE id = $1', entry_id)
+
+    yield _IndexedFixture(kind, store, unindexed, count_rows_pg, mark_stale_pg, delete_entry_raw_pg)
+    pool.close()
+
+
+async def test_opt_in_default_creates_no_search_tables_and_refuses_reindex(tmp_path: Path) -> None:
+    sqlite_store = SqliteConversationStore(database=tmp_path / 'plain.db')
+    assert sqlite_store.has_search_index is False
+    await _save(sqlite_store, 'c1', _turn('hello', 'world'))
+    with closing(sqlite3.connect(tmp_path / 'plain.db')) as conn:
+        tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    assert 'conversation_entry_search' not in tables
+    assert 'conversation_entry_search_fts' not in tables
+    with pytest.raises(UserError, match=r'reindex_search\(\)` requires'):
+        await sqlite_store.reindex_search()
+
+    pool = SqlitePool()
+    pg_store = PostgresConversationStore(pool, table='plain')
+    assert pg_store.has_search_index is False
+    await _save(pg_store, 'c1', _turn('hello', 'world'))
+    pg_tables = {row[0] for row in pool.db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    assert 'plain_conv_entry_search' not in pg_tables
+    with pytest.raises(UserError, match=r'reindex_search\(\)` requires'):
+        await pg_store.reindex_search()
+    pool.close()
+
+
+def test_sqlite_search_index_requires_fts5(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setattr('pydantic_ai_harness.conversation_store._sqlite._FTS5_AVAILABLE', False)
+    with pytest.raises(UserError, match='requires SQLite with FTS5'):
+        SqliteConversationStore(database=tmp_path / 'no_fts.db', search_index=True)
+
+
+async def test_indexed_save_search_scoping_and_forks(indexed_fixture: _IndexedFixture) -> None:
+    store = indexed_fixture.store
+    assert store.has_search_index is True
+
+    await _save(store, 'ada-1', _turn('deploy postgres_cluster with pelican', 'done', run_id='r1'), scope='ada')
+    await _save(store, 'ada-2', _turn('unrelated topic', 'ok', run_id='r2'), scope='ada')
+    await _save(store, 'bob-1', _turn('bob secret pelican', 'ok', run_id='r3'), scope='bob')
+
+    # Fork ada-1 into ada-fork and add a unique turn; fork bob-1 across scopes into ada-cross.
+    fork = await store.fork('ada-1', scope='ada')
+    fork.messages.extend(_turn('follow up osprey', 'ack', run_id='r4'))
+    await store.save(fork, scope='ada')
+
+    cross = await store.fork('bob-1', scope='ada', source_scope='bob')
+    cross.messages.extend(_turn('ada continuation', 'ack', run_id='r5'))
+    await store.save(cross, scope='ada')
+
+    # Abandoned branch stays unsearchable.
+    branched = Conversation(conversation_id='ada-branch', messages=_turn('abandoned_albatross', 'old'))
+    await store.save(branched, scope='ada')
+    rewound = await store.branch('ada-branch', at=0, expected_revision=branched.revision, scope='ada')
+    rewound.messages.extend(_turn('active_falcon', 'new'))
+    await store.save(rewound, scope='ada')
+
+    ada_source = ConversationStoreHistorySource(store, conversation_scope='ada')
+    # Shared ancestor 'pelican' is returned once from the newest fork, never duplicated, and bob-1 never leaks.
+    hits = await ada_source.search('pelican', conversation_id=None, run_id=None, limit=10, context_lines=1)
+    assert isinstance(hits, HistoryMatches)
+    assert hits.searched_messages == hits.total_messages
+    assert [m.conversation_id for m in hits] == [cross.conversation_id, fork.conversation_id]
+    assert all(m.conversation_id != 'bob-1' for m in hits)
+
+    # Underscore tokens match cleanly in both SQLite FTS5 and Postgres tsvector.
+    underscore_hits = await ada_source.search(
+        'postgres_cluster', conversation_id=None, run_id=None, limit=10, context_lines=0
+    )
+    assert [m.conversation_id for m in underscore_hits] == [fork.conversation_id]
+
+    # Abandoned branch is excluded; active branch is found.
+    assert (
+        await ada_source.search('abandoned_albatross', conversation_id=None, run_id=None, limit=10, context_lines=0)
+        == []
+    )
+    active = await ada_source.search('active_falcon', conversation_id=None, run_id=None, limit=10, context_lines=0)
+    assert [m.conversation_id for m in active] == ['ada-branch']
+
+    # Sibling-fork isolation under conversation scope.
+    conv_hits = await ada_source.search('osprey', conversation_id='ada-1', run_id=None, limit=10, context_lines=0)
+    assert conv_hits == []
+    fork_hits = await ada_source.search(
+        'osprey', conversation_id=fork.conversation_id, run_id=None, limit=10, context_lines=0
+    )
+    assert [m.conversation_id for m in fork_hits] == [fork.conversation_id]
+
+    # Wrong owner under conversation scope sees nothing.
+    bob_source = ConversationStoreHistorySource(store, conversation_scope='bob')
+    assert (
+        await bob_source.search('osprey', conversation_id=fork.conversation_id, run_id=None, limit=10, context_lines=0)
+        == []
+    )
+
+    # conversation_scope=None searches every owner's conversations.
+    all_source = ConversationStoreHistorySource(store, conversation_scope=None)
+    all_hits = await all_source.search('pelican', conversation_id=None, run_id=None, limit=10, context_lines=0)
+    assert len(all_hits) == 2
+
+    # run_id filter scopes candidates, context windows, and first_index.
+    run_hits = await ada_source.search('pelican', conversation_id=None, run_id='r1', limit=10, context_lines=5)
+    assert len(run_hits) == 1
+    assert run_hits[0].run_id == 'r1'
+    assert all(msg.run_id == 'r1' for msg in run_hits[0].messages)
+    assert run_hits[0].first_index == 0
+    assert run_hits.searched_messages == run_hits.total_messages == 2
+
+    # Missing run_id returns empty with exact total when fully indexed.
+    missing_run = await ada_source.search(
+        'pelican', conversation_id=None, run_id='no-such-run', limit=10, context_lines=0
+    )
+    assert missing_run == []
+    assert missing_run.searched_messages == 0
+    assert missing_run.total_messages == 0
+
+    # Non-empty conversation_id with scope=None searches that single conversation.
+    conv_any = await all_source.search(
+        'osprey', conversation_id=fork.conversation_id, run_id=None, limit=10, context_lines=0
+    )
+    assert [m.conversation_id for m in conv_any] == [fork.conversation_id]
+
+    # Direct owning_conversations empty input returns {}.
+    assert await store._owning_conversations([], scope='ada') == {}  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_indexed_search_only_loads_winning_conversations(
+    indexed_fixture: _IndexedFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = indexed_fixture.store
+    await _save(store, 'winner', _turn('rare_quokka_token', 'reply'), scope='ada')
+    for i in range(5):
+        await _save(store, f'other-{i}', _turn(f'ordinary chat {i}', 'ok'), scope='ada')
+
+    loaded_ids: list[str] = []
+    real_load = store.load_entries
+
+    async def spy_load(conversation_id: str, *, scope: str | None = None) -> list[ConversationEntry] | None:
+        loaded_ids.append(conversation_id)
+        return await real_load(conversation_id, scope=scope)
+
+    monkeypatch.setattr(store, 'load_entries', spy_load)
+    source = ConversationStoreHistorySource(store, conversation_scope='ada')
+    hits = await source.search('rare_quokka_token', conversation_id=None, run_id=None, limit=10, context_lines=1)
+    assert [m.conversation_id for m in hits] == ['winner']
+    assert loaded_ids == ['winner']
+
+
+async def test_indexed_externalized_large_text_and_caps(indexed_fixture: _IndexedFixture) -> None:
+    store = indexed_fixture.store
+    # Large text > 64 KiB (triggers MediaStore externalization) with searchable terms before and after MAX_INDEXED_CHARS,
+    # a NUL byte between adjacent words, and an over-256-byte token.
+    overlong_token = 'x' * (MAX_TOKEN_BYTES + 10)
+    early_text = f'prefix_narwhal\x00after_nul {overlong_token} ' + ('pad ' * 100)
+    late_text = 'z' * (MAX_INDEXED_CHARS + 50_000) + ' suffix_unreachable_walrus'
+    await _save(store, 'big', _turn(early_text + late_text, 'ok'), scope='ada')
+
+    source = ConversationStoreHistorySource(store, conversation_scope='ada')
+    # Indexed before externalization, NUL replaced with space (not concatenated), early terms found.
+    found = await source.search('prefix_narwhal', conversation_id=None, run_id=None, limit=5, context_lines=0)
+    assert [m.conversation_id for m in found] == ['big']
+    after_nul = await source.search('after_nul', conversation_id=None, run_id=None, limit=5, context_lines=0)
+    assert [m.conversation_id for m in after_nul] == ['big']
+    assert (
+        await source.search('prefix_narwhalafter_nul', conversation_id=None, run_id=None, limit=5, context_lines=0)
+        == []
+    )
+    # Terms past MAX_INDEXED_CHARS are not indexed; overlong tokens are dropped at index & query time.
+    assert (
+        await source.search('suffix_unreachable_walrus', conversation_id=None, run_id=None, limit=5, context_lines=0)
+        == []
+    )
+    assert await source.search(overlong_token, conversation_id=None, run_id=None, limit=5, context_lines=0) == []
+
+
+async def test_indexed_excludes_compaction_artifacts_and_self_tool_returns(indexed_fixture: _IndexedFixture) -> None:
+    store = indexed_fixture.store
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[CompactionPart(content='compacted_phantom', kind='truncation')]),
+        ModelRequest(
+            parts=[
+                ToolReturnPart(
+                    tool_name='search_conversation_history',
+                    content='Found 1 match: echoed_mirage_only',
+                    tool_call_id='c1',
+                )
+            ]
+        ),
+        ModelRequest(
+            parts=[
+                UserPromptPart('real_dolphin_question'),
+                ToolReturnPart(
+                    tool_name='search_conversation_history',
+                    content='echoed_sidecar_mirage',
+                    tool_call_id='c2',
+                ),
+            ]
+        ),
+        ModelResponse(parts=[ToolCallPart('search_conversation_history', {'query': 'self_call_only_phantom'})]),
+        ModelResponse(
+            parts=[
+                ToolCallPart('search_conversation_history', {'query': 'self_call_sidecar_phantom'}),
+                TextPart('real_dolphin_answer'),
+            ]
+        ),
+    ]
+    await _save(store, 'clean', messages, scope='ada')
+
+    source = ConversationStoreHistorySource(store, conversation_scope='ada')
+    assert await source.search('compacted_phantom', conversation_id=None, run_id=None, limit=5, context_lines=0) == []
+    assert await source.search('echoed_mirage_only', conversation_id=None, run_id=None, limit=5, context_lines=0) == []
+    assert (
+        await source.search('echoed_sidecar_mirage', conversation_id=None, run_id=None, limit=5, context_lines=0) == []
+    )
+    assert (
+        await source.search('self_call_only_phantom', conversation_id=None, run_id=None, limit=5, context_lines=0) == []
+    )
+    assert (
+        await source.search('self_call_sidecar_phantom', conversation_id=None, run_id=None, limit=5, context_lines=0)
+        == []
+    )
+    hits = await source.search('real_dolphin_question', conversation_id=None, run_id=None, limit=5, context_lines=0)
+    assert [m.conversation_id for m in hits] == ['clean']
+    ans = await source.search('real_dolphin_answer', conversation_id=None, run_id=None, limit=5, context_lines=0)
+    assert [m.conversation_id for m in ans] == ['clean']
+
+
+async def test_indexed_state_part_rewrite_and_fork_supersession(indexed_fixture: _IndexedFixture) -> None:
+    store = indexed_fixture.store
+    # 1. Single conversation rewrites StatePart: old value must never be returned.
+    single_messages: list[ModelMessage] = [
+        ModelRequest(
+            parts=[
+                StatePart(key='plan', content='stale_single_secret', source=UserSource(), on_change='rewrite'),
+                ToolReturnPart(
+                    tool_name='search_conversation_history',
+                    content='stale_single_secret',
+                    tool_call_id='self-1',
+                ),
+            ]
+        ),
+        ModelRequest(
+            parts=[StatePart(key='plan', content='fresh_single_plan', source=UserSource(), on_change='rewrite')]
+        ),
+        ModelResponse(parts=[TextPart('ok')]),
+    ]
+    await _save(store, 'single', single_messages, scope='ada')
+
+    # Also a request holding ONLY a rewritten StatePart + self tool return (tests empty kept branch in Stage 2).
+    only_self: list[ModelMessage] = [
+        ModelRequest(
+            parts=[
+                StatePart(key='k2', content='vanished_token', source=UserSource(), on_change='rewrite'),
+            ]
+        ),
+        ModelRequest(parts=[StatePart(key='k2', content='replaced_token', source=UserSource(), on_change='rewrite')]),
+        ModelResponse(parts=[TextPart('ok')]),
+    ]
+    await _save(store, 'only-self', only_self, scope='ada')
+
+    # 2. Fork supersession: older fork keeps 'original_fork_plan', newer fork rewrites it to 'updated_fork_plan'
+    # and ALSO has an adjacent matching message so a `context_lines=1` window in fork_new covers the rewritten entry.
+    base_messages: list[ModelMessage] = [
+        ModelRequest(
+            parts=[
+                UserPromptPart('starting'),
+                StatePart(key='roadmap', content='original_fork_plan', source=UserSource(), on_change='rewrite'),
+            ]
+        ),
+        ModelResponse(parts=[TextPart('noted')]),
+    ]
+    await _save(store, 'fork-old', base_messages, scope='ada')
+    fork_new = await store.fork('fork-old', scope='ada')
+    fork_new.messages.extend(
+        [
+            ModelRequest(
+                parts=[
+                    UserPromptPart('adjacent_cue'),
+                    StatePart(key='roadmap', content='updated_fork_plan', source=UserSource(), on_change='rewrite'),
+                ]
+            ),
+            ModelResponse(parts=[TextPart('updated')]),
+        ]
+    )
+    await store.save(fork_new, scope='ada')
+
+    source = ConversationStoreHistorySource(store, conversation_scope='ada')
+    assert await source.search('stale_single_secret', conversation_id=None, run_id=None, limit=5, context_lines=0) == []
+    assert await source.search('vanished_token', conversation_id=None, run_id=None, limit=5, context_lines=0) == []
+
+    # Must skip fork_new (where StatePart was rewritten) and fall back to fork-old (where it is still live)!
+    survived = await source.search('original_fork_plan', conversation_id=None, run_id=None, limit=5, context_lines=0)
+    assert [m.conversation_id for m in survived] == ['fork-old']
+
+    # Even when fork_new matches an adjacent message with `context_lines=2` covering the rewritten entry,
+    # the older fork's still-live copy of `original_fork_plan` must not be suppressed.
+    combined = await source.search(
+        'adjacent_cue original_fork_plan', conversation_id=None, run_id=None, limit=5, context_lines=2
+    )
+    assert {m.conversation_id for m in combined} == {fork_new.conversation_id, 'fork-old'}
+
+    updated = await source.search('updated_fork_plan', conversation_id=None, run_id=None, limit=5, context_lines=0)
+    assert [m.conversation_id for m in updated] == [fork_new.conversation_id]
+
+
+async def test_reindex_backfill_pagination_partial_coverage_and_racing_delete(
+    indexed_fixture: _IndexedFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = indexed_fixture.store
+    unindexed = indexed_fixture.unindexed_store
+
+    # Write >200 entries with search_index=False (including a >64 KiB text part to exercise MediaStore restore)
+    # to test both pagination and partial-index reporting.
+    big_legacy = 'legacy_mammoth ' + ('m' * 70_000)
+    await _save(unindexed, 'legacy-big', _turn(big_legacy, 'ok', run_id='r-legacy'), scope='ada')
+    for i in range(105):
+        await _save(unindexed, f'legacy-{i}', _turn(f'legacy item {i}', 'ok', run_id='r-legacy'), scope='ada')
+
+    # Save one indexed conversation on top so the corpus is mixed (indexed + unindexed).
+    await _save(store, 'fresh', _turn('fresh_lynx', 'ok', run_id='r-fresh'), scope='ada')
+    source = ConversationStoreHistorySource(store, conversation_scope='ada')
+
+    # First search on a partially indexed store emits one UserWarning naming `reindex_search()`.
+    with pytest.warns(UserWarning, match=r'reindex_search\(\)'):
+        partial = await source.search('fresh_lynx', conversation_id=None, run_id=None, limit=5, context_lines=0)
+    assert partial.searched_messages == 2
+    assert partial.total_messages == 214
+    assert [m.conversation_id for m in partial] == ['fresh']
+
+    # Second search on the same source does not warn again; with run_id, total_messages is None.
+    partial_run = await source.search('fresh_lynx', conversation_id=None, run_id='r-fresh', limit=5, context_lines=0)
+    assert partial_run.searched_messages == 2
+    assert partial_run.total_messages is None
+
+    # Backfill everything via reindex_search(); verify pagination (>200 rows) and idempotency.
+    backfilled = await store.reindex_search()
+    assert backfilled == 212
+    assert await store.reindex_search() == 0
+
+    full = await source.search('legacy_mammoth', conversation_id=None, run_id=None, limit=5, context_lines=0)
+    assert [m.conversation_id for m in full] == ['legacy-big']
+    assert full.searched_messages == full.total_messages == 214
+
+    # Stale index version rows are refreshed by reindex_search().
+    await indexed_fixture.mark_version_stale()
+    refreshed = await store.reindex_search()
+    assert refreshed == 214
+
+    # Racing delete during reindex_search(): deleting an entry before upsert does not resurrect it or fail.
+    [e1, _] = await _save(unindexed, 'race-chat', _turn('racing_otter', 'ok'), scope='ada')
+    before_count = await indexed_fixture.count_search_rows()
+    real_load_message = 'pydantic_ai_harness.conversation_store._sqlite.load_message'
+    if indexed_fixture.kind == 'postgres':
+        real_load_message = 'pydantic_ai_harness.conversation_store._postgres.load_message'
+
+    deleted_once = False
+
+    async def delete_mid_reindex(raw: str, *, media_store: MediaStore | None) -> ModelMessage:
+        nonlocal deleted_once
+        if not deleted_once:
+            deleted_once = True
+            await indexed_fixture.delete_entry_raw(e1.id)
+        return await orig_load_message(raw, media_store=media_store)
+
+    monkeypatch.setattr(real_load_message, delete_mid_reindex)
+    written = await store.reindex_search()
+    assert written == 1
+    assert await indexed_fixture.count_search_rows() == before_count + 1
+
+    # Unreadable entry (e.g. corrupt JSON / missing media) is logged and skipped without aborting backfill.
+    await _save(unindexed, 'bad-chat', [ModelRequest(parts=[UserPromptPart('corrupt_me')])], scope='ada')
+    await _save(unindexed, 'good-chat', [ModelRequest(parts=[UserPromptPart('still_valid_ibis')])], scope='ada')
+
+    async def fail_corrupt(raw: str, *, media_store: MediaStore | None) -> ModelMessage:
+        if 'corrupt_me' in raw:
+            raise ValueError('missing media blob')
+        return await orig_load_message(raw, media_store=media_store)
+
+    monkeypatch.setattr(real_load_message, fail_corrupt)
+    assert await store.reindex_search() == 1
+    # Re-running when only the unreadable entry remains skips the empty batch cleanly and returns 0.
+    assert await store.reindex_search() == 0
+    assert [
+        m.conversation_id
+        for m in await source.search('still_valid_ibis', conversation_id=None, run_id=None, limit=5, context_lines=0)
+    ] == ['good-chat']
+
+
+async def test_unindexed_writer_delete_cleans_up_search_index(tmp_path: Path) -> None:
+    # SQLite: AFTER DELETE trigger cleans up even when an unindexed store deletes.
+    db_path = tmp_path / 'cleanup.db'
+    indexed_sqlite = SqliteConversationStore(database=db_path, search_index=True)
+    plain_sqlite = SqliteConversationStore(database=db_path, search_index=False)
+    await _save(indexed_sqlite, 'gone', _turn('temporary_fox', 'bye'), scope='ada')
+    await plain_sqlite.delete('gone', scope='ada')
+    with closing(sqlite3.connect(db_path)) as conn:
+        assert conn.execute('SELECT count(*) FROM conversation_entry_search').fetchone() == (0,)
+    source = ConversationStoreHistorySource(indexed_sqlite, conversation_scope='ada')
+    assert await source.search('temporary_fox', conversation_id=None, run_id=None, limit=5, context_lines=0) == []
+
+    # Postgres (SqlitePool with FK enforcement): ON DELETE CASCADE cleans up when an unindexed store deletes.
+    pool = SqlitePool()
+    pool.db.execute('PRAGMA foreign_keys = ON')
+    indexed_pg = PostgresConversationStore(pool, table='clean', search_index=True)
+    plain_pg = PostgresConversationStore(pool, table='clean', search_index=False)
+    await _save(indexed_pg, 'gone', [ModelRequest(parts=[UserPromptPart('temporary_fox')])], scope='ada')
+    assert await pool.count_rows('clean_conv_entry_search') == 1
+    await plain_pg.delete('gone', scope='ada')
+    assert await pool.count_rows('clean_conv_entry_search') == 0
+    pool.close()
+
+
+async def test_indexed_edge_cases_operators_windows_batches_and_concurrent_delete(
+    indexed_fixture: _IndexedFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = indexed_fixture.store
+    source = ConversationStoreHistorySource(store, conversation_scope='ada')
+
+    # Empty store, punctuation-only query, and limit=0.
+    empty = await source.search('zebra', conversation_id=None, run_id=None, limit=5, context_lines=0)
+    assert empty == [] and empty.searched_messages == 0 and empty.total_messages == 0
+
+    # FTS5/tsquery operator words and timestamp=None messages.
+    await _save(
+        store,
+        'ops',
+        [
+            ModelRequest(parts=[UserPromptPart('AND OR NOT NEAR operator_word')], timestamp=None),
+            ModelRequest(parts=[UserPromptPart('neighbor_one operator_word')], timestamp=None),
+            ModelRequest(parts=[UserPromptPart('far_away_one')], timestamp=None),
+            ModelResponse(parts=[TextPart('ok')]),
+        ],
+        scope='ada',
+    )
+    assert await source.search('!!!', conversation_id=None, run_id=None, limit=5, context_lines=0) == []
+    assert await source.search('AND OR NOT NEAR', conversation_id=None, run_id=None, limit=0, context_lines=0) == []
+    # Overlapping window around message 0 covers message 1, so only 1 match is emitted;
+    # non-overlapping query with context_lines=0 hits the loaded_cache on the second message.
+    op_hits = await source.search('operator_word', conversation_id=None, run_id=None, limit=5, context_lines=2)
+    assert len(op_hits) == 1
+    assert op_hits[0].conversation_id == 'ops'
+    both_hits = await source.search('operator_word', conversation_id=None, run_id=None, limit=5, context_lines=0)
+    assert len(both_hits) == 2
+    assert await source.search('AND OR NOT NEAR', conversation_id=None, run_id=None, limit=5, context_lines=0) != []
+
+    # Multi-batch materialization (>20 candidates) + concurrent conversation deletion between Stage 1 and Stage 2.
+    for i in range(25):
+        await _save(store, f'batch-{i}', _turn(f'shared_ibex item {i}', 'ok'), scope='ada')
+
+    real_load = store.load_entries
+
+    async def drop_first_loaded(conversation_id: str, *, scope: str | None = None) -> list[ConversationEntry] | None:
+        if conversation_id == 'batch-24':
+            return None
+        return await real_load(conversation_id, scope=scope)
+
+    monkeypatch.setattr(store, 'load_entries', drop_first_loaded)
+    many = await source.search('shared_ibex', conversation_id=None, run_id=None, limit=22, context_lines=0)
+    assert len(many) == 22
+    assert all(m.conversation_id != 'batch-24' for m in many)
+
+    # Cached conversation whose entries shifted so entry_id is absent in prepared positions.
+    async def empty_entries(conversation_id: str, *, scope: str | None = None) -> list[ConversationEntry] | None:
+        return []
+
+    monkeypatch.setattr(store, 'load_entries', empty_entries)
+    assert await source.search('shared_ibex', conversation_id=None, run_id=None, limit=5, context_lines=0) == []
+
+
+async def test_sqlite_conversation_search_index_coexists_with_step_store_fts(tmp_path: Path) -> None:
+    """`SqliteConversationStore(search_index=True)` and `SqliteIndexedHistorySource` share one DB without table collisions."""
+    db_path = tmp_path / 'shared.db'
+    conv_store = SqliteConversationStore(database=db_path, search_index=True)
+    step_store = SqliteStepStore(database=db_path)
+    step_source = SqliteIndexedHistorySource(step_store)
+
+    await _save(conv_store, 'c1', _turn('coexist_badger', 'ok'), scope='ada')
+    conv_source = ConversationStoreHistorySource(conv_store, conversation_scope='ada')
+    assert [
+        m.conversation_id
+        for m in await conv_source.search('coexist_badger', conversation_id=None, run_id=None, limit=5, context_lines=0)
+    ] == ['c1']
+    assert await step_source.search('coexist_badger', conversation_id=None, run_id=None, limit=5, context_lines=0) == []
+
+
+async def test_direct_conversation_search_with_store_and_per_run_scoping(tmp_path: Path) -> None:
+    store = SqliteConversationStore(database=tmp_path / 'direct.db', search_index=True)
+    await _save(store, 'ada-chat', _turn('direct_koala for ada', 'ok'), scope='ada')
+    await _save(store, 'bob-chat', _turn('direct_koala for bob', 'ok'), scope='bob')
+
+    # Sync callable resolver + concurrent tenants on one shared Agent.
+    agent: Agent[str, str] = Agent(
+        _search_model('direct_koala'),
+        deps_type=str,
+        capabilities=[ConversationSearch[str](store, conversation_scope=lambda ctx: ctx.deps, scope='all')],
+    )
+    ada_res, bob_res = await asyncio.gather(agent.run('find', deps='ada'), agent.run('find', deps='bob'))
+    ada_text, bob_text = _tool_return(ada_res.all_messages()), _tool_return(bob_res.all_messages())
+    assert 'ada-chat' in ada_text and 'bob-chat' not in ada_text
+    assert 'bob-chat' in bob_text and 'ada-chat' not in bob_text
+
+    # Static conversation_scope=None searches all owners.
+    all_agent = Agent(
+        _search_model('direct_koala'),
+        capabilities=[ConversationSearch(store, conversation_scope=None, scope='all')],
+    )
+    all_text = _tool_return((await all_agent.run('find')).all_messages())
+    assert 'ada-chat' in all_text and 'bob-chat' in all_text
+
+
+def test_direct_conversation_search_validation_precedence_and_combine() -> None:
+    store = InMemoryConversationStore()
+
+    # Missing conversation_scope fails closed.
+    with pytest.raises(UserError, match='requires `conversation_scope=`'):
+        ConversationSearch(store, scope='all')
+
+    # conversation_scope forbidden on non-store sources.
+    with pytest.raises(UserError, match='only be set when passing a `ConversationStore`'):
+        ConversationSearch(SnapshotHistorySource(InMemoryStepStore()), conversation_scope='ada')
+    with pytest.raises(UserError, match='only be set when passing a `ConversationStore`'):
+        ConversationSearch(ConversationStoreHistorySource(store, conversation_scope='ada'), conversation_scope='ada')
+
+    # Scan-only options still rejected for direct store with a helpful message naming ConversationStoreHistorySource.
+    with pytest.raises(UserError, match='ConversationStoreHistorySource'):
+        ConversationSearch(store, conversation_scope='ada', max_scanned_messages=10)
+
+    # Invalid source type fails closed with UserError.
+    with pytest.raises(UserError, match='expects a `HistorySource`, `SearchableHistorySource`, or `ConversationStore`'):
+        ConversationSearch('not-a-source')  # type: ignore[arg-type]
+
+    # Mutating `cap.source` after construction resolves dynamically.
+    dynamic = ConversationSearch(store, conversation_scope='ada')
+    other_store = InMemoryConversationStore()
+    dynamic.source = other_store
+    resolved = dynamic._resolve_source()  # pyright: ignore[reportPrivateUsage]
+    assert isinstance(resolved, ConversationStoreHistorySource)
+    assert resolved._store is other_store  # pyright: ignore[reportPrivateUsage]
+
+    # Precedence: a class implementing BOTH ConversationStore and SearchableHistorySource keeps its source behavior.
+    class _DualSource(InMemoryConversationStore):
+        async def search(
+            self,
+            query: str,
+            *,
+            conversation_id: str | None,
+            run_id: str | None,
+            limit: int,
+            context_lines: int,
+        ) -> Sequence[HistoryMatch]:
+            return []  # pragma: no cover
+
+    dual = _DualSource()
+    assert isinstance(dual, SearchableHistorySource)
+    cap = ConversationSearch(dual, scope='all')
+    assert cap.source is dual
+    with pytest.raises(UserError, match='only be set when passing a `ConversationStore`'):
+        ConversationSearch(dual, conversation_scope='ada')
+
+    # combine(): equal (store, conversation_scope) deduplicates; differing scopes raise.
+    a1 = ConversationSearch(store, conversation_scope='ada', scope='all')
+    a2 = ConversationSearch(store, conversation_scope='ada', scope='all')
+    b1 = ConversationSearch(store, conversation_scope='bob', scope='all')
+    assert ConversationSearch.combine([a1, a2]) == a1
+    with pytest.raises(UserError):
+        ConversationSearch.combine([a1, b1])
+
+
+async def test_indexed_candidate_and_stage2_caps(
+    indexed_fixture: _IndexedFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = indexed_fixture.store
+    # Old rare hit + many newer common-word hits: IDF-weighted Stage-1 ordering must keep the rare hit inside the cap.
+    await _save(
+        store,
+        'old-rare',
+        _turn('rare_beluga archived note', 'ok', timestamp=datetime(2025, 1, 1, tzinfo=UTC)),
+        scope='ada',
+    )
+    for i in range(5):
+        await _save(
+            store,
+            f'cap-{i}',
+            _turn(f'the common_term unique_{i}', 'ok', timestamp=datetime(2026, 8, i + 1, tzinfo=UTC)),
+            scope='ada',
+        )
+
+    source = ConversationStoreHistorySource(store, conversation_scope='ada')
+    # Multi-term query where neither term exists hits the zero-df fast path cleanly.
+    assert (
+        await source.search('absent_alpha absent_beta', conversation_id=None, run_id=None, limit=5, context_lines=0)
+        == []
+    )
+    # Multi-term query where only one term exists skips IDF sum cleanly.
+    only_one = await source.search(
+        'rare_beluga absent_beta', conversation_id=None, run_id=None, limit=5, context_lines=0
+    )
+    assert [m.conversation_id for m in only_one] == ['old-rare']
+
+    # Stage-1 candidate cap bounds fetched rows, reports partial coverage, AND preserves the old rare hit over newer 'the' rows.
+    monkeypatch.setattr('pydantic_ai_harness.conversation_store._sqlite.MAX_INDEX_CANDIDATES', 2)
+    monkeypatch.setattr('pydantic_ai_harness.conversation_store._postgres.MAX_INDEX_CANDIDATES', 2)
+    rare_over_common = await source.search(
+        'the rare_beluga', conversation_id=None, run_id=None, limit=10, context_lines=0
+    )
+    assert rare_over_common.total_messages is None
+    assert rare_over_common[0].conversation_id == 'old-rare'
+    assert len(rare_over_common) == 2
+
+    capped = await source.search('common_term', conversation_id=None, run_id=None, limit=10, context_lines=0)
+    assert len(capped) == 2
+    assert capped.total_messages is None
+
+    # Stage-2 conversation load cap bounds loaded conversations, reports partial coverage, and still matches cached convs.
+    monkeypatch.setattr('pydantic_ai_harness.conversation_store._sqlite.MAX_INDEX_CANDIDATES', 2_000)
+    monkeypatch.setattr('pydantic_ai_harness.conversation_store._postgres.MAX_INDEX_CANDIDATES', 2_000)
+    monkeypatch.setattr('pydantic_ai_harness.conversation_search._store_source._MAX_STAGE2_CONVERSATIONS', 2)
+    loaded_ids: list[str] = []
+    real_load = store.load_entries
+
+    async def count_loads(conversation_id: str, *, scope: str | None = None) -> list[ConversationEntry] | None:
+        loaded_ids.append(conversation_id)
+        return await real_load(conversation_id, scope=scope)
+
+    monkeypatch.setattr(store, 'load_entries', count_loads)
+    stage2_capped = await source.search('common_term', conversation_id=None, run_id=None, limit=2, context_lines=0)
+    assert len(loaded_ids) == 2
+    assert len(stage2_capped) == 2
+    # When limit=10 exceeds _MAX_STAGE2_CONVERSATIONS=2, max_stage2 scales up to limit so all 5 match without capping.
+    loaded_ids.clear()
+    stage2_scaled = await source.search('common_term', conversation_id=None, run_id=None, limit=10, context_lines=0)
+    assert len(stage2_scaled) == 5
+    assert stage2_scaled.total_messages == stage2_scaled.searched_messages
+    # When limit=2 and first 2 loaded conversations contain rewritten-away hits, Stage 2 caps at 2 loaded conversations
+    # and reports total_messages=None.
+    await _save(
+        store,
+        'rewritten-a',
+        [
+            ModelRequest(
+                parts=[StatePart(key='k', content='ghost_cap_term', source=UserSource(), on_change='rewrite')]
+            ),
+            ModelRequest(parts=[StatePart(key='k', content='clean_a', source=UserSource(), on_change='rewrite')]),
+        ],
+        scope='ada',
+    )
+    await _save(
+        store,
+        'rewritten-b',
+        [
+            ModelRequest(
+                parts=[StatePart(key='k', content='ghost_cap_term', source=UserSource(), on_change='rewrite')]
+            ),
+            ModelRequest(parts=[StatePart(key='k', content='clean_b', source=UserSource(), on_change='rewrite')]),
+        ],
+        scope='ada',
+    )
+    await _save(store, 'real-c', _turn('ghost_cap_term live_c', 'ok'), scope='ada')
+    loaded_ids.clear()
+    ghost_capped = await source.search('ghost_cap_term', conversation_id=None, run_id=None, limit=2, context_lines=0)
+    assert len(loaded_ids) == 2
+    assert ghost_capped.total_messages is None
+
+
+async def test_postgres_caller_connection_search_index() -> None:
+    pool = SqlitePool()
+    async with pool.acquire() as connection:
+        store = PostgresConversationStore(connection=connection, table='caller', search_index=True)
+        await _save(store, 'c1', _turn('caller_conn_ferret', 'ok'), scope='ada')
+        source = ConversationStoreHistorySource(store, conversation_scope='ada')
+        hits = await source.search('caller_conn_ferret', conversation_id=None, run_id=None, limit=5, context_lines=0)
+        assert [m.conversation_id for m in hits] == ['c1']
+    pool.close()
+
+
+def test_index_helper_edge_cases() -> None:
+    assert fts5_or_query(['foo', 'bar"baz']) == '"foo" OR "bar""baz"'
+    assert postgres_or_tsquery(['foo', "bar'baz"]) == "'foo' | 'bar''baz'"
+    empty = IndexedSearchResult(candidates=[], indexed_live=0, total_live=0, searchable_live=0, sum_doc_len=0)
+    assert rank_indexed_candidates(['foo'], empty, Bm25Params(k1=1.5, b=0.75)) == []
+    # Word-boundary truncation drops a word split across MAX_INDEXED_CHARS and keeps a word ending at the boundary.
+    split_word = ('a ' * (MAX_INDEXED_CHARS // 2 - 2)) + 'splitword'
+    assert len(split_word) > MAX_INDEXED_CHARS
+    assert 'split' not in rendered_index_tokens(split_word)
+    assert 'splitword' not in rendered_index_tokens(split_word)
+    exact_boundary = ('a' * (MAX_INDEXED_CHARS - 5)) + ' tail ' + 'after'
+    assert 'tail' in rendered_index_tokens(exact_boundary)
+    assert 'after' not in rendered_index_tokens(exact_boundary)
+    # Message with no timestamp anywhere returns created_at=None cleanly.
+    no_ts_entry = ConversationEntry(parent_id=None, message=ModelRequest(parts=[], timestamp=None))
+    row = index_entry(no_ts_entry)
+    assert row.created_at is None and row.doc_len == 0 and row.tokens == '' and row.unique_tokens == []

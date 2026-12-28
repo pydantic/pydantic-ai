@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 from datetime import timedelta
 from uuid import uuid4
 
@@ -35,6 +36,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness import ConversationSearch, ToolBudgets
 from pydantic_ai_harness.conversation_search import ConversationStoreHistorySource, SnapshotHistorySource
+from pydantic_ai_harness.conversation_store import SqliteConversationStore
 from pydantic_ai_harness.step_persistence import InMemoryStepStore
 from tests.harness._temporal import ignore_source_reads_left_open, skip_temporal_sandbox_on_314
 from tests.temporal_utils import temporal_dev_server_cache_dir
@@ -82,6 +84,21 @@ scoped_store_agent = Agent(
 )
 
 
+_indexed_store = SqliteConversationStore(
+    connection=sqlite3.connect(':memory:', check_same_thread=False, isolation_level=None),
+    search_index=True,
+)
+direct_indexed_agent = Agent(
+    FunctionModel(_echo_search_model),
+    name='direct_indexed_store_search',
+    deps_type=str,
+    capabilities=[
+        ConversationSearch[str](_indexed_store, conversation_scope=lambda ctx: ctx.deps, scope='all'),
+        TemporalDurability(),
+    ],
+)
+
+
 budgeted_agent = _agent('budgeted_search', ToolBudgets(per_tool={'search_conversation_history': 3}))
 deferred_agent = _agent('deferred_search', Capability(id='billing', description='Billing tools.', defer_loading=True))
 
@@ -113,6 +130,15 @@ class ScopedStoreSearchWorkflow(PydanticAIWorkflow):
         return (await scoped_store_agent.run('find zebra', deps=tenant)).output
 
 
+@workflow.defn
+class DirectIndexedStoreSearchWorkflow(PydanticAIWorkflow):
+    __pydantic_ai_agents__ = [direct_indexed_agent]
+
+    @workflow.run
+    async def run(self, tenant: str) -> str:
+        return (await direct_indexed_agent.run('find zebra', deps=tenant)).output
+
+
 async def test_search_under_temporal() -> None:
     await _scoped_store.save(
         Conversation(
@@ -128,7 +154,26 @@ async def test_search_under_temporal() -> None:
         ),
         scope='bob',
     )
-    workflows = [BudgetedSearchWorkflow, DeferredSearchWorkflow, ScopedStoreSearchWorkflow]
+    await _indexed_store.save(
+        Conversation(
+            conversation_id='ada-indexed',
+            messages=[ModelRequest(parts=[UserPromptPart('zebra for ada')]), ModelResponse(parts=[TextPart('ok')])],
+        ),
+        scope='ada',
+    )
+    await _indexed_store.save(
+        Conversation(
+            conversation_id='bob-indexed',
+            messages=[ModelRequest(parts=[UserPromptPart('zebra for bob')]), ModelResponse(parts=[TextPart('ok')])],
+        ),
+        scope='bob',
+    )
+    workflows = [
+        BudgetedSearchWorkflow,
+        DeferredSearchWorkflow,
+        ScopedStoreSearchWorkflow,
+        DirectIndexedStoreSearchWorkflow,
+    ]
     runner = SandboxedWorkflowRunner(
         restrictions=SandboxRestrictions.default.with_passthrough_modules(__name__, 'annotated_types', 'coverage')
     )
@@ -161,6 +206,24 @@ async def test_search_under_temporal() -> None:
                 task_queue='search',
                 execution_timeout=timedelta(seconds=60),
             )
+            ada_indexed = await client.execute_workflow(
+                DirectIndexedStoreSearchWorkflow.__name__,
+                'ada',
+                result_type=str,
+                id=uuid4().hex,
+                task_queue='search',
+                execution_timeout=timedelta(seconds=60),
+            )
+            bob_indexed = await client.execute_workflow(
+                DirectIndexedStoreSearchWorkflow.__name__,
+                'bob',
+                result_type=str,
+                id=uuid4().hex,
+                task_queue='search',
+                execution_timeout=timedelta(seconds=60),
+            )
     assert outputs == ['ok', 'ok']
     assert 'ada-chat' in ada_out and 'bob-chat' not in ada_out
     assert 'bob-chat' in bob_out and 'ada-chat' not in bob_out
+    assert 'ada-indexed' in ada_indexed and 'bob-indexed' not in ada_indexed
+    assert 'bob-indexed' in bob_indexed and 'ada-indexed' not in bob_indexed

@@ -17,6 +17,8 @@ from collections.abc import AsyncIterator
 
 import pytest
 
+from pydantic_ai import Conversation, ModelRequest, ModelResponse, TextPart, UserPromptPart
+from pydantic_ai_harness.conversation_search import ConversationStoreHistorySource
 from pydantic_ai_harness.conversation_store import PostgresConversationStore
 from pydantic_ai_harness.media import PostgresPool
 from tests.harness._postgres_live import count_rows, live_tables
@@ -65,3 +67,102 @@ class TestLivePostgresConversationStoreOnACallerConnection(ConversationStoreCont
     async def backend(self) -> AsyncIterator[Backend]:
         async with live_tables() as (pool, prefix), pool.acquire() as connection:
             yield _backend(PostgresConversationStore(connection=connection, table=prefix), pool, prefix)
+
+
+async def test_live_postgres_search_index() -> None:
+    """Real PostgreSQL `array_to_tsvector`, `GIN (tsv)`, `::tsquery`, `ON DELETE CASCADE`, and `reindex_search`."""
+    async with live_tables() as (pool, prefix):
+        unindexed = PostgresConversationStore(pool, table=prefix, search_index=False)
+        await unindexed.save(
+            Conversation(
+                conversation_id='legacy',
+                messages=[
+                    ModelRequest(parts=[UserPromptPart('legacy_pg_narwhal before index')]),
+                    ModelResponse(parts=[TextPart('ok')]),
+                ],
+            ),
+            scope='ada',
+        )
+
+        indexed = PostgresConversationStore(pool, table=prefix, search_index=True)
+        await indexed.save(
+            Conversation(
+                conversation_id='ada-live',
+                messages=[
+                    ModelRequest(
+                        parts=[UserPromptPart('postgres_cluster AND alpha\x00beta ' + ('x' * 300) + ' clean_term')]
+                    ),
+                    ModelResponse(parts=[TextPart('ok')]),
+                ],
+            ),
+            scope='ada',
+        )
+        await indexed.save(
+            Conversation(
+                conversation_id='bob-live',
+                messages=[
+                    ModelRequest(parts=[UserPromptPart('postgres_cluster secret for bob')]),
+                    ModelResponse(parts=[TextPart('ok')]),
+                ],
+            ),
+            scope='bob',
+        )
+
+        assert await indexed.reindex_search() == 2
+        assert await indexed.reindex_search() == 0
+
+        ada_source = ConversationStoreHistorySource(indexed, conversation_scope='ada')
+        hits = await ada_source.search(
+            'postgres_cluster alpha beta', conversation_id=None, run_id=None, limit=5, context_lines=0
+        )
+        assert [m.conversation_id for m in hits] == ['ada-live']
+        assert hits.searched_messages == hits.total_messages == 4
+        # NUL bytes separate adjacent tokens rather than concatenating them.
+        assert await ada_source.search('alphabeta', conversation_id=None, run_id=None, limit=5, context_lines=0) == []
+
+        legacy_hits = await ada_source.search(
+            'legacy_pg_narwhal', conversation_id=None, run_id=None, limit=5, context_lines=0
+        )
+        assert [m.conversation_id for m in legacy_hits] == ['legacy']
+
+        # An unindexed writer deleting a conversation cascades and cleans up `{table}_conv_entry_search`.
+        await unindexed.delete('ada-live', scope='ada')
+        assert await count_rows(pool, f'{prefix}_conv_entry_search') == 4
+        assert (
+            await ada_source.search('postgres_cluster', conversation_id=None, run_id=None, limit=5, context_lines=0)
+            == []
+        )
+
+        # Uncommitted delete on another connection must not block or abort `reindex_search()` (`FOR KEY SHARE SKIP LOCKED`).
+        [doomed] = await unindexed.save(
+            Conversation(
+                conversation_id='race-deleting',
+                messages=[ModelRequest(parts=[UserPromptPart('doomed_otter')])],
+            ),
+            scope='ada',
+        )
+        await unindexed.save(
+            Conversation(
+                conversation_id='race-surviving',
+                messages=[ModelRequest(parts=[UserPromptPart('surviving_otter')])],
+            ),
+            scope='ada',
+        )
+        async with pool.acquire() as deleter, deleter.transaction():
+            await deleter.execute(
+                f'DELETE FROM {prefix}_conv_records WHERE conversation_id = $1',
+                'race-deleting',
+            )
+            await deleter.execute(
+                f'DELETE FROM {prefix}_conv_entries WHERE id = $1',
+                doomed.id,
+            )
+            # While the delete transaction holds its row lock uncommitted, reindex skips the locked row and indexes the survivor.
+            assert await indexed.reindex_search() == 1
+        assert await count_rows(pool, f'{prefix}_conv_entry_search') == 5
+        assert [
+            m.conversation_id
+            for m in await ada_source.search(
+                'surviving_otter', conversation_id=None, run_id=None, limit=5, context_lines=0
+            )
+        ] == ['race-surviving']

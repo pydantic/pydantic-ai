@@ -250,6 +250,10 @@ store takes the same connection arguments as the matching step store and can sha
 - `list_conversations(scope=..., limit=...)` lists the most recently saved first.
 - `fork(conversation_id, at=...)` starts a new conversation sharing the kept history. `delete` also removes
   the entries no other conversation's history or branches use on SQLite and Postgres; MongoDB keeps them.
+- Opt-in database search index: pass `search_index=True` to `SqliteConversationStore` (SQLite FTS5) or
+  `PostgresConversationStore` (`GIN (tsv)`, no extensions needed) so `ConversationSearch(store, conversation_scope=...)`
+  queries the database index and loads only the winning conversations. Call `await store.reindex_search()` once to
+  backfill existing rows.
 - The browser-oriented store Pax uses is `step_persistence.conversations.SqliteSessionStore`, formerly
   `SqliteConversationStore` there.
 
