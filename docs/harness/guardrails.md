@@ -547,7 +547,7 @@ Adding `StreamGuardrail` makes `run()` and `run_sync()` stream every model reque
 
 ## Durable execution
 
-In a durable workflow or flow (Temporal, DBOS, Prefect), each guard chain is a durable operation, checkpointed as `<agent>__capability__<id>.guard` (and `.result_guard` for a `ToolGuardrail` result guard). Replay reuses the recorded verdict, so a classifier is paid for once. On DBOS in parallel mode, the default, a run resumed after a crash can mix up the steps `ToolGuardrail` records between parallel tool calls, so set `parallel_execution_mode='sequential'` ([Parallel Tool Execution](dbos.md#parallel-tool-execution)).
+In a durable workflow or flow (Temporal, DBOS, Prefect), each guard chain is a durable operation, checkpointed as `<agent>__capability__<id>.guard` (and `.result_guard` for a `ToolGuardrail` result guard). Replay reuses the recorded verdict, so a classifier is paid for once. On DBOS in parallel mode, the default, a run without a [workspace](../workspace.md) that is resumed after a crash can mix up the steps `ToolGuardrail` records between parallel tool calls, so set `parallel_execution_mode='sequential'`. With a workspace, set it too if a `ToolGuardrail` has a `result_guard`, which also screens the message of a failed tool ([Parallel Tool Execution](dbos.md#parallel-tool-execution)).
 
 - The guarded value and the verdict cross the engine's serializer, so keep them serializable.
 - An `InputGuardrail(parallel=True)` guard runs in a [unit of its own](dbos.md#parallel-tool-execution) on DBOS, Absurd and pgtask, which number steps in the order they start, so recovery can't swap its steps with the model request's. On AWS Lambda and Hatchet, which can't, it runs before the model request, as in sequential mode.

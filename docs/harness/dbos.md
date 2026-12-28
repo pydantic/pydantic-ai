@@ -551,7 +551,7 @@ It's equivalent to the behavior of [`with agent.parallel_tool_call_execution_mod
 
 !!! warning "Capabilities that record steps during a tool call"
 
-    A run resumed after a crash can mix up the steps these capabilities record between parallel tool calls:
+    In a run without a [workspace](../workspace.md), a run resumed after a crash can mix up the steps these capabilities record between parallel tool calls:
 
     - [`ToolOutputLimits`](tool-output-limits.md), when it spills or summarizes
     - [`ToolGuardrail`](guardrails.md) with a `guard` or `result_guard`
@@ -561,6 +561,8 @@ It's equivalent to the behavior of [`with agent.parallel_tool_call_execution_mod
     - your own capability that calls a [`durable_operation`][pydantic_ai.capabilities.durable_operation] from a tool hook
 
     With any of them, set `parallel_execution_mode='sequential'` on [`DBOSDurability`][pydantic_ai.durable_exec.dbos.DBOSDurability], which runs tool calls one at a time.
+
+    With a workspace, each of those parallel calls gets a workflow of its own, as described below. A step recorded in `wrap_tool_execute` can still be in the run's workflow, such as when `ToolGuardrail`'s `result_guard` screens the message of a failed tool, or your own capability records one there. Set sequential mode for those too.
 
 Some work is known to run alongside other work, so it runs in a workflow of its own: the tool calls of a response that run at the same time when the run has a [workspace](../workspace.md) (each makes workspace calls, which are steps), a [`DynamicWorkflow`](../harness/dynamic-workflow.md) sub-agent call, and an `InputGuardrail(parallel=True)` guard ([#14500](https://github.com/pydantic/pydantic-ai/issues/14500)). A call that runs in a [child workflow](#child-workflows) of its own keeps it. Before the work starts, it gets a step of the run's workflow, `<agent>__concurrent_unit`, in dispatch order; its own workflow, `<run workflow ID>-unit-<digest of the work's key>`, is run from that step, which records its result. Its own steps, including its workspace calls and a nested agent run's, are numbered in its own workflow. Recovery and a fork replay the step, or attach to the work's workflow by its ID. `DBOSDurability` registers the `<agent>__concurrent_unit` workflow only for an agent built with a workspace capability or a capability that runs such work, such as `DynamicWorkflow` or `InputGuardrail(parallel=True)` ([`runs_concurrent_work`][pydantic_ai.capabilities.DurableTraits.runs_concurrent_work]). DBOS computes one application version from every workflow registered in the process, so an application with none of these keeps its version, and one with any of them gets a new version (see the warning below). A `DynamicWorkflow` sub-agent built with none runs its unit in its orchestrator's workflow. A workspace given per run to an agent built without one is refused, as before.
 
