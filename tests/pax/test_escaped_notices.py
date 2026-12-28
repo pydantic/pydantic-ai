@@ -218,6 +218,7 @@ def test_settings_menu_value_column(tmp_path: Path) -> None:
 
     context, _ = make_context(tmp_path)
     plain, escaped, _ = FieldMenu(Source(context)).items()
+    assert escaped.label == f'{SHOWN:<24} value'
     assert plain.label.index('value') == escaped.label.index('value')
 
 
