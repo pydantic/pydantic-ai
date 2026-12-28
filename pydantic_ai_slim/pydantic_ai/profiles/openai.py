@@ -759,9 +759,10 @@ class OpenAIModelProfile(ModelProfile, total=False):
     When enabled, `OpenAIResponsesModel` sends a request refused with a 400 once more, without continuing from any
     cut-off response, if `openai_previous_response_id='auto'` continued from one. This doesn't apply to background
     responses or over a WebSocket. `OpenAIProvider` enables it. The Codex, ChatGPT and Gateway Doubleword profiles, and
-    Muse models reached through `OpenAIProvider`, turn it off, and `OpenAIResponsesModel` turns it off for an Azure OpenAI client. `openai_model_profile` leaves it off.
-    The refusal was reproduced on the OpenAI API only. `OpenAIProvider(base_url=...)` keeps the flag, as a proxy to OpenAI should; to
-    raise the refusal instead, pass `profile=OpenAIModelProfile(openai_responses_rejects_cut_off_previous_response=False)`."""
+    Muse models reached through `OpenAIProvider`, turn it off, and `OpenAIResponsesModel` turns it off for an Azure
+    OpenAI client. `openai_model_profile` leaves it off. The refusal was reproduced on the OpenAI API only.
+    `OpenAIProvider(base_url=...)` keeps the flag, as a proxy to OpenAI should; to raise the refusal instead, pass
+    `profile=OpenAIModelProfile(openai_responses_rejects_cut_off_previous_response=False)`."""
 
     openai_responses_background_items_expire: bool
     """Whether the API deletes a background response's stored items soon after it completes.
