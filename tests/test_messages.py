@@ -2571,6 +2571,11 @@ def test_tool_return_callable_selection_over_list_content_raises(argument: str):
 _UNFILTERED_CONTENT: list[Any] = ['text', b'x', 3, True, None, {}, [], {1}]
 _IGNORED_SELECTIONS: list[tuple[Any, str, Any, Any]] = [
     *[(content, argument, _any_key, content) for content in _UNFILTERED_CONTENT for argument in ('include', 'exclude')],
+    ({'a': 1}, 'include', {'a': _any_key}, {'a': 1}),
+    ({'a': 1}, 'exclude', {'a': _any_key}, {'a': 1}),
+    ({'a': {}}, 'exclude', {'a': _any_key}, {'a': {}}),
+    ({'a': 1}, 'include', {'z': _any_key}, {}),
+    ({'a': 1}, 'exclude', {'z': _any_key}, {'a': 1}),
 ]
 
 
