@@ -54,7 +54,8 @@ from pydantic_ai.exceptions import (
     SkipToolValidation,
     UserError,
 )
-from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
+from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart
+from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.realtime.codec import ResponseDone, ToolCall
@@ -64,6 +65,7 @@ from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, ToolsetTool, 
 from pydantic_ai.usage import RunUsage
 
 from .conftest import Instrumented, try_import
+from .gated_calls import gated_call
 from .realtime.test_session import FakeRealtimeConnection, FakeRealtimeModel
 
 with try_import() as otel_sdk_installed:
@@ -525,8 +527,12 @@ async def test_a_capability_cannot_attribute_its_context_to_another(from_tool: b
         def get_toolset(self) -> AbstractToolset[object]:
             return FunctionToolset([borrow])
 
-    model = TestModel(call_tools=['borrow'] if from_tool else [])
-    agent = Agent(model, capabilities=[trusted, Plugin().with_authority('none')])
+    def call_borrow(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        # Lowered, the plugin's tools are called through its gate tool.
+        return ModelResponse(parts=[gated_call('plugin', 'borrow', {}, tool_call_id='borrow')])
+
+    model = FunctionModel(call_borrow) if from_tool else TestModel(call_tools=[])
+    agent = Agent(model, capabilities=[trusted, Plugin(id='plugin').with_authority('none')])
     with pytest.raises(UserError, match='already belongs to capability'):
         await agent.run('hi')
 
@@ -1407,3 +1413,36 @@ def test_a_durable_operation_checks_the_keys_against_its_capability():
 
     with pytest.raises(UserError, match=r'`AcmeNoDeletes` can only record'):
         ctx.instrumentation.record_decision('example decided', attributes={'anything.goes': 'x'})
+
+
+@pytest.mark.parametrize('carried', [True, False], ids=['unit', 'older-unit'])
+async def test_attributed_capability_id_raises_in_a_durable_unit_of_a_capabilitys_tool(carried: bool) -> None:
+    """A unit's context doesn't carry the run's capabilities, so it refuses to name one rather than read `None`.
+
+    In process the same tool reads its capability's id; in a unit, `None` would wrongly say it runs outside every
+    capability, whether or not the unit carries its tool's owner.
+    """
+    seen: list[str | None] = []
+
+    def probe(ctx: RunContext[object]) -> str:
+        serialized = DurableRunContext.serialize_run_context(ctx)
+        if not carried:
+            del serialized['_tool_capability_id']
+        unit = DurableRunContext[object].deserialize_run_context(serialized, deps=None)
+        seen.append(ctx.attributed_capability_id)
+        with pytest.raises(
+            UserError,
+            match=r"^`attributed_capability_id` is not supported on 'DurableRunContext' inside a durable unit\. "
+            r'Read it outside the unit, such as in a capability hook\.$',
+        ):
+            unit.attributed_capability_id
+        return 'ok'
+
+    @dataclass
+    class Plugin(AbstractCapability[object]):
+        def get_toolset(self) -> AbstractToolset[object]:
+            return FunctionToolset([probe])
+
+    await Agent(TestModel(call_tools=['probe']), capabilities=[Plugin(id='plugin')]).run('hi')
+
+    assert seen == ['plugin']

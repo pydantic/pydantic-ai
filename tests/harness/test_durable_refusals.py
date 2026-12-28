@@ -1,8 +1,8 @@
-"""Every durable engine's durability capability is refused by `PlaywrightBrowser`, `CDPBrowser`, `Peers` and `IPythonCodeMode`.
+"""Every durable engine's durability capability is refused by `PlaywrightBrowser`, `CDPBrowser` and `IPythonCodeMode`.
 
-Each of the four holds an in-process resource a durable engine can neither record nor replay, so it refuses an agent
+Each of the three holds an in-process resource a durable engine can neither record nor replay, so it refuses an agent
 with a durability capability when the agent is built, in a `UserError` naming the engine. None of that needs a
-browser, a peer, a kernel or an engine server. Each test is skipped, before its body runs, when its engine's SDK
+browser, a kernel or an engine server. Each test is skipped, before its body runs, when its engine's SDK
 isn't installed.
 
 The last test pins, for every engine, what `ctx.durability` says a run can do while it waits, so a new engine has to
@@ -27,7 +27,6 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import RunDurability
 from pydantic_ai_harness.cdp_browser import CDPBrowser
-from pydantic_ai_harness.peers import InMemoryPeerNetwork, Peers
 from tests.conftest import try_import
 
 with try_import() as imports_successful:
@@ -124,7 +123,6 @@ ENGINES = [pytest.param(engine, marks=_needs_sdk(engine)) for engine in _SDKS]
 _REFUSING: dict[str, Callable[[], AbstractCapability[None]]] = {
     'PlaywrightBrowser': lambda: PlaywrightBrowser(),
     'CDPBrowser': CDPBrowser,
-    'Peers': lambda: Peers[None](InMemoryPeerNetwork()),
     'IPythonCodeMode': lambda: IPythonCodeMode[None](),
 }
 """Each capability that refuses durable execution, built offline."""
@@ -134,7 +132,6 @@ _REASONS: dict[str, Callable[[DurabilityEngineSpec], str]] = {
         f'a live Chromium browser cannot survive {spec.durable_unit_noun} replay or worker restart'
     ),
     'CDPBrowser': lambda spec: f'a live Chrome cannot survive {spec.durable_unit_noun} replay or worker restart',
-    'Peers': lambda _: 'inbox reads and peer sends are not recorded, so a replay could deliver different messages',
     'IPythonCodeMode': lambda _: "a kernel's state cannot be replayed",
 }
 """Why each capability refuses, in the engine's words for its durable unit."""
@@ -188,12 +185,13 @@ _WAITS: dict[_Engine, tuple[bool, bool]] = {
     'absurd': (True, False),
     # A signal ends the wait, but waiting raises `TaskSuspended`, which ends the run.
     'pgtask': (True, False),
-    # No waiter yet; a timer yields the orchestration, which the SDK replays with its tasks on the next dispatch.
-    'azure_durable_task': (False, True),
+    # An SDK external event ends the wait; a wait, like a timer, yields the orchestration, which the SDK replays
+    # with its tasks on the next dispatch.
+    'azure_durable_task': (True, True),
     # No waiter: Render has no wait for an outside event. A sleep is a plain sleep in the task's process.
     'render': (False, True),
-    # No waiter yet (#12975); `aio_sleep_for` waits in the durable task's own coroutine.
-    'hatchet': (False, True),
+    # A Hatchet event wakes the durable task, which Hatchet evicts while it waits: its child tasks don't survive that.
+    'hatchet': (True, False),
 }
 """What a run can do while it waits, under each engine."""
 

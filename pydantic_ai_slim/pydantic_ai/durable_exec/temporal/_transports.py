@@ -19,8 +19,7 @@ from pydantic_ai.durable_exec._capability_operation import (
     CapabilityMethodDeclaration,
     CapabilityOperationParams,
     capability_operation_result_type,
-    serialized_with_history_processed,
-    split_history_processed,
+    without_history_processed,
 )
 from pydantic_ai.durable_exec._operation import (
     DynamicToolsetCallToolParams,
@@ -95,11 +94,18 @@ class _FunctionCallTransport(TemporalParameterTransport[ToolsetCallToolParams, t
     def dump(self, params: ToolsetCallToolParams) -> tuple[CallToolParams, Any]:
         assert params.tool is not None
         tool = params.tool
+        refusal = params.ctx._tool_refusal  # pyright: ignore[reportPrivateUsage]
+        serialized = self._durability.run_context_type.serialize_run_context(params.ctx)
+        if refusal is not None and serialized.get('_tool_refusal') != refusal:
+            raise UserError(
+                '`run_context_type.serialize_run_context()` must preserve `_tool_refusal` when a tool call is refused. '
+                'Extend the result of `super().serialize_run_context(ctx)` instead of selecting individual fields.'
+            )
         return (
             CallToolParams(
                 name=params.name,
                 tool_args=params.tool_args,
-                serialized_run_context=self._durability.run_context_type.serialize_run_context(params.ctx),
+                serialized_run_context=serialized,
                 tool_def=tool.tool_def,
                 original_name=tool.original_name if isinstance(tool, FunctionToolsetTool) else None,
             ),
@@ -258,9 +264,7 @@ class _CapabilityOperationTransport(
         return (
             _CapabilityOperationParams(
                 arguments=params.arguments,
-                serialized_run_context=serialized_with_history_processed(
-                    self._durability.run_context_type.serialize_run_context(params.run_context), params
-                ),
+                serialized_run_context=self._durability.run_context_type.serialize_run_context(params.run_context),
                 model_id=params.model_id,
             ),
             params.run_context.deps,
@@ -268,11 +272,10 @@ class _CapabilityOperationTransport(
 
     def load(self, payload: tuple[_CapabilityOperationParams, Any], *, runtime: object) -> CapabilityOperationParams:
         params, deps = payload
-        serialized_run_context, history_processed = split_history_processed(params.serialized_run_context)
-        ctx = self._durability.deserialize_operation_run_context(serialized_run_context, deps)
-        return CapabilityOperationParams(
-            ctx, arguments=params.arguments, model_id=params.model_id, history_processed=history_processed
+        ctx = self._durability.deserialize_operation_run_context(
+            without_history_processed(params.serialized_run_context), deps
         )
+        return CapabilityOperationParams(ctx, arguments=params.arguments, model_id=params.model_id)
 
 
 @dataclass(kw_only=True)

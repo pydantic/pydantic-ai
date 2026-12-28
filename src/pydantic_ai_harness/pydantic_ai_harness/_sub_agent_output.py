@@ -5,10 +5,10 @@ from __future__ import annotations
 from collections.abc import Sequence
 from contextlib import suppress
 from types import UnionType
-from typing import Any, ClassVar, Union, cast, get_args, get_origin
+from typing import Any, Union, cast, get_args, get_origin
 
 from pydantic_ai import DeferredToolRequests, ModelResponse, PendingModelResponse, RunContext
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities import AbstractCapability, DurableTraits
 from pydantic_ai.models import Model, ModelRequestContext
 from pydantic_ai.output import OutputSpec
 
@@ -62,15 +62,27 @@ class ServingModelRecorder(AbstractCapability[Any]):
     request from a batch shared with other runs. The names of that request's output tools are recorded too.
     """
 
+    _telemetry_internal = True
+
     # It only observes the request, so it can be added to a sub-agent run under durable execution too.
-    _safe_at_runtime: ClassVar[bool] = True
+    def durable_traits(self) -> DurableTraits:
+        return DurableTraits(safe_at_runtime=True)
 
     def __init__(self) -> None:
         self.model: Model | None = None
         self.answered_by: str | None = None
         """The model that answered the last request, as `<provider_name>:<model_name>` from the response, falling back
-        to the request model's `system` and `model_name`."""
+        to the request model's `system` and `model_name`; or the model the run switched to since, once a request is
+        sent to it."""
         self.output_tools: frozenset[str] = frozenset()
+
+    async def before_model_request(
+        self, ctx: RunContext[Any], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        model = request_context.model
+        if self.model is not None and model.model_id != self.model.model_id:
+            self.answered_by = f'{model.system}:{model.model_name}'
+        return request_context
 
     async def after_model_request(
         self, ctx: RunContext[Any], *, request_context: ModelRequestContext, response: ModelResponse

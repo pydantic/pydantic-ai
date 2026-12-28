@@ -691,7 +691,8 @@ def test_models_google_does_not_list_for_computer_use_leave_it_out(model_name: s
 
 
 @pytest.mark.parametrize(
-    'model_name', ['gemini-3.8-flash', 'gemini-3.5-flash-lite', 'gemini-4-hydrogen', 'gemini-3-flash-preview']
+    'model_name',
+    ['gemini-3.8-flash', 'gemini-3.5-flash-lite', 'gemini-4-hydrogen', 'gemini-3-flash-preview', 'gemini-helium'],
 )
 def test_computer_use_models_support_it_on_the_gemini_api_only(model_name: str) -> None:
     gemini_api = GoogleModel(model_name, provider=GoogleProvider(api_key='test-key'))

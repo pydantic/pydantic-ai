@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
+from typing import ClassVar
 
 from pydantic_ai import CallToolsNode, DeferredToolRequests, PendingModelResponse, RunContext
 from pydantic_ai._capability_parts import check_operator_text
-from pydantic_ai.capabilities import AbstractCapability, AgentNode, NodeResult
+from pydantic_ai.capabilities import AbstractCapability, AgentNode, CapabilityState, NodeResult
 from pydantic_ai.messages import InstructionCapabilityPart, OperatorSource, OperatorText
 from pydantic_ai.tools import AgentDepsT
 from pydantic_graph import End
@@ -29,6 +30,13 @@ class ReviewRoundPart(InstructionCapabilityPart, namespace='refine_output', name
 
     round: int
     """Which of the run's review rounds it starts, from 1. Never sent to the model."""
+
+
+@dataclass
+class _Rounds:
+    """The review rounds a run has started."""
+
+    started: int = 0
 
 
 @dataclass(kw_only=True)
@@ -56,7 +64,9 @@ class RefineOutput(AbstractCapability[AgentDepsT]):
     instructions: str = DEFAULT_REFINE_OUTPUT_INSTRUCTIONS
     """What the agent is told at the start of each review round."""
 
-    _rounds_started: int = field(default=0, init=False, repr=False, compare=False)
+    # Only `after_node_run` reads and changes it, in the run's own code, which a durable engine replays, so the
+    # default `tool_access='refuse'` keeps it out of every durable unit's payload.
+    _rounds: ClassVar[CapabilityState[_Rounds]] = CapabilityState(_Rounds)
 
     def __post_init__(self) -> None:
         if self.rounds < 1:
@@ -64,7 +74,10 @@ class RefineOutput(AbstractCapability[AgentDepsT]):
         check_operator_text(self.instructions, what='`RefineOutput.instructions`')
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> RefineOutput[AgentDepsT]:
-        """Return a fresh instance, so runs don't share the rounds they used."""
+        """Return a fresh instance, so an instance registered more than once counts each registration's rounds.
+
+        The rounds themselves are per-run capability state, kept for each `for_run` copy apart from the others.
+        """
         return replace(self)
 
     async def after_node_run(
@@ -74,19 +87,20 @@ class RefineOutput(AbstractCapability[AgentDepsT]):
         node: AgentNode[AgentDepsT],
         result: NodeResult[AgentDepsT],
     ) -> NodeResult[AgentDepsT]:
+        rounds = self._rounds(ctx)
         # `Agent.run_stream()` ends through a node of its own, after which the run cannot continue.
         # A response without a `model_name` came from no model, like an input guardrail's refusal;
         # a custom `Model` that leaves `model_name` unset is therefore not reviewed either.
         if (
-            self._rounds_started < self.rounds
+            rounds.started < self.rounds
             and isinstance(node, CallToolsNode)
             and node.model_response.model_name is not None
             and isinstance(result, End)
             and not isinstance(result.data.output, DeferredToolRequests | PendingModelResponse)
         ):
-            self._rounds_started += 1
+            rounds.started += 1
             review = ReviewRoundPart(
-                content=OperatorText(self.instructions), source=OperatorSource(), round=self._rounds_started
+                content=OperatorText(self.instructions), source=OperatorSource(), round=rounds.started
             )
             ctx.enqueue(review, priority='when_idle')
         return result

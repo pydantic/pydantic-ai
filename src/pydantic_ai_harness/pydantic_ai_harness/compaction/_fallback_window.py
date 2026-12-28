@@ -1,4 +1,4 @@
-"""`FallbackWindowThreshold` -- the compaction threshold `Coder` and Pax add, with a fallback window."""
+"""`_FallbackWindowThreshold` -- the compaction threshold `Coder` and Pax add, with a fallback window."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from pydantic_ai_harness.compaction._context_window import DEFAULT_CONTEXT_WINDO
 
 
 @dataclass
-class FallbackWindowThreshold(AbstractCapability[Any]):
+class _FallbackWindowThreshold(AbstractCapability[Any]):
     """Requests compaction past `fraction` of the serving model's context window, or of `fallback_window` without one.
 
     The threshold `Coder` and Pax add. `CompactionThreshold` doesn't compact when the window isn't known, and its

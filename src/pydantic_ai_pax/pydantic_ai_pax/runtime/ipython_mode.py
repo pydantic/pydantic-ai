@@ -20,8 +20,7 @@ from pydantic_ai.messages import InstructionPart, ModelMessage, ModelResponse, T
 from pydantic_ai.tools import AgentDepsT, ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, ToolsetTool, WrapperToolset
 from pydantic_ai.workspaces import UnavailableWorkspace, Workspace
-from pydantic_ai.workspaces.workspace import workspace_layers
-from pydantic_ai_harness.bubblewrap_sandbox import BubblewrapWorkspace
+from pydantic_ai_harness._workspace import confines_commands
 from pydantic_ai_harness.code_mode import FOLD_INTO_CODE_MODE
 from pydantic_ai_harness.ipython_code_mode import IPythonCodeMode, IPythonCodeModeToolset, IPythonKernel
 from pydantic_ai_harness.permissions import PermissionMode, Permissions
@@ -33,6 +32,7 @@ from pydantic_ai_pax.runtime.speculative_mode import (
     capability_leaves,
     guarded_tools,
     is_local,
+    permissions_in,
     sandboxed_tool,
 )
 
@@ -96,11 +96,6 @@ def _is_local_or_unconfigured(workspace: Workspace) -> bool:
     return isinstance(workspace.backend, UnavailableWorkspace) or is_local(workspace)
 
 
-def _is_bubblewrapped(workspace: Workspace) -> bool:
-    """Whether `workspace` has a `BubblewrapWorkspace` wrapper layer."""
-    return any(issubclass(layer, BubblewrapWorkspace) for layer in workspace_layers(workspace))
-
-
 def _inspect_capabilities(
     granted: Sequence[AgentCapability[AgentDepsT]] | None,
 ) -> tuple[tuple[Permissions[AgentDepsT], ...], str | None]:
@@ -122,7 +117,7 @@ def _inspect_capabilities(
             'code could bypass. Switch back with `/set run.code_mode_backend monty` or turn off code mode '
             'with `/set run.code_mode false`.',
         )
-    return tuple(leaf for leaf in leaves if isinstance(leaf, Permissions)), None
+    return permissions_in(leaves), None
 
 
 def _refuse_permissions(mode: PermissionMode) -> None:
@@ -139,12 +134,26 @@ def _require_full_permissions(
     permissions: Sequence[Permissions[AgentDepsT]],
     permission_mode: Callable[[], PermissionMode] | None,
 ) -> None:
-    """Refuse IPython execution unless every active permission check allows `full` access."""
+    """Refuse IPython execution unless every active permission check allows `full` access with no managed rules.
+
+    A cell's code runs on the host unchecked, so it could do what a managed rule denies or asks about. The run's own
+    `Permissions` count too, such as the managed layer a `SubAgents` delegate inherits for its run.
+    """
     if permission_mode is not None and (mode := permission_mode()) != 'full':
         _refuse_permissions(mode)
-    for permission in permissions:
+    leaves = capability_leaves(list(ctx.capabilities.values()))
+    if leaves is None:  # pragma: no cover -- a run's registry holds capabilities, so this fails closed only defensively
+        raise UserError('IPython code mode cannot audit the capabilities of this run.')
+    on_run = permissions_in(leaves)
+    for permission in [*permissions, *on_run]:
         if (mode := permission.mode_for(ctx)) != 'full':
             _refuse_permissions(mode)
+        if permission.managed_rules:
+            raise UserError(
+                'IPython code mode (`run.code_mode_backend = "ipython"`) runs full CPython on this machine without '
+                "tool permission checks, so it's refused while your organization's managed permission rules apply. "
+                'Switch back with `/set run.code_mode_backend monty`.'
+            )
 
 
 @dataclass(kw_only=True)
@@ -231,7 +240,15 @@ class _SessionIPythonToolset(WrapperToolset[AgentDepsT]):
         assert isinstance(toolset, IPythonCodeModeToolset)
         if self.refusal is not None:
             raise UserError(self.refusal)
-        if _is_bubblewrapped(ctx.workspace):
+        # The workspaces refused here are the ones `IPythonCodeModeToolset.for_run` refuses below, checked in the
+        # same order. Pax checks them first only to name the Pax setting or command that fixes each one.
+        if ctx.workspace.read_only:
+            raise UserError(
+                'IPython code mode (`run.code_mode_backend = "ipython"`) cannot be used with a read-only '
+                'workspace. Switch back with `/set run.code_mode_backend monty` or turn off code mode with '
+                '`/set run.code_mode false`.'
+            )
+        if confines_commands(ctx.workspace):
             raise UserError(
                 'IPython code mode (`run.code_mode_backend = "ipython"`) runs full CPython on the host '
                 'outside bubblewrap and cannot be used with a bubblewrapped workspace. Turn off bubblewrap '
@@ -244,18 +261,16 @@ class _SessionIPythonToolset(WrapperToolset[AgentDepsT]):
                 'code mode with `/set run.code_mode false`.'
             )
         _require_full_permissions(ctx, permissions=self.permissions, permission_mode=self.permission_mode)
-        if ctx.workspace.read_only:
-            raise UserError(
-                'IPython code mode (`run.code_mode_backend = "ipython"`) cannot be used with a read-only '
-                'workspace. Switch back with `/set run.code_mode_backend monty` or turn off code mode with '
-                '`/set run.code_mode false`.'
-            )
+        # The harness's own checks run before a kernel is picked, so a workspace it refuses, such as an explicit
+        # `UnavailableWorkspace`, never replaces the session's kernel.
+        prepared = await toolset.for_run(ctx)
+        assert isinstance(prepared, IPythonCodeModeToolset)
         cwd = None if isinstance(ctx.workspace.backend, UnavailableWorkspace) else await ctx.workspace.working_dir()
         shared = (
             await self.session_kernel.kernel_for(ctx, cwd=cwd) if self.session_kernel is not None else toolset.kernel
         )
         owned = IPythonKernel(cwd=cwd, env=command_env()) if shared is None else None
-        prepared = await replace(toolset, kernel=owned or shared).for_run(ctx)
+        prepared = replace(prepared, kernel=owned or shared)
         return _RunIPythonToolset(
             prepared,
             permissions=self.permissions,

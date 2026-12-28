@@ -28,12 +28,12 @@ from termflow.tui.completion import Completion
 from pydantic_ai.messages import BinaryContent
 from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.config.hooks import HOOKS_FACTORY, HooksSettings
+from pydantic_ai_pax.config.private_files import read_regular_file
 from pydantic_ai_pax.config.settings_store import (
     SettingsStore,
     canonical_plugin_declarations,
     canonical_plugin_id,
     file_sha256,
-    read_regular_file,
 )
 from pydantic_ai_pax.plugins import (
     Conversation,
@@ -41,6 +41,7 @@ from pydantic_ai_pax.plugins import (
     ForkInfo,
     LiveSession,
     LoadedPlugin,
+    MessageDelivery,
     PluginHost,
     QueuedInput,
     SessionCatalog,
@@ -50,6 +51,7 @@ from pydantic_ai_pax.plugins import (
 from pydantic_ai_pax.plugins.factories import forget_file, import_file
 from pydantic_ai_pax.plugins.menus import SettingsMenu
 from pydantic_ai_pax.plugins.user_waits import UserWaits
+from pydantic_ai_pax.runtime.peer_input import NO_MESSAGES
 from pydantic_ai_pax.ui.prompt.prompt_queue import NOT_QUEUED
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.status import Status
@@ -70,6 +72,7 @@ MOVED_FACTORIES = {
     'pydantic_ai_pax.sessions': 'pydantic_ai_pax.runtime.sessions',
     'pydantic_ai_pax.ask_user_menu:activate': 'pydantic_ai_pax.builtin_plugins.ask_user_menu',
     'pydantic_ai_pax.builtin_plugins.ask_user_menu:activate': 'pydantic_ai_pax.builtin_plugins.ask_user_menu',
+    'pydantic_ai_pax.builtin_plugins.browser': 'pydantic_ai_pax.builtin_plugins.cdp_browser',
     **{
         f'pydantic_ai_pax.{name}': f'pydantic_ai_pax.builtin_plugins.{name}'
         for name in (
@@ -91,6 +94,9 @@ MOVED_FACTORIES = {
         )
     },
 }
+# Moved factories whose replacement has broader capabilities (e.g. Playwright `browser` -> session-long CDP `browser`
+# with workspace uploads in `full` mode), so an upgraded declaration starts disabled until the user enables it.
+_DISABLE_ON_FACTORY_UPGRADE = frozenset({'pydantic_ai_pax.builtin_plugins.browser'})
 RETIRED_BUILTINS: dict[str, PluginSettings] = {
     'google_workspace': PluginSettings(
         id='google_workspace', factory='pydantic_ai_harness.google_workspace:GoogleWorkspace', enabled=False
@@ -153,6 +159,8 @@ class PromptInputs(Protocol):
 
     def steer(self, text: str) -> bool: ...
 
+    def send_message(self, text: str, *, sender: str, steer: bool) -> MessageDelivery: ...
+
     @property
     def handling(self) -> bool:
         """Whether the prompt handles an input now: a turn, a command, or a rewind."""
@@ -167,7 +175,7 @@ class LiveRuntime:
         *,
         live_id: str,
         host: PluginHost[None],
-        running: Callable[[], bool],
+        running: Callable[[], bool] = lambda: False,
         queued: Callable[[], int] = lambda: 0,
         changed: Callable[[], None] = lambda: None,
         inputs: Callable[[], PromptInputs | None] = lambda: None,
@@ -222,9 +230,9 @@ class LiveRuntime:
         return self._host.session_id
 
     @property
-    def workspace(self) -> Path:
+    def directory(self) -> Path:
         """The directory the session works in."""
-        return self._host.workspace
+        return self._host.directory
 
     @property
     def conversation(self) -> Conversation:
@@ -316,6 +324,12 @@ class LiveRuntime:
         inputs = self._inputs()
         return inputs is not None and inputs.steer(text)
 
+    def send_message(self, text: str, /, *, sender: str, steer: bool = False) -> MessageDelivery:
+        """Deliver `text` from the peer `sender` as its words, never as typed input."""
+        if (inputs := self._inputs()) is None:
+            raise RuntimeError(NO_MESSAGES)
+        return inputs.send_message(text, sender=sender, steer=steer)
+
     @property
     def watchers(self) -> int:
         """How many `watch` calls have not stopped watching yet."""
@@ -360,9 +374,9 @@ class LiveRuntime:
         """Enter `text` at the session's prompt, with `images` attached."""
         self._host.send_input(text, images=images)
 
-    def interrupt(self) -> bool:
-        """Cancel the session's running turn or command."""
-        return self._host.interrupt()
+    def interrupt(self, *, hold: bool = True) -> bool:
+        """Cancel the session's running turn or command; without `hold`, peer messages then start turns again."""
+        return self._host.interrupt(hold=hold)
 
     async def complete(self, text: str, /) -> list[Completion]:
         """What Tab offers at the session's prompt for `text`."""
@@ -414,7 +428,7 @@ class JoinedSessions:
     async def open(self, conversation_id: str, /) -> LiveSession:
         raise RuntimeError(_OPENS_NONE)
 
-    async def new(self, *, workspace: Path | None = None) -> LiveSession:
+    async def new(self, *, directory: Path | None = None) -> LiveSession:
         raise RuntimeError(_OPENS_NONE)
 
     async def close(self, live_id: str, /) -> None:
@@ -586,12 +600,20 @@ class ProcessPlugins(Generic[DepsT]):
     def upgrade(self, saved: PluginSettings) -> PluginSettings:
         """Resolve moved plugin paths and retired harness built-ins in stored declarations.
 
-        Preserve custom settings when a local database uses an old Pax module path.
+        Preserve custom settings when a local database uses an old Pax module path. Factories in
+        `_DISABLE_ON_FACTORY_UPGRADE` start disabled so the user re-enables the replacement knowingly.
         """
         old = saved
         factory = MOVED_FACTORIES.get(saved.factory)
         if factory is not None:
-            saved = saved.model_copy(update={'factory': factory})
+            update: dict[str, object] = {'factory': factory}
+            if old.factory in _DISABLE_ON_FACTORY_UPGRADE:
+                update['enabled'] = False
+                if 'chromium_sandbox' in saved.settings:
+                    migrated = {key: value for key, value in saved.settings.items() if key != 'chromium_sandbox'}
+                    migrated.setdefault('chrome_sandbox', saved.settings['chromium_sandbox'])
+                    update['settings'] = migrated
+            saved = saved.model_copy(update=update)
         current = self.builtin.get(saved.id)
         if current is not None and same_plugin(old, RETIRED_BUILTINS.get(saved.id)):
             return current.model_copy(update={'enabled': saved.enabled})
@@ -821,11 +843,10 @@ class ProcessPlugins(Generic[DepsT]):
         """Take a process-scoped plugin out of every session, and end it once every running turn is over."""
         loaded = self._shared.pop(name)
         binding = self._bound.pop(name)
-        holders = [session for session in self._sessions if session.holds(name, loaded)]
-        for session in holders:
+        # Only a turn that bound it, or a selection handler of it, may still use it, even where it was detached.
+        waiting = [session for session in self._sessions if session.uses(name, loaded)]
+        for session in self._sessions:
             session.detach(name, loaded)
-        # Only a turn that bound it, or a selection handler of it, may still use it.
-        waiting = [session for session in holders if session.held]
         if not waiting:
             await origin.end(name, loaded, reason=reason)
             return

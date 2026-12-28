@@ -5,8 +5,8 @@ Claude Code and Codex sessions.
 """
 
 import asyncio
-from collections.abc import Awaitable, Callable, Coroutine, Sequence
-from contextlib import AbstractAsyncContextManager, nullcontext
+from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Sequence
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, nullcontext
 from functools import partial
 from pathlib import Path
 from typing import Generic, TypeVar
@@ -30,6 +30,7 @@ from pydantic_ai_harness.step_persistence.conversations import (
 from pydantic_ai_harness.step_persistence.recovery import inspect_recovery
 from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.plugins import Plugin
+from pydantic_ai_pax.runtime.imported_history import title_text
 from pydantic_ai_pax.runtime.imported_sessions import (
     IMPORT_SOURCES,
     ImportCatalog,
@@ -96,6 +97,8 @@ class Sessions(Generic[DepsT, OutputT]):
         """The conversation and title `named` heard last, which wins over one still waiting for the terminal."""
         self.on_resume: Callable[[Sequence[ModelMessage]], Awaitable[None]] | None = None
         """Told the restored history after each resume, so the shell can show it."""
+        self.before_switch: Callable[[], Awaitable[None]] = _nothing_held
+        """Awaited before the session picked in the browser replaces this one, so the shell can save what it held meanwhile."""
         self.relocate: Callable[[str], Awaitable[None]] | None = None
         """Moves the session into a directory, so `/resume ID` continues one where it was saved; `pax --web` only."""
         self.follow_imports: Callable[[str], Awaitable[None]] | None = None
@@ -123,7 +126,7 @@ class Sessions(Generic[DepsT, OutputT]):
         """Whether `/resume ID` moves the session into its own directory rather than refusing another one."""
         return self.relocate is not None
 
-    async def resume(self, conversation_id: str, *, allow_other_workspace: bool = False, unarchive: bool = True) -> str:
+    async def resume(self, conversation_id: str, *, allow_other_directory: bool = False, unarchive: bool = True) -> str:
         """Restore a saved session, then show its history.
 
         With `relocate`, the session first moves into the directory it was saved in, unless the
@@ -142,23 +145,23 @@ class Sessions(Generic[DepsT, OutputT]):
             return shown
         # Held from before moving directory, so no other session resumes it meanwhile.
         with self.session.claim(target):
-            moved = await self._move_to(target, allow_other_workspace=allow_other_workspace)
+            moved = await self._move_to(target, allow_other_directory=allow_other_directory)
             notice = await self.session.resume(
                 conversation_id,
-                allow_other_workspace=allow_other_workspace,
+                allow_other_directory=allow_other_directory,
                 unarchive=unarchive,
                 continuation=continuation,
             )
         return notice + moved
 
-    async def _move_to(self, conversation_id: str, *, allow_other_workspace: bool) -> str:
+    async def _move_to(self, conversation_id: str, *, allow_other_directory: bool) -> str:
         """Move into the directory `conversation_id` was saved in, when `resume` says to; what to add to its notice."""
-        if (self.relocate is None or allow_other_workspace) and self.follow_imports is None:
+        if (self.relocate is None or allow_other_directory) and self.follow_imports is None:
             return ''
         summary = (await self.store.get(conversation_id=conversation_id)).summary
         if summary.workspace == self.session.workspace:
             return ''
-        if self.relocate is not None and not allow_other_workspace:
+        if self.relocate is not None and not allow_other_directory:
             await self.relocate(summary.workspace)
             return ''
         if source_of(summary) is None or (follow := await self._follower(summary.workspace)) is None:
@@ -166,7 +169,7 @@ class Sessions(Generic[DepsT, OutputT]):
         try:
             await follow(summary.workspace)
         except (ValueError, RuntimeError) as exc:
-            if not allow_other_workspace:
+            if not allow_other_directory:
                 raise
             # The browser confirmed continuing it here; `move` changed nothing.
             return f' Continuing here: {exc}'
@@ -193,10 +196,11 @@ class Sessions(Generic[DepsT, OutputT]):
         before = self.session.title
         self._newest_name = (conversation_id, title)
         async with self.quiet():
-            # A rename in `/resume` while this waited wins over the generated name, as does a newer name
+            # A manual rename while this waited wins over the generated name, as does a newer name
             # announced meanwhile. A save in the meantime may already have adopted it from the store
             # without telling plugins.
-            if self.session.title in (before, title) and self._newest_name == (conversation_id, title):
+            unchanged = self.session.title in (before, title) and not self.session.user_titled
+            if unchanged and self._newest_name == (conversation_id, title):
                 await self.session.renamed(conversation_id=conversation_id, title=title)
 
     async def generate(self, prompt: str) -> NamingResult | None:
@@ -298,6 +302,35 @@ class Sessions(Generic[DepsT, OutputT]):
             self.launched = self.session.conversation_id
         return notice
 
+    @asynccontextmanager
+    async def launching(
+        self,
+        *,
+        resume: str | None,
+        resume_from: ImportSource | None = None,
+        session_id: str | None = None,
+        fork: bool = False,
+        unattended: bool = False,
+    ) -> AsyncGenerator[str]:
+        """Apply the launch options, yield their notice while the caller loads plugins, then `finish_start`.
+
+        `resume=''`, the browser, is left to the caller. Restoring first lets plugins start with the conversation
+        the launch names; if the body raises, `finish_start` is skipped.
+        """
+        notice = ''
+        if resume != '' and (resume is not None or session_id is not None):
+            notice = await self.start(
+                resume=resume,
+                resume_from=resume_from,
+                session_id=session_id,
+                fork=fork,
+                defer_notify=True,
+                unattended=unattended,
+            )
+        yield notice
+        # Now that observability has subscribed and plugins have loaded.
+        await self.finish_start()
+
     async def finish_start(self) -> None:
         """Complete a startup `start()` once plugins have loaded: record any resume and clear any explicit ID."""
         self.session.record_resumed()
@@ -349,12 +382,23 @@ class Sessions(Generic[DepsT, OutputT]):
         return await run_sync(SqliteWriteDiffs(database=self.store.database, conversation_id=conversation_id).load)
 
     async def rename(self, conversation_id: str, title: str) -> None:
-        """Retitle a saved conversation as a rename in `/resume` does, telling plugins when it is the current one."""
-        title = ' '.join(title.split())
+        """Retitle a conversation as a rename in `/resume` does, telling plugins when it is the current one.
+
+        The current one is saved now if it was not yet, so its title is kept.
+        """
+        title = title_text(title, limit=None)
         if not title:
             raise ValueError('A session title cannot be empty.')
-        await self._rename_saved((await self.store.get(conversation_id=conversation_id)).summary, title)
-        await self.session.renamed(conversation_id=conversation_id, title=title)
+        async with self.session.saving:
+            if conversation_id == self.session.conversation_id and not self.session.summary.revision:
+                await self.session.save_titled(title)
+            else:
+                try:
+                    await self._rename_saved((await self.store.get(conversation_id=conversation_id)).summary, title)
+                except ValueError:
+                    # Naming doesn't hold the lock, so it can save a name between the read and the write, once.
+                    await self._rename_saved((await self.store.get(conversation_id=conversation_id)).summary, title)
+        await self.session.renamed(conversation_id=conversation_id, title=title, manual=True)
 
     async def _rename_saved(self, source: ConversationSummary, title: str) -> None:
         """Save `title` as a manual title, keeping one a naming model would otherwise replace."""
@@ -498,7 +542,7 @@ class Sessions(Generic[DepsT, OutputT]):
         selected = await run_worker(browse)
         # Plugins hear of renames and deletes once the browser has closed, so none of them draws over it.
         if (title := retitled.get(self.session.conversation_id)) is not None:
-            await self.session.renamed(conversation_id=self.session.conversation_id, title=title)
+            await self.session.renamed(conversation_id=self.session.conversation_id, title=title, manual=True)
         for summary in deleted:
             await self._deleted(summary)
         if not selected:
@@ -513,7 +557,8 @@ class Sessions(Generic[DepsT, OutputT]):
         if self.session.running:
             # The browser opens mid-turn, but a running conversation cannot be swapped out.
             return f'A turn is running. Enter /resume {selected} to restore that session once it ends.'
-        return await self.resume(selected, allow_other_workspace=True, unarchive=unarchive)
+        await self.before_switch()
+        return await self.resume(selected, allow_other_directory=True, unarchive=unarchive)
 
     async def _with_own_copies(
         self, saved: list[ConversationSummary], *, query: str, limit: int, source: ImportSource | None
@@ -619,12 +664,18 @@ class Sessions(Generic[DepsT, OutputT]):
         )
 
 
+async def _nothing_held() -> None:
+    """`Sessions.before_switch` where nothing is held for the conversation."""
+
+
 async def _not_shown(conversation_id: str) -> str | None:
     return None
 
 
 class PersistencePlugin(Plugin):
     """The normal step-capture capability over the shell's configured store."""
+
+    shapes_context = False
 
     def get_capabilities(self) -> Sequence[AgentCapability[None]]:
         store = self.host.conversation.step_store

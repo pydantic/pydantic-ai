@@ -111,6 +111,12 @@ class PlanPanels(AbstractCapability[DepsT]):
     def take(self, tool_call_id: str) -> Sequence[PlanItem] | None:
         return self._panels.pop(tool_call_id, None)
 
+    def render(self, event: AgentStreamEvent) -> RenderableType | None:
+        """The plan panel to draw after `event`, when it is the result of a call that changed the plan."""
+        if isinstance(event, FunctionToolResultEvent) and (items := self.take(event.part.tool_call_id)) is not None:
+            return render_plan_panel(items)
+        return None
+
 
 def render_plan_panel(items: Sequence[PlanItem]) -> Group:
     """The plan under the plan tool's header, a row per step: its mark, and the running one by its present-tense label."""
@@ -171,9 +177,4 @@ class PlanningPlugin(Plugin[NoSettings, DepsT]):
         return store
 
     def render(self, event: AgentStreamEvent) -> RenderableType | None:
-        if (
-            isinstance(event, FunctionToolResultEvent)
-            and (items := self._panels.take(event.part.tool_call_id)) is not None
-        ):
-            return render_plan_panel(items)
-        return None
+        return self._panels.render(event)

@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
-import inspect
 import warnings
-from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
 from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
@@ -16,6 +15,7 @@ from pydantic import TypeAdapter
 
 from pydantic_ai._utils import replace_no_init
 from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, durable_operation
+from pydantic_ai.durable_exec import BaseDurabilityCapability
 from pydantic_ai.exceptions import UsageLimitUnavailableWarning, UserError
 from pydantic_ai.messages import ModelMessagesTypeAdapter, ModelRequestAttempt, ModelResponse
 from pydantic_ai.models._continuation import (
@@ -25,11 +25,13 @@ from pydantic_ai.models._continuation import (
     resumed_response,
 )
 from pydantic_ai.tools import AgentDepsT, RunContext
-from pydantic_ai_harness._warn import NO_TOOLS, HarnessDeprecationWarning, positional_args_deprecated, tools_from_flag
+from pydantic_ai_harness._run_capability import find_capabilities
+from pydantic_ai_harness._warn import NO_TOOLS, tools_from_flag
 from pydantic_ai_harness.spend_limits._budget import (
     Budget,
     BudgetSpec,
     Ceilings,
+    RunIdentity,
     bucket,
     delimited,
     plain_ceilings,
@@ -39,24 +41,20 @@ from pydantic_ai_harness.spend_limits._budget import (
 )
 from pydantic_ai_harness.spend_limits._events import SpendBudgetStatus, SpendRecordedEvent
 from pydantic_ai_harness.spend_limits._exceptions import SpendLimitExceeded, UnpricedModelError, UnpricedModelWarning
-from pydantic_ai_harness.spend_limits._snapshot import BudgetStatus, SpendSnapshot, Spent, money_precision
+from pydantic_ai_harness.spend_limits._snapshot import BudgetStatus, Spent, money_precision
 from pydantic_ai_harness.spend_limits._store import (
     BatchSpendStore,
     InMemorySpendStore,
     SpendEntry,
-    SpendStore,
-    as_batch_store,
     utc_now,
 )
 
 if TYPE_CHECKING:
+    from pydantic_ai.agent import AbstractAgent
     from pydantic_ai.capabilities import WrapModelRequestHandler
     from pydantic_ai.models import ModelRequestContext
     from pydantic_ai.toolsets import AgentToolset
 
-
-SpendCallback = Callable[[SpendSnapshot], None | Awaitable[None]]
-"""Called after each response `SpendLimits` records."""
 
 PriceFunc = Callable[[ModelResponse], Decimal | None]
 """Prices a response. Return `None` to fall back to the `genai-prices` registry."""
@@ -66,7 +64,6 @@ _UNPRICED_POLICIES = frozenset({'zero', 'raise'})
 _ATTEMPTS_ADAPTER = TypeAdapter(list[ModelRequestAttempt])
 
 
-@positional_args_deprecated('budgets', 'store', 'price', 'on_spend', 'on_unpriced', 'expose_tools', 'clock')
 @dataclass
 class SpendLimits(AbstractCapability[AgentDepsT]):
     """Accumulate spend per window and refuse a request once a window is exhausted.
@@ -100,20 +97,16 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
     operations. Their recorded results are replayed without re-entering the store. A
     shared store is still required when recovery can move to another worker: the default
     `InMemorySpendStore` loses its counters and deduplication markers with the process.
-    A deprecated `SpendStore` also loses token-based deduplication outside the journal
-    because its single-key `add` method has nowhere to receive `SpendEntry.token`.
     """
+
+    telemetry_namespace = 'spend'
 
     budgets: Sequence[Budget[AgentDepsT]] = ()
     """Windows to accumulate against, and which of them can refuse a request."""
 
     _: KW_ONLY
-    store: SpendStore | BatchSpendStore = field(default_factory=InMemorySpendStore)
-    """Where counters live. The default holds them for the lifetime of the process.
-
-    A store implementing only the deprecated `SpendStore` pair is driven one window per
-    call through an adapter, which warns once at construction about what that costs.
-    """
+    store: BatchSpendStore = field(default_factory=InMemorySpendStore)
+    """Where counters live. The default holds them for the lifetime of the process."""
 
     price: PriceFunc | None = None
     """Prices a response before the registry is consulted.
@@ -129,13 +122,6 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
     Under durable execution this callable must return the same result when replayed
     for the same response. It runs in orchestration after the durable model request,
     outside the journaled accrual.
-    """
-
-    on_spend: SpendCallback | None = None
-    """Deprecated callback after each response. Subscribe to `SpendRecordedEvent` instead.
-
-    Durable replay can invoke this callback again after the response's journaled
-    accrual has run only once, so the callback must be idempotent.
     """
 
     on_unpriced: Literal['zero', 'raise'] = 'zero'
@@ -177,18 +163,11 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
     outlives a run: a per-run set would warn again on every run for the same model.
     """
 
-    _store: BatchSpendStore = field(init=False, repr=False, compare=False)
-    """`store` as something that takes every window at once, adapting a legacy one."""
+    _origin: RunIdentity | None = field(default=None, init=False, repr=False, compare=False)
+    """The run that delegated this one, whose `run` and `conversation` windows it counts against."""
 
     def __post_init__(self) -> None:
-        """Validate the configuration and adapt `store` to `BatchSpendStore`."""
-        if self.on_spend is not None:
-            warnings.warn(
-                '`SpendLimits.on_spend` is deprecated; subscribe to `SpendRecordedEvent` with `@agent.on_event` '
-                'instead, or with `@on_event` on a capability of your own.',
-                HarnessDeprecationWarning,
-                stacklevel=2,
-            )
+        """Validate the configuration."""
         self.tools = tools_from_flag(
             'SpendLimits',
             'expose_tools',
@@ -199,7 +178,6 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
             available=('get_spend',),
         )
         self.expose_tools = None
-
         if self.defer_loading is True:
             raise UserError(
                 '`defer_loading` is not supported on `SpendLimits`: the enforcement and accounting '
@@ -249,9 +227,6 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
             raise UserError(
                 f'SpendLimits.on_unpriced must be one of {sorted(_UNPRICED_POLICIES)}; got {self.on_unpriced!r}.'
             )
-        # Resolved once, and last, so a configuration that was going to be refused is
-        # refused before a deprecated store is reported.
-        self._store = as_batch_store(self.store)
 
     def _check_duplicate_ceilings(self) -> None:
         # One counter can carry a USD and a token ceiling, but two ceilings of the same kind
@@ -369,10 +344,10 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
                 for billed in _billed_attempts(unanswered, partial(_attempt_token, unanswered_token)):
                     errors.append(await self._accrue_safely(ctx, *billed, failed_attempt=True))
             first_error = next((error for error in errors if error is not None), None)
-            # Only on the success path: pricing-policy and callback errors have never been
-            # able to outrank the request's own exception, and a retryable failure such as
-            # `ModelRetry` must keep propagating so the run retries instead of dying on a
-            # reporting error. The responses are accrued above either way.
+            # Only on the success path: a pricing-policy error never outranks the request's own
+            # exception, and a retryable failure such as `ModelRetry` must keep propagating so
+            # the run retries instead of dying on an accrual error. The responses are accrued
+            # above either way.
             if first_error is not None and response is not None:
                 raise first_error
         assert response is not None
@@ -440,25 +415,38 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
         the failed attempt did.
         """
         usd, priced, price_error = self._price_of(response, failed_attempt=failed_attempt)
-        keyed = await self._keyed(ctx)
+        keyed = await self._accrued_keys(ctx)
         accrued = await self._accrue_boundaries(keyed, response, token, boundaries, usd=usd, priced=priced)
         # Resolved only once the response is accrued, so a failing ceiling callable cannot drop the spend.
         statuses = [_status(budget, key, accrued[key], resolve_ceilings(budget, ctx)) for budget, key in keyed]
 
-        error: Exception | None = None
-        snapshot = SpendSnapshot(
-            model=response.model_name,
-            usage=response.usage,
-            usd=usd,
-            priced=priced,
-            budgets=tuple(statuses),
-        )
+        # A delegated copy enforces and accrues; the delegate's own `SpendLimits` reports, as it did before.
+        if self._origin is None:
+            await self._report(ctx, response, usd, priced, statuses, failed_attempt)
+        if price_error is not None:
+            # Raised after the store has seen the response, for the reason `_price_of` gives.
+            # Ahead of the `on_unpriced` handling below, which would otherwise report a broken
+            # pricing function as an unknown model. Raising from a wrapper rather than from
+            # `after_model_request` does not change that: the accrual is already committed above.
+            return UserError(f'`SpendLimits.price` {price_error} for a response.')
+        return None if priced else self._handle_unpriced(response, usd)
+
+    async def _report(
+        self,
+        ctx: RunContext[AgentDepsT],
+        response: ModelResponse,
+        usd: Decimal,
+        priced: bool,
+        statuses: list[BudgetStatus],
+        failed_attempt: bool,
+    ) -> None:
+        """Emit `SpendRecordedEvent` for an accrued response."""
         await ctx.emit(
             SpendRecordedEvent(
-                model=snapshot.model,
-                usage=snapshot.usage,
-                usd=snapshot.usd,
-                priced=snapshot.priced,
+                model=response.model_name,
+                usage=response.usage,
+                usd=usd,
+                priced=priced,
                 failed_attempt=failed_attempt,
                 budgets=tuple(
                     SpendBudgetStatus(
@@ -476,30 +464,10 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
                         warning=status.warning,
                         exhausted=status.exhausted,
                     )
-                    for status in snapshot.budgets
+                    for status in statuses
                 ),
             )
         )
-        if self.on_spend is not None:
-            try:
-                result = self.on_spend(snapshot)
-                if inspect.isawaitable(result):
-                    await result
-            except Exception as exc:
-                error = exc
-
-        if price_error is not None:
-            # Raised after the store and `on_spend` have seen the response, for the reason
-            # `_price_of` gives. Ahead of the `on_unpriced` handling below, which would
-            # otherwise report a broken pricing function as an unknown model. Raising from
-            # a wrapper rather than from `after_model_request` does not change that: the
-            # accrual is already committed above.
-            if error is None:
-                error = UserError(f'`SpendLimits.price` {price_error} for a response.')
-
-        if not priced and error is None:
-            error = self._handle_unpriced(response, usd)
-        return error
 
     async def _accrue_boundaries(
         self,
@@ -580,11 +548,9 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
                     )
                 warnings.warn(warning_message, UnpricedModelWarning, stacklevel=3)
             return None
-        # Raised last, after the store is updated and `on_spend` has seen the
-        # response. The request happened and its tokens were really spent, so
-        # dropping them would leave a token ceiling understating what the
-        # model was asked to do, and an audit that skipped exactly the
-        # unpriced responses would be missing the ones worth knowing about.
+        # Raised last, after the store has recorded the response. The request happened and its tokens were really
+        # spent, so dropping them would leave a token ceiling understating what the model was asked to do, and an
+        # audit that skipped exactly the unpriced responses would be missing the ones worth knowing about.
         if response.usage.unmeasured_requests:
             return UnpricedModelError(
                 f'Usage was incomplete for model {model}; only the known subtotal ${usd} was recorded, and known '
@@ -695,7 +661,7 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
         rather than dropped. `**unsupported` keeps that rejection naming the field;
         core drops it from the schema.
         """
-        callables = sorted({'store', 'price', 'on_spend', 'clock'} & unsupported.keys())
+        callables = sorted({'store', 'price', 'clock'} & unsupported.keys())
         if callables:
             raise UserError(
                 f'SpendLimits cannot be built from a spec with {callables}: these take callables or a live '
@@ -741,7 +707,8 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
         scope: str | None,
     ) -> str:
         """The store key this budget accumulates under right now."""
-        bucket_id = bucket(budget.window, ctx, now)
+        run = None if ctx is None else self._origin or RunIdentity(ctx.run_id, ctx.conversation_id)
+        bucket_id = bucket(budget.window, run, now)
         if bucket_id is None:  # pragma: no cover - callers filter run-scoped windows out first
             raise UserError(f"Budget {budget.name!r} uses window='{budget.window}', which needs a run.")
         return store_key(budget, bucket_id, scope_key(budget, ctx, scope))
@@ -786,21 +753,27 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
         return delimited(token, str(response_index)) if response_index else token
 
     def _check(self, budget: Budget[AgentDepsT], limits: Ceilings, spent: Spent, ctx: RunContext[AgentDepsT]) -> None:
-        """Raise if `spent` has reached either of the budget's ceilings."""
+        """Raise if `spent` has reached either of the budget's ceilings, the dollar one checked first."""
         usd, tokens = limits
         if usd is not None and spent.usd >= usd:
-            self._refuse(budget, ctx, f'spent ${spent.usd} of ${usd}')
+            # OpenTelemetry has no decimal type; a dollar amount is recorded as a float.
+            ceiling = {'pydantic_ai.spend.limit_usd': float(usd), 'pydantic_ai.spend.spent_usd': float(spent.usd)}
+            self._refuse(budget, ctx, f'spent ${spent.usd} of ${usd}', ceiling)
         if tokens is not None and spent.tokens >= tokens:
-            self._refuse(budget, ctx, f'used {spent.tokens} of {tokens} tokens')
+            ceiling = {'pydantic_ai.spend.limit_tokens': tokens, 'pydantic_ai.spend.spent_tokens': spent.tokens}
+            self._refuse(budget, ctx, f'used {spent.tokens} of {tokens} tokens', ceiling)
 
-    def _refuse(self, budget: Budget[AgentDepsT], ctx: RunContext[AgentDepsT], detail: str) -> None:
-        """Record the refusal as a span and raise."""
-        attributes: dict[str, str] = {'spend.budget': budget.name, 'spend.window': budget.window}
-        if ctx.trace_include_content and budget.scope is not None:
-            # A scope key is usually a tenant or user id, and a trace has a wider
-            # audience than the application that produced it.
-            attributes['spend.scope'] = budget.scope(ctx)
-        ctx.tracer.start_span('spend budget exhausted', attributes=attributes).end()
+    def _refuse(
+        self, budget: Budget[AgentDepsT], ctx: RunContext[AgentDepsT], detail: str, ceiling: Mapping[str, float | int]
+    ) -> None:
+        """Record the refusal by `ceiling`, its limit and spend in that ceiling's unit, as a span and raise."""
+        ctx.instrumentation.record_decision(
+            'spend budget exhausted',
+            attributes={'pydantic_ai.spend.budget': budget.name, 'pydantic_ai.spend.window': budget.window, **ceiling},
+            # A scope key is usually a tenant or user id, and a trace has a wider audience than the
+            # application that produced it.
+            content={'pydantic_ai.spend.scope': budget.scope(ctx)} if budget.scope is not None else None,
+        )
         raise SpendLimitExceeded(f'Budget {budget.name!r} exhausted for this {budget.window}: {detail}')
 
     @durable_operation('read')
@@ -810,16 +783,60 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
         A store may treat an empty batch as a caller error, so neither `get_many` nor
         `add_many` is called with one.
         """
-        return await self._store.get_many(keys) if keys else {}
+        return await self.store.get_many(keys) if keys else {}
 
     @durable_operation('accrue')
     async def _accrue(self, entries: list[SpendEntry]) -> Mapping[str, Spent]:
         """Apply one response, or a continuation boundary's growth, and journal the store's totals."""
-        return await self._store.add_many(entries) if entries else {}
+        return await self.store.add_many(entries) if entries else {}
+
+    @classmethod
+    def _delegated(cls, ctx: RunContext[Any], agent: AbstractAgent[Any, Any]) -> list[SpendLimits[Any]]:
+        """Copies of the run's `SpendLimits` for a run of `agent`, charging the run that started the delegation.
+
+        A copy takes an `id` of its own, so whatever `SpendLimits` the delegate has, on the agent, by override or
+        supplied per run, still applies, and brings no tools, so it leaves the delegate's tool list as it was. It
+        keeps its `id` when passed on again. One without an `id` is not passed on. A durable agent registers its
+        durable operations when it is built, so none is passed from a durable run or to a durable delegate.
+        """
+        found = [spend for spend in find_capabilities(ctx, SpendLimits) if spend.id is not None]
+        if not found or ctx.durability.active or BaseDurabilityCapability.from_agent(agent) is not None:
+            return []
+        run = RunIdentity(ctx.run_id, ctx.conversation_id)
+        return [
+            spend
+            if spend._origin is not None
+            else replace_no_init(spend, id=f'{spend.id}.delegated.{run.run_id}', tools=NO_TOOLS, _origin=run)
+            for spend in found
+        ]
+
+    async def _accrued_keys(self, ctx: RunContext[AgentDepsT]) -> list[tuple[Budget[AgentDepsT], str]]:
+        """`_keyed`, without the keys another `SpendLimits` of the run on the same store already records under.
+
+        Only a delegated copy leaves keys to others: to the delegate's own, and to a copy ahead of it in the run,
+        so a counter they share is written once whatever the store's deduplication.
+        """
+        now = await self._now()
+        keyed = self._keys_at(ctx, now)
+        if self._origin is None:
+            return keyed
+        # One clock reading for every instance, so a response at a day's turn cannot land on two different days.
+        run = find_capabilities(ctx, SpendLimits)
+        position = next((i for i, other in enumerate(run) if other.id == self.id), len(run))
+        written = {
+            key
+            for i, other in enumerate(run)
+            if other.store is self.store and (other._origin is None or i < position)
+            for _, key in other._keys_at(ctx, now)
+        }
+        return [(budget, key) for budget, key in keyed if key not in written]
 
     async def _keyed(self, ctx: RunContext[AgentDepsT]) -> list[tuple[Budget[AgentDepsT], str]]:
         """Each budget paired with the store key it accumulates under right now."""
-        now = await self._now()
+        return self._keys_at(ctx, await self._now())
+
+    def _keys_at(self, ctx: RunContext[AgentDepsT], now: datetime) -> list[tuple[Budget[AgentDepsT], str]]:
+        """Each budget paired with the store key it accumulates under at `now`."""
         return [(budget, self._key(budget, ctx, now, None)) for budget in self.budgets]
 
     def _price_of(self, response: ModelResponse, *, failed_attempt: bool = False) -> tuple[Decimal, bool, str | None]:
@@ -856,6 +873,11 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
                     return Decimal(0), False, f'returned a negative amount ({supplied})'
                 return supplied, True, None
         return _default_price(response, failed_attempt=failed_attempt)
+
+
+def delegated_spend_limits(ctx: RunContext[Any], agent: AbstractAgent[Any, Any]) -> list[SpendLimits[Any]]:
+    """The run's `SpendLimits`, for a run of `agent` it delegates to, charging the run that started the delegation."""
+    return SpendLimits._delegated(ctx, agent)  # pyright: ignore[reportPrivateUsage]
 
 
 def _default_price(response: ModelResponse, *, failed_attempt: bool) -> tuple[Decimal, bool, str | None]:

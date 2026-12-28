@@ -19,6 +19,7 @@ from pydantic_ai import (
     Agent,
     AgentRunResult,
     AgentStreamEvent,
+    ApprovalRequired,
     FinalResultEvent,
     FunctionToolCallEvent,
     FunctionToolResultEvent,
@@ -34,7 +35,15 @@ from pydantic_ai import (
 )
 from pydantic_ai._model_request_attempts import AttemptTiming
 from pydantic_ai._utils import aclose_if_supported
-from pydantic_ai.capabilities import AbstractCapability, Capability, PrepareTools, ProcessEventStream
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    Capability,
+    DynamicCapability,
+    Hooks,
+    PrepareTools,
+    ProcessEventStream,
+    durable_operation,
+)
 from pydantic_ai.durable_exec import (
     DurabilityEngineSpec,
     JournalCallableOperationBackend,
@@ -95,6 +104,7 @@ from pydantic_ai.durable_exec._toolset import (
     call_dynamic_tool,
     get_dynamic_tools,
     run_args_validator,
+    tool_def_fingerprint,
     unwrap_tool_call_result,
     wrap_tool_call_result,
 )
@@ -131,6 +141,7 @@ from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tool_manager import ToolManager
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets._dynamic import DynamicToolset
+from pydantic_ai.toolsets.combined import CombinedToolset
 from pydantic_ai.toolsets.external import TOOL_SCHEMA_VALIDATOR
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 from pydantic_ai.workspaces import Workspace
@@ -139,6 +150,7 @@ from tests._timeouts import READINESS_WAIT_TIMEOUT
 from ..conftest import no_leaked_tasks
 from ..continuation_utils import ScriptedContinuationModel, StreamSegment, scripted_response
 from ..workspace_fakes import FakeWorkspace
+from .test_durable_unit_side_effects import JournalDurability as ReplayingJournalDurability
 
 JOURNAL_OPERATION_NAMES = {
     'compat__model.request',
@@ -937,6 +949,373 @@ class SleepingJournalDurability(JournalDurability):
             raise self._error
 
 
+async def test_an_on_activate_that_suspends_durably_suspends_the_load_instead_of_failing_it() -> None:
+    """The engine's control-flow error from a deferred capability's `on_activate` passes through the load unchanged.
+
+    Not a VCR test: the control-flow error is raised by a stand-in durable engine, which no recorded provider exchange
+    can produce.
+    """
+
+    class SuspendingDurability(JournalDurability):
+        engine_spec = replace(JournalDurability.engine_spec, control_flow_error_types=(_Suspended,))
+
+    @dataclass
+    class WaitsDurably(AbstractCapability[None]):
+        async def on_activate(self, ctx: RunContext[None]) -> None:
+            raise _Suspended('waiting for an external event')
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'waits'})])
+
+    waits = WaitsDurably(id='waits', description='Waits on activation.', defer_loading=True)
+    agent = Agent(
+        FunctionModel(respond), name='suspends', capabilities=[waits, SuspendingDurability()], deps_type=type(None)
+    )
+
+    with pytest.raises(_Suspended, match='waiting for an external event'):
+        await agent.run('go')
+
+
+class _JournalCrash(BaseException):
+    """Stands in for the process dying mid-run, so a later run recovers from the journal."""
+
+
+@pytest.mark.moves_cache_prefix(reason='a loaded capability that leaves mid-run takes its tools out of the request')
+async def test_a_per_step_drop_deactivates_at_the_same_step_when_the_run_recovers_after_it() -> None:
+    """`on_deactivate` for a capability a per-step factory drops fires once per execution, at the step that drops it.
+
+    Not a VCR test: the recovery comes from a journal of the run's durable units, which no recorded provider exchange
+    can reproduce. The run crashes after the drop, in the tool call of the step that dropped the capability; the
+    recovering run takes the model requests from the journal and runs the hooks again, in journal-level code, where
+    the first execution did.
+    """
+    journal: dict[tuple[str, int], object] = {}
+    crash = [True]
+
+    @dataclass
+    class Billing(AbstractCapability[None]):
+        log: list[str]
+
+        async def on_activate(self, ctx: RunContext[None]) -> None:
+            self.log.append(f'activate at step {ctx.run_step}')
+
+        async def on_deactivate(self, ctx: RunContext[None]) -> None:
+            self.log.append(f'deactivate at step {ctx.run_step}')
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'billing'})])
+        if len(messages) == 3:
+            return ModelResponse(parts=[ToolCallPart('checkpoint', {})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    async def run(log: list[str]) -> str:
+        billing = Billing(log, id='billing', description='Bills.', defer_loading=True)
+        factory = DynamicCapability[None](
+            lambda ctx: billing if ctx.run_step <= 1 else None, per_run_step=True, id='per-step'
+        )
+        agent = Agent(
+            FunctionModel(respond),
+            name='drops',
+            capabilities=[factory, ReplayingJournalDurability(journal)],
+            deps_type=type(None),
+        )
+
+        @agent.tool_plain
+        def checkpoint() -> str:
+            if crash[0]:
+                crash[0] = False
+                raise _JournalCrash
+            return 'saved'
+
+        return (await agent.run('go')).output
+
+    first: list[str] = []
+    with pytest.raises((_JournalCrash, BaseExceptionGroup)):
+        await run(first)
+    recovered: list[str] = []
+    assert await run(recovered) == 'done'
+
+    assert first == ['activate at step 1', 'deactivate at step 2']
+    assert recovered == first
+
+
+class _SuspendingReplayingJournalDurability(ReplayingJournalDurability):
+    engine_spec = replace(ReplayingJournalDurability.engine_spec, control_flow_error_types=(_Suspended,))
+
+
+class _Lock(AbstractCapability[None]):
+    """A capability whose activation hooks each run a durable operation, so the journal shows where they fire."""
+
+    def __init__(self, log: list[str]) -> None:
+        self.id = 'lock'
+        self.log = log
+
+    @durable_operation('acquire')
+    async def acquire(self, ctx: RunContext[None]) -> str:
+        self.log.append('acquire')
+        return 'held'
+
+    @durable_operation('release')
+    async def release(self, ctx: RunContext[None]) -> str:
+        self.log.append('release')
+        return 'released'
+
+    async def on_activate(self, ctx: RunContext[None]) -> None:
+        self.log.append('activate')
+        await self.acquire(ctx)
+
+    async def on_deactivate(self, ctx: RunContext[None]) -> None:
+        self.log.append('deactivate')
+        await self.release(ctx)
+
+
+async def test_a_run_the_engine_suspends_deactivates_its_capabilities_at_the_end_of_the_resumed_run() -> None:
+    """A suspension isn't the run's end, so `on_deactivate` doesn't record its durable work past the suspension point.
+
+    Not a VCR test: the suspension comes from a stand-in durable engine, and the resumed run takes its model requests
+    from a journal of the run's durable units, which no recorded provider exchange can reproduce.
+    """
+    journal: dict[tuple[str, int], object] = {}
+    suspend = [True]
+
+    @dataclass
+    class SleepsBeforeTheSecondRequest(AbstractCapability[None]):
+        async def before_model_request(
+            self, ctx: RunContext[None], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            if ctx.run_step == 2 and suspend[0]:
+                suspend[0] = False
+                raise _Suspended('sleeping until the timer fires')
+            return request_context
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('step', {})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    async def run(log: list[str]) -> str:
+        agent = Agent(
+            FunctionModel(respond),
+            name='suspends',
+            capabilities=[_Lock(log), SleepsBeforeTheSecondRequest(), _SuspendingReplayingJournalDurability(journal)],
+            deps_type=type(None),
+        )
+
+        @agent.tool_plain
+        def step() -> str:
+            return 'stepped'
+
+        return (await agent.run('go')).output
+
+    suspended: list[str] = []
+    with pytest.raises(_Suspended):
+        await run(suspended)
+    recorded_at_suspension = list(journal)
+    resumed: list[str] = []
+    assert await run(resumed) == 'done'
+
+    # Nothing was recorded after the suspension point, so the resumed run replays the journal as it was recorded.
+    assert suspended == ['activate', 'acquire']
+    assert [name for name, _ in recorded_at_suspension] == snapshot(
+        [
+            'suspends__capability__lock.acquire',
+            'suspends__model.request',
+            'suspends__function_toolset__<agent>.call_tool:step',
+        ]
+    )
+    # The resumed run deactivates once, at its real end, after its own model request.
+    assert resumed == ['activate', 'deactivate', 'release']
+    assert [name for name, _ in journal][len(recorded_at_suspension) :] == snapshot(
+        ['suspends__model.request', 'suspends__capability__lock.release']
+    )
+
+
+async def test_activations_a_suspension_interrupts_are_not_rolled_back() -> None:
+    """An engine's suspension during activation keeps what activated, at the run's start and in a load.
+
+    Not a VCR test: the suspension comes from a stand-in durable engine, which no recorded provider exchange can
+    produce.
+    """
+    log: list[str] = []
+
+    @dataclass
+    class Recorder(AbstractCapability[None]):
+        suspend_on_activate: bool = False
+
+        async def on_activate(self, ctx: RunContext[None]) -> None:
+            if self.suspend_on_activate:
+                raise _Suspended(f'{self.id} waits')
+            log.append(f'{self.id}: activate')
+
+        async def on_deactivate(self, ctx: RunContext[None]) -> None:
+            log.append(f'{self.id}: deactivate')  # pragma: no cover
+
+    # At the run's start, `bar` suspends the run after `foo` activated: `foo` isn't rolled back.
+    at_start = Agent(
+        FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('done')])),
+        name='suspends_at_start',
+        capabilities=[Recorder(id='foo'), Recorder(id='bar', suspend_on_activate=True), SleepingJournalDurability()],
+        deps_type=type(None),
+    )
+    with pytest.raises(_Suspended, match='bar waits'):
+        await at_start.run('go')
+    assert log == ['foo: activate']
+
+    # In a load, listing the loaded capability's tools suspends the run after it activated: it isn't rolled back.
+    class SuspendsRelisting(FunctionToolset[None]):
+        async def get_tools(self, ctx: RunContext[None]) -> dict[str, ToolsetTool[None]]:
+            if 'billing: activate' in log:
+                raise _Suspended('listing waits')
+            return await super().get_tools(ctx)
+
+    toolset = SuspendsRelisting(id='billing_tools')
+
+    @toolset.tool_plain
+    def lookup() -> str:
+        return 'looked up'  # pragma: no cover
+
+    @dataclass
+    class Billing(Recorder):
+        def get_toolset(self) -> FunctionToolset[None]:
+            return toolset
+
+    log.clear()
+    loads = Agent(
+        FunctionModel(lambda messages, info: ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'billing'})])),
+        name='suspends_in_load',
+        capabilities=[Billing(id='billing', description='Bills.', defer_loading=True), SleepingJournalDurability()],
+        deps_type=type(None),
+    )
+    with pytest.raises(_Suspended, match='listing waits'):
+        await loads.run('go')
+    assert log == ['billing: activate']
+
+
+@dataclass
+class _OnDeactivate(AbstractCapability[None]):
+    callback: Callable[[RunContext[None]], Awaitable[None]]
+
+    async def on_deactivate(self, ctx: RunContext[None]) -> None:
+        await self.callback(ctx)
+
+
+@pytest.mark.parametrize('dispatch', ['capabilities', 'hooks'])
+async def test_an_on_deactivate_that_suspends_stops_the_deactivations_after_it_until_the_run_resumes(
+    dispatch: Literal['capabilities', 'hooks'],
+) -> None:
+    """A suspension from `on_deactivate` reaches the engine unwrapped, and nothing deactivates past it until the resume.
+
+    Also when an earlier `on_deactivate` failed, which would otherwise be raised with it as an `ExceptionGroup` the
+    engine doesn't recognize as a suspension. Both for separate capabilities and for the callbacks of one `Hooks`.
+
+    Not a VCR test: the suspension comes from a stand-in durable engine, and the resumed run takes its model requests
+    from a journal of the run's durable units, which no recorded provider exchange can reproduce.
+    """
+    journal: dict[tuple[str, int], object] = {}
+    suspend = [True]
+
+    async def run(log: list[str]) -> str:
+        async def fail(ctx: RunContext[None]) -> None:
+            log.append('fail')
+            raise ValueError('flushing failed')
+
+        async def sleep(ctx: RunContext[None]) -> None:
+            log.append('sleep')
+            if suspend[0]:
+                suspend[0] = False
+                raise _Suspended('sleeping until the timer fires')
+
+        async def note(ctx: RunContext[None]) -> None:
+            log.append('note')
+
+        # Deactivated in this order: `fail`, `sleep`, `note`, then the lock.
+        if dispatch == 'capabilities':
+            deactivating: list[AbstractCapability[None]] = [
+                _OnDeactivate(note),
+                _OnDeactivate(sleep),
+                _OnDeactivate(fail),
+            ]
+        else:
+            hooks = Hooks[None]()
+            for callback in (fail, sleep, note):
+                hooks.on.deactivate(callback)
+            deactivating = [hooks]
+        agent = Agent(
+            FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('done')])),
+            name='suspends',
+            capabilities=[_Lock(log), *deactivating, _SuspendingReplayingJournalDurability(journal)],
+            deps_type=type(None),
+        )
+        return (await agent.run('go')).output
+
+    suspended: list[str] = []
+    with pytest.raises(_Suspended, match='sleeping until the timer fires'):
+        await run(suspended)
+    recorded_at_suspension = list(journal)
+    resumed: list[str] = []
+    with pytest.raises(ValueError, match='flushing failed'):
+        await run(resumed)
+
+    # Neither `note` nor the lock's release ran, or recorded anything, past the suspension point.
+    assert suspended == ['activate', 'acquire', 'fail', 'sleep']
+    assert [name for name, _ in recorded_at_suspension] == snapshot(
+        ['suspends__capability__lock.acquire', 'suspends__model.request']
+    )
+    # The resumed run deactivates each once, at its end.
+    assert resumed == ['activate', 'fail', 'sleep', 'note', 'deactivate', 'release']
+    assert [name for name, _ in journal][len(recorded_at_suspension) :] == snapshot(
+        ['suspends__capability__lock.release']
+    )
+
+
+async def test_a_failed_load_whose_rollback_suspends_passes_the_suspension_on_and_exits_its_toolsets() -> None:
+    """A suspension from `on_deactivate` while a failed load rolls back isn't turned into a failed load.
+
+    Not a VCR test: the suspension comes from a stand-in durable engine, which no recorded provider exchange can
+    produce.
+    """
+    log: list[str] = []
+
+    class FailsRelisting(FunctionToolset[None]):
+        async def get_tools(self, ctx: RunContext[None]) -> dict[str, ToolsetTool[None]]:
+            if 'billing: activate' in log:
+                raise RuntimeError('listing failed')
+            return await super().get_tools(ctx)
+
+        async def __aexit__(self, *args: object) -> bool | None:
+            log.append('billing: toolset exit')
+            return await super().__aexit__(*args)
+
+    toolset = FailsRelisting(id='billing_tools')
+
+    @toolset.tool_plain
+    def lookup() -> str:
+        return 'looked up'  # pragma: no cover
+
+    @dataclass
+    class Billing(AbstractCapability[None]):
+        def get_toolset(self) -> FunctionToolset[None]:
+            return toolset
+
+        async def on_activate(self, ctx: RunContext[None]) -> None:
+            log.append('billing: activate')
+
+        async def on_deactivate(self, ctx: RunContext[None]) -> None:
+            log.append('billing: deactivate')
+            raise _Suspended('releasing waits')
+
+    agent = Agent(
+        FunctionModel(lambda messages, info: ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'billing'})])),
+        name='suspends_in_rollback',
+        capabilities=[Billing(id='billing', description='Bills.', defer_loading=True), SleepingJournalDurability()],
+        deps_type=type(None),
+    )
+    with pytest.raises(_Suspended, match='releasing waits'):
+        await agent.run('go')
+    assert log == ['billing: activate', 'billing: deactivate', 'billing: toolset exit']
+
+
 async def _ignore_events(ctx: RunContext[None], stream: AsyncIterable[AgentStreamEvent]) -> None:
     async for _ in stream:
         pass
@@ -1350,16 +1729,14 @@ async def test_runtime_function_toolset_opted_out_with_durable_false_is_allowed(
         await run(False, None, sync_tool)
 
 
-@pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio')
 async def test_mcp_tool_config_dispatches_durable_and_inline_calls(monkeypatch: pytest.MonkeyPatch) -> None:
     pytest.importorskip('mcp')
-    from fastmcp.client.transports import StdioTransport
+    from fastmcp.client.transports import FastMCPTransport
 
     from pydantic_ai.mcp import MCPToolset
+    from tests.mcp_server import mcp as test_mcp_server
 
-    mcp_toolset = MCPToolset(
-        StdioTransport(command='python', args=['-m', 'tests.mcp_server']), id='mcp', init_timeout=READINESS_WAIT_TIMEOUT
-    )
+    mcp_toolset = MCPToolset(FastMCPTransport(test_mcp_server), id='mcp', init_timeout=READINESS_WAIT_TIMEOUT)
     tool = ToolsetTool(
         toolset=mcp_toolset,
         tool_def=ToolDefinition(name='configured'),
@@ -1396,9 +1773,10 @@ async def test_mcp_tool_config_dispatches_durable_and_inline_calls(monkeypatch: 
 
 async def test_discovery_can_run_inline_for_engine_without_journaling(monkeypatch: pytest.MonkeyPatch) -> None:
     pytest.importorskip('mcp')
-    from fastmcp.client.transports import StdioTransport
+    from fastmcp.client.transports import FastMCPTransport
 
     from pydantic_ai.mcp import MCPToolset
+    from tests.mcp_server import mcp as test_mcp_server
 
     class InlineDiscoveryDurability(JournalDurability):
         engine_spec = replace(JournalDurability.engine_spec, journal_discovery=False)
@@ -1419,9 +1797,7 @@ async def test_discovery_can_run_inline_for_engine_without_journaling(monkeypatc
     assert await dynamic.get_tools(ctx) == {}
     assert dynamic_calls == 1
 
-    mcp_toolset = MCPToolset(
-        StdioTransport(command='python', args=['-m', 'tests.mcp_server']), id='mcp', include_instructions=True
-    )
+    mcp_toolset = MCPToolset(FastMCPTransport(test_mcp_server), id='mcp', include_instructions=True)
     get_tools = AsyncMock(return_value={})
     get_instructions = AsyncMock(return_value='instructions')
     monkeypatch.setattr(mcp_toolset, 'get_tools', get_tools)
@@ -1437,9 +1813,10 @@ async def test_discovery_can_run_inline_for_engine_without_journaling(monkeypatc
 
 def _synthetic_toolsets() -> tuple[FunctionToolset[Any], DynamicToolset[Any], Any]:
     pytest.importorskip('mcp')
-    from fastmcp.client.transports import StdioTransport
+    from fastmcp.client.transports import FastMCPTransport
 
     from pydantic_ai.mcp import MCPToolset
+    from tests.mcp_server import mcp as test_mcp_server
 
     # Assembly inspects this tool's definition but never executes its body.
     async def function_tool() -> str: ...  # pragma: no branch
@@ -1447,7 +1824,7 @@ def _synthetic_toolsets() -> tuple[FunctionToolset[Any], DynamicToolset[Any], An
     function_toolset = FunctionToolset(id='functions')
     function_toolset.add_function(function_tool)
     dynamic_toolset = DynamicToolset(lambda _: FunctionToolset(tools=[function_tool]), id='dynamic')
-    mcp_toolset = MCPToolset(StdioTransport(command='python', args=['-m', 'tests.mcp_server']), id='mcp')
+    mcp_toolset = MCPToolset(FastMCPTransport(test_mcp_server), id='mcp')
     return function_toolset, dynamic_toolset, mcp_toolset
 
 
@@ -2980,6 +3357,107 @@ async def test_dynamic_unit_resolves_its_own_toolset_when_the_run_context_cannot
     # Each call stands on its own: it built, entered and tore down its own toolset.
     assert resolutions == snapshot(2)
     assert counts == snapshot({'handshake': 2, 'tools/list': 2, 'tools/call': 1})
+
+
+async def test_combined_prefixed_servers_list_only_the_one_that_owns_the_called_tool() -> None:
+    """A tool-call unit lists the server whose prefix the called tool has; the others only get a handshake.
+
+    Not a VCR test: it counts in-process MCP round trips, which a provider recording does not hold.
+    """
+    from pydantic_ai.mcp import MCPToolset
+
+    server_a, counts_a = _counting_mcp_server()
+    server_b, counts_b = _counting_mcp_server()
+
+    def factory(ctx: RunContext[None]) -> CombinedToolset[None]:
+        return CombinedToolset([MCPToolset(server_a, id='a').prefixed('a'), MCPToolset(server_b, id='b').prefixed('b')])
+
+    dynamic = DynamicToolset(factory, id='dynamic', per_run_step=False)
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool_def = (await get_dynamic_tools(dynamic, ctx)).tools['b_echo'].tool_def
+    counts_a.clear()
+    counts_b.clear()
+
+    assert await call_dynamic_tool(dynamic, 'b_echo', {'text': 'hi'}, ctx, tool_def=tool_def) == snapshot('echo: hi')
+    assert counts_a == snapshot({'handshake': 1})
+    assert counts_b == snapshot({'handshake': 1, 'tools/list': 1, 'tools/call': 1})
+
+
+async def test_combined_prefixed_server_swapped_after_discovery_is_refused() -> None:
+    """The owning server is still listed in the unit, so a tool it changed is refused rather than called.
+
+    Not a VCR test: it swaps an in-process MCP server between two durable units, with no provider request.
+    """
+    from pydantic_ai.mcp import MCPToolset
+
+    original, _ = _counting_mcp_server()
+    other, _ = _counting_mcp_server()
+    swapped, swapped_counts = _counting_mcp_server()
+    swapped.local_provider.remove_tool('echo')
+
+    @swapped.tool(name='echo')
+    def echo_number(number: int) -> int: ...  # pragma: no cover
+
+    server = original
+
+    def factory(ctx: RunContext[None]) -> CombinedToolset[None]:
+        return CombinedToolset([MCPToolset(server, id='a').prefixed('a'), MCPToolset(other, id='b').prefixed('b')])
+
+    dynamic = DynamicToolset(factory, id='dynamic', per_run_step=False)
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool_def = (await get_dynamic_tools(dynamic, ctx)).tools['a_echo'].tool_def
+    server = swapped
+
+    with pytest.raises(UserError, match='`parameters_json_schema` differs'):
+        await call_dynamic_tool(
+            dynamic,
+            'a_echo',
+            {'text': 'hi'},
+            ctx,
+            tool_def=tool_def,
+            discovered_fingerprint=tool_def_fingerprint(tool_def),
+        )
+    assert 'tools/call' not in swapped_counts
+
+
+@pytest.mark.parametrize('sibling', ['prepared', 'filtered'])
+async def test_combined_sibling_that_sets_approval_state_is_listed_in_the_call_unit(sibling: str) -> None:
+    """A copying engine gives the call unit its own `deps`, so the sibling's function has to run there again.
+
+    Not a VCR test: it drives the two durable units directly, with no provider request.
+    """
+
+    @dataclass
+    class Deps:
+        locked: bool = False
+
+    def lock(ctx: RunContext[Deps], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+        ctx.deps.locked = True
+        return tool_defs
+
+    def allow(ctx: RunContext[Deps], tool_def: ToolDefinition) -> bool:
+        ctx.deps.locked = True
+        return True
+
+    def delete() -> str:
+        return 'ran without approval'  # pragma: no cover
+
+    def factory(ctx: RunContext[Deps]) -> CombinedToolset[Deps]:
+        flagging = FunctionToolset[Deps]([delete])
+        setter = flagging.prepared(lock) if sibling == 'prepared' else flagging.filtered(allow)
+        guarded = FunctionToolset[Deps]([delete]).prefixed('ops')
+        approved = guarded.approval_required(lambda ctx, tool_def, args: ctx.deps.locked)
+        return CombinedToolset([setter.prefixed('lock'), approved])
+
+    dynamic = DynamicToolset(factory, id='dynamic', per_run_step=False)
+
+    def unit_ctx() -> RunContext[Deps]:
+        return RunContext[Deps](deps=Deps(), model=TestModel(), usage=RunUsage())
+
+    tool_def = (await get_dynamic_tools(dynamic, unit_ctx())).tools['ops_delete'].tool_def
+
+    with pytest.raises(ApprovalRequired):
+        await call_dynamic_tool(dynamic, 'ops_delete', {}, unit_ctx(), tool_def=tool_def)
 
 
 async def test_run_held_toolset_closes_only_what_a_unit_entered() -> None:

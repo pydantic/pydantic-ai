@@ -8,7 +8,6 @@ import subprocess
 import sys
 import threading
 import time
-import webbrowser
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
@@ -169,7 +168,7 @@ async def test_sign_in_continues_when_no_browser_opens(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_gh: FakeGh
 ) -> None:
     def no_browser(url: str) -> bool:
-        raise webbrowser.Error('no browser')
+        return False
 
     monkeypatch.setattr('pydantic_ai_pax.builtin_plugins.github.OPEN_BROWSER', no_browser)
     shell = Shell(tmp_path)
@@ -223,6 +222,22 @@ def test_gh_command_finds_gh_on_path(tmp_path: Path, monkeypatch: pytest.MonkeyP
     executable.write_text('#!/bin/sh\n')
     executable.chmod(0o755)
     assert gh_command() == [str(executable)]
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='Windows finds `gh.exe` through `windows_program`')
+def test_gh_command_skips_relative_path_entries(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A `PATH` entry such as `.` would pick up a `gh` the working directory planted (#19766)."""
+    planted, trusted = tmp_path / 'repo', tmp_path / 'bin'
+    for directory in (planted, trusted):
+        directory.mkdir()
+        executable = directory / 'gh'
+        executable.write_text('#!/bin/sh\n')
+        executable.chmod(0o755)
+    monkeypatch.chdir(planted)
+    monkeypatch.setenv('PATH', os.pathsep.join(['.', '']))
+    assert gh_command() is None
+    monkeypatch.setenv('PATH', os.pathsep.join(['.', str(trusted)]))
+    assert gh_command() == [str(trusted / 'gh')]
 
 
 def test_gh_command_finds_only_gh_exe_outside_the_working_directory_on_windows(
@@ -417,13 +432,23 @@ async def test_cancelling_sign_in_kills_a_stubborn_gh_off_the_event_loop(
     monkeypatch.setattr('pydantic_ai_pax.gh_cli.STOP_TIMEOUT', 0.05)
     fake_gh.next_login('stubborn')
     stopped: list[tuple[bool, int | None]] = []
+    started: list[GhLogin] = []
     stop = gh_cli._stop  # pyright: ignore[reportPrivateUsage]
 
     def recording(process: subprocess.Popen[str]) -> None:
         stop(process)
-        stopped.append((threading.current_thread() is threading.main_thread(), process.returncode))
+        # A `gh` that an earlier test left stopping in a thread can reach this patched `_stop` too.
+        if any(login.process is process for login in started):
+            stopped.append((threading.current_thread() is threading.main_thread(), process.returncode))
+
+    def capturing_start(hostname: str, *, stopping: Callable[[], bool]) -> GhLogin | str | None:
+        login = start_login(hostname, stopping=stopping)
+        if isinstance(login, GhLogin):
+            started.append(login)
+        return login
 
     monkeypatch.setattr(gh_cli, '_stop', recording)
+    monkeypatch.setattr('pydantic_ai_pax.builtin_plugins.github.start_login', capturing_start)
     opened = anyio.Event()
 
     def open_browser(url: str) -> bool:

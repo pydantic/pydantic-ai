@@ -226,6 +226,24 @@ def test_tool_calls_results_shell_output_and_diffs() -> None:
     assert translate(edit_request) == []
 
 
+def test_a_write_diff_follows_its_root_dir() -> None:
+    """One call writing the same relative path under two roots shows each root's diff.
+
+    Not a VCR test: event translation is in-process with no model request.
+    """
+    translate = EventTranslator().translate
+    for root in ('/a', '/b'):
+        request = FileChangeRequestedEvent(
+            tool_call_id='w', path='n.py', root_dir=root, operation='write', diff=f'+{root}', truncated=False
+        )
+        assert translate(request) == []
+    for root in ('/a', '/b'):
+        assert translate(FileWrittenEvent(tool_call_id='w', path='n.py', root_dir=root, content_hash='h')) == [
+            DiffAdded(id='w', diff=Diff(path='n.py', diff=f'+{root}'))
+        ]
+    assert translate(FileWrittenEvent(tool_call_id='w', path='n.py', root_dir='/c', content_hash='h')) == []
+
+
 def test_a_run_code_cell_streams_with_its_sandbox_calls() -> None:
     """Code mode runs a cell's calls while the model still writes it, so the cell shows from its first token."""
     translate = EventTranslator().translate
@@ -736,6 +754,7 @@ async def test_the_browser_answers_first() -> None:
 
     answerer = BrowserAnswerer(publish=lambda message, _: published.append(message), terminal=terminal)
     answers: list[AskUserResponse] = []
+    asked = ''
     async with anyio.create_task_group() as group:
 
         async def ask() -> None:
@@ -743,17 +762,37 @@ async def test_the_browser_answers_first() -> None:
 
         group.start_soon(ask)
         await anyio.wait_all_tasks_blocked()
-        assert [questions.id for questions in answerer.questions] == [REQUEST.id]
-        assert answerer.request(REQUEST.id) is REQUEST
-        answerer.answer(REQUEST.id, BLUE)
+        [asked] = [questions.id for questions in answerer.questions]
+        assert answerer.request(asked) is REQUEST
+        answerer.answer(asked, BLUE)
         with pytest.raises(LookupError, match='no longer open'):
-            answerer.answer(REQUEST.id, RED)
+            answerer.answer(asked, RED)
     assert answers == [BLUE] and stopped.is_set()
     assert [type(message).__name__ for message in published] == ['QuestionAsked', 'QuestionClosed']
     with pytest.raises(LookupError):
-        answerer.request(REQUEST.id)
+        answerer.request(asked)
     with pytest.raises(LookupError):
-        answerer.answer(REQUEST.id, RED)
+        answerer.answer(asked, RED)
+
+
+async def test_questions_asked_at_once_are_answered_on_their_own() -> None:
+    answerer = BrowserAnswerer(publish=lambda message, _: None, terminal=None)
+    answers: dict[str, AskUserResponse] = {}
+
+    async def ask(asker: str) -> None:
+        answers[asker] = await answerer(replace(REQUEST, id='asked'))
+
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        async with anyio.create_task_group() as group:
+            group.start_soon(ask, 'first')
+            await anyio.wait_all_tasks_blocked()
+            group.start_soon(ask, 'second')
+            await anyio.wait_all_tasks_blocked()
+            first, second = answerer.questions
+            answerer.answer(first.id, RED)
+            answerer.answer(second.id, BLUE)
+
+    assert answers == {'first': RED, 'second': BLUE}
 
 
 async def test_the_terminal_answers_first() -> None:
@@ -1062,7 +1101,11 @@ async def test_run_web_reports_an_unknown_session(tmp_path: Path) -> None:
         await run_web(
             settings_for=lambda project: Settings(model='test'),
             store=SettingsStore(tmp_path / 'c.db'),
-            project=ProjectSettings(path=tmp_path / '.clai' / 'settings.json', pending={'run.permissions': 'full'}),
+            project=ProjectSettings(
+                path=tmp_path / '.clai' / 'settings.json',
+                pending={'run.permissions': 'full'},
+                locked=('run.request_limit',),
+            ),
             console=Console(file=output, width=200),
             resume='00000000-0000-0000-0000-000000000000',
         )
@@ -1070,6 +1113,7 @@ async def test_run_web_reports_an_unknown_session(tmp_path: Path) -> None:
     assert 'not applied until you approve them with /project approve in a Pax session: permissions' in (
         output.getvalue()
     ), 'the launch names the project settings it leaves out'
+    assert "locked by your organization's managed settings: request_limit" in output.getvalue()
 
 
 async def test_run_web_needs_a_session_id_to_resume(tmp_path: Path) -> None:
@@ -1147,7 +1191,7 @@ def test_web_flag_reads_a_private_token_file(
 
     def enter_worktree(*, name: str, headless: bool, store: object) -> Worktree:
         os.chdir(elsewhere)
-        return Worktree(path=elsewhere, branch='clai-x', head='0', created=False)
+        return Worktree(path=elsewhere, branch='pax-x', head='0', created=False)
 
     monkeypatch.setattr(cli, '_enter_worktree', enter_worktree)
     argv = ['pax', '--web', '--database', 'c.db', '--port', '4567', '--token-file', 'token', '--worktree', 'x']
@@ -1328,7 +1372,7 @@ async def test_run_web_serves_an_agent_of_your_own(tmp_path: Path, monkeypatch: 
                 assert (await snapshot()).status.model == 'test'
             # A session opened from the browser is built by `live.build`, here driven in-process.
             [main] = shells
-            opened_session = await main.process.live.new(workspace=tmp_path)
+            opened_session = await main.process.live.new(directory=tmp_path)
             assert len(shells) == 2 and shells[1].agent is agent
             opened_session.send_input('Shout hello')
             await answered.wait()
@@ -1407,7 +1451,7 @@ async def test_run_web_asks_in_the_browser_about_your_own_agents_approvals(
 
                 await client.post('/api/input', json={'text': 'Delete both'})
                 first = await asked()
-                assert first.id == 'first' and first.approval is None
+                assert first.approval is None
                 [question] = first.questions
                 assert (question.header, [option.label for option in question.options]) == (
                     'Approve?',
@@ -1415,11 +1459,10 @@ async def test_run_web_asks_in_the_browser_about_your_own_agents_approvals(
                 )
                 assert question.question == 'Run delete({"path":"a.txt"})?'
                 approve = {'answers': [{'header': 'Approve?', 'selected': ['Approve']}]}
-                assert (await client.post('/api/questions/first', json=approve)).status_code == 204
+                assert (await client.post(f'/api/questions/{first.id}', json=approve)).status_code == 204
                 second = await asked()
-                assert second.id == 'second'
                 deny = {'answers': [{'header': 'Approve?', 'custom': 'Keep b.txt'}]}
-                assert (await client.post('/api/questions/second', json=deny)).status_code == 204
+                assert (await client.post(f'/api/questions/{second.id}', json=deny)).status_code == 204
                 await output.logged('Done in').wait()
             group.cancel_scope.cancel()
     assert deleted == ['a.txt']

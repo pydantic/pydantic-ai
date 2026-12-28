@@ -68,12 +68,12 @@ GENERAL = ReviewCheck(
 AREA_LABELER = ReviewCheck(
     name='area-labeler',
     title='Area labeler',
-    scope='which review areas the pull request touches, so that each area is reviewed by its own owner',
+    scope='which review areas the pull request materially affects, so that each area is reviewed by its own owner',
     security_rubric=False,
     max_steps=60,
     max_minutes=15,
 )
-"""Labels the pull request with `area-review:<id>` for every area it touches. It never reports findings or fails the status."""
+"""Labels the pull request with `area-review:<id>` for every area it materially affects. It never reports findings or fails the status."""
 
 SPECIALIST_CHECKS: tuple[SpecialistCheck, ...] = (
     SpecialistCheck(
@@ -99,14 +99,15 @@ SPECIALIST_CHECKS: tuple[SpecialistCheck, ...] = (
         title='UI adapters and local web UI',
         scope=(
             "the UI adapters' client/server trust boundary, Pax's local web control UI, its live-session socket "
-            'and its ACP server'
+            "and its ACP server, and the harness's ACP adapters"
         ),
         paths=re.compile(
             r'pydantic_ai_slim/pydantic_ai/ui/.*'
+            r'|src/pydantic_ai_harness/pydantic_ai_harness/experimental/acp/.*'
             r'|src/pydantic_ai_pax/(web-ui/.*|pydantic_ai_pax/builtin_plugins/web/.*|pydantic_ai_pax/cli/(web|acp)\.py'
             r'|pydantic_ai_pax/runtime/live_registry\.py'
-            r'|clai2_web_README\.md|scripts/check_web_assets\.py)'
-            r'|docs/(ui/.*|input\.md|web\.md|harness/pax\.md)'
+            r'|WEB_UI\.md|scripts/check_web_assets\.py)'
+            r'|docs/(ui/.*|input\.md|web\.md|harness/(pax|acp)\.md)'
             r'|tests/(test_vercel_ai|test_ag_ui|test_ui|test_ui_web)\.py|tests/pax/(test_web[^/]*\.py|browser/.*)'
         ),
         # The core message types cross the adapter boundary, but most changes to them are not about it.
@@ -118,12 +119,14 @@ SPECIALIST_CHECKS: tuple[SpecialistCheck, ...] = (
         scope='instrumentation, spans, logs and the content controls on them, and the version check',
         paths=re.compile(
             r'pydantic_ai_slim/pydantic_ai/(_instrumentation|_otel_messages|_telemetry|_version_check|capabilities/instrumentation'
-            r'|models/instrumented|embeddings/instrumented|images/instrumented|realtime/_instrumentation)\.py'
+            r'|models/instrumented|embeddings/instrumented|images/instrumented|transcription/instrumented'
+            r'|realtime/_instrumentation)\.py'
             r'|src/pydantic_ai_harness/pydantic_ai_harness/logfire/.*'
+            r'|src/pydantic_ai_harness/pydantic_ai_harness/conversation_search/_logfire\.py'
             r'|src/pydantic_ai_pax/pydantic_ai_pax/runtime/agent_instrumentation\.py'
         ),
-        diff_tokens=re.compile(r'otel_|include_content|gen_ai\.|set_attribute|record_exception|span_name'),
-        token_paths=re.compile(r'pydantic_ai_slim/pydantic_ai/(messages\.py|durable_exec/.*)'),
+        diff_tokens=re.compile(r'otel_|include_content|gen_ai\.|set_attribute|record_exception|span_name|_span\('),
+        token_paths=re.compile(r'pydantic_ai_slim/pydantic_ai/(messages\.py|durable_exec/.*|workspaces/workspace\.py)'),
     ),
     SpecialistCheck(
         name='sandboxes',
@@ -144,7 +147,7 @@ SPECIALIST_CHECKS: tuple[SpecialistCheck, ...] = (
         security_rubric=False,
         paths=re.compile(
             r'tests/.*|(.*/)?(pyproject\.toml|uv\.lock|package-lock\.json)'
-            r'|\.github/scripts/[^/]*\.lock|\.github/aw/actions-lock\.json'
+            r'|\.github/scripts/[^/]*\.lock|\.github/aw/actions-lock\.json|\.github/workflows/actions\.lock'
         ),
     ),
 )

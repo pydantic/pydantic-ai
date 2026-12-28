@@ -27,6 +27,9 @@ with try_import() as cohere_imports_successful:
     from cohere import AsyncClientV2, ChatMessageV2, TextAssistantMessageResponseContentItem, UserChatMessageV2
     from httpx import USE_CLIENT_DEFAULT
 
+with try_import() as openai_imports_successful:
+    import openai  # noqa: F401  # pyright: ignore[reportUnusedImport]
+
 with try_import() as huggingface_imports_successful:
     from huggingface_hub import AsyncInferenceClient
 
@@ -179,6 +182,41 @@ asyncio.run(construct_provider())
 assert not any(name == 'httpx' or name.startswith('httpx.') for name in sys.modules), 'Mistral provider imported httpx'
 """
 
+# google-genai 3 makes legacy HTTPX an extra of its own, so `pydantic-ai-slim[google]` installs without it.
+_HTTPX_FREE_GOOGLE = """
+import asyncio
+
+import httpx2
+
+from pydantic_ai.messages import ModelRequest
+from pydantic_ai.models import ModelRequestParameters
+from pydantic_ai.models.google import GoogleModel
+from pydantic_ai.models.google_interactions import GoogleInteractionsModel
+from pydantic_ai.providers.google import GoogleProvider
+
+timeouts = []
+completed = {'status': 'completed', 'steps': [{'type': 'model_output', 'content': [{'type': 'text', 'text': 'hi'}]}]}
+
+
+def handle(request):
+    timeouts.append(request.extensions['timeout'])
+    return httpx2.Response(200, json=completed)
+
+
+async def request_interaction():
+    async with httpx2.AsyncClient(timeout=600, transport=httpx2.MockTransport(handle)) as client:
+        provider = GoogleProvider(api_key='test', http_client=client)
+        GoogleModel('gemini-3.8-flash', provider=provider)
+        model = GoogleInteractionsModel('gemini-3.8-flash', provider=provider)
+        await model.request([ModelRequest.user_text_prompt('hello')], {'timeout': 5}, ModelRequestParameters())
+
+
+asyncio.run(request_interaction())
+assert timeouts == [dict.fromkeys(['connect', 'read', 'write', 'pool'], 5)], timeouts
+
+assert not any(name == 'httpx' or name.startswith('httpx.') for name in sys.modules), 'Google models imported httpx'
+"""
+
 # The public download boundary, with `_ssrf`'s resolver and client stood in for: it patches module
 # globals, so it runs last.
 _HTTPX_FREE_SAFE_DOWNLOAD = """
@@ -235,6 +273,14 @@ assert not any(name == 'httpx' or name.startswith('httpx.') for name in sys.modu
 """
 
 
+def _google_runs_without_httpx() -> bool:
+    """Whether the installed google-genai leaves legacy HTTPX out, as 3.x does, so the httpx-free run can import it."""
+    return google_imports_successful() and not any(
+        requirement.name == 'httpx' and (requirement.marker is None or requirement.marker.evaluate({'extra': ''}))
+        for requirement in map(Requirement, requires('google-genai') or [])
+    )
+
+
 @pytest.fixture(scope='module')
 def httpx_free_run() -> subprocess.CompletedProcess[str]:
     """Run every stage in one interpreter, printing each stage's name once it passes.
@@ -248,6 +294,8 @@ def httpx_free_run() -> subprocess.CompletedProcess[str]:
         stages['anthropic'] = _HTTPX_FREE_ANTHROPIC
     if mistral_imports_successful():
         stages['mistral'] = _HTTPX_FREE_MISTRAL
+    if _google_runs_without_httpx():
+        stages['google'] = _HTTPX_FREE_GOOGLE
     stages['safe_download'] = _HTTPX_FREE_SAFE_DOWNLOAD
     script = _BLOCK_HTTPX + ''.join(f'{code}\nprint({name!r}, flush=True)\n' for name, code in stages.items())
     return subprocess.run([sys.executable, '-W', 'error', '-c', script], capture_output=True, text=True)
@@ -282,9 +330,66 @@ def test_mistral_provider_runs_without_httpx(httpx_free_run: subprocess.Complete
 
 
 @pytest.mark.xdist_group(name='httpx_free_run')
+@pytest.mark.skipif(not _google_runs_without_httpx(), reason='google-genai not installed, or requires legacy httpx')
+def test_google_models_run_without_httpx(httpx_free_run: subprocess.CompletedProcess[str]) -> None:
+    _assert_stage_passed(httpx_free_run, 'google')
+
+
+@pytest.mark.xdist_group(name='httpx_free_run')
 def test_safe_download_works_without_legacy_httpx(httpx_free_run: subprocess.CompletedProcess[str]) -> None:
     """The public download boundary remains usable when only httpx2 is installed."""
     _assert_stage_passed(httpx_free_run, 'safe_download')
+
+
+@pytest.mark.subprocess(reason='`httpx2.alias_httpx()` must run before anything imports `httpx`')
+def test_imports_when_httpx_is_aliased_to_httpx2() -> None:
+    script = """
+import warnings
+
+import httpx2
+
+httpx2.alias_httpx()
+
+from pydantic import BaseModel
+
+from pydantic_ai import _ssrf
+from pydantic_ai._http import warn_if_legacy_httpx_client
+from pydantic_ai._warnings import PydanticAIDeprecationWarning
+from pydantic_ai.settings import ModelSettings
+
+with warnings.catch_warnings():
+    warnings.simplefilter('error', PydanticAIDeprecationWarning)
+    warn_if_legacy_httpx_client(httpx2.AsyncClient(), consumer='test', stacklevel=1)
+
+
+class Holder(BaseModel, arbitrary_types_allowed=True):
+    settings: ModelSettings
+
+
+timeout = httpx2.Timeout(1)
+assert Holder(settings={'timeout': timeout}).settings.get('timeout') is timeout
+"""
+    # GitHub Models checks the class of the client it rebuilds when it is entered again.
+    github = """
+import asyncio
+
+from pydantic_ai.providers.github import GitHubProvider
+
+
+async def enter_twice():
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore', PydanticAIDeprecationWarning)
+        provider = GitHubProvider(api_key='test')
+    for _ in range(2):
+        async with provider:
+            assert not provider.client._client.is_closed
+
+
+asyncio.run(enter_twice())
+"""
+    script += github if openai_imports_successful() else ''
+    run = subprocess.run([sys.executable, '-c', script], capture_output=True, text=True)
+    assert run.returncode == 0, run.stderr
 
 
 async def test_httpx2_client_constructs_without_blocking() -> None:

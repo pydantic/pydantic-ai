@@ -7,8 +7,9 @@ ones. One that never says which watches the default session, as every browser di
 import asyncio
 from collections.abc import Awaitable, Callable, Generator, Iterable, Sequence
 from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
+from uuid import uuid4
 
 import anyio
 
@@ -182,18 +183,33 @@ class BrowserAnswerer:
             raise LookupError('That question is no longer open.')
         entry.answered.set_result(response)
 
-    def reply(self, request_id: str, answers: Sequence[AskUserAnswer] | None, *, session: str | None = None) -> None:
+    def reply(
+        self,
+        request_id: str,
+        answers: Sequence[AskUserAnswer] | None,
+        *,
+        session: str | None = None,
+        answering_agent: str | None = None,
+    ) -> None:
         """Answer an open question, or decline it with `None`; `ValueError` when the answers do not fit it.
 
         With `session`, only a question of that session's: another is `LookupError`, as if it were closed.
+        With `answering_agent`, the asking model reads the answer as that agent's, not the user's, and an
+        approval, which only the user can give, is refused with `ValueError`.
         """
         request = self.request(request_id, session=session)
-        response = AskUserResponse(cancelled=True) if answers is None else AskUserResponse(answers=tuple(answers))
+        if answering_agent is not None and self._open[request_id].questions.needs_user_approval:
+            raise ValueError('Only the user can answer an approval.')
+        response = (
+            AskUserResponse(cancelled=True, answering_agent=answering_agent)
+            if answers is None
+            else AskUserResponse(answers=tuple(answers), answering_agent=answering_agent)
+        )
         check_response(request, response)
         self.answer(request_id, response)
 
     def request(self, request_id: str, *, session: str | None = None) -> AskUserRequest:
-        """The open request with this ID, of `session` when given; `LookupError` when it is not open."""
+        """The request of the open question with this ID, of `session` when given; `LookupError` when it is not open."""
         entry = self._open.get(request_id)
         if entry is None or (session is not None and entry.session != session):
             raise LookupError('That question is no longer open.')
@@ -238,8 +254,9 @@ class BrowserAnswerer:
         approval_wait: str | None = None,
     ) -> AskUserResponse:
         child = DelegationTasks.child_id()
+        # Each question gets its own ID, so two asked at once are always both shown and answered on their own.
         questions = questions_info(
-            request,
+            replace(request, id=uuid4().hex),
             asker=None if child is None else f'Task [{child[:8]}]',
             approval=approval,
             needs_user_approval=approval_wait is not None,
@@ -248,7 +265,7 @@ class BrowserAnswerer:
         entry = _Open(
             questions=questions, request=request, answered=asyncio.get_running_loop().create_future(), session=session
         )
-        self._open[request.id] = entry
+        self._open[questions.id] = entry
         try:
             with wait_for_approval(approval_wait) if approval_wait is not None else nullcontext():
                 self._publish(QuestionAsked(questions=questions), session)
@@ -256,8 +273,8 @@ class BrowserAnswerer:
                     return await entry.answered
                 return await self._race(entry.answered, terminal)
         finally:
-            del self._open[request.id]
-            self._publish(QuestionClosed(id=request.id), session)
+            del self._open[questions.id]
+            self._publish(QuestionClosed(id=questions.id), session)
 
     async def _race(
         self, browser: asyncio.Future[AskUserResponse], terminal: Callable[[], Awaitable[AskUserResponse]]

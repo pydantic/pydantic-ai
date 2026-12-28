@@ -90,7 +90,7 @@ class RunDurability:
         """Whether a task the run has running, such as [`ctx.in_flight`][pydantic_ai.tools.RunContext.in_flight] work, keeps running while the run waits.
 
         `False` where the engine parks a run by ending it, for a durable sleep or a wait for an external event, as AWS
-        Lambda, Absurd and pgtask do: ending the run cancels its tasks. Outside a durable workflow or flow it's `True`:
+        Lambda, Absurd, pgtask and Hatchet do: ending the run cancels its tasks. Outside a durable workflow or flow it's `True`:
         a run that isn't durable waits in process, and its tasks run on meanwhile. It doesn't say whether
         `ctx.in_flight` is available, which some engines refuse.
         """
@@ -105,6 +105,10 @@ class RunDurability:
         concurrently.
         """
         return (spec := self._spec) is not None and 'function' not in spec.wrapped_toolset_kinds
+
+    def is_suspension_error(self, error: BaseException, /) -> bool:
+        """Whether `error` is a control-flow signal the durable engine raises to suspend this run for later resumption."""
+        return (spec := self._spec) is not None and isinstance(error, spec.control_flow_error_types)
 
     @property
     def nondeterminism_error_types(self) -> tuple[type[BaseException], ...]:

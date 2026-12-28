@@ -99,6 +99,7 @@ reports that refusal and an access denial alike, so a refusal that outlasts thes
 retry `_powershell`'s `Publish` gives its replace. Counted rather than timed, so a durable engine replays the reads.
 """
 
+
 _WRAPPER = f"""{LIMIT_FUNCTION}
 dir=$1
 publish() {{
@@ -144,8 +145,8 @@ stop_watcher() {{
 unset __harness_stopped
 trap __harness_stopped=1 TERM
 publish null
-while [ -z "$__harness_stopped" ] && [ ! -e "$dir/launch.ready" ]; do
-  kill -0 "$5" 2> /dev/null || [ -e "$dir/launch.ready" ] || __harness_stopped=1
+while [ -z "$__harness_stopped" ] && [ ! -e "$dir/handle" ]; do
+  kill -0 "$5" 2> /dev/null || [ -e "$dir/handle" ] || __harness_stopped=1
   sleep 0.1 2> /dev/null || [ -n "$__harness_stopped" ] || sleep 1
 done
 if [ "$2" = combined ]; then out="$dir/output.log"; err="$dir/output.log"; else out="$dir/stdout.log"; err="$dir/stderr.log"; fi
@@ -194,9 +195,11 @@ a trap with an action is reset in a child. Stopping the group therefore still re
 command ended (`143` for `SIGTERM`); only a `SIGKILL` escalation, or a job directory the wrapper cannot write to
 (below), leaves `exit_code` null.
 The trap also records the signal, so a job stopped before its command starts (the wrapper waits
-for `launch.ready` first) never starts it and publishes `143` instead. A launcher that dies
-before `launch.ready` (a cancelled or timed-out launch) counts as a stop too, so the wrapper
-never waits for it forever.
+for the launcher to publish `handle` first) never starts it and publishes `143` instead. A launcher that dies
+before publishing `handle` (a cancelled or timed-out launch) counts as a stop too, so the wrapper
+never waits for it forever. The handle is the start signal so that a command never runs without one: a retry of
+the call finds the job by it, and a launch killed between a separate start signal and the handle would leave a running
+command that no retry can attach to.
 
 A command can take write permission away from its job directory, as `chmod -R a-w .` in the workspace does. Stopping the
 watcher and publishing both create files there, so once the command exits, the wrapper gives the directory's owner write
@@ -227,6 +230,17 @@ Without `setsid` the wrapper is left to `launchd` once the launcher exits, so be
 the job's group holds only zombies. A group `ps` no longer lists was reaped after the signal. Linux signals a group of
 zombies, so elsewhere this exits 1 and the refusal stands.
 """
+
+_ALIVE_SCRIPT = """kill -0 -- "$1" 2> /dev/null || exit 1
+if [ -r "/proc/$1/stat" ]; then
+  IFS= read -r stat < "/proc/$1/stat" 2> /dev/null || exit 1
+  case ${stat##*') '} in Z*) exit 1 ;; esac
+elif command -v ps > /dev/null 2>&1; then
+  state=$(ps -o stat= -p "$1" 2> /dev/null) || exit 1
+  case ${state#"${state%%[! ]*}"} in ""|Z*) exit 1 ;; esac
+fi
+"""
+"""Exit 0 while process `$1` is alive and not a zombie (containers without an orphan reaper leave killed wrappers as Z)."""
 
 _REQUIRED_TOOLS = ('mv', 'base64')
 """Executables the job files need: the wrapper publishes its status with `mv`, and logs are read back through `base64`."""
@@ -281,9 +295,8 @@ else
   if [ "$(ps -o pgid= -p $$ 2> /dev/null | tr -d ' ')" = "$$" ]; then group=$$; fi
 fi
 while [ ! -e "$dir/status.json" ]; do sleep 0.1 2> /dev/null || sleep 1; done
-: > "$dir/launch.ready"
-echo "$pid $group" > "$dir/handle"
 echo "$pid $group"
+echo "$pid $group" > "$dir/handle.tmp" && mv "$dir/handle.tmp" "$dir/handle" || {{ echo unpublished; exit 125; }}
 [ -n "$wait" ] || exit 0
 sleep 0.01 2> /dev/null && span=$wait || span=$wait_whole
 timed_out=
@@ -310,7 +323,10 @@ It first checks for `_REQUIRED_TOOLS` with the shell's `command -v` builtin, whi
 process, and prints the missing ones and exits `_MISSING_TOOLS` instead of launching.
 
 An exclusive launch exits 125 when it cannot create the job directory, after printing `_CLAIMED` when the
-directory exists already.
+directory exists already. Any launch exits 125 when it cannot publish `handle`, which leaves the wrapper to stop
+without starting the command; it prints `unpublished` after the handle then, so the launch fails as one with unexpected
+output does rather than reading as a command that exited 125. The handle is printed before it is published, and the
+command starts only once it is, so output the command writes into the launcher's (as `_DETACHED` can be) comes after it.
 
 Before returning, the launcher waits for the wrapper to publish its status after `setsid`
 has detached it: some workspaces kill the launching process group as soon as it exits.
@@ -557,14 +573,18 @@ class Job:
             return f'& {_powershell.literal(self.workspace.paths.join(self.directory, "stop.ps1"))}'
         return f'kill -- -{self.pgid}' if self.pgid is not None else f'kill {self.pid}'
 
-    async def status_text(self) -> str | None:
-        """`status.json` as the wrapper published it, or `None` before the first publication."""
+    async def status_text(self, *, bounded: bool = False) -> str | None:
+        """`status.json` as the wrapper published it, or `None` before the first publication.
+
+        `bounded` stats it first and skips an oversized one, for a watcher polling on its own schedule.
+        """
         if self._final_status is not None:
             return self._final_status
         attempts = 1
         while True:
             try:
-                text = (await self.workspace.read_bytes(self.status_path)).decode('utf-8', errors='replace')
+                data = await (self._read_small if bounded else self.workspace.read_bytes)(self.status_path)
+                text = '' if data is None else data.decode('utf-8', errors='replace')
                 break
             except FileNotFoundError:
                 return None
@@ -590,6 +610,39 @@ class Job:
         """`(running, exit_code)`; a job whose status is not yet published counts as running."""
         _, exit_code = await self.read_status()
         return exit_code is None, exit_code
+
+    async def watched_status(self) -> tuple[bool, int | None]:
+        """`status()` for a watcher: an oversized `status.json`, which the command can write, is never read."""
+        exit_code = _parse_exit_code(await self.status_text(bounded=True))
+        return exit_code is None, exit_code
+
+    async def is_alive(self) -> bool:
+        """Whether the job's supervisor process is still alive in the workspace."""
+        if self.workspace.platform == 'windows':
+            # Windows reuses PIDs soon, so identity is the start time the launcher recorded in
+            # `wrapper.started` (as `Job.kill`'s stop script compares): a reused PID is not the supervisor.
+            try:
+                data = await self._read_small(self.workspace.paths.join(self.directory, 'wrapper.started'))
+                started: int | None = int((data or b'').decode().strip())
+            except (FileNotFoundError, UnicodeDecodeError, ValueError):
+                # Unparsable `wrapper.started` (a command rewrote it): fall back to bare PID existence.
+                started = None
+            script = _powershell.liveness_script(self.pid, started)
+            result = await self.workspace.run(script, shell=True, timeout=CONTROL_TIMEOUT)
+            return result.exit_code == 0
+        result = await self.workspace.run(
+            ['sh', '-c', _ALIVE_SCRIPT, 'sh', str(self.pid)],
+            timeout=CONTROL_TIMEOUT,
+        )
+        return result.exit_code == 0
+
+    async def _read_small(self, path: str) -> bytes | None:
+        """`path`, a job file the command can rewrite, or `None` when it grew past what the wrappers publish."""
+        size = (await self.workspace.stat(path)).size
+        if size is None or size > _STATUS_MAX_BYTES:
+            return None
+        data = await self.workspace.read_bytes(path)
+        return data if len(data) <= _STATUS_MAX_BYTES else None
 
     async def size(self, path: str) -> int:
         try:
@@ -715,13 +768,17 @@ def metadata_exit_code(metadata: object) -> int | None:
     return exit_code if isinstance(exit_code, int) and not isinstance(exit_code, bool) else None
 
 
+_STATUS_MAX_BYTES = 4096
+"""Larger than any `status.json` or `wrapper.started` the wrappers write; a command that rewrites one bigger is not read."""
+
+
 def _parse_exit_code(text: str | None) -> int | None:
     """The integer `exit_code` in a published `status.json`, or `None` while running or malformed."""
     if text is None:
         return None
     try:
         payload: object = json.loads(text)
-    except ValueError:
+    except (ValueError, RecursionError):  # a command can rewrite it, nested past the parser's depth on some Pythons
         return None
     return metadata_exit_code(payload)
 

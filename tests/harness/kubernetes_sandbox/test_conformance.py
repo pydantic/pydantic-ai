@@ -10,10 +10,11 @@ from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
 from pydantic_ai.workspaces.conformance import WorkspaceBackendSuite
 from pydantic_ai_harness.kubernetes_sandbox import KubernetesSandbox, KubernetesSandboxBackend
 
+from .._startup_spans import StartupSpanCases
 from .fake_sandboxd import FakeCluster
 
 
-class TestFakeKubernetesSandboxBackend(WorkspaceBackendSuite):
+class TestFakeKubernetesSandboxBackend(WorkspaceBackendSuite, StartupSpanCases):
     @pytest.fixture
     async def created(self, cluster: FakeCluster) -> AsyncIterator[list[KubernetesSandboxBackend]]:
         backends: list[KubernetesSandboxBackend] = []

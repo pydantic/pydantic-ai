@@ -1,0 +1,5 @@
+{
+  "against": "v2.81.0",
+  "reason": "`STEERING` now writes the `pax_steering` request metadata key instead of `clai2_steering` (#17961). Every read goes through `saved_metadata`, which still finds the `clai2_steering` key that histories saved before carry, so saved steering still reads as steering.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/18064"
+}

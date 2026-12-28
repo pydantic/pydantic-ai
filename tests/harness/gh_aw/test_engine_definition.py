@@ -41,6 +41,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from pydantic import BaseModel, ConfigDict, Field
 
 from pydantic_ai import Agent, ModelMessage, NativeToolCallPart, NativeToolReturnPart, RunContext, ToolReturnPart
+from pydantic_ai.mcp import MCPToolset, MCPToolsetClient
 from pydantic_ai.messages import (
     AgentStreamEvent,
     FunctionToolResultEvent,
@@ -54,6 +55,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import AgentInfo, DeltaThinkingPart, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RunUsage
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 if shutil.which('node') is None:  # pragma: no cover
     pytest.skip('the gh-aw harness script is JavaScript and needs node', allow_module_level=True)
@@ -1560,8 +1562,18 @@ async def test_imported_tools_and_gateway_mcp_tools_both_execute(
     )
     monkeypatch.setenv('GH_AW_MCP_CONFIG', invocation.env['GH_AW_MCP_CONFIG'])
     monkeypatch.delitem(sys.modules, 'custom_agent', raising=False)
-    # Off the event loop, as the launcher imports it: a first import of `pydantic_ai.mcp` scans package files.
-    module = await asyncio.to_thread(import_generated_agent, invocation, monkeypatch)
+
+    # The wrapper builds its gateway toolsets with `load_mcp_toolsets`, which leaves
+    # `init_timeout` at the 5-second default. A cold `tests/mcp_server.py` start on a stalled
+    # runner can outlast that and fail the handshake. The construction happens inside the
+    # generated module, so stretch the budget here.
+    # A subclass, because the library passes the `MCPToolset` module global to `isinstance`.
+    class PatientMCPToolset(MCPToolset[None]):
+        def __init__(self, client: MCPToolsetClient, *, id: str | None = None):
+            super().__init__(client, id=id, init_timeout=READINESS_WAIT_TIMEOUT)
+
+    monkeypatch.setattr('pydantic_ai.mcp.MCPToolset', PatientMCPToolset)
+    module = import_generated_agent(invocation, monkeypatch)
     agent: Agent[None, str] = module.agent
 
     async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
@@ -2504,21 +2516,7 @@ def record() -> str:
 class TestLogParser:
     """The `log-parser` preserves trusted recorder events without inventing history."""
 
-    @pytest.mark.parametrize(
-        'ending',
-        [
-            'missing',
-            'truncated',
-            'gap',
-            'wrong-key',
-            'post-terminal',
-            'second-result',
-            'terminal-replay',
-            'invalid-event',
-            'invalid-json',
-        ],
-    )
-    def test_incomplete_recordings_are_diagnostics_only(self, tmp_path: Path, ending: str) -> None:
+    def test_incomplete_recordings_are_diagnostics_only(self, tmp_path: Path) -> None:
         message = frame_event('assistant.message', {'content': 'observed before interruption', 'partial': True}, 0)
         terminal = frame_event('session.result', {'status': 'success', 'usage': {'output_tokens': 17}}, 1)
         invalid_json_signature = SIGNING_KEY.sign(b'1\n{broken}').hex()
@@ -2534,13 +2532,43 @@ class TestLogParser:
             'invalid-json': [f'\x1eGH-AW-SESSION/1/{invalid_json_signature} {{broken}}'],
         }
 
-        parsed = parse_log(tmp_path, framed_log(message, *endings[ending]))
+        parser = tmp_path / 'parser.cjs'
+        parser.write_text(f'{behaviors().log_parser}\nmodule.exports = {{ parseLog }};\n', encoding='utf-8')
+        batch_driver = tmp_path / 'batch_driver.cjs'
+        batch_driver.write_text(
+            'const fs = require("fs");\n'
+            'const { parseLog } = require("./parser.cjs");\n'
+            'const inputs = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));\n'
+            'const out = {};\n'
+            'for (const [k, v] of Object.entries(inputs)) out[k] = parseLog(v);\n'
+            'process.stdout.write(JSON.stringify(out));\n',
+            encoding='utf-8',
+        )
+        inputs_file = tmp_path / 'inputs.json'
+        inputs_file.write_text(
+            json.dumps({name: framed_log(message, *records) for name, records in endings.items()}),
+            encoding='utf-8',
+        )
+        completed = subprocess.run(
+            ['node', str(batch_driver), str(inputs_file)],
+            env={'PATH': os.environ['PATH']},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert completed.returncode == 0, completed.stderr
+        raw_results: dict[str, object] = json.loads(completed.stdout)
 
-        assert parsed.log_entries == []
-        assert parsed.diagnostic_log_entries[0].data == {'content': 'observed before interruption', 'partial': True}
-        assert parsed.markdown.startswith('Incomplete agent recording:')
-        assert '**Status:**' not in parsed.markdown
-        assert '**Tokens:**' not in parsed.markdown
+        for ending in endings:
+            parsed = _ParsedLog.model_validate(raw_results[ending])
+            assert parsed.log_entries == [], ending
+            assert parsed.diagnostic_log_entries[0].data == {
+                'content': 'observed before interruption',
+                'partial': True,
+            }, ending
+            assert parsed.markdown.startswith('Incomplete agent recording:'), ending
+            assert '**Status:**' not in parsed.markdown, ending
+            assert '**Tokens:**' not in parsed.markdown, ending
 
     @pytest.mark.parametrize('status', ['success', 'failure'])
     def test_terminal_recordings_preserve_the_observed_outcome(self, tmp_path: Path, status: str) -> None:

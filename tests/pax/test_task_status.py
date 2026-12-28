@@ -6,10 +6,8 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 
 import anyio
-import pytest
 from rich.console import Console
 
-from pydantic_ai.exceptions import PydanticAIDeprecationWarning
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
@@ -24,6 +22,7 @@ from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.runtime.tasks import Tasks
 from pydantic_ai_pax.ui.rendering.status import Status
 from pydantic_ai_pax.ui.rendering.theme import INFO, MUTED
+from tests.harness.sub_agents._sent import sent_texts
 from tests.pax.test_tasks import task
 
 
@@ -110,7 +109,7 @@ async def test_foreground_delegation_takes_the_row_until_it_settles(tmp_path: Pa
     async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
         request = messages[0]
         assert isinstance(request, ModelRequest)
-        prompt = next(part.content for part in request.parts if isinstance(part, UserPromptPart))
+        prompt = sent_texts([request])[0]
         if prompt == 'child':
             yield 'child '
             child_started.set()
@@ -155,14 +154,3 @@ def test_shell_status_row_follows_its_tasks(tmp_path: Path) -> None:
         headless=True,
     )
     assert shell.status.sub_agent == shell.tasks.focused
-
-
-def test_status_subagent_is_a_deprecated_alias_of_sub_agent() -> None:
-    """A local attribute alias; no model request, so no VCR."""
-    child = Status(model='child')
-    status = Status(model='main')
-    with pytest.warns(PydanticAIDeprecationWarning, match=r'`Status\.subagent` is deprecated, use `Status\.sub_agent`'):
-        status.subagent = lambda: child  # pyright: ignore[reportDeprecated]
-    assert status.sub_agent() is child
-    with pytest.warns(PydanticAIDeprecationWarning, match=r'`Status\.subagent` is deprecated'):
-        assert status.subagent() is child  # pyright: ignore[reportDeprecated]

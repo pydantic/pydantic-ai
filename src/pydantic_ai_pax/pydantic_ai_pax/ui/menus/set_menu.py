@@ -32,7 +32,7 @@ class SettingsSource:
     def rows(self) -> list[FieldRow]:
         """Every `/set` key with its description, default, and fixed choices if it has any.
 
-        `run.instructions` is left to `/system_prompt`: a one-line input would lose its line breaks.
+        `run.instructions` is left to `/system-prompt`: a one-line input would lose its line breaks.
         """
         rows: list[FieldRow] = []
         defaults = Settings().model_dump(mode='json')
@@ -54,7 +54,7 @@ class SettingsSource:
 
     def current(self, row: FieldRow) -> str:
         """The active value as the user would type it."""
-        return shown(self._context.settings.model_dump()[SETTING_FIELDS[row.key]])
+        return shown(self._context.value(row.key))
 
     def problem(self, row: FieldRow, text: str) -> str | None:
         """Why `text` is not a valid value for the row, or `None` if it is."""

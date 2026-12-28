@@ -2,12 +2,13 @@
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 from collections.abc import AsyncIterator, Iterator
 from datetime import UTC, datetime, timedelta
 from itertools import count
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Literal
 
 import anyio
@@ -47,11 +48,11 @@ class History:
         self,
         prompt: str,
         *calls: Call,
-        steering: bool = False,
+        steering: bool | str = False,
         outcome: Literal['success', 'failed', 'denied', 'interrupted', 'retried'] = 'success',
         at: datetime | None = None,
     ) -> None:
-        metadata = {STEERING: True} if steering else None
+        metadata = {steering if isinstance(steering, str) else STEERING: True} if steering else None
         prompt_part = UserPromptPart(prompt, timestamp=at or datetime.now(UTC))
         self.messages.append(ModelRequest(parts=[prompt_part], metadata=metadata))
         for part, name, args in calls:
@@ -144,13 +145,14 @@ async def test_edits_of_a_file_the_session_did_not_create_are_undone_from_the_di
     assert listed(await session_changes(history.messages, tmp_path, scope='turn')) == []
 
 
-async def test_replacements_and_steering_stay_in_their_turn(tmp_path: Path) -> None:
+@pytest.mark.parametrize('steering', [True, 'clai2_steering'], ids=['pax', 'saved-before-pax'])
+async def test_replacements_and_steering_stay_in_their_turn(tmp_path: Path, steering: bool | str) -> None:
     (tmp_path / 'main.py').write_text('x = 3\ny = 4\n')
     history = History()
     history.turn('one', edit('main.py', 'x = 1', 'x = 2'))
     replacements = [{'old_text': 'x = 2', 'new_text': 'x = 3'}, {'old_text': 'y = 1', 'new_text': 'y = 4'}]
     history.turn('two', (EditFileCallPart, 'edit_file', {'path': 'main.py', 'replacements': replacements}))
-    history.turn('more', steering=True)
+    history.turn('more', steering=steering)
 
     assert listed(await session_changes(history.messages, tmp_path, scope='turn')) == [('main.py', 'M', 2, 2)]
 
@@ -551,3 +553,93 @@ async def test_git_scopes_ignore_config_helpers_and_hooks(
     for scope in ('uncommitted', 'branch', 'session'):
         await session_changes(messages, repo, scope=scope)
         assert not marker.exists(), f'session_changes({scope!r}) ran a helper or hook: {marker.read_text()}'
+
+
+async def test_git_is_asked_only_for_what_a_session_scope_can_show(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Without file tool calls there is no commit to read: only a turn's search for other changes runs Git.
+
+    Not a VCR test: it counts local Git calls, with no provider request.
+    """
+    asked: list[str] = []
+    git, run_git = changes_module.git, changes_module.run_git
+
+    async def spy_git(
+        workspace: Path,
+        *args: str,
+        input: bytes | None = None,
+        index: Path | None = None,
+        timeout: float | None = None,
+    ) -> str:
+        asked.append(args[0])
+        return await git(workspace, *args, input=input, index=index, timeout=timeout)
+
+    async def spy_run_git(
+        workspace: Path, *args: str, input: bytes | None = None, timeout: float | None = None
+    ) -> bytes:
+        asked.append(args[0])
+        return await run_git(workspace, *args, input=input, timeout=timeout)
+
+    monkeypatch.setattr(changes_module, 'git', spy_git)
+    monkeypatch.setattr(changes_module, 'run_git', spy_run_git)
+    history = History()
+    assert (await session_changes(history.messages, repo, scope='session')).files == []
+    assert asked == []
+    history.turn('just talk')
+    assert (await session_changes(history.messages, repo, scope='session')).files == []
+    assert asked == ['ls-files', 'diff']
+    asked.clear()
+    history.turn('write', write('a.py', 'def a():\n    return 1\n'))
+    await session_changes(history.messages, repo, scope='session')
+    assert asked == ['rev-parse', 'cat-file', 'ls-files', 'diff']
+
+
+def test_windows_paths_are_shown_relative_to_their_workspace() -> None:
+    """Not a VCR test: path handling is local, with no provider request, and a Windows workspace cannot be reached
+    through `session_changes` on a POSIX test host.
+    """
+    shown = changes_module._shown_path  # pyright: ignore[reportPrivateUsage]
+    workspace = PureWindowsPath('C:/Users/me/repo')
+    assert shown(r'src\a.py', workspace) == 'src/a.py'
+    assert shown(r'C:\Users\me\repo\src\..\b.py', workspace) == 'b.py'
+    assert shown('c:/users/ME/repo/c.py', workspace) == 'c.py'
+    assert shown(r'D:\elsewhere\d.py', workspace) == 'D:/elsewhere/d.py'
+    assert shown('src/../../out.py', PurePosixPath('/repo')) == '/out.py'
+
+
+@pytest.mark.parametrize(
+    'flags',
+    [('--assume-unchanged',), ('--skip-worktree',), ('--assume-unchanged', '--skip-worktree')],
+    ids=['assume-unchanged', 'skip-worktree', 'both'],
+)
+async def test_git_update_index_flags_do_not_hide_edits_from_any_scope(repo: Path, flags: tuple[str, ...]) -> None:
+    """Absent sparse paths keep `skip-worktree`, even under a file or a symlink loop; the real index is untouched."""
+    for folder in ('sub', 'gone', 'loop'):
+        (repo / folder).mkdir()
+        (repo / folder / 'nested.py').write_text('x = 1\n')
+    git(repo, 'add', 'sub/nested.py', 'gone/nested.py', 'loop/nested.py')
+    git(repo, 'commit', '-q', '-m', 'add nested')
+    git(repo, 'switch', '-q', '-c', 'feature')
+    git(repo, 'update-index', '--skip-worktree', 'b.py', 'gone/nested.py', 'loop/nested.py')
+    (repo / 'b.py').unlink()
+    shutil.rmtree(repo / 'gone')
+    (repo / 'gone').write_text('not a folder\n')
+    shutil.rmtree(repo / 'loop')
+    (repo / 'loop').symlink_to('loop')
+    (repo / '.git' / 'info' / 'exclude').write_text('gone\nloop\n')
+
+    history = History()
+    history.turn('edit via shell', at=datetime.now(UTC) - timedelta(seconds=5))
+    for flag in flags:
+        git(repo, 'update-index', flag, 'a.py')
+    (repo / 'a.py').write_text('def a():\n    return 999\n')
+    index_before = (repo / '.git' / 'index').read_bytes()
+
+    for scope in ('turn', 'session', 'uncommitted', 'branch'):
+        found = await session_changes(history.messages, repo, scope=scope)
+        assert found.note is None
+        assert [change.path for change in found.files] == ['a.py'], f'{scope} missed flagged edit'
+
+    sub_uncommitted = await session_changes(history.messages, repo / 'sub', scope='uncommitted')
+    assert sub_uncommitted.note is None
+    assert [change.path for change in sub_uncommitted.files] == ['a.py']
+    assert (repo / '.git' / 'index').read_bytes() == index_before

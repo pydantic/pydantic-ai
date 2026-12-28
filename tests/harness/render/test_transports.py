@@ -4,7 +4,7 @@ import dataclasses
 import inspect
 from dataclasses import dataclass
 from datetime import date
-from typing import Annotated, cast
+from typing import Annotated
 
 import pytest
 from pydantic import BaseModel, ConfigDict, Field, Json, SecretStr, computed_field, with_config
@@ -964,10 +964,11 @@ async def test_only_dynamic_tool_call_payloads_carry_the_discovered_fingerprint(
     assert dynamic_transport.load(dynamic_payload, runtime=None).discovered_fingerprint is None
 
 
-async def test_only_capability_operation_payloads_after_processed_history_carry_the_flag() -> None:
-    """A capability operation's payload carries the history processed flag only when it's set.
+async def test_capability_operation_payload_from_2_82_decodes_without_the_history_processed_flag() -> None:
+    """A 2.82.0 payload carries a `_history_processed` flag beside the run context codec's keys, which it ignores.
 
-    Any other payload is what it was before the flag was carried, and a payload without it decodes as unset.
+    Not a VCR test: the claim is about decoding a payload, which only a 2.82.0 worker or a hand-built one carries, and
+    no provider request is involved.
     """
     from pydantic_ai.capabilities import durable_operation
     from pydantic_ai.durable_exec import CapabilityOperationParams
@@ -993,13 +994,14 @@ async def test_only_capability_operation_payloads_after_processed_history_carry_
     transport = runtime.get_durable_operation_backend().parameter_transports.capability_operation(declaration)
     ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), run_id='run', run_step=1)
 
-    unset = transport.dump(CapabilityOperationParams(ctx, arguments={}))
-    unset_context = cast(dict[str, object], unset['run_context'])
-    assert '_history_processed' not in unset_context
-    assert not transport.load(unset, runtime=None).history_processed
+    payload = transport.dump(CapabilityOperationParams(ctx, arguments={}, model_id='test'))
+    run_context = payload['run_context']
+    assert isinstance(run_context, dict)
+    assert '_history_processed' not in run_context
+    run_context['_history_processed'] = True
 
-    processed = transport.dump(CapabilityOperationParams(ctx, arguments={}, history_processed=True))
-    processed_context = cast(dict[str, object], processed['run_context'])
-    assert processed_context['_history_processed'] is True
-    assert {k: v for k, v in processed_context.items() if k != '_history_processed'} == unset_context
-    assert transport.load(processed, runtime=None).history_processed
+    params = transport.load(payload, runtime=None)
+
+    assert (params.run_context.run_id, params.run_context.run_step, params.model_id) == ('run', 1, 'test')
+    assert not hasattr(params.run_context, '_history_processed')
+    assert not params.history_processed

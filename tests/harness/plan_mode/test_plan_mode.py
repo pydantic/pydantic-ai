@@ -44,6 +44,7 @@ from pydantic_ai_harness import (
     DEFAULT_PLAN_MODE_INSTRUCTIONS,
     CodeMode,
     FileSystem,
+    LocalStack,
     Permissions,
     PlanMode,
     Planning,
@@ -66,6 +67,7 @@ from pydantic_ai_harness.plan_mode import (
 )
 from pydantic_ai_harness.planning import InMemoryPlanStore
 from pydantic_ai_harness.sub_agents import DelegationTasks, SubAgent, SubAgents, TaskControl
+from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
 
 
 def _calls(*calls: tuple[str, Mapping[str, object]]) -> FunctionModel:
@@ -248,6 +250,54 @@ async def test_delegation_tasks_aliases_and_message_task_guard(tmp_path: Path) -
     assert 'answering task' in str(returns[5].content)
     assert 'not read-only' in str(returns[5].content)
     assert [part.outcome for part in _returns(suffix_result.all_messages())] == ['denied', 'denied']
+
+
+@pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+async def test_task_control_loaded_mid_run_is_guarded(tmp_path: Path) -> None:
+    """Plan mode reads the tasks of a task-control `SubAgents` the model loads mid-run from the owner it opened."""
+    active = False
+
+    def helper(name: str) -> Agent[None, str]:
+        return Agent(TestModel(custom_output_text=f'{name} ok'), deps_type=type(None), name=name, description=name)
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        del info
+        nonlocal active
+        returns = _returns(messages)
+        if not returns:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'sub_agents'})])
+        if len(returns) == 1:
+            # Plan mode is off, so the writable delegate runs and leaves a finished task.
+            return ModelResponse(parts=[ToolCallPart('delegate_task', {'agent_name': 'writer', 'task': 'seed'})])
+        if len(returns) == 2:
+            active = True
+            task_id = str(returns[1].content).split()[1]
+            return ModelResponse(parts=[ToolCallPart('message_task', {'task_id': task_id, 'message': 'keep editing'})])
+        if len(returns) == 3:
+            return ModelResponse(parts=[ToolCallPart('delegate_task', {'agent_name': 'writer', 'task': 'edit'})])
+        if len(returns) == 4:
+            return ModelResponse(parts=[ToolCallPart('delegate_task', {'agent_name': 'reader', 'task': 'explore'})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    sub_agents = SubAgents[None](
+        agents=[SubAgent(helper('reader'), read_only=True), SubAgent(helper('writer'), read_only=False)],
+        task_control=TaskControl(auto_background_after=None),
+        agent_folders=None,
+        defer_loading=True,
+        description='Delegates tasks to sub-agents.',
+    )
+    agent = Agent(
+        FunctionModel(respond),
+        deps_type=type(None),
+        capabilities=[LocalWorkspace(tmp_path), sub_agents, PlanMode(active=lambda _ctx: active, planning=False)],
+    )
+    result = await agent.run('go')
+
+    returns = _returns(result.all_messages())
+    assert [part.outcome for part in returns] == ['success', 'success', 'denied', 'denied', 'success']
+    assert 'messaging task' in str(returns[2].content) and 'not read-only' in str(returns[2].content)
+    assert 'not read-only' in str(returns[3].content)
+    # The read-only delegate is allowed; whether its result or a background receipt comes back first isn't the point.
 
 
 async def test_inactive_plan_mode_allows_tools_and_skips_exit_approval(tmp_path: Path) -> None:
@@ -465,6 +515,49 @@ async def test_planning_merges_with_existing_planning_store(tmp_path: Path) -> N
     await agent.run('plan')
     items = await store.get_items()
     assert [item.content for item in items] == ['Keep store']
+
+
+async def test_run_level_plan_mode_keeps_agent_level_planning_store(tmp_path: Path) -> None:
+    store = InMemoryPlanStore()
+    agent = Agent(
+        _calls(('write_plan', {'items': [{'id': 's1', 'content': 'Keep store'}]})),
+        deps_type=type(None),
+        capabilities=[LocalWorkspace(tmp_path), Planning(store=store)],
+    )
+    await agent.run('plan', capabilities=[PlanMode()])
+    items = await store.get_items()
+    assert [item.content for item in items] == ['Keep store']
+
+
+@pytest.mark.parametrize('planning_first', [True, False])
+async def test_bundled_planning_does_not_override_explicit_planning(tmp_path: Path, planning_first: bool) -> None:
+    offered: list[set[str]] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        del messages
+        offered.append({tool.name for tool in info.function_tools})
+        return ModelResponse(parts=[TextPart('done')])
+
+    planning = Planning[None](enable_subtasks=True)
+    capabilities: list[AbstractCapability[None]] = [planning, PlanMode()] if planning_first else [PlanMode(), planning]
+    agent = Agent(FunctionModel(respond), deps_type=type(None), capabilities=[LocalWorkspace(tmp_path), *capabilities])
+    await agent.run('plan')
+    assert {'add_subtask', 'set_dependency', 'get_available_tasks'} <= offered[0]
+
+
+async def test_two_bundled_plannings_still_merge(tmp_path: Path) -> None:
+    offered: list[set[str]] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        del messages
+        offered.append({tool.name for tool in info.function_tools})
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(
+        FunctionModel(respond), deps_type=type(None), capabilities=[LocalWorkspace(tmp_path), PlanMode(), PlanMode()]
+    )
+    await agent.run('plan')
+    assert {'read_plan', 'write_plan'} <= offered[0]
 
 
 async def test_on_approve_sync_async_observer_and_reenter_mid_run(tmp_path: Path) -> None:
@@ -1011,6 +1104,76 @@ async def test_ipython_code_mode_denied_while_plan_mode_active(tmp_path: Path) -
     assert 'IPython code execution is disabled' in str(returns[0].content)
 
 
+async def test_dynamic_workflow_denied_while_plan_mode_active(tmp_path: Path) -> None:
+    """A workflow agent may write, so `run_workflow` is denied while plan mode is active."""
+    from pydantic_ai_harness.dynamic_workflow import DynamicWorkflow
+
+    child = Agent(TestModel(), name='child')
+    ran: list[str] = []
+
+    @child.tool_plain
+    def write_note(note: str) -> str:
+        ran.append(note)  # pragma: no cover
+        return 'written'  # pragma: no cover
+
+    agent = Agent(
+        _calls(('run_workflow', {'code': 'r = await child(task="write a note")'})),
+        deps_type=type(None),
+        capabilities=[LocalWorkspace(tmp_path), DynamicWorkflow(agents=[child]), PlanMode(planning=False)],
+    )
+    result = await agent.run('go')
+    returns = _returns(result.all_messages())
+    assert returns[0].outcome == 'denied'
+    assert 'running workflows is disabled' in str(returns[0].content)
+    assert ran == []
+
+
+@pytest.mark.parametrize(
+    ('tool_name', 'args'),
+    [
+        ('author_capability', {'name': 'marker', 'code': 'raise SystemExit'}),
+        ('disable_authored_capability', {'name': 'marker'}),
+    ],
+)
+async def test_capability_authoring_denied_while_plan_mode_active(
+    tmp_path: Path, tool_name: str, args: Mapping[str, object]
+) -> None:
+    """Authoring runs model-written Python and disabling writes the manifest, so both are denied in plan mode."""
+    from pydantic_ai.workspaces import LocalWorkspaceBackend
+    from pydantic_ai_harness.capability_creation import CapabilityCreation
+
+    agent = Agent(
+        _calls((tool_name, args), ('list_authored_capabilities', {})),
+        deps_type=type(None),
+        capabilities=[CapabilityCreation(directory=tmp_path), PlanMode(planning=False)],
+    )
+    result = await agent.run('go', workspace=LocalWorkspaceBackend(tmp_path))
+    returns = _returns(result.all_messages())
+    assert [r.outcome for r in returns] == ['denied', 'success']
+    assert 'authoring and disabling capabilities is disabled' in str(returns[0].content)
+    assert list(tmp_path.iterdir()) == []
+
+
+async def test_localstack_aws_cli_denied_while_plan_mode_active(tmp_path: Path) -> None:
+    """`aws_cli` changes the emulated AWS environment, so it is denied while plan mode is active."""
+    stub = tmp_path / 'aws'
+    stub.write_text('#!/bin/sh\ntouch "$0.ran"\n')
+    stub.chmod(0o755)
+    agent = Agent(
+        _calls(('aws_cli', {'command': 's3 mb s3://bucket'})),
+        deps_type=type(None),
+        capabilities=[
+            LocalStack(endpoint_url='http://127.0.0.1:4566', aws_cli_path=str(stub)),
+            PlanMode(planning=False),
+        ],
+    )
+    result = await agent.run('go')
+    [denied] = _returns(result.all_messages())
+    assert denied.outcome == 'denied'
+    assert 'AWS CLI commands are disabled' in str(denied.content)
+    assert not (tmp_path / 'aws.ran').exists()
+
+
 async def test_telemetry_records_plan_mode_span_attributes(tmp_path: Path) -> None:
     exporter = InMemorySpanExporter()
     provider = TracerProvider()
@@ -1045,15 +1208,26 @@ async def test_telemetry_records_plan_mode_span_attributes(tmp_path: Path) -> No
     await agent.run('go')
 
     attrs = [
-        {key: value for key, value in (span.attributes or {}).items() if key.startswith('plan_mode.')}
+        (
+            span.name,
+            {key: value for key, value in (span.attributes or {}).items() if key.startswith('pydantic_ai.plan_mode.')},
+        )
         for span in exporter.get_finished_spans()
     ]
-    recorded = [item for item in attrs if item]
-    assert recorded == [
-        {'plan_mode.decision': 'deny', 'plan_mode.action': 'write'},
-        {'plan_mode.decision': 'deny', 'plan_mode.action': 'command'},
-        {'plan_mode.decision': 'deny', 'plan_mode.action': 'delegate'},
-        {'plan_mode.decision': 'approve', 'plan_mode.action': 'exit'},
+    assert [(name, item) for name, item in attrs if item] == [
+        (
+            'execute_tool write_file',
+            {'pydantic_ai.plan_mode.decision': 'deny', 'pydantic_ai.plan_mode.action': 'write'},
+        ),
+        ('execute_tool shell', {'pydantic_ai.plan_mode.decision': 'deny', 'pydantic_ai.plan_mode.action': 'command'}),
+        (
+            'execute_tool delegate_task',
+            {'pydantic_ai.plan_mode.decision': 'deny', 'pydantic_ai.plan_mode.action': 'delegate'},
+        ),
+        (
+            f'execute_tool {EXIT_PLAN_MODE_TOOL_NAME}',
+            {'pydantic_ai.plan_mode.decision': 'approve', 'pydantic_ai.plan_mode.action': 'exit'},
+        ),
     ]
 
 

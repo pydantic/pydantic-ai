@@ -2,7 +2,6 @@
 
 import json
 import time
-import webbrowser
 from urllib.parse import parse_qs, urlsplit
 
 import anyio
@@ -29,13 +28,11 @@ class Browser:
     Reloading the plugin imports its module again, so set this up after any reload.
     """
 
-    def __init__(self, monkeypatch: pytest.MonkeyPatch, *, opens: bool | None = True) -> None:
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, *, opens: bool = True) -> None:
         self.opened: list[str] = []
 
         def open_url(url: str) -> bool:
             self.opened.append(url)
-            if opens is None:
-                raise webbrowser.Error('no browser')
             return opens
 
         monkeypatch.setattr(slack_plugin, 'open_browser', open_url)
@@ -144,9 +141,9 @@ def test_the_manifest_makes_a_public_mcp_client_with_every_scope_slack_documents
     assert 'bot' not in config['oauth_config']['scopes']
 
 
-@pytest.mark.parametrize('opens', [True, False, None])
+@pytest.mark.parametrize('opens', [True, False])
 async def test_setting_up_the_app_asks_for_the_client_id_with_the_create_link_then_signs_in(
-    monkeypatch: pytest.MonkeyPatch, opens: bool | None
+    monkeypatch: pytest.MonkeyPatch, opens: bool
 ) -> None:
     """As the web UI runs it: the link to create the app is in the dialog, whether or not a browser opened."""
     SlackAccount(monkeypatch)
@@ -309,3 +306,14 @@ async def test_a_sign_in_for_another_app_is_not_used() -> None:
     assert await app.turn_token() is None
     assert not app.source().session() or not app.source().session().signed_in()  # pyright: ignore[reportOptionalMemberAccess]
     await app.plugins.close('exit')
+
+
+async def test_slack_status_follows_the_browser_sign_in() -> None:
+    signed_out = await browser_shell()
+    assert await signed_out.command('/slack') == 'Not signed in to Slack. Run /plugins configure slack to sign in.'
+    await signed_out.plugins.close('exit')
+    signed_in = await browser_shell(signed_in=True)
+    assert await signed_in.command('/slack') == 'Slack uses the browser sign-in.'
+    await signed_in.plugins.close('exit')
+    no_app = slack_plugin.SlackSettings(auth='browser')
+    assert slack_plugin.status(no_app) == 'Slack has no app for browser sign-in yet. Run /plugins configure slack.'

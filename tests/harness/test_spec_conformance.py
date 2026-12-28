@@ -22,7 +22,7 @@ from functools import cache
 from pathlib import Path
 
 import pytest
-from pydantic import PydanticUserError
+from pydantic import PydanticInvalidForJsonSchema
 from pydantic_core import SchemaError
 
 from pydantic_ai.agent.spec import AgentSpec
@@ -35,19 +35,42 @@ from ..spec_conformance import (
     check_capability_forms_load,
     check_capability_parameters,
 )
-from .capability_cases import HARNESS_CAPABILITY_PACKAGES
+from .capability_cases import CASES, HARNESS_CAPABILITY_PACKAGES
 
-SHIPPED, SKIPPED_MODULES = shipped_capability_types(HARNESS_CAPABILITY_PACKAGES)
-CLASSES = {
-    name: cls
-    for name, cls in SHIPPED.items()
-    if not inspect.isabstract(cls) and '__dataclass_fields__' in vars(cls) and cls.get_serialization_name() is not None
-}
-"""The classes a spec can name: concrete, decorated with `@dataclass` as the registry requires, and serializable."""
+# Walking `pydantic_ai_harness` imports every optional capability module once; pinning this module to one xdist group
+# and loading in a module fixture keeps collection fast on every worker and charges the walk once outside call budgets.
+pytestmark = pytest.mark.xdist_group(name='harness-spec-conformance')
+
+
+@cache
+def _shipped_and_skipped() -> tuple[dict[str, type[AbstractCapability[None]]], list[str]]:
+    """Walk and import harness modules lazily, inside tests rather than at pytest collection time."""
+    return shipped_capability_types(HARNESS_CAPABILITY_PACKAGES)
+
+
+@pytest.fixture(scope='module', autouse=True)
+def _load_shipped_capabilities() -> None:
+    """Pay for walking harness modules once per worker in setup, outside any test's call budget."""
+    _shipped_and_skipped()
+
+
+@cache
+def _classes() -> dict[str, type[AbstractCapability[None]]]:
+    """The classes a spec can name: concrete, decorated with `@dataclass` as the registry requires, and serializable."""
+    shipped, _ = _shipped_and_skipped()
+    return {
+        name: cls
+        for name, cls in shipped.items()
+        if not inspect.isabstract(cls)
+        and '__dataclass_fields__' in vars(cls)
+        and cls.get_serialization_name() is not None
+    }
+
 
 _RUNTIME_ONLY = 'An SDK object, which a spec has no form for.'
 _NO_DEFERRED_WORKSPACE = 'A workspace capability rejects `defer_loading=True`: its workspace is selected first.'
 OPT_OUT: dict[str, dict[str, str]] = {
+    'Agent37Sandbox': {'api_key': 'A credential, which `from_spec` reads from the environment instead.'},
     'BedrockAgentCoreSandbox': {'session': _RUNTIME_ONLY},
     'BoxdSandbox': {'client': _RUNTIME_ONLY},
     'BrowserUse': dict.fromkeys(
@@ -55,15 +78,13 @@ OPT_OUT: dict[str, dict[str, str]] = {
         "Kept out of specs by `from_spec`: a spec-loaded instance uses the host run's model, the default browser and "
         'prose output.',
     ),
-    'Coder': {'workspace': "Deprecated and ignored: the working directory is the workspace capability's."},
     'DaytonaSandbox': {'client': _RUNTIME_ONLY},
-    'E2BSandbox': {'client': _RUNTIME_ONLY, 'network': 'The deprecated name of `network_options`.'},
+    'E2BSandbox': {'client': _RUNTIME_ONLY},
     'KubernetesSandbox': {'defer_loading': _NO_DEFERRED_WORKSPACE},
     'ManagedPrompt': {'logfire_instance': 'A `Logfire` instance, which a spec has no form for.'},
     'ModalSandbox': {
         'client': _RUNTIME_ONLY,
         'defer_loading': _NO_DEFERRED_WORKSPACE,
-        'workdir': 'The deprecated name of `working_dir`.',
     },
     'OpenSandbox': {'connection': _RUNTIME_ONLY, 'defer_loading': _NO_DEFERRED_WORKSPACE},
     'Permissions': {'remembered': 'The approvals remembered during runs, not configuration.'},
@@ -74,7 +95,7 @@ OPT_OUT: dict[str, dict[str, str]] = {
 _DISAGREEMENT = 'https://github.com/pydantic/pydantic-ai/issues/13979'
 KNOWN: dict[str, dict[str, str]] = {
     'CDPBrowser': {'policy': _DISAGREEMENT},
-    'CodeMode': dict.fromkeys(('os_policy', 'monty_sandbox_url'), _DISAGREEMENT),
+    'CodeMode': {'os_policy': _DISAGREEMENT},
     'E2BSandbox': {'network_options': _DISAGREEMENT},
     'Memory': {'write_metadata': _DISAGREEMENT},
     'OpenSandbox': {'network_policy': _DISAGREEMENT},
@@ -91,7 +112,7 @@ KNOWN_REJECTED: dict[str, str] = {
 _SCHEMA_FAILURE = 'https://github.com/pydantic/pydantic-ai/issues/13978'
 _HOSTED_MCP = 'The spec surface for `client` and `auth` is pending a decision.'
 _SCHEMA_ERRORS: dict[str, tuple[type[Exception], str]] = {
-    _SCHEMA_FAILURE: (PydanticUserError, 'is not fully defined'),
+    _SCHEMA_FAILURE: (PydanticInvalidForJsonSchema, 'Cannot generate a JsonSchema for core_schema.CallableSchema'),
     _HOSTED_MCP: (SchemaError, "'cls' must be valid as the first argument to 'isinstance'"),
 }
 KNOWN_SCHEMA_FAILURES: dict[str, str] = {
@@ -104,7 +125,7 @@ KNOWN_SCHEMA_FAILURES: dict[str, str] = {
 
 NARROWED_FROM_SPEC = ('AskUser', 'IPythonCodeMode', 'PromptInjectionDefender')
 
-CHECKED = sorted(CLASSES.keys() - KNOWN_SCHEMA_FAILURES.keys())
+CANDIDATES = sorted(CASES.keys() - KNOWN_SCHEMA_FAILURES.keys())
 
 
 @cache
@@ -112,90 +133,103 @@ def _schema(cls: type[AbstractCapability[None]]) -> JsonSchema:
     return AgentSpec.model_json_schema_with_capabilities([cls])
 
 
-@pytest.mark.parametrize('name', CHECKED)
-def test_schema_publishes_spec_parameters(name: str):
-    cls = CLASSES[name]
-    check_capability_parameters(cls, _schema(cls), {**OPT_OUT.get(name, {}), **KNOWN.get(name, {})})
-
-
 # The schema still publishes deprecated parameters and a safety control's `defer_loading`, and loading either warns.
 @pytest.mark.filterwarnings('ignore::pydantic_ai.PydanticAIDeprecationWarning')
 @pytest.mark.filterwarnings('ignore:.*does nothing until the model loads it:UserWarning')
 @pytest.mark.filterwarnings('ignore::pydantic_ai_harness.HarnessDeprecationWarning')
-@pytest.mark.parametrize('name', CHECKED)
-def test_spec_forms_load(name: str, tmp_path: Path):
-    cls = CLASSES[name]
+@pytest.mark.parametrize('name', CANDIDATES)
+def test_spec_conformance(name: str, tmp_path: Path):
+    """Schema generation runs once per capability for both parameter coverage and form loading."""
+    cls = _classes().get(name)
+    if cls is None:
+        return
+    schema = _schema(cls)
+    check_capability_parameters(cls, schema, {**OPT_OUT.get(name, {}), **KNOWN.get(name, {})})
     check_capability_forms_load(
-        cls, _schema(cls), tmp_path, [cls], KNOWN_UNLOADABLE.get(name, {}), known_rejected=name in KNOWN_REJECTED
+        cls, schema, tmp_path, [cls], KNOWN_UNLOADABLE.get(name, {}), known_rejected=name in KNOWN_REJECTED
     )
 
 
 def _shipped_class(name: str) -> type[AbstractCapability[None]]:
     """The class a table names; when every module imported, a name with no class fails as a stale entry."""
-    if name not in CLASSES and SKIPPED_MODULES:  # pragma: lax no cover
+    classes = _classes()
+    _, skipped = _shipped_and_skipped()
+    if name not in classes and skipped:  # pragma: lax no cover
         pytest.skip(f'{name} needs an optional dependency group that is not installed')
-    return CLASSES[name]
+    return classes[name]
 
 
-@pytest.mark.parametrize('name', sorted(KNOWN_SCHEMA_FAILURES))
-def test_known_schema_failures(name: str):
-    error, match = _SCHEMA_ERRORS[KNOWN_SCHEMA_FAILURES[name]]
-    with pytest.raises(error, match=match):
-        AgentSpec.model_json_schema_with_capabilities([_shipped_class(name)])
+def test_known_schema_failures():
+    classes = _classes()
+    _, skipped = _shipped_and_skipped()
+    for name in sorted(KNOWN_SCHEMA_FAILURES):
+        if name not in classes and skipped:  # pragma: lax no cover
+            continue
+        error, match = _SCHEMA_ERRORS[KNOWN_SCHEMA_FAILURES[name]]
+        with pytest.raises(error, match=match):
+            AgentSpec.model_json_schema_with_capabilities([classes[name]])
 
 
 def test_tables_name_checked_classes():
     # Only meaningful when every module imported: a class whose optional group isn't installed looks deleted. Every
     # module imports in the `test harness browser-use` CI job, which runs this file.
+    classes = _classes()
+    checked = classes.keys() - KNOWN_SCHEMA_FAILURES.keys()
+    assert checked <= set(CANDIDATES), f'Classes missing from CASES: {sorted(checked - set(CANDIDATES))}'
+    _, skipped = _shipped_and_skipped()
     tables = {**OPT_OUT, **KNOWN, **KNOWN_UNLOADABLE, **KNOWN_REJECTED}.keys() | {*NARROWED_FROM_SPEC}
-    if not SKIPPED_MODULES:  # pragma: lax no cover
-        assert tables <= set(CHECKED), f'Remove the entries for classes that are gone: {sorted(tables - set(CHECKED))}'
+    if not skipped:  # pragma: lax no cover
+        assert tables <= checked, f'Remove the entries for classes that are gone: {sorted(tables - checked)}'
     else:  # pragma: lax no cover
-        pytest.skip(f'Modules that did not import: {", ".join(sorted(SKIPPED_MODULES))}')
+        pytest.skip(f'Modules that did not import: {", ".join(sorted(skipped))}')
 
 
-@pytest.mark.parametrize('name', NARROWED_FROM_SPEC)
-def test_narrowed_from_spec_keeps_init_parameters(name: str):
+def test_narrowed_from_spec_keeps_init_parameters():
     """A narrowed `from_spec` takes the parameters `__init__` takes, of the same kinds and with the same defaults.
 
     Only the annotations may differ, so a spec-loaded instance can't drift from one built directly.
     """
-    cls = _shipped_class(name)
 
     def parameters(signature: inspect.Signature) -> dict[str, tuple[object, object]]:
         return {p.name: (p.kind, p.default) for p in signature.parameters.values() if p.name != 'self'}
 
-    assert parameters(inspect.signature(cls.from_spec)) == parameters(inspect.signature(cls.__init__))
+    for name in NARROWED_FROM_SPEC:
+        cls = _shipped_class(name)
+        assert parameters(inspect.signature(cls.from_spec)) == parameters(inspect.signature(cls.__init__)), name
 
 
-@pytest.mark.parametrize('name', ['Coder', 'StepPersistence'])
-def test_wider_from_spec_keeps_init_defaults(name: str):
+def test_wider_from_spec_keeps_init_defaults():
     """A `from_spec` that takes more than `__init__` keeps the defaults of the parameters both take."""
-    cls = _shipped_class(name)
-    spec = inspect.signature(cls.from_spec).parameters
-    init = inspect.signature(cls.__init__).parameters
-    shared = spec.keys() & init.keys() - {'self'}
-    made = {f.name: f.default_factory() for f in fields(cls) if f.name in shared and f.default_factory is not MISSING}
-    loaded = cls.from_spec()
-    assert {p: getattr(loaded, p) if p in made else spec[p].default for p in shared} == {
-        p: made.get(p, init[p].default) for p in shared
-    }
+    for name in ('Coder', 'StepPersistence'):
+        cls = _shipped_class(name)
+        spec = inspect.signature(cls.from_spec).parameters
+        init = inspect.signature(cls.__init__).parameters
+        shared = spec.keys() & init.keys() - {'self'}
+        made = {
+            f.name: f.default_factory() for f in fields(cls) if f.name in shared and f.default_factory is not MISSING
+        }
+        loaded = cls.from_spec()
+        assert {p: getattr(loaded, p) if p in made else spec[p].default for p in shared} == {
+            p: made.get(p, init[p].default) for p in shared
+        }, name
 
 
-@pytest.mark.parametrize('name', NARROWED_FROM_SPEC)
-def test_subclass_loads_its_own_fields_and_defaults(name: str):
+def test_subclass_loads_its_own_fields_and_defaults():
     """A subclass loads through the default `from_spec`, which takes the fields it adds and keeps the defaults it sets."""
-    parent = _shipped_class(name)
+    for name in NARROWED_FROM_SPEC:
+        parent = _shipped_class(name)
 
-    @dataclass(kw_only=True)
-    class Custom(parent):
-        extra: str = 'default'
-        description: str | None = 'custom'
+        @dataclass(kw_only=True)
+        class Custom(parent):
+            extra: str = 'default'
+            description: str | None = 'custom'
 
-    required = {p.name: None for p in inspect.signature(parent.from_spec).parameters.values() if p.default is p.empty}
-    loaded = Custom.from_spec(**required, extra='set')
-    assert isinstance(loaded, Custom)
-    assert (loaded.extra, loaded.description) == ('set', 'custom')
+        required = {
+            p.name: None for p in inspect.signature(parent.from_spec).parameters.values() if p.default is p.empty
+        }
+        loaded = Custom.from_spec(**required, extra='set')
+        assert isinstance(loaded, Custom)
+        assert (loaded.extra, loaded.description) == ('set', 'custom')
 
 
 def test_subclass_keeps_the_from_spec_it_defines():

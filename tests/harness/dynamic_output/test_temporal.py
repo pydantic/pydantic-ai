@@ -47,7 +47,7 @@ from tests.temporal_utils import temporal_dev_server_cache_dir
 
 pytestmark = [
     pytest.mark.temporal,
-    pytest.mark.xdist_group(name='harness-temporal'),
+    pytest.mark.xdist_group(name='harness-temporal-dynamic-output'),
     ignore_source_reads_left_open,
 ]
 
@@ -126,7 +126,7 @@ lower_authority_agent = Agent(
     name='dynamic_output_lower_authority',
     deps_type=type(None),
     capabilities=[
-        LocalWorkspace[None]('.', path_authority={str(_STORE_DIR): 'none'}),
+        LocalWorkspace[None]('.', authority={str(_STORE_DIR): 'none'}),
         DynamicOutput[None](_STORE_DIR),
         TemporalDurability[None](activity_config=BASE_ACTIVITY_CONFIG),
     ],

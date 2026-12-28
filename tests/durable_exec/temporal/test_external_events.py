@@ -210,6 +210,9 @@ class TwoApprovalsWorkflow:
 
 def _logged_delete_then_report(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
     _current().log.append('model request')
+    if len(messages) > 1 and not any(isinstance(part, ToolReturnPart) for part in messages[-1].parts):
+        # The turn the run gives the model once the `'drain'` work it waited for at its end has queued its result.
+        return ModelResponse(parts=[TextPart('noted')])
     return _delete_then_report(messages, info)
 
 
@@ -230,7 +233,7 @@ class _StartsWork(AbstractCapability[None]):
             # Workflow state, so a replay reaches it at the same point: the wait cancels this work as it begins.
             await workflow.wait_condition(lambda: cancel_work.state == 'cancelled')
             # A durable timer, which the time-skipping server only fires once the workflow has nothing else to do:
-            # a run that went on past the wait would reach its next model request first.
+            # the run goes on past the wait and reaches its next model request first.
             await workflow.sleep(timedelta(hours=1))
             log.append('drain work finished')
             ctx.enqueue('background result')
@@ -652,10 +655,14 @@ async def test_a_resolution_for_a_wait_that_ended_is_discarded(
     assert records.deleted == ['a.txt', 'b.txt']
 
 
-async def test_the_wait_cancels_cancel_work_and_returns_once_drain_work_has_finished(
+async def test_the_wait_cancels_cancel_work_and_goes_on_without_waiting_for_drain_work(
     temporal_env: WorkflowEnvironment, records: Records
 ) -> None:
-    """In-flight work started in workflow code keeps running across the wait, which applies each piece's `on_end`."""
+    """In-flight work started in workflow code keeps running past the wait, which cancels the `'cancel'` piece.
+
+    The run goes on once the approval arrives, and waits for the `'drain'` piece only at its end, which then gives the
+    model a turn on what it queued.
+    """
     client = temporal_env.client
     task_queue = f'in-flight-approvals-{uuid.uuid4()}'
     async with _worker(client, task_queue, InFlightApprovalsWorkflow, _in_flight_approvals_agent):
@@ -670,6 +677,7 @@ async def test_the_wait_cancels_cancel_work_and_returns_once_drain_work_has_fini
     assert records.log == [
         'model request',
         'cancel work stopped',
+        'model request',
         'drain work finished',
         'model request',
     ]

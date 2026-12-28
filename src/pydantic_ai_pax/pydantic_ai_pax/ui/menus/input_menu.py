@@ -13,7 +13,7 @@ INPUT_SETTINGS = ('input.keyboard_labels', 'input.questions', 'input.question_su
 _ACTIONS: tuple[InputAction, ...] = ('send', 'steer', 'newline', 'question', 'queue')
 _ACTION_DESCRIPTIONS: dict[InputAction, str] = {
     'send': 'Choose a decoded key; test it on this client.',
-    'steer': 'Choose a decoded key; test it on this client.',
+    'steer': 'While busy, does what Enter does not: queue after the turn, or with after-turn delivery steer. Choose a decoded key; test it on this client.',
     'newline': 'Choose a decoded key; test it on this client.',
     'question': 'Focus a waiting question or approval in composer mode (F2 by default; Fn+F2 on MacBooks). Test on this client.',
     'queue': 'Open queue actions and busy delivery controls (F4 by default; Fn+F4 on MacBooks). Test on this client.',

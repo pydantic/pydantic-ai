@@ -1,15 +1,17 @@
-"""Pluggable persistence for ACP sessions, so `session/load` can reopen a past conversation.
+"""Pluggable persistence for ACP sessions, so `session/load` (v1) and `session/resume` (v2) can reopen past conversations.
 
-Persistence is opt-in: pass a `SessionStore` to the adapter to advertise and support
-`session/load`. [`InMemorySessionStore`][pydantic_ai_harness.experimental.acp.InMemorySessionStore] keeps
-sessions for the process's lifetime; implement the protocol over a file or database for
-durability.
+Persistence is opt-in: pass a `SessionStore` to the adapter to persist committed turns for
+`session/load` on ACP v1 and `session/resume` with `replay_from` on ACP v2.
+[`InMemorySessionStore`][pydantic_ai_harness.experimental.acp.InMemorySessionStore] keeps sessions
+for the process's lifetime; implement the protocol over a file or database for durability.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Protocol
+
+from acp.experimental.v2 import schema as v2_schema
 
 from pydantic_ai.messages import ModelMessage
 from pydantic_ai_harness.experimental.acp._session import SessionUpdate
@@ -19,20 +21,25 @@ from pydantic_ai_harness.experimental.acp._session import SessionUpdate
 # lack a tool call's rendered title/diff, and the transcript lacks what the model saw.
 @dataclass(frozen=True, kw_only=True)
 class StoredSession:
-    """A session's persisted state: the model's message history and the client-visible transcript.
+    """A session's persisted state: the model's message history and the client-visible transcripts.
 
-    On `session/load`, `messages` is restored into the agent and `updates` is replayed verbatim
-    to the client. Both hold Pydantic models, so a durable store can serialize them with Pydantic.
+    On ACP v1 `session/load`, `messages` is restored into the agent and `updates` is replayed
+    verbatim to the client. On ACP v2 `session/resume`, `messages` is restored and `v2_updates` is
+    replayed when `replay_from` requests replay. Once a session has committed turns on one protocol,
+    reopening it on the other protocol is rejected with `invalid_params` rather than serving an
+    empty or partial replay, leaving the stored session intact. All fields hold Pydantic models, so
+    a durable store can serialize them with Pydantic.
     """
 
     messages: list[ModelMessage] = field(default_factory=list[ModelMessage])
     updates: list[SessionUpdate] = field(default_factory=list[SessionUpdate])
+    v2_updates: list[v2_schema.SessionUpdate] = field(default_factory=list[v2_schema.SessionUpdate])
     # The model selected via the `model` config option, restored so a reopened session keeps it.
     model: str | None = None
 
 
 class SessionStore(Protocol):
-    """Where the adapter saves and restores sessions so `session/load` can reopen them.
+    """Where the adapter saves and restores sessions so `session/load` (v1) and `session/resume` (v2) can reopen them.
 
     `save` is called after each committed turn (and once when the session is created); `load`
     returns a previously saved session or `None` if the id is unknown.
@@ -41,8 +48,9 @@ class SessionStore(Protocol):
     session operation that triggered it -- that work already streamed and committed in memory, so a
     durable-write error must not surface as a failure for what the user saw succeed; the next
     successful save catches the store up. A `load` that raises (a read error or a corrupt, unparsable
-    payload) fails `session/load` with an `internal_error`, since a session that cannot be read cannot
-    be reopened. Implementations therefore do not need to translate their own errors into ACP errors.
+    payload) fails `session/load` or `session/resume` with an `internal_error`, since a session that
+    cannot be read cannot be reopened. Implementations therefore do not need to translate their own
+    errors into ACP errors.
     """
 
     async def save(self, session_id: str, session: StoredSession) -> None: ...  # pragma: no cover - protocol stub

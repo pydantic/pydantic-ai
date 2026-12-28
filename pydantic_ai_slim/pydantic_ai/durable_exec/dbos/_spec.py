@@ -23,11 +23,13 @@ DBOS_ENGINE_SPEC = DurabilityEngineSpec(
     # position, raising `DBOSUnexpectedStepError` when a replay calls a different step there.
     replays_orchestrator_code=True,
     # DBOS numbers steps as they start (https://github.com/pydantic/pydantic-ai/issues/14500).
-    _steps_identified_by_start_order=True,
+    steps_identified_by_start_order=True,
     # `DBOS.cancel_workflow()` aborts the run with one of these `BaseException`s rather than a
     # `CancelledError`: `DBOSWorkflowCancelledError` when a step starts (or a preemptible step is
     # aborted), and, since dbos 3.2, `DBOSWorkflowConflictIDError` when a step that was running as
     # the workflow was cancelled tries to record its result after the cancel handed ownership off.
     cancellation_error_types=(DBOSWorkflowCancelledError, DBOSWorkflowConflictIDError),
     nondeterminism_error_types=(DBOSUnexpectedStepError,),
+    # A failed step records its error, which recovery raises again.
+    _records_unit_failures=True,
 )

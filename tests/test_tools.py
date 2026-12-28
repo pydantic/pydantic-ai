@@ -1,4 +1,5 @@
 import asyncio
+import datetime
 import importlib.util
 import inspect
 import json
@@ -6,6 +7,7 @@ import linecache
 import logging
 import py_compile
 import re
+import runpy
 import sys
 import threading
 import time
@@ -15,12 +17,12 @@ from collections.abc import AsyncIterable, AsyncIterator, Callable
 from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
-from typing import Annotated, Any, Literal, cast
+from typing import Annotated, Any, Literal, Optional, Self, Union, cast
 
 import anyio
 import pydantic_core
 import pytest
-from griffe import Docstring
+from griffe import Docstring, load
 from pydantic import (
     AfterValidator,
     AliasChoices,
@@ -35,7 +37,7 @@ from pydantic import (
 from pydantic.json_schema import GenerateJsonSchema, JsonSchemaValue
 from pydantic_core import PydanticSerializationError, SchemaValidator, core_schema
 from pytest import LogCaptureFixture
-from typing_extensions import TypedDict
+from typing_extensions import TypeAliasType, TypedDict, TypeVar
 
 from pydantic_ai import (
     AbstractToolset,
@@ -48,6 +50,7 @@ from pydantic_ai import (
     EndStrategy,
     ExternalToolset,
     FunctionToolset,
+    ImageUrl,
     InstructionBaselinePart,
     ModelMessage,
     ModelRequest,
@@ -83,6 +86,7 @@ from pydantic_ai.exceptions import (
 from pydantic_ai.messages import (
     AgentStreamEvent,
     DeferredToolResultsEvent,
+    ForceDownloadMode,
     FunctionToolCallEvent,
     FunctionToolResultEvent,
     ModelMessagesTypeAdapter,
@@ -96,6 +100,7 @@ from pydantic_ai.tools import (
     DeferredToolCallResult,
     DeferredToolRequests,
     DeferredToolResults,
+    DocstringFormat,
     GenerateToolJsonSchema,
     ToolAnnotations,
     ToolApproved,
@@ -109,6 +114,7 @@ from ._inline_snapshot import snapshot
 from ._timeouts import READINESS_WAIT_TIMEOUT
 from .capability_models import build_run_context
 from .conftest import IsDatetime, IsStr, iter_message_parts, legacy_retry_prompt_part, message, message_part
+from .lazy_hint_utils import lazy_hint_source
 
 
 @pytest.mark.parametrize(
@@ -466,6 +472,7 @@ def test_docstring_google(docstring_format: Literal['google', 'auto']):
             'return_schema': None,
             'include_return_schema': None,
             'capability_id': None,
+            'description_authority': 'operator',
         }
     )
 
@@ -513,8 +520,195 @@ def test_docstring_sphinx(docstring_format: Literal['sphinx', 'auto']):
             'return_schema': None,
             'include_return_schema': None,
             'capability_id': None,
+            'description_authority': 'operator',
         }
     )
+
+
+def sphinx_style_docstring_closing_on_last_line(foo: int) -> str:  # pragma: no cover
+    """Sphinx style docstring.
+
+    :param foo: The foo thing."""
+    return str(foo)
+
+
+def test_docstring_sphinx_auto_closing_on_last_line():
+    """Not a VCR test: style inference runs locally, and a replayed recording would not catch a lost description."""
+    agent = Agent(FunctionModel(get_json_schema))
+    agent.tool_plain(require_parameter_descriptions=True)(sphinx_style_docstring_closing_on_last_line)
+
+    result = agent.run_sync('Hello')
+    json_schema = json.loads(result.output)
+    assert json_schema['description'] == 'Sphinx style docstring.'
+    assert json_schema['parameters_json_schema'] == snapshot(
+        {
+            'additionalProperties': False,
+            'properties': {'foo': {'description': 'The foo thing.', 'type': 'integer'}},
+            'required': ['foo'],
+            'type': 'object',
+        }
+    )
+
+
+def sphinx_returns_closing_on_last_line() -> str:  # pragma: no cover
+    """Sphinx style docstring.
+
+    :returns: The foo thing."""
+    return 'foo'
+
+
+def test_docstring_sphinx_auto_returns_closing_on_last_line():
+    """Not a VCR test: the claim is the tool description built locally, before any provider request."""
+    assert Tool(sphinx_returns_closing_on_last_line).description == snapshot("""\
+<summary>Sphinx style docstring.</summary>
+<returns>
+<description>The foo thing.</description>
+</returns>\
+""")
+
+
+def google_docstring_ending_in_field(q: str) -> str:  # pragma: no cover
+    """Search.
+
+    Args:
+        q: A query, written like
+            :param name: description"""
+    return q
+
+
+def google_example_ending_in_field(q: str) -> str:  # pragma: no cover
+    """Search.
+
+    Examples:
+        :param name: description"""
+    return q
+
+
+def numpy_docstring_ending_in_field(q: str) -> str:  # pragma: no cover
+    """Search.
+
+    Parameters
+    ----------
+    q : str
+        A query, written like
+        :param name: description"""
+    return q
+
+
+def docstring_with_field_on_first_line(q: str) -> str:  # pragma: no cover
+    """:param q: The query."""
+    return q
+
+
+@pytest.mark.parametrize(
+    'tool,style',
+    [
+        (google_docstring_ending_in_field, 'google'),
+        (google_example_ending_in_field, 'google'),
+        (numpy_docstring_ending_in_field, 'numpy'),
+        (docstring_with_field_on_first_line, 'google'),
+    ],
+)
+def test_docstring_auto_field_line_keeps_other_styles(tool: Callable[..., str], style: DocstringFormat):
+    """Not a VCR test: the claim is which local parser runs, which no provider response can show."""
+    assert Tool(tool).tool_def == Tool(tool, docstring_format=style).tool_def
+    assert Tool(tool).tool_def != Tool(tool, docstring_format='sphinx').tool_def
+
+
+def test_docstring_auto_nested_field_line_keeps_google_descriptions():
+    """Not a VCR test: style inference runs locally, and a replayed recording would not catch a lost description."""
+
+    def tool(q: str) -> str:  # pragma: no cover
+        """Search.
+
+        Args:
+            q: A query, written like
+                :param name: description
+        """
+        return q
+
+    agent = Agent(FunctionModel(get_json_schema))
+    agent.tool_plain(require_parameter_descriptions=True)(tool)
+
+    result = agent.run_sync('Hello')
+    json_schema = json.loads(result.output)
+    assert json_schema['description'] == 'Search.'
+    assert json_schema['parameters_json_schema'] == snapshot(
+        {
+            'additionalProperties': False,
+            'properties': {
+                'q': {'description': 'A query, written like\n:param name: description', 'type': 'string'},
+            },
+            'required': ['q'],
+            'type': 'object',
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    'docstring,style,other',
+    [
+        # A field line nested in an example doesn't decide the style.
+        ('S.\n\nArgs:\n    q: A query.\n\nReturns:\n    Text like\n        :param name: d\n', 'google', 'sphinx'),
+        ('S.\n\nParameters\n----------\nq : str\n    Like\n        :param name: d\n', 'numpy', 'sphinx'),
+        ('S.\n\n\tArgs:\n\t\tq: Like\n\t\t\t:param name: d\n\t', 'google', 'sphinx'),
+        ('S.\n\n    Args:\n\tq: Like\n\t    :param name: d\n    ', 'google', 'sphinx'),
+        ('S.\n\nArgs:\n    q: A query.\n\n        .. code-block::\n\n            :param name: d\n', 'google', 'sphinx'),
+        ('S.\n\nExample:\n    :param name: d\n', 'google', 'sphinx'),
+        ('S.\n\nExample:\n    :param name: d', 'google', 'sphinx'),
+        ('S.\n\nNote:\n    Write\n        :param name: d', 'google', 'sphinx'),
+        ('Args:\n        q: Like\n            :param name: d', 'google', 'sphinx'),
+        ('S.\n\nExamples:\n    :param q: d\n', 'google', 'sphinx'),
+        (
+            'S.\n\nArgs:\n    q: A query.\n\nRaises:\n\n    :raises ValueError: d\n',
+            'google',
+            'sphinx',
+        ),
+        ('S.\n\nArgs:\n    q: Like\n\n        Args:\n            :param name: d\n', 'google', 'sphinx'),
+        # A field line directly under any other Google section header keeps the field's text.
+        ('S.\n\nArgs:\n    :param q: d\n', 'sphinx', 'google'),
+        ('S.\n\nKeyword Args:\n    :param q: d\n', 'sphinx', 'google'),
+        ('S.\n\nOther Parameters:\n    :param q: d\n', 'sphinx', 'google'),
+        ('S.\n\nReturns:\n    :returns: d\n', 'sphinx', 'google'),
+        ('S.\n\nYields:\n    :returns: d\n', 'sphinx', 'google'),
+        ('S.\n\nReceives:\n    :param q: d\n', 'sphinx', 'google'),
+        ('S.\n\nRaises:\n    :raises ValueError: d\n', 'sphinx', 'google'),
+        ('S.\n\nExceptions:\n    :raises ValueError: d\n', 'sphinx', 'google'),
+        ('S.\n\nWarns:\n    :raises UserWarning: d\n', 'sphinx', 'google'),
+        ('S.\n\nWarnings:\n    :param q: d\n', 'sphinx', 'google'),
+        ('S.\n\nAttributes:\n    :ivar q: d\n', 'sphinx', 'google'),
+        # Field lines at the docstring's base indentation.
+        ('S.\n\n    :param q: d\n    ', 'sphinx', 'google'),
+        ('S.\n\n\t:param q: d', 'sphinx', 'google'),
+        ('\n    :param q: d', 'sphinx', 'google'),
+        ('S.\n\n    Args:\n        q: G.\n\n    :param q: d\n    ', 'sphinx', 'google'),
+        # With no section header and nothing else to set the base indentation, the last line is at it.
+        ('S. Write\n\n        :param q: d', 'sphinx', 'google'),
+    ],
+)
+def test_docstring_auto_field_line_indentation(docstring: str, style: DocstringFormat, other: DocstringFormat):
+    """Not a VCR test: the claim is which local parser runs, which no provider response can show."""
+
+    def tool(q: str) -> str:  # pragma: no cover
+        return q
+
+    tool.__doc__ = docstring
+    assert Tool(tool).tool_def == Tool(tool, docstring_format=style).tool_def
+    assert Tool(tool).tool_def != Tool(tool, docstring_format=other).tool_def
+
+
+def test_docstring_auto_field_under_header_keeps_its_text():
+    """Not a VCR test: the claim is the tool description built locally, before any provider request."""
+
+    def tool(q: str) -> str:  # pragma: no cover
+        """Search.
+
+        Args:
+            :param q: The query.
+        """
+        return q
+
+    assert Tool(tool).description == snapshot('Search.\n\nArgs:\n    :param q: The query.')
 
 
 def numpy_style_docstring(*, foo: int, bar: str) -> str:  # pragma: no cover
@@ -568,6 +762,7 @@ def test_docstring_numpy(docstring_format: Literal['numpy', 'auto']):
             'return_schema': None,
             'include_return_schema': None,
             'capability_id': None,
+            'description_authority': 'operator',
         }
     )
 
@@ -671,6 +866,7 @@ def test_google_style_with_returns():
             'return_schema': None,
             'include_return_schema': None,
             'capability_id': None,
+            'description_authority': 'operator',
         }
     )
 
@@ -724,6 +920,7 @@ def test_sphinx_style_with_returns():
             'return_schema': None,
             'include_return_schema': None,
             'capability_id': None,
+            'description_authority': 'operator',
         }
     )
 
@@ -783,6 +980,7 @@ def test_numpy_style_with_returns():
             'return_schema': None,
             'include_return_schema': None,
             'capability_id': None,
+            'description_authority': 'operator',
         }
     )
 
@@ -829,6 +1027,7 @@ def test_only_returns_type():
             'return_schema': None,
             'include_return_schema': None,
             'capability_id': None,
+            'description_authority': 'operator',
         }
     )
 
@@ -867,6 +1066,7 @@ def test_docstring_unknown():
             'return_schema': None,
             'include_return_schema': None,
             'capability_id': None,
+            'description_authority': 'operator',
         }
     )
 
@@ -923,6 +1123,7 @@ def test_docstring_google_no_body(docstring_format: Literal['google', 'auto']):
             'return_schema': None,
             'include_return_schema': None,
             'capability_id': None,
+            'description_authority': 'operator',
         }
     )
 
@@ -1003,6 +1204,7 @@ def test_takes_just_model():
             'return_schema': None,
             'include_return_schema': None,
             'capability_id': None,
+            'description_authority': 'operator',
         }
     )
 
@@ -1061,6 +1263,7 @@ def test_takes_model_and_int():
             'return_schema': None,
             'include_return_schema': None,
             'capability_id': None,
+            'description_authority': 'operator',
         }
     )
 
@@ -1406,7 +1609,7 @@ def test_dynamic_tool_use_messages():
             ('response', ['tool-call']),
             ('request', ['tool-return']),
             ('response', ['tool-call']),
-            ('request', ['tool-return']),
+            ('request', ['tool-return', 'tool-availability-delta']),
             ('response', ['text']),
         ]
     )
@@ -1425,6 +1628,143 @@ agent = Agent('test', tools=[ctx_tool], deps_type=int)
     """)
     result = mod.agent.run_sync('foobar', deps=5)
     assert result.output == snapshot('{"ctx_tool":5}')
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason='PEP 695 type alias syntax requires Python 3.12+')
+def test_pep695_type_alias_ctx_decorator(create_module: Callable[[str], Any]):
+    mod = create_module("""
+from pydantic_ai import Agent, RunContext
+
+type Ctx = RunContext[int]
+
+agent = Agent('test', deps_type=int)
+
+
+@agent.tool
+def ctx_tool(ctx: Ctx, x: int) -> int:
+    return x + ctx.deps
+    """)
+    result = mod.agent.run_sync('foobar', deps=5)
+    assert result.output == snapshot('{"ctx_tool":5}')
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason='PEP 695 type alias syntax requires Python 3.12+')
+def test_pep695_type_alias_ctx_tools_list(create_module: Callable[[str], Any]):
+    mod = create_module("""
+from pydantic_ai import Agent, RunContext
+
+type Ctx = RunContext[int]
+
+
+def ctx_tool(ctx: Ctx, x: int) -> int:
+    return x + ctx.deps
+
+
+agent = Agent('test', tools=[ctx_tool], deps_type=int)
+    """)
+    result = mod.agent.run_sync('foobar', deps=5)
+    assert result.output == snapshot('{"ctx_tool":5}')
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason='PEP 695 type alias syntax requires Python 3.12+')
+def test_pep695_type_alias_ctx_output_type(create_module: Callable[[str], Any]):
+    mod = create_module("""
+from pydantic_ai import Agent, RunContext
+
+type Ctx = RunContext[int]
+
+
+def output_fn(ctx: Ctx) -> str:
+    return f'deps={ctx.deps}'
+
+
+agent = Agent('test', output_type=output_fn, deps_type=int)
+    """)
+    result = mod.agent.run_sync('foobar', deps=5)
+    assert result.output == 'deps=5'
+
+
+def test_typing_extensions_type_alias_ctx(create_module: Callable[[str], Any]):
+    mod = create_module("""
+from typing_extensions import TypeAliasType
+
+from pydantic_ai import Agent, RunContext
+
+Ctx = TypeAliasType('Ctx', RunContext[int])
+
+
+def ctx_tool(ctx: Ctx, x: int) -> int:
+    return x + ctx.deps
+
+
+agent = Agent('test', tools=[ctx_tool], deps_type=int)
+    """)
+    result = mod.agent.run_sync('foobar', deps=5)
+    assert result.output == snapshot('{"ctx_tool":5}')
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason='PEP 695 type alias syntax requires Python 3.12+')
+def test_pep695_nested_type_alias_ctx(create_module: Callable[[str], Any]):
+    mod = create_module("""
+from pydantic_ai import Agent, RunContext
+
+type Ctx = RunContext[int]
+type NestedCtx = Ctx
+
+
+def ctx_tool(ctx: NestedCtx, x: int) -> int:
+    return x + ctx.deps
+
+
+agent = Agent('test', tools=[ctx_tool], deps_type=int)
+    """)
+    result = mod.agent.run_sync('foobar', deps=5)
+    assert result.output == snapshot('{"ctx_tool":5}')
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason='PEP 695 type alias syntax requires Python 3.12+')
+def test_pep695_recursive_type_alias_ctx():
+    from pydantic_ai._utils import is_call_ctx
+
+    namespace: dict[str, Any] = {}
+    exec('type Loop = Loop', namespace)
+    # A self-referential alias unwraps to itself, so it must not be treated as a `RunContext` (or loop forever).
+    assert is_call_ctx(namespace['Loop']) is False
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason='PEP 695 type alias syntax requires Python 3.12+')
+def test_pep695_generic_type_alias_ctx_decorator(create_module: Callable[[str], Any]):
+    mod = create_module("""
+from pydantic_ai import Agent, RunContext
+
+type Ctx[T] = RunContext[T]
+
+agent = Agent('test', deps_type=int)
+
+
+@agent.tool
+def ctx_tool(ctx: Ctx[int], x: int) -> int:
+    return x + ctx.deps
+    """)
+    result = mod.agent.run_sync('foobar', deps=5)
+    assert result.output == snapshot('{"ctx_tool":5}')
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason='PEP 695 type alias syntax requires Python 3.12+')
+def test_pep695_type_alias_ctx_second_position(create_module: Callable[[str], Any]):
+    with pytest.raises(UserError, match='RunContext annotations can only be used as the first argument'):
+        create_module("""
+from pydantic_ai import Agent, RunContext
+
+type Ctx = RunContext[int]
+
+agent = Agent('test', deps_type=int)
+
+
+@agent.tool
+def ctx_tool(x: int, ctx: Ctx) -> int:
+    return x
+    """)
 
 
 async def tool_without_return_annotation_in_docstring() -> str:  # pragma: no cover
@@ -1464,6 +1804,7 @@ def test_suppress_griffe_logging(caplog: LogCaptureFixture):
             'return_schema': None,
             'include_return_schema': None,
             'capability_id': None,
+            'description_authority': 'operator',
         }
     )
 
@@ -1560,6 +1901,17 @@ def test_parsing_a_tool_docstring_leaves_logging_alone(caplog: LogCaptureFixture
     assert logging.root.level == root_level
 
 
+@pytest.mark.parametrize(
+    ('alias', 'usage'),
+    [('ToolFuncContext', 'ToolFuncContext[AgentDepsT, ToolParams]'), ('ToolFuncPlain', 'ToolFuncPlain[ToolParams]')],
+)
+def test_tool_func_alias_docstring_usage_names_real_alias(alias: str, usage: str) -> None:
+    # Not a VCR test: these alias docstrings live in the module source, not on runtime objects, so griffe reads them.
+    docstring = load('pydantic_ai.tools').members[alias].docstring
+    assert docstring is not None
+    assert f'Usage `{usage}`.' in docstring.value
+
+
 async def missing_parameter_descriptions_docstring(foo: int, bar: str) -> str:  # pragma: no cover
     """Describes function ops, but missing parameter descriptions."""
     return f'{foo} {bar}'
@@ -1637,6 +1989,7 @@ def test_json_schema_required_parameters():
                 'return_schema': None,
                 'include_return_schema': None,
                 'capability_id': None,
+                'description_authority': 'operator',
             },
             {
                 'description': None,
@@ -1665,6 +2018,7 @@ def test_json_schema_required_parameters():
                 'return_schema': None,
                 'include_return_schema': None,
                 'capability_id': None,
+                'description_authority': 'operator',
             },
         ]
     )
@@ -1717,6 +2071,95 @@ def test_call_tool_without_unrequired_parameters():
     assert tool_returns == snapshot([15, 17, 51, 68, None])
 
 
+class _ImageAlbum(BaseModel):
+    images: list[ImageUrl]
+
+
+@pytest.mark.parametrize('force_download', [True, 'allow-local'])
+@pytest.mark.parametrize('args_as_json', [False, True], ids=['dict-args', 'json-args'])
+def test_tool_args_file_url_force_download_is_reset(force_download: ForceDownloadMode, args_as_json: bool):
+    """The model chooses a tool's arguments, so a `FileUrl` in them gets `force_download=False`, at any depth.
+
+    `sanitize_messages` resets it the same way on client-submitted files. A file the tool itself builds keeps its own.
+    Not a VCR test: it needs model-chosen `force_download` values, as dict and JSON arguments, that a recorded
+    provider response wouldn't reliably produce.
+    """
+    file = {'url': 'https://example.com/image.png', 'force_download': force_download}
+    calls = {
+        'show': {'image': file, 'album': {'images': [file]}},
+        'show_album': {'images': [file]},
+    }
+
+    def call_tools(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(name, json.dumps(args) if args_as_json else args, tool_call_id=name)
+                    for name, args in calls.items()
+                ]
+            )
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(call_tools))
+    received: dict[str, list[ImageUrl]] = {}
+
+    @agent.tool_plain
+    def show(image: ImageUrl, album: _ImageAlbum) -> str:
+        own = ImageUrl('https://example.com/own.png', force_download=force_download)
+        received['show'] = [image, *album.images, own]
+        return 'shown'
+
+    @agent.tool_plain
+    def show_album(album: _ImageAlbum) -> str:
+        received['show_album'] = album.images
+        return 'shown'
+
+    agent.run_sync('Hello')
+    assert received == {
+        'show': [
+            ImageUrl('https://example.com/image.png'),
+            ImageUrl('https://example.com/image.png'),
+            ImageUrl('https://example.com/own.png', force_download=force_download),
+        ],
+        'show_album': [ImageUrl('https://example.com/image.png')],
+    }
+
+
+def test_tool_args_file_url_force_download_is_reset_on_revalidation():
+    """Durable engines revalidate a tool's arguments after they cross a boundary, by alias or by name.
+
+    A unit test, as no engine sends arguments the first validation didn't produce.
+    """
+
+    def show(image: Annotated[ImageUrl, Field(alias='picture')], caption: str) -> str:
+        return 'shown'  # pragma: no cover
+
+    function_schema = Tool(show).function_schema
+    file = {'url': 'https://example.com/image.png', 'force_download': 'allow-local'}
+    assert function_schema.revalidator is not None
+    assert function_schema.revalidate({'image': file, 'caption': 'A'}) == {
+        'image': ImageUrl('https://example.com/image.png'),
+        'caption': 'A',
+    }
+
+
+def test_tool_json_args_keep_json_validation_rules():
+    """JSON arguments are validated as JSON, so a strict field takes the string JSON spells its value as.
+
+    A unit test, pinning that resetting `force_download` doesn't validate them as Python objects.
+    """
+
+    def schedule(when: Annotated[datetime.datetime, Field(strict=True)], image: ImageUrl) -> str:
+        return 'scheduled'  # pragma: no cover
+
+    validator = Tool(schedule).function_schema.validator
+    args = '{"when": "2024-01-01T00:00:00", "image": {"url": "https://example.com/image.png", "force_download": true}}'
+    assert validator.validate_json(args) == {
+        'when': datetime.datetime(2024, 1, 1),
+        'image': ImageUrl('https://example.com/image.png'),
+    }
+
+
 def test_schema_generator():
     class MyGenerateJsonSchema(GenerateJsonSchema):
         def typed_dict_schema(self, schema: core_schema.TypedDictSchema) -> JsonSchemaValue:
@@ -1764,6 +2207,7 @@ def test_schema_generator():
                 'return_schema': None,
                 'include_return_schema': None,
                 'capability_id': None,
+                'description_authority': 'operator',
             },
             {
                 'description': None,
@@ -1791,6 +2235,7 @@ def test_schema_generator():
                 'return_schema': None,
                 'include_return_schema': None,
                 'capability_id': None,
+                'description_authority': 'operator',
             },
         ]
     )
@@ -1841,6 +2286,7 @@ def test_tool_parameters_with_attribute_docstrings():
             'return_schema': None,
             'include_return_schema': None,
             'capability_id': None,
+            'description_authority': 'operator',
         }
     )
 
@@ -5047,6 +5493,116 @@ def test_args_validator_tool_from_schema():
     assert validator_called
 
 
+def test_from_schema_strict():
+    """`Tool.from_schema(strict=True)` sets `tool_def.strict`.
+
+    Not a VCR test: it pins the `ToolDefinition` built from a JSON schema, before any provider request.
+    """
+    json_schema: dict[str, object] = {
+        'type': 'object',
+        'properties': {'x': {'type': 'integer'}},
+        'required': ['x'],
+    }
+
+    def foobar(**kwargs: int) -> int:
+        return kwargs['x']  # pragma: no cover
+
+    tool = Tool.from_schema(
+        foobar,
+        name='foobar',
+        description='Foobar',
+        json_schema=json_schema,
+        strict=True,
+    )
+    assert tool.strict is True
+    assert tool.tool_def.strict is True
+
+
+def test_from_schema_accepts_tool_options():
+    """Each `Tool.__init__` option `from_schema` gained, besides `strict`, lands on the constructed tool.
+
+    Not a VCR test: it pins the attributes `from_schema` forwards, before any provider request.
+    """
+    json_schema: dict[str, object] = {
+        'type': 'object',
+        'properties': {'x': {'type': 'integer'}},
+        'required': ['x'],
+    }
+
+    def foobar(**kwargs: int) -> int:
+        return kwargs['x']  # pragma: no cover
+
+    async def prepare(ctx: RunContext[int], tool_def: ToolDefinition) -> ToolDefinition:
+        return tool_def  # pragma: no cover
+
+    bare = Tool.from_schema(foobar, name='foobar', description='Foobar', json_schema=json_schema)
+    assert bare.strict is None
+    assert bare.max_retries is None
+    assert bare.prepare is None
+    assert bare.requires_approval is False
+    assert bare.metadata is None
+    assert bare.timeout is None
+    assert bare.defer_loading is False
+    assert bare.tool_kind is None
+    assert bare.annotations is None
+    assert bare.durable is None
+    assert bare.ui_visibility is None
+    assert bare.include_return_schema is None
+
+    tool = Tool.from_schema(
+        foobar,
+        name='foobar',
+        description='Foobar',
+        json_schema=json_schema,
+        max_retries=3,
+        prepare=prepare,
+        requires_approval=True,
+        metadata={'foo': 'bar'},
+        timeout=1.5,
+        defer_loading=True,
+        tool_kind='output',
+        annotations=ToolAnnotations(read_only=True),
+        durable=True,
+        ui_visibility='redacted',
+        include_return_schema=False,
+    )
+    assert tool.max_retries == 3
+    assert tool.prepare is prepare
+    assert tool.requires_approval is True
+    assert tool.metadata == {'foo': 'bar'}
+    assert tool.timeout == 1.5
+    assert tool.defer_loading is True
+    assert tool.tool_kind == 'output'
+    assert tool.annotations == ToolAnnotations(read_only=True)
+    assert tool.durable is True
+    assert tool.ui_visibility == 'redacted'
+    assert tool.include_return_schema is False
+
+
+def test_from_schema_signature_matches_init():
+    """`Tool.from_schema` and `Tool.__init__` accept the same options, with the same defaults.
+
+    Not a VCR test: it compares the two signatures and makes no provider request.
+    """
+    from_schema_params = set(inspect.signature(Tool.from_schema).parameters) - {'cls'}
+    init_params = set(inspect.signature(Tool.__init__).parameters) - {'self'}
+    # Options that only make sense when the schema is generated from the function itself.
+    generated_schema_only = {
+        'docstring_format',
+        'require_parameter_descriptions',
+        'schema_generator',
+        'function_schema',
+    }
+    # from_schema takes the raw schema instead of generating one.
+    from_schema_only = {'json_schema'}
+    assert from_schema_params == (init_params - generated_schema_only) | from_schema_only
+
+    # `from_schema` requires `name` and `description`, and defaults `takes_ctx` to `False`.
+    for param in sorted((from_schema_params & init_params) - {'name', 'description', 'takes_ctx'}):
+        from_schema_default = inspect.signature(Tool.from_schema).parameters[param].default
+        assert from_schema_default == inspect.signature(Tool.__init__).parameters[param].default, param
+
+
 def test_args_validator_with_prepare():
     """Test that args_validator works together with prepare function."""
     validator_called = False
@@ -5799,6 +6355,164 @@ def test_return_schema_tool_return_generic():
     assert 'value' in td.return_schema['properties']
 
 
+_DESCRIBED = Field(description='d')
+_IntResult = TypeAliasType('_IntResult', ToolReturn[int])
+_OptionalIntResult = TypeAliasType('_OptionalIntResult', ToolReturn[int] | None)
+_T = TypeVar('_T')
+_Result = TypeAliasType('_Result', ToolReturn[_T] | None, type_params=(_T,))
+
+
+@pytest.mark.parametrize(
+    'annotation, plain_annotation',
+    [
+        pytest.param(ToolReturn[int] | None, int | None, id='pipe-none'),
+        pytest.param(Optional[ToolReturn[int]], Optional[int], id='optional'),  # noqa: UP045
+        pytest.param(Union[ToolReturn[int], str], Union[int, str], id='union'),  # noqa: UP007
+        pytest.param(ToolReturn[int] | ToolReturn[str], int | str, id='all-members'),
+        pytest.param(ToolReturn | None, Any | None, id='bare-member'),
+        pytest.param(Annotated[ToolReturn[int], 'x'], int, id='annotated'),
+        pytest.param(Annotated[ToolReturn[int] | None, 'x'], int | None, id='annotated-union'),
+        pytest.param(Optional[Annotated[ToolReturn[int], 'x']], Optional[int], id='annotated-member'),  # noqa: UP045
+        pytest.param(Annotated[ToolReturn[int], _DESCRIBED], Annotated[int, _DESCRIBED], id='field'),
+        pytest.param(
+            Optional[Annotated[ToolReturn[int], _DESCRIBED]],  # noqa: UP045
+            Optional[Annotated[int, _DESCRIBED]],  # noqa: UP045
+            id='field-member',
+        ),
+        pytest.param(_IntResult, int, id='alias'),
+        pytest.param(_OptionalIntResult, int | None, id='alias-union'),
+        pytest.param(Union[_IntResult, str], Union[int, str], id='alias-member'),  # noqa: UP007
+        pytest.param(_Result[int], int | None, id='generic-alias'),
+        pytest.param(Optional[Annotated[_IntResult, 'x']], Optional[int], id='nested'),  # noqa: UP045
+    ],
+)
+def test_return_schema_tool_return_unwrapped(annotation: object, plain_annotation: object):
+    """Each `ToolReturn[T]` in a union, behind `Annotated` or behind a type alias is described as `T`.
+
+    The `Annotated` metadata is kept.
+
+    Not a VCR test: the return schema is built from the annotation before any model request.
+    """
+
+    def my_tool() -> None:
+        pass  # pragma: no cover
+
+    def plain_tool() -> None:
+        pass  # pragma: no cover
+
+    my_tool.__annotations__['return'] = annotation
+    plain_tool.__annotations__['return'] = plain_annotation
+
+    assert Tool(my_tool).tool_def.return_schema == Tool(plain_tool).tool_def.return_schema
+
+
+class _BareSelfItem(BaseModel):
+    def find(self) -> ToolReturn[Self]:
+        raise NotImplementedError  # pragma: no cover
+
+
+class _AnnotatedSelfItem(BaseModel):
+    def find(self) -> Annotated[ToolReturn[Self], 'x']:
+        raise NotImplementedError  # pragma: no cover
+
+
+class _UnionSelfItem(BaseModel):
+    def find(self) -> ToolReturn[Self] | None:
+        raise NotImplementedError  # pragma: no cover
+
+
+class _AnnotatedBareSelfItem(BaseModel):
+    def find(self) -> Annotated[Self, Field(description='x')]:
+        raise NotImplementedError  # pragma: no cover
+
+
+class _BareSelfOrNoneItem(BaseModel):
+    def find(self) -> Self | None:
+        raise NotImplementedError  # pragma: no cover
+
+
+class _ToolReturnAnnotatedSelfItem(BaseModel):
+    def find(self) -> ToolReturn[Annotated[Self, Field(description='x')]]:
+        raise NotImplementedError  # pragma: no cover
+
+
+@pytest.mark.parametrize(
+    'method, expected_annotation',
+    [
+        pytest.param(
+            _AnnotatedBareSelfItem().find,
+            Annotated[_AnnotatedBareSelfItem, Field(description='x')],
+            id='annotated-no-tool-return',
+        ),
+        pytest.param(_BareSelfOrNoneItem().find, _BareSelfOrNoneItem | None, id='union-no-tool-return'),
+        pytest.param(
+            _ToolReturnAnnotatedSelfItem().find,
+            Annotated[_ToolReturnAnnotatedSelfItem, Field(description='x')],
+            id='annotated-inside-tool-return',
+        ),
+        pytest.param(_BareSelfItem().find, _BareSelfItem, id='bare'),
+        pytest.param(_AnnotatedSelfItem().find, _AnnotatedSelfItem, id='annotated'),
+        pytest.param(_UnionSelfItem().find, _UnionSelfItem | None, id='union'),
+    ],
+)
+def test_return_schema_nested_self(method: Callable[[], object], expected_annotation: object):
+    """A `Self` behind `Annotated`, a union or `ToolReturn` is described as the class the method is bound to.
+
+    Not a VCR test: the return schema is built from the annotation before any model request.
+    """
+
+    def expected() -> None:
+        pass  # pragma: no cover
+
+    expected.__annotations__['return'] = expected_annotation
+
+    assert Tool(method).tool_def.return_schema == Tool(expected).tool_def.return_schema
+
+
+@pytest.mark.parametrize(
+    'annotation',
+    [
+        pytest.param(ToolReturn[ToolReturn[int]], id='direct'),
+        pytest.param(Annotated[ToolReturn[ToolReturn[int]], 'x'], id='annotated'),
+    ],
+)
+def test_return_schema_nested_tool_return(annotation: object):
+    """Only the outer `ToolReturn` is unwrapped: the model receives the inner one as the return value.
+
+    Not a VCR test: the return schema is built from the annotation before any model request.
+    """
+
+    def my_tool() -> None:
+        pass  # pragma: no cover
+
+    my_tool.__annotations__['return'] = annotation
+
+    return_schema = Tool(my_tool).tool_def.return_schema
+    assert return_schema is not None
+    assert 'return_value' in return_schema['properties']
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason='PEP 695 type alias syntax requires Python 3.12+')
+@pytest.mark.parametrize('statement', ['type Result = Result', 'type Result = Missing'])
+def test_return_schema_unresolvable_type_alias(statement: str):
+    """A circular alias, or one of an undefined name, still registers, with an unconstrained return schema.
+
+    Not a VCR test: the return schema is built from the annotation before any model request.
+    """
+    namespace: dict[str, Any] = {}
+    exec(statement, namespace)
+
+    def my_tool() -> None:
+        pass  # pragma: no cover
+
+    my_tool.__annotations__['return'] = namespace['Result']
+
+    with pytest.warns(UserWarning, match='Could not generate return schema'):
+        tool = Tool(my_tool)
+
+    assert tool.tool_def.return_schema == {}
+
+
 def test_return_schema_self_bound_method():
     """Self return type on a bound method resolves to the owning class."""
     from typing import Self
@@ -6147,6 +6861,29 @@ def test_tool_annotations_serialization_round_trip():
     dumped_unannotated = ta.dump_python(unannotated)
     assert dumped_unannotated['annotations'] is None
     assert ta.validate_python(dumped_unannotated) == unannotated
+
+
+def test_tool_definition_description_authority_is_dumped_only_below_operator():
+    """A `ToolDefinition` at the default `'operator'` authority dumps without `description_authority`, so stored runs and
+    durable payloads keep their shape; a lowered one keeps it.
+
+    Not a VCR test: no request is made; this pins the serialized shape. `pydantic_core.to_json` on the dataclass skips
+    the field's `exclude_if`, which is why the docstring snapshots above, built with it, show `'operator'`.
+    """
+    ta = TypeAdapter(ToolDefinition)
+
+    operator = ToolDefinition(name='t')
+    assert 'description_authority' not in ta.dump_python(operator)
+    assert 'description_authority' not in ta.dump_python(operator, mode='json')
+    assert 'description_authority' not in json.loads(ta.dump_json(operator))
+    assert ta.validate_json(ta.dump_json(operator)) == operator
+
+    lowered = ToolDefinition(name='t', description_authority='none')
+    assert ta.dump_python(lowered)['description_authority'] == 'none'
+    assert json.loads(ta.dump_json(lowered))['description_authority'] == 'none'
+    assert ta.validate_json(ta.dump_json(lowered)) == lowered
+
+    assert json.loads(pydantic_core.to_json(operator))['description_authority'] == 'operator'
 
 
 def test_tool_annotations_do_not_leak_to_wire():
@@ -7609,6 +8346,39 @@ async def test_args_validator_positional_only_tool():
     toolset = FunctionToolset([Tool(mixed, takes_ctx=False, args_validator=validate)])
     assert await _run_validated_call(toolset, 'mixed', {'a': 1, 'b': 5, 'rest': [3, 4], 'c': 10}) == 23
     assert received == [(1, 5, (3, 4), 10)]
+
+
+async def test_args_validator_type_checking_only_hint(tmp_path: Path):
+    """A positional-only tool's validator is bound without evaluating its hints. Not a VCR test: binding the validator call is local, so there is no provider exchange to record."""
+    module = tmp_path / 'lazy_validator.py'
+    module.write_text(
+        lazy_hint_source(
+            'from typing import TYPE_CHECKING\n'
+            'if TYPE_CHECKING:\n'
+            '    from decimal import Decimal\n'
+            'received: list[int] = []\n'
+            'def validate(ctx, a: int, unit: Decimal | None = None, /) -> None:\n'
+            '    received.append(a)\n'
+        )
+    )
+    namespace = runpy.run_path(str(module))
+
+    def double(a: int, /) -> int:
+        return a * 2
+
+    def call_double(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('double', {'a': 2})])
+        part = messages[-1].parts[0]
+        assert isinstance(part, ToolReturnPart)
+        return ModelResponse(parts=[TextPart(str(part.content))])
+
+    agent = Agent(
+        FunctionModel(call_double), tools=[Tool(double, takes_ctx=False, args_validator=namespace['validate'])]
+    )
+
+    assert (await agent.run('test')).output == '4'
+    assert namespace['received'] == [2]
 
 
 async def test_args_validator_generic_signature_keeps_keyword_arguments():

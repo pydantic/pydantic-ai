@@ -11,6 +11,7 @@ from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
 from pydantic_ai.workspaces.conformance import WorkspaceBackendSuite
 from pydantic_ai_harness.docker_container import DockerContainer, DockerContainerBackend
 
+from .._startup_spans import StartupSpanCases
 from ._fake_docker import install_fake_docker
 
 pytestmark = pytest.mark.skipif(
@@ -18,7 +19,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-class TestFakeDocker(WorkspaceBackendSuite):
+class TestFakeDocker(WorkspaceBackendSuite, StartupSpanCases):
     """Runs against a fake `docker` whose containers are directories on this machine."""
 
     @pytest.fixture

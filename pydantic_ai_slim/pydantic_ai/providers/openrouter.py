@@ -11,7 +11,7 @@ from pydantic_ai._json_schema import JsonSchema, JsonSchemaTransformer
 from pydantic_ai._utils import secret_value
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.native_tools import SUPPORTED_NATIVE_TOOLS
-from pydantic_ai.profiles import merge_profile
+from pydantic_ai.profiles import InlineDefsJsonSchemaTransformer, merge_profile
 from pydantic_ai.profiles._special_tokens import special_token_route_profile
 from pydantic_ai.profiles.amazon import amazon_model_profile
 from pydantic_ai.profiles.anthropic import (
@@ -73,10 +73,10 @@ class OpenRouterModelProfile(OpenAIModelProfile, total=False):
     instruction breakpoint first, so the cap is 4 there too. When set, excess breakpoints are silently removed
     from messages (newest kept first). `None` means no limit."""
     openrouter_system_messages_precede_generation: bool
-    """Whether the downstream provider keeps a mid-conversation `system` message only right before an assistant turn or at the end of the request.
+    """Whether a mid-conversation `system` message must go right before an assistant turn or at the end of the request, as on Anthropic's API.
 
-    OpenRouter turns one anywhere else into user text on Anthropic routes, so `OpenRouterModel` moves each one past
-    the user and tool messages that follow it, as `AnthropicModel` does. Only meaningful together with
+    On these routes `OpenRouterModel` moves each one past the user and tool messages that follow it, as
+    `AnthropicModel` does. Only meaningful together with
     `supports_inline_system_prompts`."""
     openrouter_lowest_reasoning_effort: Literal['minimal', 'low']
     """The lowest `reasoning.effort` the route accepts, which `thinking=False` sends when `thinking_always_enabled`.
@@ -135,6 +135,41 @@ class _OpenRouterGoogleJsonSchemaTransformer(JsonSchemaTransformer):
         return schema
 
 
+class _OpenRouterInlineDefsJsonSchemaTransformer(InlineDefsJsonSchemaTransformer):
+    """`InlineDefsJsonSchemaTransformer` with OpenAI's strict-compatibility check, for OpenRouter.
+
+    `InlineDefsJsonSchemaTransformer` never checks the schema, so with `strict=None` it would claim strict mode for a
+    schema that strict mode refuses. Through OpenRouter, Amazon Bedrock answered such a tool with a 400:
+    https://github.com/pydantic/pydantic-ai/issues/16234
+    A compatible schema goes out in the form `OpenAIJsonSchemaTransformer` gives it, which adds the
+    `additionalProperties: false` that strict mode requires:
+    https://platform.openai.com/docs/guides/function-calling#strict-mode
+    """
+
+    def walk(self) -> JsonSchema:
+        inlined = super().walk()
+        if self.strict is not None:
+            return inlined
+        try:
+            check = OpenAIJsonSchemaTransformer(inlined)
+            checked = check.walk()
+        except (UserError, TypeError, AttributeError, RecursionError):
+            # Not strict when the check fails on a schema this transformer sends as is. `UserError` is how
+            # `OpenAIJsonSchemaTransformer` refuses a schema, `TypeError` comes from a `required: null`,
+            # `AttributeError` from a `definitions` that isn't an object, and `RecursionError` from deep nesting.
+            self.is_strict_compatible = False
+            return inlined
+        self.is_strict_compatible = check.is_strict_compatible
+        return checked if check.is_strict_compatible else inlined
+
+
+def _with_strict_compatibility_check(profile: ModelProfile | None) -> ModelProfile | None:
+    """`profile`, with `InlineDefsJsonSchemaTransformer` swapped for the one that checks strict compatibility."""
+    if profile is None or profile.get('json_schema_transformer') is not InlineDefsJsonSchemaTransformer:
+        return profile
+    return merge_profile(profile, ModelProfile(json_schema_transformer=_OpenRouterInlineDefsJsonSchemaTransformer))
+
+
 def _openrouter_google_model_profile(model_name: str) -> ModelProfile | None:
     """Get the model profile for a Google model accessed via OpenRouter.
 
@@ -150,9 +185,12 @@ def _openrouter_google_model_profile(model_name: str) -> ModelProfile | None:
 _MANDATORY_REASONING_MODEL_PREFIXES: dict[str, tuple[str, ...]] = {
     'aion-labs': ('aion-2.0', 'aion-3.0', 'aion-3.5'),
     # Claude Sonnet 5.5 turns thinking off with `thinking={'type': 'between_tools'}` on the Anthropic API, which
-    # OpenRouter's `reasoning` field can't express.
+    # OpenRouter's `reasoning` field can't express. Claude Opus 5.6 and Sonnet 5.6 can't turn thinking off on
+    # their own API either, and OpenRouter lists both routes' reasoning as mandatory with no `minimal` effort.
     'anthropic': (
+        'claude-opus-5-6',
         'claude-sonnet-5-5',
+        'claude-sonnet-5-6',
         'claude-fable-latest',
         'claude-opus-latest',
         'claude-sonnet-latest',
@@ -206,6 +244,8 @@ live (2026-11-05), except on the routes in `_LOW_REASONING_FLOOR_MODEL_PREFIXES`
 """
 
 _LOW_REASONING_FLOOR_MODEL_PREFIXES: dict[str, tuple[str, ...]] = {
+    # OpenRouter's model list gives the Claude 5.6 routes `low` as their lowest effort, with no `minimal`.
+    'anthropic': ('claude-opus-5-6', 'claude-sonnet-5-6'),
     'perplexity': ('sonar-deep-research',),
 }
 """Mandatory-reasoning routes not known to accept `minimal`, so `thinking=False` keeps sending `low`.
@@ -232,17 +272,25 @@ on Meta but accepted on Google Vertex.
 
 
 _MID_CONVERSATION_EFFORT_MODEL_PREFIXES: dict[str, tuple[str, ...]] = {
-    'anthropic': ('claude-fable-5-1', 'claude-fable-5-2', 'claude-opus-5', 'claude-sonnet-5-5', 'claude-haiku-5-5'),
+    'anthropic': (
+        'claude-fable-5-1',
+        'claude-fable-5-2',
+        'claude-opus-5',
+        'claude-sonnet-5-6',
+        'claude-sonnet-5-5',
+        'claude-haiku-5-5',
+    ),
     'openai': ('gpt-6-astra', 'gpt-6-sol', 'gpt-6-luna', 'gpt-6.1-sol', 'gpt-6.2-sol', 'gpt-6.2-astra'),
 }
 """Model-name prefixes, per upstream provider, of the OpenRouter routes that accept a mid-conversation effort change.
 
 OpenRouter routes a request carrying a `configuration_update` only to endpoints that accept it, and rejects it with a
 400 ("Mid-conversation reasoning effort (configuration_update) is not supported") on every other model, so this lists
-the models live probes found accepting it (2026-10-26, 2026-11-10 for Claude Fable 5.2, and 2026-11-17 for GPT-6.2):
-Claude Fable 5.1 and 5.2, Opus 5.5, Opus 5, Sonnet 5.5 and Haiku 5.5, and GPT-6 Astra, Sol and Luna, GPT-6.1 Sol, and
-GPT-6.2 Sol and Astra. Claude Fable 5 and Sonnet 5, GPT-6.1 Terra and GPT-5.6 are rejected, as is every `-pro` variant,
-which `OpenRouterProvider.model_profile` excludes.
+the models live probes found accepting it (2026-10-26, 2026-11-10 for Claude Fable 5.2, 2026-11-17 for GPT-6.2, and
+2026-12-21 for Claude Opus 5.6 and Sonnet 5.6):
+Claude Fable 5.1 and 5.2, Opus 5.5 and 5.6, Opus 5, Sonnet 5.6, Sonnet 5.5 and Haiku 5.5, and GPT-6 Astra, Sol and Luna,
+GPT-6.1 Sol, and GPT-6.2 Sol and Astra. Claude Fable 5 and Sonnet 5, GPT-6.1 Terra and GPT-5.6 are rejected, as is every
+`-pro` variant, which `OpenRouterProvider.model_profile` excludes.
 https://openrouter.ai/docs/guides/best-practices/reasoning-tokens#changing-effort-mid-conversation
 """
 
@@ -258,8 +306,8 @@ the message and whether a withdrawal it carries is followed where the same text 
 
 - OpenAI routes keep it where it was sent, from GPT-4o through GPT-6.1, `-pro` variants and o3 included. One `gpt-oss`
   host dropped it from the prompt altogether.
-- Anthropic routes keep it as a native entry only where Anthropic's own API accepts one, right before an assistant turn
-  or at the end of the request (see `openrouter_system_messages_precede_generation`), and only on the models Anthropic
+- Anthropic routes take it as a native entry where Anthropic's own API does, right before an assistant turn or at the
+  end of the request (see `openrouter_system_messages_precede_generation`), and only on the models Anthropic
   serves the role on, which is the same list as `AnthropicProvider`'s. On Claude Sonnet 4.6, Opus 4.7 and Haiku 4.5,
   OpenRouter moves it into the top-level system prompt, which busts the cached prefix after it. Claude Sonnet 5 keeps
   it in place, but Anthropic documents that model as not acting on the entry. This held on every upstream OpenRouter
@@ -410,6 +458,8 @@ class OpenRouterProvider(_OpenAISDKProvider):
             and profile.get('openai_supports_prompt_cache_breakpoints', False)
         )
 
+        profile = _with_strict_compatibility_check(profile)
+
         # Four-layer merge:
         # 1. Fallback layer — `OpenAIJsonSchemaTransformer` is the default unless an upstream profile sets one explicitly
         #    (e.g. `_openrouter_google_model_profile` installs `_OpenRouterGoogleJsonSchemaTransformer`), and video input
@@ -423,8 +473,8 @@ class OpenRouterProvider(_OpenAISDKProvider):
         #    accepts `reasoning` universally, so the gate also forces `supports_thinking=True` so the unified `thinking`
         #    setting is always forwarded regardless of the upstream model's own thinking support. OpenRouter only
         #    accepts the older `max_tokens` field, so `openai_chat_supports_max_completion_tokens=False`.
-        #    It keeps mid-conversation system messages only on some routes (see `_INLINE_SYSTEM_PROMPT_MODEL_PREFIXES`)
-        #    and moves or rewrites them on the others, so those get the deliberate `<system>`-wrapped fallback.
+        #    Mid-conversation system messages stay native only on some routes (see `_INLINE_SYSTEM_PROMPT_MODEL_PREFIXES`),
+        #    and the others get the deliberate `<system>`-wrapped fallback.
         return merge_profile(
             OpenAIModelProfile(
                 json_schema_transformer=OpenAIJsonSchemaTransformer,

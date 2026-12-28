@@ -47,7 +47,7 @@ dataset = Dataset(
 - Because of that skip, a case whose expected output *is* `None` records no assertion at
   all, so it passes whatever the task returns. To assert that the output is `None`, use
   [`Equals(value=None)`](#equals), which takes the value explicitly.
-- Uses Python's `==` operator, so works with any comparable types
+- Uses Python's `==` operator, so works with any comparable types, and `True` matches `1` (unlike [`has_attributes`](span-based.md#attribute-conditions) span queries)
 - For structured data, considers nested equality
 
 ---
@@ -67,7 +67,7 @@ Equals(value='expected_result')
 - `value` (Any): The value to compare against
 - `evaluation_name` (str | None): Custom name for this evaluation in reports
 
-**Returns:** `bool` - `True` if `ctx.output == value`
+**Returns:** `bool` - `True` if `ctx.output == value`. This is Python's `==`, so `True` matches `1`.
 
 **Example:**
 
@@ -117,6 +117,8 @@ Contains(
 **Returns:** [`EvaluationReason`][pydantic_evals.evaluators.EvaluationReason] - Pass/fail with explanation
 
 **Behavior:**
+
+Outside of substring checks (a string value in a string output, or `as_strings=True`), list and tuple items and dictionary keys and values are compared with Python's `==`, so `True` matches `1` (unlike [`has_attributes`](span-based.md#attribute-conditions) span queries).
 
 For **strings**: checks substring containment
 
@@ -309,7 +311,7 @@ By default, returns a **boolean assertion** with reason:
 - `LLMJudge(rubric='Response is polite')`
   - Returns: `{'LLMJudge_pass': EvaluationReason(value=True, reason='...')}`
 
-Return a **score** (0.0 to 1.0) instead:
+Return a **score** (0.0 to 1.0) instead. A score outside that range makes the whole evaluator fail, so it is recorded as an [`EvaluatorFailure`][pydantic_evals.evaluators.EvaluatorFailure] and the pass/fail verdict is dropped too:
 
 - `LLMJudge(rubric='Response quality', score={'include_reason': True}, assertion=False)`
   - Returns: `{'LLMJudge_score': EvaluationReason(value=0.85, reason='...')}`

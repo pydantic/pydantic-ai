@@ -70,7 +70,7 @@ async def run_in_task(
                     (handle.id, name, occurrence, Jsonb(value)),
                 )
 
-    worker = Worker(db.dsn, registry, concurrency=1, poll_interval=0.05, max_query_connections=4)
+    worker = Worker(db.dsn, registry, concurrency=1, poll_interval=0.01, max_query_connections=4)
     async with anyio.create_task_group() as tg:
         tg.start_soon(worker.run)
         try:
@@ -93,3 +93,9 @@ async def checkpoints(db: PGTaskDatabase, task_id: str) -> dict[StepKey, JSONVal
             (task_id,),
         )
         return {(name, occurrence): value for name, occurrence, value in await cursor.fetchall()}
+
+
+def tool_result(stored: JSONValue) -> JSONValue:
+    """The result in a stored tool checkpoint, which also holds the call's arguments."""
+    assert isinstance(stored, dict) and stored.keys() == {'__pydantic_ai_harness_tool_args__', 'checkpoint'}, stored
+    return stored['checkpoint']

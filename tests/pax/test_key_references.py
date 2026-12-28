@@ -11,6 +11,7 @@ from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai_pax.config import api_keys
 from pydantic_ai_pax.config.credential_store import load_credentials
 from pydantic_ai_pax.models import compatible, openrouter
+from pydantic_ai_pax.models.connections import save_token_connection
 
 
 @pytest.mark.parametrize('provider', ['openai-compatible', 'openrouter'])
@@ -18,9 +19,11 @@ async def test_reference_lifecycle(provider: str) -> None:
     reference = api_keys.KeyReference(name='SHARED')
     api_keys.save_key(name='SHARED', value='old-secret')
     if provider == 'openai-compatible':
-        compatible.save_connection(compatible.Connection(url='http://localhost:8000', token=reference))
+        save_token_connection(
+            compatible.Connection(url='http://localhost:8000', token=reference), account='openai-compatible'
+        )
     else:
-        openrouter.save_connection(openrouter.Connection(token=reference))
+        save_token_connection(openrouter.Connection(token=reference), account='openrouter')
     raw = load_credentials(account=provider)
     assert raw is not None
     assert json.loads(raw)['token'] == {'name': 'SHARED'}

@@ -1,31 +1,16 @@
 --- expected
 +++ actual
-@@ -26,4 +25,0 @@
--  },
--  {
--   "role": "system",
--   "content": "The following tool(s) are now available: `secret`"
-@@ -105,4 +100,0 @@
+@@ -28,4 +27,0 @@
 -   "role": "system",
 -   "content": "The following tool(s) are now available: `secret`"
 -  },
 -  {
-@@ -217,4 +208,0 @@
--   "role": "system",
--   "content": "The following tool(s) are now available: `secret`"
--  },
--  {
-@@ -349,4 +336,0 @@
--   "role": "system",
--   "content": "The following tool(s) are now available: `secret`"
--  },
--  {
-@@ -378,4 +361,0 @@
+@@ -38,4 +33,0 @@
 -  },
 -  {
 -   "role": "system",
 -   "content": "The following tool(s) are now available: `secret`"
-@@ -416,12 +395,0 @@
+@@ -49,12 +40,0 @@
 -    "description": "",
 -    "parameters": {
 -     "additionalProperties": false,
@@ -38,7 +23,150 @@
 -   "type": "function",
 -   "function": {
 -    "name": "secret",
-@@ -487,0 +456,73 @@
+@@ -120,0 +101,27 @@
++   "role": "assistant",
++   "content": "Continuing from the summary."
++  },
++  {
++   "role": "user",
++   "content": "Question 1"
++  },
++  {
++   "role": "assistant",
++   "content": null,
++   "tool_calls": [
++    {
++     "id": "unlock-5",
++     "type": "function",
++     "function": {
++      "name": "unlock",
++      "arguments": "{}"
++     }
++    }
++   ]
++  },
++  {
++   "role": "tool",
++   "tool_call_id": "unlock-5",
++   "content": "unlocked"
++  },
++  {
+@@ -123,31 +129,0 @@
+-  },
+-  {
+-   "role": "assistant",
+-   "content": "Continuing from the summary."
+-  },
+-  {
+-   "role": "user",
+-   "content": "Question 1"
+-  },
+-  {
+-   "role": "system",
+-   "content": "The following tool(s) are now available: `secret`"
+-  },
+-  {
+-   "role": "assistant",
+-   "content": null,
+-   "tool_calls": [
+-    {
+-     "id": "unlock-5",
+-     "type": "function",
+-     "function": {
+-      "name": "unlock",
+-      "arguments": "{}"
+-     }
+-    }
+-   ]
+-  },
+-  {
+-   "role": "tool",
+-   "tool_call_id": "unlock-5",
+-   "content": "unlocked"
+@@ -232,0 +209,27 @@
++   "role": "assistant",
++   "content": "Continuing from the summary."
++  },
++  {
++   "role": "user",
++   "content": "Question 1"
++  },
++  {
++   "role": "assistant",
++   "content": null,
++   "tool_calls": [
++    {
++     "id": "unlock-5",
++     "type": "function",
++     "function": {
++      "name": "unlock",
++      "arguments": "{}"
++     }
++    }
++   ]
++  },
++  {
++   "role": "tool",
++   "tool_call_id": "unlock-5",
++   "content": "unlocked"
++  },
++  {
+@@ -235,31 +237,0 @@
+-  },
+-  {
+-   "role": "assistant",
+-   "content": "Continuing from the summary."
+-  },
+-  {
+-   "role": "user",
+-   "content": "Question 1"
+-  },
+-  {
+-   "role": "system",
+-   "content": "The following tool(s) are now available: `secret`"
+-  },
+-  {
+-   "role": "assistant",
+-   "content": null,
+-   "tool_calls": [
+-    {
+-     "id": "unlock-5",
+-     "type": "function",
+-     "function": {
+-      "name": "unlock",
+-      "arguments": "{}"
+-     }
+-    }
+-   ]
+-  },
+-  {
+-   "role": "tool",
+-   "tool_call_id": "unlock-5",
+-   "content": "unlocked"
+@@ -365,4 +336,0 @@
+-   "role": "system",
+-   "content": "The following tool(s) are now available: `secret`"
+-  },
+-  {
+@@ -375,4 +342,0 @@
+-  },
+-  {
+-   "role": "system",
+-   "content": "The following tool(s) are now available: `secret`"
+@@ -432,12 +395,0 @@
+-    "description": "",
+-    "parameters": {
+-     "additionalProperties": false,
+-     "properties": {},
+-     "type": "object"
+-    }
+-   }
+-  },
+-  {
+-   "type": "function",
+-   "function": {
+-    "name": "secret",
+@@ -503,0 +456,73 @@
 +   "role": "assistant",
 +   "content": "Continuing from the summary."
 +  },
@@ -112,7 +240,7 @@
 +   "content": "unlocked"
 +  },
 +  {
-@@ -490,77 +530,0 @@
+@@ -506,77 +530,0 @@
 -  },
 -  {
 -   "role": "assistant",
@@ -121,6 +249,10 @@
 -  {
 -   "role": "user",
 -   "content": "Question 1"
+-  },
+-  {
+-   "role": "system",
+-   "content": "The following tool(s) are now available: `secret`"
 -  },
 -  {
 -   "role": "assistant",
@@ -140,10 +272,6 @@
 -   "role": "tool",
 -   "tool_call_id": "unlock-5",
 -   "content": "unlocked"
--  },
--  {
--   "role": "system",
--   "content": "The following tool(s) are now available: `secret`"
 -  },
 -  {
 -   "role": "assistant",
@@ -190,7 +318,7 @@
 -   "role": "tool",
 -   "tool_call_id": "unlock-11",
 -   "content": "unlocked"
-@@ -645,0 +610,73 @@
+@@ -661,0 +610,73 @@
 +   "role": "assistant",
 +   "content": "Continuing from the summary."
 +  },
@@ -264,7 +392,7 @@
 +   "content": "unlocked"
 +  },
 +  {
-@@ -648,77 +684,0 @@
+@@ -664,77 +684,0 @@
 -  },
 -  {
 -   "role": "assistant",
@@ -273,6 +401,10 @@
 -  {
 -   "role": "user",
 -   "content": "Question 1"
+-  },
+-  {
+-   "role": "system",
+-   "content": "The following tool(s) are now available: `secret`"
 -  },
 -  {
 -   "role": "assistant",
@@ -292,10 +424,6 @@
 -   "role": "tool",
 -   "tool_call_id": "unlock-5",
 -   "content": "unlocked"
--  },
--  {
--   "role": "system",
--   "content": "The following tool(s) are now available: `secret`"
 -  },
 -  {
 -   "role": "assistant",

@@ -196,9 +196,11 @@ dataset = Dataset(
 )
 ```
 
-Adjust the language names to your language pair. For the GEMBA-SQM variant, replace the scale
-sentence with the anchored 0-6 scale from the paper (0 = no meaning preserved, 2 = some meaning
-preserved, 4 = most meaning preserved with few grammar mistakes, 6 = perfect meaning and grammar).
+Adjust the language names to your language pair. For the GEMBA-SQM variant, replace the 0-100 scale
+with the anchored 0-6 scale from the paper (0 = no meaning preserved, 2 = some meaning preserved,
+4 = most meaning preserved with few grammar mistakes, 6 = perfect meaning and grammar), and have the
+judge report the score normalized to the 0.0-1.0 range by dividing by 6. `LLMJudge` records a score
+outside that range as an evaluator failure.
 
 ## Picking the right tool
 

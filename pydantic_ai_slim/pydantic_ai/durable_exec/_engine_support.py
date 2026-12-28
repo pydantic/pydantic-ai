@@ -10,6 +10,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from pydantic import ValidationError
+
 from pydantic_ai import FunctionToolset, ToolsetTool
 from pydantic_ai.toolsets.function import FunctionToolsetTool
 
@@ -51,6 +53,18 @@ def revalidate_function_args(
     if (function_schema := _validating_function_schema(toolset, tool)) is not None:
         return function_schema.revalidate(tool_args, context=context)
     return tool.args_validator.validate_python(tool_args, context=context)
+
+
+def without_rejected_computed_fields(
+    toolset: FunctionToolset[Any], tool: ToolsetTool[Any], tool_args: dict[str, Any], error: ValidationError
+) -> dict[str, Any] | None:
+    """`tool_args` without the computed fields `revalidate_function_args` rejected with `error`, or `None` if it rejected more.
+
+    For an engine whose transport dumps the arguments with their computed fields and can't stop, as what it
+    records for a call has to stay the same for a run in flight to replay.
+    """
+    function_schema = _validating_function_schema(toolset, tool)
+    return None if function_schema is None else function_schema.without_rejected_computed_fields(tool_args, error)
 
 
 def dump_json_function_args(

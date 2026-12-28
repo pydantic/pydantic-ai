@@ -631,3 +631,8 @@ def guess_media_type(url_or_path: str | os.PathLike[str]) -> str | None:
         url_or_path = path
     media_type, _ = _guesser.guess_type(url_or_path)
     return media_type
+
+
+def media_type_for_file_name(file_name: str | os.PathLike[str]) -> str:
+    """The media type for a file name's extension, or `application/octet-stream` when the table has none."""
+    return guess_media_type(file_name) or 'application/octet-stream'

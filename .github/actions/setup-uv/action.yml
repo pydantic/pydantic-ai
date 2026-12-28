@@ -28,6 +28,9 @@ inputs:
 runs:
   using: composite
   steps:
+    # Every hand-written `setup-uv` call pins `version` to the same uv release, so CI does not pick up
+    # a uv published the same day. uv 0.14.0 made `uv run --script` fail on a script with no lockfile
+    # under `UV_FROZEN=1`. Move all of them together: `grep -rn 'version: "0.13.7"' .github`.
     # `setup-uv` retries the request for uv's version manifest only until the response headers
     # arrive. A body that stalls for 5 seconds fails the step without a retry, even with an exact
     # `version` (https://github.com/pydantic/pydantic-ai/issues/15727).
@@ -40,6 +43,7 @@ runs:
       continue-on-error: true
       uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
       with:
+        version: "0.13.7"
         python-version: ${{ inputs.python-version }}
         enable-cache: ${{ inputs.enable-cache }}
         cache-suffix: ${{ inputs.cache-suffix }}
@@ -49,6 +53,7 @@ runs:
     - if: steps.first-attempt.outcome == 'failure'
       uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
       with:
+        version: "0.13.7"
         python-version: ${{ inputs.python-version }}
         enable-cache: ${{ inputs.enable-cache }}
         cache-suffix: ${{ inputs.cache-suffix }}

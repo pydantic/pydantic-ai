@@ -947,7 +947,9 @@ class TestRequireVerification:
         exporter = InMemorySpanExporter()
         provider = TracerProvider()
         provider.add_span_processor(SimpleSpanProcessor(exporter))
-        agent = _agent(tmp_path, _write(), 'Done.', 'Done.', capability=RequireVerification(max_attempts=1))
+        agent = _agent(
+            tmp_path, _write(), 'Done.', 'Done.', capability=RequireVerification(max_attempts=1, id='verify')
+        )
         agent.instrument = InstrumentationSettings(tracer_provider=provider)
 
         await agent.run('Fix the bug')
@@ -958,8 +960,22 @@ class TestRequireVerification:
             if span.name in ('verification required', 'completion unverified')
         ]
         assert spans == [
-            ('verification required', {'require_verification.attempt': 1}),
-            ('completion unverified', {'require_verification.attempts': 1}),
+            (
+                'verification required',
+                {
+                    'pydantic_ai.require_verification.attempt': 1,
+                    'pydantic_ai.capability.id': 'verify',
+                    'pydantic_ai.capability.namespace': 'require_verification',
+                },
+            ),
+            (
+                'completion unverified',
+                {
+                    'pydantic_ai.require_verification.attempts': 1,
+                    'pydantic_ai.capability.id': 'verify',
+                    'pydantic_ai.capability.namespace': 'require_verification',
+                },
+            ),
         ]
 
     async def test_repetitive_commands_are_neither_edits_nor_checks(self, tmp_path: Path) -> None:

@@ -11,6 +11,8 @@ from pydantic_ai import (
     ModelResponse,
 )
 from pydantic_ai._context_size import mark_context_window
+from pydantic_ai._request_settings import merge_request_settings, resolve_request_settings
+from pydantic_ai._run_context import get_current_run_context
 from pydantic_ai.agent import EventStreamHandler
 from pydantic_ai.models import CompletedStreamedResponse, Model, ModelRequestParameters, StreamedResponse
 from pydantic_ai.models._request_timeout import RequestDeadline, open_durable_unit_stream
@@ -21,6 +23,17 @@ from pydantic_ai.tools import RunContext
 from .._operation_backend import durable_unit_scope
 from .._utils import reject_serving_wrapper
 from ._utils import StepConfig, in_workflow_code
+
+
+async def _sent_model_settings(
+    model: Model, model_settings: ModelSettings | None, run_context: RunContext[Any] | None
+) -> ModelSettings | None:
+    """A step's recorded settings, plus what capabilities add with `resolve_model_settings` where it's sent.
+
+    Outside a workflow, a step is a plain call, and the agent graph already added them.
+    """
+    resolved = await resolve_request_settings(run_context, model) if DBOS.workflow_id is not None else None
+    return merge_request_settings(model_settings, resolved)
 
 
 class DBOSModel(WrapperModel):
@@ -52,8 +65,9 @@ class DBOSModel(WrapperModel):
             model_settings: ModelSettings | None,
             model_request_parameters: ModelRequestParameters,
         ) -> ModelResponse:
+            sent_settings = await _sent_model_settings(self.wrapped, model_settings, get_current_run_context())
             with durable_unit_scope():
-                response = await super(DBOSModel, self).request(messages, model_settings, model_request_parameters)
+                response = await super(DBOSModel, self).request(messages, sent_settings, model_request_parameters)
             mark_context_window(response, self.wrapped.model_name, self.wrapped.context_window)
             return response
 
@@ -71,9 +85,10 @@ class DBOSModel(WrapperModel):
             run_context: RunContext[Any] | None = None,
         ) -> ModelResponse:
             event_stream_handler = self._get_event_stream_handler()
+            sent_settings = await _sent_model_settings(self.wrapped, model_settings, run_context)
             with durable_unit_scope():
                 async with open_durable_unit_stream(
-                    self.wrapped, messages, model_settings, model_request_parameters, run_context
+                    self.wrapped, messages, sent_settings, model_request_parameters, run_context
                 ) as streamed_response:
                     if event_stream_handler is not None:
                         assert run_context is not None, (
@@ -108,6 +123,9 @@ class DBOSModel(WrapperModel):
 
     def _with_serving_wrapper(self, wrap: Callable[[Model], Model]) -> Model:
         return reject_serving_wrapper(self, wrap, 'DBOSAgent', 'DBOSDurability')
+
+    def _hands_requests_to_durable_unit(self) -> bool:
+        return in_workflow_code()
 
     def _run_scope(self) -> AbstractAsyncContextManager[None]:
         # The workflow's run must not create resources shared across durable steps implicitly.

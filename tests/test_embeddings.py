@@ -166,6 +166,7 @@ async def test_bedrock_embedding_model_blocks_requests_when_disabled():
             await model.embed('hello', input_type='query')
 
 
+@pytest.mark.xdist_group(name='torch')
 @pytest.mark.skipif(not voyageai_installed, reason='voyageai not installed')
 @pytest.mark.usefixtures('voyageai_imported')
 async def test_voyageai_embedding_model_blocks_requests_when_disabled():
@@ -240,6 +241,21 @@ async def test_test_embedding_model_counts_blank_input_as_zero_tokens():
     assert await model.count_tokens('') == snapshot(0)
     result = await model.embed(['', 'hi there'], input_type='document')
     assert result.usage.input_tokens == snapshot(2)
+
+
+async def test_test_embedding_model_returns_a_separate_vector_per_input():
+    """Editing one returned vector must not change the others in the batch.
+
+    Not a VCR test: `TestEmbeddingModel` is in-memory, so there is no provider exchange to record.
+    """
+    embedder = Embedder(TestEmbeddingModel(dimensions=3))
+
+    result = await embedder.embed_documents(['first document', 'second document'])
+
+    first = result.embeddings[0]
+    assert isinstance(first, list)
+    first[0] = 99.0
+    assert result.embeddings == snapshot([[99.0, 1.0, 1.0], [1.0, 1.0, 1.0]])
 
 
 STSB_BERT_TINY_MODEL = 'sentence-transformers-testing/stsb-bert-tiny-safetensors'
@@ -457,6 +473,7 @@ class TestOpenAI:
                 model_name='test-model',
                 provider_name='openai',
                 timestamp=IsDatetime(),
+                usage=RequestUsage(unmeasured_requests=1),
             )
         )
 
@@ -714,6 +731,7 @@ class TestCohere:
         )
 
 
+@pytest.mark.xdist_group(name='torch')
 @pytest.mark.skipif(not voyageai_installed, reason='VoyageAI not installed')
 @pytest.mark.usefixtures('voyageai_imported')
 @pytest.mark.vcr
@@ -2388,6 +2406,7 @@ def stsb_bert_tiny_model():
     return _load_stsb_bert_tiny_model()
 
 
+@pytest.mark.xdist_group(name='torch')
 @pytest.mark.skipif(not sentence_transformers_installed, reason='SentenceTransformers not installed')
 @pytest.mark.usefixtures('sentence_transformers_imported')
 class TestSentenceTransformers:
@@ -2573,6 +2592,7 @@ class TestSentenceTransformers:
     or not bedrock_imports_successful(),
     reason='some embedding package was not installed',
 )
+@pytest.mark.xdist_group(name='torch')
 @pytest.mark.usefixtures('voyageai_imported')
 def test_known_embedding_model_names():  # pragma: lax no cover
     from pydantic_ai.embeddings.voyageai import LatestVoyageAIEmbeddingModelNames

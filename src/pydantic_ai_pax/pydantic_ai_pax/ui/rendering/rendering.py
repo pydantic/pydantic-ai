@@ -8,7 +8,8 @@ from functools import partial
 from typing import IO
 
 import anyio
-from rich.console import Console, RenderableType
+from rich.cells import cell_len
+from rich.console import Console, Group, RenderableType
 from rich.style import Style
 from rich.syntax import Syntax
 from rich.text import Text
@@ -35,6 +36,10 @@ from termflow.syntax import LANGUAGE_ALIASES
 from pydantic_ai import (
     AgentStreamEvent,
     CapabilityEvent,
+    CompactionEndEvent,
+    CompactionPart,
+    CompactionStartEvent,
+    EnqueuedMessagesEvent,
     FunctionToolCallEvent,
     FunctionToolResultEvent,
     PartDeltaEvent,
@@ -45,21 +50,40 @@ from pydantic_ai import (
     ThinkingPart,
     ThinkingPartDelta,
 )
+from pydantic_ai_harness.background_tools import BackgroundToolResultPart
+from pydantic_ai_harness.peers import PeerMessagePart
+from pydantic_ai_harness.sub_agents import TaskOutputPart
 from pydantic_ai_pax.config import ToolCallDisplay
 from pydantic_ai_pax.runtime.sandbox_calls import DelegationToolCallEvent, SandboxCallOrder
+from pydantic_ai_pax.ui.prompt.code_pan import CODE
 from pydantic_ai_pax.ui.prompt.prompt_selection import trim_url
 from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
 from pydantic_ai_pax.ui.prompt.prompt_transcript import DROP, PREVIEW, MarkdownBlock
 from pydantic_ai_pax.ui.rendering import theme
+from pydantic_ai_pax.ui.rendering.compaction import (
+    CompactionNotice,
+    compaction_end_label,
+    compaction_part_label,
+    compaction_start_label,
+    compaction_summary,
+    is_effective_compaction,
+)
 from pydantic_ai_pax.ui.rendering.explored_group import ExploredGroup
 from pydantic_ai_pax.ui.rendering.grep_output import GrepOutput
 from pydantic_ai_pax.ui.rendering.markdown_table import table_lines
 from pydantic_ai_pax.ui.rendering.native_tool_calls import native_stream_event
+from pydantic_ai_pax.ui.rendering.task_failures import print_row
+from pydantic_ai_pax.ui.rendering.task_reports import TaskReports
 from pydantic_ai_pax.ui.rendering.tool_group import ToolCallGroup
 from pydantic_ai_pax.ui.rendering.tool_output import (
+    PROSE,
+    BackgroundCompletionInfo,
+    BackgroundCompletionLookup,
     ColorSystemName,
     ToolOutput,
     color_system,
+    one_line,
+    render_to_ansi,
     terminal_text,
     tool_arguments_text,
 )
@@ -76,7 +100,15 @@ def prompt_line(text: str) -> Text:
     """
     background = theme.prompt_background()
     on = '' if background is None else f' on {background}'
-    return Text.assemble((PROMPT_MARKER, theme.color(theme.ACCENT) + on), (terminal_text(text), 'bold' + on))
+    return Text.assemble(
+        (PROMPT_MARKER, theme.color(theme.ACCENT) + on), (terminal_text(text, keep=PROSE), 'bold' + on)
+    )
+
+
+def peer_message_row(part: PeerMessagePart) -> Group:
+    """A delivered peer message as one muted row naming its sender; a `Group` keeps `print` from wrapping it."""
+    row = f'message from {one_line(part.sender)}: {one_line(part.message.text)}'
+    return Group(Text(row, style=theme.color(theme.MUTED), no_wrap=True, overflow='ellipsis'))
 
 
 def print_prompt(console: Console, text: str) -> None:
@@ -98,9 +130,7 @@ def print_prompt(console: Console, text: str) -> None:
 
 def _prompt_ansi(*, source: str, width: int, colors: ColorSystemName | None) -> str:
     """The prompt's rows at `width`; `colors` must be the stream console's colour system, see `render_markdown`."""
-    output = io.StringIO()
-    _print_prompt_rows(Console(file=output, force_terminal=True, color_system=colors, width=width), source)
-    return output.getvalue()
+    return render_to_ansi(lambda console: _print_prompt_rows(console, source), width=width, colors=colors)
 
 
 def _print_prompt_rows(console: Console, text: str) -> None:
@@ -188,6 +218,11 @@ class MarkdownRenderer(Renderer):
         super().render(event)
 
     def _format_inline(self, text: str) -> str:
+        # Code and link targets show joiners and marks as escapes, as a command does, so what is copied or opened
+        # has no hidden characters; a link's label is prose.
+        text = CODE_SPAN_RE.sub(lambda code: terminal_text(code[0]), text)
+        text = LINK_RE.sub(lambda link: f'[{link[1]}]({terminal_text(link[2])})', text)
+        text = _URL_RE.sub(lambda url: terminal_text(url[0]), text)
         # Each pattern's matches are disjoint, so marking them is linear in the line length.
         taken = bytearray(len(text))
         for pattern in (CODE_SPAN_RE, IMAGE_RE, LINK_RE):
@@ -275,6 +310,8 @@ def thinking_heading(console: Console) -> str:
 
 _MAX_CODE_CHARS = 64_000
 """Most fenced code lexed at once; a longer or unterminated block is highlighted in parts."""
+_CODE_TAB = 4
+_LINE_START_RE = re.compile(r'^(?!\Z)', re.MULTILINE)
 
 
 class MarkdownPipeline:
@@ -294,12 +331,18 @@ class MarkdownPipeline:
         hyperlinks: bool,
         preview: bool = False,
         continuation: tuple[Parser, str] | None = None,
+        mark_code: bool = False,
     ) -> None:
-        """Render to `output` at `console`'s width."""
+        """Render to `output` at `console`'s width.
+
+        `mark_code`, only for output a `MarkdownBlock` shows, leaves code lines unwrapped with `CODE` before
+        each, so the block can wrap or pan them.
+        """
         self.output = output
         self.console = console
         self.thinking = thinking
         self.preview = preview
+        self.mark_code = mark_code
         self._parser = Parser()
         self._rendered = io.StringIO()
         """What the events of one line rendered, written to `output` at once."""
@@ -375,15 +418,17 @@ class MarkdownPipeline:
             if self.preview:
                 self._show_code_rule()
         elif isinstance(event, CodeBlockLineEvent):
-            self._code_lines.append(event.line)
-            self._code_chars += len(event.line) + 1
+            # Code shows joiners and marks as escapes, as a command does, so copied code has no hidden characters.
+            line = terminal_text(event.line)
+            self._code_lines.append(line)
+            self._code_chars += len(line) + 1
             if self._code_chars > _MAX_CODE_CHARS:
                 self._write_code()
             elif self.preview:
                 if not self._code_shown:
                     self._show_code_rule()
                 # Lexed alone, a line inside a multiline string may be off until the fence lexes the block.
-                self._rendered.write(self._code(event.line))
+                self._rendered.write(self._code(line))
         elif self._continued_fence and not self._code_lines:
             # Steering immediately before the closing fence has no code left to display.
             self._continued_fence = False
@@ -415,6 +460,9 @@ class MarkdownPipeline:
         return capture.get()
 
     def _code(self, code: str) -> str:
+        width = None
+        if self.mark_code:
+            width = max(self.console.width, *(cell_len(line.expandtabs(_CODE_TAB)) for line in code.split('\n')))
         with self.console.capture() as capture:
             self.console.print(
                 Syntax(
@@ -423,10 +471,14 @@ class MarkdownPipeline:
                     theme=theme.syntax_theme(),
                     background_color='default',
                     word_wrap=True,
+                    code_width=width,
+                    tab_size=_CODE_TAB,
                 ),
                 style=Style(dim=self.thinking),
+                crop=not self.mark_code,
             )
-        return capture.get()
+        rendered = capture.get()
+        return _LINE_START_RE.sub(CODE, rendered) if self.mark_code else rendered
 
 
 def render_markdown(
@@ -437,15 +489,18 @@ def render_markdown(
     colors: ColorSystemName | None,
     continuation: tuple[Parser, str] | None = None,
     hyperlinks: bool = True,
+    mark_code: bool = False,
 ) -> str:
     """Render a whole part as the stream did, for a width or theme it was not streamed at.
+
+    `mark_code` is for a `MarkdownBlock` that shows the result as it is; see `MarkdownPipeline`.
 
     `colors` must be the stream console's colour system. Rich caches a style's ANSI codes on the
     shared style instance for the first colour system that renders it, so a replay in another
     system would change what the main console emits afterwards.
     """
     output = io.StringIO()
-    source = terminal_text(source)
+    source = terminal_text(source, keep=PROSE)
     console = Console(file=io.StringIO(), force_terminal=True, color_system=colors, width=width)
     if thinking and source:
         output.write(thinking_heading(console))
@@ -455,6 +510,7 @@ def render_markdown(
         thinking=thinking,
         hyperlinks=hyperlinks,
         continuation=continuation,
+        mark_code=mark_code,
     )
     *lines, rest = source.split('\n')
     for line in lines:
@@ -482,20 +538,35 @@ class StreamRenderer:
         tool_calls: ToolCallDisplay = 'detailed',
         renderers: Sequence[Callable[[AgentStreamEvent], RenderableType | None]] = (),
         smooth: bool = True,
+        is_background_handoff: Callable[[str], bool] | None = None,
+        background_completion: BackgroundCompletionLookup | None = None,
     ) -> None:
-        """`smooth=False` writes each part at once, for history that has already streamed."""
+        """`smooth=False` writes each part at once, for history that has already streamed.
+
+        `is_background_handoff` is called with a tool result's call id and consumes the handoff it reports: it
+        returns whether the result is the handoff of a call moved to the background, and removes that marker, so a
+        later call for the same id returns `False`. Pax passes `Tasks.consume_background_handoff`.
+        """
         self.console = console
         self.smooth = smooth
         self._renderers = tuple(renderers)
         self._sandbox_calls = SandboxCallOrder()
         self.show_tool_output = show_tool_output
         self.tool_arg_chars = tool_arg_chars
+        self._live_handoff = is_background_handoff
+        self._replayed_handoffs: set[str] = set()
+        self._background_completion = background_completion
         self._tool_output = ToolOutput(
-            console, shell_lines=shell_lines, show_output=show_tool_output, tool_calls=tool_calls
+            console,
+            shell_lines=shell_lines,
+            show_output=show_tool_output,
+            tool_calls=tool_calls,
         )
         self._grep_output = GrepOutput(self._tool_output, lines=grep_lines, show_output=show_tool_output)
         self._group = ToolCallGroup(console, colors=color_system(console)) if tool_calls == 'grouped' else None
         self._explored = ExploredGroup(self._tool_output)
+        self._compaction = CompactionNotice()
+        self.task_reports = TaskReports()
         self._delegations: set[str] = set()
         """Delegation calls in flight, whose outcome the task row already shows."""
         self.smooth_seconds = smooth_seconds
@@ -534,6 +605,8 @@ class StreamRenderer:
     async def on_stream_event(self, event: AgentStreamEvent) -> None:
         """Bind this callback to `Session.on_stream_event`."""
         self._before_event()
+        if isinstance(event, (PartStartEvent, FunctionToolCallEvent)):
+            self.task_reports.close()
         if self._markdown is not None and self.console.file is not self._output:
             await self._follow_console(self._markdown)
         if await self._render_sandbox_call(event):
@@ -542,6 +615,8 @@ class StreamRenderer:
             self._open_plugin_rendered_part(event)
             return
         if isinstance(event, CapabilityEvent) and await self._render_capability(event):
+            return
+        if await self._render_compaction_event(event):
             return
         event = native_stream_event(event) or event
         match event:
@@ -557,8 +632,89 @@ class StreamRenderer:
                 await self._end_part(event.index)
             case FunctionToolCallEvent() | FunctionToolResultEvent():
                 await self._render_tool(event)
+            case EnqueuedMessagesEvent():
+                await self._render_enqueued_messages(event)
             case _:
                 pass
+
+    async def _render_compaction_event(self, event: AgentStreamEvent) -> bool:
+        """Render compaction lifecycle events and provider-streamed `CompactionPart` endings."""
+        match event:
+            case CompactionStartEvent():
+                if not event.cancelled:
+                    await self._start_compaction(compaction_start_label(event))
+                return True
+            case CompactionEndEvent():
+                await self._finish_compaction(
+                    label=compaction_end_label(event), summary=compaction_summary(event.record.part)
+                )
+                return True
+            case PartEndEvent() if isinstance(event.part, CompactionPart):
+                if is_effective_compaction(event.part):
+                    await self.render_compaction_part(event.part)
+                return True
+            case _:
+                return False
+
+    async def _prepare_standalone_block(self) -> None:
+        """Flush open output before a standalone transcript block, keeping an active compaction notice."""
+        await self._drain()
+        self._close_group()
+
+    async def _start_compaction(self, label: str) -> None:
+        await self._prepare_standalone_block()
+        self.stop_loading()
+        self._compaction.start(self.console, label=label, render_markdown=render_markdown)
+
+    async def _finish_compaction(self, *, label: str, summary: str) -> None:
+        await self._prepare_standalone_block()
+        self.stop_loading()
+        self._compaction.finish(self.console, label=label, summary=summary, render_markdown=render_markdown)
+
+    async def render_compaction_part(self, part: CompactionPart) -> None:
+        """Render a saved or provider-streamed `CompactionPart` as a collapsible marker."""
+        await self._finish_compaction(label=compaction_part_label(part), summary=compaction_summary(part))
+
+    async def _render_enqueued_messages(self, event: EnqueuedMessagesEvent) -> None:
+        """Print a row for each peer message, settled background tool result or background task report `event` delivered."""
+        for message in event.messages:
+            for part in message.parts:
+                if isinstance(part, PeerMessagePart):
+                    await self.print_renderable(peer_message_row(part))
+                elif isinstance(part, BackgroundToolResultPart):
+                    info = (
+                        self._background_completion(event.enqueue_id)
+                        if self._background_completion is not None
+                        else None
+                    )
+                    await self.render_background_completion(part, info=info)
+                elif isinstance(part, TaskOutputPart):
+                    await self.render_task_report(part)
+
+    async def render_background_completion(
+        self, part: BackgroundToolResultPart, *, info: BackgroundCompletionInfo | None = None
+    ) -> None:
+        """Render a delivered or replayed background tool result."""
+        await self._prepare_standalone_block()
+        self.stop_loading()
+        self._tool_output.render_background_completion(part, info)
+
+    def replay_background_handoff(self, tool_call_id: str) -> None:
+        """Show the next result for `tool_call_id` as a background handoff, for a restored conversation."""
+        self._replayed_handoffs.add(tool_call_id)
+
+    def _consume_background_handoff(self, tool_call_id: str) -> bool:
+        """Consume a replayed or live handoff for `tool_call_id`, returning whether this result is one."""
+        if tool_call_id in self._replayed_handoffs:
+            self._replayed_handoffs.discard(tool_call_id)
+            return True
+        return self._live_handoff is not None and self._live_handoff(tool_call_id)
+
+    async def render_task_report(self, part: TaskOutputPart) -> None:
+        """Render a delivered or replayed background task report."""
+        await self._prepare_standalone_block()
+        self.stop_loading()
+        self.task_reports.print(self.console, part, render_markdown=render_markdown)
 
     def _open_plugin_rendered_part(self, event: AgentStreamEvent) -> None:
         """Open a text or thinking part a plugin rendered the start of, so the rest of it streams as usual."""
@@ -572,6 +728,7 @@ class StreamRenderer:
 
     async def _stream_part(self, index: int, part: TextPart | ThinkingPart) -> None:
         """Start streaming a text or thinking part, unless it is reasoning the user hid."""
+        self._compaction.cancel()
         await self._drain()
         self.stop_loading()
         thinking = isinstance(part, ThinkingPart)
@@ -611,6 +768,7 @@ class StreamRenderer:
         return True
 
     async def _render_tool(self, event: FunctionToolCallEvent | FunctionToolResultEvent) -> None:
+        self._compaction.cancel()
         await self._drain()
         self.stop_loading()
         self._render_tool_event(event)
@@ -627,6 +785,14 @@ class StreamRenderer:
         """A grouped style counts calls only; otherwise a failure gets its row, after the explored group it ends."""
         delegated = event.part.tool_call_id in self._delegations
         self._delegations.discard(event.part.tool_call_id)
+        if self._consume_background_handoff(event.part.tool_call_id):
+            self._explored.close()
+            if self._group is not None:
+                self._group.close()
+            self._grep_output.discard(event.part.tool_call_id)
+            self._tool_output.render_background_handoff(event.part.tool_call_id, name=event.part.tool_name)
+            self._tool_output.discard_call(event.part.tool_call_id)
+            return
         if event.part.outcome != 'success':
             self._explored.close()
         if self._group is None and not delegated and not self._grep_output.render(event):
@@ -653,9 +819,10 @@ class StreamRenderer:
 
     async def print_renderable(self, renderable: RenderableType) -> None:
         """Finish open output and print a standalone renderable followed by a blank line."""
+        self._compaction.cancel()
         await self.finish()
         self.stop_loading()
-        self.console.print(renderable)
+        print_row(self.console, renderable)
         self.console.print()
 
     async def pause(self) -> None:
@@ -702,6 +869,7 @@ class StreamRenderer:
                     thinking=self._thinking,
                     colors=color_system(self.console),
                     continuation=continuation,
+                    mark_code=True,
                 ),
                 width=self.console.width,
                 streaming=True,
@@ -723,6 +891,7 @@ class StreamRenderer:
             # History replays whole parts, so there is nothing to show early.
             preview=self._block is not None and self.smooth,
             continuation=continuation,
+            mark_code=self._block is not None,
         )
 
     def _make_writer(self, output: IO[str]) -> PartWriter:
@@ -732,7 +901,7 @@ class StreamRenderer:
         return PartWriter(output, tick_interval=0.012, catch_up_seconds=self.smooth_seconds, min_chars_per_tick=1)
 
     def _feed(self, content: str) -> None:
-        content = terminal_text(content)
+        content = terminal_text(content, keep=PROSE)
         if content and not self._heading_printed:
             # Only a part that shows something ends the group; reasoning can arrive with no text.
             self._close_group()
@@ -774,6 +943,7 @@ class StreamRenderer:
 
     async def finish(self) -> None:
         """Drain rendered Markdown and end any tool-call group before a plugin rendering, a widget, or the prompt appears."""
+        self._compaction.cancel()
         await self._drain()
         self._close_group()
 
@@ -810,6 +980,7 @@ class StreamRenderer:
 
     async def abort(self) -> None:
         """Discard pending output on cancellation and let the drainer terminate."""
+        self._compaction.cancel()
         self._tool_output.abort()
         self._close_group()
         if self._block is not None:

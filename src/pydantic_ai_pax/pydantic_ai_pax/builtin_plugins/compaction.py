@@ -8,9 +8,10 @@ failed or over-budget summary degrades to truncation. `compact_now` drives the c
 which raises a summary the model got wrong instead, so the user sees the summarizer's error. While the
 `run.decision_model` setting names a model, `RelevanceCompaction` judged by it leads the automatic chain.
 The `reset` strategy runs `ResetCompaction` alone instead, with a `WorkLog` the plugin also registers.
-With `summarization` and no background compaction, core `NativeCompaction` leads the chain, and `/compact`
+With `summarization`, core `NativeCompaction` leads the chain, and `/compact`
 runs it through the conversation first: on a model that compacts on demand, the provider compacts; elsewhere,
-or with a focus, it declines to the chain.
+or with a focus, it declines to the chain. With `in_context` on too, harness `InContextCompaction` comes before the
+summary in the automatic chain, writing the record with the conversation's own model so it reads the prompt cache.
 """
 
 import re
@@ -33,6 +34,7 @@ from pydantic import (
     field_serializer,
     field_validator,
     model_serializer,
+    model_validator,
 )
 
 from pydantic_ai import ModelMessage, ModelRequestContext, ModelResponse, RunContext
@@ -53,10 +55,12 @@ from pydantic_ai.exceptions import (
     UsageLimitExceeded,
     UserError,
 )
+from pydantic_ai.messages import CompactionEndEvent
 from pydantic_ai.models import Model
 from pydantic_ai_harness.compaction import (
     ContextUsageMeasuredEvent,
     FallbackCompaction,
+    InContextCompaction,
     RelevanceCompaction,
     ReportContextUsage,
     ResetCompaction,
@@ -67,12 +71,17 @@ from pydantic_ai_harness.compaction import (
     estimate_context_tokens,
     estimate_message_tokens,
 )
-from pydantic_ai_harness.compaction._fallback_window import FallbackWindowThreshold
-from pydantic_ai_harness.conversation_search import ConversationSearch, SnapshotHistorySource, SnapshotStore
+from pydantic_ai_harness.compaction._fallback_window import (
+    _FallbackWindowThreshold,  # pyright: ignore[reportPrivateUsage]
+)
+from pydantic_ai_harness.conversation_search import ConversationSearch, SnapshotStore
 from pydantic_ai_harness.work_log import FileWorkLogStore, InMemoryWorkLogStore, WorkLog
+from pydantic_ai_pax.builtin_plugins.coder_recall import conversation_source
 from pydantic_ai_pax.builtin_plugins.work_logs import WORK_LOGS, SessionWorkLogStore, tasks_folder
 from pydantic_ai_pax.commands import Command
+from pydantic_ai_pax.models.claude_code import ACCOUNT as CLAUDE_AGENT_ACCOUNT
 from pydantic_ai_pax.models.decision_model import decision_model
+from pydantic_ai_pax.models.profiles import parse_model
 from pydantic_ai_pax.plugins import (
     Conversation,
     ConversationChanged,
@@ -83,7 +92,6 @@ from pydantic_ai_pax.plugins import (
     SessionEnd,
     SessionStart,
     TaskProgress,
-    TurnEnd,
     enabled_settings,
 )
 from pydantic_ai_pax.plugins.menus import FieldRow, ModelFieldSource, SettingsMenu
@@ -92,6 +100,8 @@ from pydantic_ai_pax.ui.menus import dialogs
 from pydantic_ai_pax.ui.menus.field_menu import first_error, shown
 from pydantic_ai_pax.ui.menus.menu_worker import require_terminal
 from pydantic_ai_pax.ui.rendering.status import Status
+
+_RETIRED = frozenset({'background_compaction', 'background_start'})
 
 NAME = 'compaction'
 """The plugin's id, as `/plugins` lists it."""
@@ -138,7 +148,8 @@ class CompactionSettings(BaseModel):
         default=50_000,
         ge=0,
         description='Tokens of the most recent messages that are never compacted; /compact caps it at half. '
-        '`reset` keeps the last two messages instead.',
+        '`reset` keeps the last two messages instead, and native and in-context compaction keep the turn being '
+        'answered.',
     )
     context_window: int | None = Field(
         default=None,
@@ -148,30 +159,29 @@ class CompactionSettings(BaseModel):
     summarization_model: str | None = Field(
         default=None, description='Model that writes the summary. Unset uses the model running the conversation.'
     )
-    background_compaction: bool = Field(
-        default=False,
-        description='Experimental: write the summary in the background before the threshold and swap it in when '
-        'compaction is due. Only with `summarization`.',
-    )
-    background_start: float = Field(
-        default=0.85,
-        gt=0,
-        lt=1,
-        allow_inf_nan=False,
-        description='Experimental: with background compaction on, start the summary at this fraction of the threshold, '
-        'or of threshold_tokens when set.',
-    )
     native: bool = Field(
         default=True,
         description='With `summarization`, have a model that compacts on demand (OpenAI Responses, Azure OpenAI, '
         "Anthropic) compact the history itself first, into the provider's opaque compaction instead of a visible "
-        'summary. Off while background compaction is on; `/compact` with a focus still summarizes.',
+        'summary. `/compact` with a focus still summarizes.',
+    )
+    in_context: bool = Field(
+        default=False,
+        description='With `summarization`, have the model running the conversation write the summary first, from '
+        "the conversation's own request, so it reads the prompt cache; a failed or unusable one falls back to "
+        '`summarization_model`. Only automatic compaction tries it, and it is cheaper only while the cache is warm.',
     )
     search_history: bool = Field(
         default=False,
         description="Search this conversation's saved history for what compaction dropped. Needs saved sessions; "
-        "only takes effect when `coder`'s `session_recall` is off.",
+        "only takes effect when `coder`'s `conversation_search` is off.",
     )
+
+    @model_validator(mode='before')
+    @classmethod
+    def _drop_background(cls, data: object) -> object:
+        """Ignore the retired background-compaction settings, which declarations saved without tags can still hold."""
+        return {key: value for key, value in data.items() if key not in _RETIRED} if isinstance(data, dict) else data  # pyright: ignore[reportUnknownVariableType]
 
     @model_serializer(mode='wrap')
     def _only_chosen(self, handler: SerializerFunctionWrapHandler) -> dict[str, JsonValue]:
@@ -179,9 +189,6 @@ class CompactionSettings(BaseModel):
         dumped: dict[str, JsonValue] = handler(self)
         return {key: value for key, value in dumped.items() if key in self.model_fields_set}
 
-
-BACKGROUND_COMPACTION_FEATURE = 'compaction-background'
-"""Builds without it would reject a saved `background_compaction` or `background_start`, so they drop both."""
 
 THRESHOLD_TOKENS_FEATURE = 'compaction-threshold-tokens'
 """Builds without it would reject a saved `threshold_tokens`, so they drop it and compact at `threshold`."""
@@ -194,6 +201,9 @@ SEARCH_HISTORY_FEATURE = 'compaction-search-history'
 
 NATIVE_COMPACTION_FEATURE = 'compaction-native'
 """Builds without it would reject a saved `native`, so they drop it."""
+
+IN_CONTEXT_COMPACTION_FEATURE = 'compaction-in-context'
+"""Builds without it would reject a saved `in_context`, so they drop it."""
 
 RESET_STRATEGY_FEATURE = 'compaction-reset'
 """Builds without it would reject a saved `strategy` of `reset`, so they drop it and summarize."""
@@ -237,16 +247,17 @@ class CompactionSource(ModelFieldSource[CompactionSettings]):
 
         owner = self._yielded_to()
         recall_note = f'Currently inactive while {owner} provides conversation search.' if owner is not None else ''
+        inactive = 'Inactive: it applies only to the summarization strategy.'
+        summarization_note = '' if self.settings.strategy == 'summarization' else inactive
         return (
             self._compact_at(),
             row('strategy', 'Strategy', ('summarization', 'sliding_window', 'reset')),
             row('protected_tokens', 'Protected tokens'),
             row('context_window', 'Context window'),
             row('summarization_model', 'Summarization model'),
-            row('background_compaction', 'Background compaction', ('true', 'false')),
-            row('background_start', 'Background start'),
             row('search_history', 'Search history', ('true', 'false'), note=recall_note),
             row('native', 'Native compaction', ('true', 'false')),
+            row('in_context', 'In-context compaction', ('true', 'false'), note=summarization_note),
         )
 
     def _yielded_to(self) -> str | None:
@@ -395,6 +406,8 @@ def build_chain(
     work_log: WorkLog[None] | None = None,
     judge: Model | None = None,
     explicit: bool = False,
+    summarization_model: Model | str | None = None,
+    drop_summarizer: bool = False,
     summarization_capabilities: Sequence[AbstractCapability[None]] = (),
     judge_capabilities: Sequence[AbstractCapability[None]] = (),
 ) -> FallbackCompaction[None]:
@@ -408,8 +421,12 @@ def build_chain(
     didn't summarize. `/compact` passes no `judge`: `RelevanceCompaction` keeps a history that already
     fits its target, which would leave `/compact` nothing to do below the threshold.
 
-    With `native` on, `summarization` and no background compaction, `NativeCompaction` leads, except for
-    `/compact`, which asks the conversation for it first.
+    With `native` on and `summarization`, `NativeCompaction` leads, except for
+    `/compact`, which asks the conversation for it first. With `in_context` on, `InContextCompaction` comes just
+    before the summarizer in the automatic chain only: `/compact` summarizes, so a focus it is given is honoured.
+    A `summarization_model` the caller resolved
+    replaces the configured string; `drop_summarizer` leaves the sliding window, after the in-context record with
+    `in_context` on.
 
     The `reset` strategy is `ResetCompaction` alone, pointing at `work_log`, the `WorkLog` registered on
     the agent: it calls no model, so no `judge` leads it and no failure of its own falls back to truncation.
@@ -417,45 +434,67 @@ def build_chain(
     fallback_on: tuple[type[Exception], ...] = (ModelAPIError, FallbackExceptionGroup, UsageLimitExceeded)
     if not explicit:
         fallback_on = (*fallback_on, UnexpectedModelBehavior)
-    max_tokens = config.threshold_tokens
-    max_fraction = config.threshold if max_tokens is None else None
-    summarizer: SummarizingCompaction[None] | None = None
     chain: list[AbstractCapability[None]]
     if config.strategy == 'reset':
         if work_log is None:
             raise ValueError('The `reset` strategy needs the `WorkLog` registered on the agent.')
         chain = [ResetCompaction(work_log)]
     else:
-        if config.strategy == 'summarization':
-            summarizer = SummarizingCompaction(
-                model=config.summarization_model,
+        summarizer = (
+            None
+            if config.strategy != 'summarization' or drop_summarizer
+            else SummarizingCompaction[None](
+                model=config.summarization_model if summarization_model is None else summarization_model,
                 keep_tokens=config.protected_tokens,
                 summarization_capabilities=summarization_capabilities,
             )
-        sliding = SlidingWindowCompaction[None](keep_tokens=config.protected_tokens)
-        chain = [sliding] if summarizer is None else [summarizer, sliding]
-        if judge is not None:
-            relevance = RelevanceCompaction[None](
-                judge,
-                summarizer=summarizer,
-                target_tokens=None if max_tokens is None else max(1, max_tokens // 2),
-                target_fraction=None if max_fraction is None else max_fraction / 2,
-                context_window=config.context_window,
-                keep_tokens=max(config.protected_tokens, 1),  # It needs a tail; `protected_tokens` may be 0.
-                judge_capabilities=judge_capabilities,
-            )
-            chain = [relevance, *chain]
+        )
+        chain = _reducing_chain(
+            config, summarizer, judge=judge, explicit=explicit, judge_capabilities=judge_capabilities
+        )
     if _native(config) and not explicit:
         chain = [NativeFirst(), *chain]
-    background = config.background_compaction and summarizer is not None
-    return FallbackCompaction(
-        fallback_chain=chain,
-        # Only what the background summary starts at a share of: `build_threshold` triggers compaction.
-        max_tokens=max_tokens if background else None,
-        max_fraction=max_fraction if background else None,
-        context_window=config.context_window if background else None,
-        fallback_on=fallback_on,
-        background_start=config.background_start if background else None,
+    return FallbackCompaction(fallback_chain=chain, fallback_on=fallback_on)
+
+
+def _reducing_chain(
+    config: CompactionSettings,
+    summarizer: SummarizingCompaction[None] | None,
+    *,
+    judge: Model | None,
+    explicit: bool,
+    judge_capabilities: Sequence[AbstractCapability[None]],
+) -> list[AbstractCapability[None]]:
+    """`build_chain` for `summarization` and `sliding_window`: relevance, in-context, summary, then sliding window."""
+    chain: list[AbstractCapability[None]] = [SlidingWindowCompaction[None](keep_tokens=config.protected_tokens)]
+    if summarizer is not None:
+        chain = [summarizer, *chain]
+    # It doesn't use `summarization_model`, so it stays when that model couldn't be built and the summary is dropped.
+    if config.in_context and config.strategy == 'summarization' and not explicit:
+        chain = [InContextCompaction[None](), *chain]
+    if judge is not None:
+        chain = [_relevance(config, judge, summarizer=summarizer, judge_capabilities=judge_capabilities), *chain]
+    return chain
+
+
+def _relevance(
+    config: CompactionSettings,
+    judge: Model,
+    *,
+    summarizer: SummarizingCompaction[None] | None,
+    judge_capabilities: Sequence[AbstractCapability[None]],
+) -> RelevanceCompaction[None]:
+    """`RelevanceCompaction` judged by `judge`, reducing the history to half the threshold."""
+    max_tokens = config.threshold_tokens
+    max_fraction = config.threshold if max_tokens is None else None
+    return RelevanceCompaction[None](
+        judge,
+        summarizer=summarizer,
+        target_tokens=None if max_tokens is None else max(1, max_tokens // 2),
+        target_fraction=None if max_fraction is None else max_fraction / 2,
+        context_window=config.context_window,
+        keep_tokens=max(config.protected_tokens, 1),  # It needs a tail; `protected_tokens` may be 0.
+        judge_capabilities=judge_capabilities,
     )
 
 
@@ -492,11 +531,11 @@ class NativeFirst(AbstractCapability[object]):
 
 
 def _native(config: CompactionSettings) -> bool:
-    """Whether the provider's compaction comes first: in place of a summary, unless one is written in the background."""
-    return config.native and config.strategy == 'summarization' and not config.background_compaction
+    """Whether the provider's compaction comes first, in place of a summary."""
+    return config.native and config.strategy == 'summarization'
 
 
-def build_threshold(config: CompactionSettings) -> CompactionThreshold | FallbackWindowThreshold:
+def build_threshold(config: CompactionSettings) -> CompactionThreshold | _FallbackWindowThreshold:
     """Request compaction at `threshold_tokens` when set, else at `threshold` of the window.
 
     The window is `context_window` when set, else the model's, or 200k for a model that doesn't know its own.
@@ -505,7 +544,7 @@ def build_threshold(config: CompactionSettings) -> CompactionThreshold | Fallbac
         return CompactionThreshold(tokens=config.threshold_tokens)
     if config.context_window is not None:
         return CompactionThreshold(fraction=config.threshold, context_window=config.context_window)
-    return FallbackWindowThreshold(fraction=config.threshold)
+    return _FallbackWindowThreshold(fraction=config.threshold)
 
 
 def configured_settings(plugins: PluginCatalog | None) -> CompactionSettings:
@@ -579,6 +618,27 @@ class _RecordCompactionUsage(AbstractCapability[None]):
         return response
 
 
+@dataclass
+class _RecordInContextUsage(AbstractCapability[None]):
+    """Record an in-context compaction's record request as auxiliary usage, since its response stays out of history.
+
+    `_RecordCompactionUsage` sees only the summary and judge agents' requests; this one reads the cost
+    `InContextCompaction` reports on its `CompactionEndEvent`.
+    """
+
+    conversation: Conversation
+
+    @on_event(CompactionEndEvent)
+    async def _record(self, ctx: RunContext[None], event: CompactionEndEvent) -> None:
+        record = event.record
+        if record.handler != InContextCompaction.strategy_id:
+            return
+        response = ModelResponse(
+            parts=[], usage=event.usage, model_name=record.model_name, provider_name=record.provider_name
+        )
+        await self.conversation.record_usage('compaction', (response,), conversation_id=ctx.conversation_id)
+
+
 class CompactionPlugin(Plugin[CompactionSettings]):
     """Automatic compaction, a gauge of the remaining context, and `/compact [focus]`.
 
@@ -588,11 +648,10 @@ class CompactionPlugin(Plugin[CompactionSettings]):
 
     # Tags the settings, so a build without a feature uses the defaults instead of failing to load.
     requires = {
-        'background_compaction': [BACKGROUND_COMPACTION_FEATURE],
-        'background_start': [BACKGROUND_COMPACTION_FEATURE],
         'threshold_tokens': [THRESHOLD_TOKENS_FEATURE],
         'search_history': [SEARCH_HISTORY_FEATURE],
         'native': [NATIVE_COMPACTION_FEATURE],
+        'in_context': [IN_CONTEXT_COMPACTION_FEATURE],
     }
 
     @classmethod
@@ -627,22 +686,53 @@ class CompactionPlugin(Plugin[CompactionSettings]):
         """
         self.chain = build_chain(settings, work_log=self.work_log, summarization_capabilities=self._recorder)
         self._models = AsyncExitStack()
+        self._summarization_model: Model | str | None = None
+        """The summarization model `prepare` resolved for a plain `claude-agent:` name, else unset to use the setting."""
+        self._summarization_off = False
+        """Whether resolving that name failed, leaving the sliding window and, with `in_context`, the record."""
 
     async def prepare(self) -> None:
         if self.settings.strategy == 'reset':  # A reset calls no model: no judge leads it.
             return
+        judge: Model | None = None
         try:
             judge = await decision_model(self.host, self._models)
         except UserError as exc:  # Compaction keeps working without relevance compaction.
             self.host.warn(f'Relevance compaction is off: {exc}')
-            return
-        if judge is not None:
+        await self._resolve_summarizer()
+        if judge is not None or self._summarization_model is not None or self._summarization_off:
             self.chain = build_chain(
                 self.settings,
                 judge=judge,
+                summarization_model=self._summarization_model,
+                drop_summarizer=self._summarization_off,
                 summarization_capabilities=self._recorder,
                 judge_capabilities=self._recorder,
             )
+
+    async def _resolve_summarizer(self) -> None:
+        """Resolve a plain `claude-agent:NAME` summarization model through the host's resolver.
+
+        Profile (`provider@profile:model`), pool (`provider@*:model`) and `chain:` names stay raw
+        strings: core's `infer_model` rejects them with `Unknown model`.
+        """
+        if self.settings.strategy != 'summarization' or (name := self.settings.summarization_model) is None:
+            return
+        try:
+            ref = parse_model(name)
+        except ValueError:
+            return
+        if ref.provider != CLAUDE_AGENT_ACCOUNT or ref.profile is not None:
+            return
+        try:
+            resolved = await self.host.resolve_model(name)
+        except UserError as exc:  # Compaction keeps working without a summary.
+            self.host.warn(f'Summarization is off: {exc}')
+            self._summarization_off = True
+            return
+        self._summarization_model = (
+            await self._models.enter_async_context(resolved) if isinstance(resolved, Model) else resolved
+        )
 
     def get_capabilities(self) -> Sequence[AgentCapability[None]]:
         reset = self.settings.strategy == 'reset'
@@ -657,6 +747,7 @@ class CompactionPlugin(Plugin[CompactionSettings]):
                 threshold_tokens=self.settings.threshold_tokens,
             ),
             *self._history_search(),
+            *((_RecordInContextUsage(self.host.conversation),) if self.settings.in_context else ()),
             _InheritForkWorkLog(self._logs)
             if reset
             else _WorkLogAfterAReset(CombinedCapability[None]([self.work_log, _InheritForkWorkLog(self._logs)])),
@@ -671,7 +762,7 @@ class CompactionPlugin(Plugin[CompactionSettings]):
         store = self.host.conversation.step_store
         if not self.settings.search_history or not isinstance(store, SnapshotStore):
             return ()
-        return (ConversationSearch(SnapshotHistorySource(store), scope='conversation'),)
+        return (ConversationSearch(conversation_source(store), scope='conversation'),)
 
     def get_commands(self) -> Sequence[Command]:
         return (
@@ -738,7 +829,6 @@ class CompactionPlugin(Plugin[CompactionSettings]):
             # Another session or Pax may have appended to its log since this one did: read the log's keys again.
             self._work_logs.forget(event.conversation_id)
         await self._inherit_work_log()
-        await self._discard_left_behind()
 
     async def on_session_start(self, event: SessionStart) -> None:
         if self.settings.strategy == 'reset' and (folder := self._work_logs_folder) is not None:
@@ -770,29 +860,10 @@ class CompactionPlugin(Plugin[CompactionSettings]):
         if event.task.status == 'running':
             self._logs.task_started(event.task.id)
 
-    async def on_turn_end(self, event: TurnEnd) -> None:
-        await self._discard_left_behind()
-
-    async def _discard_left_behind(self) -> None:
-        """Drop the background summaries of conversations that may never run again.
-
-        Only the conversation shown and its running delegated tasks, each a conversation of its own
-        under the task's ID, can still use theirs; a conversation left with `/new` or `/resume` and a
-        finished task would keep theirs, with a copy of their history, until Pax exits.
-        """
-        keep: set[str | None] = {self.host.conversation.conversation_id}
-        if (tasks := self.host.tasks) is not None:
-            keep.update(task.id for task in tasks.listing() if task.status == 'running')
-        for conversation_id in self.chain.background_conversations - keep:
-            await self.chain.discard_background_compaction(conversation_id)
-
     async def on_session_end(self, event: SessionEnd) -> None:
         self.host.status.context_window = None
         self.host.status.context_alert = False
-        try:
-            await self.chain.aclose()
-        finally:
-            await self._models.aclose()
+        await self._models.aclose()
 
     async def _compact_natively(self, before: list[ModelMessage], model: Model | str) -> str | None:
         """`/compact` with the provider's compaction, or `None` to leave it to the chain.
@@ -825,32 +896,28 @@ class CompactionPlugin(Plugin[CompactionSettings]):
             # Counted as the provider reported them, so thinking returned without text is not missed.
             tokens = sum(estimate_message_tokens(before))
             focus = ' '.join(args) or None
-            tracer = agent_instrumentation.tracer()
-            conversation_id = conversation.conversation_id
-            after: list[ModelMessage] | None = None
-            if focus is None:
-                after = await self.chain.take_background_compaction(
-                    before, model=model, conversation_id=conversation_id, tracer=tracer
-                )
-                if after is None and (notice := await self._compact_natively(before, model)) is not None:
-                    return notice
-            else:
-                # A summary written in the background has no focus, and the history is about to change.
-                await self.chain.discard_background_compaction(conversation_id)
-            if after is None:
-                # Cap the protected target at half the history: a conversation just over the protected tail
-                # would otherwise trade a sliver of its head for a summary plus the kept first prompt, and grow.
-                # The kept messages can still exceed it by the whole message that crosses it.
-                tail = min(self.settings.protected_tokens, tokens // 2)
-                chain = build_chain(
-                    self.settings.model_copy(update={'protected_tokens': tail}),
-                    work_log=self.work_log,
-                    explicit=True,
-                    summarization_capabilities=self._recorder,
-                )
-                after = await compact_now(
-                    chain, before, model=model, focus=focus, conversation_id=conversation_id, tracer=tracer
-                )
+            if focus is None and (notice := await self._compact_natively(before, model)) is not None:
+                return notice
+            # Cap the protected target at half the history: a conversation just over the protected tail
+            # would otherwise trade a sliver of its head for a summary plus the kept first prompt, and grow.
+            # The kept messages can still exceed it by the whole message that crosses it.
+            tail = min(self.settings.protected_tokens, tokens // 2)
+            chain = build_chain(
+                self.settings.model_copy(update={'protected_tokens': tail}),
+                work_log=self.work_log,
+                explicit=True,
+                summarization_model=self._summarization_model,
+                drop_summarizer=self._summarization_off,
+                summarization_capabilities=self._recorder,
+            )
+            after = await compact_now(
+                chain,
+                before,
+                model=model,
+                focus=focus,
+                conversation_id=conversation.conversation_id,
+                tracer=agent_instrumentation.tracer(),
+            )
         remaining = sum(estimate_message_tokens(after))
         if remaining >= tokens:
             return 'Nothing to compact: compacting would not make the conversation smaller.'

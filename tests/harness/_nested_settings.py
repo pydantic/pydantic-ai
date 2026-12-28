@@ -1,0 +1,18 @@
+"""What a nested request on the run's model turns off, for tests that compare its whole settings."""
+
+from pydantic_ai.settings import ModelSettings
+
+_TURNED_OFF: dict[str, object] = {
+    'openai_conversation_id': None,
+    'openai_previous_response_id': None,
+    'xai_previous_response_id': None,
+    'anthropic_container': False,
+    'openai_native_tools': [],
+    'google_interactions_native_tools': [],
+    'claude_agent_inherit_mcp_servers': False,
+}
+
+
+def nested(settings: ModelSettings | None = None) -> dict[str, object]:
+    """`settings` as a nested request on the run's model is sent them."""
+    return {**_TURNED_OFF, **(settings or {})}

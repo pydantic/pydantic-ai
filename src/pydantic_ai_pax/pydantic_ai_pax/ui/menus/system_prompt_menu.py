@@ -1,4 +1,4 @@
-"""`/system_prompt`: see the instructions the model receives, and edit your own.
+"""`/system-prompt`: see the instructions the model receives, and edit your own.
 
 Your instructions are the `run.instructions` setting. Pax sends them after its built-in instructions,
 the repository's AGENTS.md, and plugin instructions, which this menu shows but cannot change: yours add
@@ -132,7 +132,7 @@ def summary(text: str) -> str:
 
 
 class SystemPromptSource:
-    """The rows `/system_prompt` lists, and the edits its actions make, all through `context`."""
+    """The rows `/system-prompt` lists, and the edits its actions make, all through `context`."""
 
     title = 'System prompt'
 
@@ -248,7 +248,7 @@ class SystemPromptSource:
 
 
 def system_prompt_menu(context: CommandContext, *, history: Callable[[], Sequence[ModelMessage]]) -> SettingsMenu:
-    """`/system_prompt`'s rows as a declared menu, which the terminal runs and the web UI shows."""
+    """`/system-prompt`'s rows as a declared menu, which the terminal runs and the web UI shows."""
     source = SystemPromptSource(context, history=history)
     return SettingsMenu(
         source=source,
@@ -266,6 +266,6 @@ async def system_prompt_command(
 ) -> str:
     """Show the menu; edits save as they happen."""
     if args:
-        raise ValueError('Usage: /system_prompt. To set your instructions directly: /set run.instructions TEXT')
+        raise ValueError('Usage: /system-prompt. To set your instructions directly: /set run.instructions TEXT')
     messages = await run_settings_menu(system_prompt_menu(context, history=history), runners)
     return '\n'.join(messages) or 'No changes.'

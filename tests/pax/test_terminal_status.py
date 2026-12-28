@@ -76,7 +76,7 @@ ERROR = {'state': 'error', 'app': 'pax', 'msg': 'Task failed.'}
 CLEAR = {'state': 'clear', 'app': 'pax'}
 
 
-class _Tty(io.StringIO):
+class Tty(io.StringIO):
     """Output that reads as a terminal, as the terminal's console file does."""
 
     def isatty(self) -> bool:
@@ -143,7 +143,7 @@ def status_shell(tmp_path: Path, console: Console) -> SessionRuntime[None, str]:
 
 @pytest.mark.parametrize(('outcome', 'expected'), [('completed', DONE), ('failed', ERROR), ('cancelled', IDLE)])
 async def test_turn_outcomes(outcome: TurnOutcome, expected: dict[str, str]) -> None:
-    output = _Tty()
+    output = Tty()
     plugin = loaded(output)
     await plugin.dispatch(TurnStart(text='secret prompt'))
     await plugin.dispatch(TurnEnd(text='secret prompt', outcome=outcome, error=ValueError('secret error')))
@@ -160,7 +160,7 @@ async def test_no_reports_where_they_would_show_as_text(
         monkeypatch.setenv('FORCE_COLOR', '1')
     if where == 'dumb':
         monkeypatch.setenv('TERM', 'dumb')
-    output = io.StringIO() if where in ('redirected', 'forced') else _Tty()
+    output = io.StringIO() if where in ('redirected', 'forced') else Tty()
     plugin = loaded(output, legacy_windows=where == 'legacy_windows')
     await plugin.dispatch(TurnStart(text='prompt'))
     await plugin.dispatch(TurnEnd(text='prompt', outcome='completed'))
@@ -169,7 +169,7 @@ async def test_no_reports_where_they_would_show_as_text(
 
 
 async def test_session_start_and_end() -> None:
-    output = _Tty()
+    output = Tty()
     plugin = loaded(output)
     await plugin.dispatch(SessionStart(agent=Agent(TestModel())))
     await plugin.dispatch(SessionEnd(reason='exit'))
@@ -177,7 +177,7 @@ async def test_session_start_and_end() -> None:
 
 
 async def test_session_lifecycle_through_the_shell(tmp_path: Path) -> None:
-    output = _Tty()
+    output = Tty()
     shell = status_shell(tmp_path, Console(file=output))
     await shell.loader.load_all()
     assert reports(output) == [IDLE]
@@ -190,7 +190,7 @@ async def test_session_lifecycle_through_the_shell(tmp_path: Path) -> None:
 
 async def test_loaded_mid_turn_reports_working(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """`/plugins enable` runs during a turn or a `/fork`, so the plugin can start after their `turn_start`."""
-    output = _Tty()
+    output = Tty()
     shell = status_shell(tmp_path, Console(file=output))
     shell.turning = True
     fork = ForkInfo(id=1, model='test', prompt='private fork', status='running', elapsed=0, session_id=None)
@@ -203,7 +203,7 @@ async def test_loaded_mid_turn_reports_working(tmp_path: Path, monkeypatch: pyte
 
 
 async def test_sign_in_reports_blocked_while_its_screen_waits(tmp_path: Path) -> None:
-    output = _Tty()
+    output = Tty()
     shell = status_shell(tmp_path, Console(file=output))
     await shell.loader.load_all()
     seen: list[list[dict[str, str]]] = []
@@ -229,7 +229,7 @@ async def test_shown_again_reports_the_state_reached_while_hidden(
     """`Terminal.attach` hands a session the terminal's console file, then says the session changed."""
     if forced:
         monkeypatch.setenv('FORCE_COLOR', '1')
-    output = _Tty()
+    output = Tty()
     console = Console(file=output)
     shell = status_shell(tmp_path, console)
     await shell.loader.load_all()
@@ -245,7 +245,7 @@ async def test_shown_again_reports_the_state_reached_while_hidden(
 
 
 async def test_approval_reports_blocked_until_decided() -> None:
-    output = _Tty()
+    output = Tty()
     plugin = loaded(output)
     seen: list[list[dict[str, str]]] = []
 
@@ -268,7 +268,7 @@ async def test_approval_reports_blocked_until_decided() -> None:
 
 async def test_overlapping_turns_report_working_until_the_last_ends() -> None:
     """A `/fork` fires its own turn events beside the foreground turn's."""
-    output = _Tty()
+    output = Tty()
     plugin = loaded(output)
     await plugin.dispatch(TurnStart(text='fork'))
     await plugin.dispatch(TurnStart(text='foreground'))
@@ -288,7 +288,7 @@ async def _ask_twice(messages: list[ModelMessage], info: AgentInfo) -> AsyncIter
 
 
 async def test_questions_report_blocked_until_the_last_is_answered() -> None:
-    output = _Tty()
+    output = Tty()
     plugin = loaded(output)
     seen: list[list[dict[str, str]]] = []
 
@@ -311,7 +311,7 @@ async def test_questions_report_blocked_until_the_last_is_answered() -> None:
 
 async def test_cancelled_run_ends_its_questions() -> None:
     """A cancelled run emits no answered event, so its questions end with the run."""
-    output = _Tty()
+    output = Tty()
     plugin = loaded(output)
     asked = anyio.Event()
 
@@ -383,7 +383,7 @@ async def test_progress_terminal_detection(
     for key, value in env.items():
         monkeypatch.setenv(key, value)
     assert supports_osc_progress() is supported
-    output = _Tty()
+    output = Tty()
     plugin = loaded(output)
     await plugin.dispatch(TurnStart(text='prompt'))
     assert progresses(output) == (['3'] if supported else [])
@@ -392,7 +392,7 @@ async def test_progress_terminal_detection(
 async def test_progress_lifecycle_and_tmux_passthrough(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv('TERM', 'xterm-ghostty')
     monkeypatch.setenv('TMUX', '/tmp/tmux-1000/default,123,0')
-    output = _Tty()
+    output = Tty()
     plugin = loaded(output)
     await plugin.dispatch(TurnStart(text='prompt'))
     assert '\x1bPtmux;\x1b\x1b]9;4;3\x07\x1b\\\x1b]9;4;3\x07' in output.getvalue()
@@ -406,7 +406,7 @@ async def test_progress_lifecycle_and_tmux_passthrough(monkeypatch: pytest.Monke
 
 async def test_progress_follows_plan_steps_and_titles(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv('TERM', 'xterm-ghostty')
-    output = _Tty()
+    output = Tty()
     conversation = Transcript(title='Auth refactor')
     plugin = load_plugin(
         TerminalStatusPlugin,
@@ -459,7 +459,7 @@ async def test_a_plan_event_naming_another_planning_shows_the_runs_own_plan(monk
     keeps one, another id's tools clash).
     """
     monkeypatch.setenv('TERM', 'xterm-ghostty')
-    output = _Tty()
+    output = Tty()
     conversation = Transcript(title='Auth refactor')
     plugin = load_plugin(
         TerminalStatusPlugin,
@@ -518,7 +518,7 @@ async def test_title_stack_terminal_detection(
     for key, value in env.items():
         monkeypatch.setenv(key, value)
     assert supports_osc_title_stack() is supported
-    output = _Tty()
+    output = Tty()
     conversation = Transcript(title='Session title')
     plugin = load_plugin(
         TerminalStatusPlugin,
@@ -530,7 +530,7 @@ async def test_title_stack_terminal_detection(
 
 async def test_osc0_title_save_restore_and_sanitization(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv('TMUX', '/tmp/tmux-1000/default,123,0')
-    output = _Tty()
+    output = Tty()
     conversation = Transcript()
     plugin = load_plugin(
         TerminalStatusPlugin,
@@ -577,7 +577,7 @@ async def test_settings_toggle_status_title_and_progress(
     term: str, progress: str, expected_progress: list[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv('TERM', term)
-    output = _Tty()
+    output = Tty()
     conversation = Transcript(title='Custom tab')
     plugin = load_plugin(
         TerminalStatusPlugin,
@@ -601,7 +601,7 @@ async def test_progress_pauses_while_blocked_and_ignores_other_conversation_plan
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv('TERM', 'xterm-ghostty')
-    output = _Tty()
+    output = Tty()
     conversation = Transcript(title='Main task')
     plugin = load_plugin(
         TerminalStatusPlugin,
@@ -686,7 +686,7 @@ async def test_progress_pauses_while_blocked_and_ignores_other_conversation_plan
 
 async def test_shown_again_reemits_title_and_progress(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv('TERM', 'xterm-ghostty')
-    output = _Tty()
+    output = Tty()
     console = Console(file=output)
     shell = status_shell(tmp_path, console)
     await shell.loader.load_all()
@@ -711,7 +711,7 @@ async def test_switching_from_titled_to_untitled_session_restores_title(
 ) -> None:
     """`Terminal.title_state` restores the shell title when switching from a titled session to an untitled one."""
     monkeypatch.setenv('TERM', 'xterm-ghostty')
-    output = _Tty()
+    output = Tty()
     shell_a = status_shell(tmp_path, Console(file=output))
     assert shell_a.terminal is not None
     terminal = shell_a.terminal
@@ -754,7 +754,7 @@ async def test_switching_from_titled_to_untitled_session_restores_title(
 
 async def test_progress_pauses_on_approval_and_sign_in(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv('TERM', 'xterm-ghostty')
-    output = _Tty()
+    output = Tty()
     plugin = loaded(output)
     seen_approval: list[list[str]] = []
 
@@ -774,7 +774,7 @@ async def test_progress_pauses_on_approval_and_sign_in(tmp_path: Path, monkeypat
     assert seen_approval[0][-1] == '4'
     assert progresses(output)[-1] == '3'
 
-    sign_in_output = _Tty()
+    sign_in_output = Tty()
     shell = status_shell(tmp_path, Console(file=sign_in_output))
     await shell.loader.load_all()
     seen_sign_in: list[list[str]] = []
@@ -793,7 +793,7 @@ async def test_progress_pauses_on_approval_and_sign_in(tmp_path: Path, monkeypat
 
 
 async def test_settings_menu_and_osc_helper_guards() -> None:
-    output = _Tty()
+    output = Tty()
     plugin = loaded(output)
     menu = plugin.plugin.settings_menu()
     assert menu is not None
@@ -801,7 +801,7 @@ async def test_settings_menu_and_osc_helper_guards() -> None:
     assert osc_notification('4;3 fake progress', env={}) == '\x1b]9;Pax: 4;3 fake progress\x07'
     assert osc_notification('7;"calc.exe"', env={}) == '\x1b]9;Pax: 7;"calc.exe"\x07'
 
-    class BrokenTty(_Tty):
+    class BrokenTty(Tty):
         def write(self, s: str) -> int:
             raise OSError('broken pipe')
 
@@ -820,7 +820,7 @@ async def test_conversation_switch_resets_failed_status_and_progress(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv('TERM', 'xterm-ghostty')
-    output = _Tty()
+    output = Tty()
     console = Console(file=output)
     shell = status_shell(tmp_path, console)
     await shell.loader.load_all()
@@ -865,7 +865,7 @@ async def test_conversation_switch_resets_failed_status_and_progress(
 
 async def test_second_turn_seeds_progress_and_title_from_existing_plan(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv('TERM', 'xterm-ghostty')
-    output = _Tty()
+    output = Tty()
     conversation = Transcript(title='Auth refactor')
     plugin = load_plugin(
         TerminalStatusPlugin,
@@ -905,7 +905,7 @@ async def test_resumed_conversation_seeds_progress_and_title_from_saved_plan(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv('TERM', 'xterm-ghostty')
-    output = _Tty()
+    output = Tty()
     db_path = str(tmp_path / 'plan.db')
     await SqlitePlanStore(db_path, session='conv-a').set_items(
         [

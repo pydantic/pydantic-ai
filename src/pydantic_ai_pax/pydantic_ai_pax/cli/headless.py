@@ -41,10 +41,10 @@ async def no_screen() -> AsyncGenerator[None]:
     yield  # pragma: no cover -- async context manager protocol.
 
 
-def _report_pending(project: ProjectSettings) -> None:
+def _report_left_out(project: ProjectSettings) -> None:
     """Name the project settings left out on stderr: nobody is at a prompt to approve them, and stdout is the answer."""
-    if project.pending_notice is not None:
-        print(project.pending_notice, file=sys.stderr)
+    for notice in project.notices:
+        print(notice, file=sys.stderr)
 
 
 def _resume_warning(notice: str) -> str | None:
@@ -93,7 +93,7 @@ async def run_headless(
         # The browser needs a terminal, which a headless run has none of.
         raise ValueError('A headless run needs an explicit `resume` (`--resume SESSION-ID`)')
     session_id = launch_session_id(resume=resume, session_id=session_id, fork=fork_session)
-    _report_pending(project)
+    _report_left_out(project)
     own_agent = agent is not None
     load_plugins = not own_agent or only_plugins is not None
     # The stock agent takes no deps, and `deps` is `None` without an `agent`.
@@ -124,21 +124,17 @@ async def run_headless(
         async with shell.process, agent:
             with shell.screen.bound(no_screen):  # pragma: no branch -- bound never suppresses exceptions.
                 try:
-                    # Restore first, so plugins start with the conversation the user asked for.
-                    if resume is not None or session_id is not None:
-                        notice = await shell.sessions.start(
-                            resume=resume,
-                            resume_from=resume_from,
-                            session_id=session_id,
-                            fork=fork_session,
-                            defer_notify=True,
-                            unattended=True,
-                        )
+                    async with shell.sessions.launching(
+                        resume=resume,
+                        resume_from=resume_from,
+                        session_id=session_id,
+                        fork=fork_session,
+                        unattended=True,
+                    ) as notice:
                         if warning := _resume_warning(notice):
                             print(warning, file=sys.stderr)
-                    await _load_plugins(shell.loader)
-                    # Now that observability has subscribed and plugins have loaded.
-                    await shell.sessions.finish_start()
+                        with shell.loader.starting():
+                            await _load_plugins(shell.loader)
                     start = TurnStart(text=text)
                     ended = TurnEnd(text=text, outcome='cancelled')
                     with handling(shell.live_session):

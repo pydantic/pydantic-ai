@@ -60,7 +60,6 @@ from ..messages import (
     BinaryContent,
     BinaryImage,
     CachePoint,
-    CompactionPart,
     DocumentUrl,
     FinishReason,
     ModelMessage,
@@ -89,7 +88,6 @@ from ..messages import (
 from ..models import (
     Model,
     ModelRequestParameters,
-    _conversation_summary_text,  # pyright: ignore[reportPrivateUsage]
     _within_request_download_budget,  # pyright: ignore[reportPrivateUsage]
     infer_model,
     parse_model_id,
@@ -192,6 +190,8 @@ try:
     )
     from openai.types.shared import ReasoningEffort
     from websockets.asyncio.client import ClientConnection
+
+    from . import _websocket
 except ImportError as _import_error:  # pragma: no cover
     raise ImportError(
         'Please install `openai>=3.12` and `websockets` to use the OpenAI GPT-Live model, '
@@ -534,9 +534,6 @@ def _seed_request_part(part: ModelRequestPart, *, provider_name: str) -> tuple[_
         return 'user', f'Result of `{part.tool_name}`: {part.model_response_str()}'
     if isinstance(part, RetryFeedbackPart):
         return 'user', seed_retry_feedback_text(part)
-    if isinstance(part, CompactionPart) and part.content:
-        # A summary the application or a harness wrote stands in for the history it replaced.
-        return 'user', _conversation_summary_text(part.content)
     return None
 
 
@@ -2840,7 +2837,7 @@ class OpenAILiveModel(RealtimeModel):
                 await previous.__aexit__(None, None, None)
             headers = await openai_websocket_auth_headers(self.client)
             inject_trace_context(headers)
-            opening = websockets.connect(self._sideband_url(session.session_id), additional_headers=headers)
+            opening = _websocket.RealtimeConnect(self._sideband_url(session.session_id), additional_headers=headers)
             ws = await opening.__aenter__()
             cm = opening
             return ws
@@ -2902,7 +2899,7 @@ class OpenAILiveModel(RealtimeModel):
         instructions = session_instructions(messages, model_request_parameters)
         session_config = self._session_config(
             instructions=instructions,
-            tools=model_request_parameters.function_tools,
+            tools=model_request_parameters.declared_function_tools,
             messages=messages,
             settings=settings,
             native_tools=model_request_parameters.native_tools,
@@ -2920,7 +2917,7 @@ class OpenAILiveModel(RealtimeModel):
             # resolved authentication and the current trace context itself.
             headers = await openai_websocket_auth_headers(self.client)
             inject_trace_context(headers)
-            opening = websockets.connect(url, additional_headers=headers)
+            opening = _websocket.RealtimeConnect(url, additional_headers=headers)
             ws = await opening.__aenter__()
             cm = opening
             await ws.send(to_json({'type': 'session.start', 'session': session}).decode())

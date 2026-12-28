@@ -192,7 +192,7 @@ def at_exit(worktree: Worktree, *, moved: bool) -> Worktree:
 
 
 def test_notice_names_what_exit_does(created: Worktree) -> None:
-    where = f'{created.path} (branch: clai-task).'
+    where = f'{created.path} (branch: pax-task).'
     assert created.notice == f'Worktree: {where} Removed on exit if unchanged, or if clean and pushed.'
     reopened = replace(created, created=False, remove_if_unchanged=False)
     assert reopened.notice == (
@@ -291,14 +291,15 @@ def removal_command(monkeypatch: pytest.MonkeyPatch) -> RemovalCommand:
         capture_output: bool = False,
         text: bool = False,
         encoding: str | None = None,
+        env: dict[str, str] | None = None,
         stderr: int | None = None,
     ) -> subprocess.CompletedProcess[str]:
         if args[0] == 'git':
             return original_run(
-                args, check=check, capture_output=capture_output, text=text, encoding=encoding, stderr=stderr
+                args, check=check, capture_output=capture_output, text=text, encoding=encoding, env=env, stderr=stderr
             )
         # The narrow signature also rejects pipes, stdin overrides, shell=True, and timeouts.
-        assert check and not capture_output and not text and encoding is None
+        assert check and not capture_output and not text and encoding is None and env is None
         command.calls.append((args, Path.cwd(), stderr))
         command.action()
         return subprocess.CompletedProcess(args, 0)
@@ -686,14 +687,14 @@ def test_unchanged_created_checkout_is_removed_silently(
 
 
 def test_unchanged_created_checkout_keeps_a_reused_branch(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    git(repo, 'branch', 'clai-task')
+    git(repo, 'branch', 'pax-task')
     monkeypatch.chdir(repo)
     worktree = open_worktree(name='task')
     assert worktree.created and not worktree.new_branch
     monkeypatch.chdir(worktree.path)
     offer_worktree_cleanup(worktree=replace(worktree, remove_if_unchanged=True))
     assert not worktree.path.exists()
-    assert git(repo, 'branch', '--list', 'clai-task')
+    assert git(repo, 'branch', '--list', 'pax-task')
 
 
 def test_unmerged_branch_is_kept(created: Worktree, repo: Path) -> None:
@@ -901,7 +902,7 @@ def test_update_keeps_the_launch_snapshot(
     prompts = run_cli(monkeypatch, repo=repo, session=work)
     assert len(prompts) == commit
     assert workspace.exists() == commit
-    assert bool(git(repo, 'branch', '--list', 'clai-task')) == commit
+    assert bool(git(repo, 'branch', '--list', 'pax-task')) == commit
 
 
 @pytest.mark.parametrize('update', [False, True])
@@ -919,7 +920,7 @@ def test_reopened_worktree_is_removed_only_once_pushed(
 
     def session() -> None:
         if push:
-            git(workspace, 'push', 'origin', 'clai-task')
+            git(workspace, 'push', 'origin', 'pax-task')
 
     monkeypatch.chdir(repo)
     assert len(run_cli(monkeypatch, '-w', 'task', repo=repo, session=commit)) == 1
@@ -932,7 +933,7 @@ def test_reopened_worktree_is_removed_only_once_pushed(
     else:
         assert run_cli(monkeypatch, '-w', 'task', repo=repo, session=session) == []
     assert workspace.exists() != push
-    assert git(repo, 'branch', '--list', 'clai-task')
+    assert git(repo, 'branch', '--list', 'pax-task')
 
 
 def test_saved_keep_choice_unmarks_a_reopened_worktree(
@@ -947,7 +948,7 @@ def test_saved_keep_choice_unmarks_a_reopened_worktree(
 
     monkeypatch.chdir(repo)
     assert len(run_cli(monkeypatch, '-w', 'task', repo=repo, session=commit, answer='never')) == 1
-    git(workspace, 'push', 'origin', 'clai-task')
+    git(workspace, 'push', 'origin', 'pax-task')
     monkeypatch.chdir(repo)
     entered: list[Worktree] = []
     enter = cli._enter_worktree  # pyright: ignore[reportPrivateUsage]

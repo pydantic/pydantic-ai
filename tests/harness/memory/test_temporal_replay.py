@@ -41,7 +41,11 @@ from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 from tests.harness._temporal import skip_temporal_sandbox_on_314
 from tests.temporal_utils import temporal_dev_server_cache_dir
 
-pytestmark = [pytest.mark.temporal, pytest.mark.xdist_group(name='harness-temporal'), skip_temporal_sandbox_on_314]
+pytestmark = [
+    pytest.mark.temporal,
+    pytest.mark.xdist_group(name='harness-temporal-memory-temporal-replay'),
+    skip_temporal_sandbox_on_314,
+]
 
 
 class _CountingStore(InMemoryMemoryStore):
@@ -60,7 +64,7 @@ _snapshots_sent: list[list[str]] = []
 
 
 def _snapshots(messages: list[ModelMessage]) -> list[str]:
-    """The memory snapshots in the messages a model was sent, each a `<memory>` frame."""
+    """The memory snapshots in the messages a model was sent, each a `<pyai:data kind="memory.state">` frame."""
     return [
         ''.join(item.content for item in part.content if isinstance(item, TextContent))
         for message in messages
@@ -69,7 +73,7 @@ def _snapshots(messages: list[ModelMessage]) -> list[str]:
         if isinstance(part, UserPromptPart)
         and not isinstance(part.content, str)
         and isinstance(first := part.content[0], TextContent)
-        and first.content.startswith('<memory>')
+        and first.content.startswith('<pyai:data kind="memory.state" key="memory">')
     ]
 
 

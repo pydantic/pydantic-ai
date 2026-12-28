@@ -60,6 +60,7 @@ from pydantic_ai_harness._workspace_provider import (
     check_provider,
     check_timeout,
     command_argv,
+    lifecycle_span,
     require_asyncio,
     run_to_completion,
 )
@@ -452,19 +453,20 @@ class KubernetesSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsDispl
         """Claim or attach on first use; the caller holds `_lock`, so concurrent first operations share one claim."""
         if self._session is not None:
             return self._session
-        if self._client is None:
-            # `cleanup=False`: by default the SDK deletes the claims it created when the interpreter exits,
-            # and a backend never destroys its environment; whoever holds the ref does. This also skips the
-            # SDK's exit hook that stops `kubectl port-forward` processes, so `aclose()` is what stops them.
-            self._client = AsyncSandboxClient(connection_config=self._connection_config, cleanup=False)
         acquired: tuple[WorkspaceRef, AsyncSandbox] | None = None
-        # A cancelled claim is still deleted: `_claim` rolls back under its own shield.
-        with anyio.move_on_after(_ACQUIRE_TIMEOUT):
-            acquired = await self._claim_or_attach(self._client)
-        if acquired is None:
-            raise TimeoutError(
-                f'Claiming or attaching to a Kubernetes sandbox did not complete within {_ACQUIRE_TIMEOUT} seconds.'
-            )
+        with lifecycle_span(self, 'kubernetes', attach=self._ref is not None):
+            if self._client is None:
+                # `cleanup=False`: by default the SDK deletes the claims it created when the interpreter exits,
+                # and a backend never destroys its environment; whoever holds the ref does. This also skips the
+                # SDK's exit hook that stops `kubectl port-forward` processes, so `aclose()` is what stops them.
+                self._client = AsyncSandboxClient(connection_config=self._connection_config, cleanup=False)
+            # A cancelled claim is still deleted: `_claim` rolls back under its own shield.
+            with anyio.move_on_after(_ACQUIRE_TIMEOUT):
+                acquired = await self._claim_or_attach(self._client)
+            if acquired is None:
+                raise TimeoutError(
+                    f'Claiming or attaching to a Kubernetes sandbox did not complete within {_ACQUIRE_TIMEOUT} seconds.'
+                )
         ref, sandbox = acquired
         commands = sandbox.commands
         assert commands is not None  # The SDK clears a handle's executor only when the handle is closed.

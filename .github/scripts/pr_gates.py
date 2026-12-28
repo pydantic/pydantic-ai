@@ -14,6 +14,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 from typing import Literal, Protocol, TypeVar, assert_never
+from urllib.parse import quote
 
 from check_api_compatibility import WAIVERS, read_waiver
 from pydantic import BaseModel, TypeAdapter, ValidationError
@@ -34,6 +35,10 @@ class ChangedFile(BaseModel):
     filename: str
     # Set on a rename, which changes the old path as surely as an edit in place.
     previous_filename: str | None = None
+    # GitHub's file status (`added`, `removed`, `modified`, `renamed`, ...).
+    status: str | None = None
+    # The unified diff of the file; GitHub omits it for a binary file, a pure rename and a very large diff.
+    patch: str | None = None
 
 
 class Label(BaseModel):
@@ -189,9 +194,12 @@ class GhCli:
 
     def file_text(self, path: str, ref: str) -> str | None:
         try:
-            return self._api('-H', 'Accept: application/vnd.github.raw+json', f'{self._repo}/contents/{path}?ref={ref}')
+            return self._api(
+                '-H', 'Accept: application/vnd.github.raw+json', f'{self._repo}/contents/{quote(path)}?ref={ref}'
+            )
         except GateError as error:
-            if 'HTTP 404' in str(error):
+            # A 404 for a commit the repository cannot resolve is not a missing file.
+            if 'HTTP 404' in str(error) and 'No commit found' not in str(error):
                 return None
             raise
 

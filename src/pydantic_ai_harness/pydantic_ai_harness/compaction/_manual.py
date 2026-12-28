@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, overload
 
@@ -17,7 +16,6 @@ from pydantic_ai.models import infer_model
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.usage import RunUsage
-from pydantic_ai_harness._warn import warn_argument_ignored
 from pydantic_ai_harness.compaction._shared import is_realtime_model
 
 if TYPE_CHECKING:
@@ -52,7 +50,6 @@ async def compact_now(
     usage: RunUsage | None = None,
     conversation_id: str | None = None,
     tracer: Tracer | None = None,
-    tokenizer: Callable[[str], int] | None = None,
 ) -> list[ModelMessage]: ...
 
 
@@ -67,7 +64,6 @@ async def compact_now(
     usage: RunUsage | None = None,
     conversation_id: str | None = None,
     tracer: Tracer | None = None,
-    tokenizer: Callable[[str], int] | None = None,
 ) -> list[ModelMessage]: ...
 
 
@@ -81,7 +77,6 @@ async def compact_now(
     usage: RunUsage | None = None,
     conversation_id: str | None = None,
     tracer: Tracer | None = None,
-    tokenizer: Callable[[str], int] | None = None,
 ) -> list[ModelMessage]:
     """Compact `messages` with `strategy`, without an agent run in progress, as a `/compact` command does.
 
@@ -105,8 +100,6 @@ async def compact_now(
         tracer: Tracer the strategy's `compact_messages` span is started on, rather than the one of the instrumentation
             `Agent.instrument_all` set, if any. That span records statistics only: the agent this compacts on isn't
             instrumented, so no run span exports the history.
-        tokenizer: Deprecated and ignored: the span measures with the strategy's own `tokenizer`, which every
-            strategy now has.
 
     Raises:
         UserError: If `model` is a realtime model: a realtime session never compacts, so there is no request to
@@ -124,14 +117,6 @@ async def compact_now(
         )
         ```
     """
-    if tokenizer is not None:
-        warn_argument_ignored(
-            'compact_now',
-            'tokenizer',
-            "the span's token counts use the strategy's own `tokenizer`; set it there, as in "
-            '`SummarizingCompaction(tokenizer=...)`.',
-            stacklevel=2,
-        )
     if is_realtime_model(model):
         raise UserError(
             f'`compact_now` compacts a history for a request-response model, and {model!r} is a realtime model: a '

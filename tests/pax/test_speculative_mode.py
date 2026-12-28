@@ -20,6 +20,7 @@ from rich.console import Console
 from pydantic_ai import Agent, AgentRunResultEvent, ModelRetry, PartStartEvent, RunContext, Tool
 from pydantic_ai.agent import AbstractAgent, WrapperAgent
 from pydantic_ai.capabilities import (
+    MCP,
     AbstractCapability,
     AgentCapability,
     CombinedCapability,
@@ -43,14 +44,13 @@ from pydantic_ai.messages import (
     ToolCallPart,
     ToolReturn,
     ToolReturnPart,
-    UserPromptPart,
 )
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import ToolDefinition, ToolSelector
 from pydantic_ai.toolsets import AbstractToolset, DynamicToolset, ExternalToolset, FunctionToolset
 from pydantic_ai.usage import RunUsage
-from pydantic_ai.workspaces import LocalWorkspaceBackend, Workspace, WorkspaceBackend, WorkspaceRef
+from pydantic_ai.workspaces import LocalWorkspaceBackend, Workspace, WorkspaceBackend, WorkspacePlatform, WorkspaceRef
 from pydantic_ai_harness.code_mode import (
     SpeculativeCallClaimedEvent,
     SpeculativeCallEvictedEvent,
@@ -61,6 +61,7 @@ from pydantic_ai_harness.compaction import ResetNoticePart
 from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.guardrails import GuardrailResult, ToolGuardrail
 from pydantic_ai_harness.permissions import PermissionMode, PermissionRule, Permissions
+from pydantic_ai_harness.plan_mode import PlanMode
 from pydantic_ai_harness.repo_context import RepoContext
 from pydantic_ai_harness.shell import Shell
 from pydantic_ai_harness.timers import Timers
@@ -94,6 +95,7 @@ from pydantic_ai_pax.runtime.speculative_mode import (
     speculative_capabilities,
 )
 from tests._timeouts import READINESS_WAIT_TIMEOUT
+from tests.harness.sub_agents._sent import sent_texts
 from tests.pax.function_models import streamed
 
 
@@ -199,11 +201,7 @@ async def test_stock_delegates_keep_speculative_plugins_and_workspace(tmp_path: 
         assert {tool.name for tool in info.function_tools} == {'run_code', 'write_file', 'edit_file', 'load_capability'}
         assert guidance('read-only').strip() in (info.instructions or '')
         if len(messages) == 1:
-            [request] = messages
-            assert isinstance(request, ModelRequest)
-            [part] = request.parts
-            assert isinstance(part, UserPromptPart) and isinstance(part.content, str)
-            prompt = part.content
+            [prompt] = sent_texts(messages)
             prompts.append(prompt)
             code = (
                 'await delegate_task(agent_name="self", task="child task")'
@@ -515,6 +513,7 @@ async def run_pathlib_probe(
     *,
     toolsets: Sequence[AbstractToolset[object]] = (),
     snippet: str = PATHLIB_SNIPPET,
+    workspace: AbstractCapability[object] | None = None,
 ) -> tuple[list[object], list[str | None], str]:
     """Run a `pathlib` snippet in code mode and return `(tool_returns, instructions, file_text)`."""
     secret = tmp_path.resolve() / '.env'
@@ -535,7 +534,7 @@ async def run_pathlib_probe(
 
     await Agent(
         streamed(respond),
-        capabilities=[*capabilities, LocalWorkspace(tmp_path)],
+        capabilities=[*capabilities, workspace or LocalWorkspace(tmp_path)],
         toolsets=toolsets,
     ).run('go')
     return returned, instructions, secret.read_text()
@@ -554,8 +553,8 @@ def is_a(kind: type[AbstractCapability[None]]) -> Callable[[AbstractCapability[N
 
 
 def on_demand_docs(leaf: AbstractCapability[None]) -> bool:
-    """The on-demand `docs` server's own deferred `Toolset`, not `MCPPlugin`'s static one."""
-    return isinstance(leaf, Toolset) and leaf.id == 'mcp_docs' and leaf.defer_loading
+    """The on-demand `docs` server's own deferred `MCP`, not `MCPPlugin`'s static one."""
+    return isinstance(leaf, MCP) and leaf.id == 'mcp_docs' and leaf.defer_loading
 
 
 def mount(granted: Sequence[AgentCapability[None]]) -> str | None:
@@ -720,26 +719,26 @@ class TestWorkspaceMount:
         assert secret.read_text() == ('original' if kept else 'overwritten')
 
     async def test_read_only_workspace_is_mounted_read_only(self, tmp_path: Path) -> None:
-        secret = tmp_path.resolve() / '.env'
-        secret.write_text('original')
-        calls = iter([ToolCallPart('run_code', {'code': PATHLIB_SNIPPET.format(path=str(secret))})])
-        returned: list[object] = []
-
-        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            returned.extend(
-                part.content
-                for message in messages
-                for part in message.parts
-                if isinstance(part, ToolReturnPart) and part.tool_name == 'run_code'
-            )
-            return ModelResponse(parts=[next(calls, TextPart('done'))])
-
+        """Not a VCR test: the mount and the guidance are decided locally, whatever a provider answers."""
         file_system = FileSystem[object](read_only_patterns=[])
         sandbox = speculative_capabilities(SpeculationCounters(), (file_system,))
-        workspace = LocalWorkspace(tmp_path, read_only=True)
-        await Agent(streamed(respond), capabilities=[file_system, *sandbox, workspace]).run('go')
-        assert returned == ['original PermissionError']
-        assert secret.read_text() == 'original'
+
+        returned, instructions, text = await run_pathlib_probe(
+            tmp_path, [file_system, *sandbox], workspace=LocalWorkspace(tmp_path, read_only=True)
+        )
+
+        assert (returned, text) == (['original PermissionError'], 'original')
+        assert 'mounted read-only at its real absolute path' in (instructions[0] or '')
+
+    async def test_plan_mode_is_described_as_a_read_only_mount(self, tmp_path: Path) -> None:
+        """Not a VCR test: the mount and the guidance are decided locally, whatever a provider answers."""
+        file_system = FileSystem[object](read_only_patterns=[])
+        sandbox = speculative_capabilities(SpeculationCounters(), (file_system,))
+
+        returned, instructions, text = await run_pathlib_probe(tmp_path, [file_system, PlanMode[object](), *sandbox])
+
+        assert (returned, text) == (['original PermissionError'], 'original')
+        assert 'mounted read-only at its real absolute path' in (instructions[0] or '')
 
     @pytest.mark.parametrize(('mode', 'seen'), [('read-only', 'original PermissionError'), ('auto', 'original')])
     async def test_read_only_permissions_mount_read_only(self, tmp_path: Path, mode: PermissionMode, seen: str) -> None:
@@ -871,7 +870,7 @@ class TestWorkspaceMount:
             console=Console(file=io.StringIO()),
             settings=table,
             session_id=lambda: 'session-1',
-            workspace=lambda: tmp_path,
+            directory=lambda: tmp_path,
         )
         plugin = load_plugin(HooksPlugin, host)
         coder = Coder[None](unrestricted_filesystem=True, repo_context=False)
@@ -905,7 +904,7 @@ class TestWorkspaceMount:
             console=Console(file=io.StringIO()),
             settings=settings,
             session_id=lambda: 'session-1',
-            workspace=lambda: tmp_path,
+            directory=lambda: tmp_path,
             wake=lambda: True,
         )
         plugin = await prepare_plugin(plugin_type, host)
@@ -1059,7 +1058,35 @@ class TestWorkspaceMount:
         assert guidance('remote').strip() in (instructions[0] or '')
 
     async def test_windows_workspace_is_mounted(self, tmp_path: Path) -> None:
-        """A `'windows'` workspace is this machine too, so the guidance describes its mount, not a remote one.
+        """A `'windows'` workspace is this machine too, mounted at `/workspace`, as the guidance says.
+
+        A function model reads the guidance: it is local instructions, which no provider response changes.
+        `test_windows_speculative_mode.py` runs the same mount on a real Windows path.
+        """
+        (tmp_path / 'notes.txt').write_text('notes')
+        calls = iter([ToolCallPart('run_code', {'code': PATHLIB_SNIPPET.format(path='/workspace/notes.txt')})])
+        instructions: list[str | None] = []
+        returned: list[object] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            instructions.append(info.instructions)
+            returned.extend(
+                part.content for message in messages for part in message.parts if isinstance(part, ToolReturnPart)
+            )
+            return ModelResponse(parts=[next(calls, TextPart('done'))])
+
+        file_system = FileSystem(read_only_patterns=[])
+        sandbox = speculative_capabilities(SpeculationCounters(), (file_system,))
+        capabilities: list[AbstractCapability[object]] = [WindowsPlugin(tmp_path), file_system, *sandbox]
+        await Agent(streamed(respond), capabilities=capabilities).run('go')
+        assert returned == ['notes']
+        assert (tmp_path / 'notes.txt').read_text() == 'overwritten'
+        assert guidance('read-write', windows=True).strip() in (instructions[0] or '')
+        assert 'mounted read-write at `/workspace`' in (instructions[0] or '')
+        assert '`/workspace` is the working directory, and only `pathlib` knows that name' in (instructions[0] or '')
+
+    async def test_windows_sandbox_workspace_is_not_told_about_a_mount(self, tmp_path: Path) -> None:
+        """A Windows workspace elsewhere is not mounted, so nothing names `/workspace`.
 
         A function model reads the guidance: it is local instructions, which no provider response changes.
         """
@@ -1071,9 +1098,10 @@ class TestWorkspaceMount:
 
         file_system = FileSystem(read_only_patterns=[])
         sandbox = speculative_capabilities(SpeculationCounters(), (file_system,))
-        capabilities: list[AbstractCapability[object]] = [WindowsPlugin(tmp_path), file_system, *sandbox]
+        capabilities: list[AbstractCapability[object]] = [WindowsSandboxPlugin(tmp_path), file_system, *sandbox]
         await Agent(streamed(respond), capabilities=capabilities).run('go')
-        assert guidance('read-write').strip() in (instructions[0] or '')
+        assert guidance('remote').strip() in (instructions[0] or '')
+        assert '/workspace' not in (instructions[0] or '')
 
     @pytest.mark.parametrize(
         ('rule', 'expected'),
@@ -1319,12 +1347,32 @@ class SandboxPlugin(AbstractCapability[object]):
         return Sandbox(self.root)
 
 
+class WindowsSandboxElsewhere(Sandbox):
+    """A sandbox on another machine that takes Windows paths."""
+
+    workspace_platform: WorkspacePlatform = 'windows'
+
+
+class WindowsSandboxPlugin(AbstractCapability[object]):
+    """A plugin that supplies a Windows sandbox workspace."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+
+    def get_workspace(self, ctx: RunContext[object], *, ref: WorkspaceRef | None) -> WorkspaceBackend:
+        return WindowsSandboxElsewhere(self.root)
+
+
 class WindowsHere(LocalWorkspaceBackend):
     """A backend on this machine that names the `'windows'` provider, as `WindowsWorkspace` does."""
 
     @property
     def ref(self) -> WorkspaceRef:
         return WorkspaceRef(provider='windows', id='C:\\project')
+
+    @property
+    def workspace_platform(self) -> WorkspacePlatform:
+        return 'windows'
 
 
 class WindowsPlugin(AbstractCapability[object]):

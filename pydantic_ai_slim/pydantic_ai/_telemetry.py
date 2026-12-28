@@ -42,7 +42,16 @@ if TYPE_CHECKING:
     from ._run_context import RunContext
     from .capabilities.abstract import AbstractCapability
 
-__all__ = ('RunInstrumentation', 'SpanReference', 'bind_run_span', 'bind_tool_call_span', 'current_run_span')
+__all__ = (
+    'RunInstrumentation',
+    'SpanReference',
+    'bind_run_span',
+    'bind_tool_call_span',
+    'core_span_records_content',
+    'traces_core_spans',
+    'current_run_span',
+    'open_core_span',
+)
 
 # Raised to defer, skip, retry or replace a call, not because it failed.
 _CONTROL_FLOW = (
@@ -206,6 +215,32 @@ def _open_span(
             record_exception(span, error, include_content=traced_run.include_content, escaped=False)
             set_error_status(span, error, include_content=traced_run.include_content)
             raise
+
+
+@contextmanager
+def open_core_span(
+    ctx: RunContext[Any],
+    name: str,
+    *,
+    content: Mapping[str, AttributeValue] | None = None,
+) -> Generator[Span]:
+    """Open a span of Pydantic AI's own, such as a workspace call's, on `ctx`'s run.
+
+    Like `RunInstrumentation.open_span`, but not attributed to a capability, as model and tool spans aren't.
+    """
+    with _open_span(_traced_run_of(ctx), name, attributes=None, content=content) as span:
+        yield span
+
+
+def traces_core_spans(ctx: RunContext[Any]) -> bool:
+    """Whether `open_core_span` on `ctx`'s run records a span: when it doesn't, there's nothing to prepare for one."""
+    return _traced_run_of(ctx) is not None
+
+
+def core_span_records_content(ctx: RunContext[Any]) -> bool:
+    """Whether a span `open_core_span` opens on `ctx`'s run records its `content`: worth computing it first."""
+    traced_run = _traced_run_of(ctx)
+    return traced_run is not None and traced_run.include_content
 
 
 def _tool_call_span_of(ctx: RunContext[Any]) -> Span:
@@ -435,7 +470,7 @@ class RunInstrumentation:
                 return {}
             capability_id = capability.id
         else:
-            capability_id = ctx._calling_capability_id()  # pyright: ignore[reportPrivateUsage]
+            capability_id = ctx.attributed_capability_id
             # In a capability's `for_run`, the capability is known but one without an explicit `id` gets its run id
             # only after it, so its spans carry its namespace and no id.
             capability = ctx._capability or (ctx.capabilities.get(capability_id) if capability_id else None)  # pyright: ignore[reportPrivateUsage]

@@ -2,7 +2,9 @@
 
 import asyncio
 import io
+import sqlite3
 from collections.abc import AsyncIterator, Coroutine, Sequence
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -14,6 +16,8 @@ from pydantic_ai.capabilities import (
     AbstractCapability,
     AgentCapability,
     CombinedCapability,
+    CompactionRequest,
+    CompactionResult,
     Instrumentation,
     NativeCompaction,
     ProcessHistory,
@@ -26,7 +30,12 @@ from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import RunContext
 from pydantic_ai_harness import Coder
-from pydantic_ai_harness.compaction import FallbackCompaction, RelevanceCompaction, SlidingWindowCompaction
+from pydantic_ai_harness.compaction import (
+    ClearToolResults,
+    FallbackCompaction,
+    RelevanceCompaction,
+    SlidingWindowCompaction,
+)
 from pydantic_ai_pax import DEFAULT_PLUGINS, chat
 from pydantic_ai_pax.builtin_plugins.coder import CoderPlugin, CoderSettings
 from pydantic_ai_pax.cli import headless
@@ -47,13 +56,14 @@ from tests.pax.test_coder_plugin import _ReportedInput  # pyright: ignore[report
 
 CURATED = {
     'coder',
-    'cdp_browser',
+    'freehand',
     'ask_user',
     'repo_context',
     'compaction',
     'current_time',
     'label_cross_model_history',
     'refinement',
+    'advisor',
     'memory',
     'system_one',
     'detect_loops',
@@ -80,18 +90,21 @@ CURATED = {
     'posthog',
     'grain',
     'linear',
+    'pydantic_ai_docs',
     'browser',
     'macroscope',
     'web',
     'web_search',
-    'sandbox',
-    'workspaces',
+    'workspace',
+    'spend_limits',
+    'worktrees',
 }
 OPT_IN = {
+    'advisor',
     'aoe',
     'browser',
-    'cdp_browser',
     'day_ai',
+    'freehand',
     'github',
     'google_workspace',
     'grain',
@@ -103,11 +116,13 @@ OPT_IN = {
     'ordinal',
     'planning',
     'posthog',
+    'pydantic_ai_docs',
     'pylon',
     'slack',
+    'spend_limits',
     'web',
     'web_search',
-    'workspaces',
+    'worktrees',
 }
 
 
@@ -579,6 +594,29 @@ async def test_legacy_logfire_add_replaces_observability_without_duplicate_hosts
         await plugins.close('exit')
 
 
+async def test_old_sandbox_and_workspaces_ids_reach_workspace_and_worktrees(tmp_path: Path) -> None:
+    """Rows saved under the old ids load as the new plugins and stay stored there. Local settings: no VCR."""
+    store = SettingsStore(tmp_path / 'settings.db')
+    renamed = tuple(plugin for plugin in DEFAULT_PLUGINS if plugin.id in ('workspace', 'worktrees'))
+    sandbox = next(plugin for plugin in renamed if plugin.id == 'workspace')
+    store.save_plugin(sandbox.model_copy(update={'id': 'sandbox', 'enabled': False}))
+    plugins = _loader(store, renamed)
+    try:
+        await plugins.load_all()
+        assert {entry.name: entry.loaded is not None for entry in plugins.entries()} == {
+            'workspace': False,
+            'worktrees': False,
+        }
+        assert await plugins.command(['enable', 'sandbox']) == 'Enabled workspace.'
+        assert (await plugins.command(['enable', 'workspaces'])).startswith('Enabled worktrees.')
+        assert [entry.name for entry in plugins.entries()] == ['workspace', 'worktrees']
+        with closing(sqlite3.connect(store.path)) as connection:
+            stored = {row[0] for row in connection.execute('SELECT id FROM plugins')}
+        assert stored == {'sandbox', 'workspaces'}, 'stored under the old ids, which older builds read'
+    finally:
+        await plugins.close('exit')
+
+
 def test_capability_saved_from_the_old_catalog_still_loads(tmp_path: Path) -> None:
     store = SettingsStore(tmp_path / 'settings.db')
     store.save_plugin(
@@ -612,10 +650,24 @@ class _RecordCompactions(AbstractCapability[None]):
 
 @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
 async def test_default_plugins_summarize_in_a_long_tool_loop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The chain is listed before `coder`, whose `ClearToolResults` answers whenever it has old tool results to clear.
+    """The summarizer runs in a tool loop, and `coder`'s small clears don't rewrite the cache before it.
 
-    The first handler to answer a compaction request wins, so with `coder` first the summarizer never ran in a tool loop.
+    Before `ClearToolResults` declined small threshold clears, the first handler to answer a compaction request won, so
+    with `coder` first the summarizer never ran in a tool loop. Between `coder`'s 70% and the chain's threshold,
+    clearing one result at a time frees less than a quarter of the history, so `ClearToolResults` is asked and declines,
+    and nothing compacts until the summarizer's threshold.
     """
+    asked: list[tuple[str, bool]] = []
+    compact_history = ClearToolResults.compact_history
+
+    async def recording(
+        self: ClearToolResults[object], ctx: RunContext[object], request: CompactionRequest
+    ) -> CompactionResult | None:
+        result = await compact_history(self, ctx, request)
+        asked.append((request.reason, result is None))
+        return result
+
+    monkeypatch.setattr(ClearToolResults, 'compact_history', recording)
     usage = [10_000] * 8 + [72_000, 78_000, 84_000, 88_000, 92_000, 96_000, 97_000, 98_000]
     requests = 0
 
@@ -633,7 +685,11 @@ async def test_default_plugins_summarize_in_a_long_tool_loop(tmp_path: Path, mon
         profile=ModelProfile(context_window=100_000),
     )
     recorded = _RecordCompactions()
-    monkeypatch.chdir(tmp_path)
+    # `list_files` runs in an empty project, not in `HOME`: the files Pax writes there come and go as it runs (a
+    # search index lock, live-session state), and how much clearing their listings frees decides the fraction.
+    project = tmp_path / 'project'
+    project.mkdir()
+    monkeypatch.chdir(project)
     monkeypatch.setenv('HOME', str(tmp_path))
     inputs(monkeypatch, ['go', '/exit'])
     await chat(
@@ -650,4 +706,5 @@ async def test_default_plugins_summarize_in_a_long_tool_loop(tmp_path: Path, mon
         ],
     )
     assert 'summarizing' in recorded.handlers
-    assert 'clear_tool_results' in recorded.handlers[: recorded.handlers.index('summarizing')]
+    assert 'clear_tool_results' not in recorded.handlers[: recorded.handlers.index('summarizing')]
+    assert ('threshold', True) in asked, '`ClearToolResults` was asked at a threshold and declined the small clear'

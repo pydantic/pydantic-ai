@@ -24,14 +24,11 @@ from pydantic_ai_pax.commands import plugins_command
 from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.config.plugin_requirements import Requirements
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.plugins import SessionStartReason, git as plugin_git
+from pydantic_ai_pax.plugins import PluginError, SessionStartReason, git as plugin_git
 from pydantic_ai_pax.plugins.git import clone_repository, parse_repository
-from pydantic_ai_pax.plugins.loader import PluginError
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from .test_plugin_loader import SEGMENT, Harness
-
-pytestmark = pytest.mark.filterwarnings(r'ignore:`\w+` overrides `Plugin\.configure\(\)`')
 
 SSH_HELPER = Path(__file__).with_name('plugin_git_ssh.py')
 
@@ -47,9 +44,6 @@ from .greeting import MESSAGE
 class Greeting(Plugin[NoSettings, None]):
     def get_commands(self) -> Sequence[Command]:
         return [Command(name='git_hello', description='From Git', handler=lambda _: MESSAGE)]
-
-    async def configure(self) -> str:
-        return 'Configured greeting.'
 """
 
 
@@ -214,9 +208,7 @@ async def test_add_git_plugin_lifecycle(tmp_path: Path, repository: Path, entryp
         git(repository, 'add', '.')
         git(repository, 'commit', '-m', 'Use a module entry point')
     harness = Harness(tmp_path)
-    assert await harness.loader.command(['add', repository.as_uri()]) == (
-        'Added and loaded demo_plugin.\nConfigured greeting.'
-    )
+    assert await harness.loader.command(['add', repository.as_uri()]) == 'Added and loaded demo_plugin.'
     assert await harness.commands.execute_async('/git_hello') == 'Hello from Git'
     checkout = harness.store.plugins_dir / '_git' / 'demo_plugin'
     saved = harness.store.plugins()[0]
@@ -230,7 +222,7 @@ async def test_add_git_plugin_lifecycle(tmp_path: Path, repository: Path, entryp
     assert await fresh.commands.execute_async('/git_hello') == 'Hello from Git'
     assert await fresh.loader.command(['disable', 'demo_plugin']) == 'Disabled demo_plugin.'
     assert 'git_hello' not in fresh.commands
-    assert await fresh.loader.command(['enable', 'demo_plugin']) == 'Enabled demo_plugin.\nConfigured greeting.'
+    assert await fresh.loader.command(['enable', 'demo_plugin']) == 'Enabled demo_plugin.'
     (checkout / entrypoint).write_text(PLUGIN.replace('MESSAGE)]', "'Reloaded')]"))
     assert await fresh.loader.command(['reload', 'demo_plugin']) == 'Reloaded demo_plugin.'
     assert await fresh.commands.execute_async('/git_hello') == 'Reloaded'

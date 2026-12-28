@@ -12,6 +12,7 @@ from pydantic_ai_pax.config import api_keys
 from pydantic_ai_pax.config.credential_store import load_credentials
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models import compatible, openrouter
+from pydantic_ai_pax.models.connections import save_token_connection
 
 
 @pytest.mark.parametrize('action', ['save', 'rename', 'delete'])
@@ -83,9 +84,11 @@ def test_connection_save_and_rename_share_lock(
 
     def save() -> None:
         if provider == 'openai-compatible':
-            compatible.save_connection(compatible.Connection(url='http://localhost:8000', token=reference))
+            save_token_connection(
+                compatible.Connection(url='http://localhost:8000', token=reference), account='openai-compatible'
+            )
         else:
-            openrouter.save_connection(openrouter.Connection(token=reference))
+            save_token_connection(openrouter.Connection(token=reference), account='openrouter')
 
     with ThreadPoolExecutor(max_workers=1) as pool:
         with api_keys.key_transaction():

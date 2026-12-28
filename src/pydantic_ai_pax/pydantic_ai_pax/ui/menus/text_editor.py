@@ -155,5 +155,5 @@ def edit_text(text: str, *, title: str, run_area: TextAreaRunner = run_text_area
     command = external_editor()
     if command is not None:
         with suppress(OSError):
-            return run_editor(command, text, prefix='clai_', suffix='.md')
+            return run_editor(command, text, prefix='pax_', suffix='.md')
     return run_area(build_text_area(title=title, text=text))

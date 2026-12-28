@@ -207,7 +207,16 @@ class TestWrapUpAtLimits:
             for span in exporter.get_finished_spans()
             if span.name == 'run wrapped up'
         ]
-        assert spans == [('run wrapped up', {'wrap_up_at_limits.limit': 'request_limit'})]
+        assert spans == [
+            (
+                'run wrapped up',
+                {
+                    'pydantic_ai.wrap_up_at_limits.limit': 'request_limit',
+                    'pydantic_ai.capability.id': 'wrap_up_at_limits',
+                    'pydantic_ai.capability.namespace': 'wrap_up_at_limits',
+                },
+            )
+        ]
 
     async def test_exhausted_tool_calls_wrap_up_the_next_request(self) -> None:
         model = _Researcher()

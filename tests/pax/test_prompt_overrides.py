@@ -35,6 +35,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models import Model, ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel, StreamFunctionDef
+from pydantic_ai.models.openai import OpenAIResponsesModelSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.realtime import RealtimeModelSettings
 from pydantic_ai.settings import ModelSettings
@@ -55,6 +56,7 @@ from pydantic_ai_pax.runtime.prompt_overrides import (
 )
 from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
+from tests.harness.sub_agents._sent import sent_texts
 
 
 class _TrackedFunctionModel(FunctionModel):
@@ -74,13 +76,8 @@ class _TrackedFunctionModel(FunctionModel):
 
 
 def _last_prompt_text(messages: Sequence[ModelMessage]) -> str:
-    for message in reversed(messages):
-        if not isinstance(message, ModelRequest):
-            continue
-        for part in reversed(message.parts):
-            if isinstance(part, UserPromptPart) and isinstance(part.content, str):
-                return part.content
-    return ''
+    # A delegated task reaches the sub-agent as the delegating agent's framed message, which `sent_texts` unwraps.
+    return (sent_texts(messages) or [''])[-1]
 
 
 def _recording_shell(
@@ -1935,5 +1932,109 @@ async def test_first_turn_override_syncs_session_settings_for_compaction(tmp_pat
         seen = capture.seen_settings[0] or {}
         assert seen.get('openai_reasoning_effort') == 'low'
         assert seen.get('max_tokens') == 123
+    finally:
+        await shell.close('exit')
+
+
+_ASTRA = 'openai:gpt-6.3-astra'
+_PERSISTENT_NOTICE = 'Persistent reasoning is on for GPT-6.3 Astra. Turn it off in /model settings.'
+
+
+async def test_inline_effort_turns_persistent_reasoning_off_for_one_turn(tmp_path: Path) -> None:
+    """`+EFFORT` replaces the deadline for its turn, so core never gets both; the next turn has it again.
+
+    Not a VCR test: the settings are recorded before any request.
+    """
+    shell, buf, calls, _ = _recording_shell(tmp_path, session_model=_ASTRA, known={_ASTRA: _ASTRA})
+    try:
+        assert (await shell.run_turn(TurnStart(text='think hard +high'))).outcome == 'completed'
+        assert _PERSISTENT_NOTICE not in buf.getvalue()
+        settings = calls[-1][2] or {}
+        assert settings.get('openai_reasoning_effort') == 'high'
+        assert settings.get('openai_reasoning_deadline') is None
+        assert (await shell.run_turn(TurnStart(text='next'))).outcome == 'completed'
+        settings = calls[-1][2] or {}
+        assert settings.get('openai_reasoning_deadline') == '24h'
+        assert 'openai_reasoning_effort' not in settings
+    finally:
+        await shell.close('exit')
+
+
+async def test_inline_effort_wins_over_saved_persistent_reasoning(tmp_path: Path) -> None:
+    """A saved row turns persistent reasoning on like the default, and `+EFFORT` still replaces it for its turn.
+
+    Not a VCR test: the settings are recorded before any request.
+    """
+    store = SettingsStore(tmp_path / 'config.db')
+    store.save_model_settings(_ASTRA, {'openai_persistent_reasoning': True})
+    shell, _, calls, _ = _recording_shell(tmp_path, session_model=_ASTRA, known={_ASTRA: _ASTRA}, store=store)
+    try:
+        assert (await shell.run_turn(TurnStart(text='think hard +high'))).outcome == 'completed'
+        settings = calls[-1][2] or {}
+        assert settings.get('openai_reasoning_effort') == 'high'
+        assert settings.get('openai_reasoning_deadline') is None
+    finally:
+        await shell.close('exit')
+
+
+@pytest.mark.parametrize(
+    'own', [ModelSettings(thinking='high'), OpenAIResponsesModelSettings(openai_reasoning_effort='low')]
+)
+async def test_no_persistent_reasoning_notice_when_a_supplied_agent_sets_reasoning(
+    tmp_path: Path, own: ModelSettings
+) -> None:
+    """The agent's own setting replaces the deadline, so the notice would be wrong, and isn't spent.
+
+    Not a VCR test: the notice would print before any request.
+    """
+    store = SettingsStore(tmp_path / 'config.db')
+    shell, buf, _, _ = _recording_shell(tmp_path, session_model=_ASTRA, known={_ASTRA: _ASTRA}, store=store)
+    try:
+        assert isinstance(shell.agent, Agent)
+        shell.agent.model_settings = own
+        assert (await shell.run_turn(TurnStart(text='hello'))).outcome == 'completed'
+        assert _PERSISTENT_NOTICE not in buf.getvalue()
+        assert store.first_notice('persistent-reasoning')
+    finally:
+        await shell.close('exit')
+
+
+async def test_persistent_reasoning_notice_shows_once_per_user(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Shown on the first turn on GPT-6.3 Astra with it on, then never again, even after a restart.
+
+    Not a VCR test: the notice prints before any request.
+    """
+    store = SettingsStore(tmp_path / 'config.db')
+    known = {'openai:gpt-5': 'openai:gpt-5', _ASTRA: _ASTRA}
+    shell, buf, _, _ = _recording_shell(tmp_path, session_model='openai:gpt-5', known=known, store=store)
+    try:
+        assert (await shell.run_turn(TurnStart(text='hello'))).outcome == 'completed'
+        assert _PERSISTENT_NOTICE not in buf.getvalue()
+        assert (await shell.run_turn(TurnStart(text=f'${_ASTRA} hello'))).outcome == 'completed'
+        writes: list[str] = []
+        monkeypatch.setattr(store, 'first_notice', writes.append)
+        assert (await shell.run_turn(TurnStart(text=f'${_ASTRA} again'))).outcome == 'completed'
+        assert buf.getvalue().count(_PERSISTENT_NOTICE) == 1
+        assert writes == []
+        monkeypatch.undo()
+    finally:
+        await shell.close('exit')
+    shell, buf, _, _ = _recording_shell(tmp_path, session_model=_ASTRA, known={_ASTRA: _ASTRA}, store=store)
+    try:
+        assert (await shell.run_turn(TurnStart(text='hello'))).outcome == 'completed'
+        assert _PERSISTENT_NOTICE not in buf.getvalue()
+    finally:
+        await shell.close('exit')
+
+
+async def test_no_persistent_reasoning_notice_when_off(tmp_path: Path) -> None:
+    """Not a VCR test: the notice would print before any request."""
+    store = SettingsStore(tmp_path / 'config.db')
+    store.save_model_settings(_ASTRA, {'openai_persistent_reasoning': False})
+    shell, buf, calls, _ = _recording_shell(tmp_path, session_model=_ASTRA, known={_ASTRA: _ASTRA}, store=store)
+    try:
+        assert (await shell.run_turn(TurnStart(text='hello'))).outcome == 'completed'
+        assert _PERSISTENT_NOTICE not in buf.getvalue()
+        assert (calls[-1][2] or {}).get('openai_reasoning_effort') == 'medium'
     finally:
         await shell.close('exit')

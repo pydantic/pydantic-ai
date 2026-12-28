@@ -14,7 +14,21 @@ from decimal import Decimal
 from rich.console import Console
 from rich.table import Table
 
-from pydantic_ai.messages import ModelMessage, ModelRequest, RetryFeedbackPart, ToolReturnPart
+from pydantic_ai.messages import (
+    CapabilityLoadDeltaPart,
+    CapabilityPart,
+    CompactionPart,
+    InstructionBaselinePart,
+    InstructionDeltaPart,
+    ModelMessage,
+    ModelRequest,
+    ModelRequestPart,
+    ModelSettingsDeltaPart,
+    RetryFeedbackPart,
+    SystemPromptPart,
+    ToolAvailabilityDeltaPart,
+    ToolReturnPart,
+)
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_pax.runtime.auxiliary_usage import AuxiliaryUsage, response_unpriced
 from pydantic_ai_pax.ui.rendering import theme
@@ -32,9 +46,32 @@ class SessionUsage:
     auxiliary: list[AuxiliaryUsage] = field(default_factory=list[AuxiliaryUsage])
 
 
+_CONTINUATION_PARTS = (ToolReturnPart, RetryFeedbackPart)
+_CORE_BOOKKEEPING_PARTS = (
+    CompactionPart,
+    CapabilityLoadDeltaPart,
+    ToolAvailabilityDeltaPart,
+    ModelSettingsDeltaPart,
+    InstructionDeltaPart,
+    InstructionBaselinePart,
+)
+
+
+def _is_core_bookkeeping(part: ModelRequestPart) -> bool:
+    return isinstance(part, _CORE_BOOKKEEPING_PARTS) or (
+        isinstance(part, CapabilityPart) and part.compaction_survival is not None
+    )
+
+
 def starts_turn(request: ModelRequest) -> bool:
-    """Whether `request` starts a turn: it carries no tool return or retry."""
-    return not any(isinstance(part, (ToolReturnPart, RetryFeedbackPart)) for part in request.parts)
+    """Whether `request` starts a turn: no tool return or retry, and not purely core bookkeeping."""
+    if any(isinstance(part, _CONTINUATION_PARTS) for part in request.parts):
+        return False
+    if any(_is_core_bookkeeping(part) for part in request.parts) and all(
+        isinstance(part, SystemPromptPart) or _is_core_bookkeeping(part) for part in request.parts
+    ):
+        return False
+    return True
 
 
 def session_usage(

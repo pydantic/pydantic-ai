@@ -36,6 +36,13 @@ class TerminalTitleState:
     last: str | None = None
 
 
+def recolours(control: str) -> bool:
+    """Whether a forwarded control may change the terminal's colours; titles, notifications and progress do not."""
+    if control.startswith(_TMUX_PREFIX):
+        control = control.removeprefix(_TMUX_PREFIX).replace('\x1b\x1b', '\x1b')
+    return not control.startswith(('\x1b]0;', '\x1b]1;', '\x1b]2;', '\x1b]9;', SAVE_TITLE, RESTORE_TITLE))
+
+
 def _scan_osc(data: str, start: int) -> tuple[bool, int] | None:
     """Classify an OSC starting at `start`: `(forward_to_terminal, next_pos)`, or `None` if unfinished."""
     next_esc = data.find('\x1b', start + 2)
