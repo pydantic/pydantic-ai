@@ -13,8 +13,6 @@ verdict.
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/prompt_injection_defender/)
 
 > [!NOTE]
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](https://pydantic.dev/docs/ai/harness/#version-policy).
-
 ```mermaid
 flowchart TB
     accTitle: Prompt Injection Defender: check tool results for injected instructions
@@ -101,8 +99,7 @@ replaces the rejected result before the model sees it.
   requires the `prompt-injection-defender-ml` extra. On Python 3.15 that extra
   installs pattern detection only, until ONNX Runtime publishes Python 3.15 wheels.
 - `tools`: classify all tools, selected tool names, or tools accepted by a
-  [`ToolSelector`](https://pydantic.dev/docs/ai/api/pydantic-ai/tools/#pydantic_ai.tools.ToolSelector). `tool_filter` is its
-  deprecated name and still works, with a warning.
+  [`ToolSelector`](https://pydantic.dev/docs/ai/api/pydantic-ai/tools/#pydantic_ai.tools.ToolSelector).
   A run that never had a tool named in a `tools` list warns when it ends, naming it, as a typo or a toolset prefix would otherwise leave those calls unscanned with no sign.
 - `on_detection`: run a sync or async callback for each flagged verdict. A
   `ToolReturn` can produce separate verdicts for its return value and additional

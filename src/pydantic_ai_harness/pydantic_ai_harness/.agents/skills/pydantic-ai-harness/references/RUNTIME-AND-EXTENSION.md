@@ -204,7 +204,7 @@ Gotchas:
 
 - Shapes a test sees: when a streamed model request fails, the saved history (default read included)
   ends with an empty or partial-text `ModelResponse`. With `Planning`, each plan tool's `ToolReturnPart`
-  ends with the plan in a `<plan_reminder>` tag and carries
+  ends with the plan and carries
   `metadata={'origin': 'pydantic-ai-harness.planning.plan_reminder.v1', 'plan': ...}`; a `PlanReminderPart`
   (from `pydantic_ai_harness.planning`) records the plan only when the latest plan isn't visible (after
   compaction, say).
@@ -601,7 +601,7 @@ Gotchas: a run raises `UserError` unless its workspace is a writable `LocalWorks
 authored code executes in your process and would bypass a sandbox. A run also raises `UserError` unless
 `ctx.workspace.authority_of(directory)` is `'operator'`, so point `directory` at code the operator controls, not
 a clone or an upload; a directory outside the working directory needs `authority={path: 'operator'}`.
-With `defer_loading=True` these checks refuse each authoring tool call instead. `creation.load_active(workspace)`
+They run in `before_run`, or with `defer_loading=True` in `on_activate` when the capability loads, and again before each authoring tool call. `creation.load_active(workspace)`
 makes them against `workspace` before loading, and only against it, so pass the same workspace as `agent.run(workspace=...)`
 instead of a `LocalWorkspace` capability (for a directory outside the working directory,
 `AuthorityWorkspace(Workspace(LocalWorkspaceBackend('.')), authority={'/abs/path': 'operator'})`); `creation.store.load_active()` has no workspace and skips them, so only

@@ -59,9 +59,15 @@ class _Visitor(SiteVisitor):
         kinds: set[str] = set()
         func = _name(node.func)
         # `_FrameworkNote`, `_StateAnnouncement` and `_RenderedStateStatement` are `SystemPromptPart`s that
-        # `Model.prepare_messages` puts in provider-bound history, and OpenAI's `system_prompt_message` takes its role
-        # from the profile, so a call to any of them speaks in that voice.
-        if func in {'SystemPromptPart', '_FrameworkNote', '_StateAnnouncement', '_RenderedStateStatement'}:
+        # `Model.prepare_messages` puts in provider-bound history, `system_voice` builds one, and OpenAI's
+        # `system_prompt_message` takes its role from the profile, so a call to any of them speaks in that voice.
+        if func in {
+            'SystemPromptPart',
+            'system_voice',
+            '_FrameworkNote',
+            '_StateAnnouncement',
+            '_RenderedStateStatement',
+        }:
             kinds.add(SYSTEM_PART)
         if func == 'system_prompt_message':
             kinds.add(ROLE_LITERAL)

@@ -5,6 +5,8 @@ import gc
 import inspect
 import pickle
 import re
+import runpy
+import sys
 import uuid
 import warnings
 from collections.abc import (
@@ -20,6 +22,7 @@ from collections.abc import (
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
@@ -55,6 +58,7 @@ from pydantic_ai.durable_exec._capability_operation import (
     CapabilityOperationResult,
     ModelRequestContextProjection,
     base_hook_durable_operation,
+    bind_arguments,
     call_declaration,
     collect_capability_operations,
     recover_capability,
@@ -104,6 +108,7 @@ from ..harness._recording_durability import (
     RecordingDurability as HarnessRecordingDurability,
     SerializedContextDurability,
 )
+from ..lazy_hint_utils import lazy_hint_source
 from ..model_lifecycle_utils import LifecycleTrackingModel
 from ..models.conftest import scale_download_limits, serve_text_files
 from .preamble_text import (
@@ -128,6 +133,7 @@ if TYPE_CHECKING:
     from pydantic_ai.durable_exec.prefect._types import default_task_config
     from pydantic_ai.durable_exec.temporal import TemporalDurability
     from pydantic_ai.durable_exec.temporal._transports import _CapabilityOperationParams, _CapabilityOperationTransport
+    from tests.dbos_utils import launch_dbos
 
     dbos_available = prefect_available = temporal_available = False
 else:
@@ -135,10 +141,11 @@ else:
         from dbos import DBOS, DBOSConfig, SetWorkflowID
 
         from pydantic_ai.durable_exec.dbos import DBOSDurability
+        from tests.dbos_utils import launch_dbos
 
         dbos_available = True
     except ImportError:  # pragma: lax no cover
-        DBOS = DBOSConfig = SetWorkflowID = DBOSDurability = cast(Any, None)
+        DBOS = DBOSConfig = SetWorkflowID = DBOSDurability = launch_dbos = cast(Any, None)
         dbos_available = False
 
     try:
@@ -466,6 +473,36 @@ async def test_capability_operation_is_direct_outside_durable_context() -> None:
     assert events == []
     assert built_models == []
     assert not any('__capability__' in name for name, _ in durability.calls)
+
+
+async def test_capability_operation_type_checking_only_hint(tmp_path: Path) -> None:
+    """The run has no durable engine: an engine resolves the operation's hints to declare it, before any call.
+
+    Not a VCR test: binding the operation call is local, so there is no provider exchange to record.
+    """
+    # This module's `from __future__ import annotations` would hide the bug, so the capability has its own.
+    module = tmp_path / 'lazy_capability.py'
+    module.write_text(
+        lazy_hint_source(
+            'from typing import TYPE_CHECKING\n'
+            'from pydantic_ai import RunContext\n'
+            'from pydantic_ai.capabilities import AbstractCapability, durable_operation\n'
+            'if TYPE_CHECKING:\n'
+            '    from decimal import Decimal\n'
+            'class Shouting(AbstractCapability[None]):\n'
+            '    shouted: str | None = None\n'
+            "    @durable_operation(name='shout')\n"
+            '    async def shout(self, word: str, unit: Decimal | None = None) -> str:\n'
+            '        return word.upper()\n'
+            '    async def before_run(self, ctx: RunContext[None]) -> None:\n'
+            "        self.shouted = await self.shout('hi')\n"
+        )
+    )
+    capability = runpy.run_path(str(module))['Shouting']()
+
+    await Agent(TestModel(), capabilities=[capability]).run('test')
+
+    assert capability.shouted == 'HI'
 
 
 async def test_capability_operation_maps_serialization_failure() -> None:
@@ -3542,6 +3579,46 @@ def test_before_model_request_context_parameter_can_have_any_name() -> None:
     assert not collect_capability_operations(Operations())['calculate'].model_request_hook
 
 
+@pytest.mark.skipif(sys.version_info < (3, 12), reason='PEP 695 type alias syntax requires Python 3.12+')
+async def test_durable_operation_with_type_alias_context(create_module: Callable[[str], Any]) -> None:
+    """An aliased `RunContext` on a durable operation is injected as context, not serialized operation input.
+
+    Not a VCR test: `_declaration` classifies the context parameter from the signature at build time,
+    before any model request, and `call_declaration` runs the body in-process.
+    """
+    mod = create_module("""
+from typing import Any
+
+from pydantic_ai import RunContext
+from pydantic_ai.capabilities import AbstractCapability, durable_operation
+
+type Ctx = RunContext[str]
+
+
+class AliasedContextOperation(AbstractCapability[Any]):
+    id = 'aliased_context_operation'
+
+    @durable_operation('greet')
+    async def greet(self, ctx: Ctx, value: int) -> str:
+        return f'{ctx.deps}:{value}'
+""")
+    capability = mod.AliasedContextOperation()
+    declaration = collect_capability_operations(capability)['greet']
+
+    assert declaration.ctx_parameter == 'ctx'
+
+    ctx = RunContext(deps='PREFIX', model=TestModel(), usage=RunUsage())
+    # The context parameter is not part of the operation's serialized input.
+    assert bind_arguments(declaration, ctx=ctx, args=(ctx, 2), kwargs={}) == {'value': 2}
+
+    result = await call_declaration(
+        declaration,
+        capability,
+        params=CapabilityOperationParams(ctx, arguments={'value': 2}),
+    )
+    assert result == 'PREFIX:2'
+
+
 def _define_prepare_capabilities() -> tuple[type[AbstractCapability[Any]], type[AbstractCapability[Any]]]:
     """Define the classes afresh, as Temporal's sandbox does each time it re-imports a workflow module."""
 
@@ -3940,8 +4017,7 @@ def dbos(tmp_path: Any) -> Generator[DBOS, None, None]:
         'name': 'capability_durable_operations',
         'system_database_url': f'sqlite:///{tmp_path / "dbos.sqlite"}',
     }
-    instance = DBOS(config=config)
-    DBOS.launch()
+    instance = launch_dbos(config)
     try:
         yield instance
     finally:

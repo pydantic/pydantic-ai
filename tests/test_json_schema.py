@@ -9,12 +9,18 @@ from copy import deepcopy
 from typing import Any
 
 import pytest
+from dirty_equals import IsPartialDict
 from jsonschema.validators import validator_for
 from pydantic import BaseModel, create_model
 from typing_extensions import TypeAliasType
 
 from pydantic_ai import Agent, ModelMessage, ModelResponse, PromptedOutput, TextPart, Tool, UserError
-from pydantic_ai._json_schema import InlineDefsJsonSchemaTransformer, JsonSchema, JsonSchemaTransformer
+from pydantic_ai._json_schema import (
+    InlineDefsJsonSchemaTransformer,
+    JsonSchema,
+    JsonSchemaTransformer,
+    resolve_json_pointer,
+)
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.profiles.google import GoogleJsonSchemaTransformer, GoogleOpenAPISchemaTransformer
@@ -22,12 +28,17 @@ from pydantic_ai.profiles.meta import meta_model_profile
 from pydantic_ai.profiles.openai import OpenAIJsonSchemaTransformer
 
 from ._inline_snapshot import snapshot
-from .conftest import try_import
+from .conftest import RequestCapture, try_import
 
 with try_import() as provider_imports_successful:
+    import httpx2
+    from openai import AsyncOpenAI
+
+    from pydantic_ai.models.openrouter import OpenRouterModel
     from pydantic_ai.providers.anthropic import AnthropicJsonSchemaTransformer
     from pydantic_ai.providers.bedrock import BedrockJsonSchemaTransformer, BedrockProvider
     from pydantic_ai.providers.openrouter import (
+        OpenRouterProvider,
         _OpenRouterGoogleJsonSchemaTransformer,  # pyright: ignore[reportPrivateUsage]
     )
 
@@ -967,6 +978,26 @@ def test_inline_defs_recursive_ref_root_key_collides_with_a_def():
     assert result['$defs']['Node']['properties']['child'] == {'$ref': '#/$defs/Node'}
 
 
+def test_inline_defs_recursive_root_ref_from_title():
+    """A recursive root with no `$ref` of its own goes under `$defs` by its `title`, which the root `$ref` names as is.
+
+    Providers match a `$ref` to a name as written, so a `%` in the title is not escaped, and the `$ref` resolves
+    because a name as written is looked up first.
+    Unit test: the walker writes the `$ref` before any request is built.
+    """
+    schema: JsonSchema = {
+        'type': 'object',
+        'title': '10%Cash',
+        'properties': {'child': {'$ref': '#/$defs/Node'}},
+        '$defs': {'Node': {'type': 'object', 'properties': {'child': {'$ref': '#/$defs/Node'}}}},
+    }
+
+    result = InlineDefsJsonSchemaTransformer(deepcopy(schema)).walk()
+
+    assert (result['$ref'], set(result['$defs'])) == ('#/$defs/10%Cash', {'Node', '10%Cash'})
+    assert resolve_json_pointer(result, result['$ref']) is not None
+
+
 @pytest.mark.parametrize(
     'json_schema, location',
     [
@@ -979,6 +1010,15 @@ def test_inline_defs_recursive_ref_root_key_collides_with_a_def():
             },
             'definitions.A.properties.x',
             id='through-ref',
+        ),
+        pytest.param(
+            {
+                'type': 'object',
+                'properties': {'a': {'$ref': '#/definitions/A%20B~1C'}},
+                'definitions': {'A B/C': {'type': 'object', 'properties': {'x': 'string'}}},
+            },
+            'definitions.A%20B/C.properties.x',
+            id='through-escaped-ref',
         ),
     ],
 )
@@ -1090,6 +1130,83 @@ MCP_POINTER_REF_SCHEMA: dict[str, Any] = {
             },
             id='escaped-tokens-and-list-index',
         ),
+        pytest.param(
+            {
+                'type': 'object',
+                'properties': {'from address': ADDRESS_SCHEMA, 'to': {'$ref': '#/properties/from%20address'}},
+            },
+            {'type': 'object', 'properties': {'from address': ADDRESS_SCHEMA, 'to': ADDRESS_SCHEMA}},
+            id='percent-encoded-token',
+        ),
+        pytest.param(
+            {
+                'type': 'object',
+                'properties': {
+                    'from address': ADDRESS_SCHEMA,
+                    'from%20address': {'type': 'integer'},
+                    'to': {'$ref': '#/properties/from%20address'},
+                },
+            },
+            {
+                'type': 'object',
+                'properties': {
+                    'from address': ADDRESS_SCHEMA,
+                    'from%20address': {'type': 'integer'},
+                    'to': {'type': 'integer'},
+                },
+            },
+            id='raw-token-wins-over-percent-decoded',
+        ),
+        pytest.param(
+            {
+                'type': 'object',
+                'properties': {
+                    '%20/': ADDRESS_SCHEMA,
+                    ' /': {'type': 'integer'},
+                    '%20~1': {'type': 'boolean'},
+                    'to': {'$ref': '#/properties/%2520%7E1'},
+                },
+            },
+            {
+                'type': 'object',
+                'properties': {
+                    '%20/': ADDRESS_SCHEMA,
+                    ' /': {'type': 'integer'},
+                    '%20~1': {'type': 'boolean'},
+                    'to': ADDRESS_SCHEMA,
+                },
+            },
+            id='percent-decoded-once-before-tilde',
+        ),
+        pytest.param(
+            {
+                'type': 'object',
+                'properties': {
+                    'a/b': ADDRESS_SCHEMA,
+                    'a': {'b': {'type': 'integer'}},
+                    'to': {'$ref': '#/properties/a%2Fb'},
+                },
+            },
+            {
+                'type': 'object',
+                'properties': {
+                    'a/b': ADDRESS_SCHEMA,
+                    'a': {'b': {'type': 'integer'}},
+                    'to': ADDRESS_SCHEMA,
+                },
+            },
+            id='percent-encoded-slash-in-token',
+        ),
+        pytest.param(
+            {'type': 'object', 'properties': {'from': True, 'to': {'$ref': '#/properties/from'}}},
+            {'type': 'object', 'properties': {'from': True, 'to': {}}},
+            id='boolean-true-target',
+        ),
+        pytest.param(
+            {'type': 'object', 'properties': {'from': False, 'to': {'$ref': '#/properties/from'}}},
+            {'type': 'object', 'properties': {'from': False, 'to': {'not': {}}}},
+            id='boolean-false-target',
+        ),
     ],
 )
 def test_inline_defs_resolves_json_pointer_refs(schema: dict[str, Any], expected: dict[str, Any]):
@@ -1185,6 +1302,141 @@ def test_inline_defs_dangling_ref_raises(ref: str):
         UserError, match=f'^Could not find \\$ref definition for {re.escape(ref.removeprefix("#/$defs/"))}$'
     ):
         InlineDefsJsonSchemaTransformer(schema).walk()
+
+
+@pytest.mark.parametrize('name', ['10%Cash', '50%off', 'a%20b'])
+@pytest.mark.parametrize(
+    'keyword,expected',
+    [
+        ('properties', snapshot({'type': 'object', 'properties': {'a': {'const': 'x'}}, 'required': ['a']})),
+        (
+            'not',
+            snapshot(
+                {'type': 'object', 'properties': {'a': {'type': 'string', 'not': {'const': 'x'}}}, 'required': ['a']}
+            ),
+        ),
+    ],
+)
+def test_inline_defs_resolves_a_name_with_percent_as_written(name: str, keyword: str, expected: JsonSchema):
+    """A `$defs` name that holds a `%` is matched as written, as providers match it, also under a keyword the walk skips.
+
+    `10%Cash` is no valid escape and `a%20b` is one for `a b`: the name as written is looked up first, so both resolve.
+    Unit test: the walker inlines the `$ref` before any request is built.
+    """
+    reference: JsonSchema = {'$ref': f'#/$defs/{name}'}
+    field: JsonSchema = reference if keyword == 'properties' else {'type': 'string', 'not': reference}
+    schema: JsonSchema = {
+        'type': 'object',
+        'properties': {'a': field},
+        'required': ['a'],
+        '$defs': {name: {'const': 'x'}},
+    }
+
+    result = InlineDefsJsonSchemaTransformer(schema).walk()
+
+    assert result == expected
+
+
+def test_inline_defs_unwalked_ref_to_literal_percent_name_beside_recursive_def():
+    """An unwalked `$ref` to a definition named with a literal `%XX` keeps its target beside a recursive definition.
+
+    The output check reads the surviving `$ref` as written: the recursive definition it decodes to is a different
+    definition, so the pass that writes the literal target out must still run, as it did before percent-decoding.
+    Unit test: the walker inlines before any request is built.
+    """
+    schema: JsonSchema = {
+        'type': 'object',
+        'properties': {
+            'x': {'$ref': '#/$defs/aAb'},
+            'y': {'not': {'$ref': '#/$defs/a%41b'}},
+        },
+        '$defs': {
+            'a%41b': {'type': 'string'},
+            'aAb': {'type': 'object', 'properties': {'next': {'$ref': '#/$defs/aAb'}}},
+        },
+    }
+
+    result = InlineDefsJsonSchemaTransformer(deepcopy(schema)).walk()
+
+    assert result == snapshot(
+        {
+            '$defs': {
+                'aAb': {'type': 'object', 'properties': {'next': {'$ref': '#/$defs/aAb'}}},
+                'root': {
+                    'type': 'object',
+                    'properties': {
+                        'x': {'type': 'object', 'properties': {'next': {'$ref': '#/$defs/aAb'}}},
+                        'y': {'not': {'type': 'string'}},
+                    },
+                },
+            },
+            '$ref': '#/$defs/root',
+        }
+    )
+
+
+def test_inline_defs_unwalked_nested_pointer_is_not_a_definition_name():
+    """An unwalked multi-token `$ref` is followed as a nested pointer, not decoded whole into a definition name.
+
+    `#/$defs/A/properties/f%41b` (the integer in `A.properties`) must not select the definition literally named
+    `A/properties/fAb`. Unit test: the walker inlines before any request is built.
+    """
+    schema: JsonSchema = {
+        'type': 'object',
+        'properties': {
+            'x': {'$ref': '#/$defs/aAb'},
+            'y': {'not': {'$ref': '#/$defs/A/properties/f%41b'}},
+        },
+        '$defs': {
+            'A': {'type': 'object', 'properties': {'f%41b': {'type': 'integer'}}},
+            'A/properties/fAb': {'type': 'string'},
+            'aAb': {'type': 'object'},
+        },
+    }
+
+    assert InlineDefsJsonSchemaTransformer(deepcopy(schema)).walk() == snapshot(
+        {'type': 'object', 'properties': {'x': {'type': 'object'}, 'y': {'not': {'type': 'integer'}}}}
+    )
+
+
+def test_inline_defs_percent_ref_with_invalid_utf8_bytes_names_no_definition():
+    """`%XX` bytes that are not UTF-8 name no member, so the token is read as written and the `$ref` dangles.
+
+    The valid encoding of U+FFFD is `%EF%BF%BD`. Unit test: the walker raises before any request is built.
+    """
+    schema: JsonSchema = {'$ref': '#/$defs/a%FFb', '$defs': {'a\ufffdb': {'const': 'wrong'}}}
+
+    with pytest.raises(UserError, match=r'^Could not find \$ref definition for a%FFb$'):
+        InlineDefsJsonSchemaTransformer(deepcopy(schema)).walk()
+
+    schema['$ref'] = '#/$defs/a%EF%BF%BDb'
+    assert InlineDefsJsonSchemaTransformer(deepcopy(schema)).walk() == {'const': 'wrong'}
+
+
+def test_inline_defs_resolves_percent_encoded_array_index():
+    """A percent-encoded array index token resolves like the index as written; a leading zero still does not.
+
+    Unit test: the walker inlines before any request is built.
+    """
+    schema: JsonSchema = {
+        'type': 'object',
+        'properties': {'value': {'$ref': '#/x/%30'}},
+        'required': ['value'],
+        'x': [{'const': 'ok'}],
+    }
+
+    assert InlineDefsJsonSchemaTransformer(deepcopy(schema)).walk() == snapshot(
+        {
+            'type': 'object',
+            'properties': {'value': {'const': 'ok'}},
+            'required': ['value'],
+            'x': [{'const': 'ok'}],
+        }
+    )
+
+    schema['properties'] = {'value': {'$ref': '#/x/%30%30'}}
+    with pytest.raises(UserError, match=r'^Could not find \$ref definition for #/x/%30%30$'):
+        InlineDefsJsonSchemaTransformer(deepcopy(schema)).walk()
 
 
 def test_non_inlining_transformer_keeps_json_pointer_refs():
@@ -1724,3 +1976,243 @@ def test_boolean_extra_subschemas_round_trip(type_: str, keyword: str, value: bo
     """Pydantic does not emit these boolean schemas, so exercise the walker directly."""
     schema: JsonSchema = {'type': type_, keyword: value}
     assert InlineDefsJsonSchemaTransformer(schema).walk() == schema
+
+
+def _recursive_node(*refs: str) -> JsonSchema:
+    return {'type': 'object', 'properties': {f'p{index}': {'$ref': ref} for index, ref in enumerate(refs)}}
+
+
+_PERCENT_REF = '#/$defs/X%20Y'
+_PLAIN_REF = '#/$defs/X Y'
+_PERCENT_NODE = _recursive_node(_PERCENT_REF)
+_PLAIN_NODE = _recursive_node(_PLAIN_REF)
+
+
+@pytest.mark.parametrize(
+    'schema,expected',
+    [
+        pytest.param(
+            {'$ref': _PERCENT_REF, '$defs': {'X Y': _PERCENT_NODE}},
+            {'$ref': _PERCENT_REF, '$defs': {'X Y': _PERCENT_NODE, 'X%20Y': _PERCENT_NODE}},
+            id='root',
+        ),
+        pytest.param(
+            {'type': 'object', 'properties': {'a': {'$ref': _PERCENT_REF}}, '$defs': {'X Y': _PERCENT_NODE}},
+            {
+                '$ref': '#/$defs/root',
+                '$defs': {
+                    'X Y': _PERCENT_NODE,
+                    'X%20Y': _PERCENT_NODE,
+                    'root': {'type': 'object', 'properties': {'a': _PERCENT_NODE}},
+                },
+            },
+            id='nested',
+        ),
+        pytest.param(
+            {'$ref': _PERCENT_REF, '$defs': {'X Y': _recursive_node(_PERCENT_REF, _PLAIN_REF)}},
+            {
+                '$ref': _PERCENT_REF,
+                '$defs': {
+                    'X Y': _recursive_node(_PERCENT_REF, _PLAIN_REF),
+                    'X%20Y': _recursive_node(_PERCENT_REF, _PLAIN_REF),
+                },
+            },
+            id='two-spellings',
+        ),
+        pytest.param(
+            {
+                'type': 'object',
+                'properties': {'a': {'$ref': _PERCENT_REF}, 'b': {'$ref': _PLAIN_REF}},
+                '$defs': {'X Y': _PLAIN_NODE, 'X%20Y': _PERCENT_NODE},
+            },
+            {
+                '$ref': '#/$defs/root',
+                '$defs': {
+                    'X Y': _PLAIN_NODE,
+                    'X%20Y': _PERCENT_NODE,
+                    'root': {'type': 'object', 'properties': {'a': _PERCENT_NODE, 'b': _PLAIN_NODE}},
+                },
+            },
+            id='both-defined-unchanged',
+        ),
+        pytest.param(
+            {'title': 'X%20Y', **_PERCENT_NODE, '$defs': {'X Y': _PERCENT_NODE}},
+            {
+                '$ref': '#/$defs/X%20Y_root',
+                '$defs': {
+                    'X Y': _PERCENT_NODE,
+                    'X%20Y': _PERCENT_NODE,
+                    'X%20Y_root': {'title': 'X%20Y', 'type': 'object', 'properties': {'p0': _PERCENT_NODE}},
+                },
+            },
+            id='title-is-the-spelling',
+        ),
+        pytest.param(
+            {'title': 'X%20Y', **_PLAIN_NODE, '$defs': {'X Y': _PLAIN_NODE}},
+            {
+                '$ref': '#/$defs/X%20Y',
+                '$defs': {
+                    'X Y': _PLAIN_NODE,
+                    'X%20Y': {'title': 'X%20Y', 'type': 'object', 'properties': {'p0': _PLAIN_NODE}},
+                },
+            },
+            id='title-without-a-percent-ref-unchanged',
+        ),
+        pytest.param(
+            {'type': 'object', 'properties': {}, 'not': {'$ref': _PERCENT_REF}, '$defs': {'X Y': _PERCENT_NODE}},
+            {
+                '$ref': '#/$defs/root',
+                '$defs': {
+                    'X Y': _PERCENT_NODE,
+                    'X%20Y': _PERCENT_NODE,
+                    'root': {'type': 'object', 'properties': {}, 'not': _PERCENT_NODE},
+                },
+            },
+            id='not-written-out-by-second-pass',
+        ),
+        pytest.param(
+            {
+                'type': 'object',
+                'properties': {'a': {'$ref': _PLAIN_REF}},
+                '$defs': {'X Y': {**_PLAIN_NODE, 'not': {'$ref': _PERCENT_REF}}},
+            },
+            {
+                '$ref': '#/$defs/root',
+                '$defs': {
+                    'X Y': {**_PLAIN_NODE, 'not': {'$ref': _PERCENT_REF}},
+                    'X%20Y': {**_PLAIN_NODE, 'not': {'$ref': _PERCENT_REF}},
+                    'root': {
+                        'type': 'object',
+                        'properties': {'a': {**_PLAIN_NODE, 'not': {'$ref': _PERCENT_REF}}},
+                    },
+                },
+            },
+            id='not-inside-recursive-definition',
+        ),
+        pytest.param(
+            {'$ref': '#/$defs/a%2Fb', '$defs': {'a/b': _recursive_node('#/$defs/a%2Fb')}},
+            {
+                '$ref': '#/$defs/a%2Fb',
+                '$defs': {'a/b': _recursive_node('#/$defs/a%2Fb'), 'a%2Fb': _recursive_node('#/$defs/a%2Fb')},
+            },
+            id='encoded-slash',
+        ),
+        pytest.param(
+            {
+                '$ref': '#/$defs/100%2525',
+                '$defs': {'100%25': _recursive_node('#/$defs/100%2525'), '100%': {'type': 'string'}},
+            },
+            {
+                '$ref': '#/$defs/100%2525',
+                '$defs': {
+                    '100%25': _recursive_node('#/$defs/100%2525'),
+                    '100%2525': _recursive_node('#/$defs/100%2525'),
+                },
+            },
+            id='encoded-percent',
+        ),
+    ],
+)
+def test_inline_defs_percent_spelled_recursive_ref(schema: JsonSchema, expected: JsonSchema):
+    """A `$ref` that stays is matched by providers as written, so its spelling has to name a definition.
+
+    Not a VCR test: a cassette matches on method and URI, so only a direct walk pins the schema.
+    """
+    original = deepcopy(schema)
+    transformer = InlineDefsJsonSchemaTransformer(schema)
+    assert transformer.walk() == expected
+    assert transformer.walk() == expected
+    assert schema == original
+
+
+def test_inline_defs_percent_spelling_copy_past_the_size_limit(monkeypatch: pytest.MonkeyPatch):
+    """A copy that would pass `MAX_INLINED_SCHEMA_VALUES` is left out rather than raising.
+
+    Not a VCR test: a cassette matches on method and URI, so only a direct walk pins the schema.
+    """
+    schema: JsonSchema = {'$ref': _PERCENT_REF, '$defs': {'X Y': _PERCENT_NODE}}
+    # One inlining of the definition counts 6 values, and its copy another 6.
+    monkeypatch.setattr('pydantic_ai._json_schema.MAX_INLINED_SCHEMA_VALUES', 11)
+    assert InlineDefsJsonSchemaTransformer(schema).walk() == {'$ref': _PERCENT_REF, '$defs': {'X Y': _PERCENT_NODE}}
+
+
+def test_inline_defs_percent_ref_left_in_place_never_binds_to_the_root(monkeypatch: pytest.MonkeyPatch):
+    """When the definition can't be written out, a root titled with its name moves aside rather than being copied.
+
+    Not a VCR test: a cassette matches on method and URI, so only a direct walk pins the schema.
+    """
+    recursive = {'type': 'object', 'properties': {'n': {'$ref': '#/$defs/N'}}}
+    schema: JsonSchema = {
+        'title': 'X Y',
+        **recursive,
+        'not': {'$ref': _PERCENT_REF},
+        '$defs': {'X Y': {'enum': list(range(100))}, 'N': recursive},
+    }
+    # Room for the walk and for a copy of the root, not for writing out the definition under `not`.
+    monkeypatch.setattr('pydantic_ai._json_schema.MAX_INLINED_SCHEMA_VALUES', 60)
+    assert InlineDefsJsonSchemaTransformer(schema).walk() == {
+        '$ref': '#/$defs/X Y_root',
+        '$defs': {
+            'N': recursive,
+            'X Y_root': {
+                'title': 'X Y',
+                'type': 'object',
+                'properties': {'n': recursive},
+                'not': {'$ref': _PERCENT_REF},
+            },
+        },
+    }
+
+
+@pytest.mark.skipif(not provider_imports_successful(), reason='openai not installed')
+async def test_openrouter_recursive_percent_encoded_ref_names_a_definition(
+    allow_model_requests: None, request_capture: RequestCapture
+) -> None:
+    """A tool schema's `$ref` that stays is sent as written, beside a definition under that spelling.
+
+    Not a VCR test: the claim is about the outbound body.
+    """
+
+    def handler(_: httpx2.Request) -> httpx2.Response:
+        completion = {
+            'id': 'gen-1',
+            'object': 'chat.completion',
+            'created': 1704067200,
+            'model': 'qwen/qwen3-coder',
+            'provider': 'Qwen',
+            'choices': [{'index': 0, 'finish_reason': 'stop', 'message': {'role': 'assistant', 'content': 'Done.'}}],
+        }
+        return httpx2.Response(200, json=completion)
+
+    def record() -> None:
+        raise NotImplementedError
+
+    node = {'type': 'object', 'properties': {'child': {'$ref': '#/$defs/X%20Y'}}}
+    schema = {'type': 'object', 'properties': {'a': {'$ref': '#/$defs/X%20Y'}}, '$defs': {'X Y': node}}
+
+    async with AsyncOpenAI(
+        api_key='test',
+        base_url='https://openrouter.example/api/v1',
+        max_retries=0,
+        http_client=request_capture.http_client(transport=httpx2.MockTransport(handler)),
+    ) as client:
+        model = OpenRouterModel('qwen/qwen3-coder', provider=OpenRouterProvider(openai_client=client))
+        tool = Tool.from_schema(record, name='record', description=None, json_schema=schema)
+        await Agent(model, tools=[tool]).run('Record it.')
+
+    assert request_capture.body('/chat/completions')['tools'] == [
+        IsPartialDict(
+            function=IsPartialDict(
+                parameters=snapshot(
+                    {
+                        '$ref': '#/$defs/root',
+                        '$defs': {
+                            'X Y': node,
+                            'X%20Y': node,
+                            'root': {'type': 'object', 'properties': {'a': node}},
+                        },
+                    }
+                )
+            )
+        )
+    ]

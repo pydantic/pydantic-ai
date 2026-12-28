@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import itertools
 import json
 import re
 import secrets
@@ -20,7 +21,7 @@ from typing_extensions import TypedDict
 from pydantic_ai._enqueue import register_acted_on_metadata
 from pydantic_ai._run_context import set_permission_layers  # Private core waiver, #18151.
 from pydantic_ai._utils import is_str_dict
-from pydantic_ai.capabilities import AbstractCapability, DurableTraits, ValidatedToolArgs
+from pydantic_ai.capabilities import AbstractCapability, DurableTraits, ValidatedToolArgs, WrapperCapability
 from pydantic_ai.capabilities.abstract import leaf_capabilities
 from pydantic_ai.durable_exec import DurableRunContext
 from pydantic_ai.durable_exec._patches import replay_patched
@@ -45,7 +46,6 @@ from pydantic_ai.tools import (
 )
 from pydantic_ai.toolsets import DynamicToolset
 from pydantic_ai.workspaces import Workspace, WorkspaceError, WorkspacePaths, WorkspaceRef
-from pydantic_ai_harness._capabilities import wrapper_chain
 from pydantic_ai_harness._ipython_code_mode_kinds import IPYTHON_RUN_CODE_KIND
 from pydantic_ai_harness._judge import SerializableToolSelector
 from pydantic_ai_harness._shell_command import shell_command, shell_command_arg
@@ -116,7 +116,29 @@ DEFAULT_ASK_COMMANDS: tuple[str, ...] = (
 )
 """Regular expressions for the commands `'auto'` asks about: forced or recursive deletes, `git push` and
 history rewrites, `sudo`, network clients, and package installs. Each is searched for anywhere in the command,
-ignoring case. A program's name may end in a Windows suffix such as `.exe`, or be quoted, as in `git.exe push`."""
+ignoring case, and again with the options `git` takes before its subcommand removed, so `git -C repo push` asks.
+A command in a form that removal does not follow, such as an unquoted `$(git rev-parse --show-toplevel)` value, can
+still hide the subcommand. A program's name may end in a Windows suffix such as `.exe`, or be quoted, as in
+`git.exe push`."""
+
+_GIT_VALUE_OPTIONS = r'-[Cc]|--(?:git-dir|work-tree|namespace|config-env|attr-source|shallow-file|super-prefix)'
+"""The options `git` takes before its subcommand whose value is the next word, as in `-C repo` or `--git-dir .git`."""
+_GIT_GLOBAL_OPTIONS = tuple(
+    re.compile(
+        rf'((?<!\.)\bgit{_PROGRAM_END})(?:\s++(?:(?:{_GIT_VALUE_OPTIONS})\s++(?:{part})++|-(?:{part})++))++\s*+',
+        re.IGNORECASE,
+    )
+    for part in (
+        r"""[^\s"'\\;&|<>]|\\.|"(?:[^"\\]|\\.)*+"|'[^']*'""",
+        r"""[^\s"';&|<>]|"[^"]*"|'[^']*'""",
+    )
+)
+"""`git` and one or more options before its subcommand, each with its value when it takes one, quoted or not.
+
+The first pattern reads a backslash as escaping the next character, as POSIX shells do, and the second as part of a
+value, as in the Windows path `C:\\repo\\`. Any other option counts as taking no value, and `.git` is a folder, not
+the program. Every repeat is possessive, so each word has one reading and a command is read once, in linear time.
+"""
 
 _REVIEW_REASON = 'Auto mode asks about this command: no rule allows it, and no review cleared it.'
 _TOOL_REVIEW_REASON = 'Auto mode asks about this tool call: no rule allows it, and no review cleared it.'
@@ -364,6 +386,12 @@ class Permissions(AbstractCapability[AgentDepsT]):
 
     Each is searched for as written and ignoring case, as macOS and Windows find programs by default, so `GIT push`
     asks like `git push`.
+
+    Each is also searched for in the command with the options `git` takes before its subcommand removed, so
+    `git -C repo push` asks like `git push`. A command in a form that removal does not follow, such as an unquoted
+    `$(git rev-parse --show-toplevel)` value, can still hide the subcommand. A pattern that exempts a spelling with a
+    negative lookahead, such as `^(?!git -C repo status$).+`, does not exempt the command without the options, so that
+    command asks.
     """
 
     review: Callable[[RunContext[AgentDepsT], ToolCallPart], Awaitable[bool]] | None = field(
@@ -862,7 +890,10 @@ class Permissions(AbstractCapability[AgentDepsT]):
         if mode == 'read-only' and not allowed:
             reason = f'{label} asks before every {what}.'
             return _Asked(action='command', subject=command, reason=reason, person_only=ceiling)
-        if any(pattern.search(command) for pattern in self._patterns):
+        # `git -C repo --no-pager push` runs `git push`, so each pattern also sees the command without those options.
+        # The space keeps what follows them a word of its own, as in `git -C repo"push`.
+        readings = dict.fromkeys((command, *(options.sub(r'\1 ', command) for options in _GIT_GLOBAL_OPTIONS)))
+        if any(pattern.search(reading) for reading, pattern in itertools.product(readings, self._patterns)):
             reason = f'{label} asks before {what}s that delete, push, install, or reach the network.'
             return _Asked(action='command', subject=command, reason=reason, person_only=ceiling)
         return None
@@ -1500,7 +1531,7 @@ def inherited_managed_permissions(ctx: RunContext[AgentDepsT]) -> list[Permissio
     delegate's run context.
 
     Inside a durable unit, whose context carries the agent but not the run's capabilities, the layer the delegating
-    call carried in its arguments is added to the agent's own, each its own `Permissions`, so what was carried can
+    call carried into the unit is added to the agent's own, each its own `Permissions`, so what was carried can
     only narrow the agent's current limits. A `max_mode` function the unit's context can't answer reads as
     `'read-only'`.
     """
@@ -1531,9 +1562,11 @@ def inherited_managed_permissions(ctx: RunContext[AgentDepsT]) -> list[Permissio
 def _permissions(capabilities: Iterable[AbstractCapability[AgentDepsT]]) -> Iterator[Permissions[AgentDepsT]]:
     """Each `Permissions` among `capabilities`, wrapped or not."""
     for capability in capabilities:
-        for candidate in wrapper_chain(capability):
+        candidate: AbstractCapability[AgentDepsT] | None = capability
+        while candidate is not None:
             if isinstance(candidate, Permissions):
                 yield candidate
+            candidate = candidate.wrapped if isinstance(candidate, WrapperCapability) else None
 
 
 def _run_capabilities(ctx: RunContext[AgentDepsT]) -> tuple[Iterable[AbstractCapability[AgentDepsT]], bool]:

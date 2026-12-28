@@ -14,6 +14,7 @@ from datetime import date
 
 import httpx2
 import pytest
+from _pytest.config import apply_warning_filters
 from inline_snapshot import snapshot
 
 from pydantic_ai import Agent, DeprecatedModelWarning, ModelAPIError, ModelDeprecation
@@ -24,7 +25,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
 
 from .. import conftest as tests_conftest
-from ..conftest import ignore_deprecated_models_in_recordings, try_import
+from ..conftest import deprecated_model_warning_filters, try_import
 
 with try_import() as imports_successful:
     from anthropic import (
@@ -426,16 +427,20 @@ def test_recording_a_deprecated_model_fails(monkeypatch: pytest.MonkeyPatch):
 
     Recording a test against one of them fails, so the test moves to a current model before it's re-recorded.
     """
-    monkeypatch.setattr(tests_conftest, 'DEPRECATED_MODELS_IN_RECORDINGS', (GPT,))
+    monkeypatch.setattr(tests_conftest, 'DEPRECATED_MODELS_IN_RECORDINGS', (GPT, 'anthropic.claude-v1:0'))
     model = OpenAIChatModel(GPT, provider=OpenAIProvider(api_key='mock-api-key'))
 
     with warnings.catch_warnings():
         warnings.simplefilter('error')
-        ignore_deprecated_models_in_recordings('none')
+        apply_warning_filters(deprecated_model_warning_filters('none'), ())
         model.prepare_request(None, ModelRequestParameters())
+        warnings.warn(f"The model '{GPT}' is deprecated", DeprecationWarning)
+        warnings.warn("The model 'anthropic.claude-v1:0' is deprecated", DeprecationWarning)
 
     with warnings.catch_warnings():
         warnings.simplefilter('error')
-        ignore_deprecated_models_in_recordings('rewrite')
+        apply_warning_filters(deprecated_model_warning_filters('rewrite'), ())
         with pytest.raises(DeprecatedModelWarning, match="Model 'openai:gpt-retiring' is deprecated"):
             model.prepare_request(None, ModelRequestParameters())
+        with pytest.raises(DeprecationWarning, match="The model 'gpt-retiring' is deprecated"):
+            warnings.warn(f"The model '{GPT}' is deprecated", DeprecationWarning)

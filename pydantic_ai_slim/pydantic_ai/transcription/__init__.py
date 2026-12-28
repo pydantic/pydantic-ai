@@ -66,6 +66,8 @@ KnownTranscriptionModelName = TypeAliasType(
         'cohere:cohere-transcribe-2.0',
         'cohere:cohere-transcribe-2.0-nano',
         'cohere:cohere-transcribe-03-2026',
+        'fishaudio:transcribe-2-pro',
+        'fishaudio:transcribe-1-pro',
     ],
 )
 """Known model names that can be used with the `model` parameter of [`Transcriber`][pydantic_ai.transcription.Transcriber].
@@ -137,6 +139,14 @@ def infer_transcription_model(
             provider_factory(provider_name), CohereProvider, 'CohereTranscriptionModel', 'cohere'
         )
         return CohereTranscriptionModel(model_name, provider=provider)
+    if model_kind == 'fishaudio':
+        from ..providers.fishaudio import FishAudioProvider
+        from .fishaudio import FishAudioTranscriptionModel
+
+        provider = _require_provider(
+            provider_factory(provider_name), FishAudioProvider, 'FishAudioTranscriptionModel', 'fishaudio'
+        )
+        return FishAudioTranscriptionModel(model_name, provider=provider)
 
     # `openai-chat` / `openai-responses` aren't listed: there's no chat-vs-responses split for the
     # transcriptions API, and `normalize_gateway_provider` returns `gateway/openai` as `openai`.

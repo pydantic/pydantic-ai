@@ -8,6 +8,9 @@ from typing_extensions import TypedDict
 from ._http import legacy_httpx
 
 if TYPE_CHECKING:
+    # TODO(v3): type `timeout` as `float | httpx2.Timeout`. Without legacy `httpx`, type checkers resolve this
+    # import to `Any`, so `ModelSettings['timeout']` accepts any value (#16378). Before v3, a fix would break code
+    # that passes or reads an `httpx.Timeout`, or make `httpx` a required dependency again.
     from httpx import Timeout
 else:
     # Legacy HTTPX is optional: without it no `Timeout` instance can reach `ModelSettings`, so the
@@ -206,7 +209,8 @@ class ModelSettings(TypedDict, total=False):
 
     * OpenAI
     * Anthropic (not sent with thinking, unless it is `1`)
-    * Google
+    * Google (not sent for Gemini 3.5 Flash and 3.5 Flash-Lite on the Gemini API, or for Gemini 3.6 Flash,
+      3.7 Flash, 3.8 Flash or Gemini 4 models, which Google documents as ignoring it)
     * Groq
     * Cohere
     * Mistral
@@ -240,7 +244,8 @@ class ModelSettings(TypedDict, total=False):
     * OpenAI
     * Anthropic (not sent below `0.95` with thinking, nor together with a temperature on Claude Haiku 4.5,
       Sonnet 4.5 and 4.6, and Opus 4.5 and 4.6)
-    * Google
+    * Google (not sent for Gemini 3.5 Flash and 3.5 Flash-Lite on the Gemini API, or for Gemini 3.6 Flash,
+      3.7 Flash, 3.8 Flash or Gemini 4 models, which Google documents as ignoring it)
     * Groq
     * Cohere
     * Mistral
@@ -270,6 +275,8 @@ class ModelSettings(TypedDict, total=False):
 
     * Anthropic (not sent with thinking)
     * Google GenerateContent
+      (not sent for Gemini 3.5 Flash and 3.5 Flash-Lite on the Gemini API, or for Gemini 3.6 Flash,
+      3.7 Flash, 3.8 Flash or Gemini 4 models, which Google documents as ignoring it)
     * Cohere
     * Bedrock (Anthropic and Amazon Nova models only, and not with thinking on Claude)
     """
@@ -382,8 +389,14 @@ class ModelSettings(TypedDict, total=False):
       text added. Models then follow a `<system>`-tagged change less reliably. The lookalike notes are still added.
 
     A model with a native mid-conversation system role gets a shorter announcement as a system message in the
-    first request with a frame or a note, with `'when_needed'` and `'always'` alike, and none with `'never'`. The
-    setting is applied by Pydantic AI for every model and is not sent to the provider. See
+    first request with a frame or a note, with `'when_needed'` and `'always'` alike, and none with `'never'`.
+
+    When [another provider's native tool calls](../message-history.md#sending-history-to-another-provider)
+    are sent as function tool calls, both `'when_needed'` and `'always'` announce them before
+    the first such response. Models with a native mid-conversation system role get a system message. Other
+    models get a `<system>` block in a user message. `'never'` omits this announcement too.
+
+    Pydantic AI applies this setting for every model without sending it to the provider. See
     [When the announcement is sent](../message-history.md#when-the-announcement-is-sent).
     """
 

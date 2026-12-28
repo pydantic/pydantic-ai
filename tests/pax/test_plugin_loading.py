@@ -31,7 +31,7 @@ from pydantic_ai.capabilities import (
     HandleDeferredToolCalls,
     on_event,
 )
-from pydantic_ai.exceptions import ApprovalRequired
+from pydantic_ai.exceptions import ApprovalRequired, UserError
 from pydantic_ai.messages import (
     InstructionPart,
     ModelMessage,
@@ -76,6 +76,7 @@ from pydantic_ai_pax.runtime.plugin_loading import (
 from pydantic_ai_pax.runtime.process import PaxProcess
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 from tests.conftest import no_leaked_tasks
+from tests.harness._recording_durability import RecordingDurability
 
 GREETER = '''
 from pydantic_ai.capabilities import Capability
@@ -1303,6 +1304,33 @@ def test_loading_plugins_offers_nothing_outside_a_session() -> None:
     assert load_plugin(PluginLoadingPlugin, host).capabilities == ()
 
 
+async def test_a_durable_agent_refuses_plugin_loading(tmp_path: Path) -> None:
+    """Not a VCR test: `load_plugin` reads live plugin toolsets and tasks, which a durable unit can't rebuild."""
+    loader = PluginLoader[None](
+        store=SettingsStore(tmp_path / 'config.db'),
+        console=Console(file=io.StringIO()),
+        commands=Commands(),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
+        workspace=lambda: tmp_path,
+    )
+    message = (
+        '`LoadAuthoredPlugin` does not support durable execution with recording: plugins loaded into the live '
+        'session, and the tasks serving their tools, cannot survive unit replay or worker restart. '
+        'Use it on an agent that runs outside the journal.'
+    )
+    with pytest.raises(UserError, match=f'^{re.escape(message)}$'):
+        Agent(
+            TestModel(),
+            name='plugin_loading',
+            capabilities=[LoadAuthoredPlugin(loader), RecordingDurability()],
+            deps_type=type(None),
+        )
+    # Pax adds it to each run, so a durable agent refuses it there too.
+    agent = Agent(TestModel(), name='plugin_loading', capabilities=[RecordingDurability()], deps_type=type(None))
+    with pytest.raises(UserError, match=f'^{re.escape(message)}$'):
+        await agent.run('Load my plugin.', capabilities=[LoadAuthoredPlugin(loader)])
+
+
 async def test_appended_instructions_mark_parts_and_functions_to_append() -> None:
     def later(ctx: RunContext[None]) -> str:
         return 'later'
@@ -1343,7 +1371,7 @@ def test_forgetting_a_failed_start_keeps_the_plugin_another_load_shared(tmp_path
 async def test_model_loaded_instructions_use_only_the_deferred_group(tmp_path: Path) -> None:
     script, _, loader = await converse(tmp_path, live=True, source=GREETER.replace(', tools=[greet]', ''))
     assert len(set(script.instructions)) == 1
-    assert 'capability:plugin_greeter"' in str(script.requests[-1].parts)
+    assert 'capability:pax_plugin_greeter"' in str(script.requests[-1].parts)
     group, _ = drop_ins(loader)
     assert not callable(group)
     assert isinstance(group, CombinedCapability)

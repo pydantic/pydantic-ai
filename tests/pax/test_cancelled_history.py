@@ -13,8 +13,8 @@ import anyio
 import pytest
 
 from pydantic_ai import Agent, AgentStreamEvent, ModelRequestContext, PartDeltaEvent, RunContext
-from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, NativeCompaction
-from pydantic_ai.exceptions import ModelHTTPError, ModelQuotaExceededError
+from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, ModelFallback, NativeCompaction
+from pydantic_ai.exceptions import FallbackExceptionGroup, ModelHTTPError, ModelQuotaExceededError
 from pydantic_ai.messages import (
     CompactionPart,
     ModelMessage,
@@ -25,6 +25,8 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
+from pydantic_ai.models import Model
+from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
@@ -139,9 +141,7 @@ async def test_a_failed_turn_keeps_its_tool_results_without_a_store() -> None:
     assert [(type(m).__name__, m.state, [type(p).__name__ for p in m.parts]) for m in session.messages] == [
         ('ModelRequest', 'complete', ['UserPromptPart']),
         ('ModelResponse', 'complete', ['ToolCallPart']),
-        ('ModelRequest', 'complete', ['ToolReturnPart']),
-        ('ModelResponse', 'interrupted', []),
-        ('ModelRequest', 'complete', ['TurnFailurePart']),
+        ('ModelRequest', 'interrupted', ['ToolReturnPart', 'TurnFailurePart']),
     ]
     result = await session.prompt('continue')
     assert result.output == 'done'
@@ -312,6 +312,7 @@ async def _openai_codex(messages: list[ModelMessage], info: AgentInfo) -> AsyncI
                         'param': f'input[{index}].arguments',
                         'code': 'string_above_max_length',
                     },
+                    provider_error_code='string_above_max_length',
                 )
     yield 'continuing'
 
@@ -370,8 +371,111 @@ async def test_continue_after_oversized_tool_call_arguments(interrupted: bool) -
     assert calls and all(isinstance(call, RunCodeCallPart) and len(call.args_as_json_str()) <= LIMIT for call in calls)
 
 
+@pytest.mark.moves_cache_prefix(reason='the rejected request was never cached; the retry sends a clamped call')
+@pytest.mark.parametrize('call_tool', [False, True])
+@pytest.mark.parametrize('fallback', [None, 'capability', 'model'])
+async def test_a_rejected_string_is_clamped_further_and_sent_again(fallback: str | None, call_tool: bool) -> None:
+    """Not a VCR test: an oversized call would make an unwieldy cassette; `_openai_codex` replays OpenAI's 400 body."""
+    requests: list[str] = []
+
+    async def main(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        requests.append('main rejected')
+        async for text in _openai_codex(messages, info):
+            requests[-1] = 'main accepted'
+            if call_tool and requests.count('main accepted') == 1:
+                yield {0: DeltaToolCall(name='look', json_args='{}', tool_call_id='call_2')}
+            else:
+                yield text
+
+    async def other(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        requests.append('other failed')
+        raise ModelHTTPError(400, 'other')
+        yield ''  # pragma: no cover
+
+    model: Model = FunctionModel(stream_function=main)
+    fallback_model = FunctionModel(stream_function=other)
+    agent = Agent(
+        FallbackModel(model, fallback_model) if fallback == 'model' else model,
+        deps_type=type(None),
+        capabilities=[ModelFallback(fallback_model)] if fallback == 'capability' else [],
+    )
+
+    @agent.tool_plain
+    def look() -> str:
+        return 'seen'
+
+    call = RunCodeCallPart('run_code', {'code': 'x' * 20_000}, tool_call_id='call_1')
+    history = _history(interrupted=False)
+    history[1] = ModelResponse(parts=[call])
+    session = Session(agent, deps=None, message_history=history)
+
+    assert (await session.prompt('continue')).output == 'continuing'
+    # A `ModelFallback` never moves on: the model that rejected the string gets the clamped one.
+    rejected = ['main rejected', *(['other failed'] if fallback == 'model' else [])]
+    assert requests == [*rejected, *['main accepted'] * (1 + call_tool)]
+    # The history keeps the clamped call, so the next turn isn't rejected.
+    requests.clear()
+    await session.prompt('again')
+    assert requests == ['main accepted'] * (1 + call_tool)
+
+
+@pytest.mark.moves_cache_prefix(reason='the rejected request was never cached; the retry sends a clamped call')
+@pytest.mark.parametrize('long_call', [False, True])
+async def test_a_rejected_string_the_clamp_leaves_alone_fails_the_turn_and_keeps_the_history(long_call: bool) -> None:
+    """Not a VCR test: it counts requests, and the rejected string is the user prompt, which is never clamped."""
+    requests: list[int] = []
+
+    async def reject(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        requests.append(len(messages))
+        raise ModelHTTPError(400, 'gpt-6.3-astra', provider_error_code='string_above_max_length')
+        yield ''  # pragma: no cover
+
+    history = _history(interrupted=False)
+    if long_call:
+        history[1] = ModelResponse(parts=[RunCodeCallPart('run_code', {'code': 'x' * 20_000}, tool_call_id='call_1')])
+    agent = Agent(FunctionModel(stream_function=reject), deps_type=type(None))
+    session = Session(agent, deps=None, message_history=history)
+
+    with pytest.raises(ModelHTTPError):
+        await session.prompt('x' * 15_000)
+    assert len(requests) == 1 + long_call
+    assert session.messages[: len(history)] == history
+
+
+@pytest.mark.moves_cache_prefix(reason='the rejected request was never cached; the fallback gets the whole call')
+@pytest.mark.parametrize('retry_code', ['string_above_max_length', None])
+async def test_a_clamp_that_did_not_help_is_not_kept_for_the_fallback_model(retry_code: str | None) -> None:
+    """Not a VCR test: it pins what the fallback model is sent, and the error the clamped retry gets."""
+    codes = ['string_above_max_length', retry_code]
+    sent: list[ModelMessage] = []
+
+    async def reject(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        raise ModelHTTPError(400, 'gpt-6.3-astra', provider_error_code=codes.pop(0))
+        yield ''  # pragma: no cover
+
+    async def accept(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        sent.extend(messages)
+        yield 'continuing'
+
+    history = _history(interrupted=False)
+    call = RunCodeCallPart('run_code', {'code': 'x' * 20_000}, tool_call_id='call_1')
+    history[1] = ModelResponse(parts=[call])
+    agent = Agent(
+        FunctionModel(stream_function=reject),
+        deps_type=type(None),
+        capabilities=[ModelFallback(FunctionModel(stream_function=accept))],
+    )
+    session = Session(agent, deps=None, message_history=history)
+
+    assert (await session.prompt('x' * 15_000)).output == 'continuing'
+    assert not codes
+    assert sent[1].parts == [call]
+    assert session.messages[: len(history)] == history
+
+
 @pytest.mark.usefixtures('small_limit')
-async def test_compact_after_oversized_tool_call_arguments() -> None:
+@pytest.mark.parametrize('rejects', [False, True])
+async def test_compact_after_oversized_tool_call_arguments(rejects: bool, monkeypatch: pytest.MonkeyPatch) -> None:
     """Not a VCR test: it pins the history `/compact` hands the provider's compaction, which no cassette records."""
     sent: list[int] = []
 
@@ -388,13 +492,20 @@ async def test_compact_after_oversized_tool_call_arguments() -> None:
                 for part in message.parts
                 if isinstance(part, ToolCallPart)
             )
+            if sent[-1] > LIMIT:
+                raise ModelHTTPError(400, 'test', provider_error_code='string_above_max_length')
             return ModelResponse(parts=[CompactionPart(content='gist', provider_name='test')])
 
-    session = Session(Agent(NativeCompacting()), deps=None, message_history=_history(interrupted=False))
+    history = _history(interrupted=False)
+    if rejects:
+        # Under the session's own limit, but over the provider's.
+        monkeypatch.setattr('pydantic_ai_pax.runtime.session.ClampOversizedParts', ClampOversizedParts)
+        history[1] = ModelResponse(parts=[RunCodeCallPart('run_code', {'code': 'x' * 20_000}, tool_call_id='call_1')])
+    session = Session(Agent(NativeCompacting()), deps=None, message_history=history)
 
     await session.compact_history(capabilities=[NativeCompaction()])
 
-    assert sent and max(sent) <= LIMIT
+    assert len(sent) == 1 + rejects and sent[-1] <= LIMIT
 
 
 async def test_compact_beside_a_sole_group_adds_no_clamp(tmp_path: Path) -> None:
@@ -538,6 +649,36 @@ async def test_failed_parent_turn_persists_framework_failure_notice_and_reaches_
     ]
     assert [str(p.content) for p in unclassified_parts] == ['The previous turn failed (RuntimeError).']
     assert 'SECRET_TOOL_NAME_IN_EXC' not in str(unclassified_parts[0].content)
+
+
+async def test_a_turn_whose_whole_chain_is_out_of_quota_says_so_and_cools_each_model_down(tmp_path: Path) -> None:
+    """A session on a chain records each model's own cooldown, and its failure notice names the quota.
+
+    Not a VCR test: the quota errors are scripted.
+    """
+    resets = {'a@work:x': 3600, 'a:x': 7200}
+
+    async def resolve(name: str) -> FunctionModel:
+        async def fail_quota(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            raise ModelQuotaExceededError('x', 'usage limit reached', body={'resets_in_seconds': resets[name]})
+            yield ''  # pragma: no cover
+
+        return FunctionModel(stream_function=fail_quota, model_name='x')
+
+    session = Session(
+        Agent(TestModel(), deps_type=type(None)),
+        deps=None,
+        conversations=SqliteSessionStore(database=tmp_path / 'sessions.db'),
+    )
+    session.model = 'chain:pair'
+    session.resolve_model, session.expand_model = resolve, lambda _: list(resets)
+    session.model_cooldowns = ModelCooldowns(clock=lambda: 1000.0)
+    with pytest.raises(FallbackExceptionGroup):
+        await session.prompt('go')
+    await session.close_models()
+    assert session.model_cooldowns.active() == resets
+    [notice] = [part for message in session.messages for part in message.parts if isinstance(part, TurnFailurePart)]
+    assert 'Usage limit reached on every model tried for a@work:x (resets at ' in str(notice.content)
 
 
 async def test_a_cooldown_save_error_still_saves_the_failed_turn(

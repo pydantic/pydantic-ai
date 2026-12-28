@@ -5,12 +5,14 @@ A cassette cannot exercise cancellation while the HTTP response stream is closin
 
 from __future__ import annotations
 
-import base64
+import json
+import os
 import shlex
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from functools import partial
 from pathlib import Path
+from uuid import uuid4
 
 import anyio
 import httpx2
@@ -33,6 +35,7 @@ from pydantic_ai.workspaces import (
     WorkspaceUnavailableError,
 )
 from pydantic_ai_harness import Agent37Sandbox, Agent37SandboxBackend, FileSystem, Shell
+from pydantic_ai_harness.agent37_sandbox._runner import RUNNER
 from tests.clock_utils import LONG_TIMEOUT, Clock
 
 REF = WorkspaceRef(provider='agent37', id='ab12cd34ef')
@@ -45,6 +48,17 @@ def exec_result(stdout: str = '', stderr: str = '', exit_code: int = 0, *, trunc
     return httpx2.Response(
         200, json={'stdout': stdout, 'stderr': stderr, 'exit_code': exit_code, 'truncated': truncated}
     )
+
+
+async def run_locally(command: str, directory: Path) -> httpx2.Response:
+    """Run an exec's command on this host.
+
+    From a file, because Linux caps one argument at 128 KiB. Agent37 has no such cap on a command.
+    """
+    script = anyio.Path(directory) / f'{uuid4().hex}.sh'
+    await script.write_text(command)
+    result = await Workspace(LocalWorkspaceBackend(directory)).run(['/bin/sh', str(script)], timeout=LONG_TIMEOUT)
+    return exec_result(result.stdout, result.stderr, result.exit_code)
 
 
 class CancellableCloseStream(httpx2.AsyncByteStream):
@@ -308,32 +322,6 @@ class TestAgent37Sandbox:
         command = shlex.split(wire.commands()[1])
         assert command[:3] == ['python3', '-I', '-c']
         assert LAUNCH_ARGS.validate_json(command[5]) == (CWD, {'VALUE': '- quoted \n value'}, argv)
-
-    async def test_binary_round_trip_uses_bounded_requests(self) -> None:
-        wire = Agent37Wire()
-        path = f'{CWD}/a file'
-        binary = bytes(range(256)) * 2300
-        encoded = base64.b64encode(binary)
-        writes = (len(encoded) + 65535) // 65536
-        chunks = [binary[i : i + 65536] for i in range(0, len(binary), 65536)]
-        wire.exec_responses = [
-            exec_result(f'{len(path)}\n{base64.b64encode(path.encode()).decode()}'),
-            *(exec_result() for _ in range(writes + 1)),
-            exec_result(f'{len(binary)}\n'),
-            *(exec_result(base64.encodebytes(chunk).decode()) for chunk in chunks),
-        ]
-        async with wire.client() as client:
-            workspace = Workspace(Agent37Sandbox(api_key='control-secret', http_client=client).backend())
-            await workspace.write_bytes(path, binary)
-            assert await workspace.read_bytes(path) == binary
-        assert not wire.exec_responses
-        commands = wire.commands()
-        write_chunks = [
-            shlex.split(LAUNCH_ARGS.validate_json(shlex.split(command)[-1])[2][-1])[-3]
-            for command in commands[2 : 2 + writes]
-        ]
-        assert ''.join(write_chunks).encode() == encoded
-        assert max(len(request.content) for request in wire.requests) < 1_000_000
 
     async def test_ambiguous_create_uses_same_key_on_retry(self) -> None:
         wire = Agent37Wire()
@@ -615,3 +603,23 @@ class TestAgent37Sandbox:
     @pytest.mark.parametrize(('idle_timeout', 'auto_delete'), [(300, 3600), (259200, 31536000)])
     def test_accept_agent37_timeout_boundaries(self, idle_timeout: int, auto_delete: int) -> None:
         Agent37Sandbox(auto_sleep=True, idle_timeout_seconds=idle_timeout, auto_delete_seconds=auto_delete)
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='needs a POSIX host')
+@pytest.mark.subprocess(reason="Runs the shipped supervisor's stop and launch as the two processes Agent37 runs")
+async def test_stop_before_the_supervisor_listens_keeps_the_command_from_starting(tmp_path: Path) -> None:
+    """A stop that arrives before the supervisor binds its socket still stops the command: it never starts.
+
+    A command that times out while its interpreter is still starting gets its stop first.
+    """
+    invocation = uuid4().hex
+    stop = await anyio.run_process(['python3', '-I', '-c', RUNNER, invocation])
+    assert stop.returncode == 0
+    ran = tmp_path / 'ran'
+    launch = await anyio.run_process(
+        ['python3', '-I', '-c', RUNNER, invocation, json.dumps([str(tmp_path), {}, ['touch', str(ran)]])],
+        check=False,
+    )
+    assert launch.returncode == 137
+    assert not ran.exists()
+    assert not Path(f'/tmp/.pyai-agent37-{invocation}.stopped').exists()

@@ -4,8 +4,6 @@ Run your agent's commands and file edits in a local [Docker](https://www.docker.
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/docker_container/)
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](https://pydantic.dev/docs/ai/harness/#version-policy).
-
 ```mermaid
 flowchart TB
     accTitle: Docker Container: your agent's commands run in a local container
@@ -273,11 +271,11 @@ A container shares your machine's kernel, so it is a weaker boundary than a VM, 
 
 ## Renamed from `DockerSandbox`
 
-This capability was `DockerSandbox`, with `DockerSandboxBackend`, in `pydantic_ai_harness.docker_sandbox`. The old names still import from there, with a `HarnessDeprecationWarning`, until a future release removes them.
+This capability was `DockerSandbox`, with `DockerSandboxBackend`, in `pydantic_ai_harness.docker_sandbox`. The old names are removed.
 
-Migrate to `DockerContainer` now, so your agent keeps running in a plain container. After the removal, the `DockerSandbox` name is kept for a possible capability built on [Docker Sandboxes](https://docs.docker.com/ai/sandboxes/), Docker's microVM product.
+The `DockerSandbox` name is kept for a possible capability built on [Docker Sandboxes](https://docs.docker.com/ai/sandboxes/), Docker's microVM product.
 
-To load specs saved before the rename, pass the deprecated `DockerSandbox` class in `custom_capability_types`. To migrate a spec, rename its `DockerSandbox` block to `DockerContainer`. The options are unchanged.
+Specs saved before the rename use the `DockerSandbox` block name. Rename the block to `DockerContainer` to load them; the options are unchanged.
 
 ## Telemetry
 

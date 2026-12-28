@@ -1,8 +1,10 @@
 """A local [BoxLite](https://github.com/boxlite-ai/boxlite) micro-VM behind Pydantic AI's `WorkspaceBackend` protocol.
 
 SDK behavior verified 2026-10-20 against boxlite 0.10.7 on macOS (Apple silicon), see
-https://github.com/boxlite-ai/boxlite/tree/main/sdks/python. Re-check these before changing acquisition,
-command, or error handling:
+https://github.com/boxlite-ai/boxlite/tree/main/sdks/python. The points below are what 0.10.7 did, except where one
+names a later version. What the `boxlite_live` tests rely on was checked on Linux against 0.12.0 and 0.15.0, the ends
+of the range the `boxlite` extra allows, on 2026-12-27; the other points have not been re-checked there. Re-check
+these before changing acquisition, command, or error handling:
 
 - A process opens one runtime per BoxLite home directory (`~/.boxlite`, or `BOXLITE_HOME`). A second
   process opening the same one fails with a Rust panic, which Python sees as a `BaseException`.
@@ -12,7 +14,9 @@ command, or error handling:
   BoxLite's bundled `bwrap` (verified on GitHub's `ubuntu-latest`).
 - A box stops when this process drops its last handle to it or exits. With `auto_delete=0` its disk,
   unflushed writes included, survives, and `get` plus `start()` boots it again.
-- `Box.exec` raises instead of exiting 127 for a missing program, and leaves the command's stdin open.
+- `Box.exec` leaves the command's stdin open. It raises for a missing `cwd`. From 0.12.0 on, a missing program
+  exits 127 and one that isn't executable exits 126, where 0.10.7 raised (from source only:
+  https://github.com/boxlite-ai/boxlite/pull/2220).
 - Output and exit status come over separate streams: `Execution.wait()` returns when the process exits,
   but its output ends only once every process holding its pipes has exited; a caller can stop reading
   it there, and the box's next exec works as usual. The guest buffers 1 MiB of
@@ -24,7 +28,9 @@ command, or error handling:
   `InternalError`.
 - `Boxlite.create`, `Box.exec` and `Boxlite.remove` finish after their caller is cancelled: a box being
   created appears after a deletion of it found nothing, and a command being started runs. A cancelled
-  `start()` stops the boot, leaving the box created but not running.
+  `start()` stops the boot, leaving the box created but not running. From 0.14.0 on, `remove` refuses with
+  `InvalidStateError` while another operation on the box is in progress, which a cancelled `start()` still is for a
+  moment (seen on 0.14.0 and 0.15.0 on Linux; 0.14.1 has the same check in its source).
 - Removing a box mid-command ends the command with `-15` rather than an error, and later calls on its
   handle raise `UpstreamUnavailableError`. `Box.stop()` invalidates every handle to the box: later calls
   on one raise `StoppedError`, and a new handle from `get` boots it again.
@@ -155,6 +161,12 @@ _SDK_TIMEOUT = 60.0
 BoxLite finishes those calls after their caller is cancelled, so a cancelled caller waits for them rather
 than leave them running with no owner. Past this, the backend gives up and logs that the call may still finish.
 """
+
+_REMOVE_RETRY_TIMEOUT = 5.0
+"""Seconds a deletion is retried while BoxLite refuses it because another operation on the box is in progress."""
+
+_REMOVE_RETRY_INTERVAL = 0.05
+"""Seconds between those retries."""
 
 # The local backend's cap and E2B's preview: the output is held in memory until the command ends.
 _MAX_OUTPUT_BYTES = 10 * 1024 * 1024
@@ -320,12 +332,24 @@ async def delete(name: str) -> None:
     if (acquiring := _acquiring.get(name)) is not None:
         await acquiring.wait()
     with _marking(_deleting, name):
-        await _remove(runtime(), name)
+        await _finish(_remove(runtime(), name), f'deleting box {name!r}')
 
 
 async def _remove(boxes: _Runtime, name: str) -> None:
+    """Delete box `name`, retrying while BoxLite refuses; quiet if it's gone.
+
+    Callers run it through `_finish`, so that a cancellation, the usual reason for a refusal, doesn't end the retries.
+    """
+    deadline = anyio.current_time() + _REMOVE_RETRY_TIMEOUT
     with suppress(boxlite.NotFoundError):
-        await _finish(boxes.remove(name, force=True), f'deleting box {name!r}')
+        while True:
+            try:
+                return await boxes.remove(name, force=True)
+            except boxlite.InvalidStateError:
+                # Another operation on the box is in progress, such as a cancelled boot winding down.
+                if anyio.current_time() >= deadline:
+                    raise
+            await anyio.sleep(_REMOVE_RETRY_INTERVAL)
 
 
 class _StaleHandleError(Exception):
@@ -526,7 +550,7 @@ class BoxLiteSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsDisplay)
                     # retry creates another under a new name. If the deletion fails, the ref stays so its
                     # holder can delete the box later.
                     try:
-                        await _remove(boxes, name)
+                        await _finish(_remove(boxes, name), f'deleting box {name!r}')
                     except boxlite.BoxliteError:
                         logger.warning('Could not delete BoxLite box %s after it failed to start', name, exc_info=True)
                     else:
@@ -664,7 +688,7 @@ class BoxLiteSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsDisplay)
             if 'spawn_failed' in str(error):
                 raise WorkspaceError(
                     f'Could not start the command in BoxLite box {_key(box)}: {error}. '
-                    f'The working_dir {working_dir!r} or `/bin/sh` is missing in the box.'
+                    f'The working_dir {working_dir!r} is missing in the box.'
                 ) from error
             raise
 

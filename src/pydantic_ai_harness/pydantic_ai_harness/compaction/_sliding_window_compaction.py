@@ -8,7 +8,6 @@ from dataclasses import KW_ONLY, dataclass, replace
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult
 from pydantic_ai.messages import CompactionPart, ModelMessage, ModelRequest, SystemPromptPart
 from pydantic_ai.tools import AgentDepsT, RunContext
-from pydantic_ai_harness._warn import positional_args_deprecated
 from pydantic_ai_harness.compaction._handler import (
     TRIGGER_FIELDS,
     current_standing,
@@ -20,7 +19,7 @@ from pydantic_ai_harness.compaction._handler import (
     traced_compaction,
     with_part,
 )
-from pydantic_ai_harness.compaction._pinning import reinject_pinned
+from pydantic_ai_harness.compaction._pinning import keeps_latest, reinject_pinned
 from pydantic_ai_harness.compaction._receipts import (
     ReceiptInfo,
     discover_transcript_handle,
@@ -37,14 +36,12 @@ from pydantic_ai_harness.compaction._shared import (
     leaves_out_workspace,
     safe_cutoff_from,
 )
+from pydantic_ai_harness.compaction._summary import MigratesLegacySummaries
 
 
 @reject_trigger_fields(*TRIGGER_FIELDS)
-@positional_args_deprecated(
-    'max_messages', 'max_tokens', 'keep_messages', 'keep_tokens', 'tokenizer', 'preserve_first_user_message', 'receipts'
-)
 @dataclass
-class SlidingWindowCompaction(AbstractCapability[AgentDepsT]):
+class SlidingWindowCompaction(MigratesLegacySummaries[AgentDepsT], AbstractCapability[AgentDepsT]):
     """Zero-cost sliding-window trimmer.
 
     When compaction is requested, the oldest messages are left out while preserving tool-call / tool-return pairs,
@@ -176,7 +173,11 @@ def _only_bookkeeping(message: ModelMessage, standing: list[SystemPromptPart]) -
 
 
 def _user_content(first: ModelRequest, standing: list[SystemPromptPart]) -> list[ModelMessage]:
-    """The first user message as it's kept after the note: without the standing prompt, notes and harness data."""
+    """The first user message as it's kept after the note: without the standing prompt, notes and harness data.
+
+    Nor a capability part that survives compaction: `reinject_pinned` adds the latest of its key again ahead of this
+    message, so one kept here would be an older one the model reads after it.
+    """
     parts = [
         part
         for part in first.parts
@@ -184,6 +185,7 @@ def _user_content(first: ModelRequest, standing: list[SystemPromptPart]) -> list
         and not isinstance(part, CompactionPart)
         and not is_receipt_part(part)
         and not is_harness_data(part)
+        and not keeps_latest(part)
     ]
     if len(parts) == len(first.parts):
         return [first]

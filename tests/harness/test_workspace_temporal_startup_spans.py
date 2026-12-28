@@ -33,7 +33,7 @@ from .docker_container._fake_docker import install_fake_docker
 
 pytestmark = [
     pytest.mark.temporal,
-    pytest.mark.xdist_group(name='harness-temporal'),
+    pytest.mark.xdist_group(name='harness-temporal-workspace-temporal-startup-spans'),
     pytest.mark.skipif(os.name != 'posix', reason='`DockerContainerBackend` runs `docker` as a POSIX subprocess'),
 ]
 

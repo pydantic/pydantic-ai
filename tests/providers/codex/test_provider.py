@@ -22,6 +22,7 @@ from collections.abc import AsyncIterator
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qsl
 
 import anyio
 import httpx
@@ -82,6 +83,7 @@ class TokenEndpointMock:
         *,
         provider_name: str,
         http_client: httpx2.AsyncClient | None = None,
+        rejected_grant_errors: frozenset[str] = frozenset({'invalid_grant'}),
     ) -> _TokenResponse:
         self.forms.append(form)
         await asyncio.sleep(0.001)  # widen race windows for single-flight assertions
@@ -318,6 +320,191 @@ async def test_post_token_request_rejects_non_object_success_bodies():
     assert jwt_expires_at(make_jwt({'exp': True})) is None
     assert jwt_expires_at(make_jwt({'exp': 10**14})) is None  # absurd values degrade to None
     assert jwt_expires_at(make_jwt({})) is None
+
+
+async def test_post_token_request_parses_nested_error_object():
+    """A nested OpenAI error object surfaces its code and message, not truncated raw JSON."""
+    pretty = json.dumps(
+        {
+            'error': {
+                'message': 'Your refresh token has already been used to generate a new access token. ' * 3,
+                'type': 'invalid_request_error',
+                'param': None,
+                'code': 'refresh_token_reused',
+            }
+        },
+        indent=2,
+    )
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(400, text=pretty, headers={'content-type': 'application/json'})
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as client:
+        with pytest.raises(CredentialsRefreshError) as caught:
+            await _post_token_request(
+                'https://auth.openai.com/oauth/token',
+                {},
+                _token_response_ta,
+                provider_name='openai-codex',
+                http_client=client,
+                rejected_grant_errors=frozenset({'refresh_token_reused'}),
+            )
+        with pytest.raises(CredentialsRefreshError) as caught_unrejected:
+            await _post_token_request(
+                'https://auth.openai.com/oauth/token',
+                {},
+                _token_response_ta,
+                provider_name='openai-codex',
+                http_client=client,
+            )
+
+    message = caught.value.message
+    assert 'refresh_token_reused' in message
+    assert 'already been used' in message
+    assert 'the grant was rejected, rerun the authorization flow' in message
+    assert '"error"' not in message
+    unrejected = caught_unrejected.value.message
+    assert 'refresh_token_reused' in unrejected
+    assert 'already been used' in unrejected
+    assert 'the grant was rejected' not in unrejected
+
+    # A nested object with no code carries its message but earns no rejected-grant hint, and an
+    # empty nested object falls through to `error_description`: neither shows the raw body.
+    fallbacks = iter(
+        [
+            json.dumps({'error': {'message': 'boom'}}),
+            json.dumps({'error': {}, 'error_description': 'nested description'}),
+        ]
+    )
+
+    def fallback_handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(400, text=next(fallbacks), headers={'content-type': 'application/json'})
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(fallback_handler)) as client:
+        with pytest.raises(CredentialsRefreshError) as caught_message_only:
+            await _post_token_request(
+                'https://auth.openai.com/oauth/token',
+                {},
+                _token_response_ta,
+                provider_name='openai-codex',
+                http_client=client,
+                rejected_grant_errors=frozenset({'refresh_token_reused'}),
+            )
+        with pytest.raises(CredentialsRefreshError) as caught_empty:
+            await _post_token_request(
+                'https://auth.openai.com/oauth/token',
+                {},
+                _token_response_ta,
+                provider_name='openai-codex',
+                http_client=client,
+                rejected_grant_errors=frozenset({'refresh_token_reused'}),
+            )
+
+    message_only = caught_message_only.value.message
+    assert 'boom' in message_only
+    assert 'the grant was rejected' not in message_only
+    assert '"error"' not in message_only
+    empty = caught_empty.value.message
+    assert 'nested description' in empty
+    assert '"error_description"' not in empty
+    assert 'the grant was rejected' not in empty
+
+
+@pytest.mark.parametrize(
+    'error',
+    [
+        'invalid_grant',
+        'invalid_refresh_token',
+        'token_expired',
+        'refresh_token_expired',
+        'refresh_token_invalidated',
+        'refresh_token_reused',
+    ],
+)
+async def test_codex_unusable_refresh_tokens_say_to_sign_in_again(error: str):
+    """Codex refresh treats the same codes as ChatGPT as a rejected grant (flat shape)."""
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        if request.url.host == 'auth.openai.com':
+            return httpx2.Response(400, json={'error': error})
+        return httpx2.Response(401)
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as client:
+        OpenAICodexProvider(credentials=make_credentials(), http_client=client)
+        with pytest.raises(CredentialsRefreshError, match='the grant was rejected, rerun the authorization flow'):
+            await client.get(CODEX_URL)
+
+
+async def test_codex_nested_refresh_token_reused_says_to_sign_in_again():
+    """The nested shape through the Codex provider also earns the rejected-grant hint."""
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        if request.url.host == 'auth.openai.com':
+            return httpx2.Response(
+                400,
+                json={
+                    'error': {'code': 'refresh_token_reused', 'message': 'Your refresh token has already been used.'}
+                },
+            )
+        return httpx2.Response(401)
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as client:
+        OpenAICodexProvider(credentials=make_credentials(), http_client=client)
+        with pytest.raises(CredentialsRefreshError, match=r'refresh_token_reused.*the grant was rejected'):
+            await client.get(CODEX_URL)
+
+
+@pytest.mark.parametrize('native_cancel', [False, True])
+async def test_cancelled_save_does_not_restore_the_spent_credentials(native_cancel: bool):
+    """A cancellation during `save()` must not make the next refresh re-spend the spent grant.
+
+    Without the fix, the cancellation interrupts `save()` before `_unsaved_predecessor` is set,
+    so the next 401 refresh adopts the store's spent set over the in-memory rotation instead of
+    spending the rotated `refresh-2`. Covered for both an anyio scope cancel and a native
+    `task.cancel()`.
+    """
+    grants: list[str] = []
+    new_token_calls: list[int] = []
+    save_started = anyio.Event()
+    save_released = anyio.Event()
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        if request.url.host == 'auth.openai.com':
+            grants.append(dict(parse_qsl(request.content.decode()))['refresh_token'])
+            return httpx2.Response(200, json=TOKEN_RESPONSE)
+        new_token_calls.append(1)
+        return httpx2.Response(401 if len(new_token_calls) == 1 else 200)
+
+    class SlowSource(FakeCredentialSource):
+        async def save(self, credentials: OpenAICodexCredentials) -> None:
+            save_started.set()
+            await save_released.wait()
+            await super().save(credentials)
+
+    source = SlowSource(make_credentials(exp=time.time() - 100))
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as client:
+        provider = OpenAICodexProvider(credential_source=source, http_client=client)
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            if native_cancel:
+                request_task = asyncio.create_task(client.get(CODEX_URL))
+                await save_started.wait()
+                request_task.cancel()
+                save_released.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await request_task
+            else:
+                with anyio.CancelScope() as scope:
+                    async with anyio.create_task_group() as tg:
+                        tg.start_soon(client.get, CODEX_URL)
+                        await save_started.wait()
+                        scope.cancel()
+                        save_released.set()
+        assert provider.credentials.refresh_token == 'refresh-2'
+        # The next 401 spends the in-memory rotation, not the spent set still in the store.
+        assert (await client.get(CODEX_URL)).status_code == 200
+
+    assert grants == ['refresh-1', 'refresh-2']
+    assert source.saves == ['access-new']
 
 
 # --- Proactive (expiry-hint) refresh: single flight under concurrency ---
@@ -905,6 +1092,26 @@ async def test_exchange_code_from_callback(monkeypatch: pytest.MonkeyPatch):
             'client_id': PUBLIC_CLIENT_ID,
         }
     ]
+
+
+async def test_exchange_code_from_callback_ignores_bad_states_and_keeps_serving(monkeypatch: pytest.MonkeyPatch):
+    """Wrong, missing, and non-ASCII `state` values are ignored; the server keeps serving."""
+    mock = TokenEndpointMock(TOKEN_RESPONSE)
+    monkeypatch.setattr('pydantic_ai.providers.openai_codex._post_token_request', mock)
+    url = f'http://127.0.0.1:{reserve_loopback_port()}/auth/callback'
+    flow = OpenAICodexOAuthFlow(redirect_uri=url)
+    exchange = asyncio.create_task(flow.exchange_code_from_callback())
+
+    for bad in ({'state': 'not-this-flow', 'code': 'stray'}, {'code': 'stray'}, {'state': 'café', 'code': 'stray'}):
+        stray = await get_callback(url, bad)
+        assert stray.status_code == 200
+        assert not exchange.done()
+    accepted = await get_callback(url, {'state': flow.state, 'code': 'the-code'})
+    assert 'close this tab' in accepted.text
+
+    credentials = await exchange
+    assert credentials.account_id == 'acc-9'
+    assert [form['code'] for form in mock.forms] == ['the-code']
 
 
 async def test_exchange_code_from_callback_survives_malformed_request_line(monkeypatch: pytest.MonkeyPatch):

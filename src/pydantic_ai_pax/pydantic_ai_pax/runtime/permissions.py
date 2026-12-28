@@ -149,7 +149,7 @@ _PAX_COMMANDS = tuple(
         'sessions send',
         # It deletes saved runs' recovery checkpoints.
         'sessions prune',
-        # Builds before 0.81 can't read the checkpoints it rewrites.
+        # Builds before 0.81 can't read the checkpoints it rewrites, and builds before 0.83 read earlier ones cut short.
         'sessions compact',
     )
 )
@@ -236,8 +236,9 @@ def protected_paths(store: SettingsStore | None = None, managed: LoadedManaged |
     whether or not one exists: where a standard user can create it, as under `%ProgramData%` on Windows, writing it
     would apply its settings to everyone; elsewhere it is root-owned, so asking beats failing on `sudo`. In Pax's state
     folder, the orchestrator's chat file, which `workspace_destroy` reads the user's consent from, the workspace
-    registry, which it acts on, and `hooks/`, whose copies pinned hooks run. Apart from `live/`, which the discovery
-    folders above cover, the rest of that folder stays open, as the checkouts of a cloned workspace are under it.
+    registry, which it acts on, `hooks/`, whose copies pinned hooks run, and `claude-agent/`, which the Claude Agent
+    SDK is imported from. Apart from `live/`, which the discovery folders above cover, the rest of that folder stays
+    open, as the checkouts of a cloned workspace are under it.
     """
     return tuple(_reasons_by_glob(store, managed))
 
@@ -259,8 +260,8 @@ def _reasons_by_glob(store: SettingsStore | None = None, managed: LoadedManaged 
         named = state.with_name(name)
         for file in (named / 'orchestrator.json', named / 'workspaces' / 'registry'):
             reasons.update(dict.fromkeys(_spellings(file), ORCHESTRATOR_PROTECTED))
-        # The copies pinned hooks run are Pax's own settings, like the config folder.
-        reasons.update(dict.fromkeys(_spellings(named / 'hooks'), PROTECTED))
+        # Pax runs the pinned hooks' copies and imports the Claude Agent SDK from here, as it does plugins.
+        reasons.update(dict.fromkeys(_spellings(named / 'hooks') + _spellings(named / 'claude-agent'), PROTECTED))
     # So an agent can't hide its own process from `pax sessions` with a plain `rm`.
     for directory in discovery_directories() or ():
         reasons.update(dict.fromkeys(_spellings(directory), LIVE_PROTECTED))

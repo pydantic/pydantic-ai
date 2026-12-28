@@ -295,6 +295,10 @@ class PlaywrightBrowser(AbstractCapability[AgentDepsT]):
     _toolset: PlaywrightBrowserToolset[AgentDepsT] = field(init=False, repr=False, compare=False)
     _policy: EgressPolicy = field(init=False, repr=False, compare=False)
     _run_ctx: RunContext[AgentDepsT] | None = field(default=None, init=False, repr=False, compare=False)
+    _held_by_run: bool = field(default=False, init=False, repr=False, compare=False)
+    """Whether `wrap_run` holds the session, which it does unless this copy was loaded mid-run."""
+    _held_by_activation: bool = field(default=False, init=False, repr=False, compare=False)
+    """Whether `on_activate` holds the session, for a copy loaded mid-run, until `on_deactivate`."""
 
     def __post_init__(self) -> None:
         if self.policy is not None and (self.allowed_domains is not None or not self.block_private_addresses):
@@ -369,8 +373,37 @@ class PlaywrightBrowser(AbstractCapability[AgentDepsT]):
         """
         self._session.tracer = ctx.tracer
         self._run_ctx = ctx
-        async with self._session:
-            return await handler()
+        self._held_by_run = True
+        try:
+            async with self._session:
+                return await handler()
+        finally:
+            self._held_by_run = False
+
+    async def on_activate(self, ctx: RunContext[AgentDepsT]) -> None:
+        """Hold the session open for a copy loaded mid-run with `defer_loading=True`, which `wrap_run` doesn't run for.
+
+        A browser that's active from the start of the run is held by `wrap_run`, so this does nothing for it.
+        """
+        if self._held_by_run:
+            return
+        self._session.tracer = ctx.tracer
+        self._run_ctx = ctx
+        # Loaded again after an unload, the console and network log of the closed browser would read as this one's.
+        self._session.events.clear()
+        self._session.events_recorded = self._session.operation_events_mark = 0
+        await self._session.__aenter__()
+        self._held_by_activation = True
+
+    async def on_deactivate(self, ctx: RunContext[AgentDepsT]) -> None:
+        """Release the session `on_activate` held, when the run ends or the browser is unloaded.
+
+        Unlike `wrap_run`, this isn't told whether the run failed, so an error closing the browser is raised either way.
+        """
+        if not self._held_by_activation:
+            return
+        self._held_by_activation = False
+        await self._session.__aexit__(None, None, None)
 
     @classmethod
     def from_spec(

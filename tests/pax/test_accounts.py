@@ -183,6 +183,7 @@ def test_login_choices_group_and_describe_providers(monkeypatch: pytest.MonkeyPa
     assert [(choice.kind, choice.login, choice.provider) for choice in choices] == [
         ('subscription', 'openai-codex', 'openai-codex'),
         ('subscription', 'github-copilot', 'github-copilot'),
+        ('subscription', 'claude-agent', 'claude-agent'),
         ('plugin', 'claude', 'claude-code'),
         ('plugin', 'solo', 'solo'),
         ('connection', 'openrouter', 'openrouter'),
@@ -191,7 +192,7 @@ def test_login_choices_group_and_describe_providers(monkeypatch: pytest.MonkeyPa
         ('api key', 'anthropic', 'anthropic'),
         ('api key', 'openai', 'openai'),
     ]
-    assert [choice.profiles for choice in choices[2:4]] == [True, False]
+    assert [choice.profiles for choice in choices[3:5]] == [True, False]
     assert not choices[-1].has_default and choices[0].has_default
 
 

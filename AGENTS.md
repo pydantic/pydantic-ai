@@ -83,7 +83,7 @@ All changes need to:
 
 When you submit a PR, make sure you include the [PR template](.github/pull_request_template.md) and fill in the issue number that should be closed when the PR is merged.
 
-PR titles feed directly into the release changelog. Write one as an imperative sentence naming the change — no `fix:` / `docs:` / `chore:` prefix, which belongs on the commit subject and not on the title — and wrap every code identifier (class names, keyword arguments, module paths, CLI flags, env vars, file paths) in backticks. The one exception to the no-prefix rule is the `[<name>]` prefix of a PR in a cluster, which [PR clusters](.agents/skills/pushing-commits-to-the-repo/SKILL.md#pr-clusters) defines. Check the convention against merged PRs rather than commit subjects, which follow a different one: `gh pr list --state merged --limit 20`.
+PR titles feed directly into the release changelog. Write one as an imperative sentence naming the change — no `fix:` / `docs:` / `chore:` prefix, which belongs on the commit subject and not on the title — and wrap every code identifier (class names, keyword arguments, module paths, CLI flags, env vars, file paths) in backticks. The one exception to the no-prefix rule is the `[<name>]` prefix of a PR in a cluster, which [PR clusters](.agents/skills/pushing-commits-to-the-repo/open-the-pr.md#pr-clusters) defines. Check the convention against merged PRs rather than commit subjects, which follow a different one: `gh pr list --state merged --limit 20`.
 
 Never add yourself (Claude) as a co-author on commits. Commits should be authored as the user only, with no `Co-Authored-By` trailer referencing Claude.
 
@@ -115,8 +115,8 @@ The repo contains a `uv` workspace defining multiple Python packages:
 - `pydantic-graph` in `pydantic_graph/`: the type-hint based [graph library](docs/graph.md) that powers the agent loop ([contributor guide](agent_docs/graph.md))
 - `pydantic-evals` in `pydantic_evals/`: the [evaluation framework](docs/evals.md) for evaluating the arbitrary stochastic functions including LLMs and agents ([contributor guide](agent_docs/evals.md))
 - `clai` in `clai/`: a [CLI](docs/cli.md) (with an optional [web UI](docs/web.md)) to chat with Pydantic AI agents
-- `pydantic-ai-harness` in `src/pydantic_ai_harness/`: the [capability library](docs/harness/index.md) built on the packages above, with tests in `tests/harness/` and a contributor guide in `src/pydantic_ai_harness/AGENTS.md`. Released as `0.X.Y` alongside pydantic-ai `2.X.Y`.
-- `pydantic-ai-pax` in `src/pydantic_ai_pax/`: a capability-aware terminal client built on the harness, with tests in `tests/pax/` and a guide in `src/pydantic_ai_pax/AGENTS.md`. Released with the harness, alongside `pydantic-clai2` in `src/pydantic_clai2/`, its deprecated former name.
+- `pydantic-ai-harness` in `src/pydantic_ai_harness/`: the [capability library](docs/harness/index.md) built on the packages above, with tests in `tests/harness/` and a contributor guide in `src/pydantic_ai_harness/AGENTS.md`. Released as `1.N.P` alongside pydantic-ai `2.(84+N).P`; see its [version policy](docs/harness/index.md#version-policy).
+- `pydantic-ai-pax` in `src/pydantic_ai_pax/`: a capability-aware terminal client built on the harness, with tests in `tests/pax/` and a guide in `src/pydantic_ai_pax/AGENTS.md`. Released with the harness, with the same version. Its former name, `pydantic-clai2`, is no longer released; its last 0.x stays on PyPI.
 - `pydantic-ai` defined in `pyproject.toml` at the root, bringing in the packages above as well as the optional dependency groups for all model providers and select integrations.
 
 ## Development workflow
@@ -178,3 +178,5 @@ Additionally, always read the directory-specific instructions when working in th
 - [src/pydantic_ai_harness/AGENTS.md](src/pydantic_ai_harness/AGENTS.md)
 - [tests/AGENTS.md](tests/AGENTS.md)
 - [tests/harness/AGENTS.md](tests/harness/AGENTS.md)
+
+Before changing how instructions, system prompts or untrusted content reach the model, read [Provenance and authority: design decisions](docs/authority.md#design-decisions-and-rejected-alternatives).

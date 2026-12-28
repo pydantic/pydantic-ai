@@ -109,6 +109,13 @@ with try_import() as elevenlabs_agents_installed:
         ElevenLabsAgentsRealtimeModelSettings,
     )
 
+with try_import() as fishaudio_agents_installed:
+    from pydantic_ai.providers.fishaudio import FishAudioProvider
+    from pydantic_ai.realtime.fishaudio_agents import (
+        FishAudioAgentsRealtimeModel,
+        FishAudioAgentsRealtimeModelSettings,
+    )
+
 with try_import() as mcp_installed:
     from fastmcp import FastMCP
 
@@ -465,14 +472,22 @@ class _SeededPagePart(DataCapabilityPart, namespace='test_realtime_redaction', n
 
 @pytest.mark.parametrize('include_content', [True, False])
 async def test_seeded_capability_parts_honor_include_content(include_content: bool) -> None:
-    """Capability parts in seeded history reach the session span's `pydantic_ai.all_messages` only with content on."""
+    """Capability parts in seeded history reach the session span's `pydantic_ai.all_messages` only with content on.
+
+    The page comes from a capability the session doesn't have, so its id is withheld whatever the content setting, as
+    on a run span: nothing says it wasn't derived from an MCP server's URL.
+    """
     settings, exporter = _settings(include_content=include_content)
     history: list[ModelMessage] = [
         ModelRequest(
             parts=[
                 UserPromptPart('Check the page.'),
                 _SeededNudgePart(content=OperatorText('SENTINEL-capability-instruction'), source=OperatorSource()),
-                _SeededPagePart(content='SENTINEL-capability-data', source=ToolResultSource(tool_name='fetch')),
+                _SeededPagePart(
+                    content='SENTINEL-capability-data',
+                    source=ToolResultSource(tool_name='fetch'),
+                    capability_id='SENTINEL-unowned-page',
+                ),
             ]
         ),
         ModelResponse(parts=[TextPart('Done.')]),
@@ -487,6 +502,19 @@ async def test_seeded_capability_parts_honor_include_content(include_content: bo
     assert 'pydantic_ai.all_messages' in exported
     for sentinel in ('SENTINEL-capability-instruction', 'SENTINEL-capability-data'):
         assert (sentinel in exported) is include_content
+    pages = [
+        part
+        for message in json.loads(str((session_span.attributes or {})['pydantic_ai.all_messages']))
+        for part in message['parts']
+        if part.get('capability_kind') == 'test_realtime_redaction.page'
+    ]
+    assert [part['capability_id'] for part in pages] == ['[REDACTED]']
+    leaked = [
+        span.name
+        for span in exporter.get_finished_spans()
+        if 'SENTINEL-unowned-page' in json.dumps(dict(span.attributes or {}), default=str)
+    ]
+    assert leaked == []
 
 
 @dataclass
@@ -1096,6 +1124,72 @@ async def test_request_config_keeps_empty_elevenlabs_agents_dynamic_variables() 
     assert json.loads(str(session_attributes['model_settings'])) == snapshot(
         {'elevenlabs_agents_dynamic_variables': {}}
     )
+
+
+@pytest.mark.skipif(not fishaudio_agents_installed(), reason='livekit not installed')
+async def test_request_config_filters_fishaudio_agents_settings() -> None:
+    # `fishaudio_agents_llm_extra_body`, `fishaudio_agents_dynamic_variables`, `fishaudio_agents_llm_fallback`,
+    # and `fishaudio_agents_overrides['llm']['fallback']` are excluded from recorded span `model_settings`.
+    settings, exporter = _settings()
+    conn = _Connection([ToolCall(tool_call_id='c1', tool_name='get_weather', args='{"city": "Paris"}'), ResponseDone()])
+    session = RealtimeSession(
+        conn,
+        _ok_runner,
+        instrumentation=settings,
+        model=FishAudioAgentsRealtimeModel('agent_fish', provider=FishAudioProvider(api_key='k')),
+        model_settings=FishAudioAgentsRealtimeModelSettings(
+            fishaudio_agents_language='ja',
+            fishaudio_agents_llm_extra_body={'secret': 'sentinel_body'},
+            fishaudio_agents_dynamic_variables={'token': 'sentinel_var'},
+            fishaudio_agents_llm_fallback={'mode': 'manual', 'models': [{'custom': {'api_key': 'sentinel_key'}}]},
+            fishaudio_agents_overrides={
+                'voice_id': 'v1',
+                'llm': {'temperature': 0.5, 'fallback': {'mode': 'manual', 'models': [{'api_key': 'sentinel_raw'}]}},
+            },
+        ),
+    )
+    async with session:
+        _ = [e async for e in session]
+
+    spans = exporter.get_finished_spans()
+    for span in spans:
+        dumped = json.dumps(dict(span.attributes or {}))
+        assert 'sentinel' not in dumped
+        for event in span.events:
+            assert 'sentinel' not in json.dumps(dict(event.attributes or {}))
+    session_attributes = {s.name: s for s in spans}['invoke_agent agent'].attributes
+    assert session_attributes is not None
+    assert json.loads(str(session_attributes['model_settings'])) == snapshot(
+        {
+            'fishaudio_agents_language': 'ja',
+            'fishaudio_agents_overrides': {'voice_id': 'v1', 'llm': {'temperature': 0.5}},
+        }
+    )
+
+
+@pytest.mark.skipif(not fishaudio_agents_installed(), reason='livekit not installed')
+async def test_request_config_omits_filtered_out_fishaudio_agents_settings() -> None:
+    settings, exporter = _settings()
+    session = RealtimeSession(
+        _Connection([ResponseDone()]),
+        _ok_runner,
+        instrumentation=settings,
+        model=FishAudioAgentsRealtimeModel('agent_fish', provider=FishAudioProvider(api_key='k')),
+        model_settings=FishAudioAgentsRealtimeModelSettings(
+            fishaudio_agents_llm_extra_body={'x': 'sentinel'},
+            fishaudio_agents_dynamic_variables={'y': 'sentinel'},
+            fishaudio_agents_overrides={'llm': {'fallback': {'api_key': 'sentinel'}}},
+        ),
+    )
+    async with session:
+        _ = [e async for e in session]
+
+    spans = exporter.get_finished_spans()
+    assert spans
+    for span in spans:
+        attributes = dict(span.attributes or {})
+        assert 'model_settings' not in attributes
+        assert 'sentinel' not in json.dumps(attributes)
 
 
 async def test_session_span_records_lifecycle_spans() -> None:

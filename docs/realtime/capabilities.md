@@ -44,7 +44,7 @@ hooks it registers. Built-ins whose behavior the session provides another way, s
 once around the session — a realtime session is a run — with the same close-boundary recovery and
 result-transformation semantics as [`iter()`][pydantic_ai.agent.AbstractAgent.iter].
 
-[`on_activate`][pydantic_ai.capabilities.AbstractCapability.on_activate] fires for each capability once the session's toolsets are entered, and again for a [deferred capability](../capabilities/on-demand.md) the model loads mid-session. [`on_deactivate`][pydantic_ai.capabilities.AbstractCapability.on_deactivate] fires for every active capability, in reverse order, when the session closes. See [activation hooks](../capabilities/custom.md#activation-hooks).
+[`on_activate`][pydantic_ai.capabilities.AbstractCapability.on_activate] fires for each capability once the session's toolsets are entered, again for a [deferred capability](../capabilities/on-demand.md) the model loads mid-session, and for a loaded capability that a per-step [`DynamicCapability`][pydantic_ai.capabilities.DynamicCapability] newly returns, such as a new instance, ahead of the tool call whose step it joins. [`on_deactivate`][pydantic_ai.capabilities.AbstractCapability.on_deactivate] fires for every active capability, in reverse order, when the session closes. See [activation hooks](../capabilities/custom.md#activation-hooks).
 
 ## The event stream
 
@@ -154,6 +154,9 @@ differences:
   change a tool makes reaches the model from the turn after.
 - On [ElevenLabs Agents](elevenlabs.md#elevenlabs-agents), the change is a contextual update, which the agent
   takes as background information rather than as a change to its prompt.
+- On [Fish Audio Agents](fishaudio.md), Fish Audio has no non-responding context verb, so mid-session
+  instruction changes warn once and keep the instructions the session opened with (explicit
+  `send(..., respond=False)` still raises [`UserError`][pydantic_ai.exceptions.UserError]).
 
 ## Processing seeded history
 
@@ -263,7 +266,7 @@ or [tool bridge](../harness/tool-bridge.md) capability, its wrapper takes effect
 its tools. The original tools stay advertised, unlike in a regular run, but direct calls to them are
 refused as unknown tools. Use the wrapper's tools instead.
 
-Other models (Gemini Live, Eleven Realtime, and ElevenLabs Agents) keep the tools the session opened
+Other models (Gemini Live, Eleven Realtime, ElevenLabs Agents, and Fish Audio Agents) keep the tools the session opened
 with, so opening a session there with a `defer_loading=True` capability that contributes tools raises
 [`UserError`][pydantic_ai.exceptions.UserError] before connecting, since accepting it would silently
 provide less than requested. There, a `defer_loading=True` capability that wraps the toolset (as

@@ -68,6 +68,7 @@ def _run_masked_pytest(target: str) -> subprocess.CompletedProcess[str]:
     `patch = ["subprocess"]` the child would otherwise start coverage and pay a full instrumented
     pytest start-up, and every line it reaches past the mask is a `pragma: lax no cover` import
     guard, so the data it produces is worth nothing and risks colliding with the strict pragma audit.
+    `GITHUB_STEP_SUMMARY` is scrubbed so that the child's plugins don't add its report to the CI job's summary.
     """
     # `-p no:pretty` because pytest-pretty replaces the terminal reporter's summary and drops the
     # `-rs` skip-reason lines these tests read.
@@ -78,7 +79,11 @@ def _run_masked_pytest(target: str) -> subprocess.CompletedProcess[str]:
         capture_output=True,
         text=True,
         timeout=300,
-        env={key: value for key, value in os.environ.items() if not key.startswith('COVERAGE_')},
+        env={
+            key: value
+            for key, value in os.environ.items()
+            if not key.startswith('COVERAGE_') and key != 'GITHUB_STEP_SUMMARY'
+        },
     )
 
 

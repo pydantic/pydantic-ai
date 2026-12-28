@@ -6,8 +6,6 @@ System One API, or TypeSafe's Jev, is the recommended judge.
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/smart_search/)
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](https://pydantic.dev/docs/ai/harness/#version-policy).
-
 ```mermaid
 flowchart TB
     accTitle: Smart Search: find code by what it does
@@ -66,7 +64,9 @@ The workspace must be able to run commands and have [ripgrep](https://github.com
 commands, and a run without a workspace fails at its start.
 
 A search sends the query, the shortlisted snippets and their paths to the judge model's provider, and only searches
-inside the workspace's working directory. If no source may leave the machine, judge with a local model.
+inside the workspace's working directory. If no source may leave the machine, judge with a local model. The judge
+gets the query and the snippet as framed data, never in its instructions, and is told not to follow instructions in
+either; text in them can't close or forge the frames, but persuasive text can still sway a judgment.
 
 ## Settings
 

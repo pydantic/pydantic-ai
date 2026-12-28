@@ -367,8 +367,9 @@ async def test_a_hidden_session_lists_the_input_it_drops_in_the_terminal(tmp_pat
     await desk.home.close('exit')
 
 
-async def test_a_hidden_session_reports_its_unread_steering_in_the_terminal(tmp_path: Path) -> None:
-    """Steering a hidden session's run never read is reported on the terminal shown, naming the session.
+async def test_a_hidden_session_lists_its_held_steering_in_the_terminal(tmp_path: Path) -> None:
+    """Steering a hidden session's run never read, held for a next prompt that never comes, is listed on the
+    terminal shown when the session closes, naming the session.
 
     Not a VCR test: it checks in-process session and terminal state with a blocked fake agent, and makes no provider
     request.
@@ -384,8 +385,10 @@ async def test_a_hidden_session_reports_its_unread_steering_in_the_terminal(tmp_
         assert desk.runtimes[b.id].steer('also the parser')
         conversation = b.conversation.conversation_id
     shown = desk.shown()
-    assert shown.count(f'Steering not delivered in session {conversation}: also the parser') == 1
-    assert 'Steering not delivered' not in desk.outputs['b'].getvalue()
+    listing = f'Input that never ran in session {conversation} is dropped:\n  also the parser (steering)\n'
+    assert shown.count(listing) == 1
+    # The hidden session's own output only echoes the steering as sent.
+    assert 'never ran' not in desk.outputs['b'].getvalue()
     await desk.home.close('exit')
 
 
@@ -485,6 +488,7 @@ async def test_the_resume_browser_shows_a_live_session_and_wakes_it_for_its_repo
     home, terminal = desk.home, desk.terminal
     owner = home.tasks.owner
     reported: list[str] = []
+    checked_again = anyio.Event()
 
     async def body() -> None:
         b = await desk.live.new(directory=desk.folder('b'))
@@ -495,6 +499,8 @@ async def test_the_resume_browser_shows_a_live_session_and_wakes_it_for_its_repo
             if conversation_id != b.conversation.conversation_id:
                 return False
             reported.append(conversation_id)
+            if len(reported) > 1:
+                checked_again.set()
             return len(reported) == 1
 
         def pick(browser: SessionBrowser) -> str:
@@ -504,7 +510,9 @@ async def test_the_resume_browser_shows_a_live_session_and_wakes_it_for_its_repo
         monkeypatch.setattr(owner, 'reports', reports)
         home.send_input('/resume')
         await until(desk.live, lambda: terminal.shown is other and home.idle)
-        await until(desk.live, lambda: len(reported) > 1 and other.idle)
+        # A check that finds no report changes nothing, so `live` announces nothing and `until` would miss it.
+        await checked_again.wait()
+        await until(desk.live, lambda: other.idle)
         b.send_input('/exit')
 
     assert await desk.run(body) == 'exit'

@@ -7,11 +7,13 @@ import importlib.metadata
 import inspect
 import os
 import random
+import runpy
 import subprocess
 import sys
 import threading
 from collections.abc import Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import anyio
@@ -19,6 +21,7 @@ import pytest
 
 from .._inline_snapshot import snapshot
 from ..conftest import try_import
+from ..lazy_hint_utils import lazy_hint_source
 
 with try_import() as imports_successful:
     from pydantic_ai import Agent
@@ -352,6 +355,69 @@ async def test_evaluate_decorator_async_callable_instance():
     assert results[0].value is True
     assert ctx.output == 42
     assert inspect.isawaitable(ctx.output) is False
+
+
+@needs_logfire
+@pytest.mark.parametrize(
+    'name_attributes,expected_name,expected_repr_calls',
+    [
+        ({'__name__': 'named', '__qualname__': 'Outer.named'}, 'Outer.named', 0),
+        ({'__name__': 'named'}, 'named', 0),
+        ({}, 'repr_of_callable', 1),
+    ],
+)
+async def test_evaluate_decorator_default_span_name_calls_repr_only_without_name(
+    capfire: CaptureLogfire, name_attributes: dict[str, str], expected_name: str, expected_repr_calls: int
+):
+    """`__repr__` is the default span name's last resort, so a named callable is never asked for it.
+
+    Not a VCR test: it checks the telemetry this process emits, and no provider request is made for a cassette to record.
+    """
+    config = OnlineEvalConfig(emit_otel_events=False)
+    repr_calls = 0
+
+    class Double:
+        def __call__(self, x: int) -> int:
+            return x * 2
+
+        def __repr__(self) -> str:
+            nonlocal repr_calls
+            repr_calls += 1
+            return 'repr_of_callable'
+
+    func = Double()
+    func.__dict__.update(name_attributes)
+    wrapped = config.evaluate(AlwaysTrue(), target='double')(func)
+    assert wrapped(21) == 42
+
+    await wait_for_evaluations()
+
+    assert repr_calls == expected_repr_calls
+    span_names = [span['name'] for span in capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)]
+    assert f'Calling {__name__}.{expected_name}' in span_names, span_names
+
+
+async def test_evaluate_decorator_type_checking_only_hint(tmp_path: Path):
+    """Not a VCR test: the decorator wraps a local function and makes no provider request."""
+    # This module's `from __future__ import annotations` would hide the bug, so the function has its own.
+    module = tmp_path / 'lazy_task.py'
+    module.write_text(
+        lazy_hint_source(
+            'from typing import TYPE_CHECKING\n'
+            'if TYPE_CHECKING:\n'
+            '    from decimal import Decimal\n'
+            'async def task(value: Decimal) -> Decimal:\n'
+            '    return value\n'
+        )
+    )
+    collector = Collector()
+    config = OnlineEvalConfig(default_sink=collector)
+    decorated = config.evaluate(AlwaysTrue())(runpy.run_path(str(module))['task'])
+
+    assert await decorated('a') == 'a'
+    await wait_for_evaluations()
+
+    assert [context.inputs for _, _, context in collector.calls] == [{'value': 'a'}]
 
 
 async def test_evaluate_decorator_async_preserves_signature():
