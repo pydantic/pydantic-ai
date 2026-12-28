@@ -1013,37 +1013,8 @@ class Hooks(AbstractCapability[AgentDepsT]):
 
     # The has-checks must not mask a subclass's overrides or marked listeners: registered hook
     # functions are this class's own contribution, on top of the base capability surface.
-    @property
-    def _has_wrap_node_run(self) -> bool:
-        return type(self).wrap_node_run is not Hooks.wrap_node_run or bool(self._get('wrap_node_run'))
-
-    @property
-    def _has_on_node_run_error(self) -> bool:
-        return type(self).on_node_run_error is not Hooks.on_node_run_error or bool(self._get('on_node_run_error'))
-
-    @property
-    def _has_wrap_model_request(self) -> bool:
-        return type(self).wrap_model_request is not Hooks.wrap_model_request or bool(self._get('wrap_model_request'))
-
-    @property
-    def _has_on_model_request_error(self) -> bool:
-        return type(self).on_model_request_error is not Hooks.on_model_request_error or bool(
-            self._get('on_model_request_error')
-        )
-
-    @property
-    def _has_prepare_model_request(self) -> bool:
-        return type(self).prepare_model_request is not Hooks.prepare_model_request or bool(
-            self._get('prepare_model_request')
-        )
-
-    @property
-    def _has_process_history(self) -> bool:
-        return type(self).process_history is not Hooks.process_history or bool(self._get('process_history'))
-
-    @property
-    def _has_after_model_request(self) -> bool:
-        return type(self).after_model_request is not Hooks.after_model_request or bool(self._get('after_model_request'))
+    def _implements(self, hook: str) -> bool:
+        return self._overrides(hook, Hooks) or bool(self._get(hook))
 
     def _handles_deferred_tool_calls(self, ctx: RunContext[AgentDepsT]) -> bool:
         return type(self).handle_deferred_tool_calls is not Hooks.handle_deferred_tool_calls or bool(

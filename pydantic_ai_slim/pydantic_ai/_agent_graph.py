@@ -4465,7 +4465,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             baseline = _AttemptBaseline.capture(
                 req_ctx,
                 self._step_model_settings,
-                copy_tool_definitions=ctx.deps.root_capability._has_prepare_model_request,  # pyright: ignore[reportPrivateUsage]
+                copy_tool_definitions=ctx.deps.root_capability._implements('prepare_model_request'),  # pyright: ignore[reportPrivateUsage]
                 native_tool_factories=self._native_tool_factories,
             )
             # Each attempt is streamed to the consumer, then the hooks pass their verdict on its response: `None` when
@@ -4563,7 +4563,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
 
         wrap_request_context = request_context
         root_capability = ctx.deps.root_capability
-        if root_capability._has_wrap_model_request:  # pyright: ignore[reportPrivateUsage]
+        if root_capability._implements('wrap_model_request'):  # pyright: ignore[reportPrivateUsage]
             wrap_awaitable = root_capability.wrap_model_request(
                 run_context,
                 request_context=wrap_request_context,
@@ -5080,7 +5080,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         root_capability = ctx.deps.root_capability
         try:
             try:
-                if root_capability._has_wrap_model_request:  # pyright: ignore[reportPrivateUsage]
+                if root_capability._implements('wrap_model_request'):  # pyright: ignore[reportPrivateUsage]
                     model_response = await _outside_attempts(
                         root_capability.wrap_model_request(
                             run_context,
@@ -5167,7 +5167,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         baseline = _AttemptBaseline.capture(
             request_context,
             self._step_model_settings,
-            copy_tool_definitions=ctx.deps.root_capability._has_prepare_model_request,  # pyright: ignore[reportPrivateUsage]
+            copy_tool_definitions=ctx.deps.root_capability._implements('prepare_model_request'),  # pyright: ignore[reportPrivateUsage]
             native_tool_factories=self._native_tool_factories,
         )
         failed = _FailedAttempts()
@@ -7210,7 +7210,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         other error, once the consumer is done with the stream, and the consumer reads another attempt's stream next.
         """
         if not cut_short:
-            if not ctx.deps.root_capability._has_after_model_request:  # pyright: ignore[reportPrivateUsage]
+            if not ctx.deps.root_capability._implements('after_model_request'):  # pyright: ignore[reportPrivateUsage]
                 # Nothing can reject the response inside the handler, so it finishes once the consumer leaves the
                 # stream, as it always has. A retry `wrap_model_request` decides on is reported from there.
                 return None

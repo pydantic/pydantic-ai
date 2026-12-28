@@ -197,53 +197,13 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
     def get_description(self) -> CapabilityDescription[AgentDepsT] | None:
         return self.description if self.description is not None else self.wrapped.get_description()
 
-    @property
-    def _has_wrap_node_run(self) -> bool:
-        return type(self).wrap_node_run is not WrapperCapability.wrap_node_run or self.wrapped._has_wrap_node_run
-
-    @property
-    def _has_on_node_run_error(self) -> bool:
-        return (
-            type(self).on_node_run_error is not WrapperCapability.on_node_run_error
-            or self.wrapped._has_on_node_run_error
-        )
-
-    @property
-    def _has_wrap_model_request(self) -> bool:
-        return (
-            type(self).wrap_model_request is not WrapperCapability.wrap_model_request
-            or self.wrapped._has_wrap_model_request
-        )
-
-    @property
-    def _has_on_model_request_error(self) -> bool:
-        return (
-            type(self).on_model_request_error is not WrapperCapability.on_model_request_error
-            or self.wrapped._has_on_model_request_error
-        )
+    def _implements(self, hook: str) -> bool:
+        return self._overrides(hook, WrapperCapability) or self.wrapped._implements(hook)
 
     def _handles_model_request_error(self, ctx: RunContext[AgentDepsT], request_context: ModelRequestContext) -> bool:
         if type(self).on_model_request_error is not WrapperCapability.on_model_request_error:
             return True
         return self.wrapped._handles_model_request_error(ctx, request_context)
-
-    @property
-    def _has_prepare_model_request(self) -> bool:
-        return (
-            type(self).prepare_model_request is not WrapperCapability.prepare_model_request
-            or self.wrapped._has_prepare_model_request
-        )
-
-    @property
-    def _has_process_history(self) -> bool:
-        return type(self).process_history is not WrapperCapability.process_history or self.wrapped._has_process_history
-
-    @property
-    def _has_after_model_request(self) -> bool:
-        return (
-            type(self).after_model_request is not WrapperCapability.after_model_request
-            or self.wrapped._has_after_model_request
-        )
 
     @property
     def _screens_request_input(self) -> bool:

@@ -757,7 +757,7 @@ async def test_combined_capability_skips_unloaded_deferred_forward_hooks() -> No
 
 
 async def test_combined_capability_only_dispatches_implemented_hooks() -> None:
-    """A capability is given a hook when its class, its instance or the capability it wraps implements it."""
+    """A capability is given a hook when it, what it wraps or a member of the group implements it."""
     called: list[str] = []
 
     @dataclass
@@ -774,12 +774,17 @@ async def test_combined_capability_only_dispatches_implemented_hooks() -> None:
     object.__setattr__(assigned, 'before_node_run', assigned_hook)
     wraps = WrapperCapability(Implements(id='wrapped'))
     direct = Implements(id='direct')
-    combined = CombinedCapability([_NoopCap(), direct, WrapperCapability(_NoopCap()), wraps, assigned])
+    registered = Hooks[Any](before_node_run=assigned_hook)
+    combined = CombinedCapability(
+        [_NoopCap(), WrapperCapability(_NoopCap()), Hooks[Any](), direct, wraps, assigned, registered]
+    )
 
-    assert combined._implementing('before_node_run') == [direct, wraps, assigned]  # pyright: ignore[reportPrivateUsage]
+    assert combined._implementing('before_node_run') == [direct, wraps, assigned, registered]  # pyright: ignore[reportPrivateUsage]
+    assert combined._implements('before_node_run')  # pyright: ignore[reportPrivateUsage]
+    assert not combined._implements('after_node_run')  # pyright: ignore[reportPrivateUsage]
     node = _agent_graph.UserPromptNode[Any, Any](user_prompt='test')
     assert await combined.before_node_run(_build_run_context(), node=node) is node
-    assert called == ['direct', 'wrapped', 'assigned']
+    assert called == ['direct', 'wrapped', 'assigned', 'assigned']
 
 
 async def test_combined_capability_skips_unloaded_deferred_reverse_hooks() -> None:

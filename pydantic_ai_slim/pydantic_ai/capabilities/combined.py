@@ -83,7 +83,6 @@ from .abstract import (
     _compact_history_held,  # pyright: ignore[reportPrivateUsage]
     _held_inside,  # pyright: ignore[reportPrivateUsage]
     _held_to_ceiling,  # pyright: ignore[reportPrivateUsage]
-    _HeldHook,  # pyright: ignore[reportPrivateUsage]
     _LoweredInstructionSource,  # pyright: ignore[reportPrivateUsage]
     _OutputHook,  # pyright: ignore[reportPrivateUsage]
     _process_history_held,  # pyright: ignore[reportPrivateUsage]
@@ -318,36 +317,8 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
             return None
         return self._rebound(new_caps, replacements)
 
-    @property
-    def _has_wrap_node_run(self) -> bool:
-        return any(c._has_wrap_node_run for c in self._dispatch)
-
-    @property
-    def _has_on_node_run_error(self) -> bool:
-        return any(c._has_on_node_run_error for c in self._dispatch)
-
-    @property
-    def _has_wrap_model_request(self) -> bool:
-        return any(c._has_wrap_model_request for c in self._dispatch)
-
-    @property
-    def _has_on_model_request_error(self) -> bool:
-        return any(c._has_on_model_request_error for c in self._dispatch)
-
-    @property
-    def _has_prepare_model_request(self) -> bool:
-        return any(c._has_prepare_model_request for c in self._dispatch)
-
-    @property
-    def _has_process_history(self) -> bool:
-        # A subclass's own override counts, as `WrapperCapability`'s does, so it runs even when no child processes.
-        return type(self).process_history is not CombinedCapability.process_history or any(
-            c._has_process_history for c in self._dispatch
-        )
-
-    @property
-    def _has_after_model_request(self) -> bool:
-        return any(c._has_after_model_request for c in self._dispatch)
+    def _implements(self, hook: str) -> bool:
+        return self._overrides(hook, CombinedCapability) or any(c._implements(hook) for c in self._dispatch)
 
     @property
     def _screens_request_input(self) -> bool:
@@ -355,7 +326,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
 
     def _handles_model_request_error(self, ctx: RunContext[AgentDepsT], request_context: ModelRequestContext) -> bool:
         return any(
-            capability._has_on_model_request_error
+            capability._implements('on_model_request_error')
             and (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None
             and capability._handles_model_request_error(cap_ctx, request_context)
             for capability in self._dispatch
@@ -971,7 +942,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         Most capabilities implement a few hooks. Calling the default of each of the others, on a context of its own,
         is a large part of what a step of an agent with many capabilities costs.
         """
-        return [capability for capability in self._dispatch if _implements_hook(capability, hook)]
+        return [capability for capability in self._dispatch if capability._implements(hook)]
 
     # --- Node run lifecycle hooks ---
 
@@ -1012,7 +983,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
     ) -> _agent_graph.AgentNode[AgentDepsT, Any] | End[FinalResult[Any]]:
         chain = handler
         for capability in reversed(self._dispatch):
-            if capability._has_wrap_node_run and _ctx_for_active_cap(capability, ctx) is not None:
+            if capability._implements('wrap_node_run') and _ctx_for_active_cap(capability, ctx) is not None:
                 chain = _make_node_run_wrap(capability, ctx, chain)
         return await chain(node)
 
@@ -1025,7 +996,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
     ) -> _agent_graph.AgentNode[AgentDepsT, Any] | End[FinalResult[Any]]:
         try:
             for capability in reversed(self._dispatch):
-                if not capability._has_on_node_run_error:
+                if not capability._implements('on_node_run_error'):
                     continue
                 cap_ctx = _ctx_for_active_cap(capability, ctx)
                 if cap_ctx is None:
@@ -1083,7 +1054,10 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
 
     async def process_history(self, ctx: RunContext[AgentDepsT], messages: list[ModelMessage]) -> list[ModelMessage]:
         for capability in self._dispatch:
-            if capability._has_process_history and (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None:
+            if (
+                capability._implements('process_history')
+                and (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None
+            ):
                 messages = await _process_history_held(capability, cap_ctx, messages)
         return messages
 
@@ -1094,7 +1068,10 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
             # A combination that processes the history itself runs its own `process_history`.
             return await super()._process_history_step(ctx, request_context)
         for capability in self._dispatch:
-            if capability._has_process_history and (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None:
+            if (
+                capability._implements('process_history')
+                and (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None
+            ):
                 request_context = await capability._process_history_step(cap_ctx, request_context)
         return request_context
 
@@ -1143,7 +1120,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
     ) -> ModelResponse:
         chain = handler
         for capability in reversed(self._dispatch):
-            if capability._has_wrap_model_request and _ctx_for_active_cap(capability, ctx) is not None:
+            if capability._implements('wrap_model_request') and _ctx_for_active_cap(capability, ctx) is not None:
                 chain = _make_model_request_wrap(capability, ctx, chain)
         return await chain(request_context)
 
@@ -1156,7 +1133,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
     ) -> ModelResponse:
         try:
             for capability in reversed(self._dispatch):
-                if not capability._has_on_model_request_error:
+                if not capability._implements('on_model_request_error'):
                     continue
                 cap_ctx = _ctx_for_active_cap(capability, ctx)
                 if cap_ctx is None or not capability._handles_model_request_error(cap_ctx, request_context):
@@ -2333,7 +2310,7 @@ def _run_hook_held(
     Yields the history, for the handler, or `None` when nothing is held.
     """
     held = _held_to_ceiling(cap_ctx, hook)
-    if held is None or not _overrides_hook(capability, hook):
+    if held is None or not capability._implements(hook):  # pyright: ignore[reportPrivateUsage]
         yield None
         return
     history = _RunHistory.of(cap_ctx, held)
@@ -2346,31 +2323,6 @@ def _run_hook_held(
         _hold_unwinding(history.hold_added, error)
         raise
     history.hold_added()
-
-
-def _implements_hook(capability: AbstractCapability[Any], hook: str) -> bool:
-    """Whether `hook` is more than `AbstractCapability`'s default, which only hands its input on.
-
-    A hook assigned to the instance counts. The hook is looked up without reading it off the instance, as an unloaded
-    capability's hooks aren't touched. A wrapper that leaves the hook alone answers for what it wraps.
-    """
-    if hook in vars(capability):
-        return True
-    function = getattr(type(capability), hook)
-    if isinstance(capability, WrapperCapability) and function is getattr(WrapperCapability, hook):
-        return _implements_hook(capability.wrapped, hook)
-    return function is not getattr(AbstractCapability, hook)
-
-
-def _overrides_hook(capability: AbstractCapability[Any], hook: _HeldHook) -> bool:
-    """Whether `capability` has code of its own in `hook`, so there's anything to hold.
-
-    A wrapper hands every hook on, so it only does when it overrides the hook itself or what it wraps does.
-    """
-    if isinstance(capability, WrapperCapability):
-        own = getattr(type(capability), hook) is not getattr(WrapperCapability, hook)
-        return own or _overrides_hook(capability.wrapped, hook)
-    return getattr(type(capability), hook) is not getattr(AbstractCapability, hook)
 
 
 @dataclass
@@ -2504,7 +2456,7 @@ async def _request_hook_held(
     """
     held = _held_to_ceiling(cap_ctx, hook)
     run_hook = capability.prepare_model_request if hook == 'prepare_model_request' else capability.before_model_request
-    if held is None or not _overrides_hook(capability, hook):
+    if held is None or not capability._implements(hook):  # pyright: ignore[reportPrivateUsage]
         result = await run_hook(cap_ctx, request_context)
         return validate_before_model_request_context(result) if hook == 'before_model_request' else result
     snapshot = snapshot_messages(request_context.messages)
