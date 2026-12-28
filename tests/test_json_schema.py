@@ -2227,11 +2227,11 @@ class _Dog(BaseModel):
 
 
 class _Feline(BaseModel):
-    kind: Literal['feline']
+    kind: Literal['house_cat']
 
 
 class _Canine(BaseModel):
-    kind: Literal['canine']
+    kind: Literal['guard_dog']
 
 
 class _PlainUnion(BaseModel):
@@ -2282,18 +2282,18 @@ def test_inline_defs_keeps_discriminator_mapping() -> None:
             'properties': {
                 'pet': {
                     'discriminator': {
-                        'mapping': {'feline': '#/$defs/_Feline', 'canine': '#/$defs/_Canine'},
+                        'mapping': {'house_cat': '#/$defs/_Feline', 'guard_dog': '#/$defs/_Canine'},
                         'propertyName': 'kind',
                     },
                     'oneOf': [
                         {
-                            'properties': {'kind': {'const': 'feline', 'title': 'Kind', 'type': 'string'}},
+                            'properties': {'kind': {'const': 'house_cat', 'title': 'Kind', 'type': 'string'}},
                             'required': ['kind'],
                             'title': '_Feline',
                             'type': 'object',
                         },
                         {
-                            'properties': {'kind': {'const': 'canine', 'title': 'Kind', 'type': 'string'}},
+                            'properties': {'kind': {'const': 'guard_dog', 'title': 'Kind', 'type': 'string'}},
                             'required': ['kind'],
                             'title': '_Canine',
                             'type': 'object',
