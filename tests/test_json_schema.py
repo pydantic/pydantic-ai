@@ -981,17 +981,17 @@ def test_inline_defs_recursive_ref_root_key_collides_with_a_def():
 _NODE = {'type': 'object', 'properties': {'c': {'$ref': '#/$defs/Node'}}}
 
 
-def _recursive_schema(x: JsonSchema, defs: dict[str, Any], **keywords: Any) -> JsonSchema:
+def _recursive_schema(x: JsonSchema, defs: dict[str, JsonSchema], title: str | None = None) -> JsonSchema:
     return {
         'type': 'object',
         'properties': {'n': {'$ref': '#/$defs/Node'}, 'x': x},
         '$defs': {'Node': _NODE, **defs},
-        **keywords,
+        **({} if title is None else {'title': title}),
     }
 
 
-def _recursive_output(x: JsonSchema, root_key: str, **keywords: Any) -> JsonSchema:
-    root = {'type': 'object', 'properties': {'n': _NODE, 'x': x}, **keywords}
+def _recursive_output(x: JsonSchema, root_key: str, title: str | None = None) -> JsonSchema:
+    root = {'type': 'object', 'properties': {'n': _NODE, 'x': x}, **({} if title is None else {'title': title})}
     return {'$defs': {'Node': _NODE, root_key: root}, '$ref': f'#/$defs/{root_key}'}
 
 
