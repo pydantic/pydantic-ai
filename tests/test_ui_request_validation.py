@@ -21,9 +21,10 @@ from typing_extensions import TypedDict
 
 from pydantic_ai import Agent
 from pydantic_ai._utils import is_list, is_str_dict
+from pydantic_ai.messages import UserPromptPart
 from pydantic_ai.models.test import TestModel
 
-from .conftest import try_import
+from .conftest import IsDatetime, try_import
 
 with try_import() as imports_successful:
     from ag_ui.core import (
@@ -217,7 +218,7 @@ def test_vercel_ai_rejects_a_part_that_is_not_one_of_the_part_models() -> None:
     with pytest.raises(ValidationError) as exc_info:
         VercelAIAdapter.build_run_input(body)
 
-    assert [error['type'] for error in exc_info.value.errors()] == ['union_tag_not_found']
+    assert [(error['type'], error['loc'][-1]) for error in exc_info.value.errors()] == [('union_tag_not_found', 1)]
 
 
 @pytest.mark.parametrize('count', [10, 11])
@@ -364,17 +365,33 @@ def test_vercel_ai_message_dumped_without_defaults_loads_again() -> None:
 
 
 @pytest.mark.parametrize(
-    'part',
+    ('part', 'expected'),
     [
-        pytest.param({'text': 'a', 'state': 1}, id='bad-state'),
-        pytest.param({f'key{i}': 1 for i in range(3)}, id='unknown-keys'),
+        pytest.param(
+            {'text': 'a', 'state': 1},
+            snapshot([('literal_error', ['submit-message', 'messages', 0, 'parts', 0, 'text', 'state'])]),
+            id='bad-state',
+        ),
+        pytest.param(
+            {f'key{i}': 1 for i in range(3)},
+            snapshot(
+                [
+                    ('extra_forbidden', ['submit-message', 'messages', 0, 'parts', 0, 'step-start', 'key0']),
+                    ('extra_forbidden', ['submit-message', 'messages', 0, 'parts', 0, 'step-start', 'key1']),
+                    ('extra_forbidden', ['submit-message', 'messages', 0, 'parts', 0, 'step-start', 'key2']),
+                ]
+            ),
+            id='unknown-keys',
+        ),
     ],
 )
-async def test_vercel_ai_part_without_a_type_is_validated_against_one_model(part: dict[str, object]) -> None:
+async def test_vercel_ai_part_without_a_type_is_validated_against_one_model(
+    part: dict[str, object], expected: list[tuple[str, list[int | str]]]
+) -> None:
     status, errors = await post(VercelAIAdapter, vercel_part(**part))
 
     assert status == 422
-    assert {error['loc'][-2] for error in errors} == {'step-start' if 'key0' in part else 'text'}
+    assert [(error['type'], error['loc']) for error in errors] == expected
 
 
 @pytest.mark.parametrize('as_list', [False, True], ids=['text', 'content-list'])
@@ -383,7 +400,17 @@ def test_ag_ui_enqueued_messages_accept_message_instances(as_list: bool) -> None
     message = UserMessage(id='u', content=[TextInputContent(type='text', text='hi')] if as_list else 'hi')
     activity = ActivityMessage(id='a', activity_type='pydantic_ai_enqueued_messages', content={'messages': [message]})
 
-    assert AGUIAdapter.load_messages([activity])
+    loaded = AGUIAdapter.load_messages([activity])
+
+    assert [(message.parts, message.metadata) for message in loaded] == _loaded_user_prompt('hi', ui_message_id='u')
+
+
+def _loaded_user_prompt(
+    content: str, *, ui_message_id: str, app_metadata: dict[object, object] | None = None
+) -> list[tuple[list[UserPromptPart], dict[object, object]]]:
+    """What the enqueued-message tests load, as each message's parts and metadata: one user prompt."""
+    metadata = {**(app_metadata or {}), '__pydantic_ai__': {'ui_message_id': ui_message_id}}
+    return [([UserPromptPart(content=content, timestamp=IsDatetime())], metadata)]
 
 
 def test_vercel_ai_public_json_schema_is_the_plain_union() -> None:
@@ -449,31 +476,42 @@ def _shared_metadata() -> object:
 
 
 @pytest.mark.parametrize(
-    'make_messages',
+    ('make_messages', 'app_metadata'),
     [
         pytest.param(
             lambda: [{'id': 'm', 'role': 'user', 'parts': [{'type': b'data-chart', 'data': 1}, {'text': 'a'}]}],
+            {},
             id='bytes',
         ),
-        pytest.param(lambda: ({'id': 'm', 'role': 'user', 'parts': [{'type': 'text', 'text': 'a'}]},), id='tuple'),
-        pytest.param(lambda: [UIMessage(id='m', role='user', parts=[TextUIPart(text='a')])], id='instances'),
+        pytest.param(lambda: ({'id': 'm', 'role': 'user', 'parts': [{'type': 'text', 'text': 'a'}]},), {}, id='tuple'),
+        pytest.param(lambda: [UIMessage(id='m', role='user', parts=[TextUIPart(text='a')])], {}, id='instances'),
         pytest.param(
-            lambda: [{'id': 'm', 'role': 'user', 'metadata': {1: 2}, 'parts': [{'text': 'a'}]}], id='non-string-key'
+            lambda: [{'id': 'm', 'role': 'user', 'metadata': {1: 2}, 'parts': [{'text': 'a'}]}],
+            {1: 2},
+            id='non-string-key',
         ),
         pytest.param(
             lambda: [{'id': 'm', 'role': 'user', 'metadata': _shared_metadata(), 'parts': [{'text': 'a'}]}],
+            {},
             id='shared-value',
         ),
     ],
 )
-def test_vercel_ai_enqueued_messages_built_in_python(make_messages: Callable[[], object]) -> None:
+def test_vercel_ai_enqueued_messages_built_in_python(
+    make_messages: Callable[[], object], app_metadata: dict[object, object]
+) -> None:
     part = DataUIPart(type='data-enqueued-messages', data={'messages': make_messages()})
 
-    assert VercelAIAdapter.load_messages([UIMessage(id='a', role='assistant', parts=[part])])
+    loaded = VercelAIAdapter.load_messages([UIMessage(id='a', role='assistant', parts=[part])])
+
+    expected = _loaded_user_prompt('a', ui_message_id='m', app_metadata=app_metadata)
+    assert [(message.parts, message.metadata) for message in loaded] == expected
 
 
 def test_ag_ui_enqueued_messages_accept_a_tuple_of_instances() -> None:
     content = {'messages': (UserMessage(id='u', content='hi'),)}
     activity = ActivityMessage(id='a', activity_type='pydantic_ai_enqueued_messages', content=content)
 
-    assert AGUIAdapter.load_messages([activity])
+    loaded = AGUIAdapter.load_messages([activity])
+
+    assert [(message.parts, message.metadata) for message in loaded] == _loaded_user_prompt('hi', ui_message_id='u')
