@@ -469,7 +469,7 @@ from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import Hooks
 from pydantic_ai.messages import ModelMessagesTypeAdapter
 from pydantic_ai.run import AgentRunResult
-from pydantic_ai.workspaces import WorkspaceGoneError, WorkspaceRef
+from pydantic_ai.workspaces import WorkspaceRef, WorkspaceUnavailableError
 
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.modal_sandbox import ModalSandbox
@@ -508,7 +508,7 @@ async def turn(conv: Conversation, prompt: str) -> str:
     history = ModelMessagesTypeAdapter.validate_json(conv.history) if conv.history else None
     try:
         result = await agent.run(prompt, deps=conv, message_history=history, workspace=ref)
-    except WorkspaceGoneError:  # confirmed deleted or expired: start a new sandbox (never catch WorkspaceAccessError here)
+    except WorkspaceUnavailableError:  # ModalSandbox raises the parent error (covers gone sandboxes and bad credentials); E2B/Daytona/boxd/Docker split WorkspaceGoneError from WorkspaceAccessError
         result = await agent.run(prompt, deps=conv, message_history=history, workspace='new')
     if result.workspace.ref is not None:
         conv.sandbox_ref = REF.dump_json(result.workspace.ref)
@@ -521,6 +521,11 @@ async def end_conversation(conv: Conversation) -> None:  # or on a TTL sweep
         await ModalSandbox().destroy(REF.validate_json(conv.sandbox_ref))
 ```
 
+- `SandboxProvider` (`backend(ref=None)` + `destroy(ref)`) is currently satisfied by `E2BSandbox`, `DaytonaSandbox`,
+  `BoxdSandbox`, `DockerContainer`, and `Agent37Sandbox`; the first four also implement `SupportsSandboxStatus`
+  (`status(ref)`) and `SupportsSandboxSleep` (`sleep(ref)` / `wake(ref)`) and split `WorkspaceGoneError` from
+  `WorkspaceAccessError`. Other sandbox capabilities still require `ref` in `backend(ref)` and raise the parent
+  `WorkspaceUnavailableError` (tracked in [#20609](https://github.com/pydantic/pydantic-ai/issues/20609)).
 - **Pydantic AI never terminates the sandbox**: it bills until `await <Sandbox>().destroy(ref)` or its
   lifetime ends. `destroy` acts by ID (any instance works; Modal, E2B, Render, Sprites, Daytona and boxd use the instance's `client=`), does
   not wake the sandbox, returns quietly if it is gone, and raises `ValueError` for another provider's

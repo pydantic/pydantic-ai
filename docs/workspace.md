@@ -390,7 +390,10 @@ delete it or its provider's lifetime settings stop it. Each sandbox page shows h
 
 Applications managing sandboxes outside a run can use the harness lifecycle protocols
 (`SandboxProvider`, `SupportsSandboxStatus`, and `SupportsSandboxSleep`) without importing each
-provider's SDK:
+provider's SDK. `SandboxProvider` is currently satisfied by `E2BSandbox`, `DaytonaSandbox`,
+`BoxdSandbox`, `DockerContainer`, and `Agent37Sandbox`, and the first four also implement
+`SupportsSandboxStatus` and `SupportsSandboxSleep` (adoption on the remaining sandbox capabilities
+is tracked in [#20609](https://github.com/pydantic/pydantic-ai/issues/20609)):
 
 ```python {names="defined"}
 from pydantic_ai.workspaces import WorkspaceRef

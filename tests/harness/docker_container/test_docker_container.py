@@ -22,6 +22,7 @@ from pydantic_ai.workspaces import (
     WorkspaceTimeoutError,
     WorkspaceUnavailableError,
 )
+from pydantic_ai_harness import SandboxProvider, SupportsSandboxSleep, SupportsSandboxStatus
 from pydantic_ai_harness.docker_container import DockerContainer, DockerContainerBackend
 from pydantic_ai_harness.docker_container._backend import _WRAPPER  # pyright: ignore[reportPrivateUsage]
 from tests._timeouts import READINESS_WAIT_TIMEOUT
@@ -567,6 +568,9 @@ async def test_backend_without_ref_creates_a_container_or_requires_image(
         DockerContainer().backend()
 
     capability = DockerContainer(image='image', working_dir=str(container_dir))
+    provider: SandboxProvider = capability
+    assert isinstance(provider, SupportsSandboxStatus)
+    assert isinstance(provider, SupportsSandboxSleep)
     backend = capability.backend()
     assert backend.ref is None
     assert not docker.calls
@@ -586,6 +590,7 @@ async def test_backend_without_ref_creates_a_container_or_requires_image(
         ('created', 'stopped'),
         ('configured', 'stopped'),
         ('initialized', 'stopped'),
+        ('stopped', 'stopped'),
         ('exited', 'stopped'),
         ('paused', 'stopped'),
         ('removing', 'deleting'),

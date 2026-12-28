@@ -50,6 +50,10 @@ SandboxState: TypeAlias = Literal[
 class SandboxProvider(Protocol):
     """Single-sandbox provisioning and teardown exposed by a sandbox capability.
 
+    Currently satisfied by `E2BSandbox`, `DaytonaSandbox`, `BoxdSandbox`, `DockerContainer`, and
+    `Agent37Sandbox`. Other sandbox capabilities still require `ref` in `backend(ref)` and do not
+    conform yet (tracked in https://github.com/pydantic/pydantic-ai/issues/20609).
+
     Not `@runtime_checkable`: `isinstance` checks only method names, not whether `backend()` accepts
     `ref=None`. Use structural typing for `SandboxProvider`, and `isinstance` on the optional
     `SupportsSandboxStatus` and `SupportsSandboxSleep` protocols.
@@ -94,7 +98,7 @@ class SupportsSandboxSleep(Protocol):
     Only providers with an explicit sleep operation implement this protocol. `sleep` requests a
     transition that preserves the sandbox's identity and filesystem for later reuse without
     promising that running processes survive. Both methods are idempotent when the sandbox is
-    already in the target state and raise
+    already in or transitioning to the target state and raise
     [`WorkspaceGoneError`][pydantic_ai.workspaces.WorkspaceGoneError] if it is gone or ended.
     """
 

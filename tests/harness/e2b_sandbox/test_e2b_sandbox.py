@@ -37,7 +37,7 @@ from pydantic_ai.workspaces import (
     WorkspaceRef,
     WorkspaceUnavailableError,
 )
-from pydantic_ai_harness import SupportsSandboxSleep, SupportsSandboxStatus
+from pydantic_ai_harness import SandboxProvider, SupportsSandboxSleep, SupportsSandboxStatus
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.e2b_sandbox import E2BSandbox, E2BSandboxBackend
 from tests.conftest import Instrumented
@@ -667,8 +667,9 @@ async def test_backend_without_ref_creates_a_fresh_sandbox_with_capability_optio
         env={'A': 'b'},
         network_options=network,
     )
-    assert isinstance(capability, SupportsSandboxStatus)
-    assert isinstance(capability, SupportsSandboxSleep)
+    provider: SandboxProvider = capability
+    assert isinstance(provider, SupportsSandboxStatus)
+    assert isinstance(provider, SupportsSandboxSleep)
     backend = capability.backend()
     assert backend.ref is None
     assert not fake_e2b.create_calls

@@ -29,7 +29,7 @@ from pydantic_ai.workspaces import (
     WorkspaceReadOnlyError,
     WorkspaceRef,
 )
-from pydantic_ai_harness import SupportsSandboxSleep, SupportsSandboxStatus
+from pydantic_ai_harness import SandboxProvider, SupportsSandboxSleep, SupportsSandboxStatus
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.daytona_sandbox import DaytonaSandbox, DaytonaSandboxBackend
 from tests._timeouts import READINESS_WAIT_TIMEOUT
@@ -535,8 +535,9 @@ async def test_backend_without_ref_creates_a_fresh_sandbox_with_capability_optio
         env={'A': 'b'},
         secrets={'GH_TOKEN': 'github'},
     )
-    assert isinstance(capability, SupportsSandboxStatus)
-    assert isinstance(capability, SupportsSandboxSleep)
+    provider: SandboxProvider = capability
+    assert isinstance(provider, SupportsSandboxStatus)
+    assert isinstance(provider, SupportsSandboxSleep)
     backend = capability.backend()
     assert backend.ref is None
     assert not fake_daytona.create_params
@@ -616,12 +617,21 @@ async def test_sleep_and_wake_lifecycle_and_errors(fake_daytona: FakeDaytona) ->
     await provider.wake(ref)
     assert sandbox.state == daytona.SandboxState.STARTED
 
-    # Sleep stops a running sandbox, and a second sleep is a no-op without waking.
+    # Sleep stops a running sandbox, and is idempotent when already stopped or stopping.
     await provider.sleep(ref)
     assert sandbox.state == daytona.SandboxState.STOPPED
     assert len(sandbox.stop_calls) == 1
     await provider.sleep(ref)
     assert len(sandbox.stop_calls) == 1
+    for stopping_state in (
+        daytona.SandboxState.STOPPING,
+        daytona.SandboxState.ARCHIVING,
+        daytona.SandboxState.PAUSING,
+    ):
+        sandbox.state = stopping_state
+        await provider.sleep(ref)
+    assert len(sandbox.stop_calls) == 1
+    sandbox.state = daytona.SandboxState.STOPPED
 
     # Wake starts a stopped sandbox.
     starts_before = len(sandbox.start_calls)

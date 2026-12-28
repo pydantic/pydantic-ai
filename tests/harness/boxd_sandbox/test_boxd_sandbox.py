@@ -31,7 +31,7 @@ from pydantic_ai.workspaces import (
     WorkspaceRef,
     WorkspaceUnavailableError,
 )
-from pydantic_ai_harness import SupportsSandboxSleep, SupportsSandboxStatus
+from pydantic_ai_harness import SandboxProvider, SupportsSandboxSleep, SupportsSandboxStatus
 from pydantic_ai_harness.boxd_sandbox import BoxdSandbox, BoxdSandboxBackend
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.shell import Shell
@@ -289,8 +289,9 @@ async def test_backend_without_ref_creates_a_fresh_machine_with_capability_optio
 ) -> None:
     directory = str(tmp_path.resolve() / 'work')
     capability = BoxdSandbox[None](org='acme', vcpu=2, idle_timeout=300, working_dir=directory, env={'A': 'b'})
-    assert isinstance(capability, SupportsSandboxStatus)
-    assert isinstance(capability, SupportsSandboxSleep)
+    provider: SandboxProvider = capability
+    assert isinstance(provider, SupportsSandboxStatus)
+    assert isinstance(provider, SupportsSandboxSleep)
     backend = capability.backend()
     assert backend.ref is None
     assert not host.create_names
@@ -362,9 +363,12 @@ async def test_sleep_and_wake_lifecycle_and_errors(fake_boxd: FakeBoxd) -> None:
     machine = fake_boxd.add(status='running')
     ref = WorkspaceRef(provider='boxd', id=machine.id)
 
-    # Already running wake is a no-op.
-    await provider.wake(ref)
+    # Already running or booting toward running is a no-op.
+    for active_status in ('running', 'pending', 'starting'):
+        machine.status = active_status
+        await provider.wake(ref)
     assert (machine.starts, machine.resumes, machine.wakes) == (0, 0, 0)
+    machine.status = 'running'
 
     # Sleep hibernates to disk and is idempotent when already hibernated, suspended, or stopped.
     await provider.sleep(ref)

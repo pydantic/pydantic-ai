@@ -217,7 +217,11 @@ async def sleep_sandbox(client: AsyncDaytona | None, sandbox_id: str) -> None:
                         f'Daytona sandbox {sandbox.id!r} is ephemeral (`auto_delete_interval=0`), '
                         'so stopping it would delete it.'
                     )
-                if _in_idle_state(sandbox):
+                if _in_idle_state(sandbox) or sandbox.state in (
+                    daytona.SandboxState.STOPPING,
+                    daytona.SandboxState.ARCHIVING,
+                    daytona.SandboxState.PAUSING,
+                ):
                     return
                 await sandbox.stop(timeout=_LIFECYCLE_TIMEOUT)
             except daytona.DaytonaNotFoundError as error:

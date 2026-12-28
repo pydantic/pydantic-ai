@@ -305,7 +305,7 @@ async def wake_machine(client: AsyncBoxd | None, machine_id: str) -> None:
                     machine = await active.machines.get(machine_id)
                     _check_isolated_for_lifecycle(machine_id, machine, 'wake')
                     _check_attachable(machine_id, machine)
-                    if machine.status == 'running':
+                    if machine.status in ('running', 'pending', 'starting'):
                         return
                     # Verified 2026-12-28 against `boxd==0.3.4` (`AsyncMachines`): `stopped` -> `start`
                     # (`StartVm`), `suspended` -> `resume` (`ResumeVm`), `hibernated` -> `wake` (`WakeVm`).
