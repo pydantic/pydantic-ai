@@ -5342,7 +5342,10 @@ async def test_dbos_child_workflow_tool_enqueue_with_non_user_content_reaches_th
 
 
 async def test_dbos_child_workflow_tool_traces_with_the_run_tracer(dbos: DBOS, capfire: CaptureLogfire) -> None:
-    """A tool in a child workflow gets the tracer of the worker's instrumented agent, as a step's tool does."""
+    """A tool in a child workflow gets the tracer of the worker's instrumented agent, as a step's tool does.
+
+    Not a VCR test: the claim is about which tracer the child workflow gives the tool, not about a provider's request.
+    """
 
     async def lookup(ctx: RunContext[object]) -> str:
         with ctx.tracer.start_as_current_span('lookup work'):
