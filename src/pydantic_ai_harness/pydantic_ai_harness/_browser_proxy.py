@@ -9,8 +9,8 @@ A listener applying `PRIVATE_ADDRESS_BLOCK` carries the traffic the request guar
 only its host and port, and Chromium shares one across requests of different kinds to the same host, so the domain
 rules, which depend on the kind, stay with the guards. With the address block off, both browser capabilities still
 run a listener for an enforced policy, applying `ALLOW_EVERYTHING`, since Chromium opens no WebTransport through a
-proxy. `CDPBrowser` also sends its WebSockets, which CDP `Fetch` never pauses, through a listener applying the run's
-whole policy.
+proxy; `PlaywrightBrowser` does so only for a browser it launches with no proxy already set. `CDPBrowser` also sends
+its WebSockets, which CDP `Fetch` never pauses, through a listener applying the run's whole policy.
 """
 
 from __future__ import annotations
