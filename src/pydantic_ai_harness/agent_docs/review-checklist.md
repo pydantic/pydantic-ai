@@ -22,6 +22,16 @@ Verify that the PR links an issue.
 - No casts are used to paper over type design.
 - The implementation uses Pydantic AI hooks/toolsets instead of duplicating core
   runtime behavior.
+- Multi-tenancy and per-run scoping (`src/pydantic_ai_harness/AGENTS.md`): any
+  option that varies per user, tenant, or conversation (namespace, address,
+  account/principal ID, credential, storage/source scope, profile, client,
+  secret env, limit) accepts a per-run `Callable[[RunContext[AgentDepsT]], ...]`
+  alongside a static value; cross-run state sits behind a persistent backend
+  protocol accessed via `@durable_operation` (no process-local registries); I/O
+  resolvers run inside durable steps rather than `__init__` or `for_run`; and a
+  callable returning `None`, `""`, or an unexpected type fails closed instead of
+  falling back to an unscoped default or process env. Model-supplied handles
+  (`run_id`, `ref`, peer address) are re-authorized on every call.
 - The change states what it emits to OpenTelemetry. A decision point an operator
   needs (a refusal, a budget stop, a rewritten history) carries a span from
   `ctx.instrumentation.record_decision` or `ctx.instrumentation.open_span`, not from
@@ -121,6 +131,11 @@ README, or source code.
   `Agent` durability-composition test for every supported wrapper or an
   explicit, tested incompatibility. Mocked lifecycle tests alone do not
   establish state continuity across activity, process, or replay boundaries.
+- For a capability with per-run scoping or backend state, require (1) a test
+  running one shared `Agent` concurrently across distinct tenants
+  (`asyncio.gather`) checking zero cross-tenant leakage, and (2) a durable
+  execution test verifying per-run `ctx.deps` scoping across activity/replay
+  boundaries.
 - Relevant protocol-shaped output is snapshotted.
 - **Harness cassettes are re-recorded on composition change.** When a packaged
   harness has a recorded end-to-end integration test that runs it against a real

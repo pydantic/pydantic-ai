@@ -128,6 +128,49 @@ existing ones that don't comply yet are tracked in https://github.com/pydantic/p
 <https://pydantic.dev/docs/ai/core-concepts/workspace/#why-the-workspace-is-a-separate-capability> and
 <https://pydantic.dev/docs/ai/capabilities/custom/#files-and-commands-go-through-the-workspace>.
 
+## Multi-tenancy and per-run scoping
+
+Reviewers enforce this: every capability must work inside one shared `Agent` serving many users, tenants,
+and conversations concurrently. Durable execution engines (Temporal, DBOS, Prefect) register agents,
+workflows, and `@durable_operation` steps once at process startup before launching recovery, so
+applications cannot construct a fresh `Agent` per user or per request.
+
+Design every capability and its pluggable backends against these rules:
+
+- **Per-run configuration on the field itself.** Any option that can vary per user, tenant, or
+  conversation (a tenant namespace, peer address, account or principal ID, credential, storage or source
+  scope, browser profile or storage state, provider client, egress policy, secret env, or budget limit)
+  must accept either a static value or a per-run callable on that field
+  (`T | Callable[[RunContext[AgentDepsT]], T]`, or `Awaitable[T]` when resolved inside an async hook or
+  durable operation). Where a pluggable backend reads `RunContext` itself (such as
+  `RunScopedHistorySource.for_run(ctx)` from #17385), built-in implementations must still accept a
+  per-run callable on their scope option so callers do not need wrapper classes for common cases.
+  Static-only tenant options force rewrites once a capability meets a multi-tenant server (as happened
+  with `Peers` before #19261).
+- **No process-local state or single-process lifecycles.** Keep per-run mutable state in
+  `CapabilityState` (not on `self`, which concurrent runs share) and keep cross-run or cross-worker
+  state behind a pluggable persistent backend protocol (`PeerNetwork`, `MemoryStore`,
+  `ConversationStore`) accessed through `@durable_operation`. Do not store per-tenant queues, timers,
+  or live handles in module globals or in-process registries that cannot survive replay or multi-worker
+  deployments.
+- **Resolve I/O inside durable steps, not `__init__` or `for_run`.** `Agent` construction runs once at
+  boot with no user context. `AbstractCapability.for_run(ctx)` runs in workflow code under durable
+  engines, so it must stay deterministic and free of I/O or resource acquisition. Resolve database
+  lookups, tokens, or network clients inside `@durable_operation`, tool execution, or owned-toolset
+  activation (`on_activate`).
+- **Fail closed and bind identity server-side.** Derive tenant, user, and scope identifiers from
+  `RunContext` (`ctx.deps` or `ctx.conversation_id`) on the server side; do not accept them as
+  model-supplied tool arguments. When a per-run callable returns `None`, `""`, or an unexpected type,
+  fail closed (raise `UserError` or disable that capability's tools for the run) -- do not fall back to
+  an unscoped/all-tenants default or a process environment variable. Treat any opaque ID or handle the
+  model passes back (`run_id`, `ref`, peer address) as untrusted input, re-authorize it against the
+  calling run's scope on every call, and return the same response for "not allowed" and "not found".
+  See `THREAT_MODEL.md` ("Persistent state and tenant identity").
+- **Test concurrent tenants and durability.** Any capability with per-run scoping or backend state must
+  include (1) a test running one shared `Agent` concurrently across distinct tenants (`asyncio.gather`)
+  checking for zero cross-tenant leakage, and (2) a durable execution test (`TemporalDurability` or
+  equivalent) checking that per-run `ctx.deps` scoping holds across activity and replay boundaries.
+
 ## Coding standards
 
 - Python 3.11+ (Pyright and Ruff targets)
