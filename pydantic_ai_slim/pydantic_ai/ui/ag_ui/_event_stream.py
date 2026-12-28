@@ -21,7 +21,7 @@ from pydantic_core import to_json
 from ..._mcp_apps import get_mcp_app_tool_result
 from ..._utils import is_str_dict, now_utc
 from ..._uuid import uuid7
-from ...exceptions import RunCancelled
+from ...exceptions import ContentFilterError, RunCancelled
 from ...messages import (
     CapabilityLoadDeltaEvent,
     CompactionPart,
@@ -354,7 +354,12 @@ class AGUIEventStream(UIEventStream[RunAgentInput, BaseEvent, AgentDepsT, Output
 
     async def on_error(self, error: Exception) -> AsyncIterator[BaseEvent]:
         self._error = True
-        yield RunErrorEvent(message=str(error), timestamp=self._get_timestamp())
+        if isinstance(error, ContentFilterError):
+            # Its text can hold the refused response and the provider's own wording, so `message` carries neither.
+            message = 'The response was stopped by a content filter.'
+        else:
+            message = str(error)
+        yield RunErrorEvent(message=message, timestamp=self._get_timestamp())
 
     async def on_cancelled(self, cancelled: RunCancelled) -> AsyncIterator[BaseEvent]:
         self._cancelled_run = True

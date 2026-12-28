@@ -84,13 +84,21 @@ from pydantic_ai.agent import Agent, AgentRunResult
 from pydantic_ai.capabilities import (
     AbstractCapability,
     Capability,
+    Hooks,
     PrepareTools,
+    RaiseContentFilterError,
     ReinjectSystemPrompt,
     WrapModelRequestHandler,
 )
 from pydantic_ai.computer_use import COMPUTER_KIND, ComputerCallPart
 from pydantic_ai.durable_exec import JSON_CODEC
-from pydantic_ai.exceptions import ApprovalRequired, CallDeferred, ToolFailed, UserError
+from pydantic_ai.exceptions import (
+    ApprovalRequired,
+    CallDeferred,
+    ContentFilterError,
+    ToolFailed,
+    UserError,
+)
 from pydantic_ai.messages import (
     InstructionCapabilityPart,
     LoadCapabilityCallPart,
@@ -756,6 +764,53 @@ async def test_run_stream_error_closes_open_text() -> None:
             'RUN_ERROR',
         ]
     )
+
+
+@pytest.mark.parametrize(
+    'refused_part,capabilities',
+    [
+        pytest.param(ThinkingPart('refused thought'), [], id='raised by the agent loop'),
+        pytest.param(TextPart('refused text'), [RaiseContentFilterError[None]()], id='raised by the capability'),
+    ],
+)
+async def test_run_error_for_content_filter_omits_refused_response(
+    refused_part: ThinkingPart | TextPart, capabilities: list[AbstractCapability[None]]
+) -> None:
+    """`RUN_ERROR` for a `ContentFilterError` carries neither the refused response nor the refusal text."""
+
+    async def stream(messages: list[ModelMessage], agent_info: AgentInfo) -> AsyncIterator[str]:
+        yield 'replaced by the hook'
+
+    def refuse(
+        ctx: RunContext[None], *, request_context: ModelRequestContext, response: ModelResponse
+    ) -> ModelResponse:
+        return replace(
+            response, parts=[refused_part], finish_reason='content_filter', provider_details={'refusal': 'Not that.'}
+        )
+
+    # `after_model_request` hooks run in reverse order, so the response is refused before the capability reads it.
+    all_capabilities: list[AbstractCapability[None]] = [*capabilities, Hooks[None](after_model_request=refuse)]
+    agent = Agent(FunctionModel(stream_function=stream), deps_type=type(None), capabilities=all_capabilities)
+
+    events = await _collect_adapter_events(agent, create_input(UserMessage(id='msg_1', content='Hello')))
+
+    assert events[-1]['type'] == 'RUN_ERROR'
+    assert events[-1]['message'] == snapshot('The response was stopped by a content filter.')
+
+
+async def test_run_error_for_content_filter_omits_its_message() -> None:
+    """A `ContentFilterError` raised by other code can hold provider text in its `message` alone."""
+
+    async def stream(messages: list[ModelMessage], agent_info: AgentInfo) -> AsyncIterator[str]:
+        yield 'partial'
+        raise ContentFilterError('Blocked: provider text')
+
+    agent = Agent(FunctionModel(stream_function=stream))
+
+    events = await _collect_adapter_events(agent, create_input(UserMessage(id='msg_1', content='Hello')))
+
+    assert events[-1]['type'] == 'RUN_ERROR'
+    assert events[-1]['message'] == snapshot('The response was stopped by a content filter.')
 
 
 async def test_run_stream_error_closes_open_thinking() -> None:
