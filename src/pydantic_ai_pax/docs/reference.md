@@ -1922,12 +1922,13 @@ match. Typing `!` at the start switches the composer into shell mode. The marker
 becomes `!` (`!!` for a command that takes the terminal), and the marker and the
 rules around the draft take the theme's shell colour. The rule below the draft
 says where the line runs, or that its workspace is not available and nothing
-runs. In shell mode, Ctrl+U, Ctrl+W, Alt+Backspace and the cursor keys stop at the hidden `!`, so only Backspace at the start of the draft
-leaves shell mode, and Enter on a bare `!` or `!!` still sends it as a prompt. It grows
-for wrapped or pasted text, not to fill the terminal. Text pastes of five or more
-lines, or at least 1,000 characters, display as `[paste N lines]`. The full text
-is still submitted and saved in input history. Move the cursor inside a folded
-paste to reveal it for editing; recalled history shows the full text.
+runs. In shell mode, Ctrl+U, Ctrl+W, Alt+Backspace and the cursor keys stop at
+the hidden `!`, so only Backspace at the start of the draft leaves shell mode,
+and Enter on a bare `!` or `!!` still sends it as a prompt. It grows for wrapped
+or pasted text, not to fill the terminal. Text pastes of five or more lines, or
+at least 1,000 characters, display as `[paste N lines]`. The full text is still
+submitted and saved in input history. Move the cursor inside a folded paste to
+reveal it for editing; recalled history shows the full text.
 While a turn or command runs, the rule above the draft shows how long it has run
 and that Esc interrupts it; with a draft or a queued message it also shows the
 queue and steer keys, which keep their place first on a narrow terminal. While you
