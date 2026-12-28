@@ -842,7 +842,7 @@ def _take_all(value: dict[str, int]) -> dict[str, int]:
 
 
 def mutating_alias_kwargs(
-    page: Annotated[dict[str, int], BeforeValidator(_take_all), Field(alias='pageArgs')] = {}, **filters: Any
+    page: Annotated[dict[str, int], BeforeValidator(_take_all), Field(alias='pageArgs')] = {}, **filters: dict[str, int]
 ) -> None:
     pass
 
@@ -967,7 +967,7 @@ def _record(value: int) -> int:
 
 
 def recording_alias_kwargs(
-    limit: Annotated[int, AfterValidator(_record), Field(alias='maxItems')] = 10, **filters: int
+    count: Annotated[int, AfterValidator(_record)], limit: Annotated[int, Field(alias='maxItems')] = 10, **filters: int
 ) -> None:
     pass
 
@@ -1012,14 +1012,14 @@ async def test_revalidate_function_call_keeps_the_alias_reading_when_a_serialize
 
 
 async def test_revalidate_function_call_runs_validators_once_when_the_alias_reading_is_right():
-    """An omitted argument is read right by alias, so its validator doesn't run again.
+    """When the alias reading is right, the unit doesn't read by name, so each validator runs once there.
 
     Not a VCR test: no model request is involved.
     """
     _RECORDED.clear()
-    validated, revalidated = await _revalidate_after_json(recording_alias_kwargs, {'year': 2024})
+    validated, revalidated = await _revalidate_after_json(recording_alias_kwargs, {'count': 1, 'year': 2024})
     assert revalidated == validated
-    assert _RECORDED == []
+    assert _RECORDED == [1, 1]  # once by the sender, once by the unit
 
 
 def aliased_set_kwargs(tags: Annotated[set[int], Field(alias='tagList')] = set[int](), **filters: int) -> None:
@@ -1035,6 +1035,7 @@ async def test_revalidate_function_call_reads_a_set_sent_in_another_order():
     ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
     tool = (await toolset.get_tools(ctx))['aliased_set_kwargs']
 
+    # The alias reading accepts `tags`, a parameter's name, and gives the default empty set.
     params = ToolsetCallToolParams('aliased_set_kwargs', tool_args={'tags': [2, 1]}, ctx=ctx, tool=tool)
     revalidated = await revalidate_function_call(toolset, params, engine_spec=SPEC)
     assert revalidated.tool_args == {'tags': {1, 2}}
@@ -1070,6 +1071,9 @@ async def test_revalidate_function_call_dumps_nothing_where_the_alias_reading_ca
     revalidated = await revalidate_function_call(toolset, params, engine_spec=SPEC)
     assert revalidated.tool_args == {'item': Recorded(name='Ada')}
     assert _SERIALIZED == []
+
+    Recorded(name='Ada').model_dump()  # the recorder is live, so the empty record above means nothing was dumped
+    assert _SERIALIZED == ['Ada']
 
 
 class Creds(BaseModel):
