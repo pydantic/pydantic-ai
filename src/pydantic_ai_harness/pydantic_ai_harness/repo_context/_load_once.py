@@ -10,7 +10,7 @@ class LoadOnceWorkspace(WrapperWorkspace):
 
     The load asks about the same paths while it resolves extra sources, walks up, and classifies each file by its
     authority, and each lookup is a round trip to a remote sandbox. Build one per load: it never forgets an answer, so
-    it would miss a later change. File contents aren't kept.
+    it would miss a later change. File contents aren't kept, nor is `exists`, which the load asks once per path.
     """
 
     # A kept answer makes no call, so only the wrapped workspace opens spans.
@@ -20,7 +20,6 @@ class LoadOnceWorkspace(WrapperWorkspace):
         super().__init__(wrapped)
         self._working_dir: str | None = None
         self._entries: dict[str, FileEntry | FileNotFoundError | NotADirectoryError] = {}
-        self._exists: dict[str, bool] = {}
         self._real_paths: dict[str, str] = {}
 
     async def working_dir(self) -> str:
@@ -40,11 +39,6 @@ class LoadOnceWorkspace(WrapperWorkspace):
             # Each raise adds to the kept error's traceback, so a repeat starts it afresh.
             raise entry.with_traceback(None)
         return entry
-
-    async def exists(self, path: str) -> bool:
-        if path not in self._exists:
-            self._exists[path] = await self.wrapped.exists(path)
-        return self._exists[path]
 
     async def realpath(self, path: str) -> str:
         if path not in self._real_paths:
