@@ -88,10 +88,12 @@ class FakeProcess:
         if command.startswith('find '):
             return SimpleNamespace(result='', exit_code=0)
         if command.startswith('for f in '):
-            # The output files' sizes, as `wc -c` prints them.
-            paths = command.split(';')[0].split()[3:]
-            sizes = [str(len(self.owner.files.get(path, b''))) for path in paths]
-            return SimpleNamespace(result=self.owner.output_sizes_reply or '\n'.join(sizes) + '\n', exit_code=0)
+            # The output files, as `<size>:<base64>` lines, without the base64 for a large one.
+            reply = ''
+            for path in command.split(';')[0].split()[3:]:
+                data = self.owner.files.get(path, b'')
+                reply += f'{len(data)}:{base64.b64encode(data).decode() if len(data) <= 64 * 1024 else ""}\n'
+            return SimpleNamespace(result=self.owner.output_reply or reply, exit_code=0)
         if command.startswith(('head -c ', 'tail -c ')):
             # Bounded excerpts of the output files, cut in the sandbox.
             for cut in command.split('; '):
@@ -561,8 +563,8 @@ class FakeSandbox:
         self.process_stderr: list[str] = []
         self.process_reply: list[str] | None = None
         self.process_hangs = False
-        # Replaces the output files' sizes the backend asks for, to test a garbled reply.
-        self.output_sizes_reply = ''
+        # Replaces the reply with the output files the backend asks for, to test a garbled or partial one.
+        self.output_reply = ''
         self.process_exit_code: int | None = 0
         # Raised by successive `delete_session` calls; deletion succeeds once it is exhausted.
         self.process_delete_errors: Iterator[Exception] = iter(())

@@ -1,11 +1,12 @@
 """A Daytona sandbox behind Pydantic AI's `WorkspaceBackend` protocol.
 
 Daytona's session logs can deliver a block of stdout as stderr or the reverse, so each command writes
-both streams to files that are downloaded once it exits.
+both streams to files that are read once it exits.
 """
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import errno
 import logging
@@ -93,6 +94,8 @@ _PARTIAL_OUTPUT_LIMIT = 4096
 # A command's whole output is downloaded into memory.
 _MAX_OUTPUT_BYTES = 10 * 1024 * 1024
 _OUTPUT_PREVIEW_BYTES = 64 * 1024
+_INLINE_OUTPUT_BYTES = 64 * 1024
+"""Largest output file returned with its size, saving the request that downloads it."""
 
 logger = logging.getLogger(__name__)
 
@@ -309,6 +312,12 @@ async def _delete_session(sandbox: AsyncSandbox, session_id: str) -> None:
             logger.warning('Could not delete Daytona command session %s; its command may still be running.', session_id)
 
 
+def _sized_output(line: str) -> tuple[int, bytes]:
+    """The size and content of an output file from a `<size>:<base64>` line."""
+    size, _, data = line.partition(':')
+    return int(size), base64.b64decode(data)
+
+
 class _DaytonaProcess:
     """A command in its own Daytona process session, writing its stdout and stderr to files in `/tmp`."""
 
@@ -375,40 +384,50 @@ class _DaytonaProcess:
         return await self._result(command.exit_code)
 
     async def _result(self, exit_code: int) -> CommandResult:
-        try:
-            async with _mapped_errors('Could not read the command output', sandbox=self._sandbox):
-                with anyio.fail_after(_REQUEST_TIMEOUT):
-                    # Sizes first: a command can grow a file without writing it (`truncate`).
-                    sizes = await self._process.exec(
-                        f'for f in {self._out} {self._error}; do if [ -e "$f" ]; then wc -c < "$f"; else echo 0; fi; done',
-                        timeout=_REQUEST_TIMEOUT,
-                    )
-                    try:
-                        out_size, error_size = (int(size) for size in sizes.result.split())
-                    except ValueError:
-                        raise WorkspaceError(f'Could not read the command output sizes: {sizes.result!r}') from None
-                    if out_size + error_size > _MAX_OUTPUT_BYTES:
-                        stdout, stderr = await self._excerpts('head', _OUTPUT_PREVIEW_BYTES)
-                        raise WorkspaceOutputLimitError(
-                            _OUTPUT_LIMIT_MESSAGE, limit=_MAX_OUTPUT_BYTES, stdout=stdout, stderr=stderr
-                        )
-                    out = await self._sandbox.fs.download_file(self._out, _REQUEST_TIMEOUT) if out_size else b''
-                    error = await self._sandbox.fs.download_file(self._error, _REQUEST_TIMEOUT) if error_size else b''
-                    # A background child can keep writing after the sizes were read.
-                    if len(out) + len(error) > _MAX_OUTPUT_BYTES:
-                        raise WorkspaceOutputLimitError(
-                            _OUTPUT_LIMIT_MESSAGE,
-                            limit=_MAX_OUTPUT_BYTES,
-                            stdout=out[:_OUTPUT_PREVIEW_BYTES].decode(errors='replace'),
-                            stderr=error[:_OUTPUT_PREVIEW_BYTES].decode(errors='replace'),
-                        )
-        finally:
-            await self._remove_output_files()
+        async with _mapped_errors('Could not read the command output', sandbox=self._sandbox):
+            with anyio.fail_after(_REQUEST_TIMEOUT):
+                out, error = await self._read_output()
         stdout = out.decode(errors='replace')
         if f'{self._marker}-cwd' in stdout:
             self.missing_cwd = True
             return CommandResult(exit_code=exit_code, stdout='', stderr='')
         return CommandResult(exit_code=exit_code, stdout=stdout, stderr=error.decode(errors='replace'))
+
+    async def _read_output(self) -> tuple[bytes, bytes]:
+        """Both output files, read in one request when they are small.
+
+        The request only reads, so repeating it is safe: `kill()` removes the files.
+        """
+        # One `<size>:<base64>` line per file, with no base64 for a file to download: a large one, or any when the
+        # image has no `base64`. Sizes first: a command can grow a file without writing it (`truncate`).
+        reply = await self._process.exec(
+            f'for f in {self._out} {self._error}; do n=0; data=; if [ -e "$f" ]; then n=$(($(wc -c < "$f"))); '
+            f'if [ "$n" -le {_INLINE_OUTPUT_BYTES} ]; then '
+            """data=$({ head -c "$n" "$f" | base64 | tr -d '\\n'; } 2>/dev/null); fi; fi; echo "$n:$data"; done""",
+            timeout=_REQUEST_TIMEOUT,
+        )
+        try:
+            (out_size, out), (error_size, error) = (_sized_output(line) for line in reply.result.splitlines())
+        except ValueError:
+            raise WorkspaceError(f'Could not read the command output: {reply.result[:200]!r}') from None
+        if out_size + error_size > _MAX_OUTPUT_BYTES:
+            stdout, stderr = await self._excerpts('head', _OUTPUT_PREVIEW_BYTES)
+            raise WorkspaceOutputLimitError(
+                _OUTPUT_LIMIT_MESSAGE, limit=_MAX_OUTPUT_BYTES, stdout=stdout, stderr=stderr
+            )
+        if len(out) != out_size:
+            out = await self._sandbox.fs.download_file(self._out, _REQUEST_TIMEOUT)
+        if len(error) != error_size:
+            error = await self._sandbox.fs.download_file(self._error, _REQUEST_TIMEOUT)
+        # A background child can keep writing after the sizes were read.
+        if len(out) + len(error) > _MAX_OUTPUT_BYTES:
+            raise WorkspaceOutputLimitError(
+                _OUTPUT_LIMIT_MESSAGE,
+                limit=_MAX_OUTPUT_BYTES,
+                stdout=out[:_OUTPUT_PREVIEW_BYTES].decode(errors='replace'),
+                stderr=error[:_OUTPUT_PREVIEW_BYTES].decode(errors='replace'),
+            )
+        return out, error
 
     async def _excerpts(self, end: Literal['head', 'tail'], limit: int) -> tuple[str, str]:
         """At most `limit` bytes from one end of each output file, cut in the sandbox before transfer."""
@@ -431,9 +450,13 @@ class _DaytonaProcess:
         """Delete the session, which kills its command, and keep the tail of its output for a timeout."""
         if self._command_id is None:
             return  # Never started: a failed start deletes its own session.
-        await _delete_session(self._sandbox, self._session_id)
         if self._finished:
-            return  # The result already read and removed the output files.
+            # The output has been read, or reading it failed: neither cleanup waits for the other.
+            async with anyio.create_task_group() as cleanup:
+                cleanup.start_soon(self._remove_output_files)
+                await _delete_session(self._sandbox, self._session_id)
+            return
+        await _delete_session(self._sandbox, self._session_id)
         with anyio.move_on_after(_REQUEST_TIMEOUT):
             try:
                 self.stdout, self.stderr = await self._excerpts('tail', _PARTIAL_OUTPUT_LIMIT)
