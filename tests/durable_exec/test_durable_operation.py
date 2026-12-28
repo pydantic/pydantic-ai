@@ -3988,7 +3988,8 @@ async def test_error_read_by_name_does_not_chain_the_alias_reading() -> None:
     chain the alias reading's, which quotes the arguments."""
 
     def book(
-        guest: Annotated[str, Field(alias='guestName')], text: Annotated[str, AfterValidator(_type_error_once)]
+        guest: Annotated[str, Field(alias='guestName')],
+        text: Annotated[str, Field(alias='textName'), AfterValidator(_type_error_once)],
     ) -> str:
         return text  # pragma: no cover
 
