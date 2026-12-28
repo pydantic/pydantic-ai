@@ -2587,7 +2587,11 @@ def test_tool_return_callable_content_selection_pydantic_ignores(
     kwargs: dict[str, Any] = {argument: {'content': selection}}
 
     assert AnyContent(content=content).model_dump(**kwargs)['content'] == expected
-    assert TypeAdapter(ToolReturnPart).dump_python(ToolReturnPart('t', content, 'c'), **kwargs)['content'] == expected
+    adapter = TypeAdapter(ToolReturnPart)
+    part = ToolReturnPart('t', content, 'c')
+    assert adapter.dump_python(part, **kwargs)['content'] == expected
+    dumped = json.loads(adapter.dump_json(part, **kwargs))['content']
+    assert dumped == json.loads(adapter.dump_json(ToolReturnPart('t', expected, 'c')))['content']
 
 
 @pytest.mark.parametrize(

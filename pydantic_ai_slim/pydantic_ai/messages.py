@@ -1467,8 +1467,8 @@ class _RecordsContentFiles:
             # error and ignores the selection. Dumping the content as `Any` raises it wherever Pydantic would.
             tool_return_ta.dump_python(
                 value,
-                include=info.include,  # pyright: ignore[reportArgumentType] -- callables are passed on to be rejected
-                exclude=info.exclude,  # pyright: ignore[reportArgumentType] -- callables are passed on to be rejected
+                include=info.include,  # pyright: ignore[reportArgumentType]  # callables are passed on to be rejected
+                exclude=info.exclude,  # pyright: ignore[reportArgumentType]  # callables are passed on to be rejected
                 exclude_unset=info.exclude_unset,
                 exclude_defaults=info.exclude_defaults,
                 exclude_none=info.exclude_none,
