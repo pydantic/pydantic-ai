@@ -930,7 +930,8 @@ class _JsonSchemaTestData:
         lower = [bound for s in schemas if (bound := self._finite_bound(s, 'minLength')) is not None]
         upper = [bound for s in schemas if (bound := self._finite_bound(s, 'maxLength')) is not None]
         min_length, max_length = max(lower, default=0), min(upper, default=None)
-        if max_length is not None and math.ceil(min_length) > max_length:
+        # No key is generated for bounds that cross, or for a `minLength` too large to build a key for.
+        if min_length > _MAX_GENERATION_STEPS or (max_length is not None and math.ceil(min_length) > max_length):
             return
         # A `minLength` of 1 or less is left out: it would fix the length, leaving fewer distinct keys.
         lengths = {'minLength': min_length if min_length > 1 else None, 'maxLength': max_length}

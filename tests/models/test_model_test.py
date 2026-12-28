@@ -811,6 +811,7 @@ def test_json_schema_test_data_property_names_keys_are_valid(schema: dict[str, A
         pytest.param(_mapping_schema(True), ['additionalProperty'], id='true'),
         pytest.param(_mapping_schema({'pattern': '^a', 'maxLength': 5}), ['additionalProperty'], id='pattern'),
         pytest.param(_mapping_schema({'minLength': 5, 'maxLength': 3}), ['additionalProperty'], id='empty-range'),
+        pytest.param(_mapping_schema({'minLength': 10**30}), ['additionalProperty'], id='huge-minLength'),
         pytest.param(
             _mapping_schema({'allOf': [{'enum': list[str]()}]}), ['additionalProperty'], id='nested-empty-enum'
         ),
