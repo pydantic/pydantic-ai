@@ -3013,7 +3013,7 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
 
     @pytest.mark.parametrize('official_sdk', [False, True])
     async def test_return_schema_of_unwrapped_object_is_untouched(self, official_sdk: bool, run_context: RunContext):
-        """An output schema that isn't a plain wrapper around a described value is passed on as the server lists it."""
+        """An output schema that isn't a plain wrapper is passed on as the server lists it."""
         # Typed as FastMCP, as the two share the decorator API these tests use.
         server: FastMCP[None] = MCPServer('server') if official_sdk else FastMCP('server')  # pyright: ignore[reportAssignmentType, reportUnknownVariableType]
 
@@ -3033,34 +3033,32 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         def unannotated():
             return 'hello'
 
-        # FastMCP wraps this one around an empty schema.
-        @server.tool()
-        def anything() -> object:
-            return 1
-
         toolset = MCPToolset(server)
         async with toolset:
             listed = {tool.name: tool.output_schema for tool in await toolset.list_tools()}
             tools = await toolset.get_tools(run_context)
+            # A result with only the `result` key is unwrapped, even though this schema also allows other keys.
+            assert await toolset.direct_call_tool('fields', {}) == 1
 
         assert listed['unannotated'] is None
         for name, tool in tools.items():
             assert json.dumps(tool.tool_def.return_schema) == json.dumps(listed[name])
 
-    @pytest.mark.parametrize('ref', ['#', '#/properties/result/properties/name'])
-    async def test_return_schema_with_ref_into_wrapper_is_untouched(self, ref: str, run_context: RunContext):
-        """Unwrapping a schema with a `$ref` that points outside its definitions would leave the `$ref` dangling.
-
-        The schema then keeps a wrapper that the call result loses.
-        """
+    @pytest.mark.parametrize(
+        'result_schema',
+        [
+            {'type': 'object', 'properties': {'other': {'$ref': '#'}}},
+            {'type': 'object', 'properties': {'name': {'type': 'string'}, 'other': {'$ref': '#/properties/result'}}},
+            True,
+        ],
+    )
+    async def test_return_schema_that_cannot_be_unwrapped_is_untouched(
+        self, result_schema: dict[str, Any] | bool, run_context: RunContext
+    ):
+        """A boolean schema is not a `return_schema`, and unwrapping would leave a `$ref` into the wrapper dangling."""
         # Without this, FastMCP inlines the `$ref` before listing the tool.
         server: FastMCP[None] = FastMCP('server', dereference_schemas=False)
-        output_schema = {
-            'type': 'object',
-            'properties': {
-                'result': {'type': 'object', 'properties': {'name': {'type': 'string'}, 'other': {'$ref': ref}}}
-            },
-        }
+        output_schema: dict[str, Any] = {'type': 'object', 'properties': {'result': result_schema}}
 
         @server.tool(output_schema=output_schema)
         def lookup() -> None: ...
@@ -3070,6 +3068,25 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
             tools = await toolset.get_tools(run_context)
 
         assert tools['lookup'].tool_def.return_schema == output_schema
+
+    async def test_return_schema_of_wrapped_untyped_result_is_empty(self, run_context: RunContext):
+        """An empty result schema is unwrapped too, and warns as a native tool that returns `Any` does."""
+        server: FastMCP[None] = FastMCP('server')
+
+        @server.tool
+        def anything() -> object:
+            return 1
+
+        toolset = MCPToolset(server, include_return_schema=True)
+        async with toolset:
+            tools = await toolset.get_tools(run_context)
+        assert tools['anything'].tool_def.return_schema == {}
+
+        model = TestModel()
+        with pytest.warns(UserWarning, match='no meaningful return schema'):
+            await Agent(model, toolsets=[toolset]).run('Run anything')
+        assert model.last_model_request_parameters is not None
+        assert model.last_model_request_parameters.function_tools[0].return_schema is None
 
     async def test_include_return_schema_describes_unwrapped_result(self):
         server: FastMCP[None] = FastMCP('server')

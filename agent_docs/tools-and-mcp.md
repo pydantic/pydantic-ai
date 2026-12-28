@@ -136,7 +136,7 @@ Bugs cluster in these classes, and some of those listed are still open. A PR in 
 - **MCP list caching**: a `list_changed` lost mid-listing (#14553, #16407), no refresh on `2026-07-28` servers that use `subscriptions/listen` (#16369), cached lists a caller can mutate (#7477, #7505).
 - **MCP sampling**: wrong run or limiter (#14908, #15389, #15087), usage not counted (#15224, #16010, #16038), `MCPSamplingModel` dropping tools or raising on typed text (#14774, #15668), concurrent requests passing `request_limit` together (#10142, #18372), a lowered server's system prompt sent in the application's voice (#18897, #18914, #19236, #19330).
 - **Secrets in error text**: an MCP connect error that carried the server's full URL (#18435, #18758).
-- **MCP result mapping**: `return_schema` keeps the `{'result': ...}` wrapper the value loses (#16400), MCP Apps input lost across a durable engine (#16623).
+- **MCP result mapping**: `return_schema` keeps a `{'result': ...}` wrapper the value can lose where unwrapping the schema is unsafe: the object may carry other keys, or a `$ref` points into it, MCP Apps input lost across a durable engine (#16623).
 - **Native tool history round-trip and mapping**: #8582, #10182, #11762, #10284, #16951, #9736, #15148.
 - **Deferred calls, approval and resume**: cut-off deferred calls (#14120), calls deferred while running (#14322, #14940), an approval-gated tool run after deny then approve (#15850), validated arguments missing on some paths (#13690, #13700).
 - **Tool search**: non-Latin queries (#15835), unpaired replay (#13489), a native hit that defers a tool on the next run (#16780).
