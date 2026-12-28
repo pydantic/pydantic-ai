@@ -112,11 +112,13 @@ async def run_in_prepared_sandbox() -> str:
             await sandbox.destroy(ref)
 ```
 
-The run leaves a backend you built open, so close it with `aclose()` when no `client=` was passed. That closes the client it opened from `DAYTONA_API_KEY`, not the sandbox. Pass a caller-managed `client=` when sharing `DaytonaSandbox` through `SandboxProvider` so generic callers have no backend client to close. To keep the sandbox, store `backend.ref` instead of destroying it.
+The run leaves a backend you built open, so close it with `aclose()` when no `client=` was passed. That closes the client it opened from `DAYTONA_API_KEY`, not the sandbox. Pass a caller-managed `client=` when sharing `DaytonaSandbox` through [`SandboxProvider`][pydantic_ai_harness.SandboxProvider] so generic callers have no backend client to close. To keep the sandbox, store `backend.ref` instead of destroying it.
 
 ## Check status, sleep, and wake
 
-`DaytonaSandbox` implements `SupportsSandboxStatus` and `SupportsSandboxSleep`:
+`DaytonaSandbox` implements [`SandboxProvider`][pydantic_ai_harness.SandboxProvider],
+[`SupportsSandboxStatus`][pydantic_ai_harness.SupportsSandboxStatus], and
+[`SupportsSandboxSleep`][pydantic_ai_harness.SupportsSandboxSleep]:
 
 ```python {names="defined"}
 from pydantic_ai.workspaces import WorkspaceRef
@@ -128,8 +130,8 @@ async def pause_if_running(sandbox: DaytonaSandbox[None], ref: WorkspaceRef) -> 
         await sandbox.sleep(ref)
 ```
 
-- `status(ref)` reads the live state without starting a stopped or archived sandbox, unlike the first operation through `backend(ref)`.
-- `sleep(ref)` stops the sandbox without waking it first and refuses ephemeral sandboxes (`auto_delete_interval=0`) where stopping would delete them; `wake(ref)` starts a stopped or archived sandbox without running a command. Both raise `WorkspaceGoneError` if the sandbox is deleted or failed to build and `WorkspaceAccessError` on missing or refused credentials.
+- `status(ref)` reads the live [`SandboxState`][pydantic_ai_harness.SandboxState] without starting a stopped or archived sandbox, unlike the first operation through `backend(ref)`.
+- `sleep(ref)` stops the sandbox without waking it first and refuses ephemeral sandboxes (`auto_delete_interval=0`) where stopping would delete them; `wake(ref)` starts a stopped or archived sandbox without running a command. Both raise [`WorkspaceGoneError`][pydantic_ai.workspaces.WorkspaceGoneError] if the sandbox is deleted or failed to build and [`WorkspaceAccessError`][pydantic_ai.workspaces.WorkspaceAccessError] on missing or refused credentials.
 - See [Workspaces](../workspace.md#sandbox-lifecycle-controls) for provider-neutral lifecycle helpers.
 
 ## Give the agent a desktop

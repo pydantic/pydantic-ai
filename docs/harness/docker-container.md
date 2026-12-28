@@ -122,7 +122,9 @@ The `finally` removes the container even when setup or the run fails. To keep it
 
 ## Check status, sleep, and wake
 
-`DockerContainer` implements `SupportsSandboxStatus` and `SupportsSandboxSleep`:
+`DockerContainer` implements [`SandboxProvider`][pydantic_ai_harness.SandboxProvider],
+[`SupportsSandboxStatus`][pydantic_ai_harness.SupportsSandboxStatus], and
+[`SupportsSandboxSleep`][pydantic_ai_harness.SupportsSandboxSleep]:
 
 ```python {names="defined"}
 from pydantic_ai.workspaces import WorkspaceRef
@@ -134,8 +136,8 @@ async def pause_if_running(container: DockerContainer[None], ref: WorkspaceRef) 
         await container.sleep(ref)
 ```
 
-- `status(ref)` inspects the container without starting it, unlike the first operation through `backend(ref)`.
-- `sleep(ref)` stops a running container and refuses containers created with `--rm` (`AutoRemove`), where stopping would delete them; `wake(ref)` starts a stopped container or runs `unpause` on a paused one. Both verify the `ai.pydantic.workspace=true` label and raise `WorkspaceGoneError` if the container is gone or dead.
+- `status(ref)` inspects the container's live [`SandboxState`][pydantic_ai_harness.SandboxState] without starting it, unlike the first operation through `backend(ref)`.
+- `sleep(ref)` stops a running container and refuses containers created with `--rm` (`AutoRemove`), where stopping would delete them; `wake(ref)` starts a stopped container or runs `unpause` on a paused one. Both verify the `ai.pydantic.workspace=true` label and raise [`WorkspaceGoneError`][pydantic_ai.workspaces.WorkspaceGoneError] if the container is gone or dead.
 - See [Workspaces](../workspace.md#sandbox-lifecycle-controls) for provider-neutral lifecycle helpers.
 
 ## Give the agent a desktop

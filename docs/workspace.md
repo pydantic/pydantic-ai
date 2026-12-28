@@ -389,11 +389,15 @@ delete it or its provider's lifetime settings stop it. Each sandbox page shows h
 ## Sandbox lifecycle controls
 
 Applications managing sandboxes outside a run can use the harness lifecycle protocols
-(`SandboxProvider`, `SupportsSandboxStatus`, and `SupportsSandboxSleep`) without importing each
-provider's SDK. `SandboxProvider` is currently satisfied by `E2BSandbox`, `DaytonaSandbox`,
-`BoxdSandbox`, `DockerContainer`, and `Agent37Sandbox`, and the first four also implement
-`SupportsSandboxStatus` and `SupportsSandboxSleep` (adoption on the remaining sandbox capabilities
-is tracked in [#20609](https://github.com/pydantic/pydantic-ai/issues/20609)):
+([`SandboxProvider`][pydantic_ai_harness.SandboxProvider],
+[`SupportsSandboxStatus`][pydantic_ai_harness.SupportsSandboxStatus], and
+[`SupportsSandboxSleep`][pydantic_ai_harness.SupportsSandboxSleep], returning
+[`SandboxState`][pydantic_ai_harness.SandboxState]) without importing each provider's SDK.
+[`SandboxProvider`][pydantic_ai_harness.SandboxProvider] is currently satisfied by `E2BSandbox`,
+`DaytonaSandbox`, `BoxdSandbox`, `DockerContainer`, and `Agent37Sandbox`, and the first four also
+implement [`SupportsSandboxStatus`][pydantic_ai_harness.SupportsSandboxStatus] and
+[`SupportsSandboxSleep`][pydantic_ai_harness.SupportsSandboxSleep] (adoption on the remaining
+sandbox capabilities is tracked in [#20609](https://github.com/pydantic/pydantic-ai/issues/20609)):
 
 ```python {names="defined"}
 from pydantic_ai.workspaces import WorkspaceRef
@@ -416,7 +420,18 @@ async def pause_if_running(provider: SandboxProvider, ref: WorkspaceRef) -> None
 `status(ref)` inspects the live state without waking a paused sandbox, while the first operation
 through `backend(ref)` may wake it. For providers whose SDK keeps a persistent client (`DaytonaSandbox`
 and `BoxdSandbox`), pass a caller-managed `client=` when sharing the capability through
-`SandboxProvider` so generic callers have no backend client to close.
+[`SandboxProvider`][pydantic_ai_harness.SandboxProvider] so generic callers have no backend client to
+close.
+
+### Lifecycle API reference
+
+::: pydantic_ai_harness.SandboxProvider
+
+::: pydantic_ai_harness.SupportsSandboxStatus
+
+::: pydantic_ai_harness.SupportsSandboxSleep
+
+::: pydantic_ai_harness.SandboxState
 
 ## Hand the workspace to another agent
 

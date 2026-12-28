@@ -127,7 +127,9 @@ The `finally` kills the sandbox even when setup or the run fails. To keep it, st
 
 ## Check status, sleep, and wake
 
-`E2BSandbox` implements `SupportsSandboxStatus` and `SupportsSandboxSleep`:
+`E2BSandbox` implements [`SandboxProvider`][pydantic_ai_harness.SandboxProvider],
+[`SupportsSandboxStatus`][pydantic_ai_harness.SupportsSandboxStatus], and
+[`SupportsSandboxSleep`][pydantic_ai_harness.SupportsSandboxSleep]:
 
 ```python {names="defined"}
 from pydantic_ai.workspaces import WorkspaceRef
@@ -139,8 +141,8 @@ async def pause_if_running(sandbox: E2BSandbox[None], ref: WorkspaceRef) -> None
         await sandbox.sleep(ref)
 ```
 
-- `status(ref)` reads the live state (`'running'`, `'stopped'`, `'missing'`, or `'unknown'`) without waking or attaching, unlike the first operation through `backend(ref)`.
-- `sleep(ref)` pauses the sandbox without connecting first; `wake(ref)` resumes a paused sandbox with the capability's configured timeout. Both raise `WorkspaceGoneError` if the sandbox is gone and `WorkspaceAccessError` on missing or refused credentials.
+- `status(ref)` reads the live [`SandboxState`][pydantic_ai_harness.SandboxState] (`'running'`, `'stopped'`, `'missing'`, or `'unknown'`) without waking or attaching, unlike the first operation through `backend(ref)`.
+- `sleep(ref)` pauses the sandbox without connecting first; `wake(ref)` resumes a paused sandbox with the capability's configured timeout. Both raise [`WorkspaceGoneError`][pydantic_ai.workspaces.WorkspaceGoneError] if the sandbox is gone and [`WorkspaceAccessError`][pydantic_ai.workspaces.WorkspaceAccessError] on missing or refused credentials.
 - See [Workspaces](../workspace.md#sandbox-lifecycle-controls) for provider-neutral lifecycle helpers.
 
 ## Give the agent a desktop

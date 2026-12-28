@@ -113,13 +113,15 @@ async def run_in_prepared_machine() -> str:
             await sandbox.destroy(ref)
 ```
 
-The run leaves a backend you built open, so close it with `aclose()` when no `client=` was passed. That closes the client it opened from the environment, not the machine. Pass a caller-managed `client=` when sharing `BoxdSandbox` through `SandboxProvider` so generic callers have no backend client to close and avoid repeated session exchanges. To keep the machine, store `backend.ref` instead of destroying it.
+The run leaves a backend you built open, so close it with `aclose()` when no `client=` was passed. That closes the client it opened from the environment, not the machine. Pass a caller-managed `client=` when sharing `BoxdSandbox` through [`SandboxProvider`][pydantic_ai_harness.SandboxProvider] so generic callers have no backend client to close and avoid repeated session exchanges. To keep the machine, store `backend.ref` instead of destroying it.
 
 For boxd features the workspace API doesn't cover, such as snapshots and public URLs, `await backend.get_sandbox()` returns the machine's `boxd.Machine` record. Use its `id` with your own `boxd.AsyncBoxd`.
 
 ## Check status, sleep, and wake
 
-`BoxdSandbox` implements `SupportsSandboxStatus` and `SupportsSandboxSleep`:
+`BoxdSandbox` implements [`SandboxProvider`][pydantic_ai_harness.SandboxProvider],
+[`SupportsSandboxStatus`][pydantic_ai_harness.SupportsSandboxStatus], and
+[`SupportsSandboxSleep`][pydantic_ai_harness.SupportsSandboxSleep]:
 
 ```python {names="defined"}
 from pydantic_ai.workspaces import WorkspaceRef
@@ -131,8 +133,8 @@ async def pause_if_running(sandbox: BoxdSandbox[None], ref: WorkspaceRef) -> Non
         await sandbox.sleep(ref)
 ```
 
-- `status(ref)` reads the live state without waking or executing on the machine, unlike the first operation through `backend(ref)`.
-- `sleep(ref)` hibernates a running isolated machine to disk (returning quietly if already suspended, hibernated, or stopped); `wake(ref)` dispatches `start`, `resume`, or `wake` based on the machine's current state without running a command. Both refuse non-isolated machines with `ValueError`, raise `WorkspaceGoneError` if the machine is gone or failed, and raise `WorkspaceAccessError` on missing or refused credentials.
+- `status(ref)` reads the live [`SandboxState`][pydantic_ai_harness.SandboxState] without waking or executing on the machine, unlike the first operation through `backend(ref)`.
+- `sleep(ref)` hibernates a running isolated machine to disk (returning quietly if already suspended, hibernated, or stopped); `wake(ref)` dispatches `start`, `resume`, or `wake` based on the machine's current state without running a command. Both refuse non-isolated machines with `ValueError`, raise [`WorkspaceGoneError`][pydantic_ai.workspaces.WorkspaceGoneError] if the machine is gone or failed, and raise [`WorkspaceAccessError`][pydantic_ai.workspaces.WorkspaceAccessError] on missing or refused credentials.
 - See [Workspaces](../workspace.md#sandbox-lifecycle-controls) for provider-neutral lifecycle helpers.
 
 ## Give the agent a desktop
