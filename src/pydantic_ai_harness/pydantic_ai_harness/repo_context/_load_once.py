@@ -34,9 +34,10 @@ class LoadOnceWorkspace(WrapperWorkspace):
                 self._entries[path] = await self.wrapped.stat(path)
             except (FileNotFoundError, NotADirectoryError) as error:
                 self._entries[path] = error
+                raise
         entry = self._entries[path]
         if isinstance(entry, OSError):
-            # Each raise adds to the kept error's traceback, so start it afresh.
+            # Each raise adds to the kept error's traceback, so a repeat starts it afresh.
             raise entry.with_traceback(None)
         return entry
 
