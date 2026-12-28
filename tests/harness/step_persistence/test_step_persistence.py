@@ -3051,3 +3051,71 @@ class TestAtomicFileWrites:
 
         assert [s.step_index for s in await store.list_snapshots(run_id='r1')] == [0, 1]
         assert (tmp_path / 'r1' / 'snapshots' / '1.json').exists()
+
+
+@pytest.mark.parametrize('order', ['snapshot_first', 'snapshot_last'])
+async def test_sqlite_step_store_commits_writes_on_default_connection(tmp_path: Path, order: str) -> None:
+    """Writes on a default caller-owned sqlite3 connection persist without an explicit commit (#20627)."""
+    import sqlite3
+    from datetime import UTC
+
+    path = tmp_path / f'{order}.db'
+    connection = sqlite3.connect(path, check_same_thread=False)
+    store = SqliteStepStore(connection=connection)
+    now = datetime.now(UTC)
+
+    async def save_snap() -> None:
+        await store.save_snapshot(
+            ContinuableSnapshot(
+                run_id='r',
+                step_index=0,
+                messages=[ModelRequest(parts=[UserPromptPart(content='hi')])],
+            )
+        )
+
+    if order == 'snapshot_first':
+        await save_snap()
+    await store.register_run(RunRecord(run_id='r'))
+    await store.append_event(StepEvent(run_id='r', kind='run_started', step_index=0, timestamp=now))
+    await store.record_tool_effect(
+        ToolEffectRecord(run_id='r', tool_call_id='t', tool_name='tool', status='started', started_at=now)
+    )
+    if order == 'snapshot_last':
+        await save_snap()
+
+    assert not connection.in_transaction
+    connection.close()
+
+    reopened = SqliteStepStore(database=path)
+    assert await reopened.get_run(run_id='r') is not None
+    assert len(await reopened.list_events(run_id='r')) == 1
+    assert await reopened.get_tool_effect(run_id='r', tool_call_id='t') is not None
+    assert await reopened.latest_snapshot(run_id='r') is not None
+
+
+async def test_sqlite_step_store_joins_caller_open_transaction(tmp_path: Path) -> None:
+    """An open caller transaction stays owned by the caller so rollback discards store writes (#20627)."""
+    import sqlite3
+    from datetime import UTC
+
+    path = tmp_path / 'caller_tx.db'
+    connection = sqlite3.connect(path, check_same_thread=False)
+    store = SqliteStepStore(connection=connection)
+    now = datetime.now(UTC)
+    # Initialize schema before opening the caller transaction (executescript commits).
+    await store.get_run(run_id='warmup')
+
+    connection.execute('BEGIN')
+    await store.register_run(RunRecord(run_id='r'))
+    await store.append_event(StepEvent(run_id='r', kind='run_started', step_index=0, timestamp=now))
+    await store.record_tool_effect(
+        ToolEffectRecord(run_id='r', tool_call_id='t', tool_name='tool', status='started', started_at=now)
+    )
+    assert connection.in_transaction
+    connection.rollback()
+    connection.close()
+
+    reopened = SqliteStepStore(database=path)
+    assert await reopened.get_run(run_id='r') is None
+    assert await reopened.list_events(run_id='r') == []
+    assert await reopened.get_tool_effect(run_id='r', tool_call_id='t') is None

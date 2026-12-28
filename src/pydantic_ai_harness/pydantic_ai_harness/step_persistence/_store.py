@@ -1750,20 +1750,21 @@ class SqliteStepStore:
         conn = self._open()
         try:
             self._ensure_schema(conn)
-            conn.execute(
-                'INSERT INTO runs ('
-                'run_id, conversation_id, parent_run_id, agent_name, metadata, started_at, registration_id'
-                ') VALUES (?, ?, ?, ?, ?, ?, ?)',
-                (
-                    record.run_id,
-                    record.conversation_id,
-                    record.parent_run_id,
-                    record.agent_name,
-                    json.dumps(dict(record.metadata)),
-                    record.started_at.isoformat(),
-                    record.registration_id,
-                ),
-            )
+            with _atomically(conn, store_owned=self._connection is None):
+                conn.execute(
+                    'INSERT INTO runs ('
+                    'run_id, conversation_id, parent_run_id, agent_name, metadata, started_at, registration_id'
+                    ') VALUES (?, ?, ?, ?, ?, ?, ?)',
+                    (
+                        record.run_id,
+                        record.conversation_id,
+                        record.parent_run_id,
+                        record.agent_name,
+                        json.dumps(dict(record.metadata)),
+                        record.started_at.isoformat(),
+                        record.registration_id,
+                    ),
+                )
         finally:
             self._maybe_close(conn)
 
@@ -1828,27 +1829,28 @@ class SqliteStepStore:
         conn = self._open()
         try:
             self._ensure_schema(conn)
-            conn.execute(
-                'INSERT INTO events ('
-                'run_id, kind, step_index, timestamp, conversation_id, parent_run_id, '
-                'agent_name, tool_call_id, tool_name, error, metadata, idempotency_key'
-                ') VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) '
-                'ON CONFLICT(run_id, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING',
-                (
-                    event.run_id,
-                    event.kind,
-                    event.step_index,
-                    event.timestamp.isoformat(),
-                    event.conversation_id,
-                    event.parent_run_id,
-                    event.agent_name,
-                    event.tool_call_id,
-                    event.tool_name,
-                    event.error,
-                    json.dumps(dict(event.metadata)),
-                    event.idempotency_key,
-                ),
-            )
+            with _atomically(conn, store_owned=self._connection is None):
+                conn.execute(
+                    'INSERT INTO events ('
+                    'run_id, kind, step_index, timestamp, conversation_id, parent_run_id, '
+                    'agent_name, tool_call_id, tool_name, error, metadata, idempotency_key'
+                    ') VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) '
+                    'ON CONFLICT(run_id, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING',
+                    (
+                        event.run_id,
+                        event.kind,
+                        event.step_index,
+                        event.timestamp.isoformat(),
+                        event.conversation_id,
+                        event.parent_run_id,
+                        event.agent_name,
+                        event.tool_call_id,
+                        event.tool_name,
+                        event.error,
+                        json.dumps(dict(event.metadata)),
+                        event.idempotency_key,
+                    ),
+                )
         finally:
             self._maybe_close(conn)
 
@@ -2234,25 +2236,26 @@ class SqliteStepStore:
         conn = self._open()
         try:
             self._ensure_schema(conn)
-            conn.execute(
-                'INSERT INTO tool_effects ('
-                'run_id, tool_call_id, tool_name, status, started_at, ended_at, idempotency_key, effect_summary'
-                ') VALUES (?, ?, ?, ?, ?, ?, ?, ?) '
-                'ON CONFLICT(run_id, tool_call_id) DO UPDATE SET '
-                'tool_name=excluded.tool_name, status=excluded.status, started_at=excluded.started_at, '
-                'ended_at=excluded.ended_at, idempotency_key=excluded.idempotency_key, '
-                'effect_summary=excluded.effect_summary',
-                (
-                    record.run_id,
-                    record.tool_call_id,
-                    record.tool_name,
-                    record.status,
-                    record.started_at.isoformat(),
-                    record.ended_at.isoformat() if record.ended_at is not None else None,
-                    record.idempotency_key,
-                    record.effect_summary,
-                ),
-            )
+            with _atomically(conn, store_owned=self._connection is None):
+                conn.execute(
+                    'INSERT INTO tool_effects ('
+                    'run_id, tool_call_id, tool_name, status, started_at, ended_at, idempotency_key, effect_summary'
+                    ') VALUES (?, ?, ?, ?, ?, ?, ?, ?) '
+                    'ON CONFLICT(run_id, tool_call_id) DO UPDATE SET '
+                    'tool_name=excluded.tool_name, status=excluded.status, started_at=excluded.started_at, '
+                    'ended_at=excluded.ended_at, idempotency_key=excluded.idempotency_key, '
+                    'effect_summary=excluded.effect_summary',
+                    (
+                        record.run_id,
+                        record.tool_call_id,
+                        record.tool_name,
+                        record.status,
+                        record.started_at.isoformat(),
+                        record.ended_at.isoformat() if record.ended_at is not None else None,
+                        record.idempotency_key,
+                        record.effect_summary,
+                    ),
+                )
         finally:
             self._maybe_close(conn)
 
