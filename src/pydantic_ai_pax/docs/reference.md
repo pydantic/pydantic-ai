@@ -1230,11 +1230,14 @@ without MESSAGE the session's model drafts one from the changes. `/push` runs
 branch; `/pr confirm` then pushes the branch and opens exactly that with `gh`,
 and `/pr TITLE` does so with your title instead. The web UI's git chip
 does the same, with a file list and the drafts to edit first. Pax's own Git
-calls (the git chip, web Changes and file pickers, `/workspace` seeding, and
-worktree exit checks) pass `-c core.fsmonitor=false`,
+calls (the git chip, web Changes and file pickers, `/workspace` seeding, the project lookup
+for `/resume` and the web sidebar, and worktree exit checks) pass `-c core.fsmonitor=false`,
 `-c log.showSignature=false`, and `-c core.hooksPath=<null device>` (while
 `/commit`, `/push`, and worktree creation still run repository hooks); clean
-and smudge `filter.*` drivers remain enabled for Git LFS. Diffs for `/commit`,
+and smudge `filter.*` drivers remain enabled for Git LFS. These calls also pass
+`-c safe.bareRepository=explicit`, so Git 2.38 or newer uses a bare repository only when
+`--git-dir` or `GIT_DIR` names it (older Git ignores the option); a worktree of a bare
+repository still works. Diffs for `/commit`,
 `/pr`, and the Changes panel also pass `--no-ext-diff` and `--no-textconv`, so
 repositories with textconv drivers (such as `git-crypt` or `nbdime`) show
 unconverted diffs in those views. A plugin's own

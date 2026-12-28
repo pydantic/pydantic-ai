@@ -438,7 +438,7 @@ async def _delete_conversation_files(event: ConversationDeleted, *, settings_dat
     await delete_work_logs(settings_database.with_name(WORK_LOGS), event.conversation_id)
     for folder in {event.directory, event.repository, workspace}:
         if folder is not None:
-            await delete_checkpoint(folder, event.conversation_id)
+            await delete_checkpoint(folder, event.conversation_id, is_git_dir=folder == event.repository)
 
 
 def create_shell(
