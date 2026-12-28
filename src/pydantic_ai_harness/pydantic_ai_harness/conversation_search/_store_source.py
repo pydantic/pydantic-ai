@@ -65,7 +65,7 @@ def _unclaimed_messages(
 class ConversationStoreHistorySource(Generic[AgentDepsT]):
     """A `SearchableHistorySource` over a [`ConversationStore`][pydantic_ai.conversation_store.ConversationStore].
 
-    Each search loads conversations in scope from the most recently saved until it reaches
+    Under `scope='all'`, each search loads conversations in scope from the most recently saved until it reaches
     `max_scanned_messages` messages, then ranks the newest `max_scanned_messages` with BM25, as the
     search over a `HistorySource` does. It covers each conversation's current history, not the
     branches it has left.

@@ -114,27 +114,6 @@ class ScopedStoreSearchWorkflow(PydanticAIWorkflow):
 
 
 async def test_search_runs_beside_capabilities_that_recollect_toolsets() -> None:
-    workflows = [BudgetedSearchWorkflow, DeferredSearchWorkflow]
-    runner = SandboxedWorkflowRunner(
-        restrictions=SandboxRestrictions.default.with_passthrough_modules(__name__, 'annotated_types', 'coverage')
-    )
-    async with await WorkflowEnvironment.start_local(download_dest_dir=temporal_dev_server_cache_dir()) as env:  # pyright: ignore[reportUnknownMemberType]
-        client = await Client.connect(env.client.service_client.config.target_host, plugins=[PydanticAIPlugin()])
-        async with Worker(client, task_queue='search', workflows=workflows, workflow_runner=runner):
-            outputs = [
-                await client.execute_workflow(
-                    workflow_type.__name__,
-                    result_type=str,
-                    id=uuid4().hex,
-                    task_queue='search',
-                    execution_timeout=timedelta(seconds=60),
-                )
-                for workflow_type in workflows
-            ]
-    assert outputs == ['ok', 'ok']
-
-
-async def test_callable_conversation_scope_isolates_tenants_under_temporal() -> None:
     await _scoped_store.save(
         Conversation(
             conversation_id='ada-chat',
@@ -149,20 +128,29 @@ async def test_callable_conversation_scope_isolates_tenants_under_temporal() -> 
         ),
         scope='bob',
     )
+    workflows = [BudgetedSearchWorkflow, DeferredSearchWorkflow, ScopedStoreSearchWorkflow]
     runner = SandboxedWorkflowRunner(
         restrictions=SandboxRestrictions.default.with_passthrough_modules(__name__, 'annotated_types', 'coverage')
     )
     async with await WorkflowEnvironment.start_local(download_dest_dir=temporal_dev_server_cache_dir()) as env:  # pyright: ignore[reportUnknownMemberType]
         client = await Client.connect(env.client.service_client.config.target_host, plugins=[PydanticAIPlugin()])
-        async with Worker(
-            client, task_queue='search-scoped', workflows=[ScopedStoreSearchWorkflow], workflow_runner=runner
-        ):
+        async with Worker(client, task_queue='search', workflows=workflows, workflow_runner=runner):
+            outputs = [
+                await client.execute_workflow(
+                    workflow_type.__name__,
+                    result_type=str,
+                    id=uuid4().hex,
+                    task_queue='search',
+                    execution_timeout=timedelta(seconds=60),
+                )
+                for workflow_type in (BudgetedSearchWorkflow, DeferredSearchWorkflow)
+            ]
             ada_out = await client.execute_workflow(
                 ScopedStoreSearchWorkflow.__name__,
                 'ada',
                 result_type=str,
                 id=uuid4().hex,
-                task_queue='search-scoped',
+                task_queue='search',
                 execution_timeout=timedelta(seconds=60),
             )
             bob_out = await client.execute_workflow(
@@ -170,8 +158,9 @@ async def test_callable_conversation_scope_isolates_tenants_under_temporal() -> 
                 'bob',
                 result_type=str,
                 id=uuid4().hex,
-                task_queue='search-scoped',
+                task_queue='search',
                 execution_timeout=timedelta(seconds=60),
             )
+    assert outputs == ['ok', 'ok']
     assert 'ada-chat' in ada_out and 'bob-chat' not in ada_out
     assert 'bob-chat' in bob_out and 'ada-chat' not in bob_out
