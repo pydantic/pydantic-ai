@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import sys
 import uuid
 from collections.abc import (
@@ -1884,6 +1885,19 @@ async def test_a_history_with_a_retried_unserializable_result_replays():
     history = WorkflowHistory.from_json(
         MAIN_RECORDED_UNSERIALIZABLE_WORKFLOW_ID, MAIN_RECORDED_UNSERIALIZABLE_HISTORY.read_text()
     )
+    # The tool activity, between the two model requests, completed on its second attempt.
+    assert [
+        event.activity_task_started_event_attributes.attempt
+        for event in history.events
+        if event.HasField('activity_task_started_event_attributes')
+    ] == [1, 2, 1]
+    results = [
+        payload.data
+        for event in history.events
+        for payload in event.activity_task_completed_event_attributes.result.payloads
+    ]
+    assert json.loads(results[1]) == {'result': 'found', 'kind': 'tool_return'}
+
     replayer = Replayer(
         workflows=[MainRecordedUnserializableWorkflow],
         plugins=[PydanticAIPlugin(), AgentPlugin(main_recorded_unserializable_agent)],
