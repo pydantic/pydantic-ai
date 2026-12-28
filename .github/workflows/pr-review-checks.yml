@@ -93,9 +93,6 @@ jobs:
       # The head is data: git reads its objects, and nothing in it runs.
       - name: Checkout PR head
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        env:
-          GIT_HTTP_LOW_SPEED_LIMIT: "500000"
-          GIT_HTTP_LOW_SPEED_TIME: "60"
         with:
           repository: ${{ github.event.pull_request.head.repo.full_name }}
           ref: ${{ github.event.pull_request.head.sha }}
@@ -146,9 +143,6 @@ jobs:
 
       - name: Checkout PR head
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        env:
-          GIT_HTTP_LOW_SPEED_LIMIT: "500000"
-          GIT_HTTP_LOW_SPEED_TIME: "60"
         with:
           repository: ${{ github.event.pull_request.head.repo.full_name }}
           ref: ${{ github.event.pull_request.head.sha }}

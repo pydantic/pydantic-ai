@@ -57,7 +57,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         # Git aborts a fetch under 500,000 bytes per second for 60 seconds, and `actions/checkout` then retries
-        # it (https://github.com/pydantic/pydantic-ai/issues/20478). Only checkout steps set this.
+        # it (https://github.com/pydantic/pydantic-ai/issues/20478). Only shallow checkouts set this.
         env: &checkout-env
           GIT_HTTP_LOW_SPEED_LIMIT: "500000"
           GIT_HTTP_LOW_SPEED_TIME: "60"
@@ -2608,7 +2608,6 @@ jobs:
       bubblewrap: ${{ steps.detect.outputs.bubblewrap }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        env: *checkout-env
         with:
           fetch-depth: 0
           # `diff-tree` compares tree entries, so the history needs no file contents.
