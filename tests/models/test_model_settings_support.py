@@ -617,7 +617,7 @@ async def huggingface_probe(settings: ModelSettings, shape: RequestShape = PLAIN
     # does with native output. The settings checks here run against this profile too.
     model = HuggingFaceModel(
         'Qwen/Qwen3.5-397B-A17B',
-        provider=HuggingFaceProvider(api_key=PROBE_KEY, hf_client=cast(AsyncInferenceClient, recorder)),
+        provider=HuggingFaceProvider(hf_client=cast(AsyncInferenceClient, recorder)),
     )
     observed = await run_probe_request(model, settings, shape)
     return ProbeResult(
