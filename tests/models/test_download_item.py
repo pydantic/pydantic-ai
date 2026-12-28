@@ -75,6 +75,10 @@ with try_import() as bedrock_imports_successful:
     from pydantic_ai.providers.bedrock import BedrockProvider
 
 with try_import() as adapters_available:
+    import httpx
+    from groq import AsyncGroq
+    from openai import AsyncOpenAI
+
     from pydantic_ai.images import cloudflare as cloudflare_images
     from pydantic_ai.images.google import GoogleImageGenerationModel
     from pydantic_ai.images.xai import XaiImageGenerationModel
@@ -84,6 +88,7 @@ with try_import() as adapters_available:
     from pydantic_ai.models.groq import GroqModel
     from pydantic_ai.models.mistral import MistralModel
     from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
+    from pydantic_ai.models.openai_decisions import OpenAIDecisionsModel
     from pydantic_ai.models.xai import XaiModel
     from pydantic_ai.providers.anthropic import AnthropicProvider
     from pydantic_ai.providers.google import GoogleProvider
@@ -1111,5 +1116,87 @@ async def test_openai_responses_tool_return_image_label_follows_the_profile(
     await agent.run('Get the image.')
 
     sent = str(get_mock_responses_kwargs(mock_client)[-1]['input'])
+    assert 'data:image/png;base64,' in sent
+    assert 'data:image/gif' not in sent
+
+
+_PNG_AND_JPEG = frozenset({'image/png', 'image/jpeg'})
+
+
+def _openai_chat_profiled_for_png_and_jpeg() -> tuple[Agent[None, str], Callable[[], str]]:
+    mock_client = MockOpenAI.create_mock(completion_message(ChatCompletionMessage(content='ok', role='assistant')))
+    model = OpenAIChatModel(
+        'gpt-5.6',
+        provider=OpenAIProvider(openai_client=mock_client),
+        profile={'supported_image_media_types': _PNG_AND_JPEG},
+    )
+    return Agent(model), lambda: str(get_openai_kwargs(mock_client))
+
+
+def _groq_profiled_for_png_and_jpeg() -> tuple[Agent[None, str], Callable[[], str]]:
+    bodies: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        bodies.append(request.content.decode())
+        completion = completion_message(ChatCompletionMessage(content='ok', role='assistant'))
+        return httpx.Response(200, json=completion.model_dump(mode='json'))
+
+    client = AsyncGroq(api_key='test', http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    model = GroqModel(
+        'qwen/qwen3.8-27b',
+        provider=GroqProvider(groq_client=client),
+        profile={'supported_image_media_types': _PNG_AND_JPEG},
+    )
+    return Agent(model), lambda: bodies[-1]
+
+
+def _openai_decisions_profiled_for_png_and_jpeg() -> tuple[Agent[None, bool], Callable[[], str]]:
+    bodies: list[str] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        bodies.append(request.content.decode())
+        usage = {
+            'input_tokens': 1,
+            'input_tokens_details': {'cached_tokens': 0, 'cache_write_tokens': 0},
+            'output_tokens': 0,
+            'output_tokens_details': {'reasoning_tokens': 0},
+            'total_tokens': 1,
+        }
+        answer = {'type': 'predicate', 'name': 'response', 'probability': 0.9}
+        return httpx2.Response(200, json={'model': 'gpt-6-luna', 'answers': [answer], 'usage': usage})
+
+    client = AsyncOpenAI(api_key='test', http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)))
+    model = OpenAIDecisionsModel(
+        'gpt-6-luna',
+        provider=OpenAIProvider(openai_client=client),
+        profile={'supported_image_media_types': _PNG_AND_JPEG},
+    )
+    return Agent(model, output_type=bool, instructions='Is this a logo?'), lambda: bodies[-1]
+
+
+@pytest.mark.skipif(not adapters_available(), reason='provider SDKs not installed')
+@pytest.mark.parametrize(
+    'build',
+    (
+        pytest.param(_openai_chat_profiled_for_png_and_jpeg, id='openai-chat'),
+        pytest.param(_groq_profiled_for_png_and_jpeg, id='groq'),
+        pytest.param(_openai_decisions_profiled_for_png_and_jpeg, id='openai-decisions'),
+    ),
+)
+async def test_image_url_label_follows_the_profile(
+    build: Callable[[], tuple[Agent[None, str] | Agent[None, bool], Callable[[], str]]],
+    allow_model_requests: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A GIF served as PNG stays labelled PNG where the profile leaves out GIF.
+
+    Mocked, since no recording can pair these bytes with a PNG header.
+    """
+    _serve(monkeypatch, _GIF, 'image/png')
+    agent, sent_body = build()
+
+    await agent.run([ImageUrl(url='https://93.184.215.14/a.png', force_download=True)])
+
+    sent = sent_body()
     assert 'data:image/png;base64,' in sent
     assert 'data:image/gif' not in sent
