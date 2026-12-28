@@ -3080,6 +3080,8 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         toolset = MCPToolset(server, include_return_schema=True)
         async with toolset:
             tools = await toolset.get_tools(run_context)
+            # The call side drops this wrapper too, whatever it holds.
+            assert await toolset.direct_call_tool('anything', {}) == 1
         assert tools['anything'].tool_def.return_schema == {}
 
         model = TestModel()
