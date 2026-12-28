@@ -48,6 +48,25 @@ _TOKEN_EXPIRY_BUFFER = timedelta(seconds=30)
 # requests that follow its redirects.
 _INJECTED_HEADERS_EXTENSION = 'pydantic_ai.oauth_injected_headers'
 
+_UNUSABLE_REFRESH_TOKEN_ERRORS = frozenset(
+    {
+        'invalid_grant',
+        'invalid_refresh_token',
+        'token_expired',
+        'refresh_token_expired',
+        'refresh_token_invalidated',
+        'refresh_token_reused',
+    }
+)
+"""Refresh error codes that mean the user has to sign in again.
+
+Sources: `invalid_grant` is treated as permanent by the Codex CLI (a 400 carrying it in
+`codex-rs/login/src/auth/manager.rs`); `refresh_token_expired`, `refresh_token_reused` and
+`refresh_token_invalidated` are its permanent reasons in `classify_refresh_token_failure`
+(also `manager.rs`). `invalid_refresh_token` and `token_expired` are known only from the
+ChatGPT endpoint and are carried over to Codex by this shared set.
+"""
+
 
 class _CredentialsError(ModelAPIError):
     """Base for OAuth credential failures.
@@ -68,7 +87,7 @@ class _CredentialsError(ModelAPIError):
 class CredentialsRefreshError(_CredentialsError):
     """Exchanging an authorization code or refresh token at the token endpoint failed.
 
-    When the underlying error is `invalid_grant`, the stored grant is no longer usable and a fresh
+    When the message says the grant was rejected, the stored grant is no longer usable and a fresh
     authorization is required (for Codex locally: rerun `codex login`; in an app: rerun your sign-in flow).
     """
 
@@ -155,14 +174,38 @@ def jwt_expires_at(token: str) -> datetime | None:
 
 
 @dataclass
-class _TokenErrorResponse:
-    """An OAuth token-endpoint error body."""
+class _TokenErrorObject:
+    """The nested `error` object OpenAI returns for a rejected refresh grant.
 
-    error: str | None = None
+    The shape follows the Codex CLI's test fixture `try_parse_error_message_extracts_openai_error_message`
+    in `codex-rs/login/src/auth/util.rs`; it is not a recorded response.
+    """
+
+    code: str | None = None
+    message: str | None = None
+
+
+@dataclass
+class _TokenErrorResponse:
+    """An OAuth token-endpoint error body, with either a flat `error` code or a nested error object."""
+
+    error: str | _TokenErrorObject | None = None
     error_description: str | None = None
 
 
 _token_error_response_ta = TypeAdapter(_TokenErrorResponse)
+
+
+def _token_error_detail(body: _TokenErrorResponse, fallback: str) -> tuple[str, str | None]:
+    """The message detail and error code for a token-endpoint error body.
+
+    A flat body keeps its historical detail (`error_description`, then the code itself); a nested
+    body carries its code and message together so neither is truncated away.
+    """
+    if isinstance(body.error, _TokenErrorObject):
+        nested = ': '.join(part for part in (body.error.code, body.error.message) if part)
+        return nested or body.error_description or fallback, body.error.code
+    return body.error_description or body.error or fallback, body.error
 
 
 async def post_token_request(
@@ -195,8 +238,8 @@ async def post_token_request(
             body = _token_error_response_ta.validate_python(result.json())
         except ValueError:
             body = _TokenErrorResponse()
-        detail = body.error_description or body.error or result.text[:200]
-        hint = '; the grant was rejected, rerun the authorization flow' if body.error in rejected_grant_errors else ''
+        detail, error_code = _token_error_detail(body, result.text[:200])
+        hint = '; the grant was rejected, rerun the authorization flow' if error_code in rejected_grant_errors else ''
         raise CredentialsRefreshError(
             f'Token request to {url} failed with status {result.status_code}: {detail}{hint}', provider_name
         )
@@ -326,8 +369,8 @@ class OAuthCredentialsProvider(_OpenAISDKProvider, ABC, Generic[CredentialsT]):
         self._revision = 0
         self._refresh_failures = 0
         self._last_refresh_error: tuple[int, Exception] | None = None
-        # What the credential source still held when saving a refresh failed: the set that refresh
-        # spent, which must not be adopted back over the unsaved replacement in memory.
+        # What the credential source still held when saving a refresh failed or was interrupted:
+        # the set that refresh spent, which must not be adopted back over the unsaved replacement in memory.
         self._unsaved_predecessor: CredentialsT | None = None
         self._auth = OAuthCredentialsAuth(self)
         if http_client is None:
@@ -475,10 +518,13 @@ class OAuthCredentialsProvider(_OpenAISDKProvider, ABC, Generic[CredentialsT]):
         # the auth flow ignores other hosts, so this cannot recurse or leak the bearer.
         self._replace(await self._refresh_grant(rejected, self._http_client))
         if source is not None:
+            # Record the spent set before saving, so whatever interrupts the save (anyio or
+            # native cancellation alike) the next refresh never re-adopts it over the in-memory
+            # rotation. It is cleared only on success, so a failed save keeps it too.
+            self._unsaved_predecessor = stored
             try:
                 await source.save(self.credentials)
             except Exception as e:
-                self._unsaved_predecessor = stored
                 raise CredentialsPersistenceError(
                     'Credentials were refreshed in memory but saving them to the credential source raised.',
                     self.name,
