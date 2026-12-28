@@ -386,15 +386,15 @@ def _select_recorded_inputs(
 def _default_call_span_name(func: Callable[..., Any], target: str | None) -> str:
     """Build a default span name/msg_template following `@logfire.instrument`'s convention.
 
-    A callable without `__name__` decorated without `target` is named after its default target.
+    A callable without `__name__` is named after its default target, unless it has a `__qualname__` and is
+    decorated with `target`.
     """
-    if target is None and not hasattr(func, '__name__'):
-        return f'Calling {_default_target(func)}'
     qualname = getattr(func, '__qualname__', None)
+    name = getattr(func, '__name__', None)
+    if name is None and (target is None or qualname is None):
+        return f'Calling {_default_target(func)}'
     if qualname is None:
-        qualname = getattr(func, '__name__', None)
-    if qualname is None:
-        qualname = repr(func)
+        qualname = name
     module = inspect.getmodule(func)
     module_name = getattr(module, '__name__', None)
     if module_name:
@@ -576,8 +576,8 @@ class OnlineEvalConfig:
                 or an instance with `__call__`, is named after the function or type behind it.
             msg_template: Template for the call span's message. Defaults to
                 `"Calling {module}.{qualname}"` like `@logfire.instrument`. A callable without
-                `__name__` decorated without `target` gets `Calling` and its default target, such as
-                `"Calling render"` for `functools.partial(render)`.
+                `__name__` gets `Calling` and its default target, such as `"Calling render"` for
+                `functools.partial(render)`, unless it has a `__qualname__` and is decorated with `target`.
                 When logfire is installed, `{arg=}`-style placeholders in the
                 template are formatted against the function's arguments.
             span_name: Override for the call span's name. Defaults to `msg_template`.
@@ -892,8 +892,8 @@ def evaluate(
             or an instance with `__call__`, is named after the function or type behind it.
         msg_template: Template for the call span's message. Defaults to
             `"Calling {module}.{qualname}"` like `@logfire.instrument`. A callable without
-            `__name__` decorated without `target` gets `Calling` and its default target, such as
-            `"Calling render"` for `functools.partial(render)`.
+            `__name__` gets `Calling` and its default target, such as `"Calling render"` for
+            `functools.partial(render)`, unless it has a `__qualname__` and is decorated with `target`.
         span_name: Override for the call span's name. Defaults to `msg_template`.
         extract_args: Whether to record function arguments as span attributes.
             `False` (default) records nothing; `True` records all bound arguments;
