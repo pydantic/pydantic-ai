@@ -55,36 +55,47 @@ def map_api_errors(
     forced_tool_choice: bool = False,
     tool_defs: Mapping[str, ToolDefinition] | None = None,
     url_derived_toolset_ids: AbstractSet[str] | None = None,
+    client: AsyncOpenAI | None = None,
 ) -> Generator[None]:
-    """Raise the Pydantic AI error for an OpenAI SDK error; `forced_tool_choice` is whether the request forced a tool."""
+    """Raise the Pydantic AI error for an OpenAI SDK error; `forced_tool_choice` is whether the request forced a tool.
+
+    `client` is the one sending the request, whose `api_key` is redacted from the message.
+    """
+
+    def redact(error: ModelAPIError, headers: Mapping[str, str]) -> ModelAPIError:
+        return _model_errors.redact_credentials(error, headers, client.api_key if client else None)
+
     try:
         yield
     except APIStatusError as e:
         if e.status_code >= 400:
-            raise map_status_error(
+            error = map_status_error(
                 e,
                 model_name,
                 model_id_namespace,
                 forced_tool_choice=forced_tool_choice,
                 tool_defs=tool_defs,
                 url_derived_toolset_ids=url_derived_toolset_ids,
-            ) from e
+            )
+            raise redact(error, e.request.headers) from e
         raise ModelAPIError(model_name=model_name, message=e.message) from e  # pragma: lax no cover
     except APIConnectionError as e:
         raise map_connection_error(e, model_name) from e
     except APIError as e:
         # The SDK raises the base `APIError` for an error object inside a stream, after the HTTP 200 has already
         # been received; it gets the status the same error has before a stream opens.
-        raise _model_errors.stream_error(model_name, e.message, e.body) from e
+        error = _model_errors.stream_error(model_name, e.message, e.body)
+        raise redact(error, e.request.headers) from e
     except TRANSPORT_STATUS_ERRORS as e:
-        raise map_transport_status_error(
+        error = map_transport_status_error(
             e,
             model_name,
             model_id_namespace,
             forced_tool_choice=forced_tool_choice,
             tool_defs=tool_defs,
             url_derived_toolset_ids=url_derived_toolset_ids,
-        ) from e
+        )
+        raise redact(error, e.request.headers) from e
     except (httpx2.TransportError, _LegacyTransportError) as e:
         # For a streamed request, `openai` reads the body of an error status outside its own transport error handling,
         # so a connection that breaks off while sending that body surfaces as the raw transport error.

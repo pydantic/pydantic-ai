@@ -5,12 +5,13 @@ from __future__ import annotations as _annotations
 import re
 import sys
 from collections.abc import Iterator, Mapping, Set as AbstractSet
-from typing import TYPE_CHECKING, Protocol, cast
+from typing import TYPE_CHECKING, Protocol, TypeVar, cast
 
 import pydantic_core
 
 from ._utils import TOOL_NAME_SANITIZER, is_str_dict
 from .exceptions import (
+    _REDACTED_MESSAGE_ATTR,  # pyright: ignore[reportPrivateUsage]
     ModelAPIError,
     ModelAuthenticationError,
     ModelConnectionError,
@@ -29,6 +30,8 @@ from .exceptions import (
 
 if TYPE_CHECKING:
     from .tools import ToolDefinition
+
+_ModelErrorT = TypeVar('_ModelErrorT', bound=ModelAPIError)
 
 HTTPErrorCategory = type[
     ModelRateLimitError
@@ -172,6 +175,40 @@ def openai_compatible_category(
     if code == 'invalid_api_key':
         return ModelAuthenticationError
     return http_status_category(status_code, message) if status_code is not None else None
+
+
+def redact_credentials(
+    error: _ModelErrorT, request_headers: Mapping[str, str], api_key: str | None = None
+) -> _ModelErrorT:
+    """Replace the request's credentials in `error.message` with `[redacted]`, where the provider echoed them.
+
+    The credentials are the values of the `request_headers` that hold one, and `api_key`, for a client, like
+    `openai`'s, whose exceptions carry the request without the `Authorization` header it sent. Only exact matches
+    are replaced, so a message holding none of them is unchanged. `body` and the chained exceptions keep the
+    provider's response as it was.
+    """
+    credential_headers = frozenset(
+        {'authorization', 'proxy-authorization', 'x-api-key', 'api-key', 'x-goog-api-key', 'cf-aig-authorization'}
+    )
+    # Shorter values are placeholders, like `'ollama'`, which would match ordinary words in a message.
+    min_length = 8
+    secrets = {api_key} if api_key else set[str]()
+    for name, value in request_headers.items():
+        if name.lower() in credential_headers:
+            _, _, token = value.partition(' ')
+            secrets.update((value, token.strip()))
+    # A message that renders a `dict` body holds each value as its `repr`.
+    secrets |= {repr(secret)[1:-1] for secret in secrets}
+    message = error.message
+    for secret in sorted(secrets, key=len, reverse=True):
+        if len(secret) >= min_length:
+            message = message.replace(secret, '[redacted]')
+    if message != error.message:
+        error.message = message
+        error.args = (message,)
+        # `ModelHTTPError` rebuilds its message from `body` when unpickled, so it has to be carried.
+        setattr(error, _REDACTED_MESSAGE_ATTR, message)
+    return error
 
 
 def openai_compatible_status_error(

@@ -55,7 +55,7 @@ from openai.types.websocket_connection_options import WebSocketConnectionOptions
 from pydantic_core import to_json
 from typing_extensions import TypedDict
 
-from ... import ModelHTTPError, UnexpectedModelBehavior, _utils, usage
+from ... import ModelHTTPError, UnexpectedModelBehavior, _model_errors, _utils, usage
 from ..._file_input import NamedToolFiles, registered_media_type, unsupported_file_input
 from ..._http import to_httpx2_timeout
 from ..._instrumentation import current_model_request_span
@@ -1549,14 +1549,19 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         peekable_response: _utils.PeekableAsyncStream[
             responses.ResponseStreamEvent, AsyncStream[responses.ResponseStreamEvent] | ResponsesWebSocketStream
         ] = _utils.PeekableAsyncStream(response)
-        with map_api_errors(self.model_name, self._provider.model_id_namespace), map_decode_errors(self.model_name):
+        with (
+            map_api_errors(self.model_name, self._provider.model_id_namespace, client=self.client),
+            map_decode_errors(self.model_name),
+        ):
             first_chunk = await peekable_response.peek()
         if isinstance(first_chunk, _utils.Unset):
             # Covered by the Codex forced-stream path, which drains empty streams through here.
             raise ModelEmptyResponseError(self.model_name, 'Streamed response ended without content or tool calls')
         if isinstance(first_chunk, responses.ResponseErrorEvent):
             # Raise while the stream is being opened, so `FallbackModel` can still fall back on it.
-            raise response_error(self.model_name, first_chunk.code, first_chunk.message, in_stream=True)
+            error = response_error(self.model_name, first_chunk.code, first_chunk.message, in_stream=True)
+            _model_errors.redact_credentials(error, {}, self.client.api_key)
+            raise error
 
         if isinstance(first_chunk, responses.ResponseCreatedEvent):
             model_name = first_chunk.response.model
@@ -2119,6 +2124,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
                 self._provider.model_id_namespace,
                 tool_defs=model_request_parameters.tool_defs,
                 url_derived_toolset_ids=model_request_parameters._telemetry_mcp_url_toolset_ids,  # pyright: ignore[reportPrivateUsage]
+                client=self.client,
             ),
             map_decode_errors(self.model_name),
         ):
