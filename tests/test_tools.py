@@ -6325,16 +6325,42 @@ class _UnionSelfItem(BaseModel):
         raise NotImplementedError  # pragma: no cover
 
 
+class _AnnotatedBareSelfItem(BaseModel):
+    def find(self) -> Annotated[Self, Field(description='x')]:
+        raise NotImplementedError  # pragma: no cover
+
+
+class _BareSelfOrNoneItem(BaseModel):
+    def find(self) -> Self | None:
+        raise NotImplementedError  # pragma: no cover
+
+
+class _ToolReturnAnnotatedSelfItem(BaseModel):
+    def find(self) -> ToolReturn[Annotated[Self, Field(description='x')]]:
+        raise NotImplementedError  # pragma: no cover
+
+
 @pytest.mark.parametrize(
     'method, expected_annotation',
     [
+        pytest.param(
+            _AnnotatedBareSelfItem().find,
+            Annotated[_AnnotatedBareSelfItem, Field(description='x')],
+            id='annotated-no-tool-return',
+        ),
+        pytest.param(_BareSelfOrNoneItem().find, _BareSelfOrNoneItem | None, id='union-no-tool-return'),
+        pytest.param(
+            _ToolReturnAnnotatedSelfItem().find,
+            Annotated[_ToolReturnAnnotatedSelfItem, Field(description='x')],
+            id='annotated-inside-tool-return',
+        ),
         pytest.param(_BareSelfItem().find, _BareSelfItem, id='bare'),
         pytest.param(_AnnotatedSelfItem().find, _AnnotatedSelfItem, id='annotated'),
         pytest.param(_UnionSelfItem().find, _UnionSelfItem | None, id='union'),
     ],
 )
-def test_return_schema_tool_return_self(method: Callable[[], object], expected_annotation: object):
-    """`ToolReturn[Self]` is described as the class the method is bound to.
+def test_return_schema_nested_self(method: Callable[[], object], expected_annotation: object):
+    """A `Self` behind `Annotated`, a union or `ToolReturn` is described as the class the method is bound to.
 
     Not a VCR test: the return schema is built from the annotation before any model request.
     """
