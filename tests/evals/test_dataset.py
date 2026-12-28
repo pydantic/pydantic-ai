@@ -4,6 +4,7 @@ import asyncio
 import inspect
 import json
 import math
+import runpy
 import threading
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -24,6 +25,7 @@ from tests._timeouts import READINESS_WAIT_TIMEOUT
 from .._inline_snapshot import snapshot
 from ..clock_utils import LONG_TIMEOUT, Clock
 from ..conftest import IsStr, try_import
+from ..lazy_hint_utils import lazy_hint_source
 from .utils import render_table
 
 if TYPE_CHECKING:
@@ -2259,6 +2261,43 @@ def test_evaluator_schema_with_type_checking_only_hint():
                 'title': 'spec_params_PricedEvaluator',
                 'type': 'object',
             },
+        }
+    )
+
+
+def test_evaluator_schema_with_lazy_type_checking_only_hint(tmp_path: Path):
+    """A parameter whose lazily evaluated hint resolves only under `TYPE_CHECKING` is left out of the schema.
+
+    Schema generation makes no model request, so there is nothing to record.
+    """
+    # This module's `from __future__ import annotations` would make the hint a string, so the evaluator has its own.
+    module = tmp_path / 'lazy_evaluator.py'
+    module.write_text(
+        lazy_hint_source(
+            'from dataclasses import dataclass\n'
+            'from typing import TYPE_CHECKING\n'
+            'if TYPE_CHECKING:\n'
+            '    from decimal import Decimal\n'
+            'from pydantic_evals.evaluators import Evaluator, EvaluatorContext\n'
+            '@dataclass\n'
+            'class LazyEvaluator(Evaluator[object, object, object]):\n'
+            '    threshold: int = 1\n'
+            '    rate: Decimal | None = None\n'
+            '    def evaluate(self, ctx: EvaluatorContext[object, object, object]) -> bool:\n'
+            '        return True\n'
+        )
+    )
+    namespace = runpy.run_path(str(module))
+
+    schema = Dataset[TaskInput, TaskOutput, TaskMetadata].model_json_schema_with_evaluators(
+        [namespace['LazyEvaluator']]
+    )
+    assert schema['$defs']['spec_params_LazyEvaluator'] == snapshot(
+        {
+            'additionalProperties': False,
+            'properties': {'threshold': {'title': 'Threshold', 'type': 'integer'}},
+            'title': 'spec_params_LazyEvaluator',
+            'type': 'object',
         }
     )
 

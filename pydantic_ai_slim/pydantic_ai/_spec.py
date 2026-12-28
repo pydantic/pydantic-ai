@@ -31,7 +31,7 @@ from pydantic_core import PydanticOmit, SchemaError, to_jsonable_python
 from pydantic_core.core_schema import SerializationInfo, SerializerFunctionWrapHandler
 from typing_extensions import TypedDict
 
-from pydantic_ai._utils import get_function_type_hints, is_classvar_annotation, own_annotations
+from pydantic_ai._utils import get_function_type_hints, get_signature, is_classvar_annotation, own_annotations
 
 if TYPE_CHECKING:
     from pydantic import ModelWrapValidatorHandler
@@ -318,7 +318,7 @@ def build_schema_types(
 def _target_schema_types(name: str, cls: type[Any], target: Callable[..., object]) -> list[Any]:
     """The schema types of the spec forms that can load `target`, the schema target of `cls`, under `name`."""
     # `__init__` takes the instance first, whatever the parameter's name.
-    receiver = next(iter(inspect.signature(target).parameters), None) if target is cls.__init__ else None
+    receiver = next(iter(get_signature(target).parameters), None) if target is cls.__init__ else None
     # When the hints were resolved one at a time, the schema may not describe every parameter, which shapes the spec
     # forms below.
     hints, per_parameter = _spec_annotation_hints(target, cls, receiver)
@@ -380,7 +380,7 @@ def _short_form_binds(
         return False
     if not per_parameter:
         return True
-    params = inspect.signature(target).parameters.values()
+    params = get_signature(target).parameters.values()
     positional = (
         p.name for p in params if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD) and p.name != receiver
     )
@@ -395,7 +395,7 @@ def _spec_param_type_hints(
     The second dict holds the type hints of its required parameters only. Returns `None` when a required parameter's
     type has no JSON form, since no spec entry can then load `target`.
     """
-    parameters = inspect.signature(target).parameters
+    parameters = get_signature(target).parameters
     hints.pop('return', None)
 
     # Filter out non-serializable types (TypeVars, Callables) from unions
@@ -435,7 +435,7 @@ def _spec_annotation_hints(
     When `target` is `cls` or `cls.__init__` and `@dataclass` generated that `__init__`, a hint that doesn't resolve,
     like a `TYPE_CHECKING` import, leaves only its own parameter unannotated.
     """
-    parameters = inspect.signature(target).parameters
+    parameters = get_signature(target).parameters
     if any(p.kind in (p.VAR_POSITIONAL, p.VAR_KEYWORD) for p in parameters.values()):
         hints = get_function_type_hints(target, include_keys=_non_classvar_names(target))
         return {name: hint for name, hint in hints.items() if not is_classvar_annotation(hint)}, False
@@ -502,7 +502,7 @@ def _without_not_required(type_hint: object) -> object:
 
 
 def _accepts_var_keyword(target: Callable[..., object]) -> bool:
-    return any(p.kind == p.VAR_KEYWORD for p in inspect.signature(target).parameters.values())
+    return any(p.kind == p.VAR_KEYWORD for p in get_signature(target).parameters.values())
 
 
 def _keyword_only_spec_params(target: Callable[..., object], type_hints: Mapping[str, Any]) -> set[str]:
@@ -512,7 +512,7 @@ def _keyword_only_spec_params(target: Callable[..., object], type_hints: Mapping
     takes. So such a target keeps its short form for a keyword-only parameter whose type accepts an object, and that
     parameter doesn't count.
     """
-    params = inspect.signature(target).parameters.values()
+    params = get_signature(target).parameters.values()
     keyword_only_params = {p.name for p in params if p.kind == p.KEYWORD_ONLY and p.name in type_hints}
     if _accepts_var_keyword(target):
         return {name for name in keyword_only_params if not _type_accepts_object(name, type_hints[name])}

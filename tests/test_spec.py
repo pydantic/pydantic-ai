@@ -25,6 +25,9 @@ from pydantic_ai.capabilities import (
     SetToolMetadata,
     Thinking,
 )
+from pydantic_ai.messages import ModelRequest
+from pydantic_ai.models.test import TestModel
+from pydantic_ai.template import TemplateStr
 from pydantic_ai.tools import AgentDepsT
 
 from .conftest import try_import
@@ -799,7 +802,7 @@ class TestBuildSchemaTypes:
     @pytest.mark.skipif(not jsonschema_imports_successful(), reason='jsonschema not installed')
     @pytest.mark.skipif(sys.version_info < (3, 14), reason='an unquoted `TYPE_CHECKING`-only hint needs PEP 649')
     def test_lazy_type_checking_only_hint_capability_schema(self):
-        """An unquoted `TYPE_CHECKING`-only hint, evaluated lazily on 3.14+, keeps the name-only entry.
+        """An unquoted `TYPE_CHECKING`-only hint, evaluated lazily on 3.14+, leaves out only its own parameter.
 
         Not a VCR test: schema generation runs before any model request.
         """
@@ -810,9 +813,98 @@ class TestBuildSchemaTypes:
             rate: Decimal | None = None
 
         schema = AgentSpec.model_json_schema_with_capabilities([LazyPriced])
-        assert [key for key in schema['$defs'] if key.endswith('_LazyPriced')] == []
-        name_only = {'model': 'test', 'capabilities': ['LazyPriced']}
-        assert list(validator_for(schema)(schema).iter_errors(name_only)) == []
+        assert schema['$defs']['spec_params_LazyPriced'] == snapshot(
+            {
+                'additionalProperties': False,
+                'properties': {
+                    'label': {'title': 'Label', 'type': 'string'},
+                    'id': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Id'},
+                    'description': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Description'},
+                    'defer_loading': {'title': 'Defer Loading', 'type': 'boolean'},
+                },
+                'title': 'spec_params_LazyPriced',
+                'type': 'object',
+            }
+        )
+        validator = validator_for(schema)(schema)
+        for capability in ['LazyPriced', {'LazyPriced': {'label': 'x'}}]:
+            assert list(validator.iter_errors({'model': 'test', 'capabilities': [capability]})) == []
+
+    # needs jsonschema skipif
+    # needs py3.14 skipif
+    @pytest.mark.parametrize(
+        ('arguments', 'error'),
+        [
+            pytest.param({'label': 5}, 'invalid value for `label`', id='wrong-type'),
+            pytest.param({'text': 'a {{'}, 'Expected path expression', id='bad-template-syntax'),
+            pytest.param({'text': 'hi {{name}}'}, "Cannot access property 'name'", id='unknown-deps-field'),
+        ],
+    )
+    def test_lazy_type_checking_only_hint_refuses_what_a_quoted_hint_does(self, arguments: dict[str, Any], error: str):
+        """A lazily evaluated `TYPE_CHECKING`-only hint leaves the other arguments checked, as a quoted one does.
+
+        Not a VCR test: the arguments are checked while the agent is built, before any model request.
+        """
+
+        @dataclass
+        class LazyPriced(AbstractCapability[Any]):
+            label: str = 'x'
+            text: TemplateStr[Any] | str = ''
+            rate: Decimal | None = None
+
+        @dataclass
+        class QuotedPriced(AbstractCapability[Any]):
+            label: str = 'x'
+            text: TemplateStr[Any] | str = ''
+            rate: 'Decimal | None' = None
+
+        for capability_type in (LazyPriced, QuotedPriced):
+            with pytest.raises(ValueError, match=error):
+                Agent.from_spec(
+                    {'capabilities': [{capability_type.__name__: arguments}]},
+                    model='test',
+                    deps_type=int,
+                    custom_capability_types=[capability_type],
+                )
+
+    # needs jsonschema skipif
+    # needs py3.14 skipif
+    def test_lazy_type_checking_only_hint_renders_a_template_as_a_quoted_hint_does(self):
+        """A valid template is rendered for a capability with a lazily evaluated hint, as for a quoted one.
+
+        Not a VCR test: the rendered instructions are read from the run's messages, with `TestModel`.
+        """
+
+        @dataclass
+        class Deps:
+            name: str
+
+        @dataclass
+        class LazyPriced(AbstractCapability[Any]):
+            text: TemplateStr[Any] | str = ''
+            rate: Decimal | None = None
+
+            def get_instructions(self) -> TemplateStr[Any] | str:
+                return self.text
+
+        @dataclass
+        class QuotedPriced(AbstractCapability[Any]):
+            text: TemplateStr[Any] | str = ''
+            rate: 'Decimal | None' = None
+
+            def get_instructions(self) -> TemplateStr[Any] | str:
+                return self.text
+
+        for capability_type in (LazyPriced, QuotedPriced):
+            agent = Agent.from_spec(
+                {'capabilities': [{capability_type.__name__: {'text': 'hi {{name}}'}}]},
+                model=TestModel(),
+                deps_type=Deps,
+                custom_capability_types=[capability_type],
+            )
+            request = agent.run_sync('x', deps=Deps('Ada')).all_messages()[0]
+            assert isinstance(request, ModelRequest)
+            assert request.instructions == 'hi Ada'
 
     @pytest.mark.skipif(not jsonschema_imports_successful(), reason='jsonschema not installed')
     def test_type_checking_only_hint_unregistered_base_module_capability_schema(self):
