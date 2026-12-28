@@ -697,6 +697,7 @@ class TestBuildSchemaTypes:
         schema = AgentSpec.model_json_schema_with_capabilities([PositionalOnly])
         validator = validator_for(schema)(schema)
         assert list(validator.iter_errors({'model': 'test', 'capabilities': [{'PositionalOnly': {'n': 5}}]}))
+        assert list(validator.iter_errors({'model': 'test', 'capabilities': [{'PositionalOnly': 5}]}))
         name_only: dict[str, JsonValue] = {'model': 'test', 'capabilities': ['PositionalOnly']}
         assert list(validator.iter_errors(name_only)) == []
         capabilities = Agent.from_spec(name_only, custom_capability_types=[PositionalOnly]).root_capability.capabilities
