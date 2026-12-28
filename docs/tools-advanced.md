@@ -242,7 +242,7 @@ To turn strict mode on for many tools at once, use [agent-wide dynamic tools](#p
 
 A tool's `strict` flag asks the provider to follow the schema. It is unrelated to Pydantic's own [strict mode](https://pydantic.dev/docs/validation/latest/concepts/strict_mode/), which you enable on a model with `ConfigDict(strict=True)`.
 
-When a strict Pydantic model is the only parameter the LLM fills in, its arguments are validated as Python values rather than as JSON. It then refuses values that JSON can only write as strings, such as a `date` given as `"2026-11-03"`. As with any other validation error, the LLM is asked to retry if the tool has retries left. A tool with several such parameters accepts these values when its arguments arrive as a JSON string. This is a [known limitation](https://github.com/pydantic/pydantic-ai/issues/19575).
+When a tool declares a strict Pydantic model as the only parameter the LLM can fill in, its arguments are validated as Python values rather than as JSON. It then refuses values that JSON can only write as strings, such as a `date` given as `"2026-11-03"`. Unless an [`on_tool_validate_error`][pydantic_ai.capabilities.AbstractCapability.on_tool_validate_error] hook repairs the arguments, the LLM is asked to retry if the tool has retries left. A tool that declares another such parameter, of any type, accepts these values when its arguments arrive as a JSON string. This is a [known limitation](https://github.com/pydantic/pydantic-ai/issues/19575).
 
 ```python
 from datetime import date
