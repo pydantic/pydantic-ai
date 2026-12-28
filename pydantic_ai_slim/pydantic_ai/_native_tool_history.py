@@ -80,6 +80,16 @@ Fixed, so the body is a function of the part alone and a history renders to the 
 
 NATIVE_TOOL_BODY_TRUNCATED: Final = ' [truncated]'
 
+NATIVE_TOOL_NESTING_DEPTH: Final = 100
+"""The deepest the arguments of a native tool call or the content of its result are rendered: a value nested deeper is
+`NATIVE_TOOL_NESTING_TRUNCATED` instead.
+
+Fixed, so the body is a function of the part alone and a history renders to the same bytes on every request, and so a
+part another provider nested deeply can't exhaust the stack while a request is prepared.
+"""
+
+NATIVE_TOOL_NESTING_TRUNCATED: Final = '[deeper nesting cut]'
+
 NO_RESULT_RECORDED: Final = 'No result was recorded.'
 """The return of a native tool call whose result isn't in its response, so the call still has the result it needs."""
 
@@ -417,7 +427,8 @@ def safe_tool_name(name: str) -> str:
 def native_tool_call_args(part: NativeToolCallPart) -> dict[str, object]:
     """The readable fields of `part`'s arguments: the ones its kind shows, or all but the opaque ones.
 
-    Past `NATIVE_TOOL_BODY_BUDGET` characters of JSON, the cut JSON goes under `args` instead.
+    Past `NATIVE_TOOL_BODY_BUDGET` characters of JSON, the cut JSON goes under `args` instead, and a field nested past
+    `NATIVE_TOOL_NESTING_DEPTH` is `NATIVE_TOOL_NESTING_TRUNCATED`.
     """
     stored = part.args_as_dict()
     args = _picked(stored, _CALL_FIELDS.get(_kind(part), {})) or _readable_fields(stored)
@@ -433,6 +444,9 @@ def native_tool_body(part: NativeToolReturnPart) -> str:
     A tag in another spelling the lookalike check reads as one, like full-width `＜system＞`, is escaped too
     (`neutralize_lookalike_frames`), so the same body comes out each time it's rendered. It's text the provider's tool
     returned, which the lookalike check reads as that tool's result.
+
+    Content nested past `NATIVE_TOOL_NESTING_DEPTH` is `NATIVE_TOOL_NESTING_TRUNCATED` instead, so a part another
+    provider nested deeply can't exhaust the stack while a request is being prepared.
     """
     body = _result_body(_kind(part), part.content)
     text = json.dumps(body, ensure_ascii=False, separators=(',', ':')).replace('<', r'\u003c').replace('>', r'\u003e')
@@ -468,13 +482,13 @@ def _item_list(content: object, keys: tuple[str, ...]) -> list[Any] | None:
     return next((items for key in keys if is_list(items := content.get(key))), None)
 
 
-def _picked(value: dict[str, Any], fields: Mapping[str, str]) -> dict[str, object]:
+def _picked(value: dict[str, Any], fields: Mapping[str, str], depth: int = 0) -> dict[str, object]:
     """The `fields` of `value` that are set, each under the name it's shown under, made readable."""
     picked: dict[str, object] = {}
     for key, name in fields.items():
         found = _lookup(value, key)
         if found is not None and name not in picked:
-            picked[name] = _readable(found)
+            picked[name] = _readable(found, depth)
     return picked
 
 
@@ -488,12 +502,15 @@ def _lookup(value: dict[str, Any], key: str) -> object:
     return found
 
 
-def _readable(value: object) -> object:
+def _readable(value: object, depth: int = 0) -> object:
     """`value` as JSON data without the keys only its provider can read, `None` fields or citation markers."""
+    if depth > NATIVE_TOOL_NESTING_DEPTH:
+        # Another provider nested this deeper than a readable body needs, and walking it can exhaust the stack.
+        return NATIVE_TOOL_NESTING_TRUNCATED
     if is_str_dict(value):
-        return _readable_fields(value)
+        return _readable_fields(value, depth)
     if is_list(value):
-        return [_readable(item) for item in value]
+        return [_readable(item, depth + 1) for item in value]
     if isinstance(value, str):
         return _CITATION_MARKER_RE.sub('', value)
     if value is None or isinstance(value, bool | int | float):
@@ -504,6 +521,8 @@ def _readable(value: object) -> object:
     return f'[{type(value).__name__}]'
 
 
-def _readable_fields(value: dict[str, Any]) -> dict[str, object]:
+def _readable_fields(value: dict[str, Any], depth: int = 0) -> dict[str, object]:
     """The fields of `value` made readable (`_readable`), without the opaque ones or `None` fields."""
-    return {key: _readable(item) for key, item in value.items() if key not in _OPAQUE_KEYS and item is not None}
+    return {
+        key: _readable(item, depth + 1) for key, item in value.items() if key not in _OPAQUE_KEYS and item is not None
+    }

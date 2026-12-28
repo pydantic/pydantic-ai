@@ -19,7 +19,11 @@ import pytest
 
 from pydantic_ai import Agent
 from pydantic_ai._framing import NATIVE_TOOL_HISTORY_ANNOUNCEMENT
-from pydantic_ai._native_tool_history import HISTORY_TOOL_STUB_DESCRIPTION
+from pydantic_ai._native_tool_history import (
+    HISTORY_TOOL_STUB_DESCRIPTION,
+    NATIVE_TOOL_BODY_BUDGET,
+    NATIVE_TOOL_NESTING_TRUNCATED,
+)
 from pydantic_ai.exceptions import UnexpectedModelBehavior, UserError
 from pydantic_ai.messages import (
     BinaryContent,
@@ -695,6 +699,80 @@ def test_arguments_and_a_result_past_the_budget_are_cut():
     assert isinstance(call, ToolCallPart) and isinstance(returned, ToolReturnPart)
     assert call.args == {'args': '{"code":"' + 'x' * (4096 - 9) + ' [truncated]'}
     assert returned.content == '{"stdout":"' + 'y' * (4096 - 11) + ' [truncated]'
+
+
+def nested(levels: int) -> object:
+    """A value `levels` dicts deep, which is what another provider's tool can return."""
+    value: object = 'leaf'
+    for _ in range(levels):
+        value = {'nested': value}
+    return value
+
+
+def sent_native_exchange(history: list[ModelMessage]) -> tuple[int, ToolCallPart, ToolReturnPart]:
+    """How many model calls the history took, and the function tool call and return its native exchange went as."""
+    requests: list[list[ModelMessage]] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        requests.append(messages)
+        return ModelResponse(parts=[TextPart('Done.')])
+
+    Agent(FunctionModel(respond)).run_sync('And?', message_history=history)
+    parts = [part for messages in requests for message in messages for part in message.parts]
+    (call,) = [part for part in parts if isinstance(part, ToolCallPart)]
+    (returned,) = [part for part in parts if isinstance(part, ToolReturnPart)]
+    return len(requests), call, returned
+
+
+def native_exchange_history(call_args: object, content: object) -> list[ModelMessage]:
+    """A history holding another provider's native tool call and its result, with `call_args` and `content`."""
+    return [
+        ModelRequest(parts=[UserPromptPart('Ask.')]),
+        ModelResponse(
+            parts=[
+                NativeToolCallPart(
+                    'mcp_server:deep.wiki', {'action': call_args}, tool_call_id='d1', provider_name='anthropic'
+                ),
+                NativeToolReturnPart('mcp_server:deep.wiki', content, tool_call_id='d1', provider_name='anthropic'),
+            ],
+            provider_name='anthropic',
+        ),
+    ]
+
+
+def test_deeply_nested_native_tool_result_does_not_recurse():
+    """A native tool result another provider nested deeply renders with a marker instead of exhausting the stack."""
+    # 150 levels passes the fixed cutoff, and stays clear of the stack the test runner itself uses.
+    history = native_exchange_history({'action': 'read'}, nested(150))
+    calls, _, returned = sent_native_exchange(history)
+    assert calls == 1
+    assert NATIVE_TOOL_NESTING_TRUNCATED in returned.content
+    assert len(returned.content) <= NATIVE_TOOL_BODY_BUDGET + len(' [truncated]')
+
+
+def test_deeply_nested_native_tool_result_renders_deterministically():
+    """The cut a deeply nested result renders to is the same bytes on every request, so a cached prefix survives."""
+    # 150 levels passes the fixed cutoff, and stays clear of the stack the test runner itself uses.
+    history = native_exchange_history({'action': 'read'}, nested(150))
+    first = sent_native_exchange(history)[2].content
+    second = sent_native_exchange(history)[2].content
+    assert first == second
+
+
+def test_nesting_below_the_depth_limit_renders_unchanged():
+    """Content and arguments nested less than the cutoff render exactly as they did before it, byte for byte."""
+    history = native_exchange_history(nested(3), nested(3))
+    _, call, returned = sent_native_exchange(history)
+    assert call.args == {'action': {'nested': {'nested': {'nested': 'leaf'}}}}
+    assert returned.content == '{"nested":{"nested":{"nested":"leaf"}}}'
+
+
+def test_deeply_nested_native_tool_call_args_does_not_recurse():
+    """Arguments another provider nested deeply render with a marker instead of exhausting the stack."""
+    history = native_exchange_history(nested(150), {'result': 'read'})
+    calls, call, _ = sent_native_exchange(history)
+    assert calls == 1
+    assert NATIVE_TOOL_NESTING_TRUNCATED in json.dumps(call.args)
 
 
 def code_response(tool_call_id: str) -> ModelResponse:
