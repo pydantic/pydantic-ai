@@ -925,7 +925,7 @@ def test_json_schema_test_data_property_names_many_keys(property_names: JsonSche
         calls = 0
         keys = _JsonSchemaTestData(_mapping_schema(property_names, count)).generate()['v']
         assert len(keys) == count
-        assert calls <= 2 * count
+        assert count <= calls <= 2 * count
 
 
 @pytest.mark.parametrize(
