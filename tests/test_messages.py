@@ -2554,6 +2554,20 @@ def test_tool_return_callable_content_selection_raises(content: Any, argument: s
             dump(messages, **kwargs)
 
 
+@pytest.mark.parametrize('argument', ['include', 'exclude'])
+def test_tool_return_callable_selection_over_list_content_raises(argument: str):
+    """Pydantic itself rejects a callable selection over non-empty list content.
+
+    Dumping is local, so there is no provider exchange to record.
+    """
+    kwargs: dict[str, Any] = {argument: {'content': _any_key}}
+
+    with pytest.raises(
+        PydanticSerializationError, match=re.escape(f'TypeError: `{argument}` argument must be a set or dict.')
+    ):
+        TypeAdapter(ToolReturnPart).dump_python(ToolReturnPart('t', [1, 2], 'c'), **kwargs)
+
+
 _UNFILTERED_CONTENT: list[Any] = ['text', b'x', 3, True, None, {}, [], {1}]
 _IGNORED_SELECTIONS: list[tuple[Any, str, Any, Any]] = [
     *[(content, argument, _any_key, content) for content in _UNFILTERED_CONTENT for argument in ('include', 'exclude')],
