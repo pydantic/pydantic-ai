@@ -3,6 +3,7 @@
 import pickle
 import traceback
 from collections.abc import Callable
+from copy import copy, deepcopy
 from typing import Any
 
 import httpx2
@@ -41,6 +42,7 @@ from pydantic_ai.exceptions import (
     ModelUnavailableError,
     OutputRetriesExceeded,
     OutputTokenLimitExceeded,
+    RetryModelRequest,
     RunCancelled,
     ToolFailedError,
     ToolRetriesExceeded,
@@ -347,6 +349,48 @@ def test_exceptions_pickle_round_trip(exc_factory: Callable[[], Exception], chec
     assert str(restored) == str(exc)
     for attr, expected in check_attrs.items():
         assert getattr(restored, attr) == expected
+
+
+class _RequiredArgRetry(RetryModelRequest):
+    def __init__(self, reason: str):
+        self.reason = reason
+        super().__init__('fallback-model')
+
+
+class _CustomCallDeferred(CallDeferred):
+    def __init__(self, ticket: str):
+        self.ticket = ticket
+        super().__init__({'ticket': ticket}, kind='question')
+
+
+class _CustomApprovalRequired(ApprovalRequired):
+    def __init__(self, approver: str):
+        self.approver = approver
+        super().__init__({'approver': approver})
+
+
+@pytest.mark.parametrize(
+    'make_error',
+    [
+        pytest.param(lambda: RetryModelRequest('fallback-model'), id='RetryModelRequest'),
+        pytest.param(lambda: _RequiredArgRetry('busy'), id='RetryModelRequest-subclass'),
+        pytest.param(lambda: CallDeferred({'a': 1}, kind='question'), id='CallDeferred'),
+        pytest.param(lambda: _CustomCallDeferred('T-1'), id='CallDeferred-subclass'),
+        pytest.param(lambda: ApprovalRequired({'a': 1}), id='ApprovalRequired'),
+        pytest.param(lambda: _CustomApprovalRequired('alice'), id='ApprovalRequired-subclass'),
+    ],
+)
+def test_control_flow_exceptions_preserve_state_on_copy_and_pickle(make_error: Callable[[], Exception]):
+    """`copy`, `deepcopy`, and `pickle` preserve subclass state, extra attributes, and `__notes__`."""
+    exc = make_error()
+    setattr(exc, 'extra', 'x')
+    exc.add_note('added note')
+
+    for restored in (copy(exc), deepcopy(exc), pickle.loads(pickle.dumps(exc))):
+        assert type(restored) is type(exc)
+        assert vars(restored) == vars(exc)
+        assert restored.args == exc.args
+        assert str(restored) == str(exc)
 
 
 @pytest.mark.parametrize(

@@ -1,7 +1,8 @@
 from __future__ import annotations as _annotations
 
+import copyreg
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, TypeAlias, cast
@@ -188,6 +189,17 @@ class ToolFailed(Exception):
         )
 
 
+# Pickles refer to this stdlib function, so any release can load them. Typeshed doesn't declare it.
+_newobj: Callable[..., BaseException] = getattr(copyreg, '__newobj__')
+
+
+def _reduce_without_init(
+    self: BaseException,
+) -> tuple[Callable[..., BaseException], tuple[object, ...], dict[str, object]]:
+    """Rebuild an exception without calling `__init__`, whose signature a subclass may have changed."""
+    return _newobj, (self.__class__, *self.args), self.__dict__
+
+
 class CallDeferred(Exception):
     """Exception to raise when a tool call should be deferred.
 
@@ -205,9 +217,7 @@ class CallDeferred(Exception):
         self.kind: Literal['external', 'question'] = kind
         super().__init__()
 
-    def __reduce__(self) -> tuple[Any, ...]:
-        # `kind` is keyword-only, so it is restored from the instance state.
-        return self.__class__, (self.metadata,), {'kind': self.kind}
+    __reduce__ = _reduce_without_init
 
 
 class ApprovalRequired(Exception):
@@ -224,8 +234,7 @@ class ApprovalRequired(Exception):
         self.metadata = metadata
         super().__init__()
 
-    def __reduce__(self) -> tuple[type, tuple[Any, ...]]:
-        return self.__class__, (self.metadata,)
+    __reduce__ = _reduce_without_init
 
 
 class SkipModelRequest(Exception):
@@ -295,6 +304,8 @@ class RetryModelRequest(Exception):
     def __init__(self, model: Model | KnownModelName | str | None = None):
         self.model = model
         super().__init__()
+
+    __reduce__ = _reduce_without_init
 
 
 class SkipToolValidation(Exception):
