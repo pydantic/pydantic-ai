@@ -11,7 +11,6 @@ does. Every scope ignores `assume-unchanged` and present `skip-worktree` bits (s
 The payloads are mirrored by `web-ui/src/protocol.ts`.
 """
 
-import difflib
 import ntpath
 import posixpath
 from collections.abc import Sequence
@@ -38,6 +37,7 @@ from pydantic_ai_pax.runtime.git_diff import (
     git,
     run_git,
     temp_index,
+    unified_rows,
 )
 from pydantic_ai_pax.runtime.imported_history import is_typed_prompt
 from pydantic_ai_pax.runtime.saved_metadata import saved_metadata
@@ -383,38 +383,22 @@ def _file_change(path: str, old: str | None, new: str | None, *, diffs: bool = T
     status: FileStatus = 'A' if old is None else 'D' if new is None else 'M'
     if not diffs:
         return FileChange(path=path, status=status, diff=Diff(path=path, diff=''))
-    lines = difflib.unified_diff(
-        _lines(old or ''),
-        _lines(new or ''),
+    rows = unified_rows(
+        old or '',
+        new or '',
         fromfile='/dev/null' if old is None else f'a/{path}',
         tofile='/dev/null' if new is None else f'b/{path}',
-        lineterm='',
     )
-    diff = '\n'.join(line[:-1] + _NO_NEWLINE if line.endswith('\n') else line for line in lines)
+    diff = '\n'.join(rows)
     added, removed = _counts(diff)
     return FileChange(path=path, status=status, added=added, removed=removed, diff=_cut(path, diff))
-
-
-_NO_NEWLINE = '\n\\ No newline at end of file'
-"""The marker `git diff` prints after a final line that lacks a newline."""
-
-
-def _lines(text: str) -> list[str]:
-    """`text`'s lines, with a line break kept on the last one when the text does not end in one.
-
-    No other line can hold a line break, so a change to the final newline alone still differs.
-    """
-    lines = text.splitlines()
-    if lines and not text.endswith(('\n', '\r')):
-        lines[-1] += '\n'
-    return lines
 
 
 def _counts(diff: str) -> tuple[int, int]:
     """A unified diff's added and removed lines; its `---`/`+++` headers come before the first hunk."""
     added = removed = 0
     in_hunk = False
-    for line in diff.splitlines():
+    for line in diff.split('\n'):
         if line.startswith('@@'):
             in_hunk = True
         elif in_hunk and line.startswith('+'):

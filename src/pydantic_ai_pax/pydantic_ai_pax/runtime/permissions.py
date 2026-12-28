@@ -10,7 +10,6 @@ In `auto`, `review_call` puts the calls no rule decides to the provider's small 
 """
 
 import copy
-import difflib
 import glob
 import inspect
 import json
@@ -88,6 +87,7 @@ from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.paths import DIRECTORY_NAME, LEGACY_DIRECTORY_NAME, config_dir, state_dir
 from pydantic_ai_pax.plugins import PluginHost
 from pydantic_ai_pax.plugins.process_plugins import handled_session
+from pydantic_ai_pax.runtime.git_diff import unified_rows
 from pydantic_ai_pax.runtime.live_registry import discovery_directories
 from pydantic_ai_pax.runtime.monty_cells import is_monty_cell
 from pydantic_ai_pax.runtime.task_prompts import is_delegate_tool
@@ -1171,6 +1171,13 @@ class _Write(BaseModel):
     new_text: str | None = None
     replacements: list[_Edit] | None = None
 
+    def pairs(self) -> list[tuple[str, str]]:
+        """Each `(old, new)` text the call changes."""
+        pairs = [('', self.content)] if self.content is not None else []
+        if self.old_text is not None and self.new_text is not None:
+            pairs.append((self.old_text, self.new_text))
+        return pairs + [(edit.old_text, edit.new_text) for edit in self.replacements or ()]
+
 
 def proposed_diff(request: PermissionRequest) -> str | None:
     """The change a held file write would make, as a unified diff of its arguments; `None` for anything else."""
@@ -1180,19 +1187,17 @@ def proposed_diff(request: PermissionRequest) -> str | None:
         write = _Write.model_validate(request.call.args_as_dict())
     except ValidationError:
         return None
-    pairs = [('', write.content)] if write.content is not None else []
-    if write.old_text is not None and write.new_text is not None:
-        pairs.append((write.old_text, write.new_text))
-    pairs += [(edit.old_text, edit.new_text) for edit in write.replacements or ()]
     path = request.subject
-    diff = ''.join(
-        line
-        for old, new in pairs
-        for line in difflib.unified_diff(
-            old.splitlines(keepends=True), new.splitlines(keepends=True), f'a/{path}', f'b/{path}', n=2
-        )
-    )
-    return diff or None
+    hunks: list[str] = []
+    for old, new in write.pairs():
+        # The missing-newline marker is for a change to the final line break, so one that neither side has is added.
+        if not old.endswith('\n') and not new.endswith('\n'):
+            old, new = (f'{text}\n' if text else '' for text in (old, new))
+        # The file headers are given once, above: the card drops them only before the first hunk.
+        hunks += unified_rows(old, new, fromfile=path, tofile=path, context=2)[2:]
+    if not hunks:
+        return None
+    return ''.join(f'{row}\n' for row in (f'--- a/{path}', f'+++ b/{path}', *hunks))
 
 
 def printable(text: str) -> str:

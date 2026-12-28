@@ -6,6 +6,7 @@ the TUI `/diffs` review browser (`runtime/diff_review.py`).
 
 from __future__ import annotations
 
+import difflib
 import os
 import re
 import shutil
@@ -658,6 +659,20 @@ def _unquote_git_path(raw: str) -> str:
         unescaped = _GIT_ESCAPE_RE.sub(_decode_git_escape, candidate[1:-1].encode(errors='surrogateescape'))
         return unescaped.decode(errors='surrogateescape')
     return candidate
+
+
+def unified_rows(old: str, new: str, *, fromfile: str, tofile: str, context: int = 3) -> list[str]:
+    """The rows of the unified diff from `old` to `new`, without their line breaks; none when they are the same.
+
+    Lines end only at line feeds, as in `git diff`, and a last line that lacks one carries Git's marker.
+    """
+    sides: list[list[str]] = []
+    for text in (old, new):
+        # A line break is left on an unterminated last line alone, so a change to the final one still differs.
+        *lines, last = text.split('\n')
+        sides.append([*lines, f'{last}\n'] if last else lines)
+    rows = difflib.unified_diff(*sides, fromfile=fromfile, tofile=tofile, n=context, lineterm='')
+    return [f'{row}\\ No newline at end of file' if row.endswith('\n') else row for row in rows]
 
 
 def clip_diff_chars(diff: str, *, max_chars: int = MAX_DIFF_CHARS) -> tuple[str, bool]:
