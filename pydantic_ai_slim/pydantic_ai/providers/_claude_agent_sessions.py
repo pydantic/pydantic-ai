@@ -998,6 +998,12 @@ class ClaudeCodeSessions:
             client_app=f'pydantic-ai/{__version__}',
             env=_session_env(config),
             stderr=_log_stderr,
+            # The longest line the SDK reads from Claude Code, in characters, 1 MiB by default (see the SDK's
+            # `_internal/transport/subprocess_cli.py`). Claude Code writes a tool's result twice in one line
+            # (https://code.claude.com/docs/en/agent-sdk/troubleshooting#large-tool-calls-and-results), and this is at
+            # least twice the 128 MB a Messages API request can hold, whether MB means 10**6 or 2**20 bytes
+            # (https://platform.claude.com/docs/en/api/overview#request-size-limits).
+            max_buffer_size=256 * 1024 * 1024,
             resume=fork.session_id if fork is not None else None,
             fork_session=fork is not None,
             resume_session_at=fork.message_uuid if fork is not None else None,
