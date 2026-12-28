@@ -88,11 +88,11 @@ from . import (
     cassette_hooks,
     cost_guards,
     gc_isolation,
-    import_writer_probe,
     io_reinit_probe,
     main_module_guard,
     session_telemetry,
     span_schema,
+    sys_modules_snapshot_guard,
     worker_coverage,
 )
 from ._inline_snapshot import Builder, Custom, customize
@@ -227,7 +227,7 @@ def pytest_configure(config: pytest.Config) -> None:
     config.pluginmanager.register(main_module_guard, main_module_guard.PLUGIN_NAME)
     config.pluginmanager.register(span_schema, span_schema.PLUGIN_NAME)
     config.pluginmanager.register(io_reinit_probe, io_reinit_probe.PLUGIN_NAME)
-    config.pluginmanager.register(import_writer_probe, import_writer_probe.PLUGIN_NAME)
+    config.pluginmanager.register(sys_modules_snapshot_guard, sys_modules_snapshot_guard.PLUGIN_NAME)
     config.pluginmanager.register(session_telemetry, session_telemetry.PLUGIN_NAME)
     # After the telemetry, so that its `session finish hooks` step includes saving and checking the coverage.
     config.pluginmanager.register(worker_coverage, worker_coverage.PLUGIN_NAME)
