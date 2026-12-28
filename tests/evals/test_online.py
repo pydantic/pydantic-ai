@@ -408,40 +408,42 @@ class _Regional:
 
 
 @needs_logfire
+@pytest.mark.parametrize('target', [None, 'custom-target'], ids=['default-target', 'explicit-target'])
 @pytest.mark.parametrize(
     'task,expected_span_name',
     [
         pytest.param(functools.partial(_scale, region='eu'), 'Calling _scale', id='partial'),
+        pytest.param(_Doubler(), 'Calling _Doubler.__call__', id='callable-instance'),
         pytest.param(_Regional(region='eu'), 'Calling _Regional.__call__', id='callable-dataclass'),
     ],
 )
 async def test_evaluate_decorator_span_name_from_default_target(
-    capfire: CaptureLogfire, task: Callable[[int], int], expected_span_name: str
+    capfire: CaptureLogfire, target: str | None, task: Callable[[int], int], expected_span_name: str
 ):
     """Not a VCR test: it checks the telemetry this process emits, and no provider request is made."""
     config = OnlineEvalConfig(emit_otel_events=False)
 
-    config.evaluate(AlwaysTrue())(task)(21)
+    config.evaluate(AlwaysTrue(), target=target)(task)(21)
     await wait_for_evaluations()
 
     span_names = [span['name'] for span in capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)]
     assert expected_span_name in span_names, span_names
-    assert not any("'eu'" in name for name in span_names), span_names
+    assert not any("'eu'" in name or '0x' in name for name in span_names), span_names
 
 
 @needs_logfire
 @pytest.mark.parametrize(
-    'name_attributes,expected_name,expected_repr_calls',
+    'name_attributes,expected_span_name',
     [
-        ({'__name__': 'named', '__qualname__': 'Outer.named'}, 'Outer.named', 0),
-        ({'__name__': 'named'}, 'named', 0),
-        ({}, 'repr_of_callable', 1),
+        ({'__name__': 'named', '__qualname__': 'Outer.named'}, f'Calling {__name__}.Outer.named'),
+        ({'__name__': 'named'}, f'Calling {__name__}.named'),
+        ({}, None),
     ],
 )
-async def test_evaluate_decorator_default_span_name_calls_repr_only_without_name(
-    capfire: CaptureLogfire, name_attributes: dict[str, str], expected_name: str, expected_repr_calls: int
+async def test_evaluate_decorator_default_span_name_never_calls_repr(
+    capfire: CaptureLogfire, name_attributes: dict[str, str], expected_span_name: str | None
 ):
-    """`__repr__` is the default span name's last resort, so a named callable is never asked for it.
+    """Default span naming never calls `__repr__`, falling back to `_default_target` when unnamed.
 
     Not a VCR test: it checks the telemetry this process emits, and no provider request is made for a cassette to record.
     """
@@ -464,9 +466,10 @@ async def test_evaluate_decorator_default_span_name_calls_repr_only_without_name
 
     await wait_for_evaluations()
 
-    assert repr_calls == expected_repr_calls
+    assert repr_calls == 0
     span_names = [span['name'] for span in capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)]
-    assert f'Calling {__name__}.{expected_name}' in span_names, span_names
+    target_span_name = expected_span_name or f'Calling {Double.__qualname__}.__call__'
+    assert target_span_name in span_names, span_names
 
 
 async def test_evaluate_decorator_type_checking_only_hint(tmp_path: Path):

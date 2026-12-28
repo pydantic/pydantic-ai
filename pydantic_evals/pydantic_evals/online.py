@@ -383,18 +383,16 @@ def _select_recorded_inputs(
     return {name: inputs[name] for name in extract_args if name in inputs}
 
 
-def _default_call_span_name(func: Callable[..., Any], target: str | None) -> str:
+def _default_call_span_name(func: Callable[..., Any]) -> str:
     """Build a default span name/msg_template following `@logfire.instrument`'s convention.
 
-    A callable without `__name__` decorated without `target` is named after its default target.
+    A callable without `__qualname__` or `__name__` is named after its default target.
     """
-    if target is None and not hasattr(func, '__name__'):
-        return f'Calling {_default_target(func)}'
     qualname = getattr(func, '__qualname__', None)
     if qualname is None:
         qualname = getattr(func, '__name__', None)
     if qualname is None:
-        qualname = repr(func)
+        return f'Calling {_default_target(func)}'
     module = inspect.getmodule(func)
     module_name = getattr(module, '__name__', None)
     if module_name:
@@ -576,7 +574,7 @@ class OnlineEvalConfig:
                 or an instance with `__call__`, is named after the function or type behind it.
             msg_template: Template for the call span's message. Defaults to
                 `"Calling {module}.{qualname}"` like `@logfire.instrument`. A callable without
-                `__name__` decorated without `target` gets `Calling` and its default target, such as
+                `__qualname__` or `__name__` gets `Calling` and its default target, such as
                 `"Calling render"` for `functools.partial(render)`.
                 When logfire is installed, `{arg=}`-style placeholders in the
                 template are formatted against the function's arguments.
@@ -611,7 +609,7 @@ class OnlineEvalConfig:
             resolved_target = target if target is not None else _default_target(func)
             sig = get_signature(func)
             resolved_extract_args = _resolve_extract_args(func, sig, extract_args)
-            resolved_msg_template = msg_template if msg_template is not None else _default_call_span_name(func, target)
+            resolved_msg_template = msg_template if msg_template is not None else _default_call_span_name(func)
             call_span = _CallSpanSpec(
                 msg_template=resolved_msg_template,
                 span_name=span_name,
@@ -892,7 +890,7 @@ def evaluate(
             or an instance with `__call__`, is named after the function or type behind it.
         msg_template: Template for the call span's message. Defaults to
             `"Calling {module}.{qualname}"` like `@logfire.instrument`. A callable without
-            `__name__` decorated without `target` gets `Calling` and its default target, such as
+            `__qualname__` or `__name__` gets `Calling` and its default target, such as
             `"Calling render"` for `functools.partial(render)`.
         span_name: Override for the call span's name. Defaults to `msg_template`.
         extract_args: Whether to record function arguments as span attributes.
