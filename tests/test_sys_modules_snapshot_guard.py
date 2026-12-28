@@ -37,13 +37,14 @@ def test_an_import_in_another_thread_does_not_break_the_restore(
         return name == 'kept_by_preserve'
 
     snapshot = pytester.SysModulesSnapshot(preserve=preserve)
-    kept = sys.modules['kept_by_preserve'] = type(sys)('kept_by_preserve')
+    kept = type(sys)('kept_by_preserve')
+    monkeypatch.setitem(sys.modules, 'kept_by_preserve', kept)
     monkeypatch.setitem(sys.modules, 'dropped_by_restore', type(sys)('dropped_by_restore'))
 
     try:
         snapshot.restore()
 
-        assert sys.modules.pop('kept_by_preserve') is kept
+        assert sys.modules['kept_by_preserve'] is kept
         assert 'dropped_by_restore' not in sys.modules
         # Imported after `restore` took its copy, so it stays loaded.
         assert 'imported_mid_scan' in sys.modules

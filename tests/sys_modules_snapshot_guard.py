@@ -41,8 +41,8 @@ class _InPlaceSnapshot(pytester.SysModulesSnapshot):
         preserved = {name: module for name, module in current.items() if preserve and preserve(name)}
         restored = self._saved_modules | preserved
         stale = current.keys() - restored.keys()
-        # Release the copy, so that a dropped module is freed as it's popped, where a finalizer on it sees `sys.modules`
-        # as other threads do at that moment.
+        # Drop the copy before the pops, so it can't keep a removed module alive past `restore`. Otherwise
+        # `test_restore_never_empties_sys_modules` would pass even if `restore` emptied `sys.modules`.
         del current
         sys.modules.update(restored)
         for name in stale:
