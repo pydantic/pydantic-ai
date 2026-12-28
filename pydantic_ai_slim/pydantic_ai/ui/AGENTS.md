@@ -61,7 +61,7 @@ Each rule names its source. A PR that changes one changes documented behavior.
 ### What is sent to the client
 
 - `dump_messages()` and the streams leave out `instructions`, `provider_url`, `model_name` and the reserved metadata. Message metadata carries only `timestamp` (#5279). Two things do go out: a part's own `provider_name` and `provider_details`, which the round trip needs, and `provider_response_id`, inside the default id `VercelAIAdapter.dump_messages()` gives an assistant message. `RUN_FINISHED` usage names the provider and model, so it is behind `include_usage` (#8627).
-- Error text from a conversation store is replaced with a fixed message, since it can hold queries or hostnames (#12326). A run's own exception text is sent (#14648 is open on that).
+- Error text from a conversation store is replaced with a fixed message, since it can hold queries or hostnames (#12326). A run's own exception text is sent (#14648 is open on that), except a `ContentFilterError`'s: AG-UI sends a fixed `RUN_ERROR` message, and Vercel AI sends no `error` chunk.
 - `ui_visibility` is read from the stamp on the part, never from the current tool definition, so a reload shows what the stream showed (#14645). An unknown value raises rather than sends. A `'private'` call that needs an approval is shown as `'redacted'`.
 - A `CustomEvent` is forwarded only when its class allows it. An event whose class this process never imported is not forwarded, since its opt-out travels on the class.
 - A side channel carries no more than the visible text beside it (see the retry feedback rule below).
