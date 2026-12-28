@@ -978,6 +978,104 @@ def test_inline_defs_recursive_ref_root_key_collides_with_a_def():
     assert result['$defs']['Node']['properties']['child'] == {'$ref': '#/$defs/Node'}
 
 
+_NODE = {'type': 'object', 'properties': {'c': {'$ref': '#/$defs/Node'}}}
+
+
+def _recursive_schema(x: JsonSchema, defs: dict[str, Any], **keywords: Any) -> JsonSchema:
+    return {
+        'type': 'object',
+        'properties': {'n': {'$ref': '#/$defs/Node'}, 'x': x},
+        '$defs': {'Node': _NODE, **defs},
+        **keywords,
+    }
+
+
+def _recursive_output(x: JsonSchema, root_key: str, **keywords: Any) -> JsonSchema:
+    root = {'type': 'object', 'properties': {'n': _NODE, 'x': x}, **keywords}
+    return {'$defs': {'Node': _NODE, root_key: root}, '$ref': f'#/$defs/{root_key}'}
+
+
+def _nullable_object_with(ref: str) -> JsonSchema:
+    return {'type': ['object', 'null'], 'properties': {'y': {'$ref': ref}}}
+
+
+@pytest.mark.parametrize(
+    'schema,expected',
+    [
+        pytest.param(
+            _recursive_schema(_nullable_object_with('#/$defs/root'), {'root': {'type': 'string'}}),
+            _recursive_output(_nullable_object_with('#/$defs/root'), 'root_root'),
+            id='type-list',
+        ),
+        pytest.param(
+            _recursive_schema(_nullable_object_with('#/$defs/Thing'), {'Thing': {'type': 'string'}}, title='Thing'),
+            _recursive_output(_nullable_object_with('#/$defs/Thing'), 'Thing_root', title='Thing'),
+            id='title',
+        ),
+        pytest.param(
+            _recursive_schema({'not': {'$ref': '#/$defs/root'}}, {'root': {'type': 'string'}}),
+            _recursive_output({'not': {'type': 'string'}}, 'root'),
+            id='under-not-is-written-out',
+        ),
+        pytest.param(
+            _recursive_schema(
+                _nullable_object_with('#/$defs/root/properties/a'),
+                {'root': {'type': 'object', 'properties': {'a': {'type': 'string'}}}},
+            ),
+            _recursive_output(_nullable_object_with('#/$defs/root/properties/a'), 'root_root'),
+            id='pointer-into-the-definition',
+        ),
+    ],
+)
+def test_inline_defs_root_never_takes_the_name_of_a_dropped_definition(schema: JsonSchema, expected: JsonSchema):
+    """A `$ref` to a definition the output drops never binds to the root instead.
+
+    Unit test: the claim is about the walker's output, and a cassette would only pin one provider's copy of it.
+    """
+    assert InlineDefsJsonSchemaTransformer(deepcopy(schema)).walk() == expected
+
+
+@pytest.mark.parametrize(
+    'schema,expected',
+    [
+        pytest.param(
+            _recursive_schema(_nullable_object_with('#/$defs/Code'), {'Code': {'type': 'string'}}),
+            _recursive_output(_nullable_object_with('#/$defs/Code'), 'root'),
+            id='ref-to-another-name',
+        ),
+        pytest.param(
+            _recursive_schema({'type': 'string'}, {'root': {'type': 'string'}}),
+            _recursive_output({'type': 'string'}, 'root'),
+            id='no-ref-to-the-name',
+        ),
+        pytest.param(
+            _recursive_schema(_nullable_object_with('#/$defs/root'), {}),
+            _recursive_output(_nullable_object_with('#/$defs/root'), 'root'),
+            id='ref-to-a-name-the-input-does-not-define',
+        ),
+        pytest.param(
+            _recursive_schema({'const': {'$ref': '#/$defs/root'}}, {'root': {'type': 'string'}}),
+            _recursive_output({'const': {'$ref': '#/$defs/root'}}, 'root'),
+            id='ref-in-data',
+        ),
+        pytest.param(
+            {
+                'type': 'object',
+                'properties': {'x': _nullable_object_with('#/$defs/root')},
+                '$defs': {'root': {'type': 'string'}},
+            },
+            {'type': 'object', 'properties': {'x': _nullable_object_with('#/$defs/root')}},
+            id='not-recursive',
+        ),
+    ],
+)
+def test_inline_defs_root_keeps_its_name_without_a_dropped_definition_to_collide_with(
+    schema: JsonSchema, expected: JsonSchema
+):
+    """Unit test: these pin the walker's output byte for byte, which a cassette wouldn't."""
+    assert InlineDefsJsonSchemaTransformer(deepcopy(schema)).walk() == expected
+
+
 def test_inline_defs_recursive_root_ref_from_title():
     """A recursive root with no `$ref` of its own goes under `$defs` by its `title`, which the root `$ref` names as is.
 
