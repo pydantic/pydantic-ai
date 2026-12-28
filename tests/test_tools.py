@@ -613,20 +613,20 @@ def test_docstring_auto_field_line_keeps_other_styles(tool: Callable[..., str], 
     assert Tool(tool).tool_def != Tool(tool, docstring_format='sphinx').tool_def
 
 
-def google_docstring_with_field_in_example(q: str) -> str:  # pragma: no cover
-    """Search.
-
-    Args:
-        q: A query, written like
-            :param name: description
-    """
-    return q
-
-
 def test_docstring_auto_nested_field_line_keeps_google_descriptions():
     """Not a VCR test: style inference runs locally, and a replayed recording would not catch a lost description."""
+
+    def tool(q: str) -> str:  # pragma: no cover
+        """Search.
+
+        Args:
+            q: A query, written like
+                :param name: description
+        """
+        return q
+
     agent = Agent(FunctionModel(get_json_schema))
-    agent.tool_plain(require_parameter_descriptions=True)(google_docstring_with_field_in_example)
+    agent.tool_plain(require_parameter_descriptions=True)(tool)
 
     result = agent.run_sync('Hello')
     json_schema = json.loads(result.output)
@@ -693,6 +693,20 @@ def test_docstring_auto_field_line_indentation(docstring: str, style: DocstringF
     tool.__doc__ = docstring
     assert Tool(tool).tool_def == Tool(tool, docstring_format=style).tool_def
     assert Tool(tool).tool_def != Tool(tool, docstring_format=other).tool_def
+
+
+def test_docstring_auto_field_under_header_keeps_its_text():
+    """Not a VCR test: the claim is the tool description built locally, before any provider request."""
+
+    def tool(q: str) -> str:  # pragma: no cover
+        """Search.
+
+        Args:
+            :param q: The query.
+        """
+        return q
+
+    assert Tool(tool).description == snapshot('Search.\n\nArgs:\n    :param q: The query.')
 
 
 def numpy_style_docstring(*, foo: int, bar: str) -> str:  # pragma: no cover
