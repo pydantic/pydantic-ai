@@ -130,16 +130,22 @@ existing ones that don't comply yet are tracked in https://github.com/pydantic/p
 
 ## Multi-tenancy and per-run scoping
 
-Every capability must work on one shared `Agent` serving concurrent users and conversations under durable
-execution (Temporal, DBOS, Prefect), where agents and `@durable_operation` steps register once at startup.
+A capability works on one shared `Agent` serving concurrent users and conversations under durable execution
+(Temporal, DBOS, Prefect), where agents and `@durable_operation` steps register once at startup, or it documents
+and tests that it can't (see the Tests section of `agent_docs/review-checklist.md`).
 
 - Accept `T | Callable[[RunContext[AgentDepsT]], T | Awaitable[T]]` (a sync-only callable where the option is
   read in sync code) on any option that can vary per user, tenant, or conversation (address, namespace, scope,
   account, credential, client, profile, per-tenant limit). Do not ship static-only tenant options (as happened with
   `Peers` before #19261).
+- Call an option's callable in `for_run` only when it is sync and just reads `ctx.deps`. Call one that may be async
+  or do I/O inside the `@durable_operation` that uses its value, or in a `DynamicToolset` as
+  `_mcp.per_run_connection` does.
 - Keep state that changes during a run in `CapabilityState`, never on `self`, including the copy `for_run`
   returns: that copy's fields hold only configuration resolved for the run. Keep cross-run state behind a
-  pluggable persistent protocol accessed via `@durable_operation` (no process-local registries).
+  pluggable protocol that the user can back with a persistent store, accessed via `@durable_operation`. An
+  in-memory implementation is fine as the default or for tests; a process-local registry the user can't replace
+  is not.
 - Do I/O through a `@durable_operation` or `ctx.workspace`, including from `on_activate` and tools. Hooks run in
   workflow code and again on replay, and DBOS runs function tools there too. Never do I/O in `__init__` or
   `AbstractCapability.for_run(ctx)`.
@@ -149,7 +155,7 @@ execution (Temporal, DBOS, Prefect), where agents and `@durable_operation` steps
   to an unscoped default or process env. Re-authorize model-supplied handles (`run_id`, `ref`, address) on
   every call and return the same response for "not allowed" and "not found".
 - Test per-run scoped capabilities with one shared `Agent` serving concurrent tenants (`asyncio.gather`) and
-  under durable execution (`TemporalDurability`).
+  under each supported durability wrapper.
 
 ## Coding standards
 

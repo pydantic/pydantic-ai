@@ -23,8 +23,9 @@ Verify that the PR links an issue.
 - The implementation uses Pydantic AI hooks/toolsets instead of duplicating core
   runtime behavior.
 - Multi-tenancy (`src/pydantic_ai_harness/AGENTS.md`): tenant/session options accept per-run `RunContext`
-  callables and fail closed on `None`/`""`; cross-run state uses a persistent backend via `@durable_operation`
-  (no process-local registries); I/O goes through a `@durable_operation` or `ctx.workspace`, not directly in
+  callables and fail closed on `None`/`""`; cross-run state sits behind a protocol the user can back with a
+  persistent store, accessed via `@durable_operation` (an in-memory default is fine, a process-local registry the
+  user can't replace is not); I/O goes through a `@durable_operation` or `ctx.workspace`, not directly in
   hooks, `__init__` or `for_run`; tenant identity comes from `ctx.deps`, not `ctx.conversation_id` alone;
   model-supplied handles are re-authorized on every call.
 - The change states what it emits to OpenTelemetry. A decision point an operator
@@ -124,10 +125,10 @@ README, or source code.
 - Error paths and important option combinations are covered.
 - For a stateful capability, or one that overrides `for_run`, require a public
   `Agent` durability-composition test for every supported wrapper or an
-  explicit, tested incompatibility. Mocked lifecycle tests alone do not
+  explicit, tested incompatibility, and, for a capability with per-run scoped
+  options, a test that runs one shared `Agent` concurrently across tenants
+  (`asyncio.gather`). Mocked lifecycle tests alone do not
   establish state continuity across activity, process, or replay boundaries.
-- Per-run scoped capabilities test one shared `Agent` concurrently across tenants (`asyncio.gather`) and
-  under durable execution.
 - Relevant protocol-shaped output is snapshotted.
 - **Harness cassettes are re-recorded on composition change.** When a packaged
   harness has a recorded end-to-end integration test that runs it against a real
