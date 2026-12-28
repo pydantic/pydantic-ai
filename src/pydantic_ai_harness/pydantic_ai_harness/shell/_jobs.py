@@ -20,7 +20,6 @@ import math
 import shlex
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from typing import Any, AnyStr
 
@@ -704,13 +703,10 @@ class Job:
         """Return once `path` is not `size` bytes long after `clears` clears, the job has exited, or a bounded wait is over."""
         if self.workspace.platform == 'windows':
             return
-        # A provider's own errors (as a rate limit) included: the caller reads the log next, which reports a workspace
-        # that keeps failing, and no wait is worth ending a healthy command for.
-        with suppress(Exception):
-            await self.workspace.run(
-                ['sh', '-c', _WAIT_SCRIPT, 'sh', path, self.status_path, str(size), self.clears_path, str(clears)],
-                timeout=CONTROL_TIMEOUT,
-            )
+        await self.workspace.run(
+            ['sh', '-c', _WAIT_SCRIPT, 'sh', path, self.status_path, str(size), self.clears_path, str(clears)],
+            timeout=CONTROL_TIMEOUT,
+        )
 
     async def tail(self, path: str, max_bytes: int, *, secrets: Sequence[bytes] = ()) -> bytes:
         """The last `max_bytes` bytes of `path`, starting after any of `secrets` the cut would split."""

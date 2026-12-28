@@ -780,11 +780,12 @@ class TestQuietCommand:
         'error', [WorkspaceError('no wait'), RuntimeError("a provider's own error, such as a rate limit")]
     )
     async def test_a_failed_wait_does_not_fail_the_call(self, tmp_path: Path, error: Exception) -> None:
+        """The log is read at each poll for the rest of the call, rather than a wait that may keep failing tried again."""
         workspace = WaitsForOutput(tmp_path, error)
-        output, recorder = await self.call(workspace, f'{bounded_until("[ -e waiting ]")}; echo late')
+        output, recorder = await self.call(workspace, f'{bounded_until("[ -e read6 ]")}; echo late')
         assert '"exit_code": 0' in output
         assert recorder.output == 'late\n'
-        assert workspace.ends
+        assert workspace.ends == ['stopped']
 
     async def test_a_command_that_ends_during_the_backoff_is_not_waited_for(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

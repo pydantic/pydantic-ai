@@ -157,6 +157,8 @@ class _CommandOutput(Generic[AgentDepsT]):
         self.decoder = codecs.getincrementaldecoder('utf-8')(errors='replace')
         self.secrets = [secret.decode() for secret in secrets]
         self.redact = redact
+        self.waits = True
+        """Whether to wait in the workspace for output, which stops once a wait fails."""
         self.held = ''
         """Decoded text not yet emitted: its end may be the start of a secret the next chunk completes."""
         self.reported = (0, 0)
@@ -222,8 +224,14 @@ class _CommandOutput(Generic[AgentDepsT]):
 
     async def wait(self) -> None:
         """Wait inside the workspace for output to emit, unless the events' budget is spent and only growth is reported."""
-        if self.emitted < _OUTPUT_TAIL_BYTES:
+        if not self.waits or self.emitted >= _OUTPUT_TAIL_BYTES:
+            return
+        try:
             await _finish_or_stop(partial(self.job.wait_for_change, self.job.output_path, self.offset, self.clears))
+        except Exception:
+            # A provider's own errors (as a rate limit) included: no wait is worth ending a healthy command for. The log
+            # is read each second instead, which reports a workspace that keeps failing.
+            self.waits = False
 
     async def start(self, *, tool_call_id: str | None, command: str) -> None:
         if self.ctx is not None:
