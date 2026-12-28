@@ -679,6 +679,28 @@ def later(ctx: RunContext[None]) -> AbstractCapability[None] | None:
     return None
 
 
+async def test_a_capability_function_that_supplies_the_history_s_workspace_refuses_shell_lines(
+    folder: Path, tmp_path: Path
+) -> None:
+    """Pax calls no capability function to place a line, so it refuses one for a conversation that worked there."""
+
+    def supply(ctx: RunContext[None]) -> AbstractCapability[None]:
+        raise AssertionError('a `!` line calls no capability function')  # pragma: no cover
+
+    agent = Agent(TestModel(), deps_type=type(None), capabilities=[supply])
+    shell, output = bang_shell(load(folder), folder, tmp_path, agent)
+    shell.session.agent_folder = folder
+    shell.session.replace_messages(
+        [ModelResponse(parts=[TextPart('done')], workspace_ref=WorkspaceRef(provider='ssh', id='box'))]
+    )
+    for line in ('!touch ran', '/exit'):
+        shell.send_input(line)
+    assert await shell.run() == 'exit'
+
+    assert "commands run in its 'ssh' workspace, which isn't available here. Nothing ran." in output.getvalue()
+    assert not (folder / 'ran').exists()
+
+
 async def test_a_capability_function_that_supplies_none_leaves_the_line_to_the_workspace_after_it(
     folder: Path, tmp_path: Path
 ) -> None:
