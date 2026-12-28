@@ -25,6 +25,7 @@ from pydantic_ai_harness.compaction import (
     SummarizingCompaction,
     compact_now,
 )
+from tests.harness._nested_settings import nested
 
 
 class TestSummarizingCompaction:
@@ -92,7 +93,7 @@ class TestSummarizingCompaction:
         assert '<previous-summary>' not in observed[0][0]
         assert '<previous-summary>' in observed[1][0]
         for index, (prompt, applied_settings) in enumerate(observed):
-            assert applied_settings == expected_settings
+            assert applied_settings == nested(expected_settings)
             if budget is not None:
                 assert f'within {budget} tokens' in prompt
                 # Only an update has a previous summary to rewrite.
@@ -134,7 +135,7 @@ class TestSummarizingCompaction:
             ModelRequest(parts=[UserPromptPart('Continue.')]),
         ]
         await compact_now(strategy, history, model=FunctionModel(summarize))
-        assert observed == [{'max_tokens': min(120, capability_limit), 'temperature': 0.2}]
+        assert observed == [nested({'max_tokens': min(120, capability_limit), 'temperature': 0.2})]
 
     @pytest.mark.parametrize('model_kind', ['direct', 'fallback', 'wrapper'])
     async def test_budget_respects_capability_selected_model(self, model_kind: str) -> None:

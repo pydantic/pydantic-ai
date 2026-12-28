@@ -108,6 +108,12 @@ class DecisionBranch(Generic[SourceT]):
     * If `source` is `Any` or `object`, the branch will always match
     * If `source` is a `Literal` type, this branch will match if the value is one of the parametrizing literal values,
       except that a `bool` value only matches `bool` literals and an `int` value only matches non-`bool` ones
+    * If `source` is a union type, this branch will match if any member of the union matches under these same rules.
+      A member that `isinstance` rejects (for example `list[int]` in `list[int] | None`) raises `RuntimeError`
+      instead of being skipped, so it can prevent a match
+    * `Annotated` wrappers and type aliases (including `type X = ...` aliases) are unwrapped before matching,
+      wherever they appear in `source`. A subscripted generic alias such as `Alias[int]` is not unwrapped and
+      raises `RuntimeError` like any other type `isinstance` does not accept
     * If `source` is any other type, the value will be checked for matching using `isinstance`
 
     Inputs are tested against each branch of a decision node in order, and the path of the first matching branch is

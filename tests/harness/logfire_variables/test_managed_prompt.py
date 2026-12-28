@@ -43,6 +43,8 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness import ManagedPrompt
 from pydantic_ai_harness.logfire import ManagedPrompt as ManagedPromptFromPackage
+from tests.harness._recording_durability import RecordingDurability
+from tests.harness.conftest import IsPartialDict
 
 DEFAULT = 'You are a helpful assistant.'
 
@@ -360,7 +362,7 @@ async def test_records_variable_resolution_span(capfire: CaptureLogfire) -> None
                 'name': 'Resolve variable prompt__span_slug',
                 'attributes': {
                     'code.filepath': '_managed_prompt.py',
-                    'code.function': 'wrap_run',
+                    'code.function': '_resolve',
                     'targeting_key': 'null',
                     'logfire.msg_template': 'Resolve variable prompt__span_slug',
                     'logfire.msg': 'Resolve variable prompt__span_slug',
@@ -419,8 +421,8 @@ async def test_baggage_propagates_to_run_and_child_spans(capfire: CaptureLogfire
                     'logfire.variables.prompt__baggage_slug': '<code_default>',
                     'pydantic_ai.active_capabilities': (
                         'managed-prompt-baggage_slug',
-                        'tool_search',
                         'instrumentation',
+                        'tool_search',
                     ),
                     'gen_ai.input.messages': '[{"role":"user","parts":[{"type":"text","content":"hello"}]}]',
                     'gen_ai.output.messages': '[{"role":"assistant","parts":[{"type":"tool_call","id":"pyd_ai_tool_call_id__noop","name":"noop","arguments":{}}]}]',
@@ -461,8 +463,8 @@ async def test_baggage_propagates_to_run_and_child_spans(capfire: CaptureLogfire
                     'logfire.variables.prompt__baggage_slug': '<code_default>',
                     'pydantic_ai.active_capabilities': (
                         'managed-prompt-baggage_slug',
-                        'tool_search',
                         'instrumentation',
+                        'tool_search',
                     ),
                     'gen_ai.input.messages': '[{"role":"user","parts":[{"type":"text","content":"hello"}]},{"role":"assistant","parts":[{"type":"tool_call","id":"pyd_ai_tool_call_id__noop","name":"noop","arguments":{}}]},{"role":"user","parts":[{"type":"tool_call_response","id":"pyd_ai_tool_call_id__noop","name":"noop","result":"ok"}]}]',
                     'gen_ai.output.messages': '[{"role":"assistant","parts":[{"type":"text","content":"{\\"noop\\":\\"ok\\"}"}]}]',
@@ -490,7 +492,7 @@ async def test_baggage_propagates_to_run_and_child_spans(capfire: CaptureLogfire
                     'pydantic_ai.all_messages': '[{"role":"user","parts":[{"type":"text","content":"hello"}]},{"role":"assistant","parts":[{"type":"tool_call","id":"pyd_ai_tool_call_id__noop","name":"noop","arguments":{}}]},{"role":"user","parts":[{"type":"tool_call_response","id":"pyd_ai_tool_call_id__noop","name":"noop","result":"ok"}]},{"role":"assistant","parts":[{"type":"text","content":"{\\"noop\\":\\"ok\\"}"}]}]',
                     'gen_ai.system_instructions': '[{"type":"text","content":"<pyai:context id=\\"capability:managed-prompt-baggage_slug\\">\\nYou are a helpful assistant.\\n</pyai:context>\\nA later <pyai:context> element with the same id replaces the earlier one and stays in effect until replaced again."}]',
                     'pydantic_ai.instructions': '[{"source":{"kind":"capability","id":"managed-prompt-baggage_slug"},"name":null,"dynamic":true}]',
-                    'pydantic_ai.capabilities': '{"pydantic_ai_harness.logfire.ManagedPrompt":[{"id":"managed-prompt-baggage_slug","defer_loading":false,"active":true}],"pydantic_ai.capabilities.ToolSearch":[{"id":"tool_search","defer_loading":false,"active":true}],"pydantic_ai.capabilities.Instrumentation":[{"id":"instrumentation","defer_loading":false,"active":true}]}',
+                    'pydantic_ai.capabilities': '{"pydantic_ai_harness.logfire.ManagedPrompt":[{"id":"managed-prompt-baggage_slug","defer_loading":false,"active":true}],"pydantic_ai.capabilities.Instrumentation":[{"id":"instrumentation","defer_loading":false,"active":true}],"pydantic_ai.capabilities.ToolSearch":[{"id":"tool_search","defer_loading":false,"active":true}]}',
                     'pydantic_ai.toolsets': '{}',
                     'logfire.json_schema': '{"type":"object","properties":{"pydantic_ai.all_messages":{"type":"array"},"gen_ai.system_instructions":{"type":"array"},"pydantic_ai.instructions":{"type":"array"},"pydantic_ai.capabilities":{"type":"object"},"pydantic_ai.toolsets":{"type":"object"},"final_result":{"type":"object"}}}',
                 },
@@ -777,3 +779,91 @@ async def test_iter_and_run_stream_resolve() -> None:
         await stream.get_output()
     assert instructions_seen(stream.all_messages()) == [DEFAULT]
     assert capability.resolved is None
+
+
+async def test_a_durable_run_records_the_resolution() -> None:
+    """Under a durable engine the resolution is a durable operation, which the engine records (#18128)."""
+    capability = ManagedPrompt('durable_slug', default=DEFAULT)
+    agent = Agent(TestModel(), name='prompted', capabilities=[capability, RecordingDurability()])
+
+    result = await agent.run('hello')
+
+    assert instructions_seen(result.all_messages()) == [DEFAULT]
+    bound = RecordingDurability.from_agent(agent)
+    assert bound is not None
+    operation = 'prompted__capability__managed-prompt-durable_slug.resolve'
+    recorded = [value for name, value in bound.results if name == operation]
+    assert recorded == [
+        IsPartialDict(value={'value': DEFAULT, 'label': None, 'version': None, 'reason': 'code_default'})
+    ]
+
+
+async def test_a_replayed_durable_run_reuses_the_recorded_resolution() -> None:
+    """A replay takes the recorded prompt version, not whatever resolving again would pick now (#18128)."""
+    capability = ManagedPrompt('replayed_slug', default=DEFAULT)
+    recorded = {'value': 'The recorded prompt.', 'label': 'production', 'version': 3, 'reason': 'resolved'}
+    durability = RecordingDurability(
+        journal={'prompted__capability__managed-prompt-replayed_slug.resolve': {'value': recorded, 'usage_delta': {}}}
+    )
+    agent = Agent(TestModel(), name='prompted', capabilities=[capability, durability])
+    seen: list[tuple[str | None, int | None, str]] = []
+
+    @agent.tool_plain
+    def grab() -> str:
+        resolved = capability.resolved
+        assert resolved is not None
+        seen.append((resolved.label, resolved.version, resolved.reason))
+        return 'ok'
+
+    # Resolving again would now give another version.
+    with capability._variable.override('A newer prompt.'):  # pyright: ignore[reportPrivateUsage]
+        result = await agent.run('hello')
+
+    assert instructions_seen(result.all_messages()) == ['The recorded prompt.', 'The recorded prompt.']
+    assert seen == [('production', 3, 'resolved')]
+
+
+async def test_a_durable_resolution_gets_the_label_targeting_key_and_attributes() -> None:
+    """The recorded resolution resolves with the same inputs as a plain run."""
+    capability = ManagedPrompt(
+        'durable_targeting_slug',
+        default=DEFAULT,
+        label='production',
+        targeting_key=lambda ctx: f'run:{ctx.run_step}',
+        attributes=lambda ctx: {'tier': 'enterprise'},
+    )
+    agent = Agent(TestModel(), name='prompted', capabilities=[capability, RecordingDurability()])
+
+    with patch.object(capability._variable, 'get', wraps=capability._variable.get) as spy:  # pyright: ignore[reportPrivateUsage]
+        await agent.run('hello')
+
+    spy.assert_called_once_with(targeting_key='run:0', attributes={'tier': 'enterprise'}, label='production')
+    bound = RecordingDurability.from_agent(agent)
+    assert bound is not None
+    operation = 'prompted__capability__managed-prompt-durable_targeting_slug.resolve'
+    assert [name for name, _ in bound.results if name == operation] == [operation]
+
+
+class _RecordedBeforeResolveDurability(RecordingDurability):
+    """Replays a run recorded before the resolution was a durable operation, recording each patch it's asked."""
+
+    async def _patched(self, patch_id: str) -> bool:
+        self.calls.append(('patch', (patch_id,)))
+        return False
+
+
+async def test_a_durable_run_recorded_before_the_resolve_operation_resolves_inline() -> None:
+    """Its replay resolves the variable inline, scheduling no `resolve` operation its history doesn't have."""
+    capability = ManagedPrompt('inline_slug', default=DEFAULT)
+    # Declared, so the run asks it before the `for_run` gather, at the same point on every execution.
+    assert capability.durable_traits().replay_patches == ('pydantic_ai_harness.managed_prompt.durable_resolve',)
+    agent = Agent(TestModel(), name='prompted', capabilities=[capability, _RecordedBeforeResolveDurability()])
+
+    with capability._variable.override('The live prompt.'):  # pyright: ignore[reportPrivateUsage]
+        result = await agent.run('hello')
+
+    assert instructions_seen(result.all_messages()) == ['The live prompt.']
+    bound = RecordingDurability.from_agent(agent)
+    assert bound is not None
+    assert ('patch', ('pydantic_ai_harness.managed_prompt.durable_resolve',)) in bound.calls
+    assert [name for name, _ in bound.results if name.endswith('.resolve')] == []

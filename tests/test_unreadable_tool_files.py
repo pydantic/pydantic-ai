@@ -207,7 +207,7 @@ async def test_note_names_the_file_and_what_the_model_cannot_read(profile: Model
     'url',
     [
         pytest.param('https://example.com/data.json', id='text'),
-        pytest.param('https://example.com/slides.pptx', id='powerpoint'),
+        pytest.param('https://example.com/slides.ppt', id='powerpoint'),
     ],
 )
 async def test_document_of_an_unlisted_media_type_is_left_to_the_adapter(url: str):
@@ -583,6 +583,7 @@ ALL_DOCUMENTS = [
     'application/msword',
     'application/pdf',
     'application/vnd.ms-excel',
+    'application/vnd.openxmlformats-officedocument.presentationml.presentation',
     'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
     'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
     'text/csv',
@@ -590,6 +591,7 @@ ALL_DOCUMENTS = [
     'text/markdown',
     'text/plain',
 ]
+DOCUMENTS_BUT_POWERPOINT = [media_type for media_type in ALL_DOCUMENTS if 'presentationml' not in media_type]
 
 
 def _anthropic() -> Model:
@@ -696,6 +698,15 @@ ALL_VIDEO = [
     'video/x-matroska',
     'video/x-ms-wmv',
 ]
+# Gemini 2.5 answers Word and Excel with a 500; PowerPoint is left in, since nothing recorded it failing.
+GEMINI_2_5_DOCUMENTS = [
+    'application/pdf',
+    'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+    'text/csv',
+    'text/html',
+    'text/markdown',
+    'text/plain',
+]
 RESPONSES_AUDIO = ['audio/mp4', 'audio/mpeg', 'audio/ogg', 'audio/wav', 'audio/webm']
 DOCUMENTS_BUT_OFFICE = ['application/pdf', 'text/csv', 'text/html', 'text/markdown', 'text/plain']
 GEMINI_IMAGES = [
@@ -798,7 +809,7 @@ GEMINI_IMAGES = [
                 {
                     'image': True,
                     'document': True,
-                    'document_media_types': DOCUMENTS_BUT_OFFICE,
+                    'document_media_types': GEMINI_2_5_DOCUMENTS,
                     'audio': True,
                     'video': True,
                     'audio_media_types': ['audio/mpeg', 'audio/wav'],
@@ -900,7 +911,7 @@ GEMINI_IMAGES = [
                 {
                     'image': True,
                     'document': True,
-                    'document_media_types': ALL_DOCUMENTS,
+                    'document_media_types': DOCUMENTS_BUT_POWERPOINT,
                     'audio': False,
                     'video': True,
                     'image_media_types': COMMON_IMAGES,
@@ -916,7 +927,7 @@ GEMINI_IMAGES = [
                 {
                     'image': True,
                     'document': True,
-                    'document_media_types': ALL_DOCUMENTS,
+                    'document_media_types': DOCUMENTS_BUT_POWERPOINT,
                     'audio': False,
                     'video': False,
                     'image_media_types': COMMON_IMAGES,
@@ -932,7 +943,7 @@ GEMINI_IMAGES = [
                 {
                     'image': True,
                     'document': True,
-                    'document_media_types': DOCUMENTS_BUT_OFFICE,
+                    'document_media_types': GEMINI_2_5_DOCUMENTS,
                     'audio': True,
                     'video': True,
                     'image_media_types': GEMINI_IMAGES,
@@ -1044,12 +1055,13 @@ def test_vertex_leaves_a_model_without_an_image_set_judged_by_kind():
 
 WORD = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
 EXCEL = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
-OFFICE = {WORD, EXCEL, 'application/msword', 'application/vnd.ms-excel'}
+POWERPOINT = 'application/vnd.openxmlformats-officedocument.presentationml.presentation'
+OFFICE = {WORD, EXCEL, POWERPOINT, 'application/msword', 'application/vnd.ms-excel'}
 
 
 @pytest.mark.skipif(not google_available(), reason='google not installed')
 def test_google_cloud_drops_office_documents_only_for_the_models_that_reject_them():
-    """Vertex AI rejected Word and Excel for Gemini 3; Google documents Gemini 4 Carbon as reading them there."""
+    """Vertex AI rejected Word, Excel and PowerPoint for Gemini 3; Google documents Gemini 4 Carbon as reading them."""
     vertex = GoogleCloudProvider(project='test', location='us-central1')
     gemini_3 = GoogleModel('gemini-3-flash-preview', provider=vertex)
     argon = GoogleModel('gemini-4-argon', provider=vertex)

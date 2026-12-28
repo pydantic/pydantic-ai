@@ -7,7 +7,7 @@ commit, raises `GitError` with what the command printed, so the user sees why.
 
 import os
 import re
-from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager, nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -106,7 +106,7 @@ async def _run(
     workspace: Path,
     *args: str,
     timeout: float = GIT_TIMEOUT,
-    env: dict[str, str] | None = None,
+    env: Mapping[str, str],
     input: bytes | None = None,
     exact: bool = False,
 ) -> _Ran:

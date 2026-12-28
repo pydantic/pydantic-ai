@@ -266,7 +266,7 @@ dependencies. Supporting types such as stores and policies are only in the submo
 These mistakes cause confusing errors or wrong behavior at run time.
 
 - **Missing extra.** For most extras, importing the capability without it raises `ImportError` with the install line; install `pydantic-ai-harness[<extra>]`, not just the bare package. Some dependencies are executables or drivers that the import does not check: the `coder` extra installs `ripgrep` (without it, file search falls back to slower POSIX tools), `PlaywrightBrowser` needs `playwright install chromium`, and `CDPBrowser` needs Chrome or Chromium installed (or `CHROME_PATH`). Those gaps show only when a run starts or a tool runs.
-- **`Coder(workspace=...)` is ignored.** The project directory comes from the workspace capability: use `LocalWorkspace('./repo')` next to `Coder()`.
+- **`Coder` takes no `workspace=`.** The project directory comes from the workspace capability: use `LocalWorkspace('./repo')` next to `Coder()`.
 - **`FileSystem(root_dir=...)` limits only the file tools.** `Shell` commands can still reach any path the workspace can.
 - **`Coder` must be bound on the agent for delegation.** `delegate_task` re-runs the agent `Coder` is attached to; pass `Coder()` in `Agent(capabilities=[...])`, not to `agent.run(...)`.
 - **Harness files live in the workspace.** Shell job logs and tool-output spills go in `.pydantic-ai-harness/` in the workspace's working directory; in a sandbox they are in the sandbox, not on the host.

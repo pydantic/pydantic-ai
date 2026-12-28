@@ -41,10 +41,10 @@ async def no_screen() -> AsyncGenerator[None]:
     yield  # pragma: no cover -- async context manager protocol.
 
 
-def _report_pending(project: ProjectSettings) -> None:
+def _report_left_out(project: ProjectSettings) -> None:
     """Name the project settings left out on stderr: nobody is at a prompt to approve them, and stdout is the answer."""
-    if project.pending_notice is not None:
-        print(project.pending_notice, file=sys.stderr)
+    for notice in project.notices:
+        print(notice, file=sys.stderr)
 
 
 def _resume_warning(notice: str) -> str | None:
@@ -93,7 +93,7 @@ async def run_headless(
         # The browser needs a terminal, which a headless run has none of.
         raise ValueError('A headless run needs an explicit `resume` (`--resume SESSION-ID`)')
     session_id = launch_session_id(resume=resume, session_id=session_id, fork=fork_session)
-    _report_pending(project)
+    _report_left_out(project)
     own_agent = agent is not None
     load_plugins = not own_agent or only_plugins is not None
     # The stock agent takes no deps, and `deps` is `None` without an `agent`.

@@ -318,19 +318,7 @@ async def test_probe(
     assert outcomes == load_support()[key]
 
 
-_PPTX_NOT_JUDGED = {'document.pptx'}
-"""`DocumentMediaType` doesn't list PPTX, so the profile can't judge it, though these adapters refuse it."""
-
-KNOWN_DISAGREEMENTS: dict[ProviderName, set[str]] = {
-    # PPTX stays: `DocumentMediaType` doesn't list it, so the profile can't refuse it.
-    'google_vertex': _PPTX_NOT_JUDGED,
-    'google_vertex_interactions': _PPTX_NOT_JUDGED,
-    'openai_chat': _PPTX_NOT_JUDGED,
-    'anthropic': _PPTX_NOT_JUDGED,
-    'bedrock_claude': _PPTX_NOT_JUDGED,
-    'bedrock_nova': _PPTX_NOT_JUDGED,
-    'mistral': _PPTX_NOT_JUDGED,
-}
+KNOWN_DISAGREEMENTS: dict[ProviderName, set[str]] = {}
 """Files the probe and the model's profile disagree on today, each to be fixed in the profile and removed from here.
 
 The test fails both on a new disagreement and on one that went away, so the list stays exact."""
@@ -360,7 +348,8 @@ def test_profile_agrees_with_probe(
                 continue
             file: SendableFile = _file(fmt)
             judged_unreadable = unsupported_file_input(file, profile) is not None
-            if judged_unreadable != (outcome != 'read'):
+            # Reached only on a new disagreement, now that `KNOWN_DISAGREEMENTS` is empty.
+            if judged_unreadable != (outcome != 'read'):  # pragma: no cover
                 disagreements[fmt.file] = f'{path}: probe {outcome}, profile says unreadable={judged_unreadable}'
     assert set(disagreements) == KNOWN_DISAGREEMENTS.get(provider, set()), disagreements
 

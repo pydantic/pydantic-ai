@@ -143,7 +143,7 @@ If the judge raises, or doesn't answer within `timeout` (default `5.0`) seconds,
 
 Pass `agent=` instead of `model=` to use your own judge agent, with its own instructions, settings or fallback models. It runs with the judge's instructions added and its own output type, so it can't have output validators.
 
-The judge's usage is added to the run's usage and counts toward the run's [`UsageLimits`](https://pydantic.dev/docs/ai/core-concepts/agent/#usage-limits). A judge request that would exceed them, or leave no room for the run's pending request, raises `UsageLimitExceeded` and ends the run, instead of falling back to the heuristic.
+The judge's usage is added to the run's usage and counts toward the run's [`UsageLimits`](https://pydantic.dev/docs/ai/core-concepts/agent/#usage-limits). A judge request that would exceed them, or leave no room for the run's pending request, raises `UsageLimitExceeded` and ends the run, instead of falling back to the heuristic. With `count_tokens_before_request=True`, a judge model that can't count tokens, such as an `openai-codex:` or `openai-chatgpt:` model, is asked without the up-front count, and the token and cost limits are checked against its response instead.
 
 ### Your own detector
 
@@ -185,7 +185,7 @@ The capability enqueues a `LoopNudgePart`, an [`InstructionCapabilityPart`](http
 Your last 3 calls to `read_file` used the same arguments and returned the same result, so calling it again will not change the outcome. Change your approach, or explain what is blocking you.
 ```
 
-The text names tools using only letters, digits, and `_`; any other character becomes `_`. The part's `pattern` and `tool_names` fields hold the pattern and the real names, and never reach the model. Find nudges in history by their type, not by their text:
+The text names only the tools the run offers, using only letters, digits, and `_`; any other character becomes `_`. A name the run doesn't offer is the model's own output, so the text calls that tool "a tool this run doesn't offer" instead. The part's `pattern` and `tool_names` fields hold the pattern and the real names, and never reach the model. Find nudges in history by their type, not by their text:
 
 ```python {test="skip" lint="skip"}
 from pydantic_ai_harness.detect_loops import LoopNudgePart
@@ -269,7 +269,7 @@ A `DetectedLoop` has:
 
 ## Durable execution
 
-What a run recorded lives in memory, in the instance `for_run` creates for that run. Under [durable execution](https://pydantic.dev/docs/ai/capabilities/durable_execution/overview/) the recording and detection hooks (`after_model_request` and `before_model_request`) run in workflow code, so when Temporal, DBOS, or Prefect replays a run, they run again in the same order over the journaled responses and reach the same decisions. A handler runs there too, so keep it deterministic and free of I/O: log through the engine's workflow logger, or move I/O into a [durable capability operation](https://pydantic.dev/docs/ai/capabilities/custom/#durable-capability-operations). `LoopDetectedError` is an `AgentRunError`, so under Temporal it fails the workflow rather than the workflow task.
+What a run recorded lives on the run, in a run-scoped [`CapabilityState`](https://pydantic.dev/docs/ai/capabilities/custom/#per-run-state-isolation). Under [durable execution](https://pydantic.dev/docs/ai/capabilities/durable_execution/overview/) the recording and detection hooks (`after_model_request` and `before_model_request`) run in workflow code, so when Temporal, DBOS, or Prefect replays a run, they run again in the same order over the journaled responses and reach the same decisions. A handler runs there too, so keep it deterministic and free of I/O: log through the engine's workflow logger, or move I/O into a [durable capability operation](https://pydantic.dev/docs/ai/capabilities/custom/#durable-capability-operations). `LoopDetectedError` is an `AgentRunError`, so under Temporal it fails the workflow rather than the workflow task.
 
 A response streams inside the durable model request unit (activity, step or task), and the workflow only sees it whole, so the checks within a response run on the whole response, in workflow code, and the stream isn't stopped early. `LoopJudge` never asks its model in workflow code, where that model call wouldn't be checkpointed and could be repeated on replay: only its heuristic runs there, which is deterministic. A `LoopDetector` of your own runs in workflow code too, so keep it deterministic and free of I/O, like a handler.
 

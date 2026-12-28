@@ -106,6 +106,9 @@ result and skips the call.
   as before.
 - A tool that raises any other exception has nothing saved, so it runs again when pgtask retries the
   task.
+- A tool or durable operation that enqueued messages with `ctx.enqueue()` or emitted events with `ctx.emit()` before
+  it raised leaves them, as outside durable execution, when the run recovers from the error, such as with an
+  `on_tool_execute_error` hook: a saved failure keeps them, so a retried task delivers them again.
 - An MCP server is only connected when a call needs it. If every call to it already has a saved
   result, the server isn't contacted.
 
@@ -255,6 +258,13 @@ requires approval or is external to a capability that resolves deferred tool cal
 `HandleDeferredToolCalls`, adds that handler's tool call and model request steps to a run that ended
 on the call before, so tasks already in flight that call `run_stream()` with such a capability resume
 with a different step sequence: let them finish on the previous version before upgrading.
+
+`run_stream()` doesn't commit a streamed text output while content is
+[enqueued](../message-history.md#injecting-messages-mid-run)
+for the model, and sends the content in another model request instead. It asks pgtask whether the
+task takes that change mid-run, once such an output streams in, and pgtask takes a patch only when
+the task's first attempt asks. So a task that suspended or was retried before then, including one
+already in flight when you upgrade, keeps committing the text and ending the run there.
 
 ## Running tools at the same time
 

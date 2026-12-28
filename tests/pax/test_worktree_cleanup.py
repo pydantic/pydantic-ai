@@ -291,14 +291,15 @@ def removal_command(monkeypatch: pytest.MonkeyPatch) -> RemovalCommand:
         capture_output: bool = False,
         text: bool = False,
         encoding: str | None = None,
+        env: dict[str, str] | None = None,
         stderr: int | None = None,
     ) -> subprocess.CompletedProcess[str]:
         if args[0] == 'git':
             return original_run(
-                args, check=check, capture_output=capture_output, text=text, encoding=encoding, stderr=stderr
+                args, check=check, capture_output=capture_output, text=text, encoding=encoding, env=env, stderr=stderr
             )
         # The narrow signature also rejects pipes, stdin overrides, shell=True, and timeouts.
-        assert check and not capture_output and not text and encoding is None
+        assert check and not capture_output and not text and encoding is None and env is None
         command.calls.append((args, Path.cwd(), stderr))
         command.action()
         return subprocess.CompletedProcess(args, 0)

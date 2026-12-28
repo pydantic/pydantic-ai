@@ -790,7 +790,8 @@ def test_what_this_machine_lacks(
     def fake_which(name: str) -> str | None:
         return which if name == 'bwrap' else None
 
-    monkeypatch.setattr(bubblewrap.shutil, 'which', fake_which)
+    # `absolute_program`, not `shutil.which`, so a `bwrap` reachable only through a relative `PATH` entry is skipped.
+    monkeypatch.setattr(bubblewrap, 'absolute_program', fake_which)
     assert bubblewrap.bubblewrap_missing() == missing
     assert bubblewrap.bubblewrap_unsupported() == (None if platform == 'linux' else missing)
 
@@ -853,7 +854,7 @@ async def test_the_command_saves_the_setting_for_every_conversation(
         assert await commands.execute_async('/workspace') == (
             'This conversation runs on this machine. /workspace local smol or /workspace local boxlite or '
             '/workspace e2b or /workspace boxd or /workspace daytona or /workspace opensandbox or /workspace modal '
-            'or /workspace render or /workspace sprites or /workspace kubernetes moves a new conversation into a '
+            'or /workspace render or /workspace sprites or /workspace kubernetes or /workspace agent37 moves a new conversation into a '
             'sandbox. Its commands run in a bubblewrap wrapper around this folder; /workspace bubblewrap off turns '
             'it off.'
         )

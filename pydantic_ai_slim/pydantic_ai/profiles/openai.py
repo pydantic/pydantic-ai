@@ -655,8 +655,8 @@ class OpenAIModelProfile(ModelProfile, total=False):
     in the top-level `instructions` field, and with
     [`openai_cache_instructions`][pydantic_ai.models.openai.OpenAIResponsesModelSettings.openai_cache_instructions]
     too. All of them stay there on a request that sets a concrete `openai_previous_response_id` or
-    `openai_conversation_id`, continues a compacted history, has a dynamic system prompt, or uses the `'user'` system
-    prompt role. With `openai_previous_response_id='auto'` (which `openai_transport='websocket'` sets by default), they
+    `openai_conversation_id`, continues a provider's compaction, has a dynamic system prompt, or uses the `'user'`
+    system prompt role. With `openai_previous_response_id='auto'` (which `openai_transport='websocket'` sets by default), they
     lead the input when the chain starts or resends the history, and are left out while it continues: each response's
     history digest records them, so a request with different ones resends the history.
 
@@ -751,6 +751,18 @@ class OpenAIModelProfile(ModelProfile, total=False):
     OpenAI-compatible endpoints that share that profile. `OpenAIProvider(base_url=...)` keeps the flag, as a proxy to
     OpenAI should; for another server that accepts the item, pass
     `profile=OpenAIModelProfile(openai_responses_rejects_cut_off_reasoning=False)`."""
+
+    openai_responses_background_items_expire: bool
+    """Whether the API deletes a background response's stored items soon after it completes.
+    Default: `False`.
+
+    When enabled, `OpenAIResponsesModel` keeps a background response's empty reasoning item,
+    sends it back by its ID for 5 minutes after the response completed, and after that sends
+    the response without item IDs. `OpenAIProvider` enables it, and it is off for an Azure
+    client. Turning it off drops the empty reasoning item and always sends the response's
+    other items by their IDs, which OpenAI rejects, so only do that for another server that
+    accepts it: `profile=OpenAIModelProfile(openai_responses_background_items_expire=False)`.
+    """
 
     openai_supports_input_token_counting: bool
     """Whether the provider exposes server-side input-token counting (`responses/input_tokens`). Default: `True`.

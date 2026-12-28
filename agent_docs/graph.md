@@ -33,13 +33,14 @@ Each rule names its source. A PR that changes one changes documented behavior an
 
 - Tasks start in a fixed order: a broadcast starts its branches in `.to()` order, and a map starts one task per item in iteration order. A change to start order can break replay of a durable workflow that was paused across the upgrade. (#11408, [docs/graph/builder/parallel.md](../docs/graph/builder/parallel.md))
 - A join reduces outputs in completion order, not input order. This is documented behavior; do not sort inside the runner. (#11405, [docs/graph/builder/parallel.md](../docs/graph/builder/parallel.md#execution-order))
-- Node IDs are stable across rebuilds. A placeholder ID becomes its base name (`map`, `broadcast`, `decision`, or the reducer's name), with `_2`, `_3` suffixes in insertion order of `nodes`. Mermaid output depends on that. (`id_types.py`, `_build_placeholder_node_id_remapping`)
+- Node IDs are stable across rebuilds. A placeholder ID becomes its base name (`map`, `broadcast`, `decision`, or the reducer's name), with `_2`, `_3` suffixes in insertion order of `nodes`, skipping any ID another node already uses, including the `<source>_broadcast_fork` ID of an added broadcast fork (#16028). Mermaid output depends on that. (`id_types.py`, `_build_placeholder_node_id_remapping`, `_normalize_forks`)
 - Task IDs and node run IDs come from two per-run counters, not `uuid4`, so a durable replay gets the same IDs. (#3460)
 
 ### Errors and cancellation
 
 - A node's exception never propagates into the task group. `_run_tracked_task` sends it through the result stream, `iter_graph` yields it as an `ErrorMarker`, and `GraphRun.__anext__` raises the original exception. The caller can recover with `override_next()`; without an override the next iteration raises it again. An error from a `@g.stream` step travels the same path. (#5023, #8304)
 - When a run reaches its end, it cancels each remaining task through that task's own `CancelScope`, not through the task group's scope. The task group's scope also covers the caller's code inside `async with graph.iter()`. (#15074)
+- When an error raised out of `iter_graph` ends a run, `GraphRun` cancels the remaining tasks as the `graph.iter()` block exits, not before, so code that caught the error inside the block still runs beside them. (#18770)
 - A `CancelledError` from outside stays a `CancelledError`. `BrokenResourceError` and `ClosedResourceError` on the result stream during teardown are expected and swallowed. (#3675, #6149)
 - `ReducerContext.cancel_sibling_tasks()` cancels only tasks of the same run of the join's parent fork. (`_GraphIterator._cancel_sibling_tasks`)
 - A finished run releases its tasks' inputs, and once dropped it frees its deps without cyclic garbage collection. `GraphRun` and `_GraphIterator` hold no reference cycle, and the ID callbacks are plain lambdas for that reason. The `del self` in `GraphRun.__anext__` and `GraphRun.next` is deliberate. (#11158, #11229, #11255)
@@ -68,7 +69,7 @@ A PR in the area says which of these it could touch.
 ## Guardrail tests
 
 - Start order: `tests/graph/builder/test_broadcast_and_spread.py::test_broadcast_starts_branches_in_edge_order`.
-- Error delivery and recovery: `tests/graph/builder/test_graph_iteration.py::test_iter_error_recovery_with_override_next`, `::test_iter_error_caught_without_override_re_raises_on_continue`, `::test_stream_node_error_surfaces_in_context`.
+- Error delivery and recovery: `tests/graph/builder/test_graph_iteration.py::test_iter_error_recovery_with_override_next`, `::test_iter_error_caught_without_override_re_raises_on_continue`, `::test_stream_node_error_surfaces_in_context`, `::test_iter_exit_cancels_waiting_task_after_run_ending_error`.
 - Cancellation at the end of a run and from outside: `tests/graph/builder/test_graph_execution.py::test_map_to_end_node_cancels_pending`, `::test_end_sent_for_a_join_output_cancels_a_task_started_after_it`, `::test_genuine_cancellation_preserves_cancelled_error`.
 - Sibling cancellation: `tests/graph/builder/test_graph_execution.py::test_reduce_first_value_task_cancellation`, `tests/graph/builder/test_joins_and_reducers.py::test_reduce_first_value_keeps_side_effect_of_cancelled_sibling`, `tests/graph/builder/test_graph_edge_cases.py::test_parallel_reducer_stop_iteration_explicit_fork_ids`, `::test_parallel_reducer_stop_iteration_implicit_fork_ids`.
 - Empty and non-empty maps with a downstream join: `tests/graph/builder/test_broadcast_and_spread.py::test_map_empty_list`, `::test_map_non_empty_list_with_downstream_join_id`, `tests/graph/builder/test_graph_iteration.py::test_iter_next_task_after_empty_map`.

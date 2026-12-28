@@ -114,6 +114,8 @@ async def test_restore_rebuilds_carried_fields_and_guards_the_rest():
     assert ctx.agent is agent
     assert ctx.root_capability is agent.root_capability
     assert ctx.tool_manager is None
+    # Set only on the context `on_deactivate` gets when the run ends, so a durable unit reads `None`, not a refusal.
+    assert ctx.run_error is None
 
     with pytest.raises(UserError, match="'messages' is not available on 'DurableRunContext' inside a durable unit"):
         ctx.messages

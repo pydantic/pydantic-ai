@@ -17,7 +17,14 @@ from pathlib import Path
 import anyio
 import pytest
 
-from pydantic_ai.workspaces import CommandResult, FileEntry, LocalWorkspaceBackend, Workspace, WorkspaceCommand
+from pydantic_ai.workspaces import (
+    CommandResult,
+    FileEntry,
+    LocalWorkspaceBackend,
+    Workspace,
+    WorkspaceCommand,
+    WorkspaceTimeoutError,
+)
 from pydantic_ai_harness.shell import Shell, ShellToolset
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.conftest import try_import
@@ -101,6 +108,28 @@ class SlowReads(LocalWorkspaceBackend):
         return result
 
 
+class RecordedTimeouts(LocalWorkspaceBackend):
+    """Records the `timeout` of each command and answers it without running it: timed out, or `done`."""
+
+    def __init__(self, working_dir: Path, *, time_out: bool) -> None:
+        super().__init__(working_dir)
+        self.time_out = time_out
+        self.timeouts: list[float | None] = []
+
+    async def run(
+        self,
+        command: WorkspaceCommand,
+        *,
+        shell: bool = False,
+        env: Mapping[str, str] | None = None,
+        timeout: float | None = None,
+    ) -> CommandResult:
+        self.timeouts.append(timeout)
+        if self.time_out:
+            raise WorkspaceTimeoutError('timed out')
+        return CommandResult(exit_code=0, stdout='done\n', stderr='')
+
+
 def _toolset() -> ShellToolset[None]:
     return ShellToolset(
         allowed_commands=[],
@@ -111,6 +140,20 @@ def _toolset() -> ShellToolset[None]:
         persist_cwd=False,
         allow_interactive=True,
         tools=['shell'],
+    )
+
+
+def _run_command_toolset() -> ShellToolset[None]:
+    """`_toolset`'s options with only `run_command` enabled."""
+    return ShellToolset(
+        allowed_commands=[],
+        denied_commands=[],
+        denied_operators=[],
+        default_timeout=10,
+        max_output_chars=50_000,
+        persist_cwd=False,
+        allow_interactive=True,
+        tools=['run_command'],
     )
 
 
@@ -167,6 +210,47 @@ async def test_foreground_wait_ends_before_the_activity_times_out(tmp_path: Path
     # Well under the 20 s counted wait, with room for a loaded runner.
     assert elapsed < 10
     assert '"exit_code": null' in returned.return_value
+
+
+@pytest.mark.parametrize('schedule_to_close', [False, True], ids=['start_to_close', 'schedule_to_close'])
+async def test_run_command_ends_before_the_activity_times_out(tmp_path: Path, schedule_to_close: bool) -> None:
+    # A `run_command` timeout past the activity's used to outlive it, and Temporal retried the activity, which ran the
+    # command again (#19641).
+    toolset = _run_command_toolset()
+    short = timedelta(seconds=6)
+    env = _activity(timedelta(minutes=5), schedule_to_close=short) if schedule_to_close else _activity(short)
+    backend = RecordedTimeouts(tmp_path, time_out=True)
+    returned = await env.run(toolset.run_command, _ctx(backend), 'sleep 60', timeout=600)
+    # About a second, leaving the 5 s reserve before the 6 s activity timeout, not the 600 s asked for.
+    (timeout,) = backend.timeouts
+    assert timeout is not None and 0.5 <= timeout <= 1
+    assert str(returned).endswith(f'[Command timed out after {timeout}s]')
+
+
+async def test_run_command_waits_at_least_a_moment_when_the_activity_is_nearly_out(tmp_path: Path) -> None:
+    # Less time left than the reserve: the command still gets the 0.1 s floor rather than a zero or negative timeout.
+    toolset = _run_command_toolset()
+    backend = RecordedTimeouts(tmp_path, time_out=True)
+    returned = await _activity(timedelta(seconds=4)).run(toolset.run_command, _ctx(backend), 'sleep 60', timeout=600)
+    assert backend.timeouts == [0.1]
+    assert str(returned).endswith('[Command timed out after 0.1s]')
+
+
+async def test_run_command_keeps_its_timeout_in_a_long_activity(tmp_path: Path) -> None:
+    toolset = _run_command_toolset()
+    backend = RecordedTimeouts(tmp_path, time_out=False)
+    returned = await _activity(timedelta(minutes=5)).run(toolset.run_command, _ctx(backend), 'echo done', timeout=20)
+    assert backend.timeouts == [20]
+    assert 'done' in str(returned)
+
+
+async def test_run_command_keeps_a_timeout_below_the_floor_in_an_activity(tmp_path: Path) -> None:
+    # The 0.1 s floor bounds the activity's share only: it never lengthens a shorter timeout the caller asked for.
+    toolset = _run_command_toolset()
+    backend = RecordedTimeouts(tmp_path, time_out=True)
+    returned = await _activity(timedelta(minutes=5)).run(toolset.run_command, _ctx(backend), 'sleep 60', timeout=0.05)
+    assert backend.timeouts == [0.05]
+    assert str(returned).endswith('[Command timed out after 0.05s]')
 
 
 class PollWatch(LaunchWatch):

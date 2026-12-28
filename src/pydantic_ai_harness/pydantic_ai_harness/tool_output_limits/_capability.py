@@ -34,13 +34,14 @@ from pydantic_ai.toolsets import AgentToolset
 from pydantic_ai.workspaces import WorkspaceError, WorkspaceReadOnlyError
 from pydantic_ai_harness._line_slice import MAX_READ_CHARS, MAX_READ_LINES, ReadUnit
 from pydantic_ai_harness._models import is_request_response_model
+from pydantic_ai_harness._summarizer_instrumentation import summarizer_instrumentation
 from pydantic_ai_harness._typeguards import is_mapping, is_object_list, is_object_list_or_tuple
-from pydantic_ai_harness._usage import limits_before_parent_request
-from pydantic_ai_harness._warn import positional_args_deprecated, renamed_selector
+from pydantic_ai_harness._usage import limits_before_parent_request, run_with_count_tokens_fallback
 from pydantic_ai_harness._work_log_kinds import WORK_LOG_READ_KIND, WORK_LOG_SEARCH_KIND
 from pydantic_ai_harness._workspace import METADATA_DIR, is_inside_dir, raise_tool_failure
 from pydantic_ai_harness.file_system import READ_FILE_KIND
 from pydantic_ai_harness.file_system._tool_kinds import step_aside_for_read_file
+from pydantic_ai_harness.tool_bridge import TOOL_CALL_KIND
 from pydantic_ai_harness.tool_output_limits._bands import (
     Action,
     Band,
@@ -98,6 +99,9 @@ stored result, so reducing one would store the page a second time. The others ar
 `search_tools`: core re-reads their structured content from history to decide which capabilities are
 loaded and which tools are revealed, so a reduced return would leave those locked.
 """
+
+_GATE_ARGS = frozenset({'tool_name', 'args_json'})
+"""The arguments of the gate tool that core offers tools below `'operator'` authority through."""
 
 _DEFAULT_THRESHOLD = 10_000
 """Default band threshold (characters) -- below this, returns pass through untouched."""
@@ -169,17 +173,6 @@ class _Unreduced:
     """The band's action."""
 
 
-@positional_args_deprecated(
-    'bands',
-    'per_tool',
-    'tool_filter',
-    'over_tokens',
-    'tokenizer',
-    'store',
-    'strip_ansi',
-    'summary_prompt',
-    'serializer',
-)
 @dataclass
 class ToolOutputLimits(AbstractCapability[AgentDepsT]):
     """Reduce oversized tool returns when they are produced, persisting the reduction.
@@ -245,9 +238,6 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
     tools: ToolSelector[AgentDepsT] = 'all'
     """Which tools this capability touches. Non-matching tools always pass through."""
 
-    tool_filter: ToolSelector[AgentDepsT] | None = None
-    """Deprecated: renamed to `tools`."""
-
     over_tokens: bool = False
     """Measure band thresholds in estimated tokens instead of characters."""
 
@@ -296,11 +286,10 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
     capability such as a compaction may rewrite mid-run.
     """
 
+    _handled_calls: ClassVar[CapabilityState[dict[str, tuple[int, str]]]] = CapabilityState(dict[str, tuple[int, str]])
+    """`tool_call_id` -> the run step and tool of the last call decided on under it, so its dispatcher's isn't."""
+
     def __post_init__(self) -> None:
-        self.tools, self.tool_filter = (
-            renamed_selector('ToolOutputLimits', 'tool_filter', self.tool_filter, self.tools),
-            None,
-        )
         self._store = self.store if self.store is not None else WorkspaceOverflowStore()
         self._bands = self._prepare_bands(self.bands)
         self._per_tool = {name: self._prepare_bands(bands) for name, bands in self.per_tool.items()}
@@ -452,9 +441,8 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
     ) -> Any:
         """Reduce the tool result -- both `return_value` and model-visible `content`."""
         original: object = result
-        if tool_def.tool_kind in _EXEMPT_KINDS or await _reads_a_spill(ctx, tool_def, args):
-            return original
-        if not await matches_tool_selector(self.tools, ctx, tool_def):
+        bands = await self._bands_for(ctx, call, tool_def, args)
+        if not bands:
             return original
 
         metadata: object
@@ -474,7 +462,6 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
 
         if isinstance(return_value, BaseException):
             return original
-        bands = self._per_tool.get(call.tool_name, self._bands)
         new_value: object | None
         items: list[object] = return_value if is_object_list(return_value) else [return_value]
         if any(is_multi_modal_content(item) for item in items):
@@ -500,6 +487,25 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
             content_text=content_text,
             content_handle=content_handle,
         )
+
+    async def _bands_for(
+        self, ctx: RunContext[AgentDepsT], call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
+    ) -> Sequence[Band]:
+        """The bands that decide on a call's return, none when it's kept as is.
+
+        A dispatcher returns what the tool it ran returned, so once that tool's bands decided, it has none.
+        """
+        handled = self._handled_calls(ctx)
+        exempt = (
+            handled.get(call.tool_call_id) == (ctx.run_step, _dispatched_tool(tool_def, args))
+            or tool_def.tool_kind in _EXEMPT_KINDS
+            or await _reads_a_spill(ctx, tool_def, args)
+        )
+        if not exempt and not await matches_tool_selector(self.tools, ctx, tool_def):
+            return []
+        if exempt or call.tool_name in self._per_tool or self._bands:
+            handled[call.tool_call_id] = (ctx.run_step, call.tool_name)
+        return [] if exempt else self._per_tool.get(call.tool_name, self._bands)
 
     async def _reduce_data_beside_files(
         self,
@@ -814,15 +820,23 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
         action = self._resolve_summarize(action_path)
         model = self._summary_model(ctx, action)
         prompt = self.summary_prompt.format(tool_name=tool_name, output=text)
+        # Traced under the run's own instrumentation and content setting: the prompt is the whole tool output.
         agent: Agent[None, str] = Agent(
-            model, name='tool_output_limits', instructions='You summarize oversized tool output.'
+            model,
+            name='tool_output_limits',
+            instructions='You summarize oversized tool output.',
+            capabilities=summarizer_instrumentation(ctx),
         )
         with second_model_prompt():
-            run = await agent.run(
-                prompt,
-                conversation_id=ctx.conversation_id,
-                usage=ctx.usage,
-                usage_limits=limits_before_parent_request(ctx.usage_limits),
+            run = await run_with_count_tokens_fallback(
+                lambda limits: agent.run(
+                    prompt,
+                    conversation_id=ctx.conversation_id,
+                    usage=ctx.usage,
+                    usage_limits=limits,
+                ),
+                limits_before_parent_request(ctx.usage_limits),
+                ctx.usage,
             )
         return run.output.strip()
 
@@ -868,6 +882,16 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
         if not isinstance(action, Summarize):  # pragma: no cover - durable inputs originate from `_summarize_path`
             raise RuntimeError(f'Durable summarize path no longer identifies a Summarize action: {path!r}.')
         return action
+
+
+def _dispatched_tool(tool_def: ToolDefinition, args: dict[str, Any]) -> str | None:
+    """The tool a dispatcher's call ran under its own `tool_call_id`, returning what that tool returned.
+
+    Dispatchers are `ToolBridge`'s `tool_call` and core's gate tool, which has no kind: its arguments tell it apart.
+    """
+    if tool_def.tool_kind == TOOL_CALL_KIND.id:
+        return args['name']
+    return args['tool_name'] if args.keys() == _GATE_ARGS else None
 
 
 async def _reads_a_spill(ctx: RunContext[Any], tool_def: ToolDefinition, args: dict[str, Any]) -> bool:

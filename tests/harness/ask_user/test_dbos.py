@@ -21,6 +21,7 @@ try:
     from dbos import DBOS, DBOSConfig, SetWorkflowID, WorkflowHandleAsync
 
     from pydantic_ai.durable_exec.dbos import DBOSDurability, resolve_external_event
+    from tests.dbos_utils import launch_dbos
 except ImportError:  # pragma: lax no cover
     pytest.skip('dbos not installed', allow_module_level=True)
 
@@ -73,10 +74,7 @@ async def dbos(tmp_path_factory: pytest.TempPathFactory) -> AsyncGenerator[DBOS]
         'system_database_url': f'sqlite:///{tmp_path_factory.mktemp("dbos") / "dbos.sqlite"}',
         'enable_otlp': False,
     }
-    instance = DBOS(config=config)
-    DBOS.launch()
-    # On SQLite, DBOS polls for messages every second; poll more often so a resolved wait ends right away.
-    instance._sys_db._notification_listener_polling_interval_sec = 0.01  # pyright: ignore[reportPrivateUsage]
+    instance = launch_dbos(config)
     try:
         yield instance
     finally:

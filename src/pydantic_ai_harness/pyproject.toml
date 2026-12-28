@@ -72,7 +72,10 @@ temporal = ["pydantic-ai-slim[temporal]=={{ major }}.{{ minor }}.{{ patch }}{% i
 dbos = ["pydantic-ai-slim[dbos]=={{ major }}.{{ minor }}.{{ patch }}{% if distance %}.dev{{ distance }}+{{ commit }}{% endif %}"]
 prefect = ["pydantic-ai-slim[prefect]=={{ major }}.{{ minor }}.{{ patch }}{% if distance %}.dev{{ distance }}+{{ commit }}{% endif %}"]
 # `logfire.variables` needs `pydantic_handlebars.extract_dependencies` (0.2.1), which logfire does not require.
-logfire = ["logfire>=4.31.0", "pydantic-ai-slim[spec]=={{ major }}.{{ minor }}.{{ patch }}{% if distance %}.dev{{ distance }}+{{ commit }}{% endif %}", "pydantic-handlebars>=0.2.1"]
+# `LogfireHistorySource`'s default query client needs logfire 5.0 (`query_json_rows(environment=...)`); it checks
+# that when it builds the client instead of raising this floor for every user of the extra.
+# `ManagedPrompt` records `ResolvedVariable.reason` under durable execution, which logfire made public in 4.34.0.
+logfire = ["logfire>=4.34.0", "pydantic-ai-slim[spec]=={{ major }}.{{ minor }}.{{ patch }}{% if distance %}.dev{{ distance }}+{{ commit }}{% endif %}", "pydantic-handlebars>=0.2.1"]
 render = ["render>=1.6.0"]
 modal = ["modal>=1.5.2"]
 e2b = ["e2b>=2.48.0"]
@@ -95,7 +98,9 @@ daytona = ["daytona>=0.226.1,<1"]
 # smolmachines ships its microVM engine in CPython platform wheels and has no sdist, so it installs only where a wheel exists.
 smol = ["smolmachines>=1.22.2,<2 ; platform_python_implementation == 'CPython' and ((sys_platform == 'darwin' and platform_machine == 'arm64') or (sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')))"]
 # BoxLite ships its VM engine in CPython platform wheels and has no sdist, so it installs only where a wheel exists.
-boxlite = ["boxlite>=0.10.7,<0.11 ; platform_python_implementation == 'CPython' and python_full_version < '3.15' and ((sys_platform == 'darwin' and platform_machine == 'arm64') or (sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')))"]
+# 0.12.0 is the oldest version PyPI still has. 0.16.4 through 0.17.2 start commands without `HOME`
+# (https://github.com/boxlite-ai/boxlite/issues/3682), so stay below 0.16; its earlier 0.16.1 and 0.16.2 are untested.
+boxlite = ["boxlite>=0.12.0,<0.16 ; platform_python_implementation == 'CPython' and python_full_version < '3.15' and ((sys_platform == 'darwin' and platform_machine == 'arm64') or (sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')))"]
 # 0.103.0 is the release the codegen preset and pre-`exec` AST allowlist are verified against (Python 3.11 through 3.15); cap per minor so emitted code shape changes cannot break or bypass the allowlist.
 dynamic-output = ["datamodel-code-generator>=0.103.0,<0.104", "pydantic-ai-slim[jsonschema]=={{ major }}.{{ minor }}.{{ patch }}{% if distance %}.dev{{ distance }}+{{ commit }}{% endif %}"]
 # `jsonschema` is for `WorkflowAgent(allow_output_schema=True)`; installed here so opting in needs no second install.
