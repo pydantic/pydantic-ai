@@ -507,8 +507,8 @@ class JsonSchemaTransformer(ABC):
         """The root `$ref` the output keeps, if any, and the `$defs` key the walked root goes under.
 
         We try to use whatever the original root key was, but if it is already in use, we modify it to avoid
-        collisions. A name is in use too when a percent-encoded `$ref` in `defs` or `handled` spells or reaches it,
-        so that the `$ref` doesn't bind to the root.
+        collisions. A name is in use too when a `$ref` in `defs` or `handled` names a definition of the input, or
+        spells one percent-encoded, so that the `$ref` doesn't bind to the root.
         """
         root_ref = self.schema.get('$ref')
         root_key = None if root_ref is None else definition_key(root_ref, self.defs)
@@ -518,7 +518,14 @@ class JsonSchemaTransformer(ABC):
             root_ref = None
         if root_key is None or root_ref is None:
             root_key = self.schema.get('title', 'root') if root_key is None else root_key
-            taken = {name for pair in self._percent_spelled_refs([handled, *defs.values()]) for name in pair}
+            schemas = [handled, *defs.values()]
+            taken = {name for pair in self._percent_spelled_refs(schemas) for name in pair} | {
+                name
+                for schema in schemas
+                for ref in definition_refs(schema)
+                # The second segment is the name, also in a JSON pointer that goes on into the definition.
+                if (name := definition_key('#/$defs/' + ref.split('/')[2], self.defs)) in self.defs
+            }
             while root_key in defs or root_key in taken:
                 # Modify the root key until it is not already in use
                 root_key = f'{root_key}_root'
