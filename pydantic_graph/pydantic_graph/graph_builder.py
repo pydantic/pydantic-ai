@@ -96,7 +96,7 @@ from pydantic_graph.paths import (
     TransformMarker,
 )
 from pydantic_graph.step import NodeStep, Step, StepContext, StepFunction, StepNode, StreamFunction
-from pydantic_graph.util import TypeOrTypeExpression, get_callable_name, unpack_type_expression
+from pydantic_graph.util import TypeExpression, TypeOrTypeExpression, get_callable_name, unpack_type_expression
 
 # -- TypeVars ----------------------------------------------------------------
 
@@ -1941,11 +1941,37 @@ class GraphBuilder(Generic[StateT, DepsT, GraphInputT, GraphOutputT]):
         if len(destinations) == 1:
             return edge.to(destinations[0])
         else:
-            decision = self.decision()
-            for destination in destinations:
-                # We don't actually use this decision mechanism, but we need to build the edges for parent-fork finding
-                decision = decision.branch(self.match(NoneType).to(destination))
-            return edge.to(decision)
+            return edge.to(self._union_decision(node, destinations))
+
+    def _union_decision(
+        self, node: SourceNode[StateT, DepsT, Any], destinations: list[AnyDestinationNode]
+    ) -> Decision[StateT, DepsT, Any]:
+        """The decision inferred for a union return hint, with one branch per destination."""
+        decision = self.decision()
+        node_types = {d.node_type for d in destinations if isinstance(d, NodeStep)}
+        for destination in destinations:
+            source: TypeOrTypeExpression[object] = NoneType
+            matches: Callable[[object], bool] | None = None
+            # A `NodeStep` routes by the node it returns, so its decision only exists for parent-fork finding.
+            # Any other step's output goes through the decision, which has to match it.
+            if not isinstance(node, NodeStep):
+                if isinstance(destination, NodeStep):
+                    source = destination.node_type
+                    matches = self._nearest_type_is(destination.node_type, node_types)
+                elif destination is self.end_node:
+                    # A step that returns a bare `None`, against its hint, ends the run when `End` is listed first.
+                    source = TypeExpression[End | None] if destination is destinations[0] else End
+            decision = decision.branch(self.match(source, matches=matches).to(destination))
+        return decision
+
+    @staticmethod
+    def _nearest_type_is(node_type: type[Any], node_types: set[type[Any]]) -> Callable[[object], bool]:
+        """Match values whose closest class in `node_types` is `node_type`, so a subclass is preferred over its base."""
+
+        def matches(value: object) -> bool:
+            return next((cls for cls in type(value).__mro__ if cls in node_types), None) is node_type
+
+        return matches
 
     def _destination_from_return_type(
         self, node: SourceNode[StateT, DepsT, Any], return_type: Any
