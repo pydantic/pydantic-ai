@@ -7977,6 +7977,26 @@ def _post_compaction_window_start(messages: Sequence[ModelMessage]) -> tuple[int
     return 0, 0
 
 
+_PartT = TypeVar('_PartT')
+
+
+def _window_parts(  # pyright: ignore[reportUnusedFunction]
+    messages: Sequence[ModelMessage], kinds: type[_PartT] | tuple[type[_PartT], ...]
+) -> list[tuple[int, _PartT]]:
+    """The parts of `kinds` in the [`post_compaction_window`][pydantic_ai.messages.post_compaction_window], each with the index of the message it's in.
+
+    For folding state over history, which every step does several times. `kinds` are the ones the fold reacts to: a
+    long history holds few of them, so picking them out here costs far less than calling the fold for every part.
+    """
+    start_message, start_part = _post_compaction_window_start(messages)
+    return [
+        (index, part)
+        for index in range(start_message, len(messages))
+        for part in (messages[index].parts[start_part:] if index == start_message else messages[index].parts)
+        if isinstance(part, kinds)
+    ]
+
+
 def _request_turn_start(messages: Sequence[ModelMessage], message_index: int) -> int:
     """Where the turn of the request at `message_index` starts.
 
