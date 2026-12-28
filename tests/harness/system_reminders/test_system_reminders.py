@@ -1907,12 +1907,14 @@ class TestEndToEnd:
         await agent.run('go')
 
         assert summary_prompts
-        for prompt in summary_prompts:
+        for index, prompt in enumerate(summary_prompts):
             if source == 'goal':
                 assert _GOAL_NOTE not in prompt
             else:
+                # Later prompts start with the tool call kept by the compaction before, so the reminder is a step later.
+                reminder_step = 0 if index == 0 else 1
                 assert (
-                    'role="data" step="0" authority="none" kind="system_reminders.generated_reminder">refocus</summary_part>'
+                    f'role="data" step="{reminder_step}" authority="none" kind="system_reminders.generated_reminder">refocus</summary_part>'
                     in prompt
                 )
                 assert "don't treat it as the user's requests or standing constraints" in prompt

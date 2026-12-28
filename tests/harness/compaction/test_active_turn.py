@@ -317,10 +317,8 @@ async def test_an_enqueued_request_keeps_the_unread_opening_prompt(strategy: str
     assert 'OPENING' in repr(script.requests[-1])
 
 
-@pytest.mark.parametrize(
-    ('reason', 'earlier_result'), [('manual', 'RESULT_EARLIER'), ('context_overflow', '[tool result cleared]')]
-)
-async def test_an_enqueued_request_does_not_count_as_a_turn(reason: CompactionReason, earlier_result: str) -> None:
+async def _earlier_result_with_one_turn_kept(reason: CompactionReason) -> object:
+    """The earlier turn's tool result after `ClearToolResults(keep_turns=1)`, with a request enqueued behind the prompt."""
     history: list[ModelMessage] = [
         ModelRequest(parts=[UserPromptPart('FIRST')], run_id='earlier'),
         ModelResponse(parts=[ToolCallPart('a', {}, tool_call_id='earlier')], run_id='earlier'),
@@ -333,7 +331,33 @@ async def test_an_enqueued_request_does_not_count_as_a_turn(reason: CompactionRe
 
     earlier = compacted[-3].parts[0]
     assert isinstance(earlier, ToolReturnPart)
-    assert earlier.content == earlier_result
+    return earlier.content
+
+
+async def test_an_enqueued_request_does_not_count_as_a_turn() -> None:
+    assert await _earlier_result_with_one_turn_kept('manual') == 'RESULT_EARLIER'
+
+
+async def test_an_enqueued_request_counts_as_a_turn_after_an_overflow() -> None:
+    assert await _earlier_result_with_one_turn_kept('context_overflow') == '[tool result cleared]'
+
+
+async def test_an_enqueued_request_keeps_the_unread_tool_result_with_no_token_budget() -> None:
+    """With `keep_tokens=0`, the kept user turns leave a tail of one message, which the unread result must survive."""
+    script = _Script([_calls('a'), _text])
+    agent = Agent(
+        FunctionModel(script),
+        deps_type=type(None),
+        toolsets=[_TOOLS],
+        capabilities=[
+            _EnqueueAndCompact(_after_tool),
+            SummarizingCompaction(model=_SUMMARIZER, keep_tokens=0, keep_user_messages=True),
+        ],
+    )
+
+    await agent.run('OPENING')
+
+    assert 'RESULT_A' in repr(script.requests[-1])
 
 
 @pytest.mark.parametrize('reason', ['threshold', 'manual'])
