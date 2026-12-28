@@ -390,6 +390,14 @@ class _KeywordExecutionSkip(SkipToolExecution):
         super().__init__('blocked')
 
 
+class _SlottedExecutionSkip(SkipToolExecution):
+    __slots__ = ('reason',)
+
+    def __init__(self):
+        super().__init__('blocked')
+        self.reason = 'default'
+
+
 @pytest.mark.parametrize(
     'make_error',
     [
@@ -422,6 +430,21 @@ def test_skip_exceptions_keep_their_payload(make_error: Callable[[], Exception])
         assert vars(restored) == vars(exc)
         assert restored.args == exc.args
         assert str(restored) == str(exc)
+
+
+@pytest.mark.parametrize('changed_reason', [None, 'changed'])
+def test_skip_exception_subclass_keeps_slot_values(changed_reason: str | None):
+    """A slot value lives outside `__dict__`, and may differ from what the constructor set."""
+    exc = _SlottedExecutionSkip()
+    if changed_reason is not None:
+        exc.reason = changed_reason
+        exc.add_note('added by a hook')
+
+    for restored in (copy(exc), *(pickle.loads(pickle.dumps(exc, protocol)) for protocol in (0, 2, 5))):
+        assert type(restored) is _SlottedExecutionSkip
+        assert restored.reason == exc.reason
+        assert restored.result == exc.result
+        assert vars(restored) == vars(exc)
 
 
 @pytest.mark.parametrize(

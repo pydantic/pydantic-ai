@@ -235,9 +235,16 @@ _newobj: Callable[..., BaseException] = getattr(copyreg, '__newobj__')
 
 def _reduce_without_init(
     self: BaseException,
-) -> tuple[Callable[..., BaseException], tuple[object, ...], dict[str, object]]:
+) -> tuple[Callable[..., BaseException], tuple[object, ...], object]:
     """Rebuild an exception without calling `__init__`, whose signature a subclass may have changed."""
-    return _newobj, (self.__class__, *self.args), self.__dict__
+    state = self.__getstate__()
+    if isinstance(state, tuple):
+        # With `__slots__`, the state is `(__dict__, slot values)`.
+        attributes: dict[str, object] | None
+        slots: dict[str, object]
+        attributes, slots = state  # pyright: ignore[reportUnknownVariableType]
+        state = {**(attributes or {}), **slots}
+    return _newobj, (self.__class__, *self.args), state
 
 
 class SkipModelRequest(Exception):
