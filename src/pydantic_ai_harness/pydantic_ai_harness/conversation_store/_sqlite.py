@@ -26,6 +26,7 @@ from pydantic_ai_harness._conversation_search_index import (
     IndexedEntryCandidate,
     IndexedSearchResult,
     fts5_or_query,
+    idf_weights,
 )
 from pydantic_ai_harness.conversation_store._codec import (
     detail_columns,
@@ -561,49 +562,11 @@ class SqliteConversationStore(ConversationStore):
         run_id: str | None,
     ) -> IndexedSearchResult:
         cte_sql, cte_args = _live_cte(scope, conversation_id)
+        multi_terms = list(query_terms) if len(query_terms) > 1 else []
         with self._connected() as conn, _atomically(conn, store_owned=self._connection is None):
-            if run_id is None:
-                stats_row = conn.execute(
-                    f'{cte_sql} '
-                    'SELECT COUNT(*), '
-                    'COALESCE(SUM(CASE WHEN s.version = ? THEN 1 ELSE 0 END), 0), '
-                    'COALESCE(SUM(CASE WHEN s.version = ? AND s.doc_len > 0 THEN 1 ELSE 0 END), 0), '
-                    'COALESCE(SUM(CASE WHEN s.version = ? THEN s.doc_len ELSE 0 END), 0) '
-                    'FROM live LEFT JOIN conversation_entry_search s ON s.entry_id = live.id',
-                    (*cte_args, SEARCH_INDEX_VERSION, SEARCH_INDEX_VERSION, SEARCH_INDEX_VERSION),
-                ).fetchone()
-                total_live_all = int(stats_row[0])
-                indexed_live = int(stats_row[1])
-                searchable_live = int(stats_row[2])
-                sum_doc_len = int(stats_row[3])
-                total_live: int | None = total_live_all
-            else:
-                stats_row = conn.execute(
-                    f'{cte_sql} '
-                    'SELECT COUNT(*), '
-                    'COALESCE(SUM(CASE WHEN s.version = ? THEN 1 ELSE 0 END), 0), '
-                    'COALESCE(SUM(CASE WHEN s.version = ? AND s.run_id = ? THEN 1 ELSE 0 END), 0), '
-                    'COALESCE(SUM(CASE WHEN s.version = ? AND s.run_id = ? AND s.doc_len > 0 THEN 1 ELSE 0 END), 0), '
-                    'COALESCE(SUM(CASE WHEN s.version = ? AND s.run_id = ? THEN s.doc_len ELSE 0 END), 0) '
-                    'FROM live LEFT JOIN conversation_entry_search s ON s.entry_id = live.id',
-                    (
-                        *cte_args,
-                        SEARCH_INDEX_VERSION,
-                        SEARCH_INDEX_VERSION,
-                        run_id,
-                        SEARCH_INDEX_VERSION,
-                        run_id,
-                        SEARCH_INDEX_VERSION,
-                        run_id,
-                    ),
-                ).fetchone()
-                total_live_all = int(stats_row[0])
-                all_indexed_live = int(stats_row[1])
-                indexed_live = int(stats_row[2])
-                searchable_live = int(stats_row[3])
-                sum_doc_len = int(stats_row[4])
-                total_live = indexed_live if all_indexed_live == total_live_all else None
-
+            indexed_live, total_live, searchable_live, sum_doc_len, term_dfs = _sqlite_index_stats(
+                conn, cte_sql, cte_args, run_id, multi_terms
+            )
             if not query_terms or searchable_live == 0:
                 return IndexedSearchResult(
                     candidates=[],
@@ -612,23 +575,16 @@ class SqliteConversationStore(ConversationStore):
                     searchable_live=searchable_live,
                     sum_doc_len=sum_doc_len,
                 )
-
-            run_filter = ' AND s.run_id = ?' if run_id is not None else ''
-            cand_args: list[object] = [*cte_args, fts5_or_query(query_terms), SEARCH_INDEX_VERSION]
-            if run_id is not None:
-                cand_args.append(run_id)
-            cand_args.append(MAX_INDEX_CANDIDATES + 1)
-            rows = conn.execute(
-                f'{cte_sql} '
-                'SELECT s.entry_id, s.tokens '
-                'FROM conversation_entry_search_fts '
-                'JOIN conversation_entry_search s ON s.rowid = conversation_entry_search_fts.rowid '
-                'JOIN live ON live.id = s.entry_id '
-                f'WHERE conversation_entry_search_fts MATCH ? AND s.version = ?{run_filter} '
-                'ORDER BY bm25(conversation_entry_search_fts), s.created_at DESC NULLS LAST, s.entry_id DESC '
-                'LIMIT ?',
-                cand_args,
-            ).fetchall()
+            weighted_terms = idf_weights(multi_terms, term_dfs, searchable_live)
+            if multi_terms and not weighted_terms:
+                return IndexedSearchResult(
+                    candidates=[],
+                    indexed_live=indexed_live,
+                    total_live=total_live,
+                    searchable_live=searchable_live,
+                    sum_doc_len=sum_doc_len,
+                )
+            rows = _sqlite_index_candidates(conn, cte_sql, cte_args, query_terms, run_id, weighted_terms)
         truncated = len(rows) > MAX_INDEX_CANDIDATES
         rows = rows[:MAX_INDEX_CANDIDATES]
         return IndexedSearchResult(
@@ -670,6 +626,103 @@ class SqliteConversationStore(ConversationStore):
         for target_id, conversation_id in rows:
             owners.setdefault(str(target_id), []).append(str(conversation_id))
         return owners
+
+
+def _sqlite_index_stats(
+    conn: sqlite3.Connection,
+    cte_sql: str,
+    cte_args: Sequence[object],
+    run_id: str | None,
+    multi_terms: Sequence[str],
+) -> tuple[int, int | None, int, int, list[int]]:
+    stats_args: list[object] = [*cte_args]
+    if run_id is None:
+        base_selects = [
+            'COUNT(*)',
+            'COALESCE(SUM(CASE WHEN s.version = ? THEN 1 ELSE 0 END), 0)',
+            'COALESCE(SUM(CASE WHEN s.version = ? AND s.doc_len > 0 THEN 1 ELSE 0 END), 0)',
+            'COALESCE(SUM(CASE WHEN s.version = ? THEN s.doc_len ELSE 0 END), 0)',
+        ]
+        stats_args.extend((SEARCH_INDEX_VERSION, SEARCH_INDEX_VERSION, SEARCH_INDEX_VERSION))
+        term_cond = 's.version = ?'
+        term_cond_args: tuple[object, ...] = (SEARCH_INDEX_VERSION,)
+    else:
+        base_selects = [
+            'COUNT(*)',
+            'COALESCE(SUM(CASE WHEN s.version = ? THEN 1 ELSE 0 END), 0)',
+            'COALESCE(SUM(CASE WHEN s.version = ? AND s.run_id = ? THEN 1 ELSE 0 END), 0)',
+            'COALESCE(SUM(CASE WHEN s.version = ? AND s.run_id = ? AND s.doc_len > 0 THEN 1 ELSE 0 END), 0)',
+            'COALESCE(SUM(CASE WHEN s.version = ? AND s.run_id = ? THEN s.doc_len ELSE 0 END), 0)',
+        ]
+        stats_args.extend(
+            (
+                SEARCH_INDEX_VERSION,
+                SEARCH_INDEX_VERSION,
+                run_id,
+                SEARCH_INDEX_VERSION,
+                run_id,
+                SEARCH_INDEX_VERSION,
+                run_id,
+            )
+        )
+        term_cond = 's.version = ? AND s.run_id = ?'
+        term_cond_args = (SEARCH_INDEX_VERSION, run_id)
+
+    df_offset = len(base_selects)
+    for term in multi_terms:
+        base_selects.append(
+            f"COALESCE(SUM(CASE WHEN {term_cond} AND instr(' ' || s.tokens || ' ', ?) > 0 THEN 1 ELSE 0 END), 0)"
+        )
+        stats_args.extend((*term_cond_args, f' {term} '))
+
+    stats_row = conn.execute(
+        f'{cte_sql} SELECT {", ".join(base_selects)} '
+        'FROM live LEFT JOIN conversation_entry_search s ON s.entry_id = live.id',
+        stats_args,
+    ).fetchone()
+    term_dfs = [int(stats_row[df_offset + i]) for i in range(len(multi_terms))]
+    if run_id is None:
+        return int(stats_row[1]), int(stats_row[0]), int(stats_row[2]), int(stats_row[3]), term_dfs
+    total_live_all = int(stats_row[0])
+    all_indexed_live = int(stats_row[1])
+    indexed_live = int(stats_row[2])
+    total_live = indexed_live if all_indexed_live == total_live_all else None
+    return indexed_live, total_live, int(stats_row[3]), int(stats_row[4]), term_dfs
+
+
+def _sqlite_index_candidates(
+    conn: sqlite3.Connection,
+    cte_sql: str,
+    cte_args: Sequence[object],
+    query_terms: Sequence[str],
+    run_id: str | None,
+    weighted_terms: Sequence[tuple[str, float]],
+) -> list[tuple[object, object]]:
+    # Order Stage-1 candidates strictly by in-scope IDF weights (never global FTS5 `bm25()`, which reads
+    # corpus statistics across all tenants and could leak cross-tenant term presence via tie-breaking or cutoff).
+    run_filter = ' AND s.run_id = ?' if run_id is not None else ''
+    cand_args: list[object] = [*cte_args, fts5_or_query(query_terms), SEARCH_INDEX_VERSION]
+    if run_id is not None:
+        cand_args.append(run_id)
+    order_prefix = ''
+    if len(weighted_terms) > 1:
+        score_terms: list[str] = []
+        for term, idf in weighted_terms:
+            score_terms.append("CASE WHEN instr(' ' || s.tokens || ' ', ?) > 0 THEN ? ELSE 0.0 END")
+            cand_args.extend((f' {term} ', idf))
+        order_prefix = f'({" + ".join(score_terms)}) DESC, '
+    cand_args.append(MAX_INDEX_CANDIDATES + 1)
+    return conn.execute(
+        f'{cte_sql} '
+        'SELECT s.entry_id, s.tokens '
+        'FROM conversation_entry_search_fts '
+        'JOIN conversation_entry_search s ON s.rowid = conversation_entry_search_fts.rowid '
+        'JOIN live ON live.id = s.entry_id '
+        f'WHERE conversation_entry_search_fts MATCH ? AND s.version = ?{run_filter} '
+        f'ORDER BY {order_prefix}s.created_at DESC NULLS LAST, s.entry_id DESC '
+        'LIMIT ?',
+        cand_args,
+    ).fetchall()
 
 
 def _live_cte(scope: str | None, conversation_id: str | None) -> tuple[str, list[object]]:

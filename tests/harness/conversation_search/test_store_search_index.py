@@ -396,8 +396,10 @@ async def test_indexed_excludes_compaction_artifacts_and_self_tool_returns(index
     )
     hits = await source.search('real_dolphin_question', conversation_id=None, run_id=None, limit=5, context_lines=0)
     assert [m.conversation_id for m in hits] == ['clean']
-    ans = await source.search('real_dolphin_answer', conversation_id=None, run_id=None, limit=5, context_lines=0)
-    assert [m.conversation_id for m in ans] == ['clean']
+    answer_hits = await source.search(
+        'real_dolphin_answer', conversation_id=None, run_id=None, limit=5, context_lines=0
+    )
+    assert [m.conversation_id for m in answer_hits] == ['clean']
 
 
 async def test_indexed_state_part_rewrite_and_fork_supersession(indexed_fixture: _IndexedFixture) -> None:
@@ -835,6 +837,33 @@ async def test_indexed_candidate_and_stage2_caps(
     ghost_capped = await source.search('ghost_cap_term', conversation_id=None, run_id=None, limit=2, context_lines=0)
     assert len(loaded_ids) == 2
     assert ghost_capped.total_messages is None
+
+
+async def test_indexed_ranking_isolated_from_other_tenant_terms(indexed_fixture: _IndexedFixture) -> None:
+    """Other tenants' messages must not shift a tenant's Stage-1 or Stage-2 tie-breaking order."""
+    store = indexed_fixture.store
+    ts = datetime(2026, 8, 4, tzinfo=UTC)
+    await _save(store, 'ada-a', _turn('probe_alpha filler', 'ok', timestamp=ts), scope='ada')
+    await _save(store, 'ada-b', _turn('probe_beta filler', 'ok', timestamp=ts), scope='ada')
+    ada_source = ConversationStoreHistorySource(store, conversation_scope='ada')
+    before = [
+        m.conversation_id
+        for m in await ada_source.search(
+            'probe_alpha probe_beta', conversation_id=None, run_id=None, limit=5, context_lines=0
+        )
+    ]
+
+    # Add many matching messages in bob's scope for only one of the two terms.
+    for i in range(5):
+        await _save(store, f'bob-{i}', _turn('probe_alpha secret', 'ok', timestamp=ts), scope='bob')
+
+    after = [
+        m.conversation_id
+        for m in await ada_source.search(
+            'probe_alpha probe_beta', conversation_id=None, run_id=None, limit=5, context_lines=0
+        )
+    ]
+    assert after == before
 
 
 async def test_postgres_caller_connection_search_index() -> None:

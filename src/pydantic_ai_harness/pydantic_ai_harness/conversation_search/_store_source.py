@@ -10,7 +10,7 @@ from __future__ import annotations
 import copy
 import inspect
 import warnings
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from typing import Generic, TypeAlias
 
@@ -301,25 +301,89 @@ class ConversationStoreHistorySource(Generic[AgentDepsT]):
                 if conversation_id is not None
                 else await indexed_store._owning_conversations(batch, scope=scope)  # pyright: ignore[reportPrivateUsage]
             )
-            for entry_id in batch:
-                if entry_id in shown_entries:
-                    continue
-                for conv_id in owners.get(entry_id, ()):
-                    if conv_id not in loaded_cache and len(loaded_cache) >= max_stage2:
-                        stage2_capped = True
-                        continue
-                    prepared = await self._load_prepared(conv_id, scope=scope, run_id=run_id, cache=loaded_cache)
-                    if prepared is None:
-                        continue
-                    match = await anyio.to_thread.run_sync(
-                        _match_from_owner, prepared, entry_id, conv_id, terms, shown_entries, context_lines
-                    )
-                    if match is not None:
-                        matches.append(match)
-                        break
-                if len(matches) == limit:
-                    return matches, stage2_capped
+            hit_cap = await self._materialize_batch(
+                batch,
+                owners,
+                matches=matches,
+                terms=terms,
+                scope=scope,
+                run_id=run_id,
+                limit=limit,
+                context_lines=context_lines,
+                shown_entries=shown_entries,
+                loaded_cache=loaded_cache,
+                max_stage2=max_stage2,
+            )
+            stage2_capped = stage2_capped or hit_cap
+            if len(matches) == limit:
+                return matches, stage2_capped
         return matches, stage2_capped
+
+    async def _materialize_batch(
+        self,
+        batch: Sequence[str],
+        owners: dict[str, list[str]],
+        *,
+        matches: list[HistoryMatch],
+        terms: frozenset[str],
+        scope: str | None,
+        run_id: str | None,
+        limit: int,
+        context_lines: int,
+        shown_entries: set[str],
+        loaded_cache: dict[str, _PreparedConversation | None],
+        max_stage2: int,
+    ) -> bool:
+        stage2_capped = False
+        for entry_id in batch:
+            if entry_id in shown_entries:
+                continue
+            match, hit_cap = await self._match_entry_from_owners(
+                entry_id,
+                owners.get(entry_id, ()),
+                terms=terms,
+                scope=scope,
+                run_id=run_id,
+                context_lines=context_lines,
+                shown_entries=shown_entries,
+                loaded_cache=loaded_cache,
+                max_stage2=max_stage2,
+            )
+            stage2_capped = stage2_capped or hit_cap
+            if match is None:
+                continue
+            matches.append(match)
+            if len(matches) == limit:
+                return stage2_capped
+        return stage2_capped
+
+    async def _match_entry_from_owners(
+        self,
+        entry_id: str,
+        owner_ids: Sequence[str],
+        *,
+        terms: frozenset[str],
+        scope: str | None,
+        run_id: str | None,
+        context_lines: int,
+        shown_entries: set[str],
+        loaded_cache: dict[str, _PreparedConversation | None],
+        max_stage2: int,
+    ) -> tuple[HistoryMatch | None, bool]:
+        hit_cap = False
+        for conv_id in owner_ids:
+            if conv_id not in loaded_cache and len(loaded_cache) >= max_stage2:
+                hit_cap = True
+                continue
+            prepared = await self._load_prepared(conv_id, scope=scope, run_id=run_id, cache=loaded_cache)
+            if prepared is None:
+                continue
+            match = await anyio.to_thread.run_sync(
+                _match_from_owner, prepared, entry_id, conv_id, terms, shown_entries, context_lines
+            )
+            if match is not None:
+                return match, hit_cap
+        return None, hit_cap
 
     async def _load_prepared(
         self,

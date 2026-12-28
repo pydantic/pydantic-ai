@@ -6,13 +6,14 @@ can delegate to an indexed store without introducing an import cycle.
 
 from __future__ import annotations
 
+import math
 import re
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from typing import Protocol, runtime_checkable
 
-from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, ToolCallPart, ToolReturnPart
+from pydantic_ai.messages import ModelMessage, ModelRequest, ToolCallPart, ToolReturnPart
 from pydantic_ai_harness._history_bm25 import TOKENIZE_RE, Bm25Params, bm25_scores, tokenize
 
 SEARCH_INDEX_VERSION = 1
@@ -99,25 +100,19 @@ def rendered_index_tokens(text: str) -> tuple[str, ...]:
     return tuple(filter_index_tokens(tokenize(cleaned)))
 
 
+def _is_self_tool_part(part: object) -> bool:
+    return isinstance(part, (ToolCallPart, ToolReturnPart)) and part.tool_name == SELF_TOOL_NAME
+
+
 def strip_self_tool_parts(message: ModelMessage) -> ModelMessage | None:
     """Drop `search_conversation_history` tool calls and returns from `message`, returning `None` if nothing remains."""
+    if not any(_is_self_tool_part(part) for part in message.parts):
+        return message
     if isinstance(message, ModelRequest):
-        if not any(isinstance(part, ToolReturnPart) and part.tool_name == SELF_TOOL_NAME for part in message.parts):
-            return message
-        kept_req = [
-            part
-            for part in message.parts
-            if not (isinstance(part, ToolReturnPart) and part.tool_name == SELF_TOOL_NAME)
-        ]
+        kept_req = [part for part in message.parts if not _is_self_tool_part(part)]
         return replace(message, parts=kept_req) if kept_req else None
-    if isinstance(message, ModelResponse):  # pragma: no branch
-        if not any(isinstance(part, ToolCallPart) and part.tool_name == SELF_TOOL_NAME for part in message.parts):
-            return message
-        kept_res = [
-            part for part in message.parts if not (isinstance(part, ToolCallPart) and part.tool_name == SELF_TOOL_NAME)
-        ]
-        return replace(message, parts=kept_res) if kept_res else None
-    return message  # pragma: no cover
+    kept_res = [part for part in message.parts if not _is_self_tool_part(part)]
+    return replace(message, parts=kept_res) if kept_res else None
 
 
 def query_tokens(query: str) -> list[str]:
@@ -133,6 +128,16 @@ def fts5_or_query(query_terms: Sequence[str]) -> str:
 def postgres_or_tsquery(query_terms: Sequence[str]) -> str:
     """Build a PostgreSQL `tsquery` string joining single-quoted lexemes with `|`."""
     return ' | '.join("'" + term.replace('\\', '\\\\').replace("'", "''") + "'" for term in query_terms)
+
+
+def idf_weights(keys: Sequence[str], term_dfs: Sequence[int], searchable_live: int) -> list[tuple[str, float]]:
+    """Compute in-scope BM25 IDF weights for each query key with positive document frequency."""
+    weighted: list[tuple[str, float]] = []
+    for key, df in zip(keys, term_dfs, strict=True):
+        if df > 0:
+            n = max(searchable_live, df)
+            weighted.append((key, math.log((n - df + 0.5) / (df + 0.5) + 1.0)))
+    return weighted
 
 
 def rank_indexed_candidates(

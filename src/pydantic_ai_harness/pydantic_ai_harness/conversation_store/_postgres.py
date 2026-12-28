@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import math
 from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager
 
@@ -22,6 +21,7 @@ from pydantic_ai_harness._conversation_search_index import (
     SEARCH_INDEX_VERSION,
     IndexedEntryCandidate,
     IndexedSearchResult,
+    idf_weights,
     postgres_or_tsquery,
 )
 from pydantic_ai_harness.conversation_store._codec import (
@@ -315,8 +315,7 @@ class PostgresConversationStore(ConversationStore):
                 f'INSERT INTO {self._entries} (id, parent_id, kind, sha256, root_id) VALUES {values}',
                 *(value for row in batch for value in row),
             )
-        if indexed:
-            await self._insert_search_entries(connection, indexed)
+        await self._insert_search_entries(connection, indexed)
         text = dump_record(record)
         if expected_revision is None:
             written = await connection.fetchval(
@@ -586,70 +585,81 @@ class PostgresConversationStore(ConversationStore):
         indexed = 0
         after_id: str | None = None
         while True:
-            async with self._pool.acquire() as connection:
-                if after_id is None:
-                    batch = await connection.fetch(
-                        f'SELECT e.id, e.parent_id, m.message FROM {self._entries} e '
-                        f'JOIN {self._messages} m ON m.sha256 = e.sha256 '
-                        f'LEFT JOIN {self._search_entries} s ON s.entry_id = e.id '
-                        'WHERE s.entry_id IS NULL OR s.version != $1 '
-                        'ORDER BY e.id LIMIT $2',
-                        SEARCH_INDEX_VERSION,
-                        _REINDEX_BATCH,
-                    )
-                else:
-                    batch = await connection.fetch(
-                        f'SELECT e.id, e.parent_id, m.message FROM {self._entries} e '
-                        f'JOIN {self._messages} m ON m.sha256 = e.sha256 '
-                        f'LEFT JOIN {self._search_entries} s ON s.entry_id = e.id '
-                        'WHERE e.id > $1 AND (s.entry_id IS NULL OR s.version != $2) '
-                        'ORDER BY e.id LIMIT $3',
-                        after_id,
-                        SEARCH_INDEX_VERSION,
-                        _REINDEX_BATCH,
-                    )
+            batch = await self._fetch_unindexed_batch(after_id)
             if not batch:
                 return indexed
             after_id = str(batch[-1][0])
-            entries: list[ConversationEntry] = []
-            for entry_id, parent_id, raw_message in batch:
-                try:
-                    message = await load_message(str(raw_message), media_store=self._media_store)
-                except Exception as error:
-                    _logger.warning('Skipping unreadable entry %s during search reindex: %s', entry_id, error)
-                    continue
-                entries.append(
-                    ConversationEntry(
-                        id=str(entry_id),
-                        parent_id=None if parent_id is None else str(parent_id),
-                        message=message,
-                    )
-                )
+            entries = await self._load_reindex_entries(batch)
             if not entries:
                 continue
             rows = await anyio.to_thread.run_sync(index_entries, entries)
-            async with self._write_transaction() as connection:
-                for item in rows:
-                    inserted = await connection.fetchval(
-                        f'INSERT INTO {self._search_entries} '
-                        '(entry_id, created_at, run_id, doc_len, tokens, tsv, version) '
-                        'SELECT id, $2, $3, $4, $5, array_to_tsvector($6::text[]), $7 '
-                        f'FROM {self._entries} WHERE id = $1 FOR KEY SHARE SKIP LOCKED '
-                        'ON CONFLICT (entry_id) DO UPDATE SET '
-                        'created_at = EXCLUDED.created_at, run_id = EXCLUDED.run_id, '
-                        'doc_len = EXCLUDED.doc_len, tokens = EXCLUDED.tokens, '
-                        'tsv = EXCLUDED.tsv, version = EXCLUDED.version '
-                        'RETURNING entry_id',
-                        item.entry_id,
-                        item.created_at,
-                        item.run_id,
-                        item.doc_len,
-                        item.tokens,
-                        item.unique_tokens,
-                        SEARCH_INDEX_VERSION,
-                    )
-                    if inserted is not None:
-                        indexed += 1
+            indexed += await self._upsert_reindexed_rows(rows)
+
+    async def _fetch_unindexed_batch(self, after_id: str | None) -> Sequence[Sequence[object]]:
+        async with self._pool.acquire() as connection:
+            if after_id is None:
+                return await connection.fetch(
+                    f'SELECT e.id, e.parent_id, m.message FROM {self._entries} e '
+                    f'JOIN {self._messages} m ON m.sha256 = e.sha256 '
+                    f'LEFT JOIN {self._search_entries} s ON s.entry_id = e.id '
+                    'WHERE s.entry_id IS NULL OR s.version != $1 '
+                    'ORDER BY e.id LIMIT $2',
+                    SEARCH_INDEX_VERSION,
+                    _REINDEX_BATCH,
+                )
+            return await connection.fetch(
+                f'SELECT e.id, e.parent_id, m.message FROM {self._entries} e '
+                f'JOIN {self._messages} m ON m.sha256 = e.sha256 '
+                f'LEFT JOIN {self._search_entries} s ON s.entry_id = e.id '
+                'WHERE e.id > $1 AND (s.entry_id IS NULL OR s.version != $2) '
+                'ORDER BY e.id LIMIT $3',
+                after_id,
+                SEARCH_INDEX_VERSION,
+                _REINDEX_BATCH,
+            )
+
+    async def _load_reindex_entries(self, batch: Sequence[Sequence[object]]) -> list[ConversationEntry]:
+        entries: list[ConversationEntry] = []
+        for entry_id, parent_id, raw_message in batch:
+            try:
+                message = await load_message(str(raw_message), media_store=self._media_store)
+            except Exception as error:
+                _logger.warning('Skipping unreadable entry %s during search reindex: %s', entry_id, error)
+                continue
+            entries.append(
+                ConversationEntry(
+                    id=str(entry_id),
+                    parent_id=None if parent_id is None else str(parent_id),
+                    message=message,
+                )
+            )
+        return entries
+
+    async def _upsert_reindexed_rows(self, rows: Sequence[IndexedEntryRow]) -> int:
+        written = 0
+        async with self._write_transaction() as connection:
+            for item in rows:
+                inserted = await connection.fetchval(
+                    f'INSERT INTO {self._search_entries} '
+                    '(entry_id, created_at, run_id, doc_len, tokens, tsv, version) '
+                    'SELECT id, $2, $3, $4, $5, array_to_tsvector($6::text[]), $7 '
+                    f'FROM {self._entries} WHERE id = $1 FOR KEY SHARE SKIP LOCKED '
+                    'ON CONFLICT (entry_id) DO UPDATE SET '
+                    'created_at = EXCLUDED.created_at, run_id = EXCLUDED.run_id, '
+                    'doc_len = EXCLUDED.doc_len, tokens = EXCLUDED.tokens, '
+                    'tsv = EXCLUDED.tsv, version = EXCLUDED.version '
+                    'RETURNING entry_id',
+                    item.entry_id,
+                    item.created_at,
+                    item.run_id,
+                    item.doc_len,
+                    item.tokens,
+                    item.unique_tokens,
+                    SEARCH_INDEX_VERSION,
+                )
+                if inserted is not None:
+                    written += 1
+        return written
 
     def _live_cte(self, scope: str | None, conversation_id: str | None) -> tuple[str, list[object]]:
         conditions = ['head_id IS NOT NULL']
@@ -679,61 +689,11 @@ class PostgresConversationStore(ConversationStore):
     ) -> IndexedSearchResult:
         await self._ensure_schema()
         cte_sql, cte_args = self._live_cte(scope, conversation_id)
-        v_pos = len(cte_args) + 1
-        # When more than one query term is present, compute per-term document frequencies in the same stats scan so
-        # Stage-1 candidate ordering weights rare terms ahead of common ones (preventing stop words from crowding out
-        # rare hits at `MAX_INDEX_CANDIDATES`).
         term_tsqueries = [postgres_or_tsquery((term,)) for term in query_terms] if len(query_terms) > 1 else []
         async with self._read_snapshot() as connection:
-            stats_args: list[object] = [*cte_args, SEARCH_INDEX_VERSION]
-            if run_id is None:
-                base_selects = [
-                    'COUNT(*)',
-                    f'COALESCE(SUM(CASE WHEN s.version = ${v_pos} THEN 1 ELSE 0 END), 0)',
-                    f'COALESCE(SUM(CASE WHEN s.version = ${v_pos} AND s.doc_len > 0 THEN 1 ELSE 0 END), 0)',
-                    f'COALESCE(SUM(CASE WHEN s.version = ${v_pos} THEN s.doc_len ELSE 0 END), 0)',
-                ]
-                term_cond = f's.version = ${v_pos}'
-            else:
-                r_pos = v_pos + 1
-                stats_args.append(run_id)
-                base_selects = [
-                    'COUNT(*)',
-                    f'COALESCE(SUM(CASE WHEN s.version = ${v_pos} THEN 1 ELSE 0 END), 0)',
-                    f'COALESCE(SUM(CASE WHEN s.version = ${v_pos} AND s.run_id = ${r_pos} THEN 1 ELSE 0 END), 0)',
-                    f'COALESCE(SUM(CASE WHEN s.version = ${v_pos} AND s.run_id = ${r_pos} AND s.doc_len > 0 THEN 1 ELSE 0 END), 0)',
-                    f'COALESCE(SUM(CASE WHEN s.version = ${v_pos} AND s.run_id = ${r_pos} THEN s.doc_len ELSE 0 END), 0)',
-                ]
-                term_cond = f's.version = ${v_pos} AND s.run_id = ${r_pos}'
-
-            df_offset = len(base_selects)
-            for term_tsq in term_tsqueries:
-                stats_args.append(term_tsq)
-                t_pos = len(stats_args)
-                base_selects.append(
-                    f'COALESCE(SUM(CASE WHEN {term_cond} AND s.tsv @@ ${t_pos}::tsquery THEN 1 ELSE 0 END), 0)'
-                )
-
-            stats_row = await connection.fetchrow(
-                f'{cte_sql} SELECT {", ".join(base_selects)} '
-                f'FROM live LEFT JOIN {self._search_entries} s ON s.entry_id = live.id',
-                *stats_args,
+            indexed_live, total_live, searchable_live, sum_doc_len, term_dfs = await self._fetch_index_stats(
+                connection, cte_sql, cte_args, run_id, term_tsqueries
             )
-            assert stats_row is not None
-            if run_id is None:
-                total_live_all = _as_int(stats_row[0])
-                indexed_live = _as_int(stats_row[1])
-                searchable_live = _as_int(stats_row[2])
-                sum_doc_len = _as_int(stats_row[3])
-                total_live: int | None = total_live_all
-            else:
-                total_live_all = _as_int(stats_row[0])
-                all_indexed_live = _as_int(stats_row[1])
-                indexed_live = _as_int(stats_row[2])
-                searchable_live = _as_int(stats_row[3])
-                sum_doc_len = _as_int(stats_row[4])
-                total_live = indexed_live if all_indexed_live == total_live_all else None
-
             if not query_terms or searchable_live == 0:
                 return IndexedSearchResult(
                     candidates=[],
@@ -742,53 +702,17 @@ class PostgresConversationStore(ConversationStore):
                     searchable_live=searchable_live,
                     sum_doc_len=sum_doc_len,
                 )
-
-            weighted_terms: list[tuple[str, float]] = []
-            if term_tsqueries:
-                for i, term_tsq in enumerate(term_tsqueries):
-                    df = _as_int(stats_row[df_offset + i])
-                    if df > 0:
-                        n = max(searchable_live, df)
-                        idf = math.log((n - df + 0.5) / (df + 0.5) + 1.0)
-                        weighted_terms.append((term_tsq, idf))
-                if not weighted_terms:
-                    return IndexedSearchResult(
-                        candidates=[],
-                        indexed_live=indexed_live,
-                        total_live=total_live,
-                        searchable_live=searchable_live,
-                        sum_doc_len=sum_doc_len,
-                    )
-
-            cand_args: list[object] = [*cte_args, postgres_or_tsquery(query_terms), SEARCH_INDEX_VERSION]
-            q_pos = len(cte_args) + 1
-            ver_pos = len(cte_args) + 2
-            run_filter = ''
-            if run_id is not None:
-                cand_args.append(run_id)
-                run_filter = f' AND s.run_id = ${len(cand_args)}'
-            order_prefix = ''
-            if len(weighted_terms) > 1:
-                score_terms: list[str] = []
-                for term_tsq, idf in weighted_terms:
-                    cand_args.append(term_tsq)
-                    t_pos = len(cand_args)
-                    cand_args.append(idf)
-                    w_pos = len(cand_args)
-                    score_terms.append(
-                        f'CASE WHEN s.tsv @@ ${t_pos}::tsquery THEN ${w_pos}::double precision ELSE 0.0 END'
-                    )
-                order_prefix = f'({" + ".join(score_terms)}) DESC, '
-            cand_args.append(MAX_INDEX_CANDIDATES + 1)
-            lim_pos = len(cand_args)
-            rows = await connection.fetch(
-                f'{cte_sql} '
-                'SELECT s.entry_id, s.tokens '
-                f'FROM {self._search_entries} s JOIN live ON live.id = s.entry_id '
-                f'WHERE s.tsv @@ ${q_pos}::tsquery AND s.version = ${ver_pos}{run_filter} '
-                f'ORDER BY {order_prefix}s.created_at DESC NULLS LAST, s.entry_id DESC '
-                f'LIMIT ${lim_pos}',
-                *cand_args,
+            weighted_terms = idf_weights(term_tsqueries, term_dfs, searchable_live)
+            if term_tsqueries and not weighted_terms:
+                return IndexedSearchResult(
+                    candidates=[],
+                    indexed_live=indexed_live,
+                    total_live=total_live,
+                    searchable_live=searchable_live,
+                    sum_doc_len=sum_doc_len,
+                )
+            rows = await self._fetch_index_candidates(
+                connection, cte_sql, cte_args, query_terms, run_id, weighted_terms
             )
         truncated = len(rows) > MAX_INDEX_CANDIDATES
         rows = rows[:MAX_INDEX_CANDIDATES]
@@ -799,6 +723,97 @@ class PostgresConversationStore(ConversationStore):
             searchable_live=searchable_live,
             sum_doc_len=sum_doc_len,
             candidates_truncated=truncated,
+        )
+
+    async def _fetch_index_stats(
+        self,
+        connection: PostgresConnection,
+        cte_sql: str,
+        cte_args: Sequence[object],
+        run_id: str | None,
+        term_tsqueries: Sequence[str],
+    ) -> tuple[int, int | None, int, int, list[int]]:
+        v_pos = len(cte_args) + 1
+        stats_args: list[object] = [*cte_args, SEARCH_INDEX_VERSION]
+        if run_id is None:
+            base_selects = [
+                'COUNT(*)',
+                f'COALESCE(SUM(CASE WHEN s.version = ${v_pos} THEN 1 ELSE 0 END), 0)',
+                f'COALESCE(SUM(CASE WHEN s.version = ${v_pos} AND s.doc_len > 0 THEN 1 ELSE 0 END), 0)',
+                f'COALESCE(SUM(CASE WHEN s.version = ${v_pos} THEN s.doc_len ELSE 0 END), 0)',
+            ]
+            term_cond = f's.version = ${v_pos}'
+        else:
+            r_pos = v_pos + 1
+            stats_args.append(run_id)
+            base_selects = [
+                'COUNT(*)',
+                f'COALESCE(SUM(CASE WHEN s.version = ${v_pos} THEN 1 ELSE 0 END), 0)',
+                f'COALESCE(SUM(CASE WHEN s.version = ${v_pos} AND s.run_id = ${r_pos} THEN 1 ELSE 0 END), 0)',
+                f'COALESCE(SUM(CASE WHEN s.version = ${v_pos} AND s.run_id = ${r_pos} AND s.doc_len > 0 THEN 1 ELSE 0 END), 0)',
+                f'COALESCE(SUM(CASE WHEN s.version = ${v_pos} AND s.run_id = ${r_pos} THEN s.doc_len ELSE 0 END), 0)',
+            ]
+            term_cond = f's.version = ${v_pos} AND s.run_id = ${r_pos}'
+
+        df_offset = len(base_selects)
+        for term_tsq in term_tsqueries:
+            stats_args.append(term_tsq)
+            t_pos = len(stats_args)
+            base_selects.append(
+                f'COALESCE(SUM(CASE WHEN {term_cond} AND s.tsv @@ ${t_pos}::tsquery THEN 1 ELSE 0 END), 0)'
+            )
+
+        stats_row = await connection.fetchrow(
+            f'{cte_sql} SELECT {", ".join(base_selects)} '
+            f'FROM live LEFT JOIN {self._search_entries} s ON s.entry_id = live.id',
+            *stats_args,
+        )
+        assert stats_row is not None
+        term_dfs = [_as_int(stats_row[df_offset + i]) for i in range(len(term_tsqueries))]
+        if run_id is None:
+            return _as_int(stats_row[1]), _as_int(stats_row[0]), _as_int(stats_row[2]), _as_int(stats_row[3]), term_dfs
+        total_live_all = _as_int(stats_row[0])
+        all_indexed_live = _as_int(stats_row[1])
+        indexed_live = _as_int(stats_row[2])
+        total_live = indexed_live if all_indexed_live == total_live_all else None
+        return indexed_live, total_live, _as_int(stats_row[3]), _as_int(stats_row[4]), term_dfs
+
+    async def _fetch_index_candidates(
+        self,
+        connection: PostgresConnection,
+        cte_sql: str,
+        cte_args: Sequence[object],
+        query_terms: Sequence[str],
+        run_id: str | None,
+        weighted_terms: Sequence[tuple[str, float]],
+    ) -> Sequence[Sequence[object]]:
+        cand_args: list[object] = [*cte_args, postgres_or_tsquery(query_terms), SEARCH_INDEX_VERSION]
+        q_pos = len(cte_args) + 1
+        ver_pos = len(cte_args) + 2
+        run_filter = ''
+        if run_id is not None:
+            cand_args.append(run_id)
+            run_filter = f' AND s.run_id = ${len(cand_args)}'
+        order_prefix = ''
+        if len(weighted_terms) > 1:
+            score_terms: list[str] = []
+            for term_tsq, idf in weighted_terms:
+                cand_args.append(term_tsq)
+                t_pos = len(cand_args)
+                cand_args.append(idf)
+                w_pos = len(cand_args)
+                score_terms.append(f'CASE WHEN s.tsv @@ ${t_pos}::tsquery THEN ${w_pos}::double precision ELSE 0.0 END')
+            order_prefix = f'({" + ".join(score_terms)}) DESC, '
+        cand_args.append(MAX_INDEX_CANDIDATES + 1)
+        lim_pos = len(cand_args)
+        return await connection.fetch(
+            f'{cte_sql} '
+            'SELECT s.entry_id, s.tokens '
+            f'FROM {self._search_entries} s JOIN live ON live.id = s.entry_id '
+            f'WHERE s.tsv @@ ${q_pos}::tsquery AND s.version = ${ver_pos}{run_filter} '
+            f'ORDER BY {order_prefix}s.created_at DESC NULLS LAST, s.entry_id DESC '
+            f'LIMIT ${lim_pos}',
+            *cand_args,
         )
 
     async def _owning_conversations(

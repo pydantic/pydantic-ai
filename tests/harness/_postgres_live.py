@@ -86,6 +86,7 @@ def derived_tables(prefix: str) -> list[str]:
         prefix,
         f'{prefix}_conv_records',
         f'{prefix}_conv_branches',
+        f'{prefix}_conv_entry_search',
         f'{prefix}_conv_entries',
         f'{prefix}_conv_messages',
         f'{prefix}_runs',
