@@ -781,6 +781,77 @@ async def test_revalidate_function_call_reads_aliased_arguments_as_they_were_val
             await revalidate_function_call(toolset, params, engine_spec=SPEC)
 
 
+def limit_alias_kwargs(limit: Annotated[int, Field(alias='maxItems')] = 10, **filters: int) -> None:
+    pass
+
+
+def required_limit_alias_kwargs(limit: Annotated[int, Field(alias='maxItems')], **filters: int) -> None:
+    pass
+
+
+def limit_alias(limit: Annotated[int, Field(alias='maxItems')] = 10) -> None:
+    pass
+
+
+def limit_alias_choices_kwargs(
+    limit: Annotated[int, Field(validation_alias=AliasChoices('maxItems', 'top'))] = 10, **filters: int
+) -> None:
+    pass
+
+
+def limit_alias_path_kwargs(
+    limit: Annotated[int, Field(validation_alias=AliasPath('page', 'size'))] = 10, **filters: int
+) -> None:
+    pass
+
+
+def alias_is_a_parameter_name(first: Annotated[int, Field(alias='second')], second: int = 2, **filters: int) -> None:
+    pass
+
+
+def _double(value: int) -> int:
+    return value * 2
+
+
+def doubled_default_alias_kwargs(
+    limit: Annotated[int, AfterValidator(_double), Field(alias='maxItems')] = 10, **filters: int
+) -> None:
+    pass
+
+
+@pytest.mark.parametrize(
+    'function,model_args',
+    [
+        pytest.param(limit_alias_kwargs, {'maxItems': 3, 'year': 2024}, id='default'),
+        pytest.param(limit_alias_kwargs, {'maxItems': 3, 'limit': 7}, id='default-and-name-in-kwargs'),
+        pytest.param(limit_alias_choices_kwargs, {'top': 3}, id='alias-choices'),
+        pytest.param(limit_alias_choices_kwargs, {'maxItems': 3, 'top': 4}, id='other-choice-in-kwargs'),
+        pytest.param(limit_alias_path_kwargs, {'page': {'size': 3}}, id='alias-path'),
+        pytest.param(limit_alias_kwargs, {'year': 2024}, id='omitted'),
+        pytest.param(limit_alias_kwargs, {'maxItems': 10}, id='sent-the-default'),
+        pytest.param(required_limit_alias_kwargs, {'maxItems': 3, 'limit': 7}, id='required-and-name-in-kwargs'),
+        pytest.param(limit_alias, {'maxItems': 3}, id='no-kwargs'),
+        pytest.param(alias_is_a_parameter_name, {'second': 5}, id='alias-is-a-parameter-name'),
+        pytest.param(doubled_default_alias_kwargs, {}, id='omitted-default-with-validator'),
+    ],
+)
+async def test_revalidate_function_call_reads_each_argument_from_the_key_it_was_sent_under(
+    function: Callable[..., None], model_args: dict[str, Any]
+):
+    """An aliased parameter keeps its value in the unit when the function also takes `**kwargs`.
+
+    Not a VCR test: no model request is involved.
+    """
+    toolset = FunctionToolset[None]([function])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))[function.__name__]
+    validated = tool.args_validator.validate_python(model_args)
+    sent = JSON_CODEC.load(dict[str, Any], JSON_CODEC.dump(dict[str, Any], validated))
+
+    params = ToolsetCallToolParams(function.__name__, tool_args=sent, ctx=ctx, tool=tool)
+    assert (await revalidate_function_call(toolset, params, engine_spec=SPEC)).tool_args == validated
+
+
 class Creds(BaseModel):
     token: SecretStr
     key: SecretBytes = Field(alias='apiKey')
