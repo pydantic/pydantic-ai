@@ -25,6 +25,8 @@ def openai_codex_model_profile(model_name: str) -> ModelProfile:
             ),
             openai_responses_requires_streaming=True,
             openai_responses_requires_store_false=True,
+            # The resend is for a refusal reproduced on the OpenAI API only, so Codex raises the refusal.
+            openai_responses_rejects_cut_off_previous_response=False,
             openai_supports_input_token_counting=False,
             openai_supports_batch_api=False,
             # Only `POST /v1/responses` is served, and it requires streaming and `store=false`: there's no

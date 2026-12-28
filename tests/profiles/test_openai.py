@@ -30,8 +30,10 @@ with try_import() as imports_successful:
         openai_model_profile,
         validate_openai_profile,
     )
+    from pydantic_ai.providers._gateway_doubleword import doubleword_model_profile
     from pydantic_ai.providers.azure import AzureProvider
     from pydantic_ai.providers.openai import OpenAIProvider
+    from pydantic_ai.providers.openai_chatgpt import OpenAIChatGPTProvider
     from pydantic_ai.providers.openai_codex import OpenAICodexProvider
 
 pytestmark = [
@@ -385,6 +387,14 @@ def test_openai_responses_rejects_cut_off_previous_response():
     azure_profile = AzureProvider.model_profile('gpt-5.6-luna')
     assert azure_profile is not None
     assert azure_profile.get('openai_responses_rejects_cut_off_previous_response', False) is False
+    for provider in (OpenAICodexProvider, OpenAIChatGPTProvider):
+        other_profile = provider.model_profile('gpt-5.6-luna')
+        assert other_profile is not None
+        assert other_profile.get('openai_responses_rejects_cut_off_previous_response') is False
+    assert (
+        doubleword_model_profile('openai/gpt-oss-120b').get('openai_responses_rejects_cut_off_previous_response')
+        is False
+    )
 
     def resolved(client: AsyncOpenAI) -> bool:
         model = OpenAIResponsesModel('gpt-5.6-luna', provider=OpenAIProvider(openai_client=client))

@@ -1017,8 +1017,7 @@ async def test_openai_previous_response_id_auto_raises_the_first_refusal_when_az
     allow_model_requests: None, mode: str
 ):
     """With the resend turned on for Azure, an Azure content filter refusal of the resend is returned as a response,
-    not raised. The caller still gets the
-    first refusal, so a `FallbackModel` moves on to its next model.
+    not raised. The caller still gets the first refusal, so a `FallbackModel` moves on to its next model.
 
     A mock transport stands in for a cassette: no real provider drops a stream on demand.
     """
@@ -1103,7 +1102,7 @@ async def test_openai_previous_response_id_auto_does_not_resend_outside_openai(
                 await agent.run('Continue', message_history=history)
             assert exc_info.value.body == _REFUSALS['not-stored'][1]
 
-    assert len(transport.bodies) == 2
+    assert [body.get('previous_response_id') for body in transport.bodies] == [None, 'resp_cut']
 
 
 @pytest.mark.vcr(ignore_hosts=['api.openai.com'])
