@@ -142,8 +142,9 @@ say so in its docs and test the incompatibility (see the Tests section of `agent
   `T | Callable[[RunContext[AgentDepsT]], T | Awaitable[T]]`. Accept only a sync callable where the option is read in
   sync code. Do not ship a tenant option that only takes a fixed value, as `Peers` did before #19261.
 - **Call that callable in the right place.** Call it in `for_run` only if it is sync and just reads `ctx.deps`. If it
-  may be async or do I/O, call it inside the `@durable_operation` that uses its value, or in a `DynamicToolset` as
-  `_mcp.per_run_connection` does.
+  may be async or do I/O, call it inside the `@durable_operation` that uses its value, or in `get_tools()` or a tool
+  call of the toolset a `DynamicToolset` factory returns. Never call it in the factory itself if it does I/O: engines
+  can run the factory in workflow code and again in every durable unit, so it must be deterministic given `ctx.deps`.
 - **Take tenant identity from `ctx.deps`.** Use authenticated data the application put there. Never take identity from
   model tool arguments, and never from `ctx.conversation_id` alone, because a UI client can supply it. Use
   `ctx.conversation_id` only as a key within a scope taken from `ctx.deps`.
@@ -156,12 +157,14 @@ say so in its docs and test the incompatibility (see the Tests section of `agent
 - **Keep state shared across runs behind a pluggable protocol**, accessed via `@durable_operation`, so the user can back
   it with a persistent store. An in-memory implementation is fine as the default or for tests. A process-local registry
   the user can't replace is not.
-- **Do I/O only where a durable engine records it:** in a `@durable_operation`, through `ctx.workspace`, or in an owned
-  `MCPToolset` or `DynamicToolset` with a stable `id`. Never do I/O in `__init__` or `for_run`, or directly in a hook
-  (including `on_activate`) or a function tool. Hooks run in workflow code and again on replay, and DBOS runs function
-  tools there too.
-- **Test isolation.** Run one shared `Agent` for several tenants concurrently (`asyncio.gather`), and test under each
-  supported durability wrapper.
+- **Do I/O only where a durable engine records it:** in a `@durable_operation`, through `ctx.workspace`, or in the
+  `get_tools()` and tool calls of an owned `MCPToolset` or `DynamicToolset` with a stable `id`. Never do I/O in
+  `__init__`, `for_run` or a `DynamicToolset` factory, or directly in a hook (including `on_activate`) or a function
+  tool on a `FunctionToolset`. Hooks run in workflow code and again on replay, and DBOS runs those function tools
+  there too.
+- **Test isolation.** If the capability has options that vary per run, run one shared `Agent` for several tenants
+  concurrently (`asyncio.gather`). If it is stateful or overrides `for_run`, test it under each supported durability
+  wrapper.
 
 ## Coding standards
 
