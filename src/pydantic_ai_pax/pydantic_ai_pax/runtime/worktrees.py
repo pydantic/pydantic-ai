@@ -286,14 +286,13 @@ def offer_worktree_cleanup(
     if worktree is None or not sys.stdin.isatty():
         return
     root = str(worktree.path)
-    options = git_options()
     try:
-        clean = not _git(*options, '--no-optional-locks', '-C', root, 'status', '--porcelain')
-        unchanged = clean and _git(*options, '-C', root, 'rev-parse', 'HEAD') == worktree.head
+        clean = not _git('--no-optional-locks', '-C', root, 'status', '--porcelain', hooks=False)
+        unchanged = clean and _git('-C', root, 'rev-parse', 'HEAD', hooks=False) == worktree.head
         removable = (
             clean
             and worktree.remove_if_pushed
-            and not _git(*options, '-C', root, 'rev-list', '--max-count=1', 'HEAD', '--not', '--remotes')
+            and not _git('-C', root, 'rev-list', '--max-count=1', 'HEAD', '--not', '--remotes', hooks=False)
         )
     except (OSError, subprocess.CalledProcessError):
         return
@@ -459,10 +458,10 @@ def _prepare_removal_command(*, path: Path, common: Path, command: Sequence[str]
     return repo, [values.get(arg, arg) for arg in command]
 
 
-def _git(*args: str) -> str:
-    """Run Git with Pax's shared options, leaving the repository's hooks on."""
+def _git(*args: str, hooks: bool = True) -> str:
+    """Run Git with Pax's shared options, leaving the repository's hooks on unless `hooks` is false."""
     return subprocess.run(
-        [git_executable(), *git_options(hooks=True), *args],
+        [git_executable(), *git_options(hooks=hooks), *args],
         check=True,
         capture_output=True,
         env=without_api_keys(os.environ),

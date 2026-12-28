@@ -499,6 +499,31 @@ def test_repository_lookups_and_clones_pass_git_options(
     assert len(commands_with_hooks_on(pax_calls)) == 6
 
 
+def test_exit_checks_pass_each_shared_option_once_with_hooks_off(
+    repository: Path, pax_calls: list[list[str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    worktree = Worktree(
+        path=repository,
+        branch='main',
+        head=git(repository, 'rev-parse', 'HEAD'),
+        created=False,
+        remove_if_pushed=True,
+    )
+    monkeypatch.setattr('sys.stdin.isatty', lambda: True)
+
+    offer_worktree_cleanup(worktree=worktree)
+
+    root = str(repository)
+    assert pax_calls == [
+        [*git_options(), *command]
+        for command in (
+            ['--no-optional-locks', '-C', root, 'status', '--porcelain'],
+            ['-C', root, 'rev-parse', 'HEAD'],
+            ['-C', root, 'rev-list', '--max-count=1', 'HEAD', '--not', '--remotes'],
+        )
+    ]
+
+
 def test_linked_worktrees_of_a_bare_repository_are_listed_and_removed(
     repository: Path, pax_calls: list[list[str]], monkeypatch: pytest.MonkeyPatch
 ) -> None:

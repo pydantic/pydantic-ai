@@ -1239,7 +1239,9 @@ and smudge `filter.*` drivers remain enabled for Git LFS. These calls also pass
 `--git-dir` or `GIT_DIR` names it (older Git ignores the option); a worktree of a bare
 repository still works. The worktree commands
 also pass `-c core.fsmonitor=false`, `-c log.showSignature=false` and
-`-c safe.bareRepository=explicit`. Diffs for `/commit`,
+`-c safe.bareRepository=explicit`. Git commands that a repository's hooks run
+inherit these options, so on Git 2.38 or newer a hook that uses a bare repository
+should name it with `--git-dir` or `GIT_DIR`. Diffs for `/commit`,
 `/pr`, and the Changes panel also pass `--no-ext-diff` and `--no-textconv`, so
 repositories with textconv drivers (such as `git-crypt` or `nbdime`) show
 unconverted diffs in those views. A plugin's own
