@@ -24,7 +24,10 @@ _PATCH_KEY = pytest.StashKey[pytest.MonkeyPatch]()
 
 
 class _InPlaceSnapshot(pytester.SysModulesSnapshot):
-    """A `SysModulesSnapshot` whose restore never removes a module it keeps, nor iterates the live `sys.modules`."""
+    """A `SysModulesSnapshot` whose restore never removes a module it keeps, nor iterates the live `sys.modules`.
+
+    A module imported after `restore` has copied `sys.modules` stays loaded.
+    """
 
     def __init__(self, preserve: Callable[[str], bool] | None = None) -> None:
         super().__init__()
@@ -38,7 +41,8 @@ class _InPlaceSnapshot(pytester.SysModulesSnapshot):
         preserved = {name: module for name, module in current.items() if preserve and preserve(name)}
         restored = self._saved_modules | preserved
         stale = current.keys() - restored.keys()
-        # Release the copy, so that each module is freed as it's popped, not when `restore` returns.
+        # Release the copy, so that a dropped module is freed as it's popped, where a finalizer on it sees `sys.modules`
+        # as other threads do at that moment.
         del current
         sys.modules.update(restored)
         for name in stale:
