@@ -133,12 +133,13 @@ existing ones that don't comply yet are tracked in https://github.com/pydantic/p
 Every capability must work on one shared `Agent` serving concurrent users and conversations under durable
 execution (Temporal, DBOS, Prefect), where agents and `@durable_operation` steps register once at startup.
 
-- Accept `T | Callable[[RunContext[AgentDepsT]], T]` (or `Awaitable[T]` inside async hooks/operations) on
-  any option that can vary per user, tenant, or conversation (address, namespace, scope, account, credential,
-  client, profile, limit). Do not ship static-only tenant options (as happened with `Peers` before #19261).
-- Keep per-run mutable state in `CapabilityState` (never on `self`) and cross-run state behind a pluggable
-  persistent protocol accessed via `@durable_operation` (no process-local registries).
-- Do I/O through `@durable_operation`, including from `on_activate` and tools. Hooks run in workflow code and
+- Accept `T | Callable[[RunContext[AgentDepsT]], T | Awaitable[T]]` (a sync-only callable where the option is
+  read in sync code) on any option that can vary per user, tenant, or conversation (address, namespace, scope,
+  account, credential, client, profile, per-tenant limit). Do not ship static-only tenant options (as happened with `Peers` before #19261).
+- Keep state that changes during a run in `CapabilityState`, never on `self`, including the copy `for_run`
+  returns: that copy's fields hold only configuration resolved for the run. Keep cross-run state behind a
+  pluggable persistent protocol accessed via `@durable_operation` (no process-local registries).
+- Do I/O through a `@durable_operation` or `ctx.workspace`, including from `on_activate` and tools. Hooks run in workflow code and
   again on replay, and DBOS runs function tools there too. Never do I/O in `__init__` or
   `AbstractCapability.for_run(ctx)`.
 - Derive tenant identity from authenticated data in `ctx.deps`, never from model tool arguments. A UI client can

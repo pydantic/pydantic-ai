@@ -24,9 +24,9 @@ Verify that the PR links an issue.
   runtime behavior.
 - Multi-tenancy (`src/pydantic_ai_harness/AGENTS.md`): tenant/session options accept per-run `RunContext`
   callables and fail closed on `None`/`""`; cross-run state uses a persistent backend via `@durable_operation`
-  (no process-local registries); I/O goes through `@durable_operation`, not directly in hooks, `__init__` or
-  `for_run`; tenant identity comes from `ctx.deps`, not `ctx.conversation_id` alone; model-supplied handles are
-  re-authorized on every call.
+  (no process-local registries); I/O goes through a `@durable_operation` or `ctx.workspace`, not directly in
+  hooks, `__init__` or `for_run`; tenant identity comes from `ctx.deps`, not `ctx.conversation_id` alone;
+  model-supplied handles are re-authorized on every call.
 - The change states what it emits to OpenTelemetry. A decision point an operator
   needs (a refusal, a budget stop, a rewritten history) carries a span from
   `ctx.instrumentation.record_decision` or `ctx.instrumentation.open_span`, not from
