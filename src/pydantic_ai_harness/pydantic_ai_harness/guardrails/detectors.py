@@ -299,8 +299,8 @@ def _require_text(value: object) -> str:
 
 
 _EXTRA_PIECE_SHAPES: Mapping[Callable[[str], bool], re.Pattern[str]] = {
-    # Printed card groups have at least four digits, except the last, so this keeps lists of short
-    # numbers intact. The cited table lists no card network under 20 or 21, so a run of years is not read as a card:
+    # Printed card groups hold four or more digits, except the last, so short-number lists stay.
+    # No listed card network uses 20 or 21, so years stay:
     # <https://en.wikipedia.org/w/index.php?title=Payment_card_number&oldid=1388918296>.
     _luhn: re.compile(r'(?!2[01])(?:\d{4,}[ -])*\d+'),
 }

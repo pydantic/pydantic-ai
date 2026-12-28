@@ -473,6 +473,10 @@ class TestPersonalData:
         """Pieces of a match must look like printed card groups, which these lists do not."""
         assert redact_personal_data(text).action == 'allow'
 
+    def test_a_card_number_starting_with_20_that_stands_alone_is_redacted(self):
+        """The rule against 20 and 21 applies to pieces of a match, not to a whole match."""
+        assert redact_personal_data('card 2014 000000 00009').replacement == 'card [redacted:credit_card]'
+
     def test_luhn_discards_a_digit_run_that_is_not_a_card(self):
         """It discards most of them. A run that satisfies the checksum by chance is still redacted."""
         assert redact_personal_data('revenue for 2021 2022 2023 2024 was flat').action == 'allow'
