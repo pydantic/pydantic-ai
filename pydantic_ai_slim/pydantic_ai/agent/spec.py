@@ -301,7 +301,10 @@ class AgentSpec(BaseModel):
         # Inline the single-key object for each provider name, so a provider's names share its arguments' $def
         # without adding one of their own.
         defs: dict[str, Any] = json_schema['$defs']
-        provider_items: list[dict[str, Any]] = defs['ModelSpec']['properties']['provider']['anyOf']
+        model_spec_ref: str = json_schema['properties']['model']['anyOf'][1]['$ref']
+        provider_items: list[dict[str, Any]] = defs[model_spec_ref.removeprefix('#/$defs/')]['properties']['provider'][
+            'anyOf'
+        ]
         for i, item in enumerate(provider_items):
             if (ref := item.get('$ref', '')).startswith('#/$defs/provider_spec_'):
                 provider_items[i] = defs.pop(ref.removeprefix('#/$defs/'))

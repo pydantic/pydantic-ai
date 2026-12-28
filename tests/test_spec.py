@@ -696,6 +696,28 @@ class TestBuildSchemaTypes:
             assert list(validator.iter_errors(spec)) == []
 
     # needs jsonschema skipif
+    def test_app_type_named_like_model_spec_capability_schema(self):
+        """An app type named `ModelSpec` leaves the agent spec's own definition intact.
+
+        Not a VCR test: schema generation and `AgentSpec` validation run before any model request.
+        """
+
+        class ModelSpec(TypedDict, total=False):
+            label: str
+
+        @dataclass
+        class UsesModelSpec(AbstractCapability[None]):
+            spec: ModelSpec | None = None
+
+        schema = AgentSpec.model_json_schema_with_capabilities([UsesModelSpec])
+        spec: dict[str, JsonValue] = {
+            'model': {'name': 'gpt-5', 'provider': 'openai'},
+            'capabilities': [{'UsesModelSpec': {'spec': {'label': 'x'}}}],
+        }
+        AgentSpec.model_validate(spec)
+        assert list(validator_for(schema)(schema).iter_errors(spec)) == []
+
+    # needs jsonschema skipif
     def test_app_capability_spec_type_without_nested_capabilities_capability_schema(self):
         """An app type named `CapabilitySpec` keeps its own schema when no capability nests the agent spec's one.
 
