@@ -475,6 +475,19 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
                             # A flag such as `--disable-web-security` weakens the browser for every run in it. Only a
                             # digest is kept, since a flag's value can be a secret.
                             'extra_args': hashlib.sha256(json.dumps(self.extra_args).encode()).hexdigest(),
+                            # The flags and preferences every launch sets. The ports are left out, since they differ
+                            # on each start.
+                            'launch_settings': hashlib.sha256(
+                                json.dumps(
+                                    [
+                                        proxy_args(0, None if http_port is None else 0),
+                                        GUARD_ARGS,
+                                        KEPT_PROFILE_ARGS,
+                                        GUARD_PREFERENCES,
+                                    ],
+                                    sort_keys=True,
+                                ).encode()
+                            ).hexdigest(),
                         }
                     ),
                 )

@@ -2248,6 +2248,62 @@ class TestCDPBrowserProfile:
         digest = hashlib.sha256(json.dumps(['--oauth2-client-secret=hunter2']).encode()).hexdigest()
         assert json.loads(json.loads(record)['owner'])['extra_args'] == digest
 
+    @pytest.mark.parametrize('block_private_addresses', [True, False])
+    async def test_the_launch_record_keeps_a_digest_of_the_launch_settings(
+        self, chrome: FakeChrome, tmp_path: Path, block_private_addresses: bool
+    ):
+        """No port is in the digest, so runs whose proxies listen elsewhere still share the Chrome."""
+        profile = tmp_path / 'profile'
+        capability = CDPBrowser(
+            user_data_dir=profile, block_private_addresses=block_private_addresses, session_scope='agent'
+        )
+        async with launched(capability):
+            record = json.loads((profile / 'pydantic-ai-cdp-browser.json').read_text())
+            await Agent(
+                calls_then_reply(),
+                capabilities=[CDPBrowser(user_data_dir=profile, block_private_addresses=block_private_addresses)],
+            ).run('hi')
+        assert len(chrome.launches) == 1
+        settings = [
+            toolset_module.proxy_args(0, 0 if block_private_addresses else None),
+            toolset_module.GUARD_ARGS,
+            toolset_module.KEPT_PROFILE_ARGS,
+            toolset_module.GUARD_PREFERENCES,
+        ]
+        digest = hashlib.sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()
+        assert json.loads(record['owner'])['launch_settings'] == digest
+
+    @pytest.mark.parametrize(
+        ('name', 'value'),
+        [
+            ('GUARD_ARGS', ('--disable-features=FedCm',)),
+            ('KEPT_PROFILE_ARGS', ('--disable-extensions',)),
+            ('GUARD_PREFERENCES', {}),
+        ],
+    )
+    async def test_a_chrome_with_other_launch_settings_is_not_adopted(
+        self, chrome: FakeChrome, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, value: object
+    ):
+        profile = tmp_path / 'shared'
+        async with launched(CDPBrowser(user_data_dir=profile, session_scope='agent')):
+            monkeypatch.setattr(toolset_module, name, value)
+            with pytest.raises(RuntimeError, match=r'did not start with these settings is running on .*: close it'):
+                await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('hi')
+        assert len(chrome.launches) == 1
+
+    async def test_a_chrome_recorded_without_launch_settings_is_not_adopted(self, chrome: FakeChrome, tmp_path: Path):
+        profile = tmp_path / 'shared'
+        async with launched(CDPBrowser(user_data_dir=profile, session_scope='agent')):
+            record_file = profile / 'pydantic-ai-cdp-browser.json'
+            record = json.loads(record_file.read_text())
+            owner = json.loads(record['owner'])
+            del owner['launch_settings']
+            record['owner'] = json.dumps(owner)
+            record_file.write_text(json.dumps(record))
+            with pytest.raises(RuntimeError, match=r'did not start with these settings is running on .*: close it'):
+                await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('hi')
+        assert len(chrome.launches) == 1
+
     def test_extra_args_cannot_replace_what_cdp_browser_sets(self):
         with pytest.raises(UserError, match=r'`extra_args` cannot set --disable-features, --proxy-server'):
             CDPBrowser(extra_args=['--proxy-server=socks5://x', '--disable-features=Translate', '--lang=en'])
