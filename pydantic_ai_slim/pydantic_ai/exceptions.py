@@ -236,7 +236,7 @@ _newobj: Callable[..., BaseException] = getattr(copyreg, '__newobj__')
 def _reduce_without_init(
     self: BaseException,
 ) -> tuple[Callable[..., BaseException], tuple[object, ...], object]:
-    """Rebuild an exception without calling `__init__`, whose signature a subclass may have changed."""
+    """Rebuild an exception without calling `__init__`, which needs the payload that `args` doesn't hold."""
     state = object.__getstate__(self)
     if isinstance(state, tuple):
         # With `__slots__`, the state is `(__dict__, slot values)`.
