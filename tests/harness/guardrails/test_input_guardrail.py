@@ -1409,6 +1409,15 @@ class TestInputGuardrailRedaction:
 
         assert seen == [['pay [redacted:iban] for rent']]
 
+    async def test_input_guardrail_redacts_card_number_after_a_leading_date(self):
+        """A date before the card number widens the greedy match too, and the date is kept."""
+        seen, model = _request_prompts_model()
+        agent = Agent(model, capabilities=[InputGuardrail(guard=redact_personal_data)])
+
+        await agent.run('my card expires 12/28 4111 1111 1111 1111')
+
+        assert seen == [['my card expires 12/28 [redacted:credit_card]']]
+
 
 class TestInputGuardrailSequential:
     """Direct `wrap_model_request` tests for sequential mode."""
