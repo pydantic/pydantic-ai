@@ -414,7 +414,10 @@ def test_skip_exceptions_keep_their_payload(make_error: Callable[[], Exception])
 
 
 def test_skip_exception_subclass_keeps_slot_values():
-    """A slot value of a subclass that inherits the constructor lives outside `__dict__`."""
+    """A slot value of a subclass that inherits the constructor lives outside `__dict__`.
+
+    No model request is involved, so no cassette applies.
+    """
     exc = _SlottedExecutionSkip('blocked')
     exc.reason = 'custom'
     exc.add_note('added by a hook')
@@ -430,7 +433,10 @@ def test_skip_exception_subclass_keeps_slot_values():
 def test_skip_exception_subclass_constructor_recreates_slot_values(
     error_type: type[_LockedModelSkip | _LockedValidationSkip | _LockedExecutionSkip],
 ):
-    """A subclass constructor may put an unpicklable value in a slot, so the slot must not be saved."""
+    """A subclass constructor may put an unpicklable value in a slot, so the slot must not be saved.
+
+    No model request is involved, so no cassette applies.
+    """
     exc = error_type()
 
     for restored in (copy(exc), *(pickle.loads(pickle.dumps(exc, protocol)) for protocol in (0, 2, 5))):
