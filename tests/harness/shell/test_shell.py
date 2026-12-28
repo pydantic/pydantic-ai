@@ -3279,6 +3279,12 @@ class TestJobStatusReads:
         assert (exc_info.value, backend.reads) == (error, reads)
 
 
+async def test_a_windows_job_is_not_waited_for_in_the_workspace() -> None:
+    """The wait is a `sh` script, so the caller's own pause between reads is all there is on Windows."""
+    job = Job(workspace=Workspace(_WindowsCommandsBackend()), directory='C:\\job', pid=1, pgid=None, combined=True)
+    await job.wait_for_change(job.output_path, 0)
+
+
 async def test_a_cap_below_the_marker_keeps_the_shell_exit_code_beside_the_truncated_flag(tmp_path: Path) -> None:
     agent = Agent(
         scripted_model([('shell', {'command': 'echo hello world'})]),

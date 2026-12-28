@@ -66,6 +66,8 @@ and at least `_UNIT_RESERVE_MIN` seconds."""
 _EVENT_CHUNK_BYTES = 4096
 _PROGRESS_INTERVAL = 5.0
 """Seconds between a call's log-size checks for `CommandProgressEvent` once its output events are spent."""
+_WAIT_GRACE = 0.5
+"""Seconds a wait for output gets to notice that the command has exited before it is stopped."""
 _LINE_COUNT_LIMIT = 1_048_576
 
 CommandMode = Literal['foreground', 'background']
@@ -107,6 +109,27 @@ def command_output(result: str, *, pid: int) -> str:
 def _started(text: str, secret: str) -> int:
     """The length of the longest end of `text` that `secret` starts with, short of the whole secret."""
     return next((n for n in range(min(len(secret) - 1, len(text)), 0, -1) if text.endswith(secret[:n])), 0)
+
+
+async def _finish_or_stop(wait: Callable[[], Awaitable[None]]) -> None:
+    """Run `wait`; once cancelled, give it `_WAIT_GRACE` seconds to end by itself before it is stopped.
+
+    A wait for a job's output ends by itself when the job exits, which is also when it is cancelled. Stopping a command
+    takes a remote workspace further requests, so that is kept for a wait that does not end.
+    """
+    async with anyio.create_task_group() as group:
+
+        async def run() -> None:
+            with waiting:
+                await wait()
+            group.cancel_scope.cancel()
+
+        waiting = anyio.CancelScope(shield=True)
+        group.start_soon(run)
+        try:
+            await anyio.sleep_forever()
+        finally:
+            waiting.deadline = anyio.current_time() + _WAIT_GRACE
 
 
 class _CommandOutput(Generic[AgentDepsT]):
@@ -197,6 +220,11 @@ class _CommandOutput(Generic[AgentDepsT]):
             await self.ctx.emit(CommandOutputEvent(text=text))
         return bool(chunk)
 
+    async def wait(self) -> None:
+        """Wait inside the workspace for output to emit, unless the events' budget is spent and only growth is reported."""
+        if self.emitted < _OUTPUT_TAIL_BYTES:
+            await _finish_or_stop(partial(self.job.wait_for_change, self.job.output_path, self.offset))
+
     async def start(self, *, tool_call_id: str | None, command: str) -> None:
         if self.ctx is not None:
             await self.ctx.emit(CommandStartedEvent(tool_call_id=tool_call_id, command=command, pid=self.job.pid))
@@ -269,12 +297,18 @@ async def _emit_while_launching(
         await output.start(tool_call_id=ctx.tool_call_id, command=command)
         streamed.append(output)
     delay = POLL_MIN
+    long_running = False
     while True:
         emitted = False
         with anyio.CancelScope(shield=True):
             emitted = await output.emit()
         delay = POLL_MIN if emitted else min(delay * 2, POLL_MAX)
         await anyio.sleep(delay)
+        long_running = long_running or delay == POLL_MAX
+        if long_running and not emitted:
+            # Rather than ask again each second, wait in the workspace for the next output. A short command never gets
+            # here, so its result does not wait for a wait to end.
+            await output.wait()
 
 
 async def _stream_task(

@@ -20,6 +20,7 @@ import math
 import shlex
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from typing import Any, AnyStr
 
@@ -343,6 +344,23 @@ Without `setsid`, the job stays in the launcher's process group, which is only t
 signal when the workspace started the launcher as a group leader (the local workspace starts
 every command in a new session). Otherwise it is reported as `-` and only the wrapper's PID is
 signalled, which does not stop the command.
+"""
+
+
+_WAIT_SCRIPT = """steps=0
+while [ "$steps" -lt 100 ] && [ -f "$1" ]; do
+  state=
+  read -r state 2> /dev/null < "$2"
+  case $state in *'"exit_code": null'*) ;; *) exit 0 ;; esac
+  [ $(( $(wc -c < "$1") + 0 )) -eq "$3" ] || exit 0
+  if sleep 0.2 2> /dev/null; then steps=$((steps + 1)); else sleep 1; steps=$((steps + 5)); fi
+done
+"""
+"""Wait until the log `$1` no longer holds `$3` bytes or the status file `$2` holds an exit code, for about 20 seconds.
+
+It waits inside the workspace, so a quiet command costs one request per wait rather than one per check. The waits are
+counted, with room for a slow machine before `CONTROL_TIMEOUT`. `sleep 1` stands in where `sleep` takes only whole
+seconds.
 """
 
 
@@ -677,6 +695,16 @@ class Job:
         if result.exit_code != 0:
             raise WorkspaceError(result.stderr.strip() or f'Unable to read job log {path!r}.')
         return base64.b64decode(result.stdout)
+
+    async def wait_for_change(self, path: str, size: int) -> None:
+        """Return once `path` no longer holds `size` bytes, the job has exited, or a bounded wait is over."""
+        if self.workspace.platform == 'windows':
+            return
+        # The caller reads the log next, which reports a workspace that is failing.
+        with suppress(WorkspaceError, OSError):
+            await self.workspace.run(
+                ['sh', '-c', _WAIT_SCRIPT, 'sh', path, self.status_path, str(size)], timeout=CONTROL_TIMEOUT
+            )
 
     async def tail(self, path: str, max_bytes: int, *, secrets: Sequence[bytes] = ()) -> bytes:
         """The last `max_bytes` bytes of `path`, starting after any of `secrets` the cut would split."""

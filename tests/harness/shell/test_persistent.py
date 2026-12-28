@@ -2,6 +2,7 @@
 
 import contextlib
 import json
+import math
 import os
 import shlex
 import shutil
@@ -9,7 +10,7 @@ import signal
 import sys
 from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import anyio
 import pytest
@@ -692,6 +693,115 @@ class TestAttachedLaunch:
         # 122 is also the status of a launcher that finds a required tool missing; that one prints tool names.
         output = await shell(tmp_path, {'command': 'exit 122'})
         assert output.endswith('"exit_code": 122}')
+
+
+class WaitsForOutput(LocalWorkspaceBackend):
+    """Records the waits for a quiet command's output, and creates `waiting` in the working directory as each starts."""
+
+    def __init__(self, working_dir: Path, outcome: Literal['ends', 'fails', 'hangs']) -> None:
+        super().__init__(working_dir)
+        self.waiting = working_dir / 'waiting'
+        self.outcome = outcome
+        self.ends: list[str] = []
+
+    async def run(
+        self,
+        command: WorkspaceCommand,
+        *,
+        shell: bool = False,
+        env: Mapping[str, str] | None = None,
+        timeout: float | None = None,
+    ) -> CommandResult:
+        # Of the scripts the tool runs, only the wait counts its steps.
+        if isinstance(command, str) or 'steps=0' not in command[2]:
+            return await super().run(command, shell=shell, env=env, timeout=timeout)
+        self.waiting.touch()
+        end = 'stopped'
+        try:
+            if self.outcome == 'fails':
+                raise WorkspaceError('no wait')
+            if self.outcome == 'hangs':
+                await anyio.sleep_forever()
+            result = await super().run(command, shell=shell, env=env, timeout=timeout)
+            end = 'ended'
+            return result
+        finally:
+            self.ends.append(end)
+
+
+class TestQuietCommand:
+    """A command that has gone quiet is waited for in the workspace, rather than its log read each second.
+
+    These run real commands in the local workspace, with no provider exchange to record. The backoff is shortened, so
+    the first read that finds nothing counts as quiet.
+    """
+
+    @pytest.fixture(autouse=True)
+    def quiet_at_once(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr('pydantic_ai_harness.shell._persistent.POLL_MAX', 0.05)
+
+    async def call(self, workspace: WaitsForOutput, command: str) -> tuple[str, Recorder]:
+        recorder = Recorder()
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            output = await call_tool(
+                [Shell[None](denied_commands=[], tools=['shell']), recorder],
+                'shell',
+                {'command': command, 'timeout': 60},
+                workspace=workspace,
+            )
+        return output, recorder
+
+    async def test_output_and_exit_each_end_the_wait(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        # The grace outlasts the test, so a wait that did not end by itself would fail it.
+        monkeypatch.setattr('pydantic_ai_harness.shell._persistent._WAIT_GRACE', math.inf)
+        workspace = WaitsForOutput(tmp_path, 'ends')
+        waited = bounded_until('[ -e waiting ]')
+        output, recorder = await self.call(workspace, f'{waited}; rm waiting; echo late; {waited}; exit 3')
+        assert '"exit_code": 3' in output
+        assert recorder.output == 'late\n'
+        assert len(workspace.ends) >= 2 and set(workspace.ends) == {'ended'}
+
+    async def test_a_wait_that_does_not_end_is_stopped_with_the_command(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr('pydantic_ai_harness.shell._persistent._WAIT_GRACE', 0.0)
+        workspace = WaitsForOutput(tmp_path, 'hangs')
+        output, recorder = await self.call(workspace, f'{bounded_until("[ -e waiting ]")}; echo late')
+        assert '"exit_code": 0' in output
+        assert recorder.output == 'late\n'
+        assert workspace.ends == ['stopped']
+
+    async def test_a_failed_wait_does_not_fail_the_call(self, tmp_path: Path) -> None:
+        workspace = WaitsForOutput(tmp_path, 'fails')
+        output, recorder = await self.call(workspace, f'{bounded_until("[ -e waiting ]")}; echo late')
+        assert '"exit_code": 0' in output
+        assert recorder.output == 'late\n'
+        assert workspace.ends
+
+    async def test_past_the_event_budget_nothing_waits(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """The growth of the log is then reported at an interval, which a wait would hold up."""
+        monkeypatch.setattr('pydantic_ai_harness.shell._persistent._PROGRESS_INTERVAL', 0.0)
+        workspace = WaitsForOutput(tmp_path, 'ends')
+        waits: list[int] = []
+
+        class Reported(AbstractCapability[None]):
+            @on_event(CommandProgressEvent)
+            async def progress(self, ctx: RunContext[None], event: CommandProgressEvent) -> None:
+                waits.append(len(workspace.ends))
+                (tmp_path / f'reported{len(waits)}').touch()
+
+        output = await call_tool(
+            [Shell[None](denied_commands=[], tools=['shell']), Reported()],
+            'shell',
+            {
+                'command': "head -c 20000 /dev/zero | tr '\\0' x; "
+                f'{bounded_until("[ -e reported1 ]")}; echo more; {bounded_until("[ -e reported2 ]")}',
+                'timeout': 60,
+            },
+            workspace=workspace,
+        )
+        assert '"exit_code": 0' in output
+        assert waits[0] == waits[1] == len(workspace.ends)
 
 
 class TestForgedExitCode:
