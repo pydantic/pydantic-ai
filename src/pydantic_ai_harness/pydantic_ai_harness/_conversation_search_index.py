@@ -9,12 +9,12 @@ from __future__ import annotations
 import math
 import re
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Protocol, runtime_checkable
 
 from pydantic_ai.messages import ModelMessage, ModelRequest, ToolCallPart, ToolReturnPart
-from pydantic_ai_harness._history_bm25 import TOKENIZE_RE, Bm25Params, bm25_scores, tokenize
+from pydantic_ai_harness._history_bm25 import TOKENIZE_RE, Bm25Params, bm25_score, bm25_scores, compute_idf, tokenize
 
 SEARCH_INDEX_VERSION = 1
 """Index row format version. Bump when extraction, truncation, or tokenization changes."""
@@ -51,6 +51,7 @@ class IndexedSearchResult:
     total_live: int | None
     searchable_live: int
     sum_doc_len: int
+    term_dfs: Mapping[str, int] | None = None
     candidates_truncated: bool = False
 
 
@@ -152,5 +153,15 @@ def rank_indexed_candidates(
     n = max(result.searchable_live, len(result.candidates))
     total_len = max(result.sum_doc_len, sum(counts.total() for counts in term_counts))
     avgdl = total_len / n
-    ranked = bm25_scores(query_terms, term_counts, n, avgdl, params)
+    if result.term_dfs is None:
+        ranked = bm25_scores(query_terms, term_counts, n, avgdl, params)
+    else:
+        idf_scores = {term: compute_idf(min(max(result.term_dfs.get(term, 0), 0), n), n) for term in query_terms}
+        scored = [
+            (index, bm25_score(query_terms, counts, counts.total(), idf_scores, avgdl, params))
+            for index, counts in enumerate(term_counts)
+        ]
+        ranked = sorted(
+            ((index, score) for index, score in scored if score > 0), key=lambda item: item[1], reverse=True
+        )
     return [result.candidates[index].entry_id for index, _ in ranked]

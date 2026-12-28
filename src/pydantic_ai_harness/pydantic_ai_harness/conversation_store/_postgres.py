@@ -722,6 +722,7 @@ class PostgresConversationStore(ConversationStore):
             total_live=total_live,
             searchable_live=searchable_live,
             sum_doc_len=sum_doc_len,
+            term_dfs=dict(zip(query_terms, term_dfs, strict=True)) if term_tsqueries else None,
             candidates_truncated=truncated,
         )
 

@@ -593,6 +593,7 @@ class SqliteConversationStore(ConversationStore):
             total_live=total_live,
             searchable_live=searchable_live,
             sum_doc_len=sum_doc_len,
+            term_dfs=dict(zip(multi_terms, term_dfs, strict=True)) if multi_terms else None,
             candidates_truncated=truncated,
         )
 
