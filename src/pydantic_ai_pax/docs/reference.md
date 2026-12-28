@@ -670,7 +670,7 @@ Existing environment variables take precedence, including empty values, and
 `PYTHON_DOTENV_DISABLED=1` skips `.env` files entirely. Keep `.env` files containing credentials out
 of version control.
 
-Pax uses the values from a `.env` itself and does not pass them on to the commands the model starts (the agent's shell commands and IPython), to `!` lines that run in a conversation's sandbox or other workspace, or to the Git and `gh` commands behind `/diffs`, `/commit`, `/push`, and `/pr`, with the repository hooks they run: they don't inherit variables Pax loaded from a `.env`. A tool that wants a `.env` loads it itself. Variables you exported before starting Pax are inherited as usual, except the API keys of OpenAI, Anthropic, Google, OpenRouter, Pydantic AI Gateway, OrcaRouter, Refuseless, Synthetic and DeepInfra; other keys, such as `MISTRAL_API_KEY`, pass through. Commands you type yourself run as you and see the full environment, `.env` values included: a local `!` or `!!` line, and your `$EDITOR`.
+Pax uses the values from a `.env` itself and does not pass them on to the commands the model starts (the agent's shell commands and IPython), to `!` lines that run in a conversation's sandbox or other workspace, or to any Git or `gh` command Pax runs itself (behind `/diffs`, `/commit`, `/push`, and `/pr`, the web Changes panel, `--worktree` and `/worktrees`, sandbox seeding, plugin installs, its GitHub sign-in reads, and its session and file listings), with the repository hooks and filters they run: they don't inherit variables Pax loaded from a `.env`. A tool that wants a `.env` loads it itself. Variables you exported before starting Pax are inherited as usual, except the API keys of OpenAI, Anthropic, Google, OpenRouter, Pydantic AI Gateway, OrcaRouter, Refuseless, Synthetic and DeepInfra; other keys, such as `MISTRAL_API_KEY`, pass through. The filter goes by name, so `GOOGLE_APPLICATION_CREDENTIALS` is withheld too. To set `GH_CONFIG_DIR`, or a `GIT_*` variable that Pax doesn't set itself, for these Git and `gh` commands, export it before starting Pax instead of putting it in a `.env`. Commands you type yourself run as you and see the full environment, `.env` values included: a local `!` or `!!` line, and your `$EDITOR`.
 
 For `pax acp`, which an editor starts in whatever folder is open, the variables below come only from the launcher, even when the launch directory is trusted. Names match in any case. When a trusted `.env` adds one the launcher did not set, Pax drops it and names it in a one-line notice on stderr:
 
@@ -1921,13 +1921,14 @@ marker in the theme's accent colour, and wrapped or multiline text is indented t
 match. Typing `!` at the start switches the composer into shell mode. The marker
 becomes `!` (`!!` for a command that takes the terminal), and the marker and the
 rules around the draft take the theme's shell colour. The rule below the draft
-says where the line runs. In shell mode, Ctrl+U, Ctrl+W, Alt+Backspace and the
-cursor keys stop at the hidden `!`, so only Backspace at the start of the draft
-leaves shell mode, and Enter on a bare `!` or `!!` still sends it as a prompt. It grows
-for wrapped or pasted text, not to fill the terminal. Text pastes of five or more
-lines, or at least 1,000 characters, display as `[paste N lines]`. The full text
-is still submitted and saved in input history. Move the cursor inside a folded
-paste to reveal it for editing; recalled history shows the full text.
+says where the line runs, or that its workspace is not available and nothing
+runs. In shell mode, Ctrl+U, Ctrl+W, Alt+Backspace and the cursor keys stop at
+the hidden `!`, so only Backspace at the start of the draft leaves shell mode,
+and Enter on a bare `!` or `!!` still sends it as a prompt. It grows for wrapped
+or pasted text, not to fill the terminal. Text pastes of five or more lines, or
+at least 1,000 characters, display as `[paste N lines]`. The full text is still
+submitted and saved in input history. Move the cursor inside a folded paste to
+reveal it for editing; recalled history shows the full text.
 While a turn or command runs, the rule above the draft shows how long it has run
 and that Esc interrupts it; with a draft or a queued message it also shows the
 queue and steer keys, which keep their place first on a narrow terminal. While you
@@ -2449,7 +2450,10 @@ none of a run's hooks. A line never creates an environment: a sandbox that your 
 `!` lines until then. Pax also refuses them, and saves nothing, for an agent that chooses its workspace in runs
 of its own, such as a durable engine's agent, rather than run them here, where the agent's commands don't. A
 capability function isn't called to decide whether a line leaves this machine: a `!` line runs here unless
-another workspace capability is registered after the function.
+another workspace capability is registered after the function. The exception is a conversation that last worked off
+this machine, in a workspace Pax has no plugin or capability to open it with: a sandbox conversation resumed without
+the `workspace` plugin, say, or one whose workspace only a capability function supplies. It refuses `!` lines and
+saves nothing.
 
 A bare `!` or `!!` is sent to the agent as an ordinary prompt. Queued `!` lines
 run in order with other queued input. `/help` lists the syntax.

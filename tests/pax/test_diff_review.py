@@ -258,7 +258,9 @@ async def test_mnemonic_and_custom_diff_prefixes_keep_diffs_intact(repo: Path) -
 
 
 async def test_textconv_disabled_racy_git_and_isolated_git_env(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """`--no-textconv` skips configured textconv helpers, `temp_index` catches same-second edits, and `isolated` scopes env filtering."""
+    """`--no-textconv` skips configured textconv helpers, `temp_index` catches same-second edits, and both env scopes filter API keys."""
+    monkeypatch.delenv('GIT_TERMINAL_PROMPT', raising=False)
+    monkeypatch.delenv('GIT_OPTIONAL_LOCKS', raising=False)
     # Configured textconv command fails if executed; `/diffs` must skip it.
     (repo / '.gitattributes').write_text('*.py diff=failconv\n')
     git(repo, 'config', 'diff.failconv.textconv', 'false')
@@ -277,7 +279,7 @@ async def test_textconv_disabled_racy_git_and_isolated_git_env(repo: Path, monke
     racy_bundle = await load_review_bundle(repo, conversation_id='racy-1', persistent=True)
     assert [f.path for f in racy_bundle.uncommitted.files] == ['a.py']
 
-    # `isolated=False` keeps `changes.py`'s command/env; `isolated=True` adds API-key, fsmonitor, and stdin guards.
+    # Both scopes strip API keys; `isolated=True` adds prompt, lock, replace-ref, and stdin guards.
     captured: list[tuple[list[str], dict[str, str], object]] = []
 
     class _FakeCompleted:
@@ -299,10 +301,13 @@ async def test_textconv_disabled_racy_git_and_isolated_git_env(repo: Path, monke
     iso_cmd, iso_env, iso_stdin = captured[1]
     assert 'core.fsmonitor=false' in plain_cmd and 'log.showSignature=false' in plain_cmd
     assert f'core.hooksPath={os.devnull}' in plain_cmd and plain_stdin is None
-    assert plain_env['OPENAI_API_KEY'] == 'sk-test-secret'
+    assert 'OPENAI_API_KEY' not in plain_env
+    assert 'GIT_TERMINAL_PROMPT' not in plain_env and 'GIT_OPTIONAL_LOCKS' not in plain_env
+    assert 'GIT_NO_REPLACE_OBJECTS' not in plain_env
     assert 'core.fsmonitor=false' in iso_cmd and iso_stdin == subprocess.DEVNULL
     assert f'core.hooksPath={os.devnull}' in iso_cmd
     assert 'OPENAI_API_KEY' not in iso_env
+    assert iso_env['GIT_NO_REPLACE_OBJECTS'] == '1'
     assert iso_env['GIT_TERMINAL_PROMPT'] == '0' and iso_env['GIT_OPTIONAL_LOCKS'] == '0'
 
 

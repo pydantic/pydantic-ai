@@ -93,10 +93,11 @@ from pydantic_graph.paths import (
     MapMarker,
     Path,
     PathBuilder,
+    TransformFunction,
     TransformMarker,
 )
 from pydantic_graph.step import NodeStep, Step, StepContext, StepFunction, StepNode, StreamFunction
-from pydantic_graph.util import TypeOrTypeExpression, get_callable_name, unpack_type_expression
+from pydantic_graph.util import TypeExpression, TypeOrTypeExpression, get_callable_name, unpack_type_expression
 
 # -- TypeVars ----------------------------------------------------------------
 
@@ -550,6 +551,10 @@ class GraphRun(Generic[StateT, DepsT, OutputT]):
                     self._iterator_instance.iter_stream_receiver.close()
                     await self._iterator.aclose()
                     # `aclose()` does nothing once the iterator has raised, and the task group would wait on its tasks.
+                    # That wait is deliberate after a cancellation left the iterator: `iter_graph` does not count
+                    # the backend's cancellation exception as a failure, and leaves stopping the steps to the scope that
+                    # raised it. A `CancelledError` from a reducer, or from a step that a further `next()` raised again,
+                    # is that type too.
                     if self._iterator_instance.failed:
                         self._iterator_instance.cancel_remaining_tasks()
 
@@ -1939,13 +1944,70 @@ class GraphBuilder(Generic[StateT, DepsT, GraphInputT, GraphOutputT]):
 
         edge = self.edge_from(node)
         if len(destinations) == 1:
+            # A `NodeStep` routes by the node it returns, so only other steps send their output along the edge.
+            if not isinstance(node, NodeStep):
+                edge = edge.transform(self._unwrap_returned(destinations[0]))
             return edge.to(destinations[0])
         else:
-            decision = self.decision()
-            for destination in destinations:
-                # We don't actually use this decision mechanism, but we need to build the edges for parent-fork finding
+            return edge.to(self._union_decision(node, destinations))
+
+    def _union_decision(
+        self, node: SourceNode[StateT, DepsT, Any], destinations: list[AnyDestinationNode]
+    ) -> Decision[StateT, DepsT, Any]:
+        """The decision inferred for a union return hint, with one branch per destination."""
+        decision = self.decision()
+        node_types = {d.node_type for d in destinations if isinstance(d, NodeStep)}
+        for destination in destinations:
+            # A `NodeStep` routes by the node it returns, so its decision only exists for parent-fork finding.
+            if isinstance(node, NodeStep):
                 decision = decision.branch(self.match(NoneType).to(destination))
-            return edge.to(decision)
+                continue
+            # Any other step's output goes through the decision, which has to match it.
+            source: TypeOrTypeExpression[object] = NoneType
+            matches: Callable[[object], bool] | None = None
+            if isinstance(destination, NodeStep):
+                source = destination.node_type
+                matches = self._nearest_type_is(destination.node_type, node_types)
+            elif destination is self.end_node:
+                # A step that returns a bare `None`, against its hint, ends the run when `End` is listed first.
+                source = TypeExpression[End | None] if destination is destinations[0] else End
+            else:
+                # The `StepNode` or `JoinNode` for this destination, or a bare `None` returned against the hint.
+                # The default binds this iteration's destination, as the branch matches after the loop ends.
+                matches = lambda value, bound=destination: value is None or GraphBuilder._wraps(value, bound)  # noqa: E731
+            branch = self.match(source, matches=matches).transform(self._unwrap_returned(destination))
+            decision = decision.branch(branch.to(destination))
+        return decision
+
+    @staticmethod
+    def _nearest_type_is(node_type: type[Any], node_types: set[type[Any]]) -> Callable[[object], bool]:
+        """Match values whose closest class in `node_types` is `node_type`, so a subclass is preferred over its base."""
+
+        def matches(value: object) -> bool:
+            return next((cls for cls in type(value).__mro__ if cls in node_types), None) is node_type
+
+        return matches
+
+    @staticmethod
+    def _wraps(value: object, destination: AnyDestinationNode) -> TypeGuard[StepNode[Any, Any] | JoinNode[Any, Any]]:
+        """Whether `value` is the `StepNode` or `JoinNode` that binds inputs for `destination`."""
+        match value:
+            case StepNode(step=Step(id=node_id)) | JoinNode(join=Join(id=node_id)):
+                return node_id == destination.id
+            case _:
+                return False
+
+    def _unwrap_returned(self, destination: AnyDestinationNode) -> TransformFunction[StateT, DepsT, Any, object]:
+        """The transform that turns a step's returned `StepNode`, `JoinNode` or `End` into what `destination` takes."""
+
+        def unwrap(ctx: StepContext[StateT, DepsT, Any]) -> object:
+            value = ctx.inputs
+            if destination is self.end_node and isinstance(value, End):
+                # `isinstance` on `object` leaves the generic parameter of `End` unknown.
+                return cast(End[object], value).data
+            return value.inputs if self._wraps(value, destination) else value
+
+        return unwrap
 
     def _destination_from_return_type(
         self, node: SourceNode[StateT, DepsT, Any], return_type: Any

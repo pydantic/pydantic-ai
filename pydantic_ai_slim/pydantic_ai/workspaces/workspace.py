@@ -300,6 +300,7 @@ _SHELL_EXIT_NOT_DIRECTORY = 120
 _SHELL_EXIT_IS_DIRECTORY = 121
 _SHELL_EXIT_NOT_REGULAR = 122
 _SHELL_EXIT_PERMISSION = 113
+_SHELL_EXIT_INCOMPLETE = 105
 
 # Inspect each existing ancestor before `mkdir -p`; shell utilities' diagnostic wording is not portable.
 _SHELL_CHECK_PARENTS = (
@@ -308,6 +309,12 @@ _SHELL_CHECK_PARENTS = (
     f'if test -d "$parent"; then test -w "$parent" || exit {_SHELL_EXIT_PERMISSION}; break; fi; '
     'parent=${parent%/*}; [ -n "$parent" ] || parent=/; done; '
 )
+
+
+def _shell_check_size(path: str, size: int) -> str:
+    """Shell code that fails with `_SHELL_EXIT_INCOMPLETE` unless the file holds exactly `size` bytes."""
+    # A failed `wc` keeps its own status and message. Some `wc`s pad the number, which `test` accepts.
+    return f'size=$(wc -c < {shlex.quote(path)}) && {{ test "$size" -eq {size} || (exit {_SHELL_EXIT_INCOMPLETE}); }}'
 
 
 class _DamagedOutputError(WorkspaceError):
@@ -453,6 +460,8 @@ class _ShellFilesystem(SupportsFilesystem):
                 f'then status={_SHELL_EXIT_PERMISSION}; else '
                 f'if test -f {quoted_destination}; then cp {quoted_destination} {quoted_decoded}; fi && '
                 f'base64 -d < {quoted_temporary} > {quoted_decoded} '
+                # What is left of a staged file that lost a chunk can still decode.
+                f'&& {_shell_check_size(decoded_path, len(data))} '
                 f'&& mv -f {quoted_decoded} {quoted_destination}; '
                 f'status=$?; fi; rm -f {quoted_temporary} {quoted_decoded}; exit $status',
                 shell=True,
@@ -611,6 +620,8 @@ class _ShellFilesystem(SupportsFilesystem):
             raise OSError(f'not a regular file: {path!r}')
         if result.exit_code == _SHELL_EXIT_PERMISSION:
             raise PermissionError(path)
+        if result.exit_code == _SHELL_EXIT_INCOMPLETE:
+            raise WorkspaceError(f'the workspace lost part of the data while writing {path!r}; the file is unchanged')
         if missing and not await self.exists(path):
             raise FileNotFoundError(path)
         message = result.stderr.strip() or f'shell filesystem operation failed for {path!r}'
