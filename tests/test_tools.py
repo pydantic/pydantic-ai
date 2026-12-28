@@ -5925,7 +5925,7 @@ def test_args_validator_single_base_model_arg():
 def test_single_strict_base_model_arg_refuses_date_given_as_string():
     """A strict single model argument refuses a `date` given as a string, unlike a tool with several parameters.
 
-    This is a known inconsistency, tracked in https://github.com/pydantic/pydantic-ai/issues/19575, left in
+    This is a known inconsistency (https://github.com/pydantic/pydantic-ai/issues/19575), left in
     place because reading the argument as JSON would change results for tools whose
     `on_tool_validate_error` hooks repair refused arguments, and would change what recorded durable runs replay.
 
