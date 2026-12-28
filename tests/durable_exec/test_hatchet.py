@@ -2051,7 +2051,7 @@ async def test_computed_field_tool_argument_task_input_is_unchanged(app: App):
             )
         error = exc_info.value
         assert 'input_value' not in str(error)
-        assert {detail['input'] for detail in error.errors()} == {None}
+        assert {detail['input'] for detail in error.errors()} == {'[not shown]'}
         assert (error.__cause__, error.__context__) == (None, None)
 
 

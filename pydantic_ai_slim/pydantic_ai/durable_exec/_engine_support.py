@@ -96,7 +96,7 @@ def validate_leaving_out_inputs(validate: Callable[[], T], *, title: str) -> T:
 
 
 def _without_inputs(error: ValidationError, *, title: str) -> ValidationError:
-    """A copy of `error` without the input of each of its errors.
+    """A copy of `error` with a fixed text in place of the input of each of its errors.
 
     Each location and message stays as it is, including any part of the input it quotes, like a dict key.
     """
@@ -106,7 +106,8 @@ def _without_inputs(error: ValidationError, *, title: str) -> ValidationError:
 
 
 def _without_input(detail: ErrorDetails) -> InitErrorDetails:
-    rebuilt = InitErrorDetails(type=detail['type'], loc=detail['loc'], input=None)
+    # A fixed text, as a model the error reaches would read `None` as `null` it sent.
+    rebuilt = InitErrorDetails(type=detail['type'], loc=detail['loc'], input='[not shown]')
     if 'ctx' in detail:
         rebuilt['ctx'] = detail['ctx']
     try:
@@ -116,14 +117,14 @@ def _without_input(detail: ErrorDetails) -> InitErrorDetails:
     else:
         if check['msg'] == detail['msg']:
             return rebuilt
-    # A custom error's template is gone, so its message is the template.
-    # `PydanticCustomError` asks for literal strings, and the ones of an error at hand are only known at runtime.
+    # A custom error's template is gone, and its message as the template would have its placeholders filled in again.
+    # `PydanticCustomError` asks for a literal type, and the one of an error at hand is only known at runtime.
     custom = PydanticCustomError(
         detail['type'],  # pyright: ignore[reportArgumentType]
-        detail['msg'],  # pyright: ignore[reportArgumentType]
-        detail.get('ctx'),
+        '{message}',
+        {'message': detail['msg']},
     )
-    return InitErrorDetails(type=custom, loc=detail['loc'], input=None)
+    return InitErrorDetails(type=custom, loc=detail['loc'], input=rebuilt['input'])
 
 
 def without_rejected_computed_fields(

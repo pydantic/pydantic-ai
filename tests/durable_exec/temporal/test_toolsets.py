@@ -1048,7 +1048,7 @@ async def test_call_tool_in_activity_argument_error_leaves_out_the_input() -> No
 
     error = exc_info.value
     assert 'secret' not in str(error).lower()
-    assert [detail['input'] for detail in error.errors()] == [None]
+    assert [detail['input'] for detail in error.errors()] == ['[not shown]']
     assert (error.__cause__, error.__context__) == (None, None)
 
 

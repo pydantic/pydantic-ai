@@ -906,8 +906,8 @@ async def revalidate_function_call(
     against its schema with the context's validation context, so the tool receives the same
     Python values it would in-process.
 
-    A `ValidationError` leaves without the input of each error, as an engine records and logs it.
-    Its locations and messages stay as they are, including any part of the input they quote.
+    When validating them again fails, `str()`, `repr()`, the traceback and the chained errors of the
+    `ValidationError` hold no input, except in a location or a message.
     """
     tool = params.tool
     if tool is None:

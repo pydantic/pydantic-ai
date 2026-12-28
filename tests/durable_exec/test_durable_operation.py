@@ -153,6 +153,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tool_manager import ToolManager
 from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.toolsets import WrapperToolset
 from pydantic_ai.toolsets._dynamic import DynamicToolset
 from pydantic_ai.toolsets.combined import CombinedToolset
 from pydantic_ai.toolsets.external import TOOL_SCHEMA_VALIDATOR
@@ -3893,6 +3894,13 @@ def _mismatched_type_once(value: str) -> str:
     return value.upper()
 
 
+def _template_once(value: str) -> str:
+    """A custom error whose message quotes a value that holds its own placeholder."""
+    if value.startswith('checked: '):
+        raise PydanticCustomError('bad_template', 'Bad template: {value}', {'value': value})
+    return f'checked: {value}'
+
+
 class _Patient(BaseModel):
     name: Annotated[str, AfterValidator(_upper_once)]
 
@@ -3921,7 +3929,7 @@ _REVALIDATING_ENGINE = DurabilityEngineSpec(
 def _assert_holds_no_input(error: ValidationError) -> None:
     assert 'input_value' not in str(error)
     assert 'secret' not in str(error).lower().replace('secret_key', '')
-    assert [detail['input'] for detail in error.errors()] == [None] * error.error_count()
+    assert [detail['input'] for detail in error.errors()] == ['[not shown]'] * error.error_count()
     assert (error.__cause__, error.__context__) == (None, None)
 
 
@@ -3971,9 +3979,9 @@ mismatched
         [
             ('value_error', ('text',), ['error']),
             ('value_error', ('patients', 'secret_key', 'name'), ['error']),
-            ('not_{kind}', ('custom',), ['state']),
-            ('value_error', ('known',), []),
-            ('missing', ('mismatched',), []),
+            ('not_{kind}', ('custom',), ['message']),
+            ('value_error', ('known',), ['message']),
+            ('missing', ('mismatched',), ['message']),
         ]
     )
 
@@ -4010,6 +4018,61 @@ async def test_error_read_by_name_does_not_chain_the_alias_reading() -> None:
             engine_spec=_REVALIDATING_ENGINE,
         )
     assert exc_info.value.__context__ is None
+
+
+async def test_revalidation_error_does_not_fill_in_a_custom_message_again() -> None:
+    """Not a VCR test: the arguments are validated again without a model request. A message is kept as it was, even
+    when a value it quotes reads like one of its placeholders."""
+
+    def note(text: Annotated[str, AfterValidator(_template_once)]) -> str:
+        return text  # pragma: no cover
+
+    error = await _revalidation_error(note, {'text': 'Dear {value}, hi'})
+
+    message = 'Bad template: checked: Dear {value}, hi'
+    assert [(detail['type'], detail['msg'], detail.get('ctx')) for detail in error.errors()] == [
+        ('bad_template', message, {'message': message})
+    ]
+
+
+class _Revalidating(WrapperToolset[object]):
+    """Validates each call's arguments again, as a durable unit does, with the error reaching the run directly."""
+
+    async def call_tool(
+        self, name: str, tool_args: dict[str, Any], ctx: RunContext[object], tool: ToolsetTool[object]
+    ) -> object:
+        assert isinstance(self.wrapped, FunctionToolset)
+        params = await revalidate_function_call(
+            self.wrapped,
+            ToolsetCallToolParams(name, tool_args=tool_args, ctx=ctx, tool=None),
+            engine_spec=_REVALIDATING_ENGINE,
+        )
+        return await super().call_tool(name, params.tool_args, ctx, tool)  # pragma: no cover
+
+
+async def test_revalidation_error_retry_message_does_not_show_a_null_input() -> None:
+    """Not a VCR test: a `FunctionModel` calls the tool. The retry message the model gets back must not read as if it
+    had sent `null`."""
+
+    def note(text: Annotated[str, AfterValidator(_upper_once)]) -> str:
+        return text  # pragma: no cover
+
+    retries: list[ToolReturnPart] = []
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        retries.extend(part for part in messages[-1].parts if isinstance(part, ToolReturnPart))
+        if retries:
+            return ModelResponse(parts=[TextPart('gave up')])
+        return ModelResponse(parts=[ToolCallPart('note', {'text': 'secret'})])
+
+    agent = Agent(FunctionModel(model), toolsets=[_Revalidating(FunctionToolset[object]([note]))])
+    await agent.run('go')
+
+    [retry] = retries
+    assert retry.outcome == 'retried'
+    text = retry.model_response_str()
+    assert '"input":"[not shown]"' in text
+    assert 'secret' not in text.lower()
 
 
 class _Priced(BaseModel):
