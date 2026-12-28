@@ -290,15 +290,14 @@ async def test_page_content_loads_no_refused_url(
     assert 'GET /refused' not in server.requests
 
 
-async def test_page_script_walks_deeply_nested_shadow_roots(
-    policy: EgressPolicy, server: _Server, monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def test_page_script_walks_deeply_nested_shadow_roots(server: _Server, monkeypatch: pytest.MonkeyPatch) -> None:
     origin, _ = _urls(server, 307)
     rules = _rules('prefetch', f'http://127.0.0.1:{server.port}/refused')
     # A chain of hosts, each in the open shadow root of the next, added in one step beside a rule in the light DOM.
     # `setHTMLUnsafe` parses each root: a chain built with `attachShadow` loads far more slowly.
+    # 6000 levels: a walk that recurses per root ran out of stack in 30 of 30 loads here, and in none of 10 at 5000.
     page = (
-        "<body><script>let chain = document.createElement('i'); for (let i = 0; i < 7000; i++) { "
+        "<body><script>let chain = document.createElement('i'); for (let i = 0; i < 6000; i++) { "
         "const wrapper = document.createElement('section'); "
         "wrapper.setHTMLUnsafe('<div><template shadowrootmode=open></template></div>'); "
         'const host = wrapper.firstChild; host.shadowRoot.append(chain); chain = host; } '
@@ -306,7 +305,7 @@ async def test_page_script_walks_deeply_nested_shadow_roots(
         f"s.textContent = {json.dumps(rules)}; chain.style.display = 'none'; document.body.append(chain, s); "
         "document.title = 'built'</script>"
     )
-    async with _browser(policy, monkeypatch) as toolset:
+    async with _browser(_POLICIES['allowlist'], monkeypatch) as toolset:
         await toolset.navigate(f'{origin}/page?body={quote(page, safe="")}')
         built = await toolset.execute_js('document.title')
         # real-wait: Chromium gives no signal that it will not send a request

@@ -349,6 +349,8 @@ driver's `coreBundle.js` for `Service Worker registration blocked by Playwright`
 """
 
 # A parameter that keeps these APIs can be added if a user needs one.
+# The script's set of watched roots keeps it from walking a root again: without the set, content added around a
+# chain of nested roots re-walks the whole chain.
 _ENFORCED_POLICY_PAGE_SCRIPT = """
 delete self.RTCPeerConnection;
 delete self.webkitRTCPeerConnection;
@@ -450,6 +452,7 @@ delete self.IdentityProvider;
   watch(document);
   Element.prototype.attachShadow = function (options) {
     const root = apply(attach, this, [options]);
+    apply(addWatched, watched, [root]);
     watch(root);
     return root;
   };
