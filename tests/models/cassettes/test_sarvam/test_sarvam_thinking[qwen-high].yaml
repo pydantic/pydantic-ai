@@ -58,8 +58,8 @@ interactions:
         - index: 0
           message:
             content: |-
-              
-              
+
+
               391
             refusal: null
             role: assistant

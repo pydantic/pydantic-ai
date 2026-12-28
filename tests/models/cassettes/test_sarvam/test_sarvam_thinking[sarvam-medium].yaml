@@ -58,15 +58,15 @@ interactions:
         - index: 0
           message:
             content: |-
-              
+
               391
             refusal: null
             role: assistant
             reasoning_content: |-
               The user wants me to calculate 17 * 23 and reply with just the number.
-              
+
               17 * 23 = 17 * (20 + 3) = 340 + 51 = 391.
-              
+
               I need to reply with just the number, no extra text.
           finish_reason: stop
           logprobs: null

@@ -63,8 +63,8 @@ interactions:
         - index: 0
           message:
             content: |-
-              
-              
+
+
               Kiwi
             refusal: null
             role: assistant

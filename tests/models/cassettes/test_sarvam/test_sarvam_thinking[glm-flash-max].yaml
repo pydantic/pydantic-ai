@@ -62,7 +62,7 @@ interactions:
             role: assistant
             reasoning_content: |-
               17 * 23 = 391
-              
+
               Let me verify: 17 * 23 = 17 * 20 + 17 * 3 = 340 + 51 = 391. Correct.
           finish_reason: stop
           logprobs: null

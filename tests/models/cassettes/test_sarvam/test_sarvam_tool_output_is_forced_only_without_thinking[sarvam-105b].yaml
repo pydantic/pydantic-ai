@@ -94,7 +94,7 @@ interactions:
             role: assistant
             reasoning_content: |-
               The user wants me to order 3 mangoes. I need to use the final_result function to provide the result. The function takes an item with name and quantity.
-              
+
               So I should call final_result with name "mangoes" and quantity 3.
           finish_reason: tool_calls
           logprobs: null
@@ -205,13 +205,13 @@ interactions:
             role: assistant
             reasoning_content: |-
               The user wants to order 3 mangoes. I need to use the final_result tool to return the order. Looking at the tool definition, it expects an object with "name" and "quantity" properties.
-              
+
               So I should call final_result with:
               - name: "mangoes"
               - quantity: 3
-              
+
               Wait, the user said "Order 3 mangoes." This is a straightforward request. I need to use the final_result tool.
-              
+
               Let me check the schema:
               {
                 "name": "final_result",
@@ -225,7 +225,7 @@ interactions:
                   "type": "object"
                 }
               }
-              
+
               And Item is:
               {
                 "properties": {
@@ -235,7 +235,7 @@ interactions:
                 "required": ["name", "quantity"],
                 "type": "object"
               }
-              
+
               So I need to pass:
               {
                 "item": {
@@ -243,7 +243,7 @@ interactions:
                   "quantity": 3
                 }
               }
-              
+
               Actually, looking at the strict parameter and the function call format. I should output the function call.
           finish_reason: tool_calls
           logprobs: null
