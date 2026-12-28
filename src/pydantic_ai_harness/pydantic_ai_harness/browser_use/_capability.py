@@ -215,7 +215,8 @@ class BrowserUse(AbstractCapability[AgentDepsT]):
     """How long a browser session lives.
 
     `'call'` (the default) gives every `browse_web` call a fresh session and
-    kills it when the call ends, so concurrent calls run in parallel -- one
+    kills it when the call ends, so concurrent calls run in parallel. Unless they
+    share a `cdp_url`, concurrent calls each drive their own browser -- one
     browser process each, with the memory that implies. `'agent'` keeps one
     session alive across calls -- tabs, logins, and page state carry over, and
     calls are serialized on the shared browser -- until `aclose()` is called
@@ -229,9 +230,10 @@ class BrowserUse(AbstractCapability[AgentDepsT]):
 
     Points the session at a remote browser, e.g. a container or a hosted
     browser service. When set, it overrides the `browser_profile`'s own
-    `cdp_url`. Ending a call disconnects from an attached browser rather than
-    terminating it: browser-use only kills a browser process it launched
-    itself, so a browser you manage survives `'call'` scope.
+    `cdp_url`. Ending a call disconnects from a browser you run yourself rather
+    than terminating it (browser-use only kills a browser process it launched
+    itself), so that browser survives `'call'` scope. A browser hosted by
+    Browser Use Cloud is stopped when the call ends.
 
     Kept out of `repr()` because hosted endpoints can include credentials.
     """

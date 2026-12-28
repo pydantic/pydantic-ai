@@ -250,9 +250,9 @@ domain, so add `allowed_domains` to bound where such a request can go.
 - **One session per call** by default; cleanup is attempted in a `finally`,
   including after an exception or cancelled run. Cleanup failures and the
   30-second cleanup timeout are logged; the session is retained for another
-  attempt before the next call or by `aclose()`. Concurrent calls each drive
-  their own browser, so N calls in flight means N Chromium processes and their
-  memory. See
+  attempt before the next call or by `aclose()`. Unless they share a
+  `cdp_url`, concurrent calls each drive their own browser, so N calls in flight
+  means N Chromium processes and their memory. See
   [Session reuse](#session-reuse) for the shared alternative, which serializes
   calls on one browser.
 - **Domain allowlist.** `allowed_domains` is enforced by browser-use's
@@ -297,9 +297,10 @@ domain, so add `allowed_domains` to bound where such a request can go.
   "prefer the English version of pages").
 - **Remote browsers.** `cdp_url` attaches the session to an existing Chromium
   (a container, a hosted browser service) instead of launching one locally.
-  Ending a call disconnects from an attached browser rather than terminating
-  it (browser-use only kills a browser process it launched itself), so a
-  browser you manage survives `'call'` scope.
+  Ending a call disconnects from a browser you run yourself rather than
+  terminating it (browser-use only kills a browser process it launched itself),
+  so that browser survives `'call'` scope. A browser hosted by Browser Use Cloud
+  is stopped when the call ends.
 - **Telemetry.** browser-use reports every agent run to its PostHog project by
   default, including the task, the visited URLs, and the final result. The
   capability turns that per-run event off for its own agents without touching
@@ -326,10 +327,15 @@ For `BrowserUse`:
 - `'call'` (the default): every `browse_web` call gets a fresh session, killed
   when the call ends when cleanup succeeds. Batched calls run concurrently. With
   a browser the call launches, no browser state carries over, unless
-  `browser_profile` keeps it, such as with a `user_data_dir`. With `cdp_url`,
-  every call attaches to the same running browser, so calls sharing a `cdp_url`
-  are not isolated from each other: they share its cookies, logins and tabs. An
-  application serving several users needs a separate browser for each.
+  `browser_profile` keeps it, such as with a `user_data_dir`. Leave
+  `user_data_dir` unset rather than passing `None`: with `None`, launched calls
+  share one temporary profile.
+
+  With `cdp_url`, every call attaches to the same running browser, so calls
+  sharing a `cdp_url` are not isolated from each other: they share its cookies,
+  logins and tabs. Calls that run at the same time can work in the same tab, and
+  one call can close tabs another opened. Give each concurrent call, and each
+  user, a browser of its own.
 - `'agent'`: one session is kept alive and reused across calls; tabs,
   logins, and page state carry over, and `browse_web` is registered as a
   [sequential tool](../tools-advanced.md#parallel-tool-calls-concurrency) so
@@ -361,7 +367,8 @@ Temporal, DBOS, or Prefect: its live browser session and lock cannot survive an
 activity, process, or replay boundary, so the capability refuses any durable
 engine in that scope with a `UserError` when the agent is built. If composing
 this capability with durable execution, use the default `'call'` scope so each
-tool invocation owns its browser. Under an engine that runs tools in another process, such as
+tool invocation owns its browser, unless `cdp_url` points them at a shared
+one. Under an engine that runs tools in another process, such as
 Temporal or Hatchet, also set `llm`: the tool's unit has no run's model for the
 browser agent, so the capability refuses it otherwise. Under DBOS,
 `browse_web` runs outside a recorded step, so recovering a workflow runs the
