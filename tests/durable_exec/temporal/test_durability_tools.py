@@ -1241,7 +1241,7 @@ async def _drain_events(ctx: RunContext[None], stream: AsyncIterable[AgentStream
         pass
 
 
-def _refund_status() -> str:
+def refund_status() -> str:
     return 'refunded'
 
 
@@ -1250,7 +1250,7 @@ _streamed_unload_agent = Agent(
     name='durability_streamed_unload_agent',
     deps_type=NoneType,
     capabilities=[
-        Capability(id='refunds', description='Refunds.', tools=[_refund_status], defer_loading=True),
+        Capability(id='refunds', description='Refunds.', tools=[refund_status], defer_loading=True),
         _streamed_unload_hooks,
         TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG, event_stream_handler=_drain_events),
     ],
@@ -1316,7 +1316,11 @@ async def test_durability_applies_an_unload_before_a_streamed_retry_behind_a_pat
     history = await handle.fetch_history()
     tool_call = 'agent__durability_streamed_unload_agent__toolset__refunds__call_tool'
     assert (tool_call in scheduled_activity_types(history)) is not patched
-    assert ('refunded' in returns) is not patched
+    refusal = (
+        "Tool 'refund_status' is not available yet: it belongs to capability 'refunds'. Call `load_capability` for it "
+        "first, then call the tool again once you've read the capability's instructions."
+    )
+    assert returns == ([refusal] if patched else ['refunded'])
 
     replayer = Replayer(
         workflows=[StreamedUnloadWorkflow],
