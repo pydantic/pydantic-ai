@@ -32,7 +32,7 @@ Verify that the PR links an issue.
     `@durable_operation`. An in-memory default is fine; a process-local registry the user can't replace is not.
   - I/O goes through a `@durable_operation`, `ctx.workspace`, or the `get_tools()` and tool calls of an owned
     `MCPToolset` or `DynamicToolset`. It never happens in `__init__`, `for_run` or a `DynamicToolset` factory, or
-    directly in a hook or a `FunctionToolset` tool.
+    directly in a hook, an instruction function or a `FunctionToolset` tool.
 - The change states what it emits to OpenTelemetry. A decision point an operator
   needs (a refusal, a budget stop, a rewritten history) carries a span from
   `ctx.instrumentation.record_decision` or `ctx.instrumentation.open_span`, not from
@@ -130,10 +130,10 @@ README, or source code.
 - Error paths and important option combinations are covered.
 - For a stateful capability, or one that overrides `for_run`, require a public
   `Agent` durability-composition test for every supported wrapper or an
-  explicit, tested incompatibility, and, for a capability with per-run scoped
-  options, a test that runs one shared `Agent` concurrently across tenants
-  (`asyncio.gather`). Mocked lifecycle tests alone do not
+  explicit, tested incompatibility. Mocked lifecycle tests alone do not
   establish state continuity across activity, process, or replay boundaries.
+- For a capability with options that vary per run, a test runs one shared `Agent`
+  concurrently across tenants (`asyncio.gather`).
 - Relevant protocol-shaped output is snapshotted.
 - **Harness cassettes are re-recorded on composition change.** When a packaged
   harness has a recorded end-to-end integration test that runs it against a real

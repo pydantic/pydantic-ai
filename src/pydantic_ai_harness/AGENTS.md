@@ -159,9 +159,11 @@ say so in its docs and test the incompatibility (see the Tests section of `agent
   the user can't replace is not.
 - **Do I/O only where a durable engine records it:** in a `@durable_operation`, through `ctx.workspace`, or in the
   `get_tools()` and tool calls of an owned `MCPToolset` or `DynamicToolset` with a stable `id`. Never do I/O in
-  `__init__`, `for_run` or a `DynamicToolset` factory, or directly in a hook (including `on_activate`) or a function
-  tool on a `FunctionToolset`. Hooks run in workflow code and again on replay, and DBOS runs those function tools
-  there too.
+  `__init__`, `for_run` or a `DynamicToolset` factory, or directly in a hook (including `on_activate` and
+  `prepare_tools`), an instruction function or a function tool on a `FunctionToolset`. Hooks and instruction functions
+  run in workflow code and again on replay, and DBOS runs those function tools there too. An instruction function that
+  needs I/O can itself be a `@durable_operation`. The "Durable execution" section of
+  `agent_docs/capability-conformance.md` at the repository root has the full requirements.
 - **Test isolation.** If the capability has options that vary per run, run one shared `Agent` for several tenants
   concurrently (`asyncio.gather`). If it is stateful or overrides `for_run`, test it under each supported durability
   wrapper.

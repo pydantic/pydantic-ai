@@ -215,7 +215,7 @@ A capability may be deferred (`defer_loading=True`), so it can be loaded mid-run
 
 - Put resources in a toolset the capability owns, whose `__aenter__`/`__aexit__` the framework times by activation, or start them on first use and release them in `on_deactivate` or the owned toolset's `__aexit__`. Don't start them in `__init__`, `for_run`, `before_run` or `wrap_run`. A failure to enter an owned toolset when the model loads the capability becomes a readable load failure.
 - `before_run` is a check, not setup. It never runs for a capability loaded mid-run, so whatever the tools need must also work without it. Setup and teardown that must work then go in `on_activate`/`on_deactivate`.
-- Instructions that need I/O go in the capability's own instructions; a deferred capability's are resolved at the load.
+- Instructions that need I/O go in the capability's own instructions; a deferred capability's are resolved at the load. Do that I/O in a `@durable_operation`, because instruction functions run in workflow code.
 - Don't wait inside a hook for the capability to be loaded: a deferred capability's per-step hooks are skipped until it's active. In a toolset's `prepare` callback or another capability's hooks, check the deferred capability's ID, for example `'ledger' in ctx.active_capability_ids`.
 - State that changes during a run lives in a `CapabilityState`, not on the capability instance or the copy `for_run` returns.
 
