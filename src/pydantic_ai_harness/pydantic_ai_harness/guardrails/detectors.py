@@ -293,6 +293,31 @@ def _require_text(value: object) -> str:
     return value
 
 
+_GAP_CHARS = ' -'
+"""Characters a pattern may allow between the printed parts of one value."""
+
+
+def _recovered_span(candidate: str, pattern: re.Pattern[str], valid: Callable[[str], bool]) -> tuple[int, int] | None:
+    """The span of `candidate` holding the value a greedy match widened past, if there is one.
+
+    A digit group or a word beside a card number or IBAN widens what the pattern matches,
+    and the validator then rejects a candidate that does hold a real value, as a date after
+    a card number does. Cut the candidate where its parts meet and keep the longest piece
+    that still matches and validates, trying the piece at the start first. Only a pattern
+    with a validator recovers, and only inside the one match that failed.
+    """
+    cuts = [index for index, character in enumerate(candidate) if character in _GAP_CHARS]
+    for cut in reversed(cuts):
+        piece = candidate[:cut]
+        if piece and pattern.fullmatch(piece) and valid(piece):
+            return 0, cut
+    for cut in cuts:
+        piece = candidate[cut + 1 :]
+        if piece and pattern.fullmatch(piece) and valid(piece):
+            return cut + 1, len(candidate)
+    return None
+
+
 def _spans(
     text: str,
     folding: tuple[str, FoldMap],
@@ -305,12 +330,22 @@ def _spans(
     """
     folded, fold_map = folding
 
-    def found(source: str) -> list[re.Match[str]]:
-        return [m for m in pattern.finditer(source) if m.end() > m.start() and (valid is None or valid(m.group()))]
+    def found(source: str) -> list[tuple[int, int]]:
+        spans: list[tuple[int, int]] = []
+        for match in pattern.finditer(source):
+            if match.end() <= match.start():
+                continue
+            if valid is None or valid(match.group()):
+                spans.append(match.span())
+                continue
+            recovered = _recovered_span(match.group(), pattern, valid)
+            if recovered is not None:
+                spans.append((match.start() + recovered[0], match.start() + recovered[1]))
+        return spans
 
-    spans = [m.span() for m in found(text)]
+    spans = found(text)
     if folded != text:
-        spans += [fold_map.source(*m.span()) for m in found(folded)]
+        spans += [fold_map.source(*span) for span in found(folded)]
     return spans
 
 
