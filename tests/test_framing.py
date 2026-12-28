@@ -16,7 +16,7 @@ import unicodedata
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Literal, get_args
+from typing import Literal, NoReturn, get_args
 
 import pytest
 from inline_snapshot import snapshot
@@ -755,6 +755,30 @@ def test_text_nfkc_leaves_as_it_is_skips_the_cut_and_nfkc(monkeypatch: pytest.Mo
     assert lookalike_tags('<system' + '\u05b0' * 40 + '>') == []
 
     assert normalized == []
+
+
+def test_text_without_combining_marks_skips_the_cut(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Text NFKC changes for another character, such as the "…" common in prose and code, isn't matched against marks.
+
+    Matching the class of marks at every character took most of the time spent checking a history of source files.
+    """
+
+    def no_cut() -> NoReturn:
+        raise AssertionError('text without a combining mark was matched against them')  # pragma: no cover
+
+    monkeypatch.setattr(_framing, '_long_combining_runs', no_cut)
+
+    assert lookalike_tags('Loading… <ｓｙｓｔｅｍ> 你好') == ['system']
+
+
+@pytest.mark.parametrize(
+    'text',
+    ['é<sys\u200btem>', 'é<\u0455ystem>', 'é&l\u200bt;system>', 'é\uff06lt;system>', '&lt;system>'],
+    ids=['format character', 'confusable', 'split entity', 'full-width ampersand', 'ascii entity'],
+)
+def test_each_folding_step_still_runs_for_text_that_needs_it(text: str) -> None:
+    """The steps are skipped by the characters a text holds, so each one alone must be enough to have its step run."""
+    assert lookalike_tags(text) == ['system']
 
 
 def _only_combining_marks(char: str) -> bool:
