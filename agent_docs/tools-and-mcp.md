@@ -123,7 +123,6 @@ Each rule names its source. A PR that changes one changes documented behavior.
 - `$ref` inlining is bounded by `MAX_INLINED_SCHEMA_VALUES` and raises `InlinedSchemaTooLargeError` (#12377).
 - A local JSON-pointer `$ref` token is matched as written first, and percent-decoded only when no name matches it, so a name that spells `%XX` literally keeps resolving. `resolve_json_pointer(..., as_written=True)` checks a `$ref` a provider will match by its spelling (`definition_key`, #13009).
 - Never respell a `$ref` that goes out. When inlining keeps one that only matches percent-decoded, copy the definition under the `$ref`'s spelling: a new name for the `$ref` can decode to a different definition (#18375).
-- `InlineDefsJsonSchemaTransformer` and its subclasses drop each `discriminator.mapping` entry that would no longer name the definition it named in the input, and keep `propertyName`, which `TestModel` reads (#20448). Other inlining transformers leave `mapping` as written, as does `StructuredDict` when built: Fish Audio compares a stored tool schema with a new one, `mapping` included.
 - `StructuredDict(validate=True)` matches schema `pattern`s with pydantic-core's linear-time regex engine, never Python's `re` (`_json_schema_validation.py`, #14456).
 
 ## Known failure classes

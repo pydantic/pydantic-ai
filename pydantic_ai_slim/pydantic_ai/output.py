@@ -12,7 +12,7 @@ from pydantic_core import core_schema
 from typing_extensions import TypeAliasType, TypeForm, TypeVar
 
 from . import _utils, exceptions
-from ._json_schema import StructuredDictJsonSchemaTransformer, require_rubric_scale
+from ._json_schema import InlineDefsJsonSchemaTransformer, require_rubric_scale
 from ._json_schema_validation import json_schema_validator
 from ._removed_names import removed_names_getattr
 from ._run_context import RunContext
@@ -461,7 +461,7 @@ def StructuredDict(
     # Pydantic `TypeAdapter` fails when `object.__get_pydantic_json_schema__` has `$defs`, so we inline them
     # See https://github.com/pydantic/pydantic/issues/12145
     if '$defs' in json_schema:
-        json_schema = StructuredDictJsonSchemaTransformer(json_schema).walk()
+        json_schema = InlineDefsJsonSchemaTransformer(json_schema).walk()
         if '$defs' in json_schema:
             raise exceptions.UserError(
                 '`StructuredDict` does not currently support recursive `$ref`s and `$defs`. See https://github.com/pydantic/pydantic/issues/12145 for more information.'
