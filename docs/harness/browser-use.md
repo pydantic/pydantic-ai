@@ -324,8 +324,12 @@ one tool call, `'run'` is one agent run, and `'agent'` is across the agent's run
 For `BrowserUse`:
 
 - `'call'` (the default): every `browse_web` call gets a fresh session, killed
-  when the call ends when cleanup succeeds. No browser state carries over, and
-  batched calls run concurrently.
+  when the call ends when cleanup succeeds. Batched calls run concurrently. With
+  a browser the call launches, no browser state carries over, unless
+  `browser_profile` keeps it, such as with a `user_data_dir`. With `cdp_url`,
+  every call attaches to the same running browser, so calls sharing a `cdp_url`
+  are not isolated from each other: they share its cookies, logins and tabs. An
+  application serving several users needs a separate browser for each.
 - `'agent'`: one session is kept alive and reused across calls; tabs,
   logins, and page state carry over, and `browse_web` is registered as a
   [sequential tool](../tools-advanced.md#parallel-tool-calls-concurrency) so
