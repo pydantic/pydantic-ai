@@ -915,3 +915,55 @@ async def test_join_waits_for_every_item_mapped_from_a_step():
 
     assert run.output is not None
     assert sorted(run.output) == [1, 2, 3]
+
+
+async def test_iter_exit_waits_for_running_step_after_caller_timeout():
+    """A caller's own timeout, caught inside the block, leaves the step running and exit waits for it."""
+    g = GraphBuilder(output_type=int)
+    finished = anyio.Event()
+    caller = anyio.CancelScope()
+
+    @g.step
+    async def work(ctx: StepContext[None, None, None]) -> int:
+        caller.cancel()  # stands in for the caller's own timeout firing while it waits for this step
+        await anyio.wait_all_tasks_blocked()  # returns once the block's exit is waiting for this step
+        finished.set()
+        return 1
+
+    g.add(g.edge_from(g.start_node).to(work), g.edge_from(work).to(g.end_node))
+
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        async with g.build().iter() as run:
+            with caller:
+                async for _event in run:
+                    pass
+            assert not finished.is_set()
+        assert finished.is_set()
+
+
+async def test_iter_outer_cancel_stops_step_after_caller_timeout():
+    """Cancelling a scope around the block stops a step that would otherwise keep exit waiting."""
+    g = GraphBuilder(output_type=int)
+    cancelled = anyio.Event()
+    caller = anyio.CancelScope()
+
+    @g.step
+    async def work(ctx: StepContext[None, None, None]) -> int:
+        try:
+            caller.cancel()
+            await anyio.sleep_forever()
+            return 1  # pragma: no cover
+        finally:
+            cancelled.set()
+
+    g.add(g.edge_from(g.start_node).to(work), g.edge_from(work).to(g.end_node))
+
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        with anyio.CancelScope() as outer:
+            async with g.build().iter() as run:
+                with caller:
+                    async for _event in run:
+                        pass
+                outer.cancel()
+    assert outer.cancelled_caught
+    assert cancelled.is_set()
