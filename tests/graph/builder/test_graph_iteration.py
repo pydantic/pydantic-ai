@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from typing import Any
@@ -937,6 +938,51 @@ async def test_iter_exit_waits_for_running_step_after_caller_timeout():
             with caller:
                 async for _event in run:
                     pass
+            assert not finished.is_set()
+        assert finished.is_set()
+
+
+@pytest.mark.parametrize('source', ['step', 'reducer'])
+async def test_iter_exit_waits_for_running_step_after_cancelled_error(source: str):
+    """A `CancelledError` from a step or reducer that ends the run leaves a parallel step running, and exit waits."""
+    g = GraphBuilder(output_type=list[int])
+    started = anyio.Event()
+    release = anyio.Event()
+    finished = anyio.Event()
+
+    @g.step
+    async def wait(ctx: StepContext[None, None, None]) -> int:
+        started.set()
+        await release.wait()
+        finished.set()
+        return 1
+
+    @g.step
+    async def other(ctx: StepContext[None, None, None]) -> int:
+        await started.wait()
+        if source == 'step':
+            raise asyncio.CancelledError
+        return 1
+
+    def reduce(current: list[int], inputs: int) -> list[int]:
+        raise asyncio.CancelledError
+
+    join = g.join(reduce, initial_factory=list[int])
+    g.add(
+        g.edge_from(g.start_node).to(wait, other),
+        g.edge_from(wait, other).to(join),
+        g.edge_from(join).to(g.end_node),
+    )
+
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        async with g.build().iter() as run:
+            with pytest.raises(asyncio.CancelledError):
+                async for _event in run:
+                    pass
+            if source == 'step':
+                with pytest.raises(asyncio.CancelledError):
+                    await run.next()
+            release.set()
             assert not finished.is_set()
         assert finished.is_set()
 
