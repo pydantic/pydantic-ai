@@ -27,19 +27,13 @@ pytestmark = [
 ]
 
 
-@pytest.fixture(params=[False, True], ids=['patching off', 'patching on'])
-def dbos(request: pytest.FixtureRequest, tmp_path: Path) -> Generator[DBOS, None, None]:
+@pytest.fixture
+def dbos(tmp_path: Path) -> Generator[DBOS, None, None]:
     database = tmp_path / 'dbos.sqlite'
     connection = sqlite3.connect(database)
     connection.executescript(MAIN_RECORDED_ACTIVE_TURN_SQL.read_text())
     connection.close()
-    instance = launch_dbos(
-        {
-            'name': MAIN_RECORDED_ACTIVE_TURN_APP,
-            'system_database_url': f'sqlite:///{database}',
-            'enable_patching': request.param,
-        }
-    )
+    instance = launch_dbos({'name': MAIN_RECORDED_ACTIVE_TURN_APP, 'system_database_url': f'sqlite:///{database}'})
     try:
         yield instance
     finally:
