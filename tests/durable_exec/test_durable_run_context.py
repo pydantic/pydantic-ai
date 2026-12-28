@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import copy
+import itertools
 import json
 import warnings
 from collections import OrderedDict
@@ -819,6 +820,66 @@ def doubled_default_alias_kwargs(
     pass
 
 
+_LIMITS = itertools.count(100)
+
+
+def factory_alias_kwargs(
+    limit: Annotated[int, Field(alias='maxItems', default_factory=lambda: next(_LIMITS))], **filters: int
+) -> None:
+    pass
+
+
+def secret_alias_kwargs(
+    token: Annotated[SecretStr, Field(alias='apiToken')] = SecretStr('unset'), **filters: int
+) -> None:
+    pass
+
+
+def _take_all(value: dict[str, int]) -> dict[str, int]:
+    taken = dict(value)
+    value.clear()
+    return taken
+
+
+def mutating_alias_kwargs(
+    page: Annotated[dict[str, int], BeforeValidator(_take_all), Field(alias='pageArgs')] = {}, **filters: Any
+) -> None:
+    pass
+
+
+async def _revalidate_after_json(
+    function: Callable[..., None], model_args: dict[str, Any]
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The validated arguments of a call, and what the unit reads after they cross as JSON."""
+    toolset = FunctionToolset[None]([function])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))[function.__name__]
+    validated = tool.args_validator.validate_python(model_args)
+    dumped = toolset.tools[function.__name__].function_schema.dump_json_parameters(
+        validated, by_alias=True, round_trip=False
+    )
+    sent = JSON_CODEC.load(dict[str, Any], JSON_CODEC.dump(dict[str, Any], dumped))
+
+    params = ToolsetCallToolParams(function.__name__, tool_args=sent, ctx=ctx, tool=tool)
+    return validated, (await revalidate_function_call(toolset, params, engine_spec=SPEC)).tool_args
+
+
+def swapped_aliases(a: Annotated[int, Field(alias='b')], b: Annotated[int, Field(alias='a')]) -> None:
+    pass
+
+
+def swapped_aliases_kwargs(
+    a: Annotated[int, Field(alias='b')] = 1, b: Annotated[int, Field(alias='a')] = 2, **filters: int
+) -> None:
+    pass
+
+
+def doubled_alias_is_a_parameter_name(
+    first: Annotated[int, AfterValidator(_double), Field(alias='second')], second: int, **filters: int
+) -> None:
+    pass
+
+
 @pytest.mark.parametrize(
     'function,model_args',
     [
@@ -826,6 +887,7 @@ def doubled_default_alias_kwargs(
         pytest.param(limit_alias_kwargs, {'maxItems': 3, 'limit': 7}, id='default-and-name-in-kwargs'),
         pytest.param(limit_alias_choices_kwargs, {'top': 3}, id='alias-choices'),
         pytest.param(limit_alias_choices_kwargs, {'maxItems': 3, 'top': 4}, id='other-choice-in-kwargs'),
+        pytest.param(limit_alias_choices_kwargs, {'maxItems': 3, 'top': 3}, id='equal-other-choice-in-kwargs'),
         pytest.param(limit_alias_path_kwargs, {'page': {'size': 3}}, id='alias-path'),
         pytest.param(limit_alias_kwargs, {'year': 2024}, id='omitted'),
         pytest.param(limit_alias_kwargs, {'maxItems': 10}, id='sent-the-default'),
@@ -833,6 +895,12 @@ def doubled_default_alias_kwargs(
         pytest.param(limit_alias, {'maxItems': 3}, id='no-kwargs'),
         pytest.param(alias_is_a_parameter_name, {'second': 5}, id='alias-is-a-parameter-name'),
         pytest.param(doubled_default_alias_kwargs, {}, id='omitted-default-with-validator'),
+        pytest.param(factory_alias_kwargs, {'year': 2024}, id='omitted-default-factory'),
+        pytest.param(secret_alias_kwargs, {'apiToken': 'hunter2'}, id='secret'),
+        pytest.param(mutating_alias_kwargs, {'pageArgs': {'size': 3}}, id='before-validator-mutates-its-input'),
+        pytest.param(swapped_aliases, {'b': 1, 'a': 2}, id='swapped-aliases'),
+        pytest.param(swapped_aliases_kwargs, {'b': 1, 'a': 2}, id='swapped-aliases-kwargs'),
+        pytest.param(doubled_alias_is_a_parameter_name, {'second': 5}, id='alias-is-a-parameter-name-with-validator'),
     ],
 )
 async def test_revalidate_function_call_reads_each_argument_from_the_key_it_was_sent_under(
@@ -842,14 +910,139 @@ async def test_revalidate_function_call_reads_each_argument_from_the_key_it_was_
 
     Not a VCR test: no model request is involved.
     """
-    toolset = FunctionToolset[None]([function])
-    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
-    tool = (await toolset.get_tools(ctx))[function.__name__]
-    validated = tool.args_validator.validate_python(model_args)
-    sent = JSON_CODEC.load(dict[str, Any], JSON_CODEC.dump(dict[str, Any], validated))
+    validated, revalidated = await _revalidate_after_json(function, model_args)
+    assert revalidated == validated
 
-    params = ToolsetCallToolParams(function.__name__, tool_args=sent, ctx=ctx, tool=tool)
-    assert (await revalidate_function_call(toolset, params, engine_spec=SPEC)).tool_args == validated
+
+def _reject_second_pass(value: str) -> str:
+    if value.isupper():
+        raise ValueError('already normalized')
+    return value.upper()
+
+
+def _crash_on_second_pass(value: str) -> str:
+    if value.isupper():
+        raise RuntimeError('already normalized')
+    return value.upper()
+
+
+def rejecting_alias_kwargs(
+    name: Annotated[str, AfterValidator(_reject_second_pass), Field(alias='userName')] = 'unset', **filters: int
+) -> None:
+    pass
+
+
+def crashing_alias_kwargs(
+    name: Annotated[str, AfterValidator(_crash_on_second_pass), Field(alias='userName')] = 'unset', **filters: int
+) -> None:
+    pass
+
+
+class Unserializable(BaseModel):
+    name: str
+
+    @field_serializer('name')
+    def fail(self, value: str) -> str:
+        raise RuntimeError('cannot serialize')
+
+
+def unserializable_alias_kwargs(
+    item: Annotated[Unserializable, Field(alias='theItem', default_factory=lambda: Unserializable(name='unset'))],
+    **filters: Any,
+) -> None:
+    pass
+
+
+_RECORDED: list[int] = []
+
+
+def _record(value: int) -> int:
+    _RECORDED.append(value)
+    return value
+
+
+def recording_alias_kwargs(
+    limit: Annotated[int, AfterValidator(_record), Field(alias='maxItems')] = 10, **filters: int
+) -> None:
+    pass
+
+
+@pytest.mark.parametrize(
+    'function,model_args,default',
+    [
+        pytest.param(rejecting_alias_kwargs, {'userName': 'ada'}, {'name': 'unset'}, id='second-pass-rejects'),
+        pytest.param(crashing_alias_kwargs, {'userName': 'ada'}, {'name': 'unset'}, id='second-pass-crashes'),
+        pytest.param(doubled_default_alias_kwargs, {'maxItems': 3}, {'limit': 10}, id='second-pass-changes-value'),
+    ],
+)
+async def test_revalidate_function_call_keeps_the_alias_reading_it_cannot_correct(
+    function: Callable[..., None], model_args: dict[str, Any], default: dict[str, Any]
+):
+    """Reading by name runs the user's validators again, so its value is taken only when it dumps back as sent.
+
+    Not a VCR test: no model request is involved.
+    """
+    _, revalidated = await _revalidate_after_json(function, model_args)
+    assert revalidated == default
+
+
+async def test_revalidate_function_call_keeps_the_alias_reading_when_a_serializer_fails():
+    """A serializer that raises leaves the call as the alias reading gives it.
+
+    Not a VCR test: no model request is involved.
+    """
+    toolset = FunctionToolset[None]([unserializable_alias_kwargs])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['unserializable_alias_kwargs']
+
+    params = ToolsetCallToolParams(
+        'unserializable_alias_kwargs', tool_args={'item': {'name': 'Ada'}}, ctx=ctx, tool=tool
+    )
+    revalidated = await revalidate_function_call(toolset, params, engine_spec=SPEC)
+    assert revalidated.tool_args == {'item': Unserializable(name='unset')}
+
+
+async def test_revalidate_function_call_runs_validators_once_when_the_alias_reading_is_right():
+    """An omitted argument is read right by alias, so its validator doesn't run again.
+
+    Not a VCR test: no model request is involved.
+    """
+    _RECORDED.clear()
+    validated, revalidated = await _revalidate_after_json(recording_alias_kwargs, {'year': 2024})
+    assert revalidated == validated
+    assert _RECORDED == []
+
+
+_SERIALIZED: list[str] = []
+
+
+class Recorded(BaseModel):
+    name: str
+
+    @field_serializer('name')
+    def record(self, value: str) -> str:
+        _SERIALIZED.append(value)
+        return value
+
+
+def aliased_without_kwargs(item: Annotated[Recorded, Field(alias='theItem')]) -> None:
+    pass
+
+
+async def test_revalidate_function_call_dumps_nothing_where_the_alias_reading_cannot_be_wrong():
+    """Without `**kwargs` or an alias naming another parameter, revalidation runs no serializer.
+
+    Not a VCR test: no model request is involved.
+    """
+    _SERIALIZED.clear()
+    toolset = FunctionToolset[None]([aliased_without_kwargs])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['aliased_without_kwargs']
+
+    params = ToolsetCallToolParams('aliased_without_kwargs', tool_args={'item': {'name': 'Ada'}}, ctx=ctx, tool=tool)
+    revalidated = await revalidate_function_call(toolset, params, engine_spec=SPEC)
+    assert revalidated.tool_args == {'item': Recorded(name='Ada')}
+    assert _SERIALIZED == []
 
 
 class Creds(BaseModel):

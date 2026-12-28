@@ -88,6 +88,11 @@ class FunctionSchema:
     """
     positional_fields: list[str] = field(default_factory=list[str])
     var_positional_field: str | None = None
+    _alias_reading_can_be_wrong: bool = False
+    """Whether `validator` can accept name-keyed arguments and read a wrong value from them, for `revalidate`.
+
+    It can when an aliased parameter's name is taken by `**kwargs`, or a parameter's alias is another's name.
+    """
     return_schema: ObjectJsonSchema = field(default_factory=dict[str, Any])
     """JSON schema for the function's return type. At minimum `{}` (equivalent to `Any`)."""
     revalidator: SchemaValidator | None = None
@@ -155,17 +160,56 @@ class FunctionSchema:
 
         Otherwise they're keyed by Python name, while `validator` reads a parameter's alias. When that reading
         fails, `revalidator` reads them by name.
+
+        The reading by alias can also succeed with a wrong value, like an aliased parameter's default while
+        `**kwargs` takes the value sent under its name. `read_by_name` corrects those.
         """
         if self.single_arg_name is not None:
             return self.validator.validate_python(_Revalidated(args_dict[self.single_arg_name]), context=context)
+        # Copied before the alias reading, as a `mode='before'` validator can change its input.
+        sent = deepcopy(args_dict) if self._alias_reading_can_be_wrong else None
         try:
-            return self.validator.validate_python(args_dict, context=context)
+            result = self.validator.validate_python(args_dict, context=context)
         except ValidationError:
             # Not the `revalidator` up front: where a parameter's alias is another parameter's name, reading
             # by name would change arguments the alias reading accepts.
             if self.revalidator is None:
                 raise
             return self.revalidator.validate_python(args_dict, context=context)
+        else:
+            return result if sent is None else self.read_by_name(sent, result, context=context)
+
+    def read_by_name(self, sent: dict[str, Any], result: dict[str, Any], *, context: Any) -> dict[str, Any]:
+        """`result`, with each argument it doesn't hold as `sent` read by Python name instead.
+
+        A value is taken from the reading by name only when it dumps back to the one sent.
+        """
+        wrong = [key for key in sent if key not in result or not self.dumps_to(key, result[key], sent[key])]
+        if wrong and self.revalidator is not None:
+            try:
+                by_name = self.revalidator.validate_python(deepcopy(sent), context=context)
+            except Exception:  # The user's validators run a second time here, which must not fail the call.
+                return result
+            for key in wrong:
+                if self.dumps_to(key, by_name[key], sent[key]):
+                    result[key] = by_name[key]
+        return result
+
+    def dumps_to(self, name: str, value: Any, sent: Any) -> bool:
+        """Whether an engine dumps `value`, as the argument `name`, to the `sent` JSON."""
+        try:
+            # A copy, as dumping an iterator consumes it.
+            args = {name: deepcopy(value)}
+            return any(
+                to_jsonable_python(
+                    self.dump_json_parameters(args, by_alias=by_alias, round_trip=round_trip), by_alias=by_alias
+                )[name]
+                == sent
+                for by_alias in (True, False)
+                for round_trip in (False, True)
+            )
+        except Exception:  # The user's serializers and `__deepcopy__` run here.
+            return False
 
     def without_rejected_computed_fields(
         self, args_dict: dict[str, Any], error: ValidationError
@@ -485,6 +529,12 @@ def function_schema(
         single_field_name=single_field_name,
         positional_fields=schema_context.positional_fields,
         var_positional_field=schema_context.var_positional_field,
+        _alias_reading_can_be_wrong=any(
+            schema_context.var_kwargs_schema is not None
+            or _alias_names(td_field['validation_alias']) & (parameter_fields.keys() - {name})
+            for name, td_field in parameter_fields.items()
+            if 'validation_alias' in td_field
+        ),
         takes_ctx=bool(takes_ctx),
         is_async=is_async_callable(function),
         function=function,
