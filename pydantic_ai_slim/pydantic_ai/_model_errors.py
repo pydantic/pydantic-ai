@@ -193,10 +193,10 @@ def redact_credentials(
     # Shorter keys are placeholders, like `'ollama'`, which would match ordinary words in a message.
     min_length = 8
     # Each key, with the text it was sent as, which may put an authentication scheme before it.
-    credentials = [(api_key, api_key)] if api_key else []
+    credentials = [(api_key.strip(), api_key)] if api_key else []
     for name, value in request_headers.items():
         if name.lower() in credential_headers:
-            key = value
+            key = value.strip()
             if name.lower() in {'authorization', 'proxy-authorization', 'cf-aig-authorization'}:
                 scheme, _, token = value.partition(' ')
                 key = token.strip() or scheme

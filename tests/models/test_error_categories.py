@@ -4628,14 +4628,22 @@ async def test_google_aiohttp_error_response(
     )
 
 
-async def test_key_with_a_space_is_redacted(allow_model_requests: None):
-    """A header without an authentication scheme holds nothing but the key, spaces included."""
-    client = AsyncAnthropic(
-        api_key='abcdefgh 12', base_url='http://localhost', max_retries=0, http_client=_mock_client(_echo_error)
-    )
-    model = AnthropicModel('claude-sonnet-4-5', provider=AnthropicProvider(anthropic_client=client))
+@pytest.mark.parametrize('provider', ['anthropic', 'openai'])
+@pytest.mark.parametrize('api_key', ['abcdefgh 12', 'sk-abcdefgh1234 '], ids=['space-inside', 'trailing-space'])
+async def test_key_with_a_space_is_redacted(
+    allow_model_requests: None, provider: Literal['anthropic', 'openai'], api_key: str
+):
+    """A key is redacted as the provider reads it: with a space inside it, and without one that trails it."""
+    client = _mock_client(_json(401, {'error': {'message': f'Incorrect API key: {api_key.strip()}', 'code': 401}}))
+    if provider == 'anthropic':
+        anthropic_client = AsyncAnthropic(
+            api_key=api_key, base_url='http://localhost', max_retries=0, http_client=client
+        )
+        model = AnthropicModel('claude-sonnet-4-5', provider=AnthropicProvider(anthropic_client=anthropic_client))
+    else:
+        model = _keyed_openai(client, api_key=api_key)
     with pytest.raises(ModelAuthenticationError) as exc_info:
         await Agent(model).run('hello')
 
-    assert 'abcdefgh 12' not in exc_info.value.message
+    assert api_key.strip() not in exc_info.value.message
     assert '[redacted]' in exc_info.value.message
