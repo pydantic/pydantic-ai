@@ -440,7 +440,7 @@ class _DaytonaProcess:
     async def _remove_output_files(self) -> None:
         """Best effort: a file left behind only takes space in the sandbox's `/tmp`."""
         paths = f'{self._out} {self._error} {self._out}.part {self._error}.part'
-        with anyio.move_on_after(_REQUEST_TIMEOUT, shield=True):
+        with anyio.move_on_after(_REQUEST_TIMEOUT):
             try:
                 await self._process.exec(f'rm -f -- {paths}', timeout=_REQUEST_TIMEOUT)
             except Exception:
@@ -451,7 +451,8 @@ class _DaytonaProcess:
         if self._command_id is None:
             return  # Never started: a failed start deletes its own session.
         if self._finished:
-            # The output has been read, or reading it failed: neither cleanup waits for the other.
+            # The output has been read, or reading it failed: neither cleanup waits for the other, and the caller's
+            # `stop_shielded` bounds both, so neither outlives the operation that keeps the client open.
             async with anyio.create_task_group() as cleanup:
                 cleanup.start_soon(self._remove_output_files)
                 await _delete_session(self._sandbox, self._session_id)
@@ -462,7 +463,9 @@ class _DaytonaProcess:
                 self.stdout, self.stderr = await self._excerpts('tail', _PARTIAL_OUTPUT_LIMIT)
             except Exception:
                 self.stdout, self.stderr = '', ''
-        await self._remove_output_files()
+        # Shielded, since deleting the session and reading the output can use up the `stop_shielded` bound.
+        with anyio.CancelScope(shield=True):
+            await self._remove_output_files()
 
 
 class DaytonaSandboxBackend(

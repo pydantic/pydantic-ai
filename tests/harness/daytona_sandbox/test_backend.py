@@ -10,6 +10,7 @@ import logging
 import os
 import re
 import sys
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -41,6 +42,7 @@ from pydantic_ai.workspaces import (
     WorkspaceTimeoutError,
     WorkspaceUnavailableError,
 )
+from pydantic_ai_harness._workspace_provider import stop_shielded
 from pydantic_ai_harness.daytona_sandbox import (
     DaytonaSandbox,
     DaytonaSandboxBackend,
@@ -281,6 +283,33 @@ class TestCommands:
         for size in (64 * 1024, 64 * 1024 + 1):
             large = await backend.run(['sh', '-c', f'head -c {size} /dev/zero | tr "\\0" x; exit 3'])
             assert (large.exit_code, large.stdout, large.stderr) == (3, 'x' * size, '')
+
+    async def test_a_stalled_removal_of_the_output_files_does_not_outlive_the_run(
+        self, fake_daytona: FakeDaytona, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The client may close once the run returns, so a request still in flight then would fail unseen."""
+        backend = await started()
+        sandbox = fake_daytona.sandboxes[0]
+        original = sandbox.process.exec
+        removals: list[str] = []
+
+        async def stalled_removal(command: str, **kwargs: Any) -> Any:
+            if not command.startswith('rm -f -- '):
+                return await original(command, **kwargs)
+            removals.append('started')
+            try:
+                await anyio.sleep_forever()
+            finally:
+                removals.append('ended')
+
+        monkeypatch.setattr(sandbox.process, 'exec', stalled_removal)
+        monkeypatch.setattr(
+            'pydantic_ai_harness.daytona_sandbox._backend.stop_shielded', partial(stop_shielded, grace=0.01)
+        )
+        sandbox.process_stdout = ['out']
+        assert (await backend.run(['true'])).stdout == 'out'
+        assert removals == ['started', 'ended']
+        assert sandbox.process_sessions == set()
 
     async def test_status_is_polled_until_the_command_exits(
         self, fake_daytona: FakeDaytona, monkeypatch: pytest.MonkeyPatch
