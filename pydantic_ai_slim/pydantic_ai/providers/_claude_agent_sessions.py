@@ -144,6 +144,11 @@ _MAX_ADDITIONAL_CONTEXT_UTF16_UNITS = 10_000
 
 PROMPT_CACHE_TTL_MINUTES = 5
 
+# The longest line the SDK reads from Claude Code, in characters; its default is 1 MiB. Claude Code writes a tool's
+# result twice in one line, so this fits the largest result a Messages API request (128 MB) can hold. Memory is used
+# for the lines that arrive, not for the limit.
+_MAX_BUFFER_SIZE = 256 * 1024 * 1024
+
 _ENV = {
     # Claude Code prefers an API key, a replacement for the Anthropic API or a cloud provider from the environment over
     # the user's login. Those are usually set for other providers, and would bill the API, or send the login's token to
@@ -998,6 +1003,7 @@ class ClaudeCodeSessions:
             client_app=f'pydantic-ai/{__version__}',
             env=_session_env(config),
             stderr=_log_stderr,
+            max_buffer_size=_MAX_BUFFER_SIZE,
             resume=fork.session_id if fork is not None else None,
             fork_session=fork is not None,
             resume_session_at=fork.message_uuid if fork is not None else None,
