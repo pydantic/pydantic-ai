@@ -1441,6 +1441,8 @@ _(To run this example, ensure `asyncio` is imported and add `asyncio.run(main())
 
 After `cancel()`, `get_output()` and `stream_output()` raise a [`UserError`][pydantic_ai.exceptions.UserError] like `result` does, as an interrupted response has no output to validate; `stream_text()` and `stream_response()` are unaffected. If the provider had already finished the response when `cancel()` arrived, it isn't interrupted: it is recorded in `all_messages()` and `result` becomes available once the stream is consumed, e.g. with `get_output()`.
 
+`get_output()` doesn't return a response that wasn't read to the end as the output. It raises a [`UserError`][pydantic_ai.exceptions.UserError] after a timeout or cancellation cut off a read, after a provider error you caught, and after you left the `async with agent.run_stream()` block without reading the whole response. The part that was received is in [`result.response`][pydantic_ai.result.StreamedRunResult.response]. The run itself still takes what was received: advancing [`agent.iter()`][pydantic_ai.agent.Agent.iter] after such a read continues with it.
+
 If you `break` out of `stream_text()` and then leave the surrounding `async with` block, the stream is cleaned up as the context exits. Use `cancel()` when you want to stop generation immediately instead of only stopping local consumption.
 
 !!! warning "Interrupted tool calls"

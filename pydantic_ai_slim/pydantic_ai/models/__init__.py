@@ -4396,6 +4396,10 @@ class StreamedResponse(ABC):
         # noinspection PyUnreachableCode
         yield
 
+    def _holds_whole_response(self) -> bool:
+        """Whether `get()` returns the whole response even if the rest of the stream is never read."""
+        return False
+
     def get(self) -> ModelResponse:
         """Build a [`ModelResponse`][pydantic_ai.messages.ModelResponse] from the data received from the stream so far."""
         # `'suspended'` is the one state a provider stamps that `get()` can't otherwise derive, so it wins.
@@ -4661,6 +4665,10 @@ class CompletedStreamedResponse(StreamedResponse):
     async def close_stream(self) -> None:
         # No live stream to close — the response was produced without (or outside of) one.
         pass
+
+    def _holds_whole_response(self) -> bool:
+        # Replaying a list of events, `get()` has only the parts replayed so far.
+        return not isinstance(self._replay_events, list)
 
     def get(self) -> ModelResponse:
         response = self.response

@@ -1003,6 +1003,11 @@ class _ContinuationStreamedResponse(StreamedResponse):
             return usage_beyond(usage, resumed.usage)
         return usage
 
+    def _holds_whole_response(self) -> bool:
+        # A suspended segment is followed by another one.
+        sub = self._current_sub
+        return sub is not None and sub._holds_whole_response() and sub.get().state != 'suspended'
+
     def get(self) -> ModelResponse:
         """Build the live merged [`ModelResponse`][pydantic_ai.messages.ModelResponse] across all segments so far.
 

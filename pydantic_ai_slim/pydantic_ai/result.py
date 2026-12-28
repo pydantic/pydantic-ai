@@ -121,6 +121,11 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
     _model_pull_lock: anyio.Lock = field(default_factory=anyio.Lock, init=False)
     _model_pull_scope: anyio.CancelScope | None = field(default=None, init=False)
     _model_stream_finished: bool = field(default=False, init=False)
+    _cut_off: bool = field(default=False, init=False)
+    """Set once the events stop short of the model's whole response, so `get_output()` doesn't take what was received
+    for the output."""
+    _cut_off_cause: Exception | None = field(default=None, init=False)
+    """The error that stopped the events, when one did."""
     _response_usage_recorded: bool = field(default=False, init=False)
     """Set once the request step has added this response's usage to the run's, as it does when the hooks have
     passed their verdict on the finished stream."""
@@ -316,7 +321,11 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
         return self._raw_stream_response.timestamp
 
     async def get_output(self) -> OutputDataT:
-        """Stream the whole response, validate the output and return it."""
+        """Stream the whole response, validate the output and return it.
+
+        Raises [`UserError`][pydantic_ai.exceptions.UserError] if the response was only partly read, because reading it
+        was cancelled or failed, or `run_stream()` was left early.
+        """
         if self._output_validated:
             return deepcopy(cast(OutputDataT, self._cached_output))
 
@@ -328,6 +337,8 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
 
         # `cancel()` may have landed while draining
         self._raise_if_interrupted()
+        if self._lacks_output:
+            raise self._cut_off_error()
 
         # Final validation with `allow_partial=False` (default)
         self._cached_output = await self.validate_response_output(self.response)
@@ -606,6 +617,10 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
         The closed iterator is kept in place rather than discarded, so a later `__aiter__()` ends
         immediately instead of building a second chain (and a second handler) over a spent stream.
         """
+        # `run_stream()` closes this as its block ends, after which nothing more can be read. Under `agent.iter()`, a
+        # consumer that left the events early still gets what was received.
+        if not self._reattempts:
+            self._mark_if_cut_off()
         events_iterator = self._events_iterator
         if events_iterator is not None:
             for scope in self._pull_scopes:
@@ -613,6 +628,26 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
             with anyio.CancelScope(shield=True), run_step_scope(self._run_ctx, self._step_context_values):
                 async with self._anext_lock:
                     await _utils.aclose_if_supported(events_iterator)
+
+    def _mark_if_cut_off(self, error: BaseException | None = None) -> None:
+        """Note that no more events will be read, unless the whole response has already been received."""
+        if not self._model_stream_finished and not self._raw_stream_response._holds_whole_response():  # pyright: ignore[reportPrivateUsage]
+            self._cut_off = True
+            if isinstance(error, Exception):
+                self._cut_off_cause = error
+
+    @property
+    def _lacks_output(self) -> bool:
+        """Whether the events stopped short of the model's whole response, other than by `cancel()`."""
+        return self._cut_off and not self.cancelled
+
+    def _cut_off_error(self) -> exceptions.UserError:
+        error = exceptions.UserError(
+            "The model's response was only partly read, because reading it was cancelled, failed, or was stopped early, "
+            'so it has no output. The part that was received is in the `response` of the result or stream.'
+        )
+        error.__cause__ = self._cut_off_cause
+        return error
 
     async def _abandon_model_stream(
         self, replacement_response: Callable[[], Awaitable[_messages.ModelResponse | None]]
@@ -732,7 +767,17 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
                         try:
                             event = await anext(events_iterator)
                         except StopAsyncIteration:
+                            # Only `run_stream()`'s result reads here for the output. Under `agent.iter()` and `run()`
+                            # the request step's own drain and an event stream handler read here too, and they take
+                            # what was received.
+                            if not self._reattempts and self._lacks_output:
+                                raise self._cut_off_error()
                             return
+                        except BaseException as error:
+                            # The iterator is finished once it raises, so a later read would end as if the response had.
+                            if not scope.cancel_called:
+                                self._mark_if_cut_off(error)
+                            raise
                     finally:
                         self._pull_scopes.discard(scope)
                 if scope.cancel_called:
@@ -1104,7 +1149,11 @@ class StreamedRunResult(Generic[AgentDepsT, OutputDataT]):
             raise ValueError('No stream response or run result provided')  # pragma: no cover
 
     async def get_output(self) -> OutputDataT:
-        """Stream the whole response, validate and return it."""
+        """Stream the whole response, validate and return it.
+
+        Raises [`UserError`][pydantic_ai.exceptions.UserError] if the response was only partly read, because reading it
+        was cancelled or failed, or the `run_stream()` block was left early.
+        """
         if self._run_result is not None:
             output = self._run_result.output
             await self._marked_completed()

@@ -3829,6 +3829,9 @@ class _FailedStreamedResponse(CompletedStreamedResponse):
         super().__init__(_messages.ModelResponse(parts=[]), model_request_parameters=model_request_parameters)
         self._error = error
 
+    def _holds_whole_response(self) -> bool:
+        return False
+
     async def _get_event_iterator(self) -> AsyncIterator[_messages.ModelResponseStreamEvent]:
         raise self._error
         yield  # pragma: no cover

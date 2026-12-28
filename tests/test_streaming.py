@@ -12,7 +12,7 @@ import threading
 import warnings
 import weakref
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Awaitable, Callable, Generator
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import aclosing, asynccontextmanager, contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import datetime as _datetime
@@ -94,11 +94,13 @@ from pydantic_ai.capabilities import (
     CombinedCapability,
     HandleDeferredToolCalls,
     Hooks,
+    ProcessEventStream,
     WrapModelRequestHandler,
     WrapperCapability,
 )
 from pydantic_ai.direct import model_request_stream
-from pydantic_ai.exceptions import ApprovalRequired, CallDeferred, ModelRetry
+from pydantic_ai.durable_exec._utils import _StreamedThenFailed  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai.exceptions import ApprovalRequired, CallDeferred, ModelRetry, RetryModelRequest, UsageLimitExceeded
 from pydantic_ai.models import (
     CompletedStreamedResponse,
     _continuation,
@@ -111,6 +113,7 @@ from pydantic_ai.models.test import TestModel, TestStreamedResponse as ModelTest
 from pydantic_ai.output import NativeOutput, OutputSpec, PromptedOutput, TextOutput, ToolOutput
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.result import AgentStream, FinalResult, RunUsage, StreamedRunResult, StreamedRunResultSync
+from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tool_manager import ToolManager
 from pydantic_ai.tools import DeferredToolResults, ToolApproved, ToolDefinition, ToolDenied
 from pydantic_ai.usage import RequestUsage, UsageLimits
@@ -9122,3 +9125,358 @@ async def test_part_ends_read_only_the_part_that_ended(tool_calls: int, special_
 
     assert get_parts.call_count == 0
     assert restore_part_so_far.call_count == PART_END_RESTORE_CALLS[(tool_calls, special_tokens)]
+
+
+def _stalling_agent(parked: asyncio.Event, **kwargs: Any) -> Agent:
+    """An agent whose model streams `Hello` and then stalls, setting `parked` once a read waits on it."""
+
+    async def stream_function(_messages: list[ModelMessage], _info: AgentInfo) -> AsyncIterator[str]:
+        yield 'Hello'
+        parked.set()
+        await asyncio.Event().wait()
+
+    return Agent(FunctionModel(stream_function=stream_function), **kwargs)
+
+
+async def _cancel_a_read(read: Awaitable[object], parked: asyncio.Event) -> None:
+    task = asyncio.ensure_future(read)
+    await parked.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
+async def _two_chunk_stream(_messages: list[ModelMessage], _info: AgentInfo) -> AsyncIterator[str]:
+    yield 'Hello'
+    yield ', world'
+
+
+async def _failing_stream(_messages: list[ModelMessage], _info: AgentInfo) -> AsyncIterator[str]:
+    yield 'Hello'
+    raise ConnectionError('provider broke')
+
+
+_NO_OUTPUT = re.escape("The model's response was only partly read")
+
+
+async def test_get_output_after_cancelled_read():
+    parked = asyncio.Event()
+    async with _stalling_agent(parked).run_stream('go') as result:
+        await _cancel_a_read(result.get_output(), parked)
+        with pytest.raises(UserError, match=_NO_OUTPUT) as exc_info:
+            await result.get_output()
+        assert exc_info.value.__cause__ is None
+        with pytest.raises(UserError, match=_NO_OUTPUT):
+            [text async for text in result.stream_text()]
+        assert result.response.parts == [TextPart('Hello')]
+        assert not result.is_complete
+
+
+async def test_cancel_after_cancelled_read():
+    parked = asyncio.Event()
+    async with _stalling_agent(parked).run_stream('go') as result:
+        await _cancel_a_read(result.get_output(), parked)
+        await result.cancel()
+        with pytest.raises(UserError, match='The stream was cancelled before it produced an output'):
+            await result.get_output()
+        assert [r.state async for r in result.stream_response()][-1] == 'interrupted'
+
+
+async def test_get_output_after_caught_provider_error():
+    agent = Agent(FunctionModel(stream_function=_failing_stream))
+    async with agent.run_stream('go') as result:
+        with pytest.raises(ConnectionError) as provider_error:
+            await result.get_output()
+        with pytest.raises(UserError, match=_NO_OUTPUT) as exc_info:
+            await result.get_output()
+        assert exc_info.value.__cause__ is provider_error.value
+        assert result.response.parts == [TextPart('Hello')]
+
+
+async def test_get_output_after_leaving_run_stream_early():
+    agent = Agent(FunctionModel(stream_function=_two_chunk_stream))
+    async with agent.run_stream('go') as result:
+        async for _ in result.stream_text(debounce_by=None):
+            break
+    with pytest.raises(UserError, match=_NO_OUTPUT) as exc_info:
+        await result.get_output()
+    assert exc_info.value.__cause__ is None
+    assert result.response.parts == [TextPart('Hello')]
+
+
+async def test_get_output_after_break_inside_run_stream():
+    agent = Agent(FunctionModel(stream_function=_two_chunk_stream))
+    async with agent.run_stream('go') as result:
+        async for _ in result.stream_text(debounce_by=None):
+            break
+        assert await result.get_output() == 'Hello, world'
+    assert await result.get_output() == 'Hello, world'
+
+
+async def test_get_output_after_leaving_unread_short_circuited_run_stream():
+    class ShortCircuit(AbstractCapability):
+        async def wrap_model_request(
+            self, ctx: RunContext, *, request_context: ModelRequestContext, handler: Any
+        ) -> ModelResponse:
+            return ModelResponse(parts=[TextPart('cached')])
+
+    agent = Agent(FunctionModel(stream_function=_two_chunk_stream), capabilities=[ShortCircuit()])
+    async with agent.run_stream('go') as result:
+        pass
+    assert await result.get_output() == 'cached'
+
+
+def test_run_stream_sync_get_output_after_caught_provider_error():
+    agent = Agent(FunctionModel(stream_function=_failing_stream))
+    with agent.run_stream_sync('go') as result:
+        with pytest.raises(ConnectionError) as provider_error:
+            result.get_output()
+        with pytest.raises(UserError, match=_NO_OUTPUT) as exc_info:
+            result.get_output()
+        assert exc_info.value.__cause__ is provider_error.value
+
+
+async def test_run_takes_what_was_received_when_handler_cancels_a_read():
+    parked = asyncio.Event()
+
+    async def handler(_ctx: RunContext, events: AsyncIterable[AgentStreamEvent]) -> None:
+        async def read() -> None:
+            async for _ in events:
+                pass
+
+        await _cancel_a_read(read(), parked)
+
+    result = await _stalling_agent(parked).run('go', event_stream_handler=handler)
+    assert result.output == 'Hello'
+
+
+async def test_iter_advancing_after_cancelled_read():
+    parked = asyncio.Event()
+    async with _stalling_agent(parked).iter('go') as run:
+        node = await run.next(cast(Any, run.next_node))
+        assert Agent.is_model_request_node(node)
+        async with node.stream(run.ctx) as stream:
+            await _cancel_a_read(stream.get_output(), parked)
+            with pytest.raises(UserError, match=_NO_OUTPUT) as exc_info:
+                await stream.get_output()
+            assert exc_info.value.__cause__ is None
+        # Only reading the stream for the output raises: the run takes what was received.
+        await _advance_to_end(run, node)
+    assert run.result is not None
+    assert run.result.output == 'Hello'
+
+
+async def test_iter_advancing_after_caught_provider_error():
+    agent = Agent(FunctionModel(stream_function=_failing_stream))
+    async with agent.iter('go') as run:
+        node = await run.next(cast(Any, run.next_node))
+        assert Agent.is_model_request_node(node)
+        async with node.stream(run.ctx) as stream:
+            with pytest.raises(ConnectionError) as provider_error:
+                await stream.get_output()
+            with pytest.raises(UserError, match=_NO_OUTPUT) as exc_info:
+                await stream.get_output()
+            assert exc_info.value.__cause__ is provider_error.value
+        await _advance_to_end(run, node)
+    assert run.result is not None
+    assert run.result.output == 'Hello'
+
+
+async def test_iter_break_then_advance():
+    agent = Agent(FunctionModel(stream_function=_two_chunk_stream))
+    async with agent.iter('go') as run:
+        async for node in run:
+            if Agent.is_model_request_node(node):
+                async with node.stream(run.ctx) as stream:
+                    async for event in stream:
+                        if isinstance(event, FinalResultEvent):
+                            break
+                assert await stream.get_output() == 'Hello'
+    assert run.result is not None
+    assert run.result.output == 'Hello'
+
+
+async def _advance_to_end(run: AgentRun[object, str], node: Any) -> None:
+    next_node = await run.next(node)
+    assert Agent.is_call_tools_node(next_node)
+    await run.next(next_node)
+
+
+class _ReplayedModel(TestModel):
+    """A model that hands over a response it already holds, as the durable models and batch requests do."""
+
+    def __init__(self, replay: Literal['parts', 'nothing', 'recorded events', 'then failing']) -> None:
+        super().__init__()
+        self.replay: Literal['parts', 'nothing', 'recorded events', 'then failing'] = replay
+
+    @asynccontextmanager
+    async def request_stream(
+        self,
+        messages: list[ModelMessage],
+        model_settings: ModelSettings | None,
+        model_request_parameters: models.ModelRequestParameters,
+        run_context: RunContext | None = None,
+    ) -> AsyncGenerator[models.StreamedResponse]:
+        parts = [TextPart('Hello, '), TextPart('world')]
+        response = ModelResponse(parts=parts)
+        if self.replay == 'then failing':
+            yield _StreamedThenFailed(
+                response, model_request_parameters=model_request_parameters, error=ConnectionError('provider broke')
+            )
+            return
+        events: bool | list[ModelResponseStreamEvent] = self.replay == 'parts'
+        if self.replay == 'recorded events':
+            events = [
+                PartStartEvent(index=0, part=parts[0]),
+                FinalResultEvent(tool_name=None, tool_call_id=None),
+                PartStartEvent(index=1, part=parts[1]),
+            ]
+        yield models.CompletedStreamedResponse(
+            response, model_request_parameters=model_request_parameters, replay_events=events
+        )
+
+
+@pytest.mark.parametrize('replay', ['parts', 'nothing'])
+async def test_get_output_after_leaving_unread_replayed_response(replay: Literal['parts', 'nothing']):
+    agent = Agent(_ReplayedModel(replay))
+    async with agent.run_stream('go') as result:
+        pass
+    assert await result.get_output() == 'Hello, world'
+
+
+async def test_get_output_after_leaving_partly_replayed_events():
+    agent = Agent(_ReplayedModel('recorded events'))
+    async with agent.run_stream('go') as result:
+        pass
+    with pytest.raises(UserError, match=_NO_OUTPUT):
+        await result.get_output()
+
+
+async def test_get_output_after_caught_replayed_failure():
+    agent = Agent(_ReplayedModel('then failing'))
+    async with agent.run_stream('go') as result:
+        with pytest.raises(ConnectionError):
+            await result.get_output()
+        with pytest.raises(UserError, match=_NO_OUTPUT):
+            await result.get_output()
+
+
+async def test_iter_advancing_after_debounced_break():
+    """The break cancels the read that debouncing left pending, which must not stop the run."""
+    agent = _stalling_agent(asyncio.Event())
+    async with agent.iter('go') as run:
+        node = await run.next(cast(Any, run.next_node))
+        assert Agent.is_model_request_node(node)
+        async with node.stream(run.ctx) as stream:
+            texts = cast('AsyncGenerator[str]', stream.stream_text(debounce_by=0.001))
+            async with aclosing(texts):
+                async for _ in texts:
+                    break
+        await _advance_to_end(run, node)
+    assert run.result is not None
+    assert run.result.output == 'Hello'
+
+
+async def _read_catching(events: AsyncIterable[AgentStreamEvent], *errors: type[Exception]) -> None:
+    try:
+        async for _ in events:
+            pass
+    except errors:
+        pass
+
+
+async def test_run_handler_catching_usage_limit_keeps_the_error():
+    async def stream_function(_messages: list[ModelMessage], _info: AgentInfo) -> AsyncIterator[str]:
+        for _ in range(30):
+            yield 'word '
+
+    async def handler(_ctx: RunContext, events: AsyncIterable[AgentStreamEvent]) -> None:
+        await _read_catching(events, UsageLimitExceeded)
+
+    agent = Agent(FunctionModel(stream_function=stream_function))
+    with pytest.raises(UsageLimitExceeded):
+        await agent.run('go', usage_limits=UsageLimits(output_tokens_limit=8), event_stream_handler=handler)
+
+
+async def test_run_handler_catching_event_stream_capability_error():
+    async def fail_on_delta(
+        _ctx: RunContext, events: AsyncIterable[AgentStreamEvent]
+    ) -> AsyncIterator[AgentStreamEvent]:
+        async for event in events:
+            yield event
+            if isinstance(event, PartDeltaEvent):
+                raise ValueError('event processor broke')
+
+    async def handler(_ctx: RunContext, events: AsyncIterable[AgentStreamEvent]) -> None:
+        await _read_catching(events, ValueError)
+
+    agent = Agent(FunctionModel(stream_function=_two_chunk_stream), capabilities=[ProcessEventStream(fail_on_delta)])
+    result = await agent.run('go', event_stream_handler=handler)
+    assert result.output == 'Hello, world'
+
+
+async def test_iter_leaving_stream_after_rejected_and_cut_off_attempts():
+    class RejectFirst(AbstractCapability):
+        rejected = False
+
+        async def after_model_request(
+            self, ctx: RunContext, *, request_context: ModelRequestContext, response: ModelResponse
+        ) -> ModelResponse:
+            if not self.rejected:
+                self.rejected = True
+                raise RetryModelRequest()
+            return response
+
+    attempts = 0
+
+    async def stream_function(_messages: list[ModelMessage], _info: AgentInfo) -> AsyncIterator[str]:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            yield 'rejected'
+        else:
+            yield 'second'
+            raise ConnectionError('provider broke')
+
+    agent = Agent(FunctionModel(stream_function=stream_function), capabilities=[RejectFirst()])
+    async with agent.iter('go') as run:
+        node = await run.next(cast(Any, run.next_node))
+        assert Agent.is_model_request_node(node)
+        async with node.stream(run.ctx) as stream:
+            await _read_catching(stream, ConnectionError)
+        await _advance_to_end(run, node)
+    assert run.result is not None
+    assert run.result.output == 'second'
+
+
+async def test_after_model_request_replaces_partial_response():
+    class Replace(AbstractCapability):
+        async def after_model_request(
+            self, ctx: RunContext, *, request_context: ModelRequestContext, response: ModelResponse
+        ) -> ModelResponse:
+            return ModelResponse(parts=[TextPart('complete replacement')])
+
+    async def handler(_ctx: RunContext, events: AsyncIterable[AgentStreamEvent]) -> None:
+        await _read_catching(events, ConnectionError)
+
+    agent = Agent(FunctionModel(stream_function=_failing_stream), capabilities=[Replace()])
+    result = await agent.run('go', event_stream_handler=handler)
+    assert result.output == 'complete replacement'
+
+
+async def test_run_handler_timing_out_before_first_token_asks_again():
+    parked = asyncio.Event()
+
+    async def stream_function(_messages: list[ModelMessage], _info: AgentInfo) -> AsyncIterator[str]:
+        if not parked.is_set():
+            parked.set()
+            await asyncio.Event().wait()
+        yield 'complete answer'
+
+    async def handler(_ctx: RunContext, events: AsyncIterable[AgentStreamEvent]) -> None:
+        if not parked.is_set():
+            await _cancel_a_read(_read_catching(events), parked)
+
+    result = await Agent(FunctionModel(stream_function=stream_function)).run('go', event_stream_handler=handler)
+    assert result.output == 'complete answer'
+    assert result.usage.requests == 2

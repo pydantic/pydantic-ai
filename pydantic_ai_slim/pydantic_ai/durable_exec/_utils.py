@@ -241,6 +241,9 @@ class _StreamedThenFailed(CompletedStreamedResponse):
         super().__init__(response, model_request_parameters=model_request_parameters, replay_events=True)
         self._error = error
 
+    def _holds_whole_response(self) -> bool:
+        return False
+
     async def _get_event_iterator(self) -> AsyncIterator[ModelResponseStreamEvent]:
         async for event in super()._get_event_iterator():
             yield event
