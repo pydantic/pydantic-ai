@@ -53,7 +53,7 @@ _requires_posix = pytest.mark.skipif(sys.platform == 'win32', reason='FIFO test 
 
 @pytest.fixture(autouse=True)
 def _end_shell_jobs(tmp_path: Path) -> Iterator[None]:
-    """Kill any job a test leaves running: it is detached from pytest."""
+    """Signal the process group of each job a test leaves running, where its handle records one."""
     yield
     kill_jobs(tmp_path)
 
