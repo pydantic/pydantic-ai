@@ -504,11 +504,11 @@ async def test_diff_and_sandbox_seed_filters_never_see_api_keys(sensor_repo: tup
 
 
 class _SandboxHolding(LocalWorkspaceBackend):
-    """A sandbox whose clone already holds `head`, so `seed` has nothing to send and no script runs here."""
+    """A sandbox whose clone already holds `commit`, so `seed` has nothing to send and no script runs here."""
 
-    def __init__(self, directory: Path, *, head: str) -> None:
+    def __init__(self, directory: Path, *, commit: str) -> None:
         super().__init__(directory)
-        self.head = head
+        self.commit = commit
 
     async def run(
         self,
@@ -518,15 +518,15 @@ class _SandboxHolding(LocalWorkspaceBackend):
         env: Mapping[str, str] | None = None,
         timeout: float | None = None,
     ) -> CommandResult:
-        return CommandResult(exit_code=0, stdout=self.head, stderr='')
+        return CommandResult(exit_code=0, stdout=self.commit, stderr='')
 
 
 async def test_sandbox_seed_commit_check_never_sees_api_keys(sensor_repo: tuple[Path, Path, Path]) -> None:
     repo, log, _ = sensor_repo
     taken = await anyio.to_thread.run_sync(seed_snapshot, repo)
-    assert taken.head is not None
+    assert taken.work is not None
     log.write_text('')
-    await seed(_SandboxHolding(repo.parent, head=taken.head), taken)
+    await seed(_SandboxHolding(repo.parent, commit=taken.work), taken)
     _assert_no_sensor_keys(log, 'git')
 
 
