@@ -270,6 +270,7 @@ class TestShellTool:
         )
         # A chunk the live output was still reading may come first, but nothing is read after these.
         assert workspace.calls[-3:] == ['stat output.log', 'run', 'stat log_clears']
+        assert workspace.calls.count('stat output.log') == 1
         assert recorder.output == ''.join(f'{n}\n' for n in range(1, 3001))
         assert recorder.finished.line_count == 3000
         assert not recorder.finished.truncated
