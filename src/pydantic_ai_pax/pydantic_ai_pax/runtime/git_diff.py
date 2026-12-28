@@ -1,7 +1,9 @@
 """Shared Git diff, base-branch resolution, and temporary-index helpers.
 
-Used by both the web UI Changes panel (`builtin_plugins/web/changes.py`) and
-the TUI `/diffs` review browser (`runtime/diff_review.py`).
+Used by the web UI Changes panel (`builtin_plugins/web/changes.py`), the TUI
+`/diffs` review browser (`runtime/diff_review.py`), and the approval card's
+proposed diff (`runtime/permissions.py`). Also builds unified diff rows from
+two texts (`unified_rows`).
 """
 
 from __future__ import annotations
