@@ -412,8 +412,9 @@ delete self.IdentityProvider;
     const watchShadowOf = (element) => {
       const shadow = getShadowRoot ? apply(getShadowRoot, element, []) : null;
       if (!shadow || apply(isWatched, watched, [shadow])) return;
-      apply(addWatched, watched, [shadow]);
+      // Watch the root before marking it, so a root that couldn't be watched is tried again.
       watch(shadow);
+      apply(addWatched, watched, [shadow]);
       pending[count++] = shadow;
     };
     const search = (query, root) => {
@@ -452,8 +453,8 @@ delete self.IdentityProvider;
   watch(document);
   Element.prototype.attachShadow = function (options) {
     const root = apply(attach, this, [options]);
-    apply(addWatched, watched, [root]);
     watch(root);
+    apply(addWatched, watched, [root]);
     return root;
   };
 })();
