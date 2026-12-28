@@ -10,7 +10,7 @@ from collections import UserDict
 from collections.abc import Callable, Iterator
 from enum import Enum
 from types import SimpleNamespace
-from typing import NotRequired, get_args
+from typing import Literal, NotRequired
 
 import pytest
 from inline_snapshot import snapshot
@@ -36,11 +36,7 @@ with try_import() as imports_successful:
 
     from pydantic_ai.ui._web.api import ChatRequestExtra
     from pydantic_ai.ui.ag_ui import AGUIAdapter, _fail_fast
-    from pydantic_ai.ui.vercel_ai import VercelAIAdapter
-    from pydantic_ai.ui.vercel_ai._adapter import (
-        _ui_messages_ta,  # pyright: ignore[reportPrivateUsage]
-        request_data_ta,
-    )
+    from pydantic_ai.ui.vercel_ai import VercelAIAdapter, _fail_fast as _vercel_fail_fast
     from pydantic_ai.ui.vercel_ai.request_types import (
         DataUIPart,
         TextUIPart,
@@ -121,8 +117,8 @@ def test_every_list_a_client_sends_fails_fast(validator: str) -> None:
     schemas = {
         'ag-ui': lambda: _fail_fast._FailFastRunAgentInput.__pydantic_core_schema__,  # pyright: ignore[reportPrivateUsage]
         'ag-ui-enqueued': lambda: _fail_fast._messages_ta.core_schema,  # pyright: ignore[reportPrivateUsage]
-        'vercel-ai': lambda: request_data_ta.core_schema,
-        'vercel-ai-enqueued': lambda: _ui_messages_ta.core_schema,
+        'vercel-ai': lambda: _vercel_fail_fast._request_data_ta.core_schema,  # pyright: ignore[reportPrivateUsage]
+        'vercel-ai-enqueued': lambda: _vercel_fail_fast._messages_ta.core_schema,  # pyright: ignore[reportPrivateUsage]
         'web-chat': lambda: ChatRequestExtra.__pydantic_core_schema__,
     }
     found = list(lists(schemas[validator]()))
@@ -165,8 +161,6 @@ def test_ag_ui_parsed_request_is_made_of_the_public_classes() -> None:
         pytest.param(vercel_body({'id': 'm', 'role': 'user', 'parts': [1, 2, 3]}), id='parts'),
         pytest.param(vercel_part(type='hologram'), id='unknown-type'),
         pytest.param(vercel_part(type=5), id='non-string-type'),
-        # The tag of the choice that validates Python values, which a client must not reach.
-        pytest.param(vercel_part(type='python-value'), id='internal-tag'),
         pytest.param(vercel_part(type='tool-x', toolCallId='c', state=['input-streaming']), id='non-string-state'),
     ],
 )
@@ -206,8 +200,10 @@ def test_vercel_ai_tool_part_without_a_state(fields: dict[str, object], state: s
 
 
 def test_vercel_ai_rejects_a_part_that_is_not_one_of_the_part_models() -> None:
+    body = vercel_body({'id': 'm', 'role': 'user', 'parts': [{'type': 'text', 'text': 'a'}, 1]})
+
     with pytest.raises(ValidationError) as exc_info:
-        UIMessage.model_validate({'id': 'm', 'role': 'user', 'parts': [TextUIPart(text='a'), 1]})
+        VercelAIAdapter.build_run_input(body)
 
     assert [error['type'] for error in exc_info.value.errors()] == ['union_tag_not_found']
 
@@ -250,6 +246,12 @@ class _State(str, Enum):  # noqa: UP042  # `StrEnum` formats as its value, which
 def test_vercel_ai_part_is_read_like_the_plain_union(part: dict[str, object]) -> None:
     """`type` has a default on most part models, so a part may leave it out."""
     _assert_same_as_plain_union(part)
+
+    (parsed,) = VercelAIAdapter.build_run_input(vercel_part(**part)).messages[0].parts
+    expected = TypeAdapter(UIMessagePart).validate_json(json.dumps(part))
+    assert type(parsed) is type(expected)
+    assert parsed.model_fields_set == expected.model_fields_set
+    assert parsed == expected
 
 
 def _reassigned_state() -> ToolInputAvailablePart:
@@ -319,16 +321,103 @@ async def test_vercel_ai_part_without_a_type_is_validated_against_one_model(part
     assert {error['loc'][-2] for error in errors} == {'step-start' if 'key0' in part else 'text'}
 
 
-def test_vercel_ai_part_schema_lists_only_the_part_models() -> None:
-    schema = UIMessage.model_json_schema()
-
-    assert len(schema['properties']['parts']['items']['oneOf']) == len(get_args(UIMessagePart))
-
-
 @pytest.mark.parametrize('content', ['hi', TextInputContent(type='text', text='hi')])
 def test_ag_ui_enqueued_messages_accept_message_instances(content: str | TextInputContent) -> None:
     """A history built in Python can hold message instances in the activity."""
     message = UserMessage(id='u', content=content if isinstance(content, str) else [content])
     activity = ActivityMessage(id='a', activity_type='pydantic_ai_enqueued_messages', content={'messages': [message]})
+
+    assert AGUIAdapter.load_messages([activity])
+
+
+def test_vercel_ai_public_json_schema_is_the_plain_union() -> None:
+    """The bounded request checks don't reach the schema a client validates its messages against."""
+    assert UIMessage.model_json_schema()['properties'] == snapshot(
+        {
+            'id': {'title': 'Id', 'type': 'string'},
+            'role': {'enum': ['system', 'user', 'assistant'], 'title': 'Role', 'type': 'string'},
+            'metadata': {'anyOf': [{}, {'type': 'null'}], 'default': None, 'title': 'Metadata'},
+            'parts': {
+                'items': {
+                    'anyOf': [
+                        {'$ref': '#/$defs/TextUIPart'},
+                        {'$ref': '#/$defs/ReasoningUIPart'},
+                        {'$ref': '#/$defs/ToolInputStreamingPart'},
+                        {'$ref': '#/$defs/ToolInputAvailablePart'},
+                        {'$ref': '#/$defs/ToolOutputAvailablePart'},
+                        {'$ref': '#/$defs/ToolOutputErrorPart'},
+                        {'$ref': '#/$defs/ToolApprovalRequestedPart'},
+                        {'$ref': '#/$defs/ToolApprovalRespondedPart'},
+                        {'$ref': '#/$defs/ToolOutputDeniedPart'},
+                        {'$ref': '#/$defs/DynamicToolInputStreamingPart'},
+                        {'$ref': '#/$defs/DynamicToolInputAvailablePart'},
+                        {'$ref': '#/$defs/DynamicToolOutputAvailablePart'},
+                        {'$ref': '#/$defs/DynamicToolOutputErrorPart'},
+                        {'$ref': '#/$defs/DynamicToolApprovalRequestedPart'},
+                        {'$ref': '#/$defs/DynamicToolApprovalRespondedPart'},
+                        {'$ref': '#/$defs/DynamicToolOutputDeniedPart'},
+                        {'$ref': '#/$defs/SourceUrlUIPart'},
+                        {'$ref': '#/$defs/SourceDocumentUIPart'},
+                        {'$ref': '#/$defs/FileUIPart'},
+                        {'$ref': '#/$defs/DataUIPart'},
+                        {'$ref': '#/$defs/StepStartUIPart'},
+                    ]
+                },
+                'title': 'Parts',
+                'type': 'array',
+            },
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    ('part', 'extra'),
+    [
+        pytest.param({'type': b'data-chart', 'data': 1}, None, id='bytes-type'),
+        pytest.param({'text': 'hi', 'id': 42}, 'ignore', id='ignored-int-id'),
+    ],
+)
+def test_vercel_ai_message_accepts_what_the_plain_union_accepts(
+    part: dict[str, object], extra: Literal['ignore'] | None
+) -> None:
+    expected = TypeAdapter(UIMessagePart).validate_python(part, extra=extra)
+
+    message = UIMessage.model_validate({'id': 'm', 'role': 'user', 'parts': [part]}, extra=extra)
+
+    assert message.parts == [expected]
+
+
+def _shared_metadata() -> object:
+    shared: dict[str, object] = {'a': 1}
+    return [shared, shared]
+
+
+@pytest.mark.parametrize(
+    'make_messages',
+    [
+        pytest.param(
+            lambda: [{'id': 'm', 'role': 'user', 'parts': [{'type': b'data-chart', 'data': 1}, {'text': 'a'}]}],
+            id='bytes',
+        ),
+        pytest.param(lambda: ({'id': 'm', 'role': 'user', 'parts': [{'type': 'text', 'text': 'a'}]},), id='tuple'),
+        pytest.param(lambda: [UIMessage(id='m', role='user', parts=[TextUIPart(text='a')])], id='instances'),
+        pytest.param(
+            lambda: [{'id': 'm', 'role': 'user', 'metadata': {1: 2}, 'parts': [{'text': 'a'}]}], id='non-string-key'
+        ),
+        pytest.param(
+            lambda: [{'id': 'm', 'role': 'user', 'metadata': _shared_metadata(), 'parts': [{'text': 'a'}]}],
+            id='shared-value',
+        ),
+    ],
+)
+def test_vercel_ai_enqueued_messages_built_in_python(make_messages: Callable[[], object]) -> None:
+    part = DataUIPart(type='data-enqueued-messages', data={'messages': make_messages()})
+
+    assert VercelAIAdapter.load_messages([UIMessage(id='a', role='assistant', parts=[part])])
+
+
+def test_ag_ui_enqueued_messages_accept_a_tuple_of_instances() -> None:
+    content = {'messages': (UserMessage(id='u', content='hi'),)}
+    activity = ActivityMessage(id='a', activity_type='pydantic_ai_enqueued_messages', content=content)
 
     assert AGUIAdapter.load_messages([activity])
