@@ -612,7 +612,9 @@ class ToolManager(Generic[AgentDepsT]):
             mode: The execution mode for tool calls:
                 - 'parallel': Run tool calls in parallel, yielding events as they complete (default).
                 - 'sequential': Run tool calls one at a time in order.
-                - 'parallel_ordered_events': Run tool calls in parallel, but events are emitted in order, after all calls complete.
+                - 'parallel_ordered_events': Run tool calls in parallel, emitting function-tool result events in call
+                  order after the parallel calls complete. Events emitted via `RunContext.emit()` during an agent run
+                  still stream as they occur.
         """
         token = _parallel_execution_mode_ctx_var.set(mode)
         try:
