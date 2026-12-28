@@ -2655,6 +2655,10 @@ async def test_a_scope_keeps_a_conversation_to_its_owner() -> None:
     assert loaded is not None
     with pytest.raises(ConversationConflict, match='Load it again with the scope it was saved with'):
         await store.save(loaded, scope='bob')
+    # A loaded conversation keeps its `revision`, so a new ID doesn't let it be saved.
+    loaded.conversation_id = 'new-id'
+    with pytest.raises(ConversationConflict, match="or, if it's a new conversation, save it under a new ID"):
+        await store.save(loaded, scope='alice')
     await store.delete(conversation_id, scope='bob')
     assert await store.load(conversation_id) is not None
     await store.delete(conversation_id, scope='alice')

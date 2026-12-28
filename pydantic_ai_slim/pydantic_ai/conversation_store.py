@@ -182,7 +182,7 @@ class ConversationConflict(UserError):
             message
             or f'Conversation {conversation_id!r} was saved or deleted since it was loaded, '
             'or its ID already belongs to another conversation, possibly in another scope. '
-            'Load it again with the scope it was saved with if it was loaded from the store, or save it under a new ID.'
+            "Load it again with the scope it was saved with, or, if it's a new conversation, save it under a new ID."
         )
 
 
