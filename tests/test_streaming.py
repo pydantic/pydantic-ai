@@ -9387,15 +9387,25 @@ async def test_get_output_after_caught_replayed_failure():
 
 
 async def test_get_output_after_leaving_fully_read_run_stream():
-    """A response read to its end is whole, even if nothing asked for the output inside the block."""
+    """A response read to its end is whole, even if the block is left before the result is completed."""
     agent = Agent(FunctionModel(stream_function=_two_chunk_stream))
     async with agent.run_stream('go') as result:
-        assert [text async for text in result.stream_text(debounce_by=None)] == ['Hello', 'Hello, world']
+        async for response in result.stream_response(debounce_by=None):  # pragma: no branch
+            if response.state == 'complete':
+                break
     assert await result.get_output() == 'Hello, world'
 
 
 async def test_iter_get_output_after_caught_open_failure():
-    agent = Agent(_ReplayedModel('unopened'))
+    hooks = Hooks[None]()
+
+    @hooks.on.model_request_error
+    async def raise_again(
+        _ctx: RunContext[None], *, request_context: ModelRequestContext, error: Exception
+    ) -> ModelResponse:
+        raise error
+
+    agent = Agent(_ReplayedModel('unopened'), deps_type=type(None), capabilities=[hooks])
     # The node raises the failure again as its stream block is left.
     with pytest.raises(ConnectionError):
         async with agent.iter('go') as run:
