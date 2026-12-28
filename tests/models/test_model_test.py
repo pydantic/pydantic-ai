@@ -855,7 +855,11 @@ def test_json_schema_test_data_property_names_keys_are_valid(schema: dict[str, A
     ],
 )
 def test_json_schema_test_data_property_names_keeps_key(schema: dict[str, Any], expected: list[str]):
-    """Generator-level: pins the key kept when it is allowed, or when no allowed key can be generated."""
+    """Generator-level: pins the key kept when it is allowed, or when no allowed key can be generated.
+
+    A VCR test would not assert which key `TestModel` generates, and most of these hand-written schemas
+    cannot come from a Pydantic dict type.
+    """
     assert list(_JsonSchemaTestData(schema).generate()['v']) == expected
 
 

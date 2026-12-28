@@ -947,7 +947,7 @@ class _JsonSchemaTestData:
         # A `minLength` of 1 or less is left out: it would fix the length, leaving fewer distinct keys.
         lengths = {'minLength': min_length if min_length > 1 else None, 'maxLength': max_length}
         generated = set[str]()
-        for offset in itertools.count():
+        for offset in itertools.count():  # pragma: no branch
             seed = self.seed
             self.seed = seed + offset
             try:
