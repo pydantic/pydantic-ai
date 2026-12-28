@@ -1443,7 +1443,7 @@ After `cancel()`, `get_output()` and `stream_output()` raise a [`UserError`][pyd
 
 On a `run_stream()` or `run_stream_sync()` result, `get_output()`, `stream_text()`, `stream_output()` and `stream_response()` raise a [`UserError`][pydantic_ai.exceptions.UserError] when they need more of a response whose reading was cut off: by a timeout or cancellation, by a provider error you caught, or by leaving the `async with` block before the response was read to its end. Under [`agent.iter()`][pydantic_ai.agent.Agent.iter], this holds for the stream's `get_output()`, while advancing the run continues with what was received. The part that was received is in [`result.response`][pydantic_ai.result.StreamedRunResult.response].
 
-This includes breaking out of a debounced reader (`stream_text()` debounces by default) while the response is still arriving, then reading again inside the block. To stop a preview and still get the output, pass `debounce_by=None`.
+Breaking out of a debounced reader (`stream_text()` debounces by default) can do this too: closing the reader cancels its next read if that read is still waiting for the model. To stop a preview and still get the output, pass `debounce_by=None`.
 
 If you `break` out of `stream_text()` and then leave the surrounding `async with` block, the stream is cleaned up as the context exits. Use `cancel()` when you want to stop generation immediately instead of only stopping local consumption.
 

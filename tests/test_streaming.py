@@ -9128,6 +9128,9 @@ async def test_part_ends_read_only_the_part_that_ended(tool_calls: int, special_
     assert restore_part_so_far.call_count == PART_END_RESTORE_CALLS[(tool_calls, special_tokens)]
 
 
+# The cut-off stream tests use `FunctionModel` because a recording can't stall, fail or be cancelled mid-stream on demand.
+
+
 def _stalling_agent(parked: asyncio.Event) -> Agent:
     """An agent whose model streams `Hello` and then stalls, setting `parked` once a read waits on it."""
 
@@ -9219,12 +9222,11 @@ async def test_get_output_after_break_inside_run_stream():
 
 
 async def test_get_output_after_debounced_break():
-    """Closing a debounced reader cancels the read it left pending, which cuts the response off."""
+    """Breaking out of a debounced reader cancels the read still waiting for the model, which cuts the response off."""
     async with _stalling_agent(asyncio.Event()).run_stream('go') as result:
-        texts = result.stream_text()
-        assert await anext(texts) == 'Hello'
-        assert isinstance(texts, AsyncGenerator)
-        await texts.aclose()
+        async for text in result.stream_text():  # pragma: no branch
+            assert text == 'Hello'
+            break
         with pytest.raises(UserError, match=_NO_OUTPUT):
             await result.get_output()
         assert result.response.parts == [TextPart('Hello')]
@@ -9391,10 +9393,9 @@ async def test_iter_advancing_after_debounced_break():
         node = await run.next(user_prompt)
         assert Agent.is_model_request_node(node)
         async with node.stream(run.ctx) as stream:
-            texts = stream.stream_text(debounce_by=0.001)
-            assert await anext(texts) == 'Hello'
-            assert isinstance(texts, AsyncGenerator)
-            await texts.aclose()
+            async for text in stream.stream_text(debounce_by=0.001):  # pragma: no branch
+                assert text == 'Hello'
+                break
         await _advance_to_end(run, node)
     assert run.result is not None
     assert run.result.output == 'Hello'
