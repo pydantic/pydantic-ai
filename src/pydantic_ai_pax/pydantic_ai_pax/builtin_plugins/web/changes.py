@@ -383,29 +383,14 @@ def _file_change(path: str, old: str | None, new: str | None, *, diffs: bool = T
     status: FileStatus = 'A' if old is None else 'D' if new is None else 'M'
     if not diffs:
         return FileChange(path=path, status=status, diff=Diff(path=path, diff=''))
-    rows = unified_rows(
-        old or '',
-        new or '',
-        fromfile='/dev/null' if old is None else f'a/{path}',
-        tofile='/dev/null' if new is None else f'b/{path}',
+    rows = unified_rows(old or '', new or '')
+    return FileChange(
+        path=path,
+        status=status,
+        added=sum(row.startswith('+') for row in rows),
+        removed=sum(row.startswith('-') for row in rows),
+        diff=_cut(path, '\n'.join(rows)),
     )
-    diff = '\n'.join(rows)
-    added, removed = _counts(diff)
-    return FileChange(path=path, status=status, added=added, removed=removed, diff=_cut(path, diff))
-
-
-def _counts(diff: str) -> tuple[int, int]:
-    """A unified diff's added and removed lines; its `---`/`+++` headers come before the first hunk."""
-    added = removed = 0
-    in_hunk = False
-    for line in diff.split('\n'):
-        if line.startswith('@@'):
-            in_hunk = True
-        elif in_hunk and line.startswith('+'):
-            added += 1
-        elif in_hunk and line.startswith('-'):
-            removed += 1
-    return added, removed
 
 
 def _cut(path: str, diff: str) -> Diff:

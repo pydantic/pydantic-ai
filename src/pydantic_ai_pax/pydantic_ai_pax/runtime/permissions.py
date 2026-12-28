@@ -1187,17 +1187,15 @@ def proposed_diff(request: PermissionRequest) -> str | None:
         write = _Write.model_validate(request.call.args_as_dict())
     except ValidationError:
         return None
-    path = request.subject
     hunks: list[str] = []
     for old, new in write.pairs():
         # The missing-newline marker is for a change to the final line break, so one that neither side has is added.
         if not old.endswith('\n') and not new.endswith('\n'):
             old, new = (f'{text}\n' if text else '' for text in (old, new))
-        # Each pair's own file headers are left out; one set goes before all hunks, the only place the card drops them.
-        hunks += unified_rows(old, new, fromfile=path, tofile=path, context=2)[2:]
+        hunks += unified_rows(old, new, context=2)
     if not hunks:
         return None
-    return ''.join(f'{row}\n' for row in (f'--- a/{path}', f'+++ b/{path}', *hunks))
+    return ''.join(f'{row}\n' for row in hunks)
 
 
 def printable(text: str) -> str:

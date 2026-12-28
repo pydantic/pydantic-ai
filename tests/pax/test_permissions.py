@@ -348,10 +348,7 @@ def test_proposed_diff() -> None:
     assert proposed_diff(request()) is None
     assert proposed_diff(request('write', 'a.py', path='a.py')) is None
     assert proposed_diff(request('write', 'a.py', path='a.py', content=3)) is None
-    assert (
-        proposed_diff(request('write', 'a.py', path='a.py', content='one\n'))
-        == '--- a/a.py\n+++ b/a.py\n@@ -0,0 +1 @@\n+one\n'
-    )
+    assert proposed_diff(request('write', 'a.py', path='a.py', content='one\n')) == '@@ -0,0 +1 @@\n+one\n'
     edited = proposed_diff(
         request(
             'write',
@@ -399,7 +396,7 @@ def test_proposed_diff() -> None:
 def test_proposed_diff_splits_at_line_feeds(args: dict[str, object], rows: list[str]) -> None:
     diff = proposed_diff(request('write', 'a.py', path='a.py', **args))
     assert diff is not None
-    assert diff.split('\n') == ['--- a/a.py', '+++ b/a.py', *rows, '']
+    assert diff.split('\n') == [*rows, '']
 
 
 def test_proposed_diff_of_unchanged_text() -> None:

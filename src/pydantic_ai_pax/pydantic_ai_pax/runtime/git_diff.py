@@ -663,8 +663,8 @@ def _unquote_git_path(raw: str) -> str:
     return candidate
 
 
-def unified_rows(old: str, new: str, *, fromfile: str, tofile: str, context: int = 3) -> list[str]:
-    """The rows of the unified diff from `old` to `new`, to be joined with line feeds; none when they are the same.
+def unified_rows(old: str, new: str, *, context: int = 3) -> list[str]:
+    """The hunk rows of the unified diff from `old` to `new`, to be joined with line feeds; none when they are the same.
 
     Lines end only at line feeds, as in `git diff`. The row of a last line that lacks one also holds Git's marker,
     after a line feed.
@@ -674,7 +674,9 @@ def unified_rows(old: str, new: str, *, fromfile: str, tofile: str, context: int
         # A line break is left on an unterminated last line alone, so a change to the final one still differs.
         *lines, last = text.split('\n')
         sides.append([*lines, f'{last}\n'] if last else lines)
-    rows = difflib.unified_diff(*sides, fromfile=fromfile, tofile=tofile, n=context, lineterm='')
+    # The first two rows are the file headers.
+    before, after = sides
+    rows = list(difflib.unified_diff(before, after, n=context, lineterm=''))[2:]
     return [f'{row}\\ No newline at end of file' if row.endswith('\n') else row for row in rows]
 
 
