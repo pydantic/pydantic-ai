@@ -993,7 +993,7 @@ async def _replay_operation_usage(history: WorkflowHistory) -> str:
     return totals
 
 
-def _patch_markers(history: WorkflowHistory) -> list[Any]:
+def _patch_markers(history: WorkflowHistory) -> list[dict[str, object]]:
     return [
         json.loads(payload.data)
         for event in history.events
@@ -1004,15 +1004,27 @@ def _patch_markers(history: WorkflowHistory) -> list[Any]:
 
 
 @pytest.mark.parametrize(
-    ('prompt', 'expected'),
+    ('prompt', 'expected', 'expected_without_patch'),
     [
-        ('two operations', 'usage.requests=4 usage.input_tokens=202 usage.tool_calls=2'),
-        ('tool succeeds', 'usage.requests=3 usage.input_tokens=102 usage.tool_calls=2'),
-        ('tool retries', 'usage.requests=3 usage.input_tokens=102 usage.tool_calls=1'),
+        (
+            'two operations',
+            'usage.requests=4 usage.input_tokens=202 usage.tool_calls=2',
+            'usage.requests=3 usage.input_tokens=102 usage.tool_calls=2',
+        ),
+        (
+            'tool succeeds',
+            'usage.requests=3 usage.input_tokens=102 usage.tool_calls=2',
+            'usage.requests=2 usage.input_tokens=2 usage.tool_calls=2',
+        ),
+        (
+            'tool retries',
+            'usage.requests=3 usage.input_tokens=102 usage.tool_calls=1',
+            'usage.requests=3 usage.input_tokens=102 usage.tool_calls=1',
+        ),
     ],
 )
 async def test_durability_counts_the_usage_of_an_operation_in_flight_with_other_work(
-    client: Client, monkeypatch: pytest.MonkeyPatch, prompt: str, expected: str
+    client: Client, monkeypatch: pytest.MonkeyPatch, prompt: str, expected: str, expected_without_patch: str
 ) -> None:
     """Also replayed by a worker without the patch, which drops the usage it can't tell apart but doesn't fail.
 
@@ -1029,7 +1041,7 @@ async def test_durability_counts_the_usage_of_an_operation_in_flight_with_other_
         return False
 
     monkeypatch.setattr(TemporalDurability, '_counts_unit_usage', never_asks)
-    await _replay_operation_usage(history)
+    assert await _replay_operation_usage(history) == expected_without_patch
 
 
 @pytest.mark.parametrize(
