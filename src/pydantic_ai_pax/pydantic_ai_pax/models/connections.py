@@ -83,7 +83,7 @@ def saved_connection(connection_type: type[ConnectionT], *, account: str, setup:
     return connection
 
 
-def choose_discovered_model(names: list[str], *, label: str) -> str | None:  # pragma: no cover -- terminal ownership.
+def choose_discovered_model(names: list[str], *, label: str) -> str | None:
     """Pick one discovered model in Termflow."""
     builder = MenuBuilder(terminal_plain_text(f'{label} models')).items(
         [MenuItem(terminal_plain_text(name), value=name) for name in names]

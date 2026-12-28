@@ -59,7 +59,7 @@ def plugin_menu(tmp_path: Path, plugin: str) -> PluginMenu[None]:
     )
 
     def apply(action: object) -> None:
-        raise AssertionError('no key is pressed')
+        raise AssertionError('no key is pressed')  # pragma: no cover
 
     return PluginMenu(shell.loader, apply=apply)
 
@@ -94,13 +94,13 @@ class NoteSource:
         return ''
 
     def problem(self, row: FieldRow, text: str) -> str | None:
-        return None
+        return None  # pragma: no cover
 
     def apply(self, row: FieldRow, raw: str) -> str:
-        return ''
+        return ''  # pragma: no cover
 
     def reset(self, row: FieldRow) -> str:
-        return ''
+        return ''  # pragma: no cover
 
 
 def test_field_menu_keeps_its_colors() -> None:
@@ -310,10 +310,10 @@ class SignedOut:
         return None
 
     def sign_out(self) -> None:
-        raise AssertionError('nothing signs out')
+        raise AssertionError('nothing signs out')  # pragma: no cover
 
     async def sign_in(self, *, show: Callable[[str], object]) -> object:
-        raise AssertionError('nothing signs in')
+        raise AssertionError('nothing signs in')  # pragma: no cover
 
 
 async def test_signed_out_plugin_notice() -> None:
