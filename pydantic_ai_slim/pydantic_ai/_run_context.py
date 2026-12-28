@@ -17,11 +17,10 @@ from collections.abc import (
 )
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, contextmanager
 from contextvars import ContextVar, Token
-from copy import copy
 from dataclasses import field, replace
 from datetime import datetime
 from functools import wraps
-from typing import TYPE_CHECKING, Any, Generic, Protocol, TypeAlias, overload
+from typing import TYPE_CHECKING, Any, Generic, Protocol, Self, TypeAlias, overload
 
 import anyio
 from opentelemetry.trace import NoOpTracer, Tracer
@@ -1451,6 +1450,15 @@ class RunContext(Generic[RunContextAgentDepsT]):
             )
         return self._attributed_to(capability)
 
+    def _shallow_copy(self) -> Self:
+        """What `copy.copy` returns for a plain `RunContext`, without the pickle protocol it goes through.
+
+        A step makes a copy for every hook of every capability. Not for a subclass, which may guard its fields.
+        """
+        ctx = object.__new__(type(self))
+        ctx.__dict__.update(self.__dict__)
+        return ctx
+
     def _attributed_to(
         self, capability: AbstractCapability[RunContextAgentDepsT] | None
     ) -> RunContext[RunContextAgentDepsT]:
@@ -1461,7 +1469,7 @@ class RunContext(Generic[RunContextAgentDepsT]):
         `None` takes the attribution off again, for code beneath a capability's that isn't the capability's own.
         """
         if type(self) is RunContext:
-            ctx = copy(self)
+            ctx = self._shallow_copy()
             ctx._capability = capability
             return ctx
         # Subclasses can rely on reconstruction, e.g. TemporalRunContext's field availability guards.
