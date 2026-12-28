@@ -1594,11 +1594,13 @@ async def test_resolved_forcing_follows_profile(
     supports_forcing: bool,
     choice: Literal['output_tool', 'tool_or_output', 'none'],
 ):
-    """A forced choice Pydantic AI resolved itself is sent unforced, still restricted to the chosen tools."""
+    """A resolved forced choice follows `supports_forced_tool_choice`: forced when the flag is on, otherwise sent
+    unforced but still restricted to the chosen tools.
+    """
     if choice == 'output_tool':
         settings, params = ModelSettings(), OUTPUT_TOOL_ONLY
     elif choice == 'none':
-        # Disabling function tools leaves the one output tool, which is forced by name.
+        # Disabling function tools leaves the one output tool, which resolves to a forced choice by name.
         settings, params = ModelSettings(tool_choice='none'), FUNCTION_AND_OUTPUT_TOOLS
     else:
         settings, params = ModelSettings(tool_choice=ToolOrOutput(function_tools=['a'])), FUNCTION_AND_OUTPUT_TOOLS
