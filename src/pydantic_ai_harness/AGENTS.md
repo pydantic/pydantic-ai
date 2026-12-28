@@ -130,33 +130,38 @@ existing ones that don't comply yet are tracked in https://github.com/pydantic/p
 
 ## Multi-tenancy and per-run scoping
 
-A capability works on one shared `Agent` serving concurrent users and conversations under durable execution,
-including on engines that register agents and `@durable_operation` steps once at startup (such as Temporal), or it
-documents and tests that it can't (see the Tests section of `agent_docs/review-checklist.md`).
+Assume one shared `Agent` serves many users and conversations at the same time, under durable execution, including on
+engines that register agents and `@durable_operation` steps once at startup (such as Temporal). A capability must keep
+those users apart. If one user's run can see or use another user's data, credentials or state, that is a security bug.
 
-- Accept `T | Callable[[RunContext[AgentDepsT]], T | Awaitable[T]]` (a sync-only callable where the option is
-  read in sync code) on any option that can vary per user, tenant, or conversation (address, namespace, scope,
-  account, credential, client, profile, per-tenant limit). Do not ship static-only tenant options (as happened with
-  `Peers` before #19261).
-- Call an option's callable in `for_run` only when it is sync and just reads `ctx.deps`. Call one that may be async
-  or do I/O inside the `@durable_operation` that uses its value, or in a `DynamicToolset` as
+The only exception is a capability that can't work this way by design, such as one driving a single browser. It must
+say so in its docs and test the incompatibility (see the Tests section of `agent_docs/review-checklist.md`).
+
+- **Let options vary per run.** Any option that can differ by user, tenant or conversation (address, namespace, scope,
+  account, credential, client, profile, per-tenant limit) must accept a callable as well as a fixed value:
+  `T | Callable[[RunContext[AgentDepsT]], T | Awaitable[T]]`. Accept only a sync callable where the option is read in
+  sync code. Do not ship a tenant option that only takes a fixed value, as `Peers` did before #19261.
+- **Call that callable in the right place.** Call it in `for_run` only if it is sync and just reads `ctx.deps`. If it
+  may be async or do I/O, call it inside the `@durable_operation` that uses its value, or in a `DynamicToolset` as
   `_mcp.per_run_connection` does.
-- Keep state that changes during a run in `CapabilityState`, never on `self`, including the copy `for_run`
-  returns: that copy's fields hold only configuration resolved for the run. Keep cross-run state behind a
-  pluggable protocol that the user can back with a persistent store, accessed via `@durable_operation`. An
-  in-memory implementation is fine as the default or for tests; a process-local registry the user can't replace
-  is not.
-- Do I/O through a `@durable_operation`, `ctx.workspace`, or an owned `MCPToolset` or `DynamicToolset` with a
-  stable `id`, which durable engines run in their own units. This includes I/O from `on_activate` and function
-  tools: hooks run in workflow code and again on replay, and DBOS runs function tools there too. Never do I/O in
-  `__init__` or `AbstractCapability.for_run(ctx)`.
-- Derive tenant identity from authenticated data in `ctx.deps`, never from model tool arguments. A UI client can
-  supply `ctx.conversation_id`, so use it only as a key within a scope taken from `ctx.deps`. A callable returning
-  `None`, `""`, or an unexpected type must fail closed (raise `UserError` or disable tools), never fall back
-  to an unscoped default or process env. Re-authorize model-supplied handles (`run_id`, `ref`, address) on
-  every call and return the same response for "not allowed" and "not found".
-- Test per-run scoped capabilities with one shared `Agent` serving concurrent tenants (`asyncio.gather`) and
-  under each supported durability wrapper.
+- **Take tenant identity from `ctx.deps`.** Use authenticated data the application put there. Never take identity from
+  model tool arguments, and never from `ctx.conversation_id` alone, because a UI client can supply it. Use
+  `ctx.conversation_id` only as a key within a scope taken from `ctx.deps`.
+- **Fail closed.** If a callable returns `None`, `""` or an unexpected type, raise a `UserError` or disable the tools.
+  Never fall back to an unscoped default or the process environment.
+- **Re-authorize every handle the model supplies** (`run_id`, `ref`, address), on every call. Return the same response
+  for "not allowed" and "not found".
+- **Keep state that changes during a run in `CapabilityState`.** Never keep it on `self`, including on the copy
+  `for_run` returns. That copy's fields hold only configuration resolved for the run.
+- **Keep state shared across runs behind a pluggable protocol**, accessed via `@durable_operation`, so the user can back
+  it with a persistent store. An in-memory implementation is fine as the default or for tests. A process-local registry
+  the user can't replace is not.
+- **Do I/O only where a durable engine records it:** in a `@durable_operation`, through `ctx.workspace`, or in an owned
+  `MCPToolset` or `DynamicToolset` with a stable `id`. Never do I/O in `__init__` or `for_run`, or directly in a hook
+  (including `on_activate`) or a function tool. Hooks run in workflow code and again on replay, and DBOS runs function
+  tools there too.
+- **Test isolation.** Run one shared `Agent` for several tenants concurrently (`asyncio.gather`), and test under each
+  supported durability wrapper.
 
 ## Coding standards
 
