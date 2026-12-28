@@ -30,8 +30,10 @@ with try_import() as imports_successful:
     from ag_ui.core import (
         ActivityMessage,
         AssistantMessage,
+        FunctionCall,
         RunAgentInput,
         TextInputContent,
+        ToolCall,
         ToolMessage,
         UserMessage,
     )
@@ -41,10 +43,12 @@ with try_import() as imports_successful:
     from pydantic_ai.ui.ag_ui import AGUIAdapter, _fail_fast
     from pydantic_ai.ui.vercel_ai import VercelAIAdapter, _fail_fast as _vercel_fail_fast
     from pydantic_ai.ui.vercel_ai.request_types import (
-        BaseUIPart,
         DataUIPart,
+        SubmitMessage,
         TextUIPart,
+        ToolApprovalResponded,
         ToolInputAvailablePart,
+        ToolOutputDeniedPart,
         UIMessage,
         UIMessagePart,
     )
@@ -158,6 +162,54 @@ def test_ag_ui_parsed_request_is_made_of_the_public_classes() -> None:
     ]
 
 
+def test_ag_ui_parsed_request_keeps_tool_call_ids() -> None:
+    body = agui_body(
+        messages=[
+            {
+                'id': '1',
+                'role': 'assistant',
+                'toolCalls': [{'id': 'c', 'type': 'function', 'function': {'name': 'delete', 'arguments': '{}'}}],
+            },
+            {'id': '2', 'role': 'tool', 'toolCallId': 'c', 'content': 'ok'},
+        ],
+    )
+
+    assert AGUIAdapter.build_run_input(body) == RunAgentInput(
+        thread_id='t',
+        run_id='r',
+        state=None,
+        messages=[
+            AssistantMessage(
+                id='1', tool_calls=[ToolCall(id='c', function=FunctionCall(name='delete', arguments='{}'))]
+            ),
+            ToolMessage(id='2', tool_call_id='c', content='ok'),
+        ],
+        tools=[],
+        context=[],
+        forwarded_props=None,
+    )
+
+
+def test_vercel_ai_parsed_request_keeps_a_denied_tool_call() -> None:
+    body = vercel_part(
+        type='tool-delete',
+        toolCallId='c',
+        state='output-denied',
+        input={'path': 'a'},
+        approval={'id': 'approval-c', 'approved': False, 'reason': 'no'},
+    )
+
+    denied = ToolOutputDeniedPart(
+        type='tool-delete',
+        tool_call_id='c',
+        input={'path': 'a'},
+        approval=ToolApprovalResponded(id='approval-c', approved=False, reason='no'),
+    )
+    assert VercelAIAdapter.build_run_input(body) == SubmitMessage(
+        id='c', messages=[UIMessage(id='m', role='assistant', parts=[denied])]
+    )
+
+
 @pytest.mark.parametrize(
     'body',
     [
@@ -221,17 +273,89 @@ def test_vercel_ai_rejects_a_part_that_is_not_one_of_the_part_models() -> None:
     assert [(error['type'], error['loc'][-1]) for error in exc_info.value.errors()] == [('union_tag_not_found', 1)]
 
 
-@pytest.mark.parametrize('count', [10, 11])
-async def test_error_list_is_replaced_by_a_count_above_ten(count: int) -> None:
+@pytest.mark.parametrize(
+    ('count', 'expected'),
+    [
+        pytest.param(
+            10,
+            snapshot(
+                [
+                    {
+                        'type': 'extra_forbidden',
+                        'loc': ['submit-message', 'messages', 0, 'parts', 0, 'text', 'key0'],
+                        'msg': 'Extra inputs are not permitted',
+                        'input': 1,
+                    },
+                    {
+                        'type': 'extra_forbidden',
+                        'loc': ['submit-message', 'messages', 0, 'parts', 0, 'text', 'key1'],
+                        'msg': 'Extra inputs are not permitted',
+                        'input': 1,
+                    },
+                    {
+                        'type': 'extra_forbidden',
+                        'loc': ['submit-message', 'messages', 0, 'parts', 0, 'text', 'key2'],
+                        'msg': 'Extra inputs are not permitted',
+                        'input': 1,
+                    },
+                    {
+                        'type': 'extra_forbidden',
+                        'loc': ['submit-message', 'messages', 0, 'parts', 0, 'text', 'key3'],
+                        'msg': 'Extra inputs are not permitted',
+                        'input': 1,
+                    },
+                    {
+                        'type': 'extra_forbidden',
+                        'loc': ['submit-message', 'messages', 0, 'parts', 0, 'text', 'key4'],
+                        'msg': 'Extra inputs are not permitted',
+                        'input': 1,
+                    },
+                    {
+                        'type': 'extra_forbidden',
+                        'loc': ['submit-message', 'messages', 0, 'parts', 0, 'text', 'key5'],
+                        'msg': 'Extra inputs are not permitted',
+                        'input': 1,
+                    },
+                    {
+                        'type': 'extra_forbidden',
+                        'loc': ['submit-message', 'messages', 0, 'parts', 0, 'text', 'key6'],
+                        'msg': 'Extra inputs are not permitted',
+                        'input': 1,
+                    },
+                    {
+                        'type': 'extra_forbidden',
+                        'loc': ['submit-message', 'messages', 0, 'parts', 0, 'text', 'key7'],
+                        'msg': 'Extra inputs are not permitted',
+                        'input': 1,
+                    },
+                    {
+                        'type': 'extra_forbidden',
+                        'loc': ['submit-message', 'messages', 0, 'parts', 0, 'text', 'key8'],
+                        'msg': 'Extra inputs are not permitted',
+                        'input': 1,
+                    },
+                    {
+                        'type': 'extra_forbidden',
+                        'loc': ['submit-message', 'messages', 0, 'parts', 0, 'text', 'key9'],
+                        'msg': 'Extra inputs are not permitted',
+                        'input': 1,
+                    },
+                ]
+            ),
+            id='listed',
+        ),
+        pytest.param(
+            11, snapshot([{'type': 'too_many_errors', 'loc': [], 'msg': '11 validation errors'}]), id='counted'
+        ),
+    ],
+)
+async def test_error_list_is_replaced_by_a_count_above_ten(count: int, expected: list[Error]) -> None:
     extra = {f'key{i}': 1 for i in range(count)}
 
     status, errors = await post(VercelAIAdapter, vercel_part(type='text', text='hi', **extra))
 
     assert status == 422
-    if count == 10:
-        assert [(error['type'], error.get('input')) for error in errors] == [('extra_forbidden', 1)] * 10
-    else:
-        assert errors == snapshot([{'type': 'too_many_errors', 'loc': [], 'msg': '11 validation errors'}])
+    assert errors == expected
 
 
 class _UserDict(UserDict[str, object]):
@@ -273,42 +397,35 @@ def test_vercel_ai_part_without_type_or_state_is_read_like_the_plain_union_for_e
     A new field on a part model that the inference misses fails here.
     """
     plain = TypeAdapter(UIMessagePart)
+    # None of these fits every field, so each field is tried with all of them.
+    samples: list[object] = ['a', 'json', 'done', True, {}, {'id': 'a'}, None]
     for model in get_args(UIMessagePart):
         accepted = {'type', 'state'}
-        for name, part in _parts_with_each_field(model):
-            with suppress(ValidationError):
-                model.model_validate_json(json.dumps(part))
-                accepted.add(name)
-            for omitted in ({'type'}, {'state'}, {'type', 'state'}):
-                _assert_request_reads_like_plain_union(plain, {k: v for k, v in part.items() if k not in omitted})
+        fields = model.model_fields
+        base: dict[str, object] = {f.alias or name: 'a' for name, f in fields.items() if f.is_required()}
+        if 'type' in base:
+            base['type'] = 'data-x' if model is DataUIPart else 'tool-x'
+        for name, field in fields.items():
+            alias = field.alias or name
+            # A minimal `model` part with this one field set, under each of its keys.
+            for key, value in product((name, alias), samples):
+                part = {**{k: v for k, v in base.items() if k not in (name, alias)}, key: value}
+                with suppress(ValidationError):
+                    model.model_validate_json(json.dumps(part))
+                    accepted.add(name)
+                for omitted in ({'type'}, {'state'}, {'type', 'state'}):
+                    sent = {k: v for k, v in part.items() if k not in omitted}
+                    try:
+                        expected = plain.validate_json(json.dumps(sent))
+                    except ValidationError:
+                        with pytest.raises(ValidationError):
+                            VercelAIAdapter.build_run_input(vercel_part(**sent))
+                        continue
+                    (actual,) = VercelAIAdapter.build_run_input(vercel_part(**sent)).messages[0].parts
+                    assert type(actual) is type(expected), sent
+                    assert actual.model_fields_set == expected.model_fields_set, sent
+                    assert actual == expected, sent
         assert accepted >= model.model_fields.keys(), f'no sample value fits a field of {model.__name__}'
-
-
-def _parts_with_each_field(model: type[BaseUIPart]) -> Iterator[tuple[str, dict[str, object]]]:
-    """The parts the test above reads: a minimal `model` part with one field set, under each of its keys."""
-    samples: list[object] = ['a', 'json', 'done', True, {}, {'id': 'a'}, None]
-    fields = model.model_fields
-    base: dict[str, object] = {f.alias or name: 'a' for name, f in fields.items() if f.is_required()}
-    if 'type' in base:
-        base['type'] = 'data-x' if model is DataUIPart else 'tool-x'
-    for name, field in fields.items():
-        alias = field.alias or name
-        for key, value in product((name, alias), samples):
-            yield name, {**{k: v for k, v in base.items() if k not in (name, alias)}, key: value}
-
-
-def _assert_request_reads_like_plain_union(plain: TypeAdapter[UIMessagePart], part: dict[str, object]) -> None:
-    """The comparison for the every-field test above."""
-    try:
-        expected = plain.validate_json(json.dumps(part))
-    except ValidationError:
-        with pytest.raises(ValidationError):
-            VercelAIAdapter.build_run_input(vercel_part(**part))
-        return
-    (actual,) = VercelAIAdapter.build_run_input(vercel_part(**part)).messages[0].parts
-    assert type(actual) is type(expected), part
-    assert actual.model_fields_set == expected.model_fields_set, part
-    assert actual == expected, part
 
 
 def _reassigned_state() -> ToolInputAvailablePart:
