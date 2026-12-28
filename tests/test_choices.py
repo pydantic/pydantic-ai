@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import re
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from functools import partial
 from typing import Annotated, Any
 
+import anyio.from_thread
 import pytest
 from inline_snapshot import snapshot
 from pydantic import BaseModel, ValidationError
@@ -17,12 +18,14 @@ from pydantic_ai import (
     Choice,
     Choices,
     ModelRetry,
+    ModelSettings,
     NativeOutput,
     Rubric,
     ToolOutput,
     UnexpectedModelBehavior,
     UserError,
 )
+from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import (
     ModelMessage,
     ModelResponse,
@@ -30,7 +33,7 @@ from pydantic_ai.messages import (
     ToolCallPart,
     ToolReturnPart,
 )
-from pydantic_ai.models import Model
+from pydantic_ai.models import Model, ModelResolutionContext
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 
 pytestmark = [pytest.mark.vcr]
@@ -286,6 +289,51 @@ async def test_a_picked_action_cannot_ask_for_a_retry_while_streaming():
     with pytest.raises(UnexpectedModelBehavior, match='Output validation failed during streaming'):
         async with agent.run_stream('x') as result:
             await result.get_output()
+
+
+@pytest.mark.parametrize('kind', ['async', 'sync', 'sync returning an awaitable'])
+async def test_a_choices_action_resolves_settings_the_way_an_output_function_does(kind: str):
+    temperatures: list[float | None] = []
+
+    def sub_reply(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        temperatures.append((info.model_settings or {}).get('temperature'))
+        return ModelResponse(parts=[TextPart('done')])
+
+    sub_agent = Agent(FunctionModel(sub_reply))
+
+    async def run_sub() -> str:
+        return (await sub_agent.run('do this')).output
+
+    def run_sub_sync() -> str:
+        return anyio.from_thread.run(run_sub)
+
+    def run_sub_awaitable():
+        return run_sub()
+
+    functions: dict[str, Callable[[], object]] = {
+        'async': run_sub,
+        'sync': run_sub_sync,
+        'sync returning an awaitable': run_sub_awaitable,
+    }
+
+    class Temperature(AbstractCapability[object]):
+        async def resolve_model_settings(self, ctx: ModelResolutionContext[object], *, model: Model) -> ModelSettings:
+            return {'temperature': 0.1}
+
+    async def temperature_of_the_nested_run(output_type: Any, args: dict[str, str]) -> float | None:
+        def reply(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, args)])
+
+        await Agent(FunctionModel(reply), output_type=output_type, capabilities=[Temperature()]).run('go')
+        return temperatures.pop()
+
+    function = functions[kind]
+    from_output_function = await temperature_of_the_nested_run(ToolOutput(function), {})
+    from_action = await temperature_of_the_nested_run(
+        Choices({'go': Choice('Go.', value=function)}), {'response': 'go'}
+    )
+
+    assert (from_action, from_output_function) == (None, None)
 
 
 @pytest.mark.parametrize('with_actions', [False, True])
