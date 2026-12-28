@@ -18,6 +18,7 @@ from rich.text import Text
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering
+from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     FunctionToolCallEvent,
     FunctionToolResultEvent,
@@ -37,6 +38,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.workspaces import WorkspaceRef
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_pax.app import create_stock_agent
 from pydantic_ai_pax.cli.command_context import CommandContext
@@ -51,6 +53,7 @@ from pydantic_ai_pax.config import (
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import Plugin, SessionStart, TurnStart
+from pydantic_ai_pax.runtime.session import local_workspace_provider, runs_unwrapped
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.ui.menus.footer_menu import FOOTER_SETTING, FooterSource, footer_settings_menu
 from pydantic_ai_pax.ui.menus.set_menu import settings_menu
@@ -616,5 +619,81 @@ async def test_default_off_turn_does_not_add_text_time_to_history(tmp_path: Path
         shell.context.set_setting([FOOTER_SETTING, '["assistant_age"]'])
         assert 'last text:' in shell.status.text()
         assert all(TEXT_TIME not in (response.metadata or {}) for response in responses)
+    finally:
+        await shell.close('exit')
+
+
+async def test_the_footer_omits_no_sandbox_when_a_resumed_sandbox_is_unavailable(tmp_path: Path) -> None:
+    """A resumed conversation whose sandbox nothing loaded supplies does not run unwrapped on this machine."""
+    shell = create_shell(
+        Agent(TestModel(), deps_type=type(None)),
+        deps=None,
+        plugins=[],
+        usage_limits=None,
+        console=Console(file=io.StringIO(), force_terminal=False, width=200),
+        settings=Settings(model='test', permissions='auto', footer_fields=['permissions']),
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        headless=True,
+        load_plugins=False,
+        workspace=tmp_path,
+    )
+    try:
+        assert shell.status.text() == 'auto mode (no sandbox)'
+
+        in_daytona: list[ModelMessage] = [
+            ModelRequest(parts=[UserPromptPart('go')]),
+            ModelResponse(parts=[TextPart('done')], workspace_ref=WorkspaceRef(provider='daytona', id='sbx-1')),
+        ]
+        assert not runs_unwrapped([], in_daytona, folder=tmp_path, attaches=True)
+        shell.session.replace_messages(in_daytona)
+        assert shell.status.text() == 'auto mode'
+
+        # A trailing request (such as a saved `!` line or failed turn) still continues in the latest response's sandbox.
+        with_trailing_request = [*in_daytona, ModelRequest(parts=[UserPromptPart('next')])]
+        shell.session.replace_messages(with_trailing_request)
+        assert shell.status.text() == 'auto mode'
+
+        # The next run itself refuses to fall back to this machine's directory, agreeing with the footer.
+        with pytest.raises(UserError, match=r'daytona:sbx-1'):
+            await shell.session.prompt('try again')
+
+        # Another host platform's workspace ref is also declined by this platform's host workspace.
+        other_host = 'windows' if local_workspace_provider() == 'local' else 'local'
+        other_platform: list[ModelMessage] = [
+            ModelRequest(parts=[UserPromptPart('go')]),
+            ModelResponse(parts=[TextPart('done')], workspace_ref=WorkspaceRef(provider=other_host, id='other')),
+        ]
+        assert not runs_unwrapped([], other_platform, folder=tmp_path, attaches=True)
+        shell.session.replace_messages(other_platform)
+        assert shell.status.text() == 'auto mode'
+
+        # Returning to a local conversation (same or another directory), clearing the ref, or `/new` restores `(no sandbox)`.
+        for local_messages in (
+            [
+                ModelRequest(parts=[UserPromptPart('go')]),
+                ModelResponse(
+                    parts=[TextPart('done')],
+                    workspace_ref=WorkspaceRef(provider=local_workspace_provider(), id=str(tmp_path.resolve())),
+                ),
+            ],
+            [
+                ModelRequest(parts=[UserPromptPart('go')]),
+                ModelResponse(
+                    parts=[TextPart('done')],
+                    workspace_ref=WorkspaceRef(provider=local_workspace_provider(), id=str(tmp_path / 'elsewhere')),
+                ),
+            ],
+            [*in_daytona, ModelResponse(parts=[TextPart('reset')], workspace_ref=None)],
+        ):
+            assert runs_unwrapped([], local_messages, folder=tmp_path, attaches=True)
+            shell.session.replace_messages(local_messages)
+            assert shell.status.text() == 'auto mode (no sandbox)'
+
+        shell.session.replace_messages(in_daytona)
+        assert shell.status.text() == 'auto mode'
+        await shell.session.clear()
+        assert shell.status.text() == 'auto mode (no sandbox)'
     finally:
         await shell.close('exit')

@@ -993,6 +993,27 @@ def test_the_footer_says_when_auto_runs_without_a_sandbox(folder: Path, tmp_path
         ModelResponse(parts=[TextPart('done')], workspace_ref=WorkspaceRef(provider='e2b', id='sbx-1')),
     ]
     assert footer(load(folder), in_sandbox) == 'auto mode'
+    # A retired or unrecognized provider is not supplied by the `workspace` plugin, yet still won't run unwrapped.
+    in_retired = [
+        ModelRequest(parts=[UserPromptPart('go')]),
+        ModelResponse(parts=[TextPart('done')], workspace_ref=WorkspaceRef(provider='retired', id='sb-1')),
+    ]
+    assert footer(load(folder), in_retired) == 'auto mode'
+    # Continuing in this platform's local workspace still runs unwrapped when bubblewrap is off.
+    in_local = [
+        ModelRequest(parts=[UserPromptPart('go')]),
+        ModelResponse(
+            parts=[TextPart('done')],
+            workspace_ref=WorkspaceRef(provider=local_workspace_provider(), id=str(folder)),
+        ),
+    ]
+    assert footer(load(folder), in_local) == 'auto mode (no sandbox)'
+    # An agent's own bare `LocalWorkspace` (even beside a capability function) declines a non-local ref too.
+    own = LocalWorkspace[None](folder)
+    dynamic = DynamicCapability[None](lambda ctx: LocalWorkspace[None](folder))
+    assert not runs_unwrapped([own], in_retired, folder=folder, attaches=False)
+    assert not runs_unwrapped([own], in_retired, folder=folder, attaches=True)
+    assert not runs_unwrapped([dynamic, own], in_retired, folder=folder, attaches=True)
 
 
 def test_the_footer_label() -> None:

@@ -897,6 +897,8 @@ def runs_unwrapped(
 ) -> bool:
     """Whether a run continuing `messages` runs its commands straight on this machine, as the footer says.
 
+    False when `messages` continues in another workspace (such as a sandbox whose plugin isn't loaded):
+    `LocalWorkspace` declines that reference, so the next run will not run commands on this machine.
     True when Pax attaches the directory (`attaches`, false for `--agent`) and nothing wraps it, and when only a
     capability function might supply the workspace instead, since what it supplies is known only once the run
     starts. When the agent brings the workspace, true when it takes it first from a bare `LocalWorkspace` that
@@ -904,10 +906,12 @@ def runs_unwrapped(
     keeps a bare one beside. Read on every footer paint, so it resolves no links: a root through a link counts
     when it is `linked`, the root the last run's setup found leads into `folder`.
     """
-    if not supplies_workspace(configured, include_dynamic=False, messages=messages):
-        return attaches and not _local_wrappers(configured)
     if _conversation_supplies(configured, messages):
         return False
+    if (ref := latest_workspace_ref(messages)) is not None and ref.provider != local_workspace_provider():
+        return False
+    if not supplies_workspace(configured, include_dynamic=False, messages=messages):
+        return attaches and not _local_wrappers(configured)
     bare = _bare_local_workspaces(configured)
     first = _first_workspace_provider(configured)
     if isinstance(first, DynamicCapability):
