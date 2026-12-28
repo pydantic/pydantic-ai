@@ -132,6 +132,17 @@ _pending_stops: set[asyncio.Task[None]] = set()
 _STOP_SETTLE = 0.5
 
 
+class _UncancellableTurn(asyncio.Future[None]):
+    """A wait for one event-loop turn that ends normally even if the waiting task is cancelled meanwhile.
+
+    A cancel folds into the one its waiter is about to re-raise. Retrying a cancelled `sleep(0)` instead may
+    never end: a task awaited in a cancelled AnyIO scope is cancelled on every turn, past any shield of its own.
+    """
+
+    def cancel(self, msg: object = None) -> bool:
+        return True
+
+
 async def stop_shielded(stop: Callable[[], Awaitable[object]], *, grace: float = 2.0) -> None:
     """Attempt to stop a command under cancellation without cancelling its shared sandbox."""
 
@@ -163,15 +174,10 @@ async def stop_shielded(stop: Callable[[], Awaitable[object]], *, grace: float =
             # A native cancel thrown into this wait takes as `__context__` the exception each frame the
             # throw resumes is handling, here the cancellation that started this stop. AnyIO cancel scopes
             # follow `__context__` and would claim it as their own. Re-raised from a step that resumed
-            # normally, it keeps no such context. The shield stops the caller's cancelled scope from
-            # cancelling every checkpoint; a repeated native cancel folds into this one.
-            with anyio.CancelScope(shield=True):
-                while True:
-                    try:
-                        await asyncio.sleep(0)  # noqa: TID251  (not converted to anyio yet)
-                    except asyncio.CancelledError:
-                        continue
-                    break
+            # normally, it keeps no such context.
+            turn = _UncancellableTurn()
+            asyncio.get_running_loop().call_soon(turn.set_result, None)
+            await turn
             raise
     else:
         with anyio.move_on_after(grace, shield=True):
