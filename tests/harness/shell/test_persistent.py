@@ -24,6 +24,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.workspaces import (
     CommandResult,
+    FileEntry,
     LocalWorkspaceBackend,
     WorkspaceCommand,
     WorkspaceError,
@@ -129,6 +130,35 @@ class ReadsAfterJobsRemoved(LocalWorkspaceBackend):
         return await super().read_bytes(path)
 
 
+class RecordsCalls(LocalWorkspaceBackend):
+    """Records each call made once the launcher, the first command run, has returned."""
+
+    def __init__(self, working_dir: Path) -> None:
+        super().__init__(working_dir)
+        self.launched = False
+        self.calls: list[str] = []
+
+    async def run(
+        self,
+        command: WorkspaceCommand,
+        *,
+        shell: bool = False,
+        timeout: float | None = None,
+        env: Mapping[str, str] | None = None,
+    ) -> CommandResult:
+        launcher = not self.calls and not shell
+        if self.launched:
+            self.calls.append('run')
+        result = await super().run(command, shell=shell, timeout=timeout, env=env)
+        self.launched = self.launched or launcher
+        return result
+
+    async def stat(self, path: str) -> FileEntry:
+        if self.launched:
+            self.calls.append(f'stat {Path(path).name}')
+        return await super().stat(path)
+
+
 class TestToolSelection:
     async def test_default_tools_are_run_scoped(self, tmp_path: Path) -> None:
         model = TestModel(call_tools=[])
@@ -230,6 +260,26 @@ class TestShellTool:
         assert recorder.finished.line_count == 1
         assert recorder.finished.exit_code == 0
         assert not recorder.finished.truncated
+
+    async def test_log_is_read_once_after_the_command_ends(self, tmp_path: Path) -> None:
+        """The last events, the line count and the result share one read: in a remote sandbox each is a round trip.
+
+        Not a VCR test: it counts the calls made to the workspace, which no model request shows.
+        """
+        recorder = Recorder()
+        workspace = RecordsCalls(tmp_path)
+        result = await call_tool(
+            [Shell[None](denied_commands=[], allow_interactive=True, tools=['shell']), recorder],
+            'shell',
+            {'command': 'seq 1 3000'},
+            workspace=workspace,
+        )
+        # A chunk the live output was still reading may come first, but nothing is read after these.
+        assert workspace.calls[-3:] == ['stat output.log', 'run', 'stat log_clears']
+        assert recorder.output == ''.join(f'{n}\n' for n in range(1, 3001))
+        assert recorder.finished.line_count == 3000
+        assert not recorder.finished.truncated
+        assert result.startswith(recorder.output)
 
     async def test_partial_utf8_is_decoded_across_chunks(self, tmp_path: Path) -> None:
         recorder = Recorder()
@@ -811,13 +861,17 @@ class TestLifecycle:
     async def test_failed_result_read_terminates_process(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
     ) -> None:
-        # The log scan is the last read before the result is built. The next read fails, so
-        # the handles never reach the model; later reads, including `Job.kill`'s, succeed.
+        # Reading the log is a background call's last read, so that fails there. A foreground call whose log is too
+        # long to hold reads its tail after it, so that fails instead. The handles never reach the model; later
+        # reads, including `Job.kill`'s, succeed.
         jobs: list[Job] = []
         failed: list[Job] = []
 
-        async def arm(job: Job) -> int | None:
+        async def arm(job: Job, *, log_limited: bool) -> bytes | None:
             jobs.append(job)
+            if mode == 'background':
+                failed.append(job)
+                raise RuntimeError('result read failed')
             return None
 
         def fail_once(original: Any) -> Any:
@@ -829,7 +883,7 @@ class TestLifecycle:
 
             return read
 
-        monkeypatch.setattr('pydantic_ai_harness.shell._persistent._count_lines', arm)
+        monkeypatch.setattr('pydantic_ai_harness.shell._persistent._read_log', arm)
         monkeypatch.setattr(Job, 'size', fail_once(Job.size))
         monkeypatch.setattr(Job, 'status_text', fail_once(Job.status_text))
         with pytest.raises(RuntimeError, match='result read failed'):
@@ -845,7 +899,7 @@ class TestLifecycle:
         jobs: list[Job] = []
         kill = Job.kill
 
-        async def fail(job: Job) -> int | None:
+        async def fail(job: Job, *, log_limited: bool) -> bytes | None:
             jobs.append(job)
             raise RuntimeError('result read failed')
 
@@ -853,7 +907,7 @@ class TestLifecycle:
             await kill(self)
             raise WorkspaceError('kill: Operation not permitted')
 
-        monkeypatch.setattr('pydantic_ai_harness.shell._persistent._count_lines', fail)
+        monkeypatch.setattr('pydantic_ai_harness.shell._persistent._read_log', fail)
         monkeypatch.setattr(Job, 'kill', refused_kill)
         with pytest.raises(RuntimeError, match='result read failed') as raised:
             await shell(tmp_path, {'command': 'sleep 60', 'timeout': 0.01})
@@ -868,13 +922,13 @@ class TestLifecycle:
         entered = anyio.Event()
         jobs: list[Any] = []
 
-        async def block_line_count(job: Any) -> int | None:
-            # Only the log scan is held open; the cancellation path's own cleanup must still run.
+        async def block_log_read(job: Any, *, log_limited: bool) -> bytes | None:
+            # Only the log read is held open; the cancellation path's own cleanup must still run.
             jobs.append(job)
             entered.set()
             await anyio.sleep_forever()
 
-        monkeypatch.setattr('pydantic_ai_harness.shell._persistent._count_lines', block_line_count)
+        monkeypatch.setattr('pydantic_ai_harness.shell._persistent._read_log', block_log_read)
 
         async def run() -> None:
             await shell(tmp_path, {'command': command, 'mode': 'background'})
