@@ -10,6 +10,8 @@ import logging
 import os
 import re
 import sys
+from collections.abc import AsyncGenerator, Callable, Coroutine
+from contextlib import asynccontextmanager
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -42,11 +44,11 @@ from pydantic_ai.workspaces import (
     WorkspaceTimeoutError,
     WorkspaceUnavailableError,
 )
-from pydantic_ai_harness._workspace_provider import command_deadline, stop_shielded
 from pydantic_ai_harness.daytona_sandbox import (
     DaytonaSandbox,
     DaytonaSandboxBackend,
 )
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from .fake_daytona import CreateParams, FakeClient, FakeDaytona, FakeSandbox
 
@@ -66,6 +68,15 @@ _WRAPPER = 'sh -c \'exec "$@" </dev/null >/tmp/MARK.out 2>/tmp/MARK.err\' sh'
 def _unmarked(command: str | None) -> str:
     assert command is not None
     return re.sub(r'pydantic-ai-end-[0-9a-f]{32}', 'MARK', command)
+
+
+async def _stop_until(stalled: anyio.Event, stop: Callable[[], Coroutine[object, object, object]]) -> None:
+    """Run `stop` and cut it off once a request in it has stalled, as its time limit would."""
+    async with anyio.create_task_group() as group:
+        group.start_soon(stop)
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await stalled.wait()
+        group.cancel_scope.cancel()
 
 
 async def started(**settings: Any) -> DaytonaSandboxBackend:
@@ -292,20 +303,22 @@ class TestCommands:
         sandbox = fake_daytona.sandboxes[0]
         original = sandbox.process.exec
         removals: list[str] = []
+        stalled = anyio.Event()
 
-        async def stalled_removal(command: str, **kwargs: Any) -> Any:
-            if not command.startswith('rm -f -- '):
-                return await original(command, **kwargs)
-            removals.append('started')
-            try:
-                await anyio.sleep_forever()
-            finally:
-                removals.append('ended')
+        async def stalled_removal(
+            command: str, cwd: str | None = None, env: dict[str, str] | None = None, timeout: int | None = None
+        ) -> SimpleNamespace:
+            if command.startswith('rm -f -- '):
+                removals.append('started')
+                stalled.set()
+                try:
+                    await anyio.sleep_forever()
+                finally:
+                    removals.append('ended')
+            return await original(command, cwd, env, timeout)
 
         monkeypatch.setattr(sandbox.process, 'exec', stalled_removal)
-        monkeypatch.setattr(
-            'pydantic_ai_harness.daytona_sandbox._backend.stop_shielded', partial(stop_shielded, grace=0.01)
-        )
+        monkeypatch.setattr('pydantic_ai_harness.daytona_sandbox._backend.stop_shielded', partial(_stop_until, stalled))
         sandbox.process_stdout = ['out']
         assert (await backend.run(['true'])).stdout == 'out'
         assert removals == ['started', 'ended']
@@ -318,16 +331,33 @@ class TestCommands:
         backend = await started()
         sandbox = fake_daytona.sandboxes[0]
         original = sandbox.process.exec
+        stalled = anyio.Event()
 
-        async def stalled_excerpts(command: str, **kwargs: Any) -> Any:
+        async def stalled_excerpts(
+            command: str, cwd: str | None = None, env: dict[str, str] | None = None, timeout: int | None = None
+        ) -> SimpleNamespace:
             if command.startswith('tail -c '):
+                stalled.set()
                 await anyio.sleep_forever()
-            return await original(command, **kwargs)
+            # A real request suspends, which is where a cancelled one ends.
+            await anyio.lowlevel.checkpoint()
+            return await original(command, cwd, env, timeout)
+
+        @asynccontextmanager
+        async def brief_deadline(
+            timeout: float,
+            *,
+            stop: Callable[[], Coroutine[object, object, object]],
+            output: Callable[[], tuple[str, str]],
+        ) -> AsyncGenerator[None]:
+            with anyio.move_on_after(timeout):
+                yield
+            await _stop_until(stalled, stop)
+            stdout, stderr = output()
+            raise WorkspaceTimeoutError('Command timed out', stdout=stdout, stderr=stderr)
 
         monkeypatch.setattr(sandbox.process, 'exec', stalled_excerpts)
-        monkeypatch.setattr(
-            'pydantic_ai_harness.daytona_sandbox._backend.command_deadline', partial(command_deadline, grace=0.01)
-        )
+        monkeypatch.setattr('pydantic_ai_harness.daytona_sandbox._backend.command_deadline', brief_deadline)
         sandbox.process_hangs = True
         with pytest.raises(WorkspaceTimeoutError):
             await backend.run(['true'], timeout=0.01)
