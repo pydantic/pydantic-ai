@@ -163,6 +163,7 @@ from pydantic_ai_pax.runtime.session import (
     shell_line_workspace,
     shell_line_workspace_name,
     supplies_workspace,
+    unavailable_workspace,
     unknown_outcome_notice,
     unreachable_workspace,
     wrapped_shell_line_workspace,
@@ -2698,10 +2699,15 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             return await self._command(text)
         return await self._prompt(text, batch=batch)
 
-    def shell_workspace_label(self) -> tuple[str, bool]:
-        """`(workspace_name, is_local)` for the composer's shell-mode hint, matching `_shell_line`'s routing."""
+    def shell_workspace_label(self) -> tuple[str, bool | None]:
+        """`(workspace_name, is_local)` for the composer's shell-mode hint, matching `_shell_line`'s routing.
+
+        `is_local` is `None` when `_shell_line` would refuse the line.
+        """
         run_level = (*self.plugins, *self.loader.run_capabilities())
         configured = (*(agent_capabilities(self.session.agent) or ()), *run_level)
+        if (ref := unavailable_workspace(configured, self.session.messages)) is not None:
+            return f'the {ref.provider!r} workspace', None
         folder = folder_pax_picked(Path(self.session.workspace), agent_folder=self.session.agent_folder)
         if name := shell_line_workspace_name(
             configured,
@@ -2800,6 +2806,11 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             await attach_conversation_workspace(configured, session.messages)
             with session.shell_line_scope():
                 place = shell_line_workspace(configured, session.messages)
+            if (ref := unavailable_workspace(configured, session.messages)) is not None:
+                raise UserError(
+                    f"This conversation's commands run in its {ref.provider!r} workspace, which isn't available here. "
+                    'Nothing ran.'
+                )
             if place is None:
                 place = await to_thread.run_sync(
                     partial(

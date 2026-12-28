@@ -27,6 +27,9 @@ with try_import() as cohere_imports_successful:
     from cohere import AsyncClientV2, ChatMessageV2, TextAssistantMessageResponseContentItem, UserChatMessageV2
     from httpx import USE_CLIENT_DEFAULT
 
+with try_import() as openai_imports_successful:
+    import openai  # noqa: F401  # pyright: ignore[reportUnusedImport]
+
 with try_import() as huggingface_imports_successful:
     from huggingface_hub import AsyncInferenceClient
 
@@ -336,6 +339,57 @@ def test_google_models_run_without_httpx(httpx_free_run: subprocess.CompletedPro
 def test_safe_download_works_without_legacy_httpx(httpx_free_run: subprocess.CompletedProcess[str]) -> None:
     """The public download boundary remains usable when only httpx2 is installed."""
     _assert_stage_passed(httpx_free_run, 'safe_download')
+
+
+@pytest.mark.subprocess(reason='`httpx2.alias_httpx()` must run before anything imports `httpx`')
+def test_imports_when_httpx_is_aliased_to_httpx2() -> None:
+    script = """
+import warnings
+
+import httpx2
+
+httpx2.alias_httpx()
+
+from pydantic import BaseModel
+
+from pydantic_ai import _ssrf
+from pydantic_ai._http import warn_if_legacy_httpx_client
+from pydantic_ai._warnings import PydanticAIDeprecationWarning
+from pydantic_ai.settings import ModelSettings
+
+with warnings.catch_warnings():
+    warnings.simplefilter('error', PydanticAIDeprecationWarning)
+    warn_if_legacy_httpx_client(httpx2.AsyncClient(), consumer='test', stacklevel=1)
+
+
+class Holder(BaseModel, arbitrary_types_allowed=True):
+    settings: ModelSettings
+
+
+timeout = httpx2.Timeout(1)
+assert Holder(settings={'timeout': timeout}).settings.get('timeout') is timeout
+"""
+    # GitHub Models checks the class of the client it rebuilds when it is entered again.
+    github = """
+import asyncio
+
+from pydantic_ai.providers.github import GitHubProvider
+
+
+async def enter_twice():
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore', PydanticAIDeprecationWarning)
+        provider = GitHubProvider(api_key='test')
+    for _ in range(2):
+        async with provider:
+            assert not provider.client._client.is_closed
+
+
+asyncio.run(enter_twice())
+"""
+    script += github if openai_imports_successful() else ''
+    run = subprocess.run([sys.executable, '-c', script], capture_output=True, text=True)
+    assert run.returncode == 0, run.stderr
 
 
 async def test_httpx2_client_constructs_without_blocking() -> None:

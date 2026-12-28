@@ -20,7 +20,7 @@ from typing import Literal
 from anyio import create_task_group, fail_after, open_process, run_process, to_thread
 from anyio.abc import ByteReceiveStream
 
-from pydantic_ai_pax.runtime.git_command import GitError, git_command, git_environment
+from pydantic_ai_pax.runtime.git_command import GitError, git_command, git_environment, without_api_keys
 from pydantic_ai_pax.runtime.processes import git_executable
 from pydantic_ai_pax.runtime.temporary_directory import temporary_directory
 
@@ -104,7 +104,7 @@ def _git_environment(index: Path | None = None, *, isolated: bool = False) -> di
     if isolated:
         env = {**git_environment(), 'LC_ALL': 'C', 'GIT_NO_REPLACE_OBJECTS': '1'}
     else:
-        env = {**os.environ, 'LC_ALL': 'C'}
+        env = {**without_api_keys(os.environ), 'LC_ALL': 'C'}
     if index is not None:
         env['GIT_INDEX_FILE'] = str(index)
     return env
@@ -121,8 +121,8 @@ async def run_git(
     """Return stdout from `git *args` in `workspace`, raising `GitError` on failure or timeout.
 
     `OSError` (such as a missing `git` binary) propagates so callers can report it directly.
-    With `index`, Git uses that index file instead of the repository's own. When `isolated` is
-    true, API-key env vars are filtered, prompts are disabled, and stdin is closed.
+    With `index`, Git uses that index file instead of the repository's own. API-key env vars are
+    always filtered; with `isolated`, prompts are disabled and stdin is closed.
     """
     cmd_timeout = GIT_TIMEOUT if timeout is None else timeout
     command = await _git_command(args)
