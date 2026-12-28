@@ -821,10 +821,35 @@ def test_json_schema_test_data_property_names_keys_are_valid(schema: dict[str, A
             _mapping_schema({'allOf': [{'$ref': '#/nowhere'}]}), ['additionalProperty'], id='unresolvable-ref'
         ),
         pytest.param(_mapping_schema({'allOf': [{'enum': 1}]}), ['additionalProperty'], id='malformed-enum'),
+        pytest.param(_mapping_schema({'anyOf': 1, 'allOf': 1}), ['additionalProperty'], id='malformed-composition'),
+        pytest.param(
+            _mapping_schema({'$ref': '#/$defs/A'}, A={'anyOf': [{'$ref': '#/$defs/A'}, {'$ref': '#/$defs/A'}]}),
+            ['additionalProperty'],
+            id='cyclic-ref-branches',
+        ),
         pytest.param(
             _mapping_schema({'allOf': [{'const': 'a'}]}, 3),
             ['a', 'additionalProperty_1', 'additionalProperty_2'],
             id='keys-exhausted',
+        ),
+        pytest.param(_mapping_schema({'allOf': [{'enum': [1, 'b']}]}), ['b'], id='non-str-enum-value'),
+        pytest.param(_mapping_schema({'maxLength': 0}, 2), ['', 'additionalProperty_1'], id='strings-exhausted'),
+        pytest.param(
+            {
+                'type': 'object',
+                'properties': {
+                    'v': {
+                        'type': 'object',
+                        'required': ['declared'],
+                        'properties': {'declared': {'type': 'integer'}},
+                        'propertyNames': {'maxLength': 5},
+                        'additionalProperties': {'type': 'integer'},
+                    }
+                },
+                'required': ['v'],
+            },
+            ['declared', 'a'],
+            id='declared-property-kept',
         ),
     ],
 )
