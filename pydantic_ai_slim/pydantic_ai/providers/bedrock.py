@@ -1018,7 +1018,7 @@ class BedrockProvider(Provider[BaseClient]):
                     config=Config(**config),
                     endpoint_url=base_url,
                 )
-            except NoRegionError as exc:  # pragma: no cover
+            except NoRegionError as exc:  # pragma: lax no cover
                 raise UserError('You must provide a `region_name` or a boto3 client for Bedrock Runtime.') from exc
 
 
