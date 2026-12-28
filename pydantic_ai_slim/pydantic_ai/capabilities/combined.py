@@ -796,7 +796,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         ctx: RunContext[AgentDepsT],
         tool_defs: list[ToolDefinition],
     ) -> list[ToolDefinition]:
-        for capability in self._dispatch:
+        for capability in self._implementing('prepare_output_tools'):
             if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None:
                 tool_defs = await _prepare_output_tools_held(capability, cap_ctx, tool_defs)
         return tool_defs
@@ -965,6 +965,14 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
             raise refused
         raise error
 
+    def _implementing(self, hook: str) -> list[AbstractCapability[AgentDepsT]]:
+        """The capabilities to dispatch `hook` to, in order: the ones that do something in it.
+
+        Most capabilities implement a few hooks. Calling the default of each of the others, on a context of its own,
+        is a large part of what a step of an agent with many capabilities costs.
+        """
+        return [capability for capability in self._dispatch if _implements_hook(capability, hook)]
+
     # --- Node run lifecycle hooks ---
 
     async def before_node_run(
@@ -973,7 +981,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         *,
         node: _agent_graph.AgentNode[AgentDepsT, Any],
     ) -> _agent_graph.AgentNode[AgentDepsT, Any]:
-        for capability in self._dispatch:
+        for capability in self._implementing('before_node_run'):
             if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None:
                 with _run_hook_held('before_node_run', capability, cap_ctx):
                     node = await capability.before_node_run(cap_ctx, node=node)
@@ -986,7 +994,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         node: _agent_graph.AgentNode[AgentDepsT, Any],
         result: _agent_graph.AgentNode[AgentDepsT, Any] | End[FinalResult[Any]],
     ) -> _agent_graph.AgentNode[AgentDepsT, Any] | End[FinalResult[Any]]:
-        for capability in reversed(self._dispatch):
+        for capability in reversed(self._implementing('after_node_run')):
             if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None:
                 with _run_hook_held('after_node_run', capability, cap_ctx):
                     result = await capability.after_node_run(cap_ctx, node=node, result=result)
@@ -1061,7 +1069,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         stream: AsyncIterable[AgentStreamEvent],
     ) -> AsyncIterable[AgentStreamEvent]:
         wrapped_streams = [stream]
-        for capability in reversed(self._dispatch):
+        for capability in reversed(self._implementing('wrap_run_event_stream')):
             if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None:
                 stream = capability.wrap_run_event_stream(cap_ctx, stream=stream)
                 wrapped_streams.append(stream)
@@ -1095,7 +1103,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         ctx: RunContext[AgentDepsT],
         request_context: ModelRequestContext,
     ) -> ModelRequestContext:
-        for capability in self._dispatch:
+        for capability in self._implementing('before_model_request'):
             if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None:
                 messages = request_context.messages
                 request_context = await _request_hook_held('before_model_request', capability, cap_ctx, request_context)
@@ -1107,7 +1115,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         ctx: RunContext[AgentDepsT],
         request_context: ModelRequestContext,
     ) -> ModelRequestContext:
-        for capability in self._dispatch:
+        for capability in self._implementing('prepare_model_request'):
             if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None:
                 request_context = await _request_hook_held(
                     'prepare_model_request', capability, cap_ctx, request_context
@@ -1121,7 +1129,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         request_context: ModelRequestContext,
         response: ModelResponse,
     ) -> ModelResponse:
-        for capability in reversed(self._dispatch):
+        for capability in reversed(self._implementing('after_model_request')):
             if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None:
                 response = await _after_model_request_held(capability, cap_ctx, request_context, response)
         return response
@@ -1227,7 +1235,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         tool_def: ToolDefinition,
         args: str | dict[str, Any],
     ) -> str | dict[str, Any]:
-        for capability in self._dispatch:
+        for capability in self._implementing('before_tool_validate'):
             if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None:
                 args = await capability.before_tool_validate(cap_ctx, call=call, tool_def=tool_def, args=args)
         return args
@@ -1240,7 +1248,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         tool_def: ToolDefinition,
         args: dict[str, Any],
     ) -> dict[str, Any]:
-        for capability in reversed(self._dispatch):
+        for capability in reversed(self._implementing('after_tool_validate')):
             if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None:
                 args = await capability.after_tool_validate(cap_ctx, call=call, tool_def=tool_def, args=args)
         return args
@@ -1255,7 +1263,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         handler: Callable[[str | dict[str, Any]], Awaitable[dict[str, Any]]],
     ) -> dict[str, Any]:
         chain = handler
-        for capability in reversed(self._dispatch):
+        for capability in reversed(self._implementing('wrap_tool_validate')):
             if _ctx_for_active_cap(capability, ctx) is not None:
                 chain = _make_tool_validate_wrap(capability, ctx, call, tool_def, chain)
         return await chain(args)
@@ -1269,7 +1277,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         args: str | dict[str, Any],
         error: ValidationError | ModelRetry,
     ) -> dict[str, Any]:
-        for capability in reversed(self._dispatch):
+        for capability in reversed(self._implementing('on_tool_validate_error')):
             cap_ctx = _ctx_for_active_cap(capability, ctx)
             if cap_ctx is None:
                 continue
@@ -1293,7 +1301,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         tool_def: ToolDefinition,
         args: dict[str, Any],
     ) -> dict[str, Any]:
-        for capability in self._dispatch:
+        for capability in self._implementing('before_tool_execute'):
             if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None:
                 args = await capability.before_tool_execute(cap_ctx, call=call, tool_def=tool_def, args=args)
         return args
@@ -1307,7 +1315,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         args: dict[str, Any],
         result: Any,
     ) -> Any:
-        for capability in reversed(self._dispatch):
+        for capability in reversed(self._implementing('after_tool_execute')):
             if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None:
                 result = await capability.after_tool_execute(
                     cap_ctx, call=call, tool_def=tool_def, args=args, result=result
@@ -1324,7 +1332,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         handler: Callable[[dict[str, Any]], Awaitable[Any]],
     ) -> Any:
         chain = handler
-        for capability in reversed(self._dispatch):
+        for capability in reversed(self._implementing('wrap_tool_execute')):
             if _ctx_for_active_cap(capability, ctx) is not None:
                 chain = _make_tool_execute_wrap(capability, ctx, call, tool_def, chain)
         return await chain(args)
@@ -1339,7 +1347,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         error: Exception,
     ) -> Any:
         try:
-            for capability in reversed(self._dispatch):
+            for capability in reversed(self._implementing('on_tool_execute_error')):
                 cap_ctx = _ctx_for_active_cap(capability, ctx)
                 if cap_ctx is None:
                     continue
@@ -1363,7 +1371,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         output_context: OutputContext,
         output: RawOutput,
     ) -> RawOutput:
-        for capability in self._dispatch:
+        for capability in self._implementing('before_output_validate'):
             if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None:
                 with _output_hook_held('before_output_validate', cap_ctx):
                     output = await capability.before_output_validate(
@@ -1378,7 +1386,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         output_context: OutputContext,
         output: Any,
     ) -> Any:
-        for capability in reversed(self._dispatch):
+        for capability in reversed(self._implementing('after_output_validate')):
             if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None:
                 with _output_hook_held('after_output_validate', cap_ctx):
                     output = await capability.after_output_validate(
@@ -1395,7 +1403,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         handler: WrapOutputValidateHandler,
     ) -> Any:
         chain = handler
-        for capability in reversed(self._dispatch):
+        for capability in reversed(self._implementing('wrap_output_validate')):
             if _ctx_for_active_cap(capability, ctx) is not None:
                 chain = _make_output_validate_wrap(capability, ctx, output_context, chain)
         return await chain(output)
@@ -1408,7 +1416,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         output: RawOutput,
         error: ValidationError | ModelRetry,
     ) -> Any:
-        for capability in reversed(self._dispatch):
+        for capability in reversed(self._implementing('on_output_validate_error')):
             cap_ctx = _ctx_for_active_cap(capability, ctx)
             if cap_ctx is None:
                 continue
@@ -1433,7 +1441,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         output_context: OutputContext,
         output: Any,
     ) -> Any:
-        for capability in self._dispatch:
+        for capability in self._implementing('before_output_process'):
             if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None:
                 with _output_hook_held('before_output_process', cap_ctx):
                     output = await capability.before_output_process(
@@ -1448,7 +1456,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         output_context: OutputContext,
         output: Any,
     ) -> Any:
-        for capability in reversed(self._dispatch):
+        for capability in reversed(self._implementing('after_output_process')):
             if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None:
                 with _output_hook_held('after_output_process', cap_ctx):
                     output = await capability.after_output_process(
@@ -1465,7 +1473,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         handler: WrapOutputProcessHandler,
     ) -> Any:
         chain = handler
-        for capability in reversed(self._dispatch):
+        for capability in reversed(self._implementing('wrap_output_process')):
             if _ctx_for_active_cap(capability, ctx) is not None:
                 chain = _make_output_process_wrap(capability, ctx, output_context, chain)
         return await chain(output)
@@ -1478,7 +1486,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         output: Any,
         error: Exception,
     ) -> Any:
-        for capability in reversed(self._dispatch):
+        for capability in reversed(self._implementing('on_output_process_error')):
             cap_ctx = _ctx_for_active_cap(capability, ctx)
             if cap_ctx is None:
                 continue
@@ -2338,6 +2346,20 @@ def _run_hook_held(
         _hold_unwinding(history.hold_added, error)
         raise
     history.hold_added()
+
+
+def _implements_hook(capability: AbstractCapability[Any], hook: str) -> bool:
+    """Whether `hook` is more than `AbstractCapability`'s default, which only hands its input on.
+
+    A hook assigned to the instance counts. The hook is looked up without reading it off the instance, as an unloaded
+    capability's hooks aren't touched. A wrapper that leaves the hook alone answers for what it wraps.
+    """
+    if hook in vars(capability):
+        return True
+    function = getattr(type(capability), hook)
+    if isinstance(capability, WrapperCapability) and function is getattr(WrapperCapability, hook):
+        return _implements_hook(capability.wrapped, hook)
+    return function is not getattr(AbstractCapability, hook)
 
 
 def _overrides_hook(capability: AbstractCapability[Any], hook: _HeldHook) -> bool:

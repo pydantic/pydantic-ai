@@ -756,6 +756,32 @@ async def test_combined_capability_skips_unloaded_deferred_forward_hooks() -> No
     )
 
 
+async def test_combined_capability_only_dispatches_implemented_hooks() -> None:
+    """A capability is given a hook when its class, its instance or the capability it wraps implements it."""
+    called: list[str] = []
+
+    @dataclass
+    class Implements(AbstractCapability):
+        async def before_node_run(self, ctx: RunContext[Any], *, node: AgentNode[Any]) -> AgentNode[Any]:
+            called.append(self.id or 'unnamed')
+            return node
+
+    async def assigned_hook(ctx: RunContext[Any], *, node: AgentNode[Any]) -> AgentNode[Any]:
+        called.append('assigned')
+        return node
+
+    assigned = _NoopCap()
+    object.__setattr__(assigned, 'before_node_run', assigned_hook)
+    wraps = WrapperCapability(Implements(id='wrapped'))
+    direct = Implements(id='direct')
+    combined = CombinedCapability([_NoopCap(), direct, WrapperCapability(_NoopCap()), wraps, assigned])
+
+    assert combined._implementing('before_node_run') == [direct, wraps, assigned]  # pyright: ignore[reportPrivateUsage]
+    node = _agent_graph.UserPromptNode[Any, Any](user_prompt='test')
+    assert await combined.before_node_run(_build_run_context(), node=node) is node
+    assert called == ['direct', 'wrapped', 'assigned']
+
+
 async def test_combined_capability_skips_unloaded_deferred_reverse_hooks() -> None:
     """Reverse-order hook dispatch skips unloaded deferred capabilities."""
     combined = CombinedCapability([_NoopCap(), _FailIfDispatchedDeferredCap()])
