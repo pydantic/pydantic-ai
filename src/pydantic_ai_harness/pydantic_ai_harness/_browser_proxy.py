@@ -155,6 +155,7 @@ async def open_destination(
     whatever `resolved_kinds` leaves out. The lookup is made here rather than in `refusal_reason` so the connection
     goes to the addresses the policy checked. A name the policy needs no lookup for is looked up all the same, so
     that `dial_first` can try its addresses staggered; when that lookup does not answer, the name is dialed as it is.
+    A `localhost` name is not looked up there: it gets both loopback addresses.
     A host that holds a NUL or does not parse back to itself cannot be classified, so it is refused.
     """
     if '\0' in host:
@@ -173,8 +174,18 @@ async def open_destination(
         return None
     if addresses is None and not is_ip_literal(parsed):
         # Reached only without the block, which looks up every name it has not refused: these addresses go unchecked.
-        addresses = await resolve_host(parsed)
+        if is_localhost(parsed):
+            # Chromium gives these names both loopback addresses itself, whatever the resolver says.
+            addresses = ('127.0.0.1', '::1')
+        else:
+            addresses = await resolve_host(parsed)
     return await dial_first(addresses or (parsed,), port)
+
+
+def is_localhost(host: str) -> bool:
+    """Whether `host` is `localhost` or a name under it, with or without a trailing dot."""
+    name = host.removesuffix('.')
+    return name == 'localhost' or name.endswith('.localhost')
 
 
 async def dial_first(addresses: Sequence[str], port: int) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
