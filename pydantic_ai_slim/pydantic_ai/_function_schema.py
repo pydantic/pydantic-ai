@@ -92,7 +92,7 @@ class FunctionSchema:
     _alias_reading_can_be_wrong: bool = False
     """Whether `validator` can accept name-keyed arguments and read a wrong value from them, for `revalidate`.
 
-    It can when an aliased parameter's name is taken by `**kwargs`, or a parameter's alias is another's name.
+    It can when the function has `**kwargs` and an aliased parameter, or a parameter's alias is another's name.
     """
     return_schema: ObjectJsonSchema = field(default_factory=dict[str, Any])
     """JSON schema for the function's return type. At minimum `{}` (equivalent to `Any`)."""
@@ -162,8 +162,8 @@ class FunctionSchema:
         Otherwise they're keyed by Python name, while `validator` reads a parameter's alias. When that reading
         fails, `revalidator` reads them by name.
 
-        The reading by alias can also succeed with a wrong value, like an aliased parameter's default while
-        `**kwargs` takes the value sent under its name. `read_by_name` corrects those.
+        The reading by alias can also succeed with a wrong value, as it doesn't read a value sent under an aliased
+        parameter's name as that parameter. `read_by_name` corrects those.
         """
         if self.single_arg_name is not None:
             return self.validator.validate_python(_Revalidated(args_dict[self.single_arg_name]), context=context)
