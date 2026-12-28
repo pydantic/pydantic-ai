@@ -2653,11 +2653,11 @@ async def test_a_scope_keeps_a_conversation_to_its_owner() -> None:
         await store.save(conversation, scope='bob')
     loaded = await store.load(conversation_id, scope='alice')
     assert loaded is not None
-    with pytest.raises(ConversationConflict, match='Load it again with the scope it was saved with'):
+    with pytest.raises(ConversationConflict, match='Load it again with the same `scope=` and continue that'):
         await store.save(loaded, scope='bob')
     # A loaded conversation keeps its `revision`, so a new ID doesn't let it be saved.
     loaded.conversation_id = 'new-id'
-    with pytest.raises(ConversationConflict, match="or, if it's a new conversation, save it under a new ID"):
+    with pytest.raises(ConversationConflict, match='If nothing loads, start a new conversation under a new ID'):
         await store.save(loaded, scope='alice')
     await store.delete(conversation_id, scope='bob')
     assert await store.load(conversation_id) is not None
@@ -2670,10 +2670,28 @@ async def test_a_conversation_id_is_unique_across_scopes() -> None:
     await store.save(Conversation(conversation_id='shared'), scope='alice')
 
     # `scope=` filters what the store returns, it doesn't namespace IDs.
-    with pytest.raises(ConversationConflict, match='save it under a new ID'):
+    with pytest.raises(ConversationConflict, match='If nothing loads, start a new conversation under a new ID'):
         await store.save(Conversation(conversation_id='shared'), scope='bob')
     assert await store.load('shared', scope='bob') is None
     assert await store.read_record('shared') is not None
+
+
+async def test_a_first_turn_that_loses_the_race_loads_the_winner_and_continues_it() -> None:
+    store = InMemoryConversationStore()
+    first = await store.load('room', scope='alice') or Conversation(conversation_id='room')
+    second = await store.load('room', scope='alice') or Conversation(conversation_id='room')
+    first.messages.append(ModelRequest(parts=[UserPromptPart('first')]))
+    second.messages.append(ModelRequest(parts=[UserPromptPart('second')]))
+    await store.save(first, scope='alice')
+
+    with pytest.raises(ConversationConflict, match='Load it again with the same `scope=` and continue that'):
+        await store.save(second, scope='alice')
+
+    loaded = await store.load('room', scope='alice')
+    assert loaded is not None and loaded.messages == first.messages
+    loaded.messages.append(ModelResponse(parts=[TextPart('reply')]))
+    await store.save(loaded, scope='alice')
+    assert await store.load('room', scope='alice') == loaded
 
 
 async def test_saving_a_result_lets_its_conversation_continue_and_save_again() -> None:

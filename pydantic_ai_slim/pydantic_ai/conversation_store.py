@@ -166,11 +166,10 @@ class ConversationConflict(UserError):
     `expected_title` no longer matched, don't retry.
 
     A `conversation_id` is unique across the whole store, not per `scope=`, so a save also raises this
-    when the ID already belongs to another conversation, including one saved with another scope, which
-    loading with the scope you passed to `save` doesn't find. Save the new conversation under an ID the
-    store doesn't have, or, if the stored one is the caller's own, load it with the scope it was saved
-    with and continue that. It subclasses [`UserError`][pydantic_ai.exceptions.UserError], so a broad
-    `except UserError` catches it too.
+    when the ID already belongs to another conversation. Load it again with your `scope=` and continue
+    the stored conversation. If that returns `None`, it was deleted or its ID belongs to a conversation
+    in another scope: start a new `Conversation` under an ID the store doesn't have. It subclasses
+    [`UserError`][pydantic_ai.exceptions.UserError], so a broad `except UserError` catches it too.
     """
 
     conversation_id: str
@@ -182,7 +181,7 @@ class ConversationConflict(UserError):
             message
             or f'Conversation {conversation_id!r} was saved or deleted since it was loaded, '
             'or its ID already belongs to another conversation, possibly in another scope. '
-            "Load it again with the scope it was saved with, or, if it's a new conversation, save it under a new ID."
+            'Load it again with the same `scope=` and continue that. If nothing loads, start a new conversation under a new ID.'
         )
 
 
