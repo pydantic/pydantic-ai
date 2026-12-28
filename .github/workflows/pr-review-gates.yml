@@ -16,11 +16,6 @@ on:
 
 permissions: {}
 
-env:
-  # See the `env` block of `ci.yml`: abort a stalled Git fetch so that it is retried.
-  GIT_HTTP_LOW_SPEED_LIMIT: "1000000"
-  GIT_HTTP_LOW_SPEED_TIME: "60"
-
 # Each evaluation reads the live PR, so the newest wake-up for a head is enough: it replaces the
 # pending run and cancels the running one. The group names the head's branch and SHA because a
 # review wake-up reports the base repository as its head repository, even for a fork PR.
@@ -151,6 +146,9 @@ jobs:
     steps:
       - name: Checkout trusted default-branch gate
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: "500000"
+          GIT_HTTP_LOW_SPEED_TIME: "60"
         with:
           ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
@@ -256,6 +254,9 @@ jobs:
       - name: Checkout trusted default-branch gate
         if: steps.pending.outputs.active == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: "500000"
+          GIT_HTTP_LOW_SPEED_TIME: "60"
         with:
           ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false

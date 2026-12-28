@@ -20,11 +20,6 @@ concurrency:
   group: actions-lockfile-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-env:
-  # See the `env` block of `ci.yml`: abort a stalled Git fetch so that it is retried.
-  GIT_HTTP_LOW_SPEED_LIMIT: "1000000"
-  GIT_HTTP_LOW_SPEED_TIME: "60"
-
 jobs:
   verify:
     name: actions lockfile
@@ -34,6 +29,9 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: "500000"
+          GIT_HTTP_LOW_SPEED_TIME: "60"
         with:
           persist-credentials: false
       - name: Skip a merge group that changes nothing under `.github/`

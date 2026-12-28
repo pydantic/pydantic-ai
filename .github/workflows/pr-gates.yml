@@ -20,11 +20,6 @@ on:
 
 permissions: {}
 
-env:
-  # See the `env` block of `ci.yml`: abort a stalled Git fetch so that it is retried.
-  GIT_HTTP_LOW_SPEED_LIMIT: "1000000"
-  GIT_HTTP_LOW_SPEED_TIME: "60"
-
 jobs:
   compatibility-waiver:
     name: 'Gate: compatibility waiver labeled'
@@ -36,6 +31,9 @@ jobs:
       pull-requests: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: "500000"
+          GIT_HTTP_LOW_SPEED_TIME: "60"
         with:
           persist-credentials: false
           sparse-checkout: |

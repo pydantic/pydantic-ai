@@ -15,11 +15,6 @@ on:
 permissions:
   contents: read
 
-env:
-  # See the `env` block of `ci.yml`: abort a stalled Git fetch so that it is retried.
-  GIT_HTTP_LOW_SPEED_LIMIT: "1000000"
-  GIT_HTTP_LOW_SPEED_TIME: "60"
-
 jobs:
   web-ui:
     name: build web UI and run browser tests
@@ -34,6 +29,9 @@ jobs:
       PAX_BROWSER_TESTS: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: "500000"
+          GIT_HTTP_LOW_SPEED_TIME: "60"
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
