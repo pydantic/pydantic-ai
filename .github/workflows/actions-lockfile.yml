@@ -20,6 +20,11 @@ concurrency:
   group: actions-lockfile-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+env:
+  # See the `env` block of `ci.yml`: abort a stalled Git fetch so that it is retried.
+  GIT_HTTP_LOW_SPEED_LIMIT: "1000000"
+  GIT_HTTP_LOW_SPEED_TIME: "60"
+
 jobs:
   verify:
     name: actions lockfile

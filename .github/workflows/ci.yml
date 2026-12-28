@@ -36,6 +36,13 @@ env:
   GIT_CONFIG_COUNT: "1"
   GIT_CONFIG_KEY_0: url.https://x-access-token:${{ github.token }}@github.com/.insteadOf
   GIT_CONFIG_VALUE_0: https://github.com/
+  # GitHub sometimes serves a fetch so slowly that it outlasts the job's `timeout-minutes`
+  # (https://github.com/pydantic/pydantic-ai/issues/20478). Git aborts an HTTP transfer that stays
+  # under the limit (bytes per second) for the time (seconds), and `actions/checkout` then retries
+  # its fetch. A healthy checkout fetch runs at about 23 MB/s, a stalled one at about 0.25 MB/s.
+  # A called workflow does not inherit this block.
+  GIT_HTTP_LOW_SPEED_LIMIT: "1000000"
+  GIT_HTTP_LOW_SPEED_TIME: "60"
 
 permissions:
   contents: read

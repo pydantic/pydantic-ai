@@ -20,6 +20,11 @@ concurrency:
   group: pr-review-checks-${{ github.event.pull_request.number || github.event.merge_group.head_sha }}${{ ((github.event.action == 'labeled' && github.event.label.name != 'trusted:ci-run' && github.event.label.name != 'pr-review-checks:accepted') || (github.event.action == 'edited' && !github.event.changes.base)) && format('-noop-{0}', github.run_id) || '' }}
   cancel-in-progress: ${{ github.event.action == 'synchronize' }}
 
+env:
+  # See the `env` block of `ci.yml`: abort a stalled Git fetch so that it is retried.
+  GIT_HTTP_LOW_SPEED_LIMIT: "1000000"
+  GIT_HTTP_LOW_SPEED_TIME: "60"
+
 jobs:
   gate:
     name: PR Review Checks gate
