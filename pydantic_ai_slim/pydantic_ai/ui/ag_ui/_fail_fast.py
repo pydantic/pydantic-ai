@@ -1,0 +1,68 @@
+"""`RunAgentInput` validation that stops at the first invalid item of each client-supplied list.
+
+Without this, an invalid request body costs one error per invalid item, all of them built in memory.
+Pydantic only reads `fail_fast` from the field that declares a list, so the models that declare one are
+subclassed, with the same names and fields.
+"""
+
+from collections.abc import Mapping
+from types import UnionType
+from typing import Annotated, TypeVar, Union, get_args, get_origin
+
+from ag_ui.core import AssistantMessage, Message, RunAgentInput, ToolMessage, UserMessage
+from pydantic import BaseModel, Field, create_model
+
+_ModelT = TypeVar('_ModelT', bound=BaseModel)
+
+
+def _stop_at_first_error(annotation: object) -> object:
+    origin = get_origin(annotation)
+    if origin is list:
+        return Annotated[annotation, Field(fail_fast=True)]
+    if origin is Union or origin is UnionType:
+        return Union[tuple(_stop_at_first_error(arg) for arg in get_args(annotation))]  # noqa: UP007
+    return annotation
+
+
+def _fail_fast_model(model: type[_ModelT], annotations: Mapping[str, object] | None = None) -> type[_ModelT]:
+    # Derived from the installed fields: which ones hold a list, and which are required, depends on the
+    # `ag-ui-protocol` version.
+    fields: dict[str, tuple[object, object]] = {}
+    for name, field in model.model_fields.items():
+        annotation = (annotations or {}).get(name, field.annotation)
+        if (fail_fast := _stop_at_first_error(annotation)) != field.annotation:
+            fields[name] = (fail_fast, field)
+    # `create_model` takes field definitions as keyword arguments, which only a computed `**` can't type.
+    return create_model(model.__name__, __base__=model, **fields)  # pyright: ignore[reportCallIssue, reportArgumentType, reportUnknownVariableType]
+
+
+_message_union, _discriminator = get_args(Message)
+_PUBLIC_MESSAGES: dict[type[BaseModel], type[BaseModel]] = {
+    _fail_fast_model(public): public for public in (UserMessage, ToolMessage, AssistantMessage)
+}
+_substitutes = {public: private for private, public in _PUBLIC_MESSAGES.items()}
+_Message = Annotated[
+    Union[tuple(_substitutes.get(member, member) for member in get_args(_message_union))],  # noqa: UP007
+    _discriminator,
+]
+_FailFastRunAgentInput = _fail_fast_model(RunAgentInput, {'messages': list[_Message]})
+
+
+def _as_public(run_input: RunAgentInput) -> RunAgentInput:
+    # The subclasses add no fields, so swapping the class back is exact. Left in place, a message would
+    # compare unequal to the same message built with the public class.
+    for message in run_input.messages:
+        if public := _PUBLIC_MESSAGES.get(type(message)):
+            object.__setattr__(message, '__class__', public)
+    object.__setattr__(run_input, '__class__', RunAgentInput)
+    return run_input
+
+
+def validate_run_input_json(body: bytes) -> RunAgentInput:
+    """`RunAgentInput.model_validate_json`, failing fast on each list."""
+    return _as_public(_FailFastRunAgentInput.model_validate_json(body))
+
+
+def validate_run_input(payload: object) -> RunAgentInput:
+    """`RunAgentInput.model_validate`, failing fast on each list."""
+    return _as_public(_FailFastRunAgentInput.model_validate(payload))

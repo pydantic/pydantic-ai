@@ -72,6 +72,20 @@ async def chat(request: Request) -> Response:
 
 Passing a `conversation_store` [keeps the history on the server](#keeping-the-history-on-the-server), which is how we recommend serving a frontend. Without one, the adapter takes the conversation from the client.
 
+### Invalid requests
+
+`dispatch_request()` answers a request body that fails validation with `422 Unprocessable Entity` and a JSON list of [Pydantic errors](https://docs.pydantic.dev/latest/errors/errors/), each with a `type`, `loc` and `msg`, and usually the rejected `input`.
+
+The list doesn't name every problem in the body. Validation stops at the first invalid item of each list the client sends, such as the messages or a message's parts. Above 10 errors, the reply holds a single entry that only counts them:
+
+```json
+[{"type": "too_many_errors", "loc": [], "msg": "11 validation errors"}]
+```
+
+Neither rule limits the size of the request body, and a listed error echoes the input it rejected, so set a body size limit in your web server or proxy.
+
+If you call [`build_run_input()`][pydantic_ai.ui.UIAdapter.build_run_input] yourself, as below, validation also stops at the first invalid item of each list, but the `ValidationError` you catch holds all the errors it found.
+
 ### Advanced Usage
 
 If you're using a web framework not based on Starlette (e.g. Django or Flask) or need fine-grained control over the input or output, you can create a `UIAdapter` instance and directly use its methods, which can be chained to accomplish the same thing as the `UIAdapter.dispatch_request()` class method shown above:

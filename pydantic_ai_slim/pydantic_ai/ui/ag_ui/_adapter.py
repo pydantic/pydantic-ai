@@ -129,6 +129,7 @@ try:
 
     from .. import MessagesBuilder, UIAdapter, UIEventStream
     from ._event_stream import AGUIEventStream
+    from ._fail_fast import validate_run_input, validate_run_input_json
     from ._forward_compat import HAS_BINARY_INPUT_PART, adapt_unsupported_items
     from ._interrupt import (
         HAS_INTERRUPTS,
@@ -452,7 +453,7 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
         video or document content; one with no MIME type or payload still raises.
         """
         try:
-            return RunAgentInput.model_validate_json(body)
+            return validate_run_input_json(body)
         except ValidationError:
             if (adapted := adapt_unsupported_items(body)) is None:
                 raise
@@ -460,7 +461,7 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
 
         # Validated outside the `except` block so a body that is *also* malformed reports the
         # remaining errors on their own rather than chained behind the unknown-tag failure.
-        run_input = RunAgentInput.model_validate(payload)
+        run_input = validate_run_input(payload)
         if skipped:
             warnings.warn(
                 f'AG-UI content the installed ag-ui-protocol {DEFAULT_AG_UI_VERSION} does not support '

@@ -7,7 +7,7 @@ Tool approval types (`ToolApprovalRequested`, `ToolApprovalResponded`) require A
 """
 
 from abc import ABC
-from typing import Annotated, Any, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Literal, Union, get_args
 
 from pydantic import (
     Discriminator,
@@ -15,9 +15,11 @@ from pydantic import (
     SerializationInfo,
     SerializerFunctionWrapHandler,
     StrictBool,
+    Tag,
     model_serializer,
 )
 
+from ..._utils import is_str_dict
 from ._models import CamelBaseModel
 
 # Technically this is recursive union of JSON types; for simplicity, we call it Any
@@ -450,6 +452,55 @@ UIMessagePart = (
 """Union of all message part types."""
 
 
+def _implied_tool_state(part: dict[str, Any]) -> str:
+    """The state of a tool part that leaves `state` out, which its other fields decide."""
+    if 'errorText' in part or 'error_text' in part:
+        return 'output-error'
+    if not part.keys().isdisjoint(('output', 'preliminary', 'resultProviderMetadata', 'result_provider_metadata')):
+        return 'output-available'
+    return 'input-streaming'
+
+
+def _part_tag(value: object) -> str | None:
+    """Pick the one `UIMessagePart` model a part is validated against.
+
+    An undiscriminated union reports every member's errors for each invalid part.
+    """
+    kind: object
+    state: object
+    if is_str_dict(value):
+        kind = value.get('type')
+        state = value['state'] if 'state' in value else _implied_tool_state(value)
+    else:
+        kind, state = getattr(value, 'type', None), getattr(value, 'state', None)
+    if not isinstance(kind, str):
+        return None
+    if kind.startswith('data-'):
+        return 'data'
+    if kind == 'dynamic-tool' or kind.startswith('tool-'):
+        family = 'dynamic-tool' if kind == 'dynamic-tool' else 'tool'
+        return f'{family}:{state}' if isinstance(state, str) else family
+    return kind
+
+
+def _member_tag(model: type[BaseUIPart]) -> str:
+    if model is DataUIPart:
+        return 'data'
+    if 'tool_call_id' in model.model_fields:
+        family = 'dynamic-tool' if 'tool_name' in model.model_fields else 'tool'
+        return f'{family}:{model.model_fields["state"].default}'
+    return f'{model.model_fields["type"].default}'
+
+
+if TYPE_CHECKING:
+    _TaggedUIMessagePart = UIMessagePart
+else:
+    _TaggedUIMessagePart = Annotated[
+        Union[tuple(Annotated[model, Tag(_member_tag(model))] for model in get_args(UIMessagePart))],  # noqa: UP007
+        Discriminator(_part_tag),
+    ]
+
+
 class UIMessage(CamelBaseModel):
     """A message as displayed in the UI by Vercel AI Elements."""
 
@@ -462,7 +513,7 @@ class UIMessage(CamelBaseModel):
     metadata: Any | None = None
     """The metadata of the message."""
 
-    parts: list[UIMessagePart]
+    parts: Annotated[list[_TaggedUIMessagePart], Field(fail_fast=True)]
     """
     The parts of the message. Use this for rendering the message in the UI.
     System messages should be avoided (set the system prompt on the server instead).
@@ -487,7 +538,7 @@ class SubmitMessage(CamelBaseModel, extra='allow'):
 
     trigger: Literal['submit-message'] = 'submit-message'
     id: str
-    messages: list[UIMessage]
+    messages: Annotated[list[UIMessage], Field(fail_fast=True)]
     pydantic_ai_entry_id: str | None = None
     """Sent as `pydanticAiEntryId`: the last stored entry the client was told about, when the server stores the conversation.
 
@@ -500,7 +551,7 @@ class RegenerateMessage(CamelBaseModel, extra='allow'):
 
     trigger: Literal['regenerate-message']
     id: str
-    messages: list[UIMessage]
+    messages: Annotated[list[UIMessage], Field(fail_fast=True)]
     message_id: str | None = None
     pydantic_ai_entry_id: str | None = None
     """Sent as `pydanticAiEntryId`; see [`SubmitMessage.pydantic_ai_entry_id`][pydantic_ai.ui.vercel_ai.request_types.SubmitMessage.pydantic_ai_entry_id]."""
