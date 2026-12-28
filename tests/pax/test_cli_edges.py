@@ -131,7 +131,13 @@ def test_saved_model_without_its_sdk_keeps_the_session(
     monkeypatch.setattr(claude_code, 'add_sdk_path', lambda: None)
     for name in modules:
         monkeypatch.setitem(sys.modules, name, None)
-    for name in ('pydantic_ai.providers.groq', 'pydantic_ai.providers.claude_agent'):
+    for name in (
+        'pydantic_ai.models.groq',
+        'pydantic_ai.providers.groq',
+        'pydantic_ai.models.claude_agent',
+        'pydantic_ai.providers.claude_agent',
+        'pydantic_ai.providers._claude_agent_sessions',
+    ):
         monkeypatch.delitem(sys.modules, name, raising=False)
     database = tmp_path / 'config.db'
     SettingsStore(database).set('model', model)
