@@ -238,6 +238,34 @@ The `strict` flag is a `bool | None`:
 
 To turn strict mode on for many tools at once, use [agent-wide dynamic tools](#prepare-tools) to set `strict=True` on each [`ToolDefinition`][pydantic_ai.tools.ToolDefinition].
 
+### A strict Pydantic model argument
+
+This is different from a tool whose only parameter is a Pydantic model with [strict mode](https://pydantic.dev/docs/validation/latest/concepts/strict_mode/) enabled, such as `ConfigDict(strict=True)` on the model. The model sends the tool's arguments as JSON, and validation reads them back as Python values first, so a strict model refuses values that JSON can only write as strings, such as a `date` given as `"2026-11-03"`, even though the same model accepts that string when it validates JSON itself. The model is then asked to retry, as with any refused tool call:
+
+```python
+from datetime import date
+
+from pydantic import BaseModel, ConfigDict
+
+
+class Launch(BaseModel):
+    model_config = ConfigDict(strict=True)
+
+    when: date
+
+
+def record_launch(launch: Launch) -> str:
+    return f'Launching on {launch.when}.'
+```
+
+This is Pydantic's strict mode on the argument model, not the tool's `strict=True` flag above: the flag asks the provider to constrain generation to the schema, and does not change how the arguments are validated afterwards.
+
+Ways out that accept such values:
+
+- Give the tool a second parameter, so the model is no longer the tool's only argument.
+- Turn strict mode off for the field that needs it, such as `when: date = Field(strict=False)`, keeping it on the rest of the model.
+- Use a model without strict mode.
+
 ## Dynamic Tools {#tool-prepare}
 
 Tools can optionally be defined with another function: `prepare`, which is called at each step of a run to

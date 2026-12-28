@@ -1247,6 +1247,9 @@ def _is_wrapped_single_arg(value: Any, name: str) -> TypeIs[dict[Any, Any]]:
     return isinstance(value, dict) and list(cast(dict[Any, Any], value)) == [name]
 
 
+# A strict single model argument is read as Python here, as parsed from the model's JSON, so a `date` given
+# as a string is refused and the model is asked to retry. Reading it as JSON instead would accept the call
+# before `on_tool_validate_error` hooks see the refusal, and would change what recorded durable runs replay.
 def _validate_single_arg(
     value: Any,
     handler: core_schema.ValidatorFunctionWrapHandler,
