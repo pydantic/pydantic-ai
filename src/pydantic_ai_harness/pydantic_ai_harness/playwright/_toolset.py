@@ -399,20 +399,32 @@ delete self.IdentityProvider;
     apply(setAttribute, script, ['type', 'text/plain']);
     apply(remove, script, []);
   };
+  const watched = new WeakSet();
+  const isWatched = WeakSet.prototype.has;
+  const addWatched = WeakSet.prototype.add;
   // A root can hold content before it is observed: the parser fills a declarative shadow root itself.
-  const sweep = (query, root) => {
-    const found = apply(query, root, [selector]);
-    const foundLen = getNodeListLength ? apply(getNodeListLength, found, []) : found.length;
-    for (let i = 0; i < foundLen; i++) disable(found[i]);
-    const all = apply(query, root, ['*']);
-    const allLen = getNodeListLength ? apply(getNodeListLength, all, []) : all.length;
-    for (let i = 0; i < allLen; i++) watchShadowOf(all[i]);
-  };
-  const watchShadowOf = (element) => {
-    const shadow = getShadowRoot ? apply(getShadowRoot, element, []) : null;
-    if (!shadow) return;
-    watch(shadow);
-    sweep(querySelectorAllIn, shadow);
+  // A worklist, not recursion: shadow roots nest deeper than the call stack goes.
+  const sweep = (node) => {
+    const pending = { __proto__: null };
+    let count = 0;
+    const watchShadowOf = (element) => {
+      const shadow = getShadowRoot ? apply(getShadowRoot, element, []) : null;
+      if (!shadow || apply(isWatched, watched, [shadow])) return;
+      apply(addWatched, watched, [shadow]);
+      watch(shadow);
+      pending[count++] = shadow;
+    };
+    const search = (query, root) => {
+      const found = apply(query, root, [selector]);
+      const foundLen = getNodeListLength ? apply(getNodeListLength, found, []) : found.length;
+      for (let i = 0; i < foundLen; i++) disable(found[i]);
+      const all = apply(query, root, ['*']);
+      const allLen = getNodeListLength ? apply(getNodeListLength, all, []) : all.length;
+      for (let i = 0; i < allLen; i++) watchShadowOf(all[i]);
+    };
+    search(querySelectorAll, node);
+    watchShadowOf(node);
+    while (count) search(querySelectorAllIn, pending[--count]);
   };
   const observer = new MutationObserver((records) => {
     for (let i = 0; i < records.length; i++) {
@@ -429,9 +441,8 @@ delete self.IdentityProvider;
         if (apply(matches, node, [selector])) {
           disable(node);
         } else {
-          sweep(querySelectorAll, node);
+          sweep(node);
         }
-        watchShadowOf(node);
       }
     }
   });
