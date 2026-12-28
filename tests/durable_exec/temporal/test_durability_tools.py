@@ -71,6 +71,7 @@ from pydantic_ai.capabilities.abstract import (
     ValidatedToolArgs,
 )
 from pydantic_ai.exceptions import (
+    ModelAPIError,
     ModelHTTPError,
     ModelSchemaTooComplexError,
     SkipModelRequest,
@@ -1257,27 +1258,97 @@ _streamed_unload_agent = Agent(
 )
 
 
+async def _run_with_refunds_loaded(agent: Agent[None, str]) -> list[str]:
+    history: list[ModelMessage] = [
+        ModelResponse(parts=[LoadCapabilityCallPart(args={'id': 'refunds'}, tool_call_id='load')]),
+        ModelRequest(parts=[LoadCapabilityReturnPart(content={}, tool_call_id='load')]),
+    ]
+    result = await agent.run('Status?', message_history=history)
+    return [
+        str(part.content)
+        for message in result.new_messages()
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_call_id == 'refund'
+    ]
+
+
 @workflow.defn
 class StreamedUnloadWorkflow:
     @workflow.run
     async def run(self) -> list[str]:
-        history: list[ModelMessage] = [
-            ModelResponse(parts=[LoadCapabilityCallPart(args={'id': 'refunds'}, tool_call_id='load')]),
-            ModelRequest(parts=[LoadCapabilityReturnPart(content={}, tool_call_id='load')]),
-        ]
-        result = await _streamed_unload_agent.run('Status?', message_history=history)
-        return [
-            str(part.content)
-            for message in result.new_messages()
-            for part in message.parts
-            if isinstance(part, ToolReturnPart)
-        ]
+        return await _run_with_refunds_loaded(_streamed_unload_agent)
+
+
+_reopened_unload_hooks = Hooks[None]()
+_reopened_unload_tool_contexts: list[RunContext[None]] = []
+_reopened_unload_requests: list[None] = []
+
+
+@_reopened_unload_hooks.on.after_tool_execute
+async def _keep_tool_context(
+    ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, object], result: object
+) -> object:
+    _reopened_unload_tool_contexts.append(ctx)
+    return result
+
+
+@_reopened_unload_hooks.on.model_request_error
+async def _unload_refunds_and_reopen(
+    ctx: RunContext[None], *, request_context: ModelRequestContext, error: Exception
+) -> ModelResponse:
+    # An error hook can't unload, but a context kept from earlier in the run can, as a tool that outlived its step.
+    _reopened_unload_tool_contexts[-1].unload_capability('refunds')
+    raise RetryModelRequest()
+
+
+async def _fail_to_open_once(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+    _reopened_unload_requests.append(None)
+    if len(_reopened_unload_requests) == 1:
+        yield {0: DeltaToolCall(name='note', json_args='{}', tool_call_id='note')}
+    elif len(_reopened_unload_requests) == 2:
+        raise ModelAPIError('function', 'overloaded')
+    else:
+        async for event in _call_refund_status_once(messages, info):
+            yield event
+
+
+def note() -> str:
+    return 'noted'
+
+
+_reopened_unload_agent = Agent(
+    FunctionModel(stream_function=_fail_to_open_once),
+    name='durability_reopened_unload_agent',
+    deps_type=NoneType,
+    tools=[note],
+    capabilities=[
+        Capability(id='refunds', description='Refunds.', tools=[refund_status], defer_loading=True),
+        _reopened_unload_hooks,
+        TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG, event_stream_handler=_drain_events),
+    ],
+)
+
+
+@workflow.defn
+class ReopenedUnloadWorkflow:
+    @workflow.run
+    async def run(self) -> list[str]:
+        return await _run_with_refunds_loaded(_reopened_unload_agent)
 
 
 @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
 @pytest.mark.parametrize('patched', [True, False], ids=['patched', 'recorded before the patch'])
+@pytest.mark.parametrize(
+    ['agent', 'workflow_class'],
+    [(_streamed_unload_agent, StreamedUnloadWorkflow), (_reopened_unload_agent, ReopenedUnloadWorkflow)],
+    ids=['rejected response', 'stream that failed to open'],
+)
 async def test_durability_applies_an_unload_before_a_streamed_retry_behind_a_patch(
-    client: Client, monkeypatch: pytest.MonkeyPatch, patched: bool
+    client: Client,
+    monkeypatch: pytest.MonkeyPatch,
+    agent: Agent[None, str],
+    workflow_class: type[StreamedUnloadWorkflow | ReopenedUnloadWorkflow],
+    patched: bool,
 ) -> None:
     """Only a history with the patch marker applies a queued unload before retrying a streamed request.
 
@@ -1298,23 +1369,24 @@ async def test_durability_applies_an_unload_before_a_streamed_retry_behind_a_pat
 
     if not patched:
         monkeypatch.setattr(workflow, 'patched', before_the_patch)
+    _reopened_unload_requests.clear()
     async with Worker(
         client,
         task_queue=TASK_QUEUE,
-        workflows=[StreamedUnloadWorkflow],
-        plugins=[AgentPlugin(_streamed_unload_agent)],
+        workflows=[workflow_class],
+        plugins=[AgentPlugin(agent)],
         workflow_runner=UnsandboxedWorkflowRunner(),
     ):
         handle = await client.start_workflow(
-            StreamedUnloadWorkflow.run,
-            id=f'{StreamedUnloadWorkflow.__name__}-{uuid.uuid4()}',
+            workflow_class.run,
+            id=f'{workflow_class.__name__}-{uuid.uuid4()}',
             task_queue=TASK_QUEUE,
         )
         returns = await handle.result()
     monkeypatch.undo()
 
     history = await handle.fetch_history()
-    tool_call = 'agent__durability_streamed_unload_agent__toolset__refunds__call_tool'
+    tool_call = f'agent__{agent.name}__toolset__refunds__call_tool'
     assert (tool_call in scheduled_activity_types(history)) is not patched
     refusal = (
         "Tool 'refund_status' is not available yet: it belongs to capability 'refunds'. Call `load_capability` for it "
@@ -1323,7 +1395,7 @@ async def test_durability_applies_an_unload_before_a_streamed_retry_behind_a_pat
     assert returns == ([refusal] if patched else ['refunded'])
 
     replayer = Replayer(
-        workflows=[StreamedUnloadWorkflow],
+        workflows=[workflow_class],
         plugins=[PydanticAIPlugin()],
         workflow_runner=UnsandboxedWorkflowRunner(),
     )
