@@ -19,9 +19,13 @@ import pytest
 from pydantic_ai import Agent, RunContext
 from pydantic_ai._usage_view import UsageView, home_of, mark_home, root_usage
 from pydantic_ai.capabilities import AbstractCapability, durable_operation
+from pydantic_ai.durable_exec._unit_usage import metering
 from pydantic_ai.exceptions import UsageLimitExceeded
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.models.test import TestModel
+from pydantic_ai.tool_manager import ToolManager
+from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 
 from .test_durable_unit_side_effects import JournalDurability
@@ -240,3 +244,26 @@ def test_a_view_records_a_float_written_to_it():
     view.audio_seconds += 1.5
 
     assert (run.audio_seconds, view.spent.audio_seconds) == (3.5, 1.5)
+
+
+def test_a_view_records_nothing_for_a_write_that_adds_nothing():
+    """Not a VCR test: no `FunctionModel` run rewrites a value unchanged."""
+    run = RunUsage(cost=Decimal('0.5'))
+    view = UsageView(run)
+
+    view.cost = Decimal('0.5')
+    unset = UsageView(RunUsage())
+    unset.cost = None
+
+    assert not view.spent.has_values()
+    assert not unset.spent.has_values()
+
+
+def test_metering_leaves_a_tool_manager_on_another_usage_alone():
+    """Not a VCR test: no run gives a unit a tool manager that counts somewhere else."""
+    other = RunContext(deps=None, model=TestModel(), usage=RunUsage())
+    tool_manager = ToolManager[None](FunctionToolset[None](), ctx=other)
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), tool_manager=tool_manager)
+
+    with metering(ctx):
+        assert ctx.tool_manager is tool_manager

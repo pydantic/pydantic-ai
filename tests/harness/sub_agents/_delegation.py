@@ -129,9 +129,9 @@ def meeting_children(requests: list[None]) -> SubAgents[None]:
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         requests.append(None)
-        if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
-            return ModelResponse(parts=[TextPart('worked')])
-        return ModelResponse(parts=[ToolCallPart('meet', tool_call_id='meet')])
+        # The parent's shared limits stop each child before its second response, unless each counts on its own.
+        returned = any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts)
+        return ModelResponse(parts=[TextPart('worked') if returned else ToolCallPart('meet', tool_call_id='meet')])
 
     child = Agent(FunctionModel(respond), name='worker')
 
