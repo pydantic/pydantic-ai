@@ -6,6 +6,7 @@ This module has to use numerous internal Pydantic APIs and is therefore brittle 
 from __future__ import annotations as _annotations
 
 import warnings
+from collections import Counter
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -200,14 +201,18 @@ class FunctionSchema:
         try:
             # A copy, as dumping an iterator consumes it.
             args = {name: deepcopy(value)}
-            return any(
+            dumps = (
                 to_jsonable_python(
                     self.dump_json_parameters(args, by_alias=by_alias, round_trip=round_trip), by_alias=by_alias
                 )[name]
-                == sent
                 for by_alias in (True, False)
                 for round_trip in (False, True)
             )
+            # A set dumps in its iteration order, which the unit's process needn't share with the sender's.
+            if isinstance(value, set | frozenset):
+                items = Counter(map(to_json, sent))
+                return any(Counter(map(to_json, dumped)) == items for dumped in dumps)
+            return any(dumped == sent for dumped in dumps)
         except Exception:  # The user's serializers and `__deepcopy__` run here.
             return False
 

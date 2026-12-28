@@ -3690,3 +3690,49 @@ async def test_wrapper_toolset_leaf_rebuilt_per_run_fails_the_workflow(client: C
                 id=f'rebuilt-wrapper-tool-{uuid.uuid4()}',
                 task_queue=TASK_QUEUE,
             )
+
+
+def aliased_limit_search(limit: Annotated[int, Field(alias='maxItems')] = 10, **filters: int) -> str:
+    return f'limit={limit} filters={filters}'
+
+
+def _call_aliased_limit_search(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    for part in messages[-1].parts:
+        if isinstance(part, ToolReturnPart):
+            return ModelResponse(parts=[TextPart(part.model_response_str())])
+    return ModelResponse(parts=[ToolCallPart('aliased_limit_search', {'maxItems': 3, 'year': 2024})])
+
+
+aliased_kwargs_agent = Agent(
+    FunctionModel(_call_aliased_limit_search),
+    name='aliased_kwargs',
+    toolsets=[FunctionToolset([aliased_limit_search], id='aliased-kwargs')],
+    capabilities=[TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
+)
+
+
+@workflow.defn
+class AliasedKwargsWorkflow:
+    @workflow.run
+    async def run(self) -> str:
+        return (await aliased_kwargs_agent.run('go')).output
+
+
+async def test_aliased_argument_of_a_kwargs_tool_reaches_its_activity(client: Client):
+    """The activity runs the tool with the value the model sent under the alias, not the parameter's default.
+
+    Not a VCR test: the model is a `FunctionModel`.
+    """
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[AliasedKwargsWorkflow],
+        plugins=[AgentPlugin(aliased_kwargs_agent)],
+    ):
+        output = await client.execute_workflow(
+            AliasedKwargsWorkflow.run,
+            id=f'{AliasedKwargsWorkflow.__name__}-{uuid.uuid4()}',
+            task_queue=TASK_QUEUE,
+        )
+
+    assert output == "limit=3 filters={'year': 2024}"

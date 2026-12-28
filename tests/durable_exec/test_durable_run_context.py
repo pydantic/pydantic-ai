@@ -1013,6 +1013,24 @@ async def test_revalidate_function_call_runs_validators_once_when_the_alias_read
     assert _RECORDED == []
 
 
+def aliased_set_kwargs(tags: Annotated[set[int], Field(alias='tagList')] = set[int](), **filters: int) -> None:
+    pass
+
+
+async def test_revalidate_function_call_reads_a_set_sent_in_another_order():
+    """A set dumps in its iteration order, which the unit's process needn't share with the sender's.
+
+    Not a VCR test: no model request is involved.
+    """
+    toolset = FunctionToolset[None]([aliased_set_kwargs])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['aliased_set_kwargs']
+
+    params = ToolsetCallToolParams('aliased_set_kwargs', tool_args={'tags': [2, 1]}, ctx=ctx, tool=tool)
+    revalidated = await revalidate_function_call(toolset, params, engine_spec=SPEC)
+    assert revalidated.tool_args == {'tags': {1, 2}}
+
+
 _SERIALIZED: list[str] = []
 
 
