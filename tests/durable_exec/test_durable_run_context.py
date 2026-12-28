@@ -21,6 +21,7 @@ from pydantic import (
     BaseModel,
     BeforeValidator,
     ConfigDict,
+    Discriminator,
     Field,
     GetCoreSchemaHandler,
     Json,
@@ -30,6 +31,7 @@ from pydantic import (
     SecretBytes,
     SecretStr,
     SerializerFunctionWrapHandler,
+    Tag,
     TypeAdapter,
     ValidationError,
     computed_field,
@@ -2383,6 +2385,66 @@ async def test_dump_json_function_args_encodes_the_secret_bytes_of_a_single_mode
     dumped = dump_json_function_args(toolset, tool, validated, by_alias=True)
 
     assert dumped == sent
+    shipped = JSON_CODEC.load(dict[str, Any], JSON_CODEC.dump(dict[str, Any], dumped))
+    params = ToolsetCallToolParams(function.__name__, tool_args=shipped, ctx=ctx, tool=tool)
+    revalidated = (await revalidate_function_call(toolset, params, engine_spec=SPEC)).tool_args
+    assert _revealed(revalidated) == _revealed(validated)
+
+
+def pick_tag(value: Any) -> str:
+    """A discriminator of the user's own, which picks between choices that read the bytes the same way."""
+    return 'a' if value else 'b'
+
+
+TaggedBytes = Annotated[bytes, Tag('a')] | Annotated[bytes, Tag('b')]
+DiscriminatedBytes = Annotated[TaggedBytes, Discriminator(pick_tag)]
+
+
+class Base64Tagged(BaseModel):
+    model_config = ConfigDict(val_json_bytes='base64')
+    tagged: Secret[TaggedBytes]
+    discriminated: Secret[DiscriminatedBytes]
+
+
+class HexTagged(BaseModel):
+    model_config = ConfigDict(val_json_bytes='hex')
+    tagged: Secret[TaggedBytes]
+    discriminated: Secret[DiscriminatedBytes]
+
+
+def use_base64_tagged(keys: Base64Tagged) -> str:
+    return 'ok'  # pragma: no cover
+
+
+def use_hex_tagged(keys: HexTagged) -> str:
+    return 'ok'  # pragma: no cover
+
+
+@pytest.mark.parametrize('round_trip', [False, True])
+@pytest.mark.parametrize(
+    'function,sent',
+    [
+        pytest.param(use_base64_tagged, 'dGV4dA==', id='base64'),
+        pytest.param(use_hex_tagged, '74657874', id='hex'),
+    ],
+)
+async def test_dump_json_function_args_encodes_secret_bytes_of_a_labelled_union(
+    function: Callable[..., str], sent: str, round_trip: bool
+):
+    """A `Secret` over a `Tag`-labelled union of bytes, with or without a `Discriminator`, is encoded like `Secret[bytes]`.
+
+    Not a VCR test: no model request is involved.
+    """
+    toolset = FunctionToolset[None]([function])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))[function.__name__]
+    validated = tool.args_validator.validate_python(
+        {'keys': {'tagged': Secret(b'text'), 'discriminated': Secret(b'text')}}
+    )
+
+    dumped = dump_json_function_args(toolset, tool, validated, by_alias=True, round_trip=round_trip)
+
+    assert dumped == {'keys': {'tagged': sent, 'discriminated': sent}}
     shipped = JSON_CODEC.load(dict[str, Any], JSON_CODEC.dump(dict[str, Any], dumped))
     params = ToolsetCallToolParams(function.__name__, tool_args=shipped, ctx=ctx, tool=tool)
     revalidated = (await revalidate_function_call(toolset, params, engine_spec=SPEC)).tool_args
