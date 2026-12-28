@@ -426,7 +426,7 @@ async def test_evaluate_decorator_span_name_from_default_target(
 
     span_names = [span['name'] for span in capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)]
     assert expected_span_name in span_names, span_names
-    assert not any('eu' in name.split("'") for name in span_names), span_names
+    assert not any("'eu'" in name for name in span_names), span_names
 
 
 @needs_logfire

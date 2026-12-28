@@ -576,7 +576,8 @@ class OnlineEvalConfig:
                 or an instance with `__call__`, is named after the function or type behind it.
             msg_template: Template for the call span's message. Defaults to
                 `"Calling {module}.{qualname}"` like `@logfire.instrument`. A callable without
-                `__name__` decorated without `target` gets `"Calling {target}"` from its default target.
+                `__name__` decorated without `target` gets `Calling` and its default target, such as
+                `"Calling render"` for `functools.partial(render)`.
                 When logfire is installed, `{arg=}`-style placeholders in the
                 template are formatted against the function's arguments.
             span_name: Override for the call span's name. Defaults to `msg_template`.
@@ -891,7 +892,8 @@ def evaluate(
             or an instance with `__call__`, is named after the function or type behind it.
         msg_template: Template for the call span's message. Defaults to
             `"Calling {module}.{qualname}"` like `@logfire.instrument`. A callable without
-            `__name__` decorated without `target` gets `"Calling {target}"` from its default target.
+            `__name__` decorated without `target` gets `Calling` and its default target, such as
+            `"Calling render"` for `functools.partial(render)`.
         span_name: Override for the call span's name. Defaults to `msg_template`.
         extract_args: Whether to record function arguments as span attributes.
             `False` (default) records nothing; `True` records all bound arguments;
