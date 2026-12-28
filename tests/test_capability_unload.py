@@ -2250,12 +2250,6 @@ async def test_a_rejection_that_unloads_is_reported_with_the_capability_unloaded
             raise RetryModelRequest()
         return response
 
-    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        requests.append(1)
-        if len(requests) == 1:
-            return ModelResponse(parts=[ToolCallPart('ping', {})])
-        return make_text_response('done')
-
     async def stream_fn(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
         requests.append(1)
         if len(requests) == 1:
@@ -2266,7 +2260,7 @@ async def test_a_rejection_that_unloads_is_reported_with_the_capability_unloaded
     own_toolset = shape == "the capability's own toolset"
     refunds = _RejectionListener(toolset=FunctionToolset([_other_tool]) if own_toolset else None)
     agent = Agent(
-        FunctionModel(model_fn, stream_function=stream_fn),
+        FunctionModel(stream_function=stream_fn),
         capabilities=[hooks, refunds],
         toolsets=[FunctionToolset([_other_tool])] if shape == 'a second toolset' else [],
     )
