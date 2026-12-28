@@ -798,7 +798,12 @@ def _stock_secret_leaves(schema: Mapping[str, Any]) -> set[str] | None:
         case {'type': 'json-or-python', 'json_schema': json_schema, 'python_schema': python_schema}:
             children = [json_schema, python_schema]
         case {'type': 'union', 'choices': choices}:
-            children = list(choices)
+            # A choice with a label, like a `Tag`, is a `(schema, label)` tuple.
+            union_choices: list[Mapping[str, Any] | tuple[Mapping[str, Any], str]] = choices
+            children = [choice[0] if isinstance(choice, tuple) else choice for choice in union_choices]
+        case {'type': 'tagged-union', 'choices': tagged_choices}:
+            # A `Discriminator` only picks which choice reads the input: it can't change how that choice reads it.
+            children = list(tagged_choices.values())
         case {'type': 'function-after' | 'function-wrap', 'function': {'function': function}, 'schema': inner} if (
             _is_secret_function(function)
         ):
@@ -1049,6 +1054,8 @@ def _serializer(
     return SchemaSerializer(core_schema.definitions_schema(schema, definitions) if definitions else schema, core_config)
 
 
+# The choices of a union labelled with `Tag`, without a `Discriminator`, are `(schema, label)` tuples, which this
+# search doesn't descend into. So a secret in such a choice can be sent masked, without a warning.
 def _contains_schema(
     schema: Any, matches: Callable[[dict[str, Any]], bool], definitions: dict[str, Any], seen: set[str]
 ) -> bool:
