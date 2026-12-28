@@ -196,8 +196,11 @@ def redact_credentials(
     credentials = [(api_key, api_key)] if api_key else []
     for name, value in request_headers.items():
         if name.lower() in credential_headers:
-            scheme, _, token = value.partition(' ')
-            credentials.append((token.strip() or scheme, value))
+            key = value
+            if name.lower() in {'authorization', 'proxy-authorization', 'cf-aig-authorization'}:
+                scheme, _, token = value.partition(' ')
+                key = token.strip() or scheme
+            credentials.append((key, value))
     secrets = {secret for key, sent in credentials if len(key) >= min_length for secret in (key, sent)}
     # A message that renders a `dict` body holds each value as its `repr`.
     secrets |= {repr(secret)[1:-1] for secret in secrets}

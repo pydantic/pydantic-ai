@@ -4626,3 +4626,16 @@ async def test_google_aiohttp_error_response(
     assert exc_info.value.message == (
         f'status_code: 401, model_name: gemini-2.5-flash, body: {body}'.replace(_API_KEY, shown_key)
     )
+
+
+async def test_key_with_a_space_is_redacted(allow_model_requests: None):
+    """A header without an authentication scheme holds nothing but the key, spaces included."""
+    client = AsyncAnthropic(
+        api_key='abcdefgh 12', base_url='http://localhost', max_retries=0, http_client=_mock_client(_echo_error)
+    )
+    model = AnthropicModel('claude-sonnet-4-5', provider=AnthropicProvider(anthropic_client=client))
+    with pytest.raises(ModelAuthenticationError) as exc_info:
+        await Agent(model).run('hello')
+
+    assert 'abcdefgh 12' not in exc_info.value.message
+    assert '[redacted]' in exc_info.value.message
