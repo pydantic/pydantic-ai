@@ -10,7 +10,7 @@ from collections import UserDict
 from collections.abc import Callable, Iterator
 from enum import Enum
 from types import SimpleNamespace
-from typing import Literal, NotRequired
+from typing import Literal, NotRequired, get_args
 
 import pytest
 from inline_snapshot import snapshot
@@ -252,6 +252,49 @@ def test_vercel_ai_part_is_read_like_the_plain_union(part: dict[str, object]) ->
     assert type(parsed) is type(expected)
     assert parsed.model_fields_set == expected.model_fields_set
     assert parsed == expected
+
+
+def test_vercel_ai_part_without_type_or_state_is_read_like_the_plain_union_for_every_field() -> None:
+    """The request path infers a missing `type` or `state` from the other fields.
+
+    A new field on a part model that the inference misses fails here.
+    """
+    plain = TypeAdapter(UIMessagePart)
+    samples: list[object] = ['a', 'json', 'done', True, {}, {'id': 'a'}, None]
+    for model in get_args(UIMessagePart):
+        fields = model.model_fields
+        base: dict[str, object] = {f.alias or name: 'a' for name, f in fields.items() if f.is_required()}
+        if 'type' in fields and fields['type'].is_required():
+            base['type'] = 'data-x' if model is DataUIPart else 'tool-x'
+        for name, field in fields.items():
+            accepted = False
+            keys = {name, field.alias or name} - {'type', 'state'}
+            for key in keys or {name}:
+                for value in samples:
+                    other = name if key != name else field.alias or name
+                    part = {**{k: v for k, v in base.items() if k != other}, key: value}
+                    try:
+                        accepted = isinstance(model.model_validate_json(json.dumps(part)), model) or accepted
+                    except ValidationError:
+                        pass
+                    for omitted in ({'type'}, {'state'}, {'type', 'state'}):
+                        _assert_request_reads_like_plain_union(
+                            plain, {k: v for k, v in part.items() if k not in omitted}
+                        )
+            assert accepted or name in ('type', 'state'), f'no sample value fits {model.__name__}.{name}'
+
+
+def _assert_request_reads_like_plain_union(plain: TypeAdapter[UIMessagePart], part: dict[str, object]) -> None:
+    try:
+        expected = plain.validate_json(json.dumps(part))
+    except ValidationError:
+        with pytest.raises(ValidationError):
+            VercelAIAdapter.build_run_input(vercel_part(**part))
+        return
+    (actual,) = VercelAIAdapter.build_run_input(vercel_part(**part)).messages[0].parts
+    assert type(actual) is type(expected), part
+    assert actual.model_fields_set == expected.model_fields_set, part
+    assert actual == expected, part
 
 
 def _reassigned_state() -> ToolInputAvailablePart:
