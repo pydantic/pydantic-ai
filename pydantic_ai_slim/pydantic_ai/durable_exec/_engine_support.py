@@ -106,7 +106,7 @@ def _without_inputs(error: ValidationError, *, title: str) -> ValidationError:
 
 
 def _without_input(detail: ErrorDetails) -> InitErrorDetails:
-    # A fixed text, as a model the error reaches would read `None` as `null` it sent.
+    # A fixed text, as `None` would reach a model as `null`, which it never sent.
     rebuilt = InitErrorDetails(type=detail['type'], loc=detail['loc'], input='[not shown]')
     if 'ctx' in detail:
         rebuilt['ctx'] = detail['ctx']
