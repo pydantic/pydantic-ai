@@ -129,6 +129,23 @@ async def test_a_change_to_the_final_newline_alone_shows(tmp_path: Path) -> None
     assert change.diff.diff.endswith('-x = 1\n+x = 1\n\\ No newline at end of file')
 
 
+@pytest.mark.parametrize(
+    ('old', 'new', 'rows'),
+    [
+        pytest.param('x = 1\x0cy = 2\n', 'x = 1\x0cy = 3\n', ['-x = 1\x0cy = 2', '+x = 1\x0cy = 3'], id='changed'),
+        pytest.param('a\x0cb\n', 'a\nb\n', ['-a\x0cb', '+a', '+b'], id='split'),
+        pytest.param('a\x0c-b\n', 'a\x0c-c\n', ['-a\x0c-b', '+a\x0c-c'], id='signs'),
+    ],
+)
+async def test_a_file_diff_splits_at_line_feeds(tmp_path: Path, old: str, new: str, rows: list[str]) -> None:
+    (tmp_path / 'a.py').write_text(new)
+    history = History()
+    history.turn('one', edit('a.py', old, new))
+    [change] = (await session_changes(history.messages, tmp_path, scope='session')).files
+    assert change.diff.diff.split('\n')[3:] == rows
+    assert (change.added, change.removed) == (len(rows) - 1, 1)
+
+
 async def test_edits_of_a_file_the_session_did_not_create_are_undone_from_the_disk(tmp_path: Path) -> None:
     (tmp_path / 'main.py').write_text('x = 3\ny = 4\n')
     history = History()

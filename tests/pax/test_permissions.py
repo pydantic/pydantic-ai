@@ -366,6 +366,47 @@ def test_proposed_diff() -> None:
 
 
 @pytest.mark.parametrize(
+    ('args', 'rows'),
+    [
+        pytest.param(
+            {'old_text': 'one\ntwo', 'new_text': 'one\nthree'},
+            ['@@ -1,2 +1,2 @@', ' one', '-two', '+three'],
+            id='no-final-line-break',
+        ),
+        pytest.param(
+            {'replacements': [{'old_text': 'a', 'new_text': 'b'}, {'old_text': 'c', 'new_text': 'd'}]},
+            ['@@ -1 +1 @@', '-a', '+b', '@@ -1 +1 @@', '-c', '+d'],
+            id='two-replacements',
+        ),
+        pytest.param(
+            {'old_text': 'x = 1\x0cy = 2\n', 'new_text': 'x = 1\x0cy = 3\n'},
+            ['@@ -1 +1 @@', '-x = 1\x0cy = 2', '+x = 1\x0cy = 3'],
+            id='one-line-1',
+        ),
+        pytest.param({'content': 'a = 1\rb = 2\n'}, ['@@ -0,0 +1 @@', '+a = 1\rb = 2'], id='one-line-2'),
+        pytest.param(
+            {'old_text': 'a\nb\n', 'new_text': 'a\nb'},
+            ['@@ -1,2 +1,2 @@', ' a', '-b', '+b', '\\ No newline at end of file'],
+            id='final-line-break-removed',
+        ),
+        pytest.param(
+            {'old_text': 'a', 'new_text': 'a\n'},
+            ['@@ -1 +1 @@', '-a', '\\ No newline at end of file', '+a'],
+            id='final-line-break-added',
+        ),
+    ],
+)
+def test_proposed_diff_splits_at_line_feeds(args: dict[str, object], rows: list[str]) -> None:
+    diff = proposed_diff(request('write', 'a.py', path='a.py', **args))
+    assert diff is not None
+    assert diff.split('\n') == ['--- a/a.py', '+++ b/a.py', *rows, '']
+
+
+def test_proposed_diff_of_unchanged_text() -> None:
+    assert proposed_diff(request('write', 'a.py', path='a.py', old_text='a', new_text='a')) is None
+
+
+@pytest.mark.parametrize(
     ('held', 'printed'),
     [
         pytest.param(request(subject='ls'), 'ls', id='command'),
