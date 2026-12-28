@@ -1809,7 +1809,7 @@ def open_model_request_span(
 
                 accounted_response = usage_response or response
                 response_model = accounted_response.model_name or response.model_name or request_model
-                metered_response = metrics_response or accounted_response
+                metered_response = metrics_response or response
                 price_calculation: PriceCalculation | None = None
                 metered_price_calculation: PriceCalculation | None = None
 
@@ -1825,12 +1825,12 @@ def open_model_request_span(
 
                 # Compute cost before the `is_recording()` gate so `_record_metrics`
                 # always emits cost data, even when the span is dropped by sampling.
-                price_calculation = response_price_calculation(accounted_response)
-                metered_price_calculation = (
-                    price_calculation
-                    if metered_response is accounted_response
-                    else response_price_calculation(metered_response)
-                )
+                # Usage passed in was priced when it was committed, so a cost it lacks is unknown: pricing it again
+                # could charge a nested run's tokens at this model's rate.
+                if usage_response is None or metrics_response is None:
+                    own_price_calculation = response_price_calculation(response)
+                    price_calculation = own_price_calculation if usage_response is None else None
+                    metered_price_calculation = own_price_calculation if metrics_response is None else None
 
                 if not span.is_recording():
                     return prepared_request_context

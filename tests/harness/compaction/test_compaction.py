@@ -44,6 +44,7 @@ from pydantic_ai.capabilities import (
     CompactionResult,
     CompactionThreshold,
     FileUnderstanding,
+    Hooks,
     Instrumentation,
     ModelFallback,
     NativeCompaction,
@@ -5089,6 +5090,48 @@ class TestCompactionSpan:
         }
         assert _metric_totals(reader) == {'gen_ai.client.token.usage': 150, 'operation.cost': 0.75}
 
+    async def test_a_recovered_request_does_not_count_a_metered_summary_again(self) -> None:
+        """Metrics leave out a summary whose run metered it, when an error hook supplies the request's response."""
+        reader = InMemoryMetricReader()
+        meter_provider = MeterProvider(metric_readers=[reader])
+        summary = ModelResponse(
+            parts=[TextPart('the summary')], usage=RequestUsage(input_tokens=100, cost=Decimal('0.5'))
+        )
+        metrics_only = InstrumentationSettings(tracer_provider=NoOpTracerProvider(), meter_provider=meter_provider)
+
+        def fail(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            raise ModelAPIError('outer', 'down')
+
+        async def recover(
+            _ctx: RunContext[None], *, request_context: ModelRequestContext, error: Exception
+        ) -> ModelResponse:
+            return ModelResponse(
+                parts=[TextPart('recovered')], usage=RequestUsage(input_tokens=50, cost=Decimal('0.25'))
+            )
+
+        agent = Agent(
+            FunctionModel(fail),
+            deps_type=type(None),
+            capabilities=[
+                CompactionThreshold(tokens=1),
+                SummarizingCompaction[None](
+                    FunctionModel(lambda _messages, _info: summary),
+                    keep_messages=1,
+                    summarization_capabilities=[Instrumentation(settings=metrics_only)],
+                ),
+                Hooks[None](model_request_error=recover),
+                Instrumentation(
+                    settings=InstrumentationSettings(tracer_provider=TracerProvider(), meter_provider=meter_provider)
+                ),
+            ],
+        )
+
+        result = await agent.run('next', message_history=[_user('q'), _assistant(_LONG_REPLY)])
+
+        assert result.output == 'recovered'
+        assert (result.usage.input_tokens, result.usage.cost) == (150, Decimal('0.75'))
+        assert _metric_totals(reader) == {'gen_ai.client.token.usage': 150, 'operation.cost': 0.75}
+
     def test_usage_some_summary_requests_did_not_report_stays_on_the_run(self) -> None:
         """A summary written in chunks counts as reported only where all its requests were, so no usage is lost."""
         written = UsageReport(chat_spans=True, metrics=True) & UsageReport(run_span=True, metrics=True)
@@ -5099,8 +5142,19 @@ class TestCompactionSpan:
             chat_spans=RequestUsage(input_tokens=3), run_span=RequestUsage(input_tokens=3), metrics=RequestUsage()
         )
 
-    async def test_an_unknown_judge_cost_is_not_reported_as_free(self, capfire: CaptureLogfire) -> None:
-        """The run's `chat` span has no cost when what is left to it can't be priced, next to a priced summary."""
+    @pytest.mark.parametrize('omitted_usage', [False, True])
+    async def test_an_unknown_judge_cost_is_not_reported_as_known(
+        self, capfire: CaptureLogfire, omitted_usage: bool
+    ) -> None:
+        """The run's `chat` span has no cost when what is left to it can't be priced, next to a priced summary.
+
+        That holds when the run's own model has a price, which its response without usage can't lend to the judge's.
+        """
+
+        class PricedModel(FunctionModel):
+            @property
+            def system(self) -> str:
+                return 'openai'
 
         def judge(_messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             scores = {'needed_verbatim': 0.0, 'still_matters': 0.0}
@@ -5114,8 +5168,11 @@ class TestCompactionSpan:
         summarizing = SummarizingCompaction[None](
             respond(RequestUsage(input_tokens=100, cost=Decimal('0.5'))), keep_messages=1
         )
+        own = ModelResponse(parts=[TextPart('text')], usage=RequestUsage(unmeasured_requests=1))
         agent = Agent(
-            respond(RequestUsage(input_tokens=50)),
+            PricedModel(lambda _messages, _info: own, model_name='gpt-4o')
+            if omitted_usage
+            else respond(RequestUsage(input_tokens=50)),
             name='outer',
             deps_type=type(None),
             capabilities=[

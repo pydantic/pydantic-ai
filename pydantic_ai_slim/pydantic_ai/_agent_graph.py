@@ -7180,7 +7180,8 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         if unreported is not None and response.usage.cost is None:
             # Priced like the whole, before it, so what the nested run reported can't pass its price on to the rest.
             for usage in (unreported.chat_spans, unreported.run_span, unreported.metrics):
-                fill_response_cost(replace(response, usage=usage))
+                if usage.has_values():
+                    fill_response_cost(replace(response, usage=usage))
         fill_response_cost(response)
         billed = _without_described(
             response if request_context is None else _billed_by_request(response, request_context.messages), described
