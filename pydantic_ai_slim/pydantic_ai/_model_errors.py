@@ -197,7 +197,7 @@ def redact_credentials(
     provider's response as it was.
     """
     # Each key, with the text it was sent as, which may put an authentication scheme before it.
-    credentials = [(api_key.strip(), api_key)] if api_key else []
+    credentials: list[tuple[str, str]] = [(api_key.strip(), api_key)] if api_key else []
     for name, value in request_headers.items():
         if name.lower() in _API_KEY_HEADERS:
             key = value.strip()

@@ -1560,8 +1560,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         if isinstance(first_chunk, responses.ResponseErrorEvent):
             # Raise while the stream is being opened, so `FallbackModel` can still fall back on it.
             error = response_error(self.model_name, first_chunk.code, first_chunk.message, in_stream=True)
-            _model_errors.redact_credentials(error, {}, api_key=self.client.api_key)
-            raise error
+            raise _model_errors.redact_credentials(error, {}, api_key=self.client.api_key)
 
         if isinstance(first_chunk, responses.ResponseCreatedEvent):
             model_name = first_chunk.response.model

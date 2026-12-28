@@ -2936,7 +2936,8 @@ async def test_http_provider_error_category(allow_model_requests: None, provider
         with pytest.raises(ModelAPIError) as exc_info:
             if case.stream:
                 # The error arrives before the first output part, while the stream is being opened.
-                await agent.run_stream('hello').__aenter__()
+                async with agent.run_stream('hello'):
+                    pass
             else:
                 await agent.run('hello')
 
@@ -4384,9 +4385,9 @@ def _mock_client(handler: Handler) -> httpx2.AsyncClient:
     [
         pytest.param(_keyed_openai, _echo_error, False, id='openai'),
         pytest.param(_keyed_openai, gave_up_on(_echo_error), False, id='openai-transport-gave-up'),
-        pytest.param(_keyed_openai, _echo_openai_stream_error, True, id='openai-in-stream'),
+        pytest.param(_keyed_openai, _echo_openai_stream_error, True, id='openai-first-event'),
         pytest.param(_keyed_openai_responses, _echo_error, False, id='openai-responses'),
-        pytest.param(_keyed_openai_responses, _echo_openai_stream_error, True, id='openai-responses-in-stream'),
+        pytest.param(_keyed_openai_responses, _echo_openai_stream_error, True, id='openai-responses-first-event'),
         pytest.param(_keyed_anthropic, _echo_error, False, id='anthropic'),
         pytest.param(_keyed_anthropic, gave_up_on(_echo_error), False, id='anthropic-transport-gave-up'),
         pytest.param(_keyed_anthropic, gave_up_on(_echo_text), False, id='anthropic-transport-gave-up-text'),
@@ -4405,7 +4406,8 @@ async def test_echoed_credential_redacted(
     agent = Agent(model(_mock_client(handler)))
     with pytest.raises(ModelHTTPError) as exc_info:
         if stream:
-            await agent.run_stream('hello').__aenter__()
+            async with agent.run_stream('hello'):
+                pass
         else:
             await agent.run('hello')
 
@@ -4440,7 +4442,8 @@ async def test_echoed_credential_redacted_in_statusless_stream_error(
     """A stream error with a string code carries no HTTP status, and its message is redacted too."""
     agent = Agent(model(_mock_client(handler)))
     with pytest.raises(ModelAuthenticationError) as exc_info:
-        await agent.run_stream('hello').__aenter__()
+        async with agent.run_stream('hello'):
+            pass
 
     error = exc_info.value
     assert error.message == message
@@ -4512,29 +4515,25 @@ async def test_redacted_message_survives_pickling(allow_model_requests: None, st
 _EARLIER_PICKLE = b'fCQE8000000001t7I1lFVQzG3V_#uuE@gOQWpH$9Z*Fsxj1En2WMynfR8&w!a&m8Sl#`TAlmUzgZFwziZ)9a`lzo(p2W@3@b75y?l#C5-Zy<AZV`w04Z)9a`lyiraQj~p^D2xPRZ)ACtXatNCaB^>UX=G(`UuAM~Z*pH_Z)9bZPK*<9a&LBNWMy(+WpZ+Fa$j_LaAlNEj0<vQbaHuLVP<q?a+FSt32AO$b98cLVQrL&j0b3CVPs`;bCgbu5_5HDXJvDAWn^D%Z)9a`Uuk5Nj0JCWXk~Jgj09+DZgiB42SFfcX>N2blyzb*'
 
 
-def _earlier_pickle(error: ModelHTTPError) -> bytes:
-    return base64.b85decode(_EARLIER_PICKLE)
-
-
 @pytest.mark.parametrize(
-    'pickled',
+    'earlier_pickle',
     [
-        pytest.param(_earlier_pickle, id='earlier-pickle'),
-        pytest.param(pickle.dumps, id='round-trip'),
+        pytest.param(base64.b85decode(_EARLIER_PICKLE), id='earlier-pickle'),
+        pytest.param(None, id='round-trip'),
     ],
 )
-def test_pickle_of_unredacted_error_keeps_message(pickled: Callable[[ModelHTTPError], bytes]):
+def test_pickle_of_unredacted_error_keeps_message(earlier_pickle: bytes | None):
     """An error with nothing redacted rebuilds its message from `body`."""
     error = ModelHTTPError(404, 'my-model', {'message': 'no such model'}, suggested_model_id='other', hint='A hint.')
 
-    restored = pickle.loads(pickled(error))
+    restored = pickle.loads(pickle.dumps(error) if earlier_pickle is None else earlier_pickle)
 
     assert restored.message == error.message
     assert restored.args == error.args
 
 
-# `encode_model_error(error)` of the error in `_earlier_pickle`'s test, taken before the record could carry a redacted
-# message. An older worker's record has this shape, and an older worker reads this shape.
+# `encode_model_error(error)` of the error in `test_pickle_of_unredacted_error_keeps_message`, taken before the record
+# could carry a redacted message. An older worker's record has this shape, and an older worker reads this shape.
 _EARLIER_STATE: dict[str, object] = {
     'body': {'message': 'no such model'},
     'provider_error_code': None,
