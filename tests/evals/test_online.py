@@ -368,7 +368,7 @@ def _double(x: int) -> int:
 
 
 @pytest.mark.parametrize(
-    'func,expected_target',
+    'task,expected_target',
     [
         pytest.param(functools.partial(_double), '_double', id='partial'),
         pytest.param(_Doubler(), '_Doubler.__call__', id='callable-instance'),
@@ -379,7 +379,7 @@ def _double(x: int) -> int:
         ),
     ],
 )
-async def test_evaluate_decorator_default_target_without_name(func: Callable[[int], int], expected_target: str):
+async def test_evaluate_decorator_default_target_without_name(task: Callable[[int], int], expected_target: str):
     """Not a VCR test: the decorator wraps a local callable and makes no provider request."""
     targets: list[str] = []
 
@@ -389,7 +389,7 @@ async def test_evaluate_decorator_default_target_without_name(func: Callable[[in
 
     config = OnlineEvalConfig(default_sink=TargetSink(), emit_otel_events=False)
 
-    config.evaluate(AlwaysTrue())(func)(21)
+    config.evaluate(AlwaysTrue())(task)(21)
     await wait_for_evaluations()
 
     assert targets == [expected_target]
