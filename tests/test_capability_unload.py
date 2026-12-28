@@ -1995,7 +1995,10 @@ async def test_a_retry_after_an_unload_does_not_declare_the_capabilitys_native_t
 
 @dataclass
 class _SearchWithSettings(_SearchCapability):
-    """A deferred capability with a native tool and model settings."""
+    """A deferred capability with instructions, a native tool and model settings."""
+
+    def get_instructions(self) -> str:
+        return 'Cite your sources.'
 
     def get_model_settings(self) -> ModelSettings:
         return ModelSettings(temperature=0.5)
@@ -2029,7 +2032,7 @@ async def test_a_streamed_retry_after_an_unload_matches_one_that_is_not_streamed
 ) -> None:
     """The retried request drops the capability's model settings and native tools, streamed or not.
 
-    Its function tools keep their definitions, as calls to them are refused instead.
+    It records the withdrawal of the capability's instructions and its unload. Its function tools keep their definitions, as calls to them are refused instead.
     """
     requests: list[tuple[list[str], list[WebSearchTool], float | None]] = []
 
@@ -2079,6 +2082,8 @@ async def test_a_streamed_retry_after_an_unload_matches_one_that_is_not_streamed
     ]
     messages = await drive(agent, history)
 
+    withdrawn = InstructionDeltaPart(id=InstructionId(source=CapabilityInstructionSource(id='search')), content=None)
+    assert [part for message in messages for part in message.parts if part == withdrawn] == [withdrawn]
     assert [part.unloaded for part in _records(messages) if part.unloaded] == [['search']]
     assert code_unloaded_capability_ids(messages) == {'search': True}
     assert parse_loaded_capabilities(messages) == set()
