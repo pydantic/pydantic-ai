@@ -12,7 +12,7 @@ import threading
 import warnings
 import weakref
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Awaitable, Callable, Generator
-from contextlib import aclosing, asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import datetime as _datetime
@@ -43,6 +43,7 @@ from pydantic_ai import (
     ModelMessage,
     ModelRequest,
     ModelRequestContext,
+    ModelRequestNode,
     ModelResponse,
     ModelResponsePart,
     ModelResponseRejectedEvent,
@@ -9127,7 +9128,7 @@ async def test_part_ends_read_only_the_part_that_ended(tool_calls: int, special_
     assert restore_part_so_far.call_count == PART_END_RESTORE_CALLS[(tool_calls, special_tokens)]
 
 
-def _stalling_agent(parked: asyncio.Event, **kwargs: Any) -> Agent:
+def _stalling_agent(parked: asyncio.Event) -> Agent:
     """An agent whose model streams `Hello` and then stalls, setting `parked` once a read waits on it."""
 
     async def stream_function(_messages: list[ModelMessage], _info: AgentInfo) -> AsyncIterator[str]:
@@ -9135,7 +9136,7 @@ def _stalling_agent(parked: asyncio.Event, **kwargs: Any) -> Agent:
         parked.set()
         await asyncio.Event().wait()
 
-    return Agent(FunctionModel(stream_function=stream_function), **kwargs)
+    return Agent(FunctionModel(stream_function=stream_function))
 
 
 async def _cancel_a_read(read: Awaitable[object], parked: asyncio.Event) -> None:
@@ -9215,7 +9216,7 @@ async def test_get_output_after_break_inside_run_stream():
 async def test_get_output_after_leaving_unread_short_circuited_run_stream():
     class ShortCircuit(AbstractCapability):
         async def wrap_model_request(
-            self, ctx: RunContext, *, request_context: ModelRequestContext, handler: Any
+            self, ctx: RunContext, *, request_context: ModelRequestContext, handler: WrapModelRequestHandler
         ) -> ModelResponse:
             return ModelResponse(parts=[TextPart('cached')])
 
@@ -9252,7 +9253,9 @@ async def test_run_takes_what_was_received_when_handler_cancels_a_read():
 async def test_iter_advancing_after_cancelled_read():
     parked = asyncio.Event()
     async with _stalling_agent(parked).iter('go') as run:
-        node = await run.next(cast(Any, run.next_node))
+        user_prompt = run.next_node
+        assert Agent.is_user_prompt_node(user_prompt)
+        node = await run.next(user_prompt)
         assert Agent.is_model_request_node(node)
         async with node.stream(run.ctx) as stream:
             await _cancel_a_read(stream.get_output(), parked)
@@ -9268,7 +9271,9 @@ async def test_iter_advancing_after_cancelled_read():
 async def test_iter_advancing_after_caught_provider_error():
     agent = Agent(FunctionModel(stream_function=_failing_stream))
     async with agent.iter('go') as run:
-        node = await run.next(cast(Any, run.next_node))
+        user_prompt = run.next_node
+        assert Agent.is_user_prompt_node(user_prompt)
+        node = await run.next(user_prompt)
         assert Agent.is_model_request_node(node)
         async with node.stream(run.ctx) as stream:
             with pytest.raises(ConnectionError) as provider_error:
@@ -9295,7 +9300,7 @@ async def test_iter_break_then_advance():
     assert run.result.output == 'Hello'
 
 
-async def _advance_to_end(run: AgentRun[object, str], node: Any) -> None:
+async def _advance_to_end(run: AgentRun[object, str], node: ModelRequestNode[object, str]) -> None:
     next_node = await run.next(node)
     assert Agent.is_call_tools_node(next_node)
     await run.next(next_node)
@@ -9364,13 +9369,15 @@ async def test_iter_advancing_after_debounced_break():
     """The break cancels the read that debouncing left pending, which must not stop the run."""
     agent = _stalling_agent(asyncio.Event())
     async with agent.iter('go') as run:
-        node = await run.next(cast(Any, run.next_node))
+        user_prompt = run.next_node
+        assert Agent.is_user_prompt_node(user_prompt)
+        node = await run.next(user_prompt)
         assert Agent.is_model_request_node(node)
         async with node.stream(run.ctx) as stream:
-            texts = cast('AsyncGenerator[str]', stream.stream_text(debounce_by=0.001))
-            async with aclosing(texts):
-                async for _ in texts:
-                    break
+            texts = stream.stream_text(debounce_by=0.001)
+            assert await anext(texts) == 'Hello'
+            assert isinstance(texts, AsyncGenerator)
+            await texts.aclose()
         await _advance_to_end(run, node)
     assert run.result is not None
     assert run.result.output == 'Hello'
@@ -9439,7 +9446,9 @@ async def test_iter_leaving_stream_after_rejected_and_cut_off_attempts():
 
     agent = Agent(FunctionModel(stream_function=stream_function), capabilities=[RejectFirst()])
     async with agent.iter('go') as run:
-        node = await run.next(cast(Any, run.next_node))
+        user_prompt = run.next_node
+        assert Agent.is_user_prompt_node(user_prompt)
+        node = await run.next(user_prompt)
         assert Agent.is_model_request_node(node)
         async with node.stream(run.ctx) as stream:
             await _read_catching(stream, ConnectionError)
