@@ -231,6 +231,11 @@ async def test_page_scripts_open_no_refused_socket(
     assert 'GET /refused' not in server.requests
 
 
+def _declarative(rules: str, mode: str = 'open') -> str:
+    """A host element whose shadow root the HTML parser fills with `rules`."""
+    return f'<div><template shadowrootmode="{mode}"><script type="speculationrules">{rules}</script></template></div>'
+
+
 @pytest.mark.parametrize('action', [pytest.param('prefetch', id='fetched'), pytest.param('prerender', id='rendered')])
 @pytest.mark.parametrize(
     'placement',
@@ -242,6 +247,8 @@ async def test_page_scripts_open_no_refused_socket(
         'proto-matches',
         'nodelist-length',
         pytest.param('shadow', id='component'),
+        'declarative',
+        'nested-declarative',
         'header',
     ],
 )
@@ -267,6 +274,10 @@ async def test_page_content_loads_no_refused_url(
             f'{add} document.body.append(s)</script>'
         ),
         'shadow': f"<body><div id=h></div><script>{add} h.attachShadow({{mode: 'closed'}}).append(s)</script>",
+        'declarative': _declarative(rules),
+        'nested-declarative': (
+            f'<section><div><template shadowrootmode="open">{_declarative(rules)}</template></div></section>'
+        ),
         'header': 'x',
     }[placement]
     path = f'with-{action}-header' if placement == 'header' else 'page'
@@ -276,6 +287,26 @@ async def test_page_content_loads_no_refused_url(
         # real-wait: Chromium gives no signal that it will not send a request
         await asyncio.sleep(1.5)
 
+    assert 'GET /refused' not in server.requests
+
+
+@pytest.mark.parametrize('action', [pytest.param('prefetch', id='fetched'), pytest.param('prerender', id='rendered')])
+async def test_a_browser_with_a_window_sends_no_speculative_request(
+    action: str, server: _Server, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A display that draws no windows.
+    launch_args = toolset_module._ENFORCED_POLICY_ARGS  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.setattr(toolset_module, '_ENFORCED_POLICY_ARGS', (*launch_args, '--ozone-platform=headless'))
+    origin, _ = _urls(server, 307)
+    rules = _rules(action, f'http://127.0.0.1:{server.port}/refused')
+    # The page observer cannot see a closed root.
+    page = _declarative(rules, 'closed')
+    async with _browser(_POLICIES['allowlist'], monkeypatch, headless=False) as toolset:
+        await toolset.navigate(f'{origin}/page?body={quote(page, safe="")}')
+        # real-wait: Chromium gives no signal that it will not send a request
+        await asyncio.sleep(1.5)
+
+    assert [request for request in server.requests if request.startswith('GET /page')]
     assert 'GET /refused' not in server.requests
 
 

@@ -146,6 +146,12 @@ together when it changed. Pinned in the `[playwright]` extra as
   Re-check: run `test_navigate_applies_policy_to_each_url` and
   `test_page_requests_apply_policy_to_each_url` in
   `tests/harness/playwright/test_playwright_chromium.py`.
+- `chrome-headless-shell` ignores the `net.network_prediction_options` profile
+  preference, which full Chromium applies to speculation rules. Verified
+  2026-12-27 against Chromium 159 with 1.65.2. Re-check: run
+  `test_a_browser_with_a_window_sends_no_speculative_request` in
+  `tests/harness/playwright/test_playwright_chromium.py`, then with `headless=True`
+  on a persistent context.
 - Chromium's speculative prefetch and prerender loader bypasses DevTools `Fetch`
   interception, which is why the session strips `Speculation-Rules` response
   headers and removes `<script type="speculationrules">` elements separately.
@@ -356,6 +362,7 @@ delete self.IdentityProvider;
   const apply = Reflect.apply;
   const matches = Element.prototype.matches;
   const querySelectorAll = Element.prototype.querySelectorAll;
+  const querySelectorAllIn = DocumentFragment.prototype.querySelectorAll;
   const remove = Element.prototype.remove;
   const setAttribute = Element.prototype.setAttribute;
   const observe = MutationObserver.prototype.observe;
@@ -392,6 +399,21 @@ delete self.IdentityProvider;
     apply(setAttribute, script, ['type', 'text/plain']);
     apply(remove, script, []);
   };
+  // A root can hold content before it is observed: the parser fills a declarative shadow root itself.
+  const sweep = (query, root) => {
+    const found = apply(query, root, [selector]);
+    const foundLen = getNodeListLength ? apply(getNodeListLength, found, []) : found.length;
+    for (let i = 0; i < foundLen; i++) disable(found[i]);
+    const all = apply(query, root, ['*']);
+    const allLen = getNodeListLength ? apply(getNodeListLength, all, []) : all.length;
+    for (let i = 0; i < allLen; i++) watchShadowOf(all[i]);
+  };
+  const watchShadowOf = (element) => {
+    const shadow = getShadowRoot ? apply(getShadowRoot, element, []) : null;
+    if (!shadow) return;
+    watch(shadow);
+    sweep(querySelectorAllIn, shadow);
+  };
   const observer = new MutationObserver((records) => {
     for (let i = 0; i < records.length; i++) {
       const target = getTarget ? apply(getTarget, records[i], []) : records[i].target;
@@ -407,12 +429,9 @@ delete self.IdentityProvider;
         if (apply(matches, node, [selector])) {
           disable(node);
         } else {
-          const found = apply(querySelectorAll, node, [selector]);
-          const foundLen = getNodeListLength ? apply(getNodeListLength, found, []) : found.length;
-          for (let k = 0; k < foundLen; k++) disable(found[k]);
+          sweep(querySelectorAll, node);
         }
-        const shadow = getShadowRoot ? apply(getShadowRoot, node, []) : null;
-        if (shadow) watch(shadow);
+        watchShadowOf(node);
       }
     }
   });
@@ -452,6 +471,14 @@ promise.
 
 _ENFORCED_POLICY_ARGS = ('--disable-blink-features=FedCm,SharedWorker,WebSocketStream',)
 """Chromium switches a browser the session launches always gets under an enforced policy."""
+
+_ENFORCED_POLICY_PREFERENCES: dict[str, object] = {'net': {'network_prediction_options': 2}, **DESKTOP_APP_BLOCK}
+"""Profile preferences a browser launched with a window gets under an enforced policy.
+
+`network_prediction_options: 2` turns off prefetch and prerender, speculation rules included, which the page script
+cannot remove from every shadow root. `chrome-headless-shell`, which a headless launch runs, takes no profile here and
+ignores the preference.
+"""
 
 _PLAYWRIGHT_BUNDLE = anyio.Path(playwright.__file__).parent / 'driver' / 'package' / 'lib' / 'coreBundle.js'
 _PLAYWRIGHT_FEATURE = re.compile(r'"(\w+)",?')
@@ -1982,7 +2009,7 @@ class PlaywrightBrowserSession:
         return browser
 
     async def _launch_chromium(self, pw: PlaywrightDriver) -> PlaywrightBrowserHandle:
-        """Launch Chromium, with a window on a profile holding `DESKTOP_APP_BLOCK` under an enforced policy.
+        """Launch Chromium, with a window on a profile holding `_ENFORCED_POLICY_PREFERENCES` under an enforced policy.
 
         Only `launch_persistent_context` takes a profile, and the context it opens is left unused. A headless launch runs
         `chrome-headless-shell`, which opens no desktop apps.
@@ -2005,7 +2032,7 @@ class PlaywrightBrowserSession:
             profile = directory.name
             settings = anyio.Path(profile) / 'Default'
             await settings.mkdir()
-            await (settings / 'Preferences').write_text(json.dumps(DESKTOP_APP_BLOCK), 'utf-8')
+            await (settings / 'Preferences').write_text(json.dumps(_ENFORCED_POLICY_PREFERENCES), 'utf-8')
             context = await pw.chromium.launch_persistent_context(
                 profile,
                 headless=False,
