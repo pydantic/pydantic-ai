@@ -3052,8 +3052,10 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
                 for tool in await toolset.list_tools()
             }
             tools = await toolset.get_tools(run_context)
-            # A result with only the `result` key is unwrapped, even though this schema also allows other keys.
-            assert await toolset.direct_call_tool('fields', {}) == 1
+            results = {name: await toolset.direct_call_tool(name, {}) for name in tools}
+
+        # A result with only the `result` key is unwrapped, even though this schema also allows other keys.
+        assert results['fields'] == 1
 
         assert listed['unannotated'] is None
         for name, tool in tools.items():
@@ -3076,7 +3078,8 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         output_schema: dict[str, Any] = {'type': 'object', 'properties': {'result': result_schema}}
 
         @server.tool(output_schema=output_schema)
-        def lookup() -> None: ...
+        def lookup() -> None:
+            raise NotImplementedError
 
         toolset = MCPToolset(server)
         async with toolset:
